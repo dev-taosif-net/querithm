@@ -136,8 +136,8 @@ const TIER2_CACHE_MAX = 8;
  * last provided for that word had rows to show before tier 2's answer.
  */
 const tier2Timers = new Map<string, ReturnType<typeof setTimeout>>();
-/** `waits`: postfix words are shown once the answer is in. */
-const tier2Pending = new Map<string, { base: string; typed: string; listed: boolean; waits: boolean }>();
+/** `latest`: the word typed by now; `waits`: postfix words are shown once the answer is in. */
+const tier2Pending = new Map<string, { base: string; typed: string; latest: string; listed: boolean; waits: boolean }>();
 const tier2Latest = new Map<string, number>();
 let tier2Seq = 0;
 let lastTier1Ms = 0;
@@ -161,8 +161,12 @@ export function tier2Key(model: monaco.editor.ITextModel, ctx: DocContext, text:
   return [String(model.uri), ctx.profileId ?? "", ctx.database ?? "", ctx.sessionId ?? "", ctx.snapVersion ?? 0, ctx.dialect, wordStart, prefixHash(model, text, wordStart), tail].join("|");
 }
 
+/** Per model, the word whose last request the sidecar failed: what waits for its answer waits no longer. */
+const tier2Failed = new Map<string, string>();
+const wordKey = (base: string, typed: string) => `${base}\u001f${typed}`;
+
 function cacheTier2(base: string, typed: string, items: CompletionItem[]) {
-  const k = `${base}\u001f${typed}`;
+  const k = wordKey(base, typed);
   tier2Cache.delete(k);
   tier2Cache.set(k, { base, typed, items });
   while (tier2Cache.size > TIER2_CACHE_MAX) tier2Cache.delete(tier2Cache.keys().next().value!);
@@ -200,6 +204,7 @@ export function cancelTier2(modelKey?: string) {
     tier2Timers.delete(k);
     tier2Pending.delete(k);
     tier2Latest.delete(k);
+    tier2Failed.delete(k);
   }
 }
 
@@ -316,6 +321,7 @@ function noteListed(ctx: DocContext, base: string, typed: string, listed: boolea
   // `v` had keywords, `v_smoke` has none: Monaco closed that list by itself, so the answer may open one (mayOpen).
   inFlight.listed = listed;
   inFlight.waits = waits;
+  inFlight.latest = typed;
   return true;
 }
 
@@ -328,7 +334,7 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
   const typed = text.slice(wordStart, offset).toLowerCase();
   // A request for a shorter form of this word covers it (unless its answer hits the cap: then the next keystroke asks).
   if (noteListed(ctx, base, typed, listed, waits)) return;
-  const pending = { base, typed, listed, waits };
+  const pending = { base, typed, latest: typed, listed, waits };
   tier2Pending.set(m, pending);
   clearTimeout(tier2Timers.get(m));
   const before = prefixHash(model, text, wordStart);
@@ -347,6 +353,7 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
       // A slower, older request finishing after a newer one never replaces it.
       if (tier2Latest.get(m) !== seq || model.isDisposed()) return;
       cacheTier2(base, typed, items);
+      tier2Failed.delete(m);
       // Done before re-triggering, so the list it opens can ask for a longer word this capped answer does not cover.
       if (tier2Pending.get(m) === pending) tier2Pending.delete(m);
       const editor = findEditor(model);
@@ -364,7 +371,11 @@ function scheduleTier2(model: monaco.editor.ITextModel, ctx: DocContext, text: s
         && escapesOf(model) === escapesBefore && cursorInWord(editor, model, wordStart, typed);
       if (editor && changed && sameWord && (suggestWidgetVisible(editor) ? mayRefresh(editor) : mayOpen())) refreshSuggest(editor, "tier2");
     } catch {
-      /* tier 2 is best effort */
+      // Tier 2 is best effort. The postfix words that waited for it are shown: once, the list asks again by itself.
+      if (tier2Latest.get(m) !== seq || model.isDisposed()) return;
+      tier2Failed.set(m, wordKey(base, pending.latest));
+      const editor = findEditor(model);
+      if (editor && pending.waits && editor.hasTextFocus() && escapesOf(model) === escapesBefore && cursorInWord(editor, model, wordStart, typed) && mayRefresh(editor)) refreshSuggest(editor, "tier2");
     } finally {
       if (tier2Pending.get(m) === pending) tier2Pending.delete(m);
     }
@@ -557,8 +568,10 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const snippets = offersSnippets(result.context, word) ? librarySnippets(ctx.dialect, text, result.context.prefixStart, offset) : [];
   for (const row of snippets) merged.set(`snippet:${row.filterText}`, snippetItem(row, insert));
   const settings = useSettings.getState();
-  const answers = !ask || !settings.tier2; // tier 2's answer is here, or none comes
-  const words = settings.postfixCompletion ? postfixRows(result, ctx.dialect, keywordText) : [];
+  // Tier 2's answer is here, or none comes.
+  const answers = !ask || !settings.tier2 || tier2Failed.get(ctx.docId ?? ctx.tabId) === wordKey(baseKey, typed.toLowerCase());
+  // With several cursors Monaco writes one item's edits at each: the operand is the first cursor's, not the others'.
+  const words = settings.postfixCompletion && (findEditor(model)?.getSelections()?.length ?? 1) < 2 ? postfixRows(result, ctx.dialect, keywordText) : [];
   const postfix = answers ? words : [];
   for (const row of postfix) {
     const from = model.getPositionAt(row.replaceFrom!);

@@ -207,6 +207,13 @@ public class OtherDatabaseCompletionTests
             Assert.DoesNotContain(got, c => c.Count(x => x == '.') > 1);
             Assert.Contains(got, c => c.Equals("id", StringComparison.OrdinalIgnoreCase) || c.Equals("orders.id", StringComparison.OrdinalIgnoreCase));
         }
+        // Each column once: the outer table's are the inner one's, under one name (review of 2808006).
+        var schema = engine switch { "tsql" => "dbo.", "mysql" or "tidb" or "clickhouse" => "shop.", "oracle" => "app.", "sqlite" or "duckdb" => "main.", _ => "public." };
+        foreach (var sql in (string[])[
+            "SELECT * FROM orders WHERE id IN (SELECT | FROM orders)", $"SELECT * FROM {schema}orders WHERE id IN (SELECT | FROM orders)", "SELECT * FROM orders WHERE id = (SELECT MIN(|) FROM orders)",
+            "DELETE FROM orders WHERE id IN (SELECT | FROM orders)", $"UPDATE orders SET total = (SELECT MAX(|) FROM {schema}orders)", "SELECT * FROM orders WHERE id IN (SELECT id FROM orders WHERE total > (SELECT | FROM orders))"])
+            Assert.True(new[] { "id", "total" }.SequenceEqual(Columns(engine, sql).Select(c => c.ToLowerInvariant())), $"{sql}: {string.Join(", ", Columns(engine, sql))}");
+        Assert.Equal(["a", "b"], Columns(engine, "WITH c AS (SELECT 1 AS a, 2 AS b" + (engine == "oracle" ? " FROM dual" : "") + ") SELECT * FROM c WHERE a IN (SELECT | FROM c)").Select(c => c.ToLowerInvariant()));
         if (other == null) return;
         // Another database's table of the name around it: the short name means the inner one, the outer one needs its full one.
         Assert.Equal(new[] { $"{theirs}.id", $"{theirs}.region", "orders.id", "orders.total" }.Order(StringComparer.Ordinal), Columns(engine, $"SELECT * FROM {other} WHERE id IN (SELECT | FROM orders)"));

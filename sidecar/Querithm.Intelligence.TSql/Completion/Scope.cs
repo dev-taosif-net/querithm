@@ -424,20 +424,32 @@ sealed class Resolver(Env env)
     public static bool IsTarget(Source source, Source own, string? currentDatabase) =>
         Same(source.Exposed, own.Exposed) && (source.HasAlias || SameTable(source, own, currentDatabase));
 
+    /// <summary>Another source of its name stands at its query level or further in: the name does not mean it.</summary>
+    static bool Hidden(Source x, IEnumerable<Source> named, string? currentDatabase) =>
+        named.Any(s => !ReferenceEquals(s, x) && s.Level <= x.Level && Same(s.Exposed, x.Exposed) && !SameTable(s, x, currentDatabase));
+
+    /// <summary>
+    /// The same table stands further in under the same name, which means it there: an outer source that adds no column of its
+    /// own (<c>FROM orders WHERE id IN (SELECT | FROM orders)</c> listed each column twice, review of 2808006).
+    /// </summary>
+    /// <param name="inside">The sources of the query levels inside its own.</param>
+    public static bool Repeats(Source source, IEnumerable<Source> inside, string? currentDatabase)
+    {
+        var named = inside.Where(s => s.Level < source.Level && Same(s.Exposed, source.Exposed)).ToList();
+        return named.Any(s => SameTable(s, source, currentDatabase) && !Hidden(s, named, currentDatabase));
+    }
+
     /// <summary>
     /// What a source's columns are qualified with: its exposed name; its full name where another source of that name stands at
     /// its query level (<c>FROM dbo.Orders, Archive.dbo.Orders</c>) or at one further in, which hides it; null where it has
     /// no full name (an alias, a CTE, a derived table), so its columns cannot be written and are not offered. The same table
-    /// in a subquery and around it is one name for one table and stays short.
+    /// in a subquery and around it is one name for one table, and one source (<see cref="Repeats"/>).
     /// </summary>
     /// <param name="sources">Every source in scope, with its <see cref="Source.Level"/>.</param>
     public static string[]? Reference(Source source, IReadOnlyCollection<Source> sources, string? currentDatabase)
     {
         var named = sources.Where(s => Same(s.Exposed, source.Exposed)).ToList();
-        bool Hidden(Source x) => named.Any(s => !ReferenceEquals(s, x) && s.Level <= x.Level && !SameTable(s, x, currentDatabase));
-        if (!Hidden(source)) return [source.Exposed];
-        // The same table further in keeps the short name: its columns are listed there, not under a second name here.
-        if (named.Any(s => s.Level < source.Level && SameTable(s, source, currentDatabase) && !Hidden(s))) return null;
+        if (!Hidden(source, named, currentDatabase)) return [source.Exposed];
         if (source.HasAlias || source.Parts is not { } parts) return null;
         // The database is written only where a table of another one is among them.
         bool Elsewhere(Source s) => s is { HasAlias: false, Parts.Length: > 2 } && !Same(s.Parts[^3], currentDatabase);

@@ -178,6 +178,9 @@ describe("review fixes", () => {
       expect(got.filter((c) => c.split(".").length > 2), sql).toEqual([]);
       expect(got.some((c) => c === "id" || c === "orders.id"), sql).toBe(true);
     }
+    for (const sql of ["SELECT * FROM orders WHERE id IN (SELECT | FROM orders)", `SELECT * FROM ${schemaOf(d, "shop")}.orders WHERE id IN (SELECT | FROM orders)`, "SELECT * FROM orders WHERE id = (SELECT MIN(|) FROM orders)", "DELETE FROM orders WHERE id IN (SELECT | FROM orders)"])
+      expect(lower(columns(d, sql)), sql).toEqual(["id", "total"]);
+    expect(lower(columns(d, "WITH c AS (SELECT 1 AS a, 2 AS b FROM orders) SELECT * FROM c WHERE a IN (SELECT | FROM c)"))).toEqual(["a", "b"]);
     if (!q) return;
     // Another database's table of the name around it: the inner one is meant by the short name, the outer one only by its full one.
     const got = columns(d, `SELECT * FROM ${q}orders WHERE id IN (SELECT | FROM orders)`);

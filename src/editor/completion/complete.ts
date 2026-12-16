@@ -41,6 +41,9 @@ const PSEUDO_TABLES: Record<Dialect, Set<string>> = pgFamily({
 
 const STATEMENT_END_WORDS =new Set(["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "DEFAULT", "ONLY", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_USER"]);
 
+/** T-SQL words the lexer reads as names after which a name follows (`MERGE t USING s`, `CROSS APPLY f`). */
+const TSQL_NAME_FOLLOWS = new Set(["USING", "APPLY", "TYPE", "SYNONYM", "SEQUENCE", "AGGREGATE", "QUEUE", "SERVICE", "CONTRACT", "ASSEMBLY", "OFFSETS", "REMOTE"]);
+
 interface Cand {
   label: string;
   /** Shown instead of the label (Tier1Item.display). */
@@ -1102,11 +1105,18 @@ class Builder {
     return column && result(usesOf(T, o, next, ctx.clause, dialect, column === "alias"));
   }
 
-  /** The tokens from `from` up to `next` are a statement of their own: it starts after `;`, GO or `/`, and ends the line. */
+  /**
+   * The tokens from `from` up to `next` are a statement of their own, which ends the line. It starts after `;`, GO or `/`;
+   * on SQL Server, whose scripts leave the `;` out, also on a new line after BEGIN or a token that ends an operand or a
+   * table: a dotted name cannot go on there, not even as an alias.
+   */
   private wholeStatement(T: Token[], from: number, next: number, end: number, text: string): boolean {
     const separates = (t: Token | undefined) => t === undefined || isPunct(t, ";") || t.kind === "go";
     const before = T[from - 1], after = T[next];
-    return (separates(before) || (this.dialect === "oracle" && before.kind === "operator" && before.value === "/"))
+    const onNewLine = this.dialect === "tsql" && !!before && text.slice(before.end, T[from].start).includes("\n")
+      && (before.kind === "qident" || before.kind === "number" || before.kind === "string" || before.kind === "variable" || isPunct(before, ")")
+        || (before.kind === "ident" && !TSQL_NAME_FOLLOWS.has(before.upper)) || before.upper === "BEGIN");
+    return (separates(before) || onNewLine || (this.dialect === "oracle" && before.kind === "operator" && before.value === "/"))
       && (separates(after) || text.slice(end, after.start).includes("\n"));
   }
 

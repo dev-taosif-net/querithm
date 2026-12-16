@@ -48,6 +48,9 @@ export class FakeEditor {
   model: FakeModel | null = null;
   position: Pos | null = { lineNumber: 1, column: 1 };
   selection: FakeRange | null = null;
+  /** How many cursors the editor has. */
+  selections = 1;
+  getSelections() { return this.selection || this.selections > 1 ? Array.from({ length: this.selections }, () => this.selection) : null; }
   focus = false;
   disposed = false;
   edits: Array<{ source: string; edits: Array<{ range: unknown; text: string }> }> = [];

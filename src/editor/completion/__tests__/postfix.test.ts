@@ -109,6 +109,15 @@ describe.each(DIALECTS)("%s", (d) => {
 });
 
 describe("postfix", () => {
+  it("SQL Server: a table's name on a new line after a finished statement, which needs no `;`", () => {
+    for (const before of ["SELECT 1\n", "SELECT * FROM orders\n", "SELECT * FROM orders o WHERE id = 1\n\n", "EXEC dbo.p 'x'\n", "SELECT COUNT(*) FROM orders WHERE id IN (1)\n", "SET @x = @y\n", "SELECT 1 AS [a]\n", "BEGIN\n"])
+      expect(words("tsql", `${before}dbo.orders.sel|`).get("select"), before).toBe(`${before}SELECT *\nFROM dbo.orders;`);
+    // Not certain: the statement goes on, or the name is on its line.
+    for (const before of ["SELECT * FROM orders JOIN\n", "SELECT * FROM\n", "SELECT id,\n", "SELECT id +\n", "MERGE orders USING\n", "SELECT * FROM orders o CROSS APPLY\n", "SELECT 1 ", "SET NOCOUNT ON\n", "SELECT *\n"])
+      expect(offered("tsql", `${before}dbo.orders.sel|`), before).not.toContain("select");
+    for (const d of DIALECTS) if (d !== "tsql") expect(offered(d, "SELECT 1\norders.sel|"), d).toEqual([]);
+  });
+
   it("SQL Server and MySQL variables", () => {
     expect(words("tsql", "DECLARE @x int = 1; IF @x.isn|").get("isnull")).toBe("DECLARE @x int = 1; IF @x IS NULL");
     expect(offered("tsql", "DECLARE @x int = 1; SELECT @x.|")).toEqual(VALUE);

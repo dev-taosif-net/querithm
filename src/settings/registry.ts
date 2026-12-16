@@ -224,7 +224,7 @@ export const settingDefs: SettingDef[] = [
   },
   {
     id: "postfixCompletion", keys: ["postfixCompletion"], page: "editor", group: "IntelliSense", label: "Postfix completion",
-    description: "After a column, a variable or a call, type a dot and a word to wrap it: Total.sum gives SUM(Total), Status.isnull gives Status IS NULL. After a table's name on a line of its own: dbo.Orders.select.",
+    description: "After a column, a variable or a call, type a dot and a word to wrap it: Total.sum gives SUM(Total), Status.isnull gives Status IS NULL. After a table's name that starts a statement: dbo.Orders.select.",
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "completion", "postfix", "wrap", "dot", "template"],
   },
   {

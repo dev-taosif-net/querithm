@@ -312,13 +312,13 @@ describe("snippet actions", () => {
   });
 
   /** An editor with `text`, the part between the two `¦` selected, as far as the actions read it. */
-  function selecting(marked: string, o: { readOnly?: boolean } = {}) {
+  function selecting(marked: string, o: { readOnly?: boolean; count?: number } = {}) {
     const a = marked.indexOf("¦"), b = marked.indexOf("¦", a + 1) - 1, text = marked.replaceAll("¦", "");
     const insert = vi.fn(), setSelection = vi.fn();
     const offsetOf = (p: { offset: number }) => p.offset;
     const model = { getValue: () => text, getOffsetAt: offsetOf, getPositionAt: (offset: number) => ({ offset, lineNumber: 1, column: offset + 1 }), getLanguageId: () => "pgsql", normalizeIndentation: (s: string) => s, isDisposed: () => false };
     const sel = { isEmpty: () => a === b, getStartPosition: () => ({ offset: a }), getEndPosition: () => ({ offset: b }) };
-    h.editor = { getModel: () => model, getSelection: () => sel, setSelection, getContribution: () => ({ insert }), getRawOptions: () => ({ readOnly: o.readOnly }), focus: vi.fn() };
+    h.editor = { getModel: () => model, getSelection: () => sel, getSelections: () => Array.from({ length: o.count ?? 1 }, () => sel), setSelection, getContribution: () => ({ insert }), getRawOptions: () => ({ readOnly: o.readOnly }), focus: vi.fn() };
     return { insert, setSelection };
   }
   const wrap = sn({ id: "w", prefix: "w", title: "Wrap", body: "COALESCE($SELECTEDTEXT$, ${1:0})" });
@@ -330,7 +330,7 @@ describe("snippet actions", () => {
     expect(insert).toHaveBeenCalledWith("COALESCE('\\$1', ${1:0})", { adjustWhitespace: false });
     const none = selecting("SELECT ¦¦ FROM t");
     insertSnippet(wrap);
-    expect(none.insert).toHaveBeenCalledWith("COALESCE(${2}, ${1:0})");
+    expect(none.insert).toHaveBeenCalledWith("COALESCE($0, ${1:0})");
   });
 
   it("Surround with lists the dialect's snippets that take a selection, and a block comment", async () => {
@@ -361,6 +361,16 @@ describe("snippet actions", () => {
     await surroundWith();
     expect(said()).toContain("sidecar down");
     expect(useUi.getState().palette?.choices).toHaveLength(1);
+  });
+
+  it("several selections: says it takes one, and leaves the text alone", async () => {
+    const { insert } = selecting("¦a¦", { count: 2 });
+    await surroundWith();
+    expect(useUi.getState().toasts.at(-1)?.text).toContain("one selection");
+    expect(useUi.getState().palette).toBeNull();
+    insertSnippet(wrap); // Insert snippet would have replaced every selection, or wrapped the first only
+    expect(insert).not.toHaveBeenCalled();
+    selecting("¦a¦", { count: 2 });
   });
 
   it("with every tab closed, activeDialect follows the last tab's engine unless disconnected", () => {

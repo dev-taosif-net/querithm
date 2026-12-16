@@ -126,7 +126,14 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
   const from = d === "oracle" ? " FROM DUAL" : "";
   const cteColumns = (name: string) => [upper(d, "id"), upper(d, `c_${name.toLowerCase()}`)];
 
+  /** A table or CTE of a level written before this one, perhaps in another of its spellings: the same name for one thing. */
+  const again: Source[] = [];
   const source = (): Source => {
+    if (again.length && chance(0.4)) {
+      const s = pick(again);
+      if (s.cte || s.aliased) return { ...s };
+      return { ...s, text: chance(0.5) ? s.text : pick(fullNames(d, s.table!)) };
+    }
     if (ctes.length && chance(0.3)) {
       const name = pick(ctes), alias = chance(0.2) ? upper(d, pick([...NAMES, "x"])) : undefined;
       return { exposed: alias ?? name, aliased: !!alias, cte: true, columns: cteColumns(name), type: "CTE", text: alias ? `${name} ${alias}` : name };
@@ -151,7 +158,7 @@ export function nestedCase(engine: NestedEngine, seed: number): NestedCase {
   };
 
   const depth = pick([1, 2, 2, 2, 3, 3]);
-  const levels = Array.from({ length: depth }, list); // outermost first
+  const levels = Array.from({ length: depth }, () => { const l = list(); again.push(...l); return l; }); // outermost first
   const inSelect = chance(0.5);
   // A level may hold the next one as a derived table of its own FROM, which does not see its siblings (DuckDB's does).
   const derived = levels.map((_, i) => i < depth - 1 && chance(0.2));

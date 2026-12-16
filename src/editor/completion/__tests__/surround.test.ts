@@ -65,10 +65,17 @@ describe("surround", () => {
 });
 
 describe("withoutSelection", () => {
-  it("leaves an empty tab stop after the snippet's own", () => {
-    expect(withoutSelection(TRY)).toBe(TRY.replace("$SELECTEDTEXT$", "${1}"));
-    expect(withoutSelection(CASE)).toBe("CASE WHEN ${1:c} THEN ${3} ELSE ${2:NULL} END");
-    expect(withoutSelection("${12:a} $SELECTEDTEXT$ $2 $SELECTEDTEXT$")).toBe("${12:a} ${13} $2 ${13}");
+  it("leaves the place the cursor ends at, so Tab in the block is the editor's own", () => {
+    expect(withoutSelection(TRY)).toBe(TRY.replace("$SELECTEDTEXT$", "$0"));
+    expect(withoutSelection(CASE)).toBe("CASE WHEN ${1:c} THEN $0 ELSE ${2:NULL} END");
+    // A snippet with a last stop of its own keeps it: the place is a stop before it.
+    expect(withoutSelection("a ${1:b} $SELECTEDTEXT$ $0")).toBe("a ${1:b} ${2} $0");
+    expect(withoutSelection("$SELECTEDTEXT$ ${0:x}")).toBe("${1} ${0:x}");
+    expect(withoutSelection("\\$0 $SELECTEDTEXT$")).toBe("\\$0 $0");
+  });
+
+  it("every place is the same stop, after the snippet's own", () => {
+    expect(withoutSelection("${12:a} $SELECTEDTEXT$ $2 $SELECTEDTEXT$ $0")).toBe("${12:a} ${13} $2 ${13} $0");
     expect(withoutSelection("SELECT \\$5, $1")).toBe("SELECT \\$5, $1");
   });
 });

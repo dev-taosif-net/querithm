@@ -33,19 +33,25 @@ function partsOf(body: string): string[] {
 
 export const takesSelection = (body: string): boolean => partsOf(body).length > 1;
 
-/** The body with an empty tab stop where a selection would go: after its own stops, every marker the same one. */
+/**
+ * The body where nothing is selected: the cursor ends at the marker (`$0`), so Tab in the block it is in is the editor's
+ * own. A body with a `$0` of its own keeps it, and the marker is an empty tab stop after its others. Every marker is the
+ * same stop.
+ */
 export function withoutSelection(body: string): string {
   const parts = partsOf(body);
   if (parts.length === 1) return body;
-  let last = 0;
+  let last = 0, ends = false;
   for (let i = 0; i < body.length; i++) {
     if (body[i] === "\\") { i++; continue; }
     if (body[i] !== "$") continue;
-    let j = body[i + 1] === "{" ? i + 2 : i + 1, n = 0;
+    const from = body[i + 1] === "{" ? i + 2 : i + 1;
+    let j = from, n = 0;
     for (; body[j] >= "0" && body[j] <= "9"; j++) n = n * 10 + Number(body[j]);
+    if (j > from && n === 0) ends = true;
     last = Math.max(last, n);
   }
-  return parts.join(`\${${last + 1}}`);
+  return parts.join(ends ? `\${${last + 1}}` : "$0");
 }
 
 /** A replacement of the text from `start` to `end` by a snippet whose indentation is already right. */

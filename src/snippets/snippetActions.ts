@@ -43,6 +43,7 @@ function insertInto(editor: Editor, s: Snippet) {
   const takes = !!ctrl && takesSelection(s.body);
   const sel = !ctrl || takes ? editor.getSelection() : null;
   const model = takes ? editor.getModel() : null;
+  if (takes && sel && !sel.isEmpty() && several(editor)) return;
   const around = model && sel && !sel.isEmpty()
     ? surround(model.getValue(), model.getOffsetAt(sel.getStartPosition()), model.getOffsetAt(sel.getEndPosition()), s.body, dialectForLanguage(model.getLanguageId()), (ws) => model.normalizeIndentation(ws))
     : undefined;
@@ -55,6 +56,13 @@ function insertInto(editor: Editor, s: Snippet) {
   editor.focus();
 }
 
+/** A snippet goes around one selection: several are refused with the reason, none of them changed. */
+function several(editor: Editor): boolean {
+  if ((editor.getSelections()?.length ?? 1) < 2) return false;
+  toast("info", "Surround With takes one selection. Select one piece of SQL and try again.");
+  return true;
+}
+
 /** "Surround with…" (Ctrl+K Ctrl+S): the list of what the focused editor's selection can be put in. */
 export async function surroundWith(editor?: Editor) {
   const id = useTabs.getState().activeId;
@@ -63,6 +71,7 @@ export async function surroundWith(editor?: Editor) {
   if (!ed?.getModel()) return void toast("info", "Open a query tab and select the SQL to surround.");
   if (ed.getRawOptions().readOnly) return void toast("info", "This text is read-only.");
   if (!sel || sel.isEmpty()) return void toast("info", "Select the SQL to surround first.");
+  if (several(ed)) return;
   await useSnippets.getState().load(); // never throws; its failure is said below
   const { snippets, error } = useSnippets.getState();
   if (error) toast("error", `The snippet library could not be read: ${error}`);

@@ -1203,7 +1203,7 @@ describe("snippet completion (Phase A3)", () => {
     useSnippets.setState({ loaded: true, snippets: [...lib, { ...around, id: "w", title: "IF", prefix: "selif", builtIn: true }, { ...around, id: "m", title: "Mine", prefix: "selmine", builtIn: false }] as never[] });
     const more = completion("tsql").provideCompletionItems(ms, pos(ms, 3));
     expect(snippetLabels(more)).toEqual(["selany", "selmine", "selt"]);
-    expect(more.suggestions.find((s: any) => s.label.label === "selmine").insertText).toBe("IF ${1:x} ${2}");
+    expect(more.suggestions.find((s: any) => s.label.label === "selmine").insertText).toBe("IF ${1:x} $0");
     useSnippets.setState({ loaded: true, snippets: lib });
     const pg = doc("pg", "sel");
     expect(snippetLabels(completion("pgsql").provideCompletionItems(pg, pos(pg, 3)))).toEqual(["selany", "sell"]);
@@ -1281,6 +1281,28 @@ describe("postfix completion (completion Phase 2 slice 6)", () => {
     useSettings.setState({ postfixCompletion: false });
     expect(sum(ask(m))).toBeUndefined();
     useSettings.setState({ postfixCompletion: true });
+  });
+
+  it("several cursors: no postfix words, since the operand before the first is not the others'", () => {
+    useSettings.setState({ tier2: false });
+    const m = doc("tsql", text, "postfix4");
+    const editor = open(m);
+    editor.selections = 2;
+    expect(sum(ask(m))).toBeUndefined();
+    editor.selections = 1;
+    expect(sum(ask(m))).toBeDefined();
+  });
+
+  it("a request the sidecar fails does not keep them away, and is not repeated by itself", async () => {
+    const m = doc("tsql", text, "postfix5");
+    const editor = open(m);
+    rpc.mockRejectedValue(new Error("sidecar restarting"));
+    expect(sum(ask(m))).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(130);
+    expect(editor.triggered).toEqual(["tier2:editor.action.triggerSuggest"]);
+    expect(sum(ask(m))).toBeDefined();
+    await vi.advanceTimersByTimeAsync(500); // asked again for the word, failed again: the open list is left alone
+    expect(editor.triggered).toHaveLength(1);
   });
 
   it("a call over two lines keeps its own indentation", () => {

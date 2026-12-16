@@ -451,7 +451,11 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 {
                     level++;
                     foreach (var f in found)
-                        if (!enclosingDerived.Contains(f.Exposed)) { f.Level = level; sc.Outer.Add(f); }
+                    {
+                        if (enclosingDerived.Contains(f.Exposed)) continue;
+                        f.Level = level;
+                        if (!Resolver.Repeats(f, sc.Inner.Concat(sc.Outer), Schema.Database)) sc.Outer.Add(f);
+                    }
                 }
             }
             if (node is CommonTableExpression && !first) break;
