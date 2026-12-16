@@ -205,7 +205,7 @@ sealed class Resolver(Env env)
             {
                 var so = n.SchemaObject;
                 var name = so.BaseIdentifier?.Value ?? "";
-                return Named(so.DatabaseIdentifier?.Value, so.SchemaIdentifier?.Value, name, alias, ctes);
+                return Named(so.DatabaseIdentifier?.Value, so.SchemaIdentifier?.Value, name, alias, ctes, so.ServerIdentifier?.Value);
             }
             case VariableTableReference v:
             {
@@ -224,7 +224,7 @@ sealed class Resolver(Env env)
             case SchemaObjectFunctionTableReference f:
             {
                 var so = f.SchemaObject;
-                var obj = env.Schema.Find(so.DatabaseIdentifier?.Value, so.SchemaIdentifier?.Value, so.BaseIdentifier.Value, o => o.Kind is ObjectKind.Tvf or ObjectKind.Func);
+                var obj = so.ServerIdentifier != null ? null : env.Schema.Find(so.DatabaseIdentifier?.Value, so.SchemaIdentifier?.Value, so.BaseIdentifier.Value, o => o.Kind is ObjectKind.Tvf or ObjectKind.Func);
                 var display = obj != null ? $"{obj.Schema}.{obj.Name}()" : so.BaseIdentifier.Value + "()";
                 return new Source(alias ?? so.BaseIdentifier.Value, SourceKind.Tvf, display, () => Rename(SnapCols(obj), f.Columns)) { HasAlias = alias != null };
             }
@@ -253,9 +253,15 @@ sealed class Resolver(Env env)
         }
     }
 
+    /// <summary>A rowset by the parts of its name as written (at most server.db.schema.name; a part left out is empty).</summary>
+    public Source Named(IReadOnlyList<string> parts, string? alias, CteScope ctes) =>
+        Named(parts.Count >= 3 ? parts[^3] : null, parts.Count >= 2 ? parts[^2] : null, parts[^1], alias, ctes, parts.Count >= 4 ? parts[^4] : null);
+
     /// <summary>A named rowset: CTE, temp table, trigger pseudo-table, then the snapshot (dbo first, then any schema).</summary>
-    public Source Named(string? db, string? schema, string name, string? alias, CteScope ctes)
+    /// <param name="server">A linked server: its table's columns are unknown, whatever this server has under the rest of the name.</param>
+    public Source Named(string? db, string? schema, string name, string? alias, CteScope ctes, string? server = null)
     {
+        if (server != null) return new Source(alias ?? name, SourceKind.Unknown, string.Join('.', server, db, schema, name), () => []) { HasAlias = alias != null };
         if (schema is { Length: 0 }) schema = null; // Db..t: the login's default schema there
         var exposed = alias ?? name;
         var hasAlias = alias != null;
@@ -278,7 +284,7 @@ sealed class Resolver(Env env)
             }
             if (env.Module?.TriggerTarget is { } target && (name.Equals("inserted", StringComparison.OrdinalIgnoreCase) || name.Equals("deleted", StringComparison.OrdinalIgnoreCase)))
             {
-                var t = Named(target.DatabaseIdentifier?.Value, target.SchemaIdentifier?.Value, target.BaseIdentifier.Value, null, CteScope.Empty);
+                var t = Named(target.DatabaseIdentifier?.Value, target.SchemaIdentifier?.Value, target.BaseIdentifier.Value, null, CteScope.Empty, target.ServerIdentifier?.Value);
                 return new Source(exposed, SourceKind.Pseudo, name.ToLowerInvariant() + " (" + t.Display + ")", () => t.Columns) { HasAlias = hasAlias };
             }
         }
@@ -389,7 +395,6 @@ sealed class Resolver(Env env)
     /// </summary>
     public static Source? FindSource(IReadOnlyList<Source> sources, IReadOnlyList<string> qualifier, string? currentDatabase)
     {
-        bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         Source? unknown = null;
         foreach (var s in sources)
         {
@@ -402,15 +407,35 @@ sealed class Resolver(Env env)
         return unknown;
     }
 
+    static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Both are unaliased snapshot tables, of different schemas or databases.</summary>
+    static bool OtherTable(Source a, Source b, string? currentDatabase)
+    {
+        string? Database(Source s) => s.Parts!.Length > 2 ? s.Parts[^3] : currentDatabase;
+        return !a.HasAlias && !b.HasAlias && a.Parts != null && b.Parts != null && !(Same(a.Parts[^2], b.Parts[^2]) && Same(Database(a), Database(b)));
+    }
+
+    /// <summary>
+    /// Whether <paramref name="source"/> can be referred to beside <paramref name="sources"/>: no other one has its name, or
+    /// each that has it is another table, so its full name still means it (<see cref="Reference"/>).
+    /// </summary>
+    public static bool CanBeNamed(Source source, IEnumerable<Source> sources, string? currentDatabase) =>
+        sources.All(s => !Same(s.Exposed, source.Exposed) || OtherTable(s, source, currentDatabase));
+
     /// <summary>
     /// What a source's columns are qualified with: its exposed name, or its full name where another unaliased table shares it
     /// (<c>FROM dbo.Orders, Archive.dbo.Orders</c>), so the columns of the two never mix.
     /// </summary>
-    public static string[] Reference(Source source, IReadOnlyList<Source> sources, string? currentDatabase)
+    /// <param name="sources">
+    /// The sources the short name could mean: those of the source's own query level and of the ones further in, which hide it.
+    /// The same table there is one name for one table and stays short.
+    /// </param>
+    public static string[] Reference(Source source, IEnumerable<Source> sources, string? currentDatabase)
     {
         if (source.HasAlias || source.Parts is not { } parts) return [source.Exposed];
-        var twins = sources.Where(s => !s.HasAlias && s.Parts != null && string.Equals(s.Exposed, source.Exposed, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (twins.Count < 2) return [source.Exposed];
+        var twins = sources.Where(s => Same(s.Exposed, source.Exposed) && OtherTable(s, source, currentDatabase)).ToList();
+        if (twins.Count == 0) return [source.Exposed];
         return parts.Length == 2 && currentDatabase != null && twins.Any(s => s.Parts!.Length > 2) ? [currentDatabase, .. parts] : parts;
     }
 

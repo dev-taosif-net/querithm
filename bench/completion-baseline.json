@@ -95,7 +95,7 @@
         "oracle": 64.64,
         "sqlite": 67.83,
         "duckdb": 66.95,
-        "clickhouse": 71.86,
+        "clickhouse": 71.82,
         "cockroachdb": 69.41,
         "tidb": 65.34
       }
@@ -115,7 +115,7 @@
       }
     },
     "43tab": {
-      "value": 2653,
+      "value": 2652,
       "parts": {
         "mssql": 288,
         "pg": 336,
@@ -123,7 +123,7 @@
         "oracle": 278,
         "sqlite": 251,
         "duckdb": 338,
-        "clickhouse": 324,
+        "clickhouse": 323,
         "cockroachdb": 246,
         "tidb": 271
       }

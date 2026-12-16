@@ -2507,6 +2507,20 @@ describe("completion provider: code audit 2026-11-26", () => {
       expect(rows(list(onShop(none).m, none))).toEqual([]);
     });
 
+    it("more than two databases are one row, and one that does not fit says so (review of C6)", () => {
+      const names = ["a", "b", "c", "d"];
+      const text = `select * from ${names.map((n, i) => `${n}.orders t${i}`).join(", ")} where `;
+      const { m } = onShop(text);
+      const e = useSnapshots.getState().entries;
+      const shopKey = snapKey("my", "shop");
+      e[shopKey].index!.databases.push(...names);
+      useSnapshots.setState({ entries: { ...e, [snapKey("my", "a")]: { key: snapKey("my", "a"), profileId: "my", database: "a", version: 1, status: "loading" }, [snapKey("my", "b")]: { key: snapKey("my", "b"), profileId: "my", database: "b", version: 1, status: "error", error: "no", failedAt: Date.now(), retries: 8 } } as never });
+      const [row, ...more] = rows(list(m, text));
+      expect(more).toEqual([]);
+      expect(labelOf(row)).toBe("Columns of 4 databases are not here yet");
+      expect(row).toMatchObject({ insertText: "", detail: "a, b, c, d · 1 could not be read" });
+    });
+
     it("its tables after its name", () => {
       const text = "select * from crm.";
       expect(labelOf(rows(list(onShop(text, { status: "loading" }).m, text))[0])).toBe("Tables of crm load after its schema is read");

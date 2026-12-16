@@ -44,7 +44,10 @@ export interface TableInScope {
   starExtra?: StarExtra[];
   /** How deeply nested the query level that names it is (0: the statement's own); an inner name hides an outer one. */
   depth?: number;
-  /** Oracle `name@link`: an object of another database, whose columns are unknown; never resolved locally. */
+  /**
+   * Oracle `name@link`, T-SQL `server.db.schema.name`: an object of another server, whose columns are unknown; never
+   * resolved here.
+   */
   remote?: boolean;
 }
 
@@ -70,7 +73,7 @@ export interface CursorContext {
   execTarget?: string;
   /** Parameter names already written in the EXEC argument list. */
   execArgsUsed?: string[];
-  /** INSERT INTO target for insertColumns/values; `remote`: Oracle `emp@remote` (its columns are unknown). */
+  /** INSERT INTO target for insertColumns/values; `remote`: Oracle `emp@remote`, a T-SQL linked server's table (its columns are unknown). */
   insertTarget?: { name: string; schema?: string; database?: string; quoted?: boolean; schemaQuoted?: boolean; databaseQuoted?: boolean; remote?: boolean };
   /** Cursor is inside a string or comment: offer nothing. */
   inStringOrComment: boolean;

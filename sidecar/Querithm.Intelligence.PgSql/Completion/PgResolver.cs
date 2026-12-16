@@ -199,9 +199,11 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
     }
 
     /// <summary>
-    /// The full names of the unaliased relations among <paramref name="visible"/> that share their name with another one
-    /// (<c>FROM orders, crm.orders</c>): <c>orders.id</c> is ambiguous there, so their columns are written
-    /// <c>shop.orders.id</c> and <c>crm.orders.id</c> and never mix (each engine takes them; tier 1: sharedNames).
+    /// The full names of the unaliased relations among <paramref name="visible"/> whose short name does not mean them:
+    /// another relation of the name stands at their FROM level (<c>FROM orders, crm.orders</c>: <c>orders.id</c> is
+    /// ambiguous) or at one further in, which hides it. Their columns are written <c>shop.orders.id</c> and
+    /// <c>crm.orders.id</c> and never mix (each engine takes them; tier 1: sharedNames). The same relation in a subquery and
+    /// around it is one name for one table: it stays short.
     /// </summary>
     public Dictionary<Source, string[]> SharedNames(List<Source> visible)
     {
@@ -212,8 +214,10 @@ sealed class PgResolver(PgSchema? schema, PgDocument doc, int cursor, Cancellati
             var found = group.Select(s => (Source: s, At: Locate(s.Database, s.Schema, s.Name))).ToList();
             if (found.Count < 2) continue;
             var apart = found.Any(f => f.At is { } a && !ReferenceEquals(a.In, schema));
+            static string Written(Source s) => s.Database + "." + s.Schema;
             foreach (var (s, at) in found)
-                if (at is { } a)
+                if (at is { } a && found.Any(f => !ReferenceEquals(f.Source, s) && f.Source.ScopeStart >= s.ScopeStart && f.Source.ScopeEnd <= s.ScopeEnd
+                        && (f.At is { } b ? !ReferenceEquals(a.Object, b.Object) : Written(f.Source) != Written(s))))
                     result[s] = [.. apart && a.Object.Schema != a.In.Snapshot.Database ? new[] { a.In.Snapshot.Database } : [], a.Object.Schema, a.Object.Name];
         }
         return result;

@@ -208,9 +208,10 @@ export function objectPath(idx: SchemaIndex | null, at: SchemaIndex, o: SnapObje
 }
 
 /**
- * The full names, in parts, of the unaliased tables that share their name with another one in scope (`orders, crm.orders`):
- * `orders.id` is ambiguous there, so columns are written `shop.orders.id` and `crm.orders.id` and never mix (each engine
- * takes them; measured on MySQL, MariaDB and CockroachDB).
+ * The full names, in parts, of the unaliased tables whose short name does not mean them: another table of the name stands
+ * at their query level (`orders, crm.orders`: `orders.id` is ambiguous) or at one further in, which hides it. Their
+ * columns are written `shop.orders.id` and `crm.orders.id` and never mix (each engine takes them; measured on MySQL,
+ * MariaDB and CockroachDB). The same table in a subquery and around it is one name for one table: it stays short.
  */
 export function sharedNames(idx: SchemaIndex | null, tables: TableInScope[], hitOf: (t: TableInScope) => TableHit | undefined): Map<TableInScope, string[]> {
   const out = new Map<TableInScope, string[]>();
@@ -226,9 +227,12 @@ export function sharedNames(idx: SchemaIndex | null, tables: TableInScope[], hit
     if (list.length < 2) continue;
     const hits = list.map(hitOf);
     const apart = hits.some((h) => h && h.idx !== idx);
+    // Not known (a database not read yet): another table unless it is written the same.
+    const written = (t: TableInScope) => `${t.database ?? ""}.${t.schema ?? ""}`;
+    const differs = (i: number, j: number) => (hits[i] && hits[j] ? hits[i].obj !== hits[j].obj : written(list[i]) !== written(list[j]));
     list.forEach((t, i) => {
       const h = hits[i];
-      if (h) out.set(t, [...(apart && h.obj.schema !== h.idx.database ? [h.idx.database] : []), h.obj.schema, h.obj.name]);
+      if (h && list.some((u, j) => j !== i && (u.depth ?? 0) >= (t.depth ?? 0) && differs(i, j))) out.set(t, [...(apart && h.obj.schema !== h.idx.database ? [h.idx.database] : []), h.obj.schema, h.obj.name]);
     });
   }
   return out;

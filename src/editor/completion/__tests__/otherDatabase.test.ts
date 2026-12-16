@@ -165,3 +165,65 @@ describe("engines without cross-database names offer nothing wrong", () => {
     expect(asked).toEqual([]);
   });
 });
+
+// The review of C6 (2026-12-16): each case failed before its fix, but for those that say "still".
+describe("review fixes", () => {
+  const ENGINES: [Dialect, string][] = [["tsql", "crm.dbo."], ["mySql", "crm."], ["clickHouse", "crm."], ["cockroachDb", "crm."], ["pg", ""], ["oracle", ""], ["sqlite", ""], ["duckDb", ""]];
+  const lower = (xs: string[]) => xs.map((x) => x.toLowerCase());
+
+  it.each(ENGINES)("%s: the same table in a subquery and around it keeps its short names", (d, q) => {
+    for (const sql of ["SELECT * FROM orders WHERE id IN (SELECT | FROM orders)", "UPDATE orders SET total = (SELECT | FROM orders)", "SELECT * FROM invoices WHERE EXISTS (SELECT 1 FROM orders WHERE |)"]) {
+      const got = lower(columns(d, sql));
+      expect(got.filter((c) => c.split(".").length > 2), sql).toEqual([]);
+      expect(got.some((c) => c === "id" || c === "orders.id"), sql).toBe(true);
+    }
+    if (!q) return;
+    // Another database's table of the name around it: the inner one is meant by the short name, the outer one only by its full one.
+    const got = columns(d, `SELECT * FROM ${q}orders WHERE id IN (SELECT | FROM orders)`);
+    expect(got).toEqual([...(d === "tsql" ? ["crm.dbo.orders.id", "crm.dbo.orders.region"] : d === "cockroachDb" ? ["crm.public.orders.id", "crm.public.orders.region"] : ["crm.orders.id", "crm.orders.region"]), "orders.id", "orders.total"]);
+    // Side by side: still each by its full name.
+    expect(columns(d, `SELECT | FROM orders, ${q}orders`).every((c) => c.split(".").length > 2)).toBe(true);
+  });
+
+  it("SQL Server: a linked server's table is never this server's, and starts no read", () => {
+    const { idx, asked } = shop("tsql");
+    for (const t of ["LINK.crm.dbo.leads", "LINK.shop.dbo.orders", "LINK.crm..leads", "LINK...orders", "[LINK].[crm].[dbo].[leads]"]) {
+      for (const sql of [`SELECT a.| FROM ${t} a`, `SELECT * FROM ${t} a WHERE |`, `INSERT INTO ${t} (|`, `SELECT ${t}.|`, `SELECT ${t}.| FROM ${t}`, `CREATE INDEX ix ON ${t} (|`]) {
+        const r = run("tsql", sql, idx);
+        expect(r.items.filter((i) => i.kind === "column").map((i) => i.label), sql).toEqual([]);
+        expect(r.unread, sql).toBeUndefined();
+      }
+      expect(expandWildcardAtOffset(`SELECT * FROM ${t}`, 7, "tsql", idx), t).toBeNull();
+      const pick = at(`SELECT | FROM ${t}`), hint = at(`INSERT INTO ${t} VALUES (|`), hover = at(`SELECT * FROM ${t.slice(0, -2)}|${t.slice(-2)}`), col5 = at(`SELECT LINK.crm.dbo.leads.sco|re FROM orders`);
+      expect(columnChoices(pick.text, pick.offset, "tsql", idx), t).toBeNull();
+      expect(tier1SignatureHelp(hint.text, hint.offset, "tsql", idx), t).toBeNull();
+      expect(resolveObjectAt(hover.text, hover.offset, "tsql", idx), t).toBeNull();
+      expect(resolveObjectAt(col5.text, col5.offset, "tsql", idx)).toBeNull();
+    }
+    expect(asked).toEqual([]);
+    // Beside a table here: that one's columns.
+    expect(columns("tsql", "SELECT * FROM orders o JOIN LINK.crm.dbo.leads a ON |", idx)).toEqual(["o.id", "o.total"]);
+  });
+
+  it.each([["tsql", "crm.dbo."], ["mySql", "crm."], ["clickHouse", "crm."], ["cockroachDb", "crm."]] as const)("%s: `*` over a UNION reads its first branch alone", (d, q) => {
+    const { idx, asked } = shop(d);
+    const union = `SELECT * FROM orders UNION ALL SELECT * FROM ${q}leads UNION ALL SELECT * FROM ${q}orders`;
+    expect(columns(d, `SELECT d.| FROM (${union}) d`, idx)).toEqual(["id", "total"]);
+    expect(columns(d, `WITH d AS (${union}) SELECT d.| FROM d`, idx)).toEqual(["id", "total"]);
+    expect(asked).toEqual([]);
+  });
+
+  it("CockroachDB: * of `shop.orders` in the database shop is shop.public.orders", () => {
+    const { idx } = shop("cockroachDb");
+    expect(expandWildcardAtOffset("SELECT * FROM shop.orders", 7, "cockroachDb", idx)?.text).toBe("id, total");
+    expect(expandWildcardAtOffset("SELECT * FROM shop.public.orders", 7, "cockroachDb", idx)?.text).toBe("id, total");
+  });
+
+  it("* of one table expands beside two others that share a name", () => {
+    const { idx } = shop("mySql");
+    const sql = "SELECT i.* FROM orders, crm.orders, invoices i";
+    expect(expandWildcardAtOffset(sql, sql.indexOf("*"), "mySql", idx)?.text).toBe("i.inv_id, i.order_id");
+    const both = "SELECT orders.* FROM orders, crm.orders, invoices i";
+    expect(expandWildcardAtOffset(both, both.indexOf("*"), "mySql", idx)).toBeNull(); // still: either one
+  });
+});

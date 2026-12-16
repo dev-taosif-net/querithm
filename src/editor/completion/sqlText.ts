@@ -638,7 +638,9 @@ export function resolveObjectAt(text: string, offset: number, dialect: Dialect, 
       if (r) return r;
       return objectOf(named(c, b, a, ALL_KINDS));
     }
-    const [db, s, t, c] = parts.slice(-4);
+    // Five parts and more (T-SQL `server.db.schema.t.c`) name a linked server's, never this one's.
+    if (n > 4) return null;
+    const [db, s, t, c] = parts;
     return colOf(named(t, s, db), c);
   } catch {
     return null;

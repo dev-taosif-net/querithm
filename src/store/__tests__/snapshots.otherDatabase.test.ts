@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SchemaSnapshot } from "../../ipc/contract";
 import { useConnections } from "../connections";
 import { useProfiles } from "../profiles";
-import { checkFreshness, dropIdleDatabases, FRESHNESS_MS, MAX_OTHER_LOADS, MAX_RETRIES, OTHER_IDLE_MS, otherDatabase, otherDatabaseOf, otherDatabasesHeld, RETRY_MS, snapKey, useSnapshots } from "../snapshots";
+import { checkFreshness, dropIdleDatabases, FRESHNESS_MS, installSnapshotListeners, MAX_OTHER_DATABASES, MAX_OTHER_LOADS, MAX_RETRIES, OTHER_BUSY_MS, OTHER_IDLE_MS, otherDatabase, otherDatabaseOf, otherDatabasesHeld, otherDatabaseWaits, RETRY_MS, snapKey, useSnapshots } from "../snapshots";
 import { useTabs } from "../tabs";
 
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
@@ -127,6 +127,97 @@ describe("otherDatabase", () => {
     otherDatabase("my", "crm");
     checkFreshness(FRESHNESS_MS);
     expect(rpc).toHaveBeenCalledWith("meta.refresh", expect.objectContaining({ profileId: "my", database: "crm", full: false }));
+  });
+
+  // The review of C6 (2026-12-16): one UNION ALL over a hundred databases read and kept them all.
+  it("holds a bounded number: one statement over a hundred databases reads those that fit, once", async () => {
+    const all = Array.from({ length: 100 }, (_, i) => `db${i}`);
+    const statement = () => all.forEach((db) => otherDatabase("my", db));
+    for (let i = 0; i < 200; i++) { statement(); await vi.advanceTimersByTimeAsync(500); } // 100 s at one place
+    expect(otherDatabasesHeld()).toBe(MAX_OTHER_DATABASES);
+    expect(all.filter((db) => entry(db)).length).toBe(MAX_OTHER_DATABASES);
+    expect(rpc.mock.calls.filter(([m]) => m === "meta.snapshot")).toHaveLength(MAX_OTHER_DATABASES); // none twice: no loop
+    expect(otherDatabaseWaits("my", "db0")).toBeUndefined();
+    expect(otherDatabaseWaits("my", "db99")).toBe("full");
+    // Another statement, a little later: the least recently named one makes room.
+    await vi.advanceTimersByTimeAsync(OTHER_BUSY_MS + 1);
+    all.slice(1, MAX_OTHER_DATABASES).forEach((db) => otherDatabase("my", db));
+    expect(otherDatabaseWaits("my", "crm")).toBeUndefined();
+    otherDatabase("my", "crm");
+    expect(entry("crm")).toBeDefined();
+    expect(entry("db0")).toBeUndefined();
+    expect(entry("db1")).toBeDefined();
+    expect(otherDatabasesHeld()).toBe(MAX_OTHER_DATABASES);
+  });
+
+  it("a tab's database is never dropped to make room", async () => {
+    for (let i = 0; i < MAX_OTHER_DATABASES; i++) { otherDatabase("my", `db${i}`); await settle(); }
+    useTabs.setState({ tabs: { t: { id: "t", profileId: "my", database: "db0", sessionId: "s" } } } as never);
+    await vi.advanceTimersByTimeAsync(OTHER_BUSY_MS + 1);
+    otherDatabase("my", "crm");
+    expect(entry("crm")).toBeDefined();
+    expect(entry("db0")).toBeDefined();
+    expect(entry("db1")).toBeUndefined();
+  });
+
+  /** How many reads (loads, retries, refreshes) run at once, at most, while `go` runs; each ends 50 ms after it started. */
+  async function most(go: () => Promise<void>, end: (p: { database: string }, method: string) => void): Promise<number> {
+    let running = 0, max = 0;
+    rpc.mockReset();
+    rpc.mockImplementation((method: string, p: { database: string }) => {
+      max = Math.max(max, ++running);
+      return new Promise((resolve, reject) => setTimeout(() => {
+        running--;
+        try { end(p, method); resolve(method === "meta.snapshot" ? snapshot(p.database) : { jobId: "j" }); } catch (e) { reject(e); }
+      }, 50));
+    });
+    await go();
+    return max;
+  }
+
+  it("retries two at a time, however many failed", async () => {
+    const dbs = Array.from({ length: MAX_OTHER_DATABASES }, (_, i) => `db${i}`);
+    rpc.mockRejectedValue(new Error("down"));
+    for (const db of dbs) { otherDatabase("my", db); await settle(); }
+    expect(dbs.every((db) => entry(db)?.status === "error")).toBe(true);
+    await vi.advanceTimersByTimeAsync(RETRY_MS);
+    const max = await most(async () => {
+      for (let i = 0; i < 40; i++) { dbs.forEach((db) => otherDatabase("my", db)); await vi.advanceTimersByTimeAsync(25); }
+    }, () => {});
+    expect(max).toBe(MAX_OTHER_LOADS);
+    expect(dbs.every((db) => entry(db)?.status === "fresh")).toBe(true);
+  });
+
+  it("the freshness round refreshes them two at a time, a tab's own database at once", async () => {
+    const dbs = Array.from({ length: MAX_OTHER_DATABASES }, (_, i) => `db${i}`);
+    for (const db of dbs) { otherDatabase("my", db); await settle(); }
+    useTabs.setState({ tabs: { t: { id: "t", profileId: "my", database: "shop" } } } as never);
+    await useSnapshots.getState().load("my", "shop");
+    await vi.advanceTimersByTimeAsync(FRESHNESS_MS);
+    dbs.forEach((db) => otherDatabase("my", db));
+    const put = (database: string, o: object) => useSnapshots.setState((s) => ({ entries: { ...s.entries, [snapKey("my", database)]: { ...s.entries[snapKey("my", database)], ...o } } }));
+    const max = await most(async () => {
+      checkFreshness(FRESHNESS_MS);
+      expect(rpc.mock.calls.map(([, p]) => p.database)).toEqual(["shop", "db0", "db1"]);
+      await vi.advanceTimersByTimeAsync(2000);
+    }, (p) => setTimeout(() => put(p.database, { status: "fresh" }), 0)); // meta.updated says it is done
+    expect(max).toBe(MAX_OTHER_LOADS + 1);
+    expect(rpc.mock.calls.filter(([m]) => m === "meta.refresh")).toHaveLength(dbs.length + 1);
+  });
+
+  it("a server that answers again gets the databases asked for whose retries ran out", async () => {
+    const off = installSnapshotListeners();
+    rpc.mockRejectedValue(new Error("down"));
+    otherDatabase("my", "crm");
+    for (let i = 0; i < 600; i++) { await vi.advanceTimersByTimeAsync(1000); otherDatabase("my", "crm"); }
+    expect(asks("crm")).toBe(1 + MAX_RETRIES);
+    connect("error");
+    rpc.mockImplementation((_m: string, p: { database: string }) => Promise.resolve(snapshot(p.database)));
+    connect();
+    otherDatabase("my", "crm");
+    await settle();
+    expect(entry("crm")).toMatchObject({ status: "fresh" });
+    off();
   });
 
   it("goes with its connection", async () => {

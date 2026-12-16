@@ -1413,7 +1413,8 @@ class Analyzer {
         partAt.push(x);
         last = x;
         x++;
-        if (isPunct(T[x], ".") && x <= this.b) { x++; if (isPunct(T[x], ".")) { parts.push(""); quoted.push(false); x++; } continue; }
+        // `db..t`, and `server...t` (T-SQL): each part left out is an empty name.
+        if (isPunct(T[x], ".") && x <= this.b) { x++; while (isPunct(T[x], ".") && parts.length < 3) { parts.push(""); quoted.push(false); x++; } continue; }
         break;
       }
       return undefined; // not a name, or the chain ends with '.'
@@ -1461,7 +1462,8 @@ class Analyzer {
     if (parts.length >= 3 && quoted[parts.length - 3]) ref.databaseQuoted = true;
     ref.partAt = partAt;
     if (call) ref.call = true;
-    if (remote) ref.remote = true;
+    // T-SQL `server.db.schema.t`: a linked server's table, never this server's db.schema.t (no other engine has four parts).
+    if (remote || parts.length >= 4) ref.remote = true;
     this.tagScope(ref);
     this.refs.push(ref);
     this.named.push(ref);
@@ -1693,7 +1695,8 @@ class Analyzer {
       // `SELECT *` in a derived table or CTE body: its columns are those of the tables that query reads.
       const star = r.starOpen ?? (r.isCte && !r.columns ? this.cteStar.get(this.nameKey(r.name, r.quoted)) : undefined);
       if (star !== undefined) {
-        const sources = this.refs.filter((x) => x.scopeOpen === star && x !== r).map((x) => {
+        // The first branch of a UNION names the columns; the tables of the others are not read for them.
+        const sources = this.refs.filter((x) => x.scopeOpen === star && !x.scopeBranch && x !== r).map((x) => {
           const s: TableInScope = { name: x.name, isCte: x.isCte, isDerived: x.isDerived };
           if (x.schema !== undefined) s.schema = x.schema;
           if (x.database !== undefined) s.database = x.database;

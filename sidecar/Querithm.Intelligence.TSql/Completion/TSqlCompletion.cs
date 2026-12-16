@@ -206,9 +206,12 @@ public static class TSqlCompletion
     {
         if (j > last || j >= doc.Toks.Count || !doc.Toks[j].IsName()) return -1;
         while (j + 2 <= last && doc.IsP(j + 1, '.'))
-            if (doc.Toks[j + 2].IsName()) j += 2;
-            else if (j + 3 <= last && doc.IsP(j + 2, '.') && doc.Toks[j + 3].IsName()) j += 3; // Db..t
-            else break;
+        {
+            var k = j + 2;
+            while (k < last && k < j + 4 && doc.IsP(k, '.')) k++; // Db..t, Server...t
+            if (!doc.Toks[k].IsName()) break;
+            j = k;
+        }
         return j;
     }
 
@@ -216,9 +219,12 @@ public static class TSqlCompletion
     internal static int NameStart(DocModel doc, int k, int first)
     {
         while (k - 2 >= first && doc.IsP(k - 1, '.'))
-            if (doc.Toks[k - 2].IsName()) k -= 2;
-            else if (k - 3 >= first && doc.IsP(k - 2, '.') && doc.Toks[k - 3].IsName()) k -= 3; // Db..t
-            else break;
+        {
+            var j = k - 2;
+            while (j > first && j > k - 4 && doc.IsP(j, '.')) j--; // Db..t, Server...t
+            if (!doc.Toks[j].IsName()) break;
+            k = j;
+        }
         return k;
     }
 
@@ -247,7 +253,7 @@ public static class TSqlCompletion
                 && (schema == null || m.Schema == null || string.Equals(m.Schema, schema, StringComparison.OrdinalIgnoreCase)))
             { docMod = m; break; }
         }
-        var obj = scope.Find(db, schema, name, o => o.Kind == ObjectKind.Proc);
+        var obj = parts.Count >= 4 ? null : scope.Find(db, schema, name, o => o.Kind == ObjectKind.Proc);
         if (obj != null)
         {
             var ps = (obj.Params ?? []).Where(x => x.Ordinal > 0 || !string.IsNullOrEmpty(x.Name)).OrderBy(x => x.Ordinal).Select(x =>
@@ -441,8 +447,9 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 if (first) { sc.Inner = found; sc.InOutput = inOutput; first = false; }
                 else if (skipLevel) skipLevel = false; // the FROM holding the derived table: its siblings stay hidden
                 else
-                    sc.Outer.AddRange(found.Where(f => Resolver.FindSource(sc.Inner, f.Exposed) == null && Resolver.FindSource(sc.Outer, f.Exposed) == null
-                        && !enclosingDerived.Contains(f.Exposed)));
+                    // Hidden by a source further in, unless it is another table, which its full name still reaches.
+                    foreach (var f in found)
+                        if (!enclosingDerived.Contains(f.Exposed) && Resolver.CanBeNamed(f, sc.Inner.Concat(sc.Outer), Schema.Database)) sc.Outer.Add(f);
             }
             if (node is CommonTableExpression && !first) break;
         }
@@ -459,7 +466,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         if (t is NamedTableReference nn)
         {
             var so = nn.SchemaObject;
-            return resolver.Named(so.DatabaseIdentifier?.Value, so.SchemaIdentifier?.Value, so.BaseIdentifier.Value, alias ?? nn.Alias?.Value, scopes?.Ctes ?? CteScope.Empty);
+            return resolver.Named(so.DatabaseIdentifier?.Value, so.SchemaIdentifier?.Value, so.BaseIdentifier.Value, alias ?? nn.Alias?.Value, scopes?.Ctes ?? CteScope.Empty, so.ServerIdentifier?.Value);
         }
         return t is TableReferenceWithAlias a ? resolver.FromRef(a, scopes?.Ctes ?? CteScope.Empty) : null;
     }
@@ -490,18 +497,14 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 if (doc.Kw(a) == "AS") a++;
                 string? alias = a <= seg.Last && (t[a].Kind == TK.Quoted || (t[a].Kind == TK.Word && t[a].Kw == null)) && a < cur.ChainStart + 1000000 ? SqlLexer.Ident(doc.Text, t[a]) : null;
                 if (alias != null && t[a].Start >= cur.PrefixStart && t[a].Start < cur.PrefixEnd) alias = null;
-                var name = parts[^1];
-                var schema = parts.Count >= 2 ? parts[^2] : null;
-                var db = parts.Count >= 3 ? parts[^3] : null;
-                var src = resolver.Named(db, schema, name, alias, CteScope.Empty);
+                var src = resolver.Named(parts, alias, CteScope.Empty);
                 var existing = Resolver.FindSource(sc.Inner, src.Exposed);
                 if (existing == null) sc.Inner.Add(src);
                 // `UPDATE o SET … FROM dbo.Orders o`: the UPDATE names the alias before the FROM defines it, so the first
                 // source found is an unknown table "o" — the FROM item it stands for replaces it (review 2026-11-26).
                 else if (existing.Kind == SourceKind.Unknown && src.Kind != SourceKind.Unknown) sc.Inner[sc.Inner.IndexOf(existing)] = src;
                 // Another table of the same name, from another schema or database (FROM dbo.Orders, Archive.dbo.Orders).
-                else if (src is { HasAlias: false, Parts: not null } && sc.Inner.All(s => !string.Equals(s.Exposed, src.Exposed, StringComparison.OrdinalIgnoreCase)
-                             || s is { HasAlias: false, Parts: not null } && !string.Equals(s.Display, src.Display, StringComparison.OrdinalIgnoreCase))) sc.Inner.Add(src);
+                else if (Resolver.CanBeNamed(src, sc.Inner, Schema.Database)) sc.Inner.Add(src);
             }
         }
     }
@@ -525,8 +528,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             return;
         }
         var order = 0;
-        var everything = sc.Inner.Concat(sc.Outer).ToList();
-        string Ref(Source s) => string.Join('.', Resolver.Reference(s, everything, Schema.Database).Select(Quote));
+        string Ref(Source s, bool outer = false) => string.Join('.', Resolver.Reference(s, outer ? sc.Inner.Concat(sc.Outer) : sc.Inner, Schema.Database).Select(Quote));
         foreach (var s in sc.Inner)
             foreach (var c in s.Columns)
             {
@@ -540,7 +542,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         Variables("2");
         foreach (var s in sc.Outer)
             foreach (var c in s.Columns)
-                Add($"{Ref(s)}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
+                Add($"{Ref(s, outer: true)}.{Quote(c.Name)}", CompletionKind.Column, c.Type, "3", doc: ColDoc(c, s) + " (outer query)", sortKey: (order++).ToString("D5"), pk: c.Pk);
         foreach (var s in sc.Inner.Concat(sc.Outer))
             if (s.HasAlias || s.Kind is SourceKind.Cte or SourceKind.TempTable) Add(s.Exposed, CompletionKind.Alias, s.Display, "4", insert: Inserted(s.Exposed));
         if (Schema.Current is { } idx)
@@ -615,7 +617,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
         else if (q.Count >= 2)
         {
             src = Resolver.FindSource(all, q, Schema.Database);
-            if (src == null)
+            if (src == null && q.Count < 4) // server.db.schema.t: a linked server's, whose columns are unknown
             {
                 var obj = Schema.Find(q.Count >= 3 ? q[^3] : null, q[^2].Length == 0 ? null : q[^2], q[^1], SchemaIndex.IsRowset);
                 if (obj != null) src = resolver.Named(q.Count >= 3 ? q[^3] : null, q[^2], q[^1], null, sc.Ctes);
@@ -852,7 +854,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
                 var end = TSqlCompletion.NameEnd(doc, j, seg.Last);
                 if (end < 0) break;
                 var parts = TSqlCompletion.NameParts(doc, j, end);
-                target = resolver.Named(parts.Count >= 3 ? parts[^3] : null, parts.Count >= 2 ? parts[^2] : null, parts[^1], null, CteScope.Empty);
+                target = resolver.Named(parts, null, CteScope.Empty);
                 break;
             }
         }
@@ -865,7 +867,7 @@ sealed class ItemBuilder(DocModel doc, CursorInfo cur, Env env, Resolver resolve
             {
                 k = TSqlCompletion.NameStart(doc, k, seg.First);
                 var parts = TSqlCompletion.NameParts(doc, k, end);
-                target = resolver.Named(parts.Count >= 3 ? parts[^3] : null, parts.Count >= 2 ? parts[^2] : null, parts[^1], null, GetScopes().Ctes);
+                target = resolver.Named(parts, null, GetScopes().Ctes);
             }
         }
         if (target == null) return;

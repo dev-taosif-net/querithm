@@ -77,12 +77,11 @@ last.
   `*` expansion and the VALUES hint (`tableOf`, `src/editor/completion/schemaIndex.ts`; `PgResolver.Locate`). PostgreSQL
   refuses such names, Oracle has database links, and SQLite and DuckDB attach files no snapshot lists: nothing is offered,
   where tier 2 gave a three-part name this database's table before. Two unaliased tables of one name are written by their
-  full names, so their columns never mix. Tier 1 starts the read (`otherDatabase`, `src/store/snapshots.ts`): once, only
+  full names, so their columns never mix; a SQL Server linked server's table (four parts) offers nothing. Tier 1 starts the read (`otherDatabase`, `src/store/snapshots.ts`): once, only
   with a session open on the server, two at a time, retried with `ensure`'s waits; the list says "Columns of otherdb load
-  after its schema is read", or why they could not be read, and fills in when the snapshot arrives. Tier 2 reads only
+  after its schema is read", or why they could not be read, and fills in when the snapshot arrives. At most eight are held. Tier 2 reads only
   snapshots the cache holds. Kept 30 minutes after the last use (ARCHITECTURE §16 "Tables in another database"). Tests:
-  `otherDatabase.test.ts` (29), `snapshots.otherDatabase.test.ts` (8), `OtherDatabaseCompletionTests` (35, 19 failed
-  before), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse and
+  `otherDatabase.test.ts` (44), `snapshots.otherDatabase.test.ts` (13), `OtherDatabaseCompletionTests` (54), and `OtherDatabaseCompletionIntegrationTests`, run on MySQL 8.4, MariaDB 11.8, TiDB, ClickHouse and
   CockroachDB; the SQL Server case is not run ([OPEN-ITEMS](../OPEN-ITEMS.md#completion-and-metadata)). §14 #4b fixture,
   old and new code alternating: medians 0.2–4.3 ms before, 0.2–4.0 ms after.
 
@@ -111,6 +110,10 @@ five); wrong text: cases; wrong top row: positions; empty: percent of the lists.
 | CockroachDB | 78.7 / 46.1 | 30.0 / 10.8 | 96.9 / 96.9 | 69.4 | 13 | 246 | 3.6 |
 | TiDB | 80.5 / 49.4 | 31.1 / 9.0 | 98.5 / 98.5 | 65.3 | 10 | 271 | 2.4 |
 | **All** | 81.7 / 50.9 | 32.0 / 11.2 | 97.5 / 97.5 | 66.8 | 92 | 2,653 | 2.4 |
+
+After C3, C4 and C6 (same day): ClickHouse's wrong top rows 324 → 323 and its keys 71.86 → 71.82 (all: 2,653 → 2,652),
+nothing else. `ARRAY JOIN Tags AS tag WHERE |` no longer takes the array column `Tags` for the table `catalog.tags` and
+offers `tag.id`: ClickHouse compares names exactly (C4). The corpus names no table of another database.
 
 How often the right row is first (in the first five), in percent, by kind of position, all engines, with the goals the
 targets of §14 are made of:

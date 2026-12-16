@@ -152,7 +152,7 @@ function expandWildcardAtOffsetInRegion(
   if (!qualifier && mergedJoin) return null;
   const multipleTables = tables.length > 1 || !!qualifier;
   // Two unaliased tables of one name (`orders, crm.orders`): `orders.id` would be ambiguous, so nothing is written.
-  const shown = tables.map((t) => nameKey(t.alias ?? t.name, true, dialect, schema?.nameMatch === "exactTables"));
+  const shown = targetTables.map((t) => nameKey(t.alias ?? t.name, true, dialect, schema?.nameMatch === "exactTables"));
   if (new Set(shown).size < shown.length) return null;
   const formattedCols: string[] = [];
 
@@ -167,7 +167,8 @@ function expandWildcardAtOffsetInRegion(
       // Undefined for a CTE, a table over a database link (Oracle) and a database not read yet, whatever is named so here.
       const hit = tableHit(schema, table);
       let match = hit?.obj;
-      if (match && folds && hit!.idx === schema) {
+      if (match && folds && hit!.idx === schema && table.schema === undefined) {
+        // A bare name only other schemas have: the one that has it, or none (a choice would be a guess).
         const candidates = (schema.byName.get(table.name.toLowerCase()) ?? []).filter((o) =>
           o.name === table.name && (table.schema === undefined || o.schema === table.schema));
         const defaults = candidates.filter((o) => o.schema === schema.defaultSchema);

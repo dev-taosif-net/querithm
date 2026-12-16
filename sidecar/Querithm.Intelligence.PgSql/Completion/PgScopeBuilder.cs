@@ -427,6 +427,7 @@ static class PgScopeBuilder
             {
                 var remote = after < s.Count && s[after].IsDbLink;
                 if (remote) after++;
+                remote |= chain.Count > 3; // server.db.schema.t: no name of this server's (T-SQL's linked servers; invalid elsewhere)
                 src = new Source { Kind = SourceKind.Relation, Schema = schema, Database = database, Name = s[last].Name, Offset = s[last].Offset, ScopeStart = span.Start, ScopeEnd = span.End, InsertTarget = insert, Remote = remote };
             }
         }

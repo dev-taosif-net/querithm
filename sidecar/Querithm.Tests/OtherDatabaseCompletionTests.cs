@@ -186,4 +186,55 @@ public class OtherDatabaseCompletionTests
         Assert.Empty(Columns(engine, $"SELECT a.| FROM {name} a", source));
         Assert.Equal(["o.id", "o.total"], Columns(engine, $"SELECT * FROM orders o JOIN {name} a ON |", source));
     }
+
+    // ------------------------------------------------------------------------------------------- review of 2026-12-16
+
+    [Theory]
+    [InlineData("tsql", "crm.dbo.orders", "crm.dbo.orders")]
+    [InlineData("mysql", "crm.orders", "crm.orders")]
+    [InlineData("tidb", "crm.orders", "crm.orders")]
+    [InlineData("clickhouse", "crm.orders", "crm.orders")]
+    [InlineData("cockroach", "crm.orders", "crm.public.orders")]
+    [InlineData("pg", null, null)]
+    [InlineData("oracle", null, null)]
+    [InlineData("sqlite", null, null)]
+    [InlineData("duckdb", null, null)]
+    public void The_same_table_in_a_subquery_and_around_it_keeps_its_short_names(string engine, string? other, string? theirs)
+    {
+        foreach (var sql in (string[])["SELECT * FROM orders WHERE id IN (SELECT | FROM orders)", "UPDATE orders SET total = (SELECT | FROM orders)", "SELECT * FROM orders WHERE EXISTS (SELECT 1 FROM orders WHERE |)"])
+        {
+            var got = Columns(engine, sql);
+            Assert.DoesNotContain(got, c => c.Count(x => x == '.') > 1);
+            Assert.Contains(got, c => c.Equals("id", StringComparison.OrdinalIgnoreCase) || c.Equals("orders.id", StringComparison.OrdinalIgnoreCase));
+        }
+        if (other == null) return;
+        // Another database's table of the name around it: the short name means the inner one, the outer one needs its full one.
+        Assert.Equal(new[] { $"{theirs}.id", $"{theirs}.region", "orders.id", "orders.total" }.Order(StringComparer.Ordinal), QualifiedIn(engine, $"SELECT * FROM {other} WHERE id IN (SELECT | FROM orders)"));
+    }
+
+    /// <summary>The columns, a lone inner table's bare ones (SQL Server lists them so) written with it.</summary>
+    static IEnumerable<string> QualifiedIn(string engine, string sql) => Columns(engine, sql).Select(c => c.Contains('.') ? c : "orders." + c).Order(StringComparer.Ordinal);
+
+    [Theory]
+    [InlineData("LINK.crm.dbo.leads")]
+    [InlineData("LINK.shop.dbo.orders")]
+    [InlineData("LINK.crm..leads")]
+    [InlineData("LINK...orders")]
+    [InlineData("[LINK].[crm].[dbo].[leads]")]
+    public void A_linked_servers_table_is_never_this_servers(string name)
+    {
+        var source = Both("tsql");
+        foreach (var sql in (string[])[$"SELECT a.| FROM {name} a", $"SELECT * FROM {name} a WHERE |", $"SELECT * FROM {name} WHERE |", $"INSERT INTO {name} (|", $"UPDATE {name} SET |", $"SELECT {name}.| FROM {name}", $"SELECT {name}.|"])
+            Assert.True(Columns("tsql", sql, source).Length == 0, $"{sql}: {string.Join(", ", Columns("tsql", sql, source))}");
+        Assert.DoesNotContain("crm", source.Asked);
+        Assert.Equal(["o.id", "o.total"], Columns("tsql", $"SELECT * FROM orders o JOIN {name} a ON |", source));
+    }
+
+    [Theory, InlineData("tsql", "crm.dbo."), InlineData("mysql", "crm."), InlineData("tidb", "crm."), InlineData("clickhouse", "crm."), InlineData("cockroach", "crm.")]
+    public void A_star_over_a_union_reads_its_first_branch_alone(string engine, string q)
+    {
+        var source = Both(engine);
+        Assert.Equal(["id", "total"], Columns(engine, $"SELECT d.| FROM (SELECT * FROM orders UNION ALL SELECT * FROM {q}leads) d", source));
+        Assert.DoesNotContain("crm", source.Asked);
+    }
 }

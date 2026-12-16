@@ -1403,7 +1403,7 @@ class Builder {
     const name = parts[parts.length - 1];
     const schema = parts.length >= 2 ? parts[parts.length - 2] : undefined;
     const db = parts.length >= 3 ? parts[parts.length - 3] : undefined;
-    const obj = idx && (!db || sameSchema(idx, db, idx.database)) ? findObject(idx, name, schema, KIND_SETS.callable) : undefined;
+    const obj = idx && parts.length < 4 && (!db || sameSchema(idx, db, idx.database)) ? findObject(idx, name, schema, KIND_SETS.callable) : undefined;
     if (obj) {
       const used = new Set((this.ctx.execArgsUsed ?? []).map((u) => u.toLowerCase()));
       const style = RULES[this.dialect].namedArguments;
@@ -1621,6 +1621,7 @@ class Builder {
     if (!isTableCtx && clause !== "exec") {
       // 5. a table referenced by name without being in scope (e.g. SELECT dbo.Orders.| before FROM)
       const n = parts.length;
+      if (n >= 4) return; // `server.db.schema.t.|` (T-SQL): a linked server's table, whose columns are unknown
       const t: TableInScope = {
         name: parts[n - 1], quoted: true, schemaQuoted: true, databaseQuoted: true, isCte: false, isDerived: false,
         ...(n >= 2 ? { schema: parts[n - 2] } : {}), ...(n >= 3 ? { database: parts[n - 3] } : {}),

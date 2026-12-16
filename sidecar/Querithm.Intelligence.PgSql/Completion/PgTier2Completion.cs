@@ -245,7 +245,7 @@ public static class PgTier2Completion
         var visible = scope.VisibleAt(ctx.WordStart).Where(s => !s.InsertTarget || ctx.Statement.Any(t => t.Is("RETURNING") && t.Offset < ctx.WordStart)).ToList();
         // UPDATE … SET | and INSERT … RETURNING | see the target's columns.
         var shared = r.SharedNames(visible);
-        var labels = shared.Count > 1 ? 2 : visible.Select(s => s.Label).Distinct().Count();
+        var labels = visible.Select(s => shared.TryGetValue(s, out var parts) ? string.Join('.', parts) : s.Label).Distinct().Count();
         // A source the user aliased is referred to through its alias, also when it is the only one (tier 1 does the same,
         // complete.ts expression); never in a SET list, whose target columns cannot be qualified (PostgreSQL, SQLite, DuckDB).
         var aliased = !InSetList(ctx.Before);

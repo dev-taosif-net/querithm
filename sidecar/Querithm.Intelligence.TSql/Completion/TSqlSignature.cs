@@ -89,7 +89,7 @@ public static class TSqlSignature
         var schema = parts.Count >= 2 ? parts[^2] : null;
         var db = parts.Count >= 3 ? parts[^3] : null;
         if (parts.Count == 1 && SqlLexer.Keywords.Contains(name)) return null;
-        var obj = scope.Find(db, schema, name, o => o.Kind is ObjectKind.Func or ObjectKind.Tvf);
+        var obj = parts.Count >= 4 ? null : scope.Find(db, schema, name, o => o.Kind is ObjectKind.Func or ObjectKind.Tvf);
         if (obj == null) return null;
         var plist = (obj.Params ?? []).Where(x => x.Ordinal > 0).OrderBy(x => x.Ordinal)
             .Select(x => new ModuleParam(x.Name.StartsWith('@') ? x.Name : "@" + x.Name, x.Type, x.Output, x.HasDefault, x.HasDefault ? x.Default : null)).ToList();

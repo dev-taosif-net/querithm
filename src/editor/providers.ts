@@ -22,8 +22,8 @@ import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
-import { ensureTabSnapshot, loginSchemaOf, otherDatabaseOf, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry } from "../store/snapshots";
-import { isDisconnected, useConnections } from "../store/connections";
+import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf, otherDatabaseWaits, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry, type SnapEntry } from "../store/snapshots";
+import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
@@ -549,7 +549,7 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   }
   // Another database the statement names is not read yet (completion Phase 2 C6): the list says so, above nothing else or
   // below the columns it does have. Monaco asks again when the schema arrives (refreshOpenLists).
-  const others = typed || !ctx.profileId ? [] : (result.unread ?? []).flatMap((db) => otherDatabaseRow(ctx.profileId!, db, result.context, insert) ?? []);
+  const others = typed || !ctx.profileId ? [] : otherDatabaseRows(ctx.profileId, result.unread ?? [], result.context, insert);
   if (others.length) {
     const named = [...merged.values()].some((i) => i.kind === monaco.languages.CompletionItemKind.Field);
     others.forEach((row, n) => merged.set(`status:${n}`, { ...row, sortText: named ? "~" : `!${n}` }));
@@ -599,29 +599,42 @@ function schemaStatusItem(ctx: DocContext, c: { clause: string; slot?: string },
   };
 }
 
+/** Past this many databases not read yet, one row speaks for all of them. */
+const OTHER_DATABASE_ROWS = 2;
+
 /**
- * Why the columns of a table in another database are missing from the list (completion Phase 2 C6): its schema is being
- * read, could not be read, or holds nothing this login can see. Like schemaStatusItem's row it inserts nothing.
+ * Why the columns of tables in other databases are missing from the list (completion Phase 2 C6): their schema is being
+ * read, could not be read, does not fit (snapshots.ts MAX_OTHER_DATABASES), or holds nothing this login can see. Like
+ * schemaStatusItem's row these insert nothing.
  */
-function otherDatabaseRow(profileId: string, database: string, c: { clause: string }, range: monaco.IRange): monaco.languages.CompletionItem | undefined {
+function otherDatabaseRows(profileId: string, databases: readonly string[], c: { clause: string }, range: monaco.IRange): monaco.languages.CompletionItem[] {
   const what = ["from", "join", "update", "insertInto", "delete", "exec"].includes(c.clause) ? "Tables" : "Columns";
-  const e = useSnapshots.getState().entries[snapKey(profileId, database)];
-  let label = `${what} of ${database} load after its schema is read`;
-  let detail = e ? "reading it now" : useConnections.getState().servers[profileId]?.status === "connected" ? "waiting for another database's" : "connect to the server to read it";
-  if (e && e.status !== "loading" && e.status !== "refreshing") {
-    if (e.failedAt || e.status === "error") {
-      label = `${what} of ${database} could not be read`;
-      const why = (e.error ?? "").split(/[\r\n]/, 1)[0].slice(0, 160);
-      detail = `${why ? `${why} · ` : ""}${willRetry(e) ? "trying again" : "refresh the database in the Explorer to try again"}`;
-    } else if (e.status === "fresh" || (e.status === "stale" && e.snapshot?.refreshedAt != null)) {
-      label = `${database} has no tables this login can see`;
-      detail = "";
-    }
-  }
-  return {
+  const failed = (e: SnapEntry) => e.status !== "loading" && e.status !== "refreshing" && (!!e.failedAt || e.status === "error");
+  const entry = (db: string) => useSnapshots.getState().entries[snapKey(profileId, db)];
+  const row = (label: string, detail: string): monaco.languages.CompletionItem => ({
     label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
     insertText: "", filterText: label, sortText: "!", range,
-  };
+  });
+  if (databases.length > OTHER_DATABASE_ROWS) {
+    const bad = databases.filter((db) => { const e = entry(db); return !!e && failed(e); }).length;
+    const full = databases.filter((db) => otherDatabaseWaits(profileId, db) === "full").length;
+    const names = `${databases.slice(0, 5).join(", ")}${databases.length > 5 ? " …" : ""}`;
+    return [row(`${what} of ${databases.length} databases are not here yet`, [names, bad ? `${bad} could not be read` : "", full ? `${full} past the ${MAX_OTHER_DATABASES} kept at a time` : ""].filter(Boolean).join(" · "))];
+  }
+  return databases.map((database) => {
+    const e = entry(database);
+    if (!e) {
+      const waits = otherDatabaseWaits(profileId, database);
+      if (waits === "full") return row(`${what} of ${database} are not read`, `${MAX_OTHER_DATABASES} other databases are in use already; a statement on its own reads it`);
+      return row(`${what} of ${database} load after its schema is read`, waits === "session" ? "connect to the server to read it" : "waiting for another database's");
+    }
+    if (failed(e)) {
+      const why = (e.error ?? "").split(/[\r\n]/, 1)[0].slice(0, 160);
+      return row(`${what} of ${database} could not be read`, `${why ? `${why} · ` : ""}${willRetry(e) ? "trying again" : "refresh the database in the Explorer to try again"}`);
+    }
+    if (e.status === "fresh" || (e.status === "stale" && e.snapshot?.refreshedAt != null)) return row(`${database} has no tables this login can see`, "");
+    return row(`${what} of ${database} load after its schema is read`, "reading it now");
+  });
 }
 
 /**
