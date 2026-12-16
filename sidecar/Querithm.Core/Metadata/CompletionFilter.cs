@@ -30,7 +30,8 @@ public static class CompletionFilter
         {
             if ((++seen & 255) == 0) ct.ThrowIfCancellationRequested();
             if (i.Kind == CompletionKind.Snippet) return false;
-            return CompletionTypo.Matches(prefix, CompletionMatch.Unquote(i.Label));
+            var bare = CompletionMatch.Unquote(i.Label);
+            return CompletionTypo.Matches(prefix, bare) && (i.Kind is not (CompletionKind.Keyword or CompletionKind.Func) || CompletionTypo.OfWord(prefix, bare));
         }
         IEnumerable<CompletionItem> kept = prefix.Length == 0 ? items : items.Where(Keep);
         if (prefix.Length == 0 && items.Length <= MaxItems) return Documented(items);

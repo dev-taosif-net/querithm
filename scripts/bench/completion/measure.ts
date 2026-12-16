@@ -1,5 +1,6 @@
 // The completion benchmark's two halves around tier 2 (§14 #43): what to ask it (plan), and what the lists were worth
 // (score). See docs/ARCHITECTURE.md §14 #43 for the definitions.
+import { MATCH_TYPO, wordRank } from "../../../src/editor/completion/rank";
 import type { CompletionItem, Engine, Snippet } from "../../../src/ipc/contract";
 import type { ListRow } from "../../../src/editor/completion/list";
 import type { EngineCorpus } from "./corpus";
@@ -82,8 +83,10 @@ export interface Count {
   closed: number;
   /** The list was asked for and has no row. */
   empty: number;
+  /** The word is typed right and the list holds names one typo away from it instead. */
+  guessed: number;
 }
-const count = (): Count => ({ positions: 0, first: 0, top5: 0, closed: 0, empty: 0 });
+const count = (): Count => ({ positions: 0, first: 0, top5: 0, closed: 0, empty: 0, guessed: 0 });
 const add = (a: Count, b: Count): void => { for (const k of Object.keys(a) as (keyof Count)[]) a[k] += b[k]; };
 
 export interface KindScore { start: Count; typed: Count }
@@ -193,13 +196,13 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
     const st = readStatement(q.sql, corpus.dialect, corpus.schema);
     const judge = new Judge(st, corpus.schema);
     const typed: TypedWord[] = [];
-    const capped = new Set<number>();
+    const again = new Map<number, number[]>();
     for (const s of corpusSpots(st)) {
       const w = s.word;
       const bucket: Bucket = s.mode === "typing" && namedLater(st, w) ? "before" : s.mode;
       const kind: KindScore = (out.modes[bucket][w.kind] ??= { start: count(), typed: count() });
       const given = from[spot++] < 0 ? [] : (answers.answers[request++] ?? []).map((a): Tier2Answer => ({ length: a.length, items: a.items.map((i) => answers.items[i]) }));
-      if (s.mode === "typing") { out.words++; if (given.length > 1) capped.add(w.start); }
+      if (s.mode === "typing") { out.words++; if (given.length > 1) again.set(w.start, given.slice(1).map((g) => g.length)); }
       const offers: Offer[][] = [];
       for (let k = 0; k < s.text.length; k++) {
         const c = k === 0 ? kind.start : kind.typed;
@@ -214,6 +217,7 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
         offers.push(right);
         if (!a.open) { c.closed++; continue; }
         if (!rows.length) { c.empty++; continue; }
+        if (k > 0 && rows.some((r) => r.kind !== "snippet" && r.sortText?.[1] === GUESSED)) c.guessed++;
         rows.slice(0, 5).forEach((row, rank) => {
           const match = judge.match(row, w);
           if (match) right.push({ rank, match });
@@ -233,7 +237,7 @@ export function score(corpus: EngineCorpus, from: readonly number[], answers: Ti
     }
     const keys = writeQuery(q.sql, typed);
     for (const k of Object.keys(keys) as (keyof Keys)[]) out.keys[k] += keys[k];
-    const r = countRequests(e, q.sql, capped);
+    const r = countRequests(e, q.sql, again);
     for (const k of Object.keys(r) as (keyof Requests)[]) out.requests[k] += r[k];
   }
   if (request !== answers.answers.length || spot !== from.length) throw new Error(`${corpus.file}: ${answers.answers.length} tier-2 answers for ${request} requests`);
@@ -262,8 +266,8 @@ export const FAST_KEY_MS = 100;
 /** providers.ts scheduleTier2. */
 const DEBOUNCE_MS = 120;
 
-/** `capped`: the words (by start) whose first answer hit the cap, so that a longer word asks again. */
-export function countRequests(e: ReplayEngine, sql: string, capped: ReadonlySet<number>): Requests {
+/** `again`: per word (by its start) the lengths it asks at after the first answer, which does not serve them (list.ts covers). */
+export function countRequests(e: ReplayEngine, sql: string, again: ReadonlyMap<number, readonly number[]>): Requests {
   const asks: { at: number; word: number; space: boolean }[] = [];
   let typed = 0, word = -1, wordStart = 0;
   const isPart = (c: string): boolean => /[\p{L}\p{N}_$#@]/u.test(c);
@@ -274,8 +278,8 @@ export function countRequests(e: ReplayEngine, sql: string, capped: ReadonlySet<
     const inWord = isPart(c);
     if (!inWord) wordStart = i;
     const p: Place = { head: sql.slice(0, wordStart), typed: sql.slice(wordStart, i), tail: "" };
-    // The product asks once per word, and again while the answer is capped; inside a covered word nothing is sent.
-    if (inWord && word === wordStart && !capped.has(wordStart)) continue;
+    // The product asks once per word, and again where no answer covers it; inside a covered word nothing is sent.
+    if (inWord && word === wordStart && !again.get(wordStart)?.includes(i - wordStart)) continue;
     if (!trigger(e, p)) continue;
     if (ask(e, p).tier2) { asks.push({ at: typed, word: wordStart, space: c === " " }); word = wordStart; }
   }
@@ -293,6 +297,9 @@ export function countRequests(e: ReplayEngine, sql: string, capped: ReadonlySet<
 const share = (part: number, whole: number): number => (whole ? Math.round((10_000 * part) / whole) / 100 : 0);
 /** Keywords start after an operand, where the product opens no list by design: the word-start shares are the names'. */
 const startsCounted = (kind: WordKind): boolean => kind !== "keyword";
+/** The second character of a guess's sort key (rank.ts sortText). */
+const GUESSED = String(wordRank(MATCH_TYPO));
+
 /** An alias before its FROM is the user's own invention: no list can hold it. */
 const guessable = (kind: WordKind): boolean => kind !== "alias";
 
@@ -303,6 +310,8 @@ export interface Summary {
   beforeFirst: number; beforeTop5: number;
   /** Percent of the lists asked for that have no row. */
   empty: number;
+  /** Positions in a word typed right whose list guesses at a typo. */
+  guessed: number;
   /** Keys pressed as a percentage of the characters. */
   keys: number;
   wrongIntended: number;
@@ -314,14 +323,14 @@ const kinds = (m: ModeScore): [WordKind, KindScore][] => Object.entries(m) as [W
 
 export function summarize(scores: readonly EngineScore[]): Summary {
   const start = count(), typed = count(), before = count(), all = count();
-  let keys = 0, characters = 0, intended = 0, wrongTop = 0, sent = 0, sentOver = 0;
+  let guessed = 0, keys = 0, characters = 0, intended = 0, wrongTop = 0, sent = 0, sentOver = 0;
   for (const s of scores) {
     for (const [kind, k] of [...kinds(s.modes.typing), ...kinds(s.modes.editing)]) {
       if (startsCounted(kind)) add(start, k.start);
       add(typed, k.typed);
       add(all, k.start); add(all, k.typed);
     }
-    for (const [kind, k] of kinds(s.modes.before)) if (guessable(kind)) add(before, k.typed);
+    for (const [kind, k] of kinds(s.modes.before)) { if (guessable(kind)) add(before, k.typed); guessed += k.typed.guessed; }
     keys += s.keys.keys; characters += s.keys.characters;
     intended += s.wrongIntended.length; wrongTop += s.wrongTopRows;
     sent += s.requests.slow; sentOver += s.requests.characters;
@@ -330,7 +339,7 @@ export function summarize(scores: readonly EngineScore[]): Summary {
   return {
     startFirst: misses(start, "first"), startTop5: misses(start, "top5"), typedFirst: misses(typed, "first"), typedTop5: misses(typed, "top5"),
     beforeFirst: misses(before, "first"), beforeTop5: misses(before, "top5"),
-    empty: share(all.empty, all.positions - all.closed), keys: share(keys, characters), wrongIntended: intended, wrongTop,
+    empty: share(all.empty, all.positions - all.closed), guessed: all.guessed + guessed, keys: share(keys, characters), wrongIntended: intended, wrongTop,
     requests: sentOver ? Math.round((1000 * sent) / sentOver) : 0,
   };
 }

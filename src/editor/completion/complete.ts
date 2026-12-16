@@ -6,8 +6,9 @@ import { operandBefore, usesOf, type Postfix } from "./postfix";
 import { findObject, fkLookup, fkReference, isDefaultSchema, reachedUnqualified, objectPath, resolveTable, sameSchema, databasesNamed, scopeNames, synonymTarget, tableOf, type TableHit } from "./schemaIndex";
 import { columnLines, columnsTable, commentLine, mdCode, mdText, notRead, objectExtras, objectHeader } from "../hoverMarkdown";
 import { bestNames, NAME_INDEX_MIN, objectsOfKind, typoHits, type NameSlot } from "./nameIndex";
-import { bestMatch, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, matchRankLower, sortText } from "./rank";
-import { oneTypo, TYPO_MIN } from "./typo";
+import { bestMatch, keyRank, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, matchRankLower, sortText, wordRank } from "./rank";
+import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
+import { startsWord } from "./recognise";
 import { suggestAlias } from "./alias";
 import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
@@ -166,6 +167,9 @@ const relationGroup = (o: SnapObject): number => (o.kind === "table" || o.kind =
  */
 const COMPARED = { partner: 0, sameName: 1, fits: 2, unsure: 3, alias: 3, variables: 4, functions: 5, own: 5, misfit: 7 } as const;
 
+/** The group of what the queries around the cursor's own give (C5): below its tables, their names and the variables. */
+const OUTER = 5;
+
 const OBJECT_CLAUSES = new Set(["from", "join", "update", "insertInto", "delete", "exec", "insertColumns", "use"]);
 
 export function emptyResultContext(offset: number): CursorContext {
@@ -264,6 +268,7 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   let pending: CompletionResult["pending"];
   let partial: CompletionResult["partial"];
   let typos = false;
+  let rightWord = false;
   try {
     // Inside a PostgreSQL AS / DO $$ body the scanner read the body's own tokens (scanBody); so does the builder, whose
     // checks (an opened quote, a free alias slot, a statement starting at the prefix) found the body as one string token
@@ -277,13 +282,28 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     unread = [...builder.unread];
     pending = builder.pending();
     partial = builder.partial;
-    // Nothing matches the word as it stands: the names one typo away (typo.ts).
-    if (!items.length && !ctx.afterOperand && ctx.prefix.length >= TYPO_MIN) { items = build(true).build(); typos = items.length > 0; }
+    // Nothing matches the word as it stands: the names one typo away (typo.ts), unless it may well be right.
+    rightWord = !items.length && ctx.prefix.length >= TYPO_MIN && mayBeRight(ctx, region.text, region.base, dialect);
+    if (!items.length && !ctx.afterOperand && ctx.prefix.length >= TYPO_MIN && !rightWord) { items = build(true).build(); typos = items.length > 0; }
   } catch {
     items = [];
     delete ctx.special; // a slot that failed to build leaves the sidecar's answer and the snippets in place
   }
-  return { context: ctx, items, ...(typos ? { typos } : {}), ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(postfix ? { postfix } : {}) };
+  return { context: ctx, items, ...(typos ? { typos } : {}), ...(rightWord ? { rightWord } : {}), ...(unread.length ? { unread } : {}), ...(pending?.length ? { pending } : {}), ...(partial ? { partial } : {}), ...(postfix ? { postfix } : {}) };
+}
+
+/**
+ * A word no list item matches that is no typo for all we know: the language has it, the statement writes it elsewhere, or it
+ * stands in a select list whose FROM is still to come, so that its names are not known yet.
+ */
+function mayBeRight(ctx: CursorContext, text: string, base: number, dialect: Dialect): boolean {
+  if (startsWord(ctx.prefix, dialect)) return true;
+  if (ctx.clause === "select" && ctx.qualifier === undefined && !ctx.tablesInScope.some((t) => (t.offset ?? 0) > ctx.prefixStart)) return true;
+  const T = getStream(text, dialect).code, word = ctx.prefix.toLowerCase(), end = ctx.statementEnd - base, own = ctx.prefixStart - base;
+  for (let i = Math.max(0, lastStartingBefore(T, ctx.statementStart - base)); i < T.length && T[i].start < end; i++) {
+    if ((T[i].kind === "ident" || T[i].kind === "qident") && (own < T[i].start || own > T[i].end) && T[i].value.toLowerCase().startsWith(word)) return true;
+  }
+  return false;
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
@@ -481,6 +501,17 @@ function entityNames(base: string): string[] {
   return plural.flatMap((x) => [x, `tbl${x}`, `tbl_${x}`]);
 }
 
+/** Names (lower case) a column can have to refer to the key `key` of a table: keyFor's rules, read the other way. */
+function columnsNaming(table: string, key: string): ReadonlySet<string> {
+  const out = new Set([key.toLowerCase()]);
+  if (key.toLowerCase() !== "id") return out;
+  const name = table.toLowerCase();
+  for (const n of [name, name.replace(/^tbl_/, ""), name.replace(/^tbl/, "")]) {
+    for (const base of [n, n.replace(/s$/, ""), n.replace(/es$/, ""), n.replace(/ies$/, "y")]) { out.add(`${base}id`); out.add(`${base}_id`); }
+  }
+  return out;
+}
+
 interface NameJoins {
   /** Tables whose key a column of this name refers to. */
   keyFor(column: string): { obj: SnapObject; key: string }[];
@@ -566,6 +597,8 @@ class Builder {
   /** The statement may end before the prefix, so the prefix may start the next one (`FROM t emp\nsele`). */
   private readonly nextStatement: boolean;
   private otherColumn?: OtherColumn | null;
+  /** partnersOf: per table id. */
+  private partners?: Map<number, ReadonlySet<string>>;
   /** The qualifier names the row an upsert was to insert (`excluded.|`). */
   private proposedRow = false;
   /** How deep the cursor's own query is nested (the deepest table in scope). */
@@ -1381,28 +1414,49 @@ class Builder {
     return (this.otherColumn = find());
   }
 
-  /** The two columns are the two ends of one foreign key, either way round: declared, or (without one) by their names. */
-  private isKeyPair(a: { name: string; obj?: SnapObject; idx?: SchemaIndex }, name: string, obj: SnapObject | undefined, idx: SchemaIndex | undefined): boolean {
-    if (!a.obj || !obj || !idx || a.idx !== idx) return false;
-    const key = (n: string) => nameKey(n, true, idx.dialect);
-    const x = key(a.name), y = key(name);
+  /**
+   * The columns that are the other end of a foreign key of the column compared with, either way round, by their tables' ids:
+   * the declared ones, or (between tables no declared key of that column links) those their names say, as the JOIN items read
+   * them (`customer_id` is customers.id). Worked out once for the list, not for each of its columns.
+   */
+  private partnersOf(obj: SnapObject): ReadonlySet<string> {
+    const a = this.other()!;
+    const none: ReadonlySet<string> = new Set();
+    if (!a.obj || !a.idx) return none;
+    const idx = a.idx, key = (n: string) => nameKey(n, true, idx.dialect), x = key(a.name);
     const fks = fkLookup(idx);
-    for (const fk of fks.byParent.get(a.obj.id) ?? []) if (fk.referenced === obj.id && fk.columns?.some((p) => key(p.parent) === x && key(p.referenced || singleKey(obj) || "") === y)) return true;
-    for (const fk of fks.byReferenced.get(a.obj.id) ?? []) if (fk.parent === obj.id && fk.columns?.some((p) => key(p.parent) === y && key(p.referenced || singleKey(a.obj!) || "") === x)) return true;
-    // No key declared on either column: `customer_id` is customers.id by its name, as the JOIN items read it.
-    const declared = (o: SnapObject, n: string) => (fks.byParent.get(o.id) ?? []).some((fk) => fk.columns?.some((p) => key(p.parent) === n));
-    if (declared(a.obj, x) || declared(obj, y) || a.obj.id === obj.id) return false;
-    // A table's own key refers to nothing (`id` is every table's).
-    const named = (from: string, at: SnapObject, o: SnapObject, n: string) => key(singleKey(at) ?? "") !== key(from) && nameJoinIndex(idx).keyFor(from).some((k) => k.obj.id === o.id && key(k.key) === n);
-    return named(a.name, a.obj, obj, y) || named(name, obj, a.obj, x);
+    /** The single column a pair's end is, where SQLite's `REFERENCES t` names none. */
+    const named = (o: SnapObject | undefined, column: string | null | undefined) => key(column || (o && singleKey(o)) || "");
+    if (!this.partners) {
+      this.partners = new Map();
+      const add = (id: number, column: string) => { const set = this.partners!.get(id); if (set) (set as Set<string>).add(column); else this.partners!.set(id, new Set([column])); };
+      for (const fk of fks.byParent.get(a.obj.id) ?? []) for (const p of fk.columns ?? []) if (key(p.parent) === x) add(fk.referenced, named(idx.byId.get(fk.referenced), p.referenced));
+      for (const fk of fks.byReferenced.get(a.obj.id) ?? []) for (const p of fk.columns ?? []) if (named(a.obj, p.referenced) === x) add(fk.parent, key(p.parent));
+    }
+    let of = this.partners.get(obj.id);
+    if (of) return of;
+    const declared = (o: SnapObject) => new Set((fks.byParent.get(o.id) ?? []).flatMap((fk) => (fk.columns ?? []).map((p) => key(p.parent))));
+    const out = new Set<string>();
+    if (obj.id !== a.obj.id && !declared(a.obj).has(x)) {
+      const names = nameJoinIndex(idx), taken = declared(obj), own = singleKey(a.obj);
+      // A table's own key refers to nothing (`id` is every table's); what refers to it is another column of the other table.
+      if (own !== a.name) { for (const k of names.keyFor(a.name)) if (k.obj.id === obj.id && !taken.has(key(k.key))) out.add(key(k.key)); }
+      else {
+        const its = singleKey(obj), maybe = columnsNaming(a.obj.name, own);
+        for (const c of obj.columns ?? []) {
+          if (c.name !== its && maybe.has(c.name.toLowerCase()) && !taken.has(key(c.name)) && names.keyFor(c.name).some((k) => k.obj.id === a.obj!.id && key(k.key) === x)) out.add(key(c.name));
+        }
+      }
+    }
+    this.partners.set(obj.id, (of = out));
+    return of;
   }
 
   /**
-   * Where a column goes when the value is compared with another column (`a.x = |`): the other end of its foreign key first
-   * (in a join's ON the join items say which that is);
+   * Where a column goes when the value is compared with another column (`a.x = |`): the other end of its foreign key first;
    * then a column of the same name in another table, which is how SQL itself pairs columns (USING, NATURAL JOIN); then the
    * columns of other tables its type fits; then (with the names and the variables between, see COMPARED) those of its own table,
-   * which compare two facts of one row; last what its type cannot be compared with, and the column itself, unless a number is
+   * which compare two facts of one row (there are no others with one table); last what its type cannot be compared with, and the column itself, unless a number is
    * assigned from itself (`n = n + 1`). An upsert's values come from the row that was to be inserted and from the stored one
    * (its own table), so there the query's tables come after.
    */
@@ -1412,16 +1466,29 @@ class Builder {
     const { assigned, upsert } = this.ctx.expected!;
     const family = this.family(other.col);
     const proposed = this.ctx.setTarget === true || this.proposedRow; // VALUES(|, excluded.|
-    if (own && c.name === other.name) return proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.own : COMPARED.misfit;
-    if (!own && this.ctx.clause !== "on" && this.isKeyPair(other, c.name, obj, idx)) return COMPARED.partner;
+    if (own && c.name === other.name) return proposed ? COMPARED.partner : assigned && family === "number" ? COMPARED.fits : COMPARED.misfit;
+    if (!own && obj && idx && idx === other.idx && this.partnersOf(obj).has(nameKey(c.name, true, idx.dialect))) return COMPARED.partner;
     const fit = fits(this.family(c.col), family, this.dialect);
     if (fit === false) return COMPARED.misfit;
     if (upsert) return own ? COMPARED.fits : COMPARED.own;
-    if (own) return COMPARED.own;
+    if (own) return this.oneTable ? COMPARED.fits : COMPARED.own;
     // Two tables' own keys are no pair, whatever they are called (every table has its `id`), but for a declared one above.
-    if (c.col?.pk && other.col?.pk) return COMPARED.unsure;
+    if (obj && other.obj && singleKey(obj) === c.name && singleKey(other.obj) === other.name) return COMPARED.unsure;
     if (nameKey(c.name, !c.fromSource || !!c.quoted, this.dialect) === nameKey(other.name, true, this.dialect)) return COMPARED.sameName;
     return fit === undefined || this.isOuter(t) ? COMPARED.unsure : COMPARED.fits;
+  }
+
+  /** The query at the cursor reads one table. */
+  private get oneTable(): boolean {
+    return this.ctx.tablesInScope.filter((t) => !this.isOuter(t)).length === 1;
+  }
+
+  /**
+   * A column's group `lower` than its own by a guess about what is meant. With a word typed the guess orders the columns that
+   * match it and no more: none goes below the tables' names and the functions, an outer query's keep their place.
+   */
+  private below(own: number, lower: number): number {
+    return !this.ctx.prefix ? lower : own >= OUTER ? own : Math.min(lower, 2);
   }
 
   private family(c: SnapColumn | undefined): Family | undefined {
@@ -1479,9 +1546,12 @@ class Builder {
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
     const compared = this.other() !== null, argument = compared ? undefined : this.argumentFamily();
-    const place = (c: ColInfo, references: boolean): number => {
-      if (compared) return this.comparedGroup(t, c, obj, idx);
-      return this.argumentGroup(group, argument, c, references);
+    /** The column's group, and its order in there: with a word typed all that is left of what suits the place less. */
+    const place = (c: ColInfo, references: boolean): { group: number; order?: number } => {
+      const wanted = compared ? this.comparedGroup(t, c, obj, idx) : this.argumentGroup(group, argument, c, references);
+      if (!this.ctx.prefix || (!compared && argument === undefined)) return { group: wanted };
+      const first = compared ? wanted <= COMPARED.fits : wanted <= group;
+      return { group: wanted === COMPARED.partner ? 0 : group >= OUTER ? group : first ? 1 : this.below(group, wanted), order: wanted * 10 + group };
     };
     for (const c of cols) {
       const name = c.name;
@@ -1489,7 +1559,7 @@ class Builder {
       const label = prefixWith ? `${prefixWith}.${name}` : name;
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
       const cand: Cand = {
-        label, kind: "column", group: place(c, fk !== undefined), match: prefixWith ? [name, label] : [name],
+        label, kind: "column", ...place(c, fk !== undefined), match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
         detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk), knowsNull(obj, this.dialect))} · ${source}`,
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
@@ -1703,7 +1773,7 @@ class Builder {
     const qualify = (t: TableInScope) => multi || (t.alias !== undefined && clause !== "set");
     const nearest = this.nearestTable();
     this.proposedValue();
-    if (clause === "on") this.fkSnippets();
+    if (clause === "on" && !this.other()) this.fkSnippets(); // not after `a.x = |`
     // GROUP BY: the select list's non-aggregated columns first. Each is one item — the column itself, ranked first —
     // not a second copy beside it (a column the tables in scope do not list still gets an item of its own).
     let grouped: Map<string, string> | undefined;
@@ -1724,8 +1794,7 @@ class Builder {
       this.cands.push({ label: a.name, kind: "column", detail: "select-list alias", group: 0, order: 2, insertText: this.src(a.name, a.quoted) });
     }
     const first = this.cands.length;
-    // The query's own FROM first; the columns and names of the queries around it after all of that and the variables (C5).
-    const OUTER = 5;
+    // The query's own FROM first; the columns and names of the queries around it after all of that and the variables (OUTER).
     for (const t of tables) this.columnCands(t, t === nearest ? 1 : this.isOuter(t) ? OUTER : 2, qualify(t));
     if (grouped) {
       const promote = (c: Cand) => { c.group = 0; c.order = 1; };
@@ -1753,16 +1822,16 @@ class Builder {
     if (clause === "orderBy" && this.ctx.selectedColumns) {
       // The names the select list gives come first (group 0), then its plain columns, then the rest.
       const selected = new Set(this.ctx.selectedColumns.map((c) => c.toLowerCase()));
-      for (let i = first; i < this.cands.length; i++) if (this.cands[i].kind === "column") this.cands[i].group = this.isNamed(this.cands[i], selected) ? 1 : this.cands[i].group + 1;
+      for (let i = first; i < this.cands.length; i++) if (this.cands[i].kind === "column") this.cands[i].group = this.isNamed(this.cands[i], selected) ? 1 : this.below(this.cands[i].group, this.cands[i].group + 1);
     }
     // What the list names already is not meant again.
     if (this.ctx.listedColumns) {
       const listed = new Set(this.ctx.listedColumns);
-      for (const c of this.cands) if (c.kind === "column" && this.isNamed(c, listed)) c.group = COMPARED.misfit;
+      for (const c of this.cands) if (c.kind === "column" && this.isNamed(c, listed)) c.group = this.below(c.group, COMPARED.misfit);
     }
     if (clause === "select") for (const t of tables) this.allColumnsCand(t, qualify(t));
     // A one-table SET list the scanner keeps every source of (MySQL / MariaDB, whose UPDATE may join tables).
-    if (clause === "set" && tables.length === 1) this.updateExpansion();
+    if (clause === "set" && this.ctx.atSetTarget && tables.length === 1) this.updateExpansion();
     if ((clause === "select" || clause === "groupBy" || clause === "orderBy") && tables.some((t) => !t.isCte && !t.isDerived)) this.pickerCand();
     for (const t of tables) {
       if (this.hidden(t)) continue;
@@ -1962,10 +2031,10 @@ class Builder {
     if (!obj) return;
     const used = new Set((this.ctx.insertColumnList ?? []).map((c) => this.colKey(c)));
     const rest: string[] = [];
-    // In the table's order, which is how a column list is written.
+    // In the table's order, which is how a column list is written; a typed letter has an order of its own.
     for (const [order, col] of (obj.columns ?? []).entries()) {
       if (col.computed || used.has(this.colKey(col.name))) continue;
-      const c: Cand = { label: col.name, kind: "column", detail: col.type ? columnDetail(col) : "column", group: col.identity ? 3 : 1, order };
+      const c: Cand = { label: col.name, kind: "column", detail: col.type ? columnDetail(col) : "column", group: col.identity ? 3 : 1, ...(this.ctx.prefix ? {} : { order }) };
       const ins = this.q(col.name);
       if (ins !== col.name) c.insertText = ins;
       this.cands.push(c);
@@ -2147,7 +2216,8 @@ class Builder {
       const o = c.obj;
       const fit = known ? c.fit ?? itemFit(f, c.kind) : "fits";
       if (isLeftOut(f, fit, c.kind)) continue;
-      if (this.typo && c.kind === "snippet") continue; // a whole template is too much to write on a guess
+      // A whole template is too much to write on a guess, and a keyword or a built-in is another word too often (typo.ts).
+      if (this.typo && (c.kind === "snippet" || ((c.kind === "keyword" || c.kind === "func" || c.kind === "type") && !o && !c.schemaObject && !typoOfWord(prefix, c.label)))) continue;
       // Inside an opened quote only a name can follow: no keyword, template or call (a table function is one).
       if (this.typedOpenQuote && (c.kind === "keyword" || c.kind === "snippet" || c.isSnippet || o?.kind === "tvf")) continue;
       let m: number;
@@ -2155,7 +2225,7 @@ class Builder {
       let u = 0;
       let shortest: number;
       let twin: number | undefined;
-      // Whether a match string is the word typed, whole (`Status` for `status`).
+      // Whether a match string is the word typed, whole (`Status` for `status`): an action is no word.
       let typedWhole = false;
       if (o) {
         m = c.m ?? this.objectMatch(o, !!c.bare);
@@ -2165,6 +2235,7 @@ class Builder {
         low = c.label === o.name ? k.name : k.qualified;
         if (usage) u = c.usageKeys ? usage.get(c.usageKeys[0]) ?? 0 : Math.max(usage.get(low) ?? 0, usage.get(k.qualified) ?? 0, usage.get(k.name) ?? 0);
         shortest = o.name.length;
+        typedWhole = k.name === this.prefixLower;
       } else {
         const match = c.match ?? [c.label];
         m = c.m ?? this.match(match);
@@ -2181,27 +2252,28 @@ class Builder {
         shortest = Infinity;
         for (const x of match) {
           if (x.length < shortest) shortest = x.length;
-          if (c.kind === "column" && prefix && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
+          if (prefix && !c.action && x.length === prefix.length && x.toLowerCase() === prefix.toLowerCase()) typedWhole = true;
         }
       }
       // SQL Server writes no `;`: after a blank line a new statement comes before UNION or IN, not before WHERE.
       const later = this.blankLine ? !c.next && c.kind === "keyword" && goesOn(c.label.split(" ")[0]) : !!c.next;
-      const tier = known ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
+      // An item that opens a dialog stands last once a word is typed, and alone it is not listed: Tab takes the first row.
+      const tier = prefix && c.action ? 7 : known ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
-      // A column named exactly as typed outranks the key (`Status` over `StatusId`), the key the rest (rank.ts keyRank).
-      // Read from the string that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the
-      // bare `No` is as long as `or`, which ranked it above the key (OPEN-ITEMS 2026-12-14 (9)).
-      const exact = c.kind === "column" && !!prefix && m === MATCH_PREFIX && typedWhole;
-      // sortText's fields in its order, widths and caps: tier, match, group, key rank, usage (most first), order, rest.
+      // What is named exactly as typed outranks all the word only starts (`Status` over `StatusId`). Read from the string
+      // that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the bare `No` is as long as
+      // `or`, which ranked it above the key (OPEN-ITEMS 2026-12-14 (9)).
+      const exact = !!prefix && m === MATCH_PREFIX && typedWhole;
+      // sortText's fields in its order, widths and caps: tier, word rank, group, key rank, usage (most first), order, rest.
       const uc = Math.max(0, Math.min(999999, Math.floor(u)));
-      // keyRank inlined (no object per candidate on this per-keystroke loop); rank.ts keyRank gives the same digit.
-      const k1 = ((((tier * 10 + m) * 100 + Math.min(c.group, 99)) * 3) + (exact ? 0 : c.pk ? 1 : 2)) * 1e6 + (999999 - uc);
+      const k1 = ((((tier * 10 + wordRank(m, exact)) * 100 + Math.min(c.group, 99)) * 3) + keyRank(c.pk)) * 1e6 + (999999 - uc);
       const k2 = Math.min(c.order ?? 0, 9999) * 1000 + Math.min(rest, 999);
       const entry: Scored = { c, k1, k2, low, tier, m, u, rest, exact };
       if (twin === undefined) scored.push(entry);
       else if (k1 < scored[twin].k1) scored[twin] = entry;
     }
     scored.sort((a, b) => a.k1 - b.k1 || a.k2 - b.k2 || (a.low < b.low ? -1 : a.low > b.low ? 1 : 0));
+    if (prefix && scored.length && scored[0].c.action) scored.length = 0;
     const out: Tier1Item[] = new Array(Math.min(MAX_ITEMS, scored.length));
     for (let i = 0; i < out.length; i++) {
       const s = scored[i];

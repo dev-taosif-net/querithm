@@ -75,6 +75,9 @@ const OBJECT_KINDS = new Set(["table", "view", "cte", "tempTable", "synonym", "t
 /** ClickHouse functions whose name any case finds (the SQL standard's); the others match exactly. */
 const ANY_CASE = new Set(["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE", "NOW"]);
 
+/** SQLite's PRAGMAs read as tables so far, one object a name. */
+const PRAGMAS = new Map<string, object>();
+
 const isWord = (t: Token): boolean => t.kind === "ident" || t.kind === "keyword" || t.kind === "qident";
 const signText = (t: Token): string => (t.kind === "punct" || t.kind === "operator" ? t.value : "");
 
@@ -206,6 +209,13 @@ export class Judge {
       // SELECT … INTO #t earlier in the script.
       const temp = this.sourceAt(w);
       if (temp?.query && temp.name?.toLowerCase() === last.value.toLowerCase()) return temp.query;
+    }
+    // SQLite reads every PRAGMA as a table function (`pragma_table_info('t')`); no schema lists them.
+    const pragma = last.value.toLowerCase();
+    if (this.dialect === "sqlite" && parts.length === 1 && pragma.startsWith("pragma_")) {
+      let known = PRAGMAS.get(pragma);
+      if (!known) PRAGMAS.set(pragma, (known = { pragma }));
+      return known;
     }
     return findObject(this.schema, this.dialect, last, parts[parts.length - 2], RELATIONS);
   }
@@ -382,6 +392,8 @@ export class Judge {
       case "snippet":
         // A template's names are placeholders to type over; whether a statement goes there is all there is to ask.
         if (STATEMENTS.has(T[0].upper)) return this.st.tokens[w.at].upper === "SELECT" ? null : "a statement where a value goes";
+        // `(all columns) = …`: a SET list's own template, after `price = |`.
+        if (slot !== "columnName" && isSign(T[a.next], "=") && T.some((t) => isSign(t, ","))) return "assignments where a value goes";
         return w.clause === "set" && this.oversized(T, w) ? "a list of values where one value goes" : this.namesProblem(T, w);
       default: return null;
     }

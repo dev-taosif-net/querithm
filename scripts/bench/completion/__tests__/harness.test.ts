@@ -1,12 +1,13 @@
 // The completion benchmark's own rules: what counts as the right row, how the keys are counted, what a wrong insertion is,
 // when a list opens, and that the same input gives the same numbers.
 // @vitest-environment jsdom
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 // @ts-expect-error -- Monaco's internal ESM module ships no type declarations.
 import { getSuggestionComparator } from "monaco-editor/esm/vs/editor/contrib/suggest/browser/suggest.js";
 import type { ListRow } from "../../../../src/editor/completion/list";
 import type { CompletionItem, Dialect } from "../../../../src/ipc/contract";
-import type { EngineCorpus } from "../corpus";
+import { readCorpus, type EngineCorpus } from "../corpus";
 import { parseQueries } from "../corpusFile";
 import { following, keywordProblem } from "../grammar";
 import { Judge, expandSnippet } from "../judge";
@@ -278,6 +279,22 @@ describe("wrong insertions", () => {
     expect(why(SQL, "BY", row("func", "btrim", "btrim($0)", true))).toMatch(/^ORDER must be followed by/);
     expect(why("INSERT INTO orders (order_no) SELECT 'x'", "orders", row("table", "orders", "orders ord"))).toBe("an alias where the statement takes none");
     expect(why("INSERT INTO orders (order_no) SELECT 'x'", "order_no", row("column", "email"))).toBe("no column email in the written table");
+    // The template of a whole SET list, at a column and after its `=`.
+    const all = row("snippet", "(all columns) = …", "status = ${1:status},\n\torder_no = ${2:order_no}", true);
+    expect(why("UPDATE orders SET status = order_no", "order_no", all)).toBe("assignments where a value goes");
+    expect(why("UPDATE orders SET status = order_no", "status", all)).toBeNull();
+  });
+});
+
+describe("SQLite's PRAGMAs as tables", () => {
+  it("are relations though no schema lists them, each its own", () => {
+    const sqlite = readCorpus(path.resolve(__dirname, "..")).engines.find((e) => e.dialect === "sqlite")!;
+    const sql = "SELECT ti.name FROM pragma_table_info('orders') ti", st = readStatement(sql, "sqlite", sqlite.schema), judge = new Judge(st, sqlite.schema);
+    const w = st.words.find((x) => x.start === sql.indexOf("pragma"))!;
+    const pragma = (name: string) => row("tableFunction", name, `${name}($0)`, true);
+    expect([judge.problem(pragma("pragma_table_info"), w, true), judge.problem(pragma("pragma_threads"), w, true)]).toEqual([null, null]);
+    expect(judge.match(pragma("pragma_table_info"), w)).not.toBeNull();
+    expect(judge.match(pragma("pragma_threads"), w)).toBeNull();
   });
 });
 
@@ -347,6 +364,16 @@ describe("the list", () => {
     expect(answerFor([{ length: 0, items: [item("a")] }], "cust", 3)!.map((i) => i.label)).toEqual(["a"]);
     expect(answerFor([{ length: 0, items: full }, { length: 1, items: [item("b")] }], "cust", 3)!.map((i) => i.label)).toEqual(["b"]);
     expect(answerFor([{ length: 0, items: full }], "cust", 3)).toBeUndefined();
+    // No name of a short word's answer matches the longer one: the names one typo away are asked for, once.
+    expect(answerFor([{ length: 1, items: [] }], "custmer", 3)).toEqual([]);
+    expect(answerFor([{ length: 1, items: [] }], "custmer", 4)).toBeUndefined();
+    expect(answerFor([{ length: 1, items: [item("customers")] }], "custmer", 5)).toBeUndefined();
+    expect(answerFor([{ length: 1, items: [item("customers")] }], "custome", 5)).toHaveLength(1);
+    expect(answerFor([{ length: 4, items: [] }], "custmer", 6)).toEqual([]);
+    // An opened quote is no letter of the name.
+    expect(answerFor([{ length: 1, items: [item("ShippedAt")] }], "[shipped", 5)).toHaveLength(1);
+    expect(answerFor([{ length: 1, items: [item("ShippedAt")] }], "[shippde", 6)).toHaveLength(1);
+    expect(answerFor([{ length: 1, items: [item("ShippedAt")] }], "[shippde", 7)).toBeUndefined();
   });
 });
 

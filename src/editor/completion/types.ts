@@ -104,6 +104,8 @@ export interface CursorContext {
    * columns are offered bare (completion audit 2026-11-25, M9).
    */
   setTarget?: boolean;
+  /** A column to set is named here, whatever is in scope (`SET |`, `SET a = 1, |`). */
+  atSetTarget?: boolean;
   /** Aliases the select list defines, for ORDER BY (and GROUP BY where the engine allows them). */
   selectAliases?: { name: string; quoted: boolean }[];
   /** Non-aggregated columns extracted from SELECT projection for GROUP BY. */
@@ -255,6 +257,8 @@ export interface CompletionResult {
   items: Tier1Item[];
   /** Nothing matches the word as it stands: the items are one typo away from it (typo.ts). */
   typos?: boolean;
+  /** Nothing matches the word, and it may well be right as it stands (complete.ts mayBeRight): never a typo. */
+  rightWord?: boolean;
   /**
    * Other databases the statement names whose columns (or, after `otherdb.`, tables) belong in this list and whose schema
    * is not read yet: the list says so (completion Phase 2 C6).

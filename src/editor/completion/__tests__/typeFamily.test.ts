@@ -17,7 +17,7 @@ const TYPES: Record<Dialect, Partial<Record<Family | "none", string[]>>> = {
     bool: ["tinyint(1)"], json: ["json"], binary: ["blob", "varbinary(16)"], none: ["geometry", "set('a')"],
   },
   oracle: {
-    number: ["NUMBER(10)", "NUMBER", "FLOAT", "BINARY_DOUBLE"], text: ["VARCHAR2(40)", "NVARCHAR2(10)", "CLOB", "CHAR(1)", "LONG"], date: ["DATE", "TIMESTAMP(6)", "TIMESTAMP(6) WITH TIME ZONE"], binary: ["RAW(16)", "BLOB"],
+    number: ["NUMBER(10)", "NUMBER", "FLOAT", "BINARY_DOUBLE"], text: ["VARCHAR2(40)", "NVARCHAR2(10)", "CLOB", "CHAR(1)", "LONG"], date: ["DATE", "TIMESTAMP(6)", "TIMESTAMP(6) WITH TIME ZONE"], binary: ["RAW(16)", "BLOB", "LONG RAW"],
     none: ["ROWID", "SDO_GEOMETRY", "XMLTYPE", "INTERVAL DAY(2) TO SECOND(6)"],
   },
   sqlite: { number: ["INTEGER", "UNSIGNED BIG INT", "REAL", "FLOATING POINT", "NUMERIC", "DECIMAL(10,5)"], text: ["TEXT", "VARCHAR(255)", "NATIVE CHARACTER(70)", "CLOB"], date: ["DATETIME", "DATE"], bool: ["BOOLEAN"], binary: ["BLOB"], none: ["", "anything"] },

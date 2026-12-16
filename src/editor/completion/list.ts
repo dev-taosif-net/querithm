@@ -9,7 +9,7 @@ import { expressionStartsAt } from "./expressionStart";
 import { closeQuoteOf, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, bestMatch, sortText } from "./rank";
-import { oneTypo, TYPO_MIN } from "./typo";
+import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
 import { followRank, isLeftOut, isWritten, itemFit, keywordFit, missingWords, type Fit, type Follow } from "./follow";
 import { lastStartingBefore } from "./scanner";
 import { postfixBody, postfixLabel } from "./postfix";
@@ -356,7 +356,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
   // Names one typo away stand in only for a word that neither tier matches as it is written.
   const word = result.context.prefix;
   const names = (i: CompletionItem): string[] => [i.label, i.label.slice(i.label.lastIndexOf(".") + 1)];
-  const typos = typedWord !== "" && word.length >= TYPO_MIN && (result.typos === true || !result.items.length) && !tier2?.some((i) => bestMatch(word, names(i)) !== MATCH_NONE);
+  const typos = typedWord !== "" && word.length >= TYPO_MIN && (result.typos === true || !result.items.length) && !result.rightWord && !tier2?.some((i) => bestMatch(word, names(i)) !== MATCH_NONE);
   for (const i of result.typos && !typos ? [] : result.items) {
     const item = listRow(i, 1, keywordText);
     if (typedWord) item.filterText = monacoFilterText(typedWord, i);
@@ -407,11 +407,11 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
       // the snapshot does not hold yet), one named as typed before it, as tier 1 ranks its own (rank.ts keyRank).
       const bare = i.label.slice(i.label.lastIndexOf(".") + 1);
       let m = typedWord ? bestMatch(word, [i.label, bare]) : MATCH_PREFIX;
-      if (m === MATCH_NONE && typos && i.kind !== "snippet" && names(i).some((n) => oneTypo(word.toLowerCase(), n.toLowerCase()))) { m = MATCH_TYPO; listed = true; }
+      if (m === MATCH_NONE && typos && i.kind !== "snippet" && ((i.kind !== "keyword" && i.kind !== "func") || typoOfWord(word, bare)) && names(i).some((n) => oneTypo(word.toLowerCase(), n.toLowerCase()))) { m = MATCH_TYPO; listed = true; }
       if (m !== MATCH_NONE) {
         // The opened quote is in `typed` already (it was put before the label above too: `[Ord[OrdersArchive`).
         if (typedWord) next.filterText = typedWord + (open ? i.label : next.filterText ?? i.label);
-        const exact = i.kind === "column" && !!word && m === MATCH_PREFIX && bare.length === word.length && bare.toLowerCase() === word.toLowerCase();
+        const exact = !!word && m === MATCH_PREFIX && names(i).some((n) => n.length === word.length && n.toLowerCase() === word.toLowerCase());
         next.sortText = sortText({ tier: f?.state === undefined ? 0 : followRank(fit, false, m, i.kind === "keyword"), match: m, group: i.outer ? 5 : 4, pk: i.kind === "column" && i.pk === true, exact, usage: 0, order: 0, rest: word ? Math.max(0, i.label.length - word.length) : 0, label: i.label });
       }
     }
@@ -516,7 +516,15 @@ export const TIER2_CAP = 500;
 
 /**
  * Whether tier 2's answer for `askedFor` serves the word `typed` too: the same word, or one that extends it, unless the
- * answer hit the cap (matching is monotone: a name matching `ord` matches `or`).
+ * answer hit the cap (matching is monotone: a name matching `ord` matches `or`). Not a word long enough for a typo that
+ * nothing of it matches, when it was asked for with fewer letters: the names one typo away were not looked for then.
+ * Either word may start with the quote the user opened, which is no letter of the name.
  */
-export const covers = (askedFor: string, items: readonly unknown[], typed: string): boolean =>
-  askedFor === typed || (items.length < TIER2_CAP && typed.startsWith(askedFor));
+export function covers(askedFor: string, items: readonly Pick<CompletionItem, "label">[], typed: string): boolean {
+  if (askedFor === typed) return true;
+  if (items.length >= TIER2_CAP || !typed.startsWith(askedFor)) return false;
+  const name = (s: string): string => (s !== "" && "[\"`".includes(s[0]) ? s.slice(1) : s);
+  const word = name(typed);
+  return name(askedFor).length >= TYPO_MIN || word.length < TYPO_MIN
+    || items.some((i) => bestMatch(word, [i.label, i.label.slice(i.label.lastIndexOf(".") + 1)]) !== MATCH_NONE);
+}

@@ -10,6 +10,9 @@ public static class CompletionTypo
     public const int MinWord = 4;
     const int MaxWord = 128;
 
+    /// <summary>Whether a keyword or a built-in may stand in for the word: only whole, and from six letters (typo.ts typoOfWord).</summary>
+    public static bool OfWord(string word, string label) => word.Length >= 6 && label.Length - label.LastIndexOf('.') - 1 == word.Length;
+
     /// <summary>The label (without its delimiters) or its last dotted part is one typo away from the word.</summary>
     public static bool Matches(ReadOnlySpan<char> word, string label) =>
         OneTypo(word, label) || (label.LastIndexOf('.') is var dot and >= 0 && OneTypo(word, label.AsSpan(dot + 1)));

@@ -14,6 +14,8 @@ export interface ExtraScore {
   /** The same positions without it, to see what history is worth. */
   unused: { start: Shares; typed: Shares };
   typo: Shares;
+  /** The same for functions, apart: one is corrected only letter for letter and from six letters (typo.ts typoOfWord). */
+  typoFunctions: Shares;
   /** Names a typo hid: `mssql:3 custmers (customers)`. */
   typoMissed: string[];
 }
@@ -28,7 +30,7 @@ const NAMES = new Set(["table", "joinTarget", "column", "qualifiedColumn", "join
 const TYPO_MIN = 4;
 
 /**
- * `word` with one letter left out, doubled, replaced or swapped with the next, never the first one (Monaco and every editor
+ * `word` with one letter left out, added, replaced or swapped with the next, never the first one (Monaco and every editor
  * take the first as meant): which and where follows from the word and its place, so every run asks the same.
  */
 export function withTypo(word: string, seed: number): { text: string; at: number } {
@@ -48,7 +50,7 @@ export function withTypo(word: string, seed: number): { text: string; at: number
 export function scoreExtra(corpus: EngineCorpus, from: readonly number[], answers: Tier2Answers, snippets: Snippet[]): ExtraScore {
   const plain = replayEngine(corpus, snippets);
   const worked = { ...plain, usage: new Map<string, number>() };
-  const out: ExtraScore = { used: { start: shares(), typed: shares() }, unused: { start: shares(), typed: shares() }, typo: shares(), typoMissed: [] };
+  const out: ExtraScore = { used: { start: shares(), typed: shares() }, unused: { start: shares(), typed: shares() }, typo: shares(), typoFunctions: shares(), typoMissed: [] };
   let request = 0, spot = 0;
   for (const q of corpus.queries) {
     const st = readStatement(q.sql, corpus.dialect, corpus.schema);
@@ -76,9 +78,10 @@ export function scoreExtra(corpus: EngineCorpus, from: readonly number[], answer
       const a = ask(plain, { head: s.head, typed: typo.text, tail: s.tail });
       // An answer asked for before the wrong letter serves the word; a later one was asked for the wrong word.
       const rank = a.open ? listAt(plain, a, answerFor(given.filter((g) => g.length <= typo.at), typo.text, typo.text.length)).slice(0, 5).findIndex((row) => judge.match(row, w) !== null) : -1;
-      out.typo.positions++;
-      if (rank === 0) out.typo.first++;
-      if (rank >= 0) out.typo.top5++; else out.typoMissed.push(`${q.id} ${typo.text} (${s.text})`);
+      const into = w.kind === "function" ? out.typoFunctions : out.typo;
+      into.positions++;
+      if (rank === 0) into.first++;
+      if (rank >= 0) into.top5++; else if (into === out.typo) out.typoMissed.push(`${q.id} ${typo.text} (${s.text})`);
     }
     for (const k of new Set(accepted)) worked.usage.set(k, (worked.usage.get(k) ?? 0) + USE);
   }

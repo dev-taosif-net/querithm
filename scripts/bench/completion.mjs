@@ -86,7 +86,7 @@ export function completionResults({ score, fixtures }) {
       return [
         metric("43used", (e) => e.used.typed, "first", { withoutHistory: misses((e) => e.unused.typed, "first").value }),
         metric("43usedstart5", (e) => e.used.start, "top5", { withoutHistory: misses((e) => e.unused.start, "top5").value }),
-        metric("43typo", (e) => e.typo, "top5", { names: engines.reduce((n, [, e]) => n + e.typo.positions, 0), missed: engines.flatMap(([, e]) => e.typoMissed).slice(0, 200) }),
+        metric("43typo", (e) => e.typo, "top5", { names: engines.reduce((n, [, e]) => n + e.typo.positions, 0), functions: misses((e) => e.typoFunctions, "top5").value, missed: engines.flatMap(([, e]) => e.typoMissed).slice(0, 200) }),
       ];
     })(),
     ["43holdout", Object.values(score.holdout).reduce((n, h) => n + Object.keys(h.missing).length, 0), {
@@ -94,6 +94,7 @@ export function completionResults({ score, fixtures }) {
       statements: Object.values(score.holdout).reduce((n, h) => n + h.statements, 0), words: Object.values(score.holdout).reduce((n, h) => n + h.words, 0),
     }],
     exact("43empty", "empty"),
+    exact("43guess", "guessed", {}, "count"),
     exact("43requests", "requests", { fastTyping: Math.round((1000 * sum((e) => e.requests.fast)) / sum((e) => e.requests.characters)), afterSpace: Math.round((1000 * sum((e) => e.requests.afterSpace)) / sum((e) => e.requests.characters)), characters: sum((e) => e.requests.characters) }, "perThousand"),
     slowest("43tier1", times("tier1Ms"), { mergeAndMonacoOrder: times("listMs") }),
     slowest("43tier2", times("tier2Ms")),

@@ -1,5 +1,5 @@
-// Tier-1 ranking (§9): exact prefix > camel-hump > substring; within a rank: group (nearest table's columns
-// first), then primary-key columns, then usage count, then a per-item order, then alphabetical. Encoded into a
+// Tier-1 ranking (§9): the whole word typed > its start > camel-hump > substring > one typo away; within a rank: group
+// (nearest table's columns first), then primary-key columns, then usage count, then a per-item order, then alphabetical. Encoded into a
 // lexicographic sortText.
 
 export const MATCH_PREFIX = 0;
@@ -133,8 +133,8 @@ export interface RankKey {
    */
   pk?: boolean;
   /**
-   * A column whose whole name is the typed word: before the key, so typing `Status` lists `Status` above the key
-   * `StatusId` and Tab takes the column typed (review 2026-12-14).
+   * An item whose whole name is the typed word: before everything the word only starts, whatever its group, so typing
+   * `Status` lists `Status` above the key `StatusId` and Tab takes what is typed (reviews 2026-12-14, 2026-12-16).
    */
   exact?: boolean;
   usage: number;
@@ -145,13 +145,14 @@ export interface RankKey {
   label: string;
 }
 
-/** The field after the group: 0 a column named exactly as typed, 1 a primary-key column, 2 anything else. */
-export function keyRank(k: { pk?: boolean; exact?: boolean }): number {
-  return k.exact ? 0 : k.pk ? 1 : 2;
-}
+/** The field after the tier: 0 the whole word, then how the word matches (MATCH_PREFIX …). */
+export const wordRank = (match: number, exact?: boolean): number => (exact ? 0 : match + 1);
+
+/** The field after the group: 1 a primary-key column, 2 anything else. */
+export const keyRank = (pk?: boolean): number => (pk ? 1 : 2);
 
 /** Lexicographic sort key; zero-padded so string order equals numeric order (each field capped at its width). */
 export function sortText(k: RankKey): string {
   const usage = Math.max(0, Math.min(999999, Math.floor(k.usage)));
-  return `${k.tier}${k.match}${pad(Math.min(k.group, 99), 2)}${keyRank(k)}${pad(999999 - usage, 6)}${pad(Math.min(k.order, 9999), 4)}${pad(Math.min(k.rest ?? 0, 999), 3)}${k.label.toLowerCase()}`;
+  return `${k.tier}${wordRank(k.match, k.exact)}${pad(Math.min(k.group, 99), 2)}${keyRank(k.pk)}${pad(999999 - usage, 6)}${pad(Math.min(k.order, 9999), 4)}${pad(Math.min(k.rest ?? 0, 999), 3)}${k.label.toLowerCase()}`;
 }

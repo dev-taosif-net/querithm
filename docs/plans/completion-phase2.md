@@ -153,13 +153,13 @@ the goals the targets of §14 are made of:
 | Position | Nothing typed yet | Goal | Inside the word | Goal | What holds it back |
 |---|---|---|---|---|---|
 | table | 6.9 (14.7) | 8 (20) | 71.4 (92.7) | 80 (95) | `FROM \|` lists by name |
-| join target | 12.9 (43.8) | 30 (60) | 78 (96) | 85 (97) | slice 3 |
-| join condition | 51.3 (89.4) | 65 (85) | 91 (98.9) | 92 (98.5) | slice 3 (85 (97.2) with this slice's own rule) |
-| column | 43.4 (75.4) | 30 (75) | 92.7 (96.9) | 90 (96) | before FROM: apart, above |
-| qualified column | 16.8 (68.4) | 25 (70) | 93.7 (99.5) | 94 (99) | before FROM: apart, above |
-| alias | 20.7 (54.1) | 20 (55) | 38.4 (81.4) | 50 (85) | every table's columns stand above the alias |
-| function | 2.2 (4.8) | 3 (5) | 62.2 (85.7) | 70 (90) | the first letters reach columns first |
-| keyword | no list by design | – | 78.2 (98) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
+| join target | 12.9 (43.8) | 30 (60) | 77.7 (96) | 85 (97) | slice 3 |
+| join condition | 77.7 (95.4) | 65 (85) | 93.4 (99.6) | 92 (98.5) | slice 3 |
+| column | 43.4 (75.4) | 30 (75) | 90.5 (96.9) | 90 (96) | before FROM: apart, above |
+| qualified column | 16.9 (68.4) | 25 (70) | 93.7 (99.5) | 94 (99) | before FROM: apart, above |
+| alias | 20.2 (54.1) | 20 (55) | 34.6 (81.4) | 50 (85) | every table's columns stand above the alias |
+| function | 2.2 (4.8) | 3 (5) | 61.5 (85.7) | 70 (90) | the first letters reach columns first |
+| keyword | no list by design | – | 78.1 (98) | 65 (90) | two keywords that start alike (`O` is OR and ORDER) |
 
 The wrong insertions it found were not fixed in this slice, so that its first baseline is of the completion as it was. The
 list's assembly moved from `providers.ts` to `completion/list.ts` without a change in behaviour, so that the editor and the
@@ -181,6 +181,7 @@ corpus after the one before (misses in percent; `43used*`: with the file's earli
 | Typos | 71.2 / 43.4 | 18.1 / 3.7 | 61.7 | 3 | 14.7 / 31.1 | 3.2 | 0.7 |
 | A keyword is ranked, never removed | 71.2 / 43.4 | 18.0 / 3.7 | 61.7 | 3 | 14.7 / 31.1 | 3.2 | 0.7 |
 | The partner in a join's ON left to slice 3 | 77.0 / 44.7 | 18.5 / 3.7 | 61.7 | 3 | 15.7 / 34.1 | 3.2 | 0.7 |
+| The review's fixes; the partner in ON again | 72.6 / 43.7 | 18.6 / 3.7 | 61.7 | 3 | 15.7 / 31.9 | 3.5 | 0.7 |
 
 The first number of a pair is "not the first row", the second "not in the first five"; with history, typed is the former and
 start the latter. Wrong texts stayed 0 and the hold-out lost no word at any step. Use counted only inside a group, so it
@@ -188,11 +189,15 @@ needed no change of its own. Compared position by position (tier 1), 849 rose an
 or a column the select list does not have, below the columns it has; a comparison with a CTE's column, whose type and keys
 are not known; a comparison of two columns of one table; and a column list that leaves out one of the table's columns. Each
 is the other side of a rule above, so none was special-cased.
-The last result is `2026-12-16-09-18-07-windows.json`.
+The last result is `2026-12-16-10-28-49-windows.json`.
 
-The last row is worse on purpose. Slice 3's join items say which column an ON compares, through CTEs and link tables too, so
-this slice keeps the key's other end only where they do not reach: WHERE, HAVING, IN (, BETWEEN, a subquery that looks out.
-Until slice 3 is merged a join's condition has neither; measured with this slice's own version in ON, the line above it.
+The last but one left a join's ON to slice 3's join items altogether, which made declared keys worse than before this slice
+(`ON i.order_id = o.|` listed `id` eighth). So the key's other end counts in ON too; where slice 3's items say more (CTEs, link
+tables), theirs go first. The last row also pays for two things on purpose: the whole word typed goes first (`left|` is LEFT,
+not `left_on`), and a column whose type does not fit no longer falls below the functions once a letter is typed. Since then
+`43typo` counts names only; of the functions 83.23 % are not corrected, by rule. Guesses had stood in 40 lists (positions) for a word
+typed right and made them look filled; `43guess` counts them, now 0. The benchmark also asks tier 2 a second time where the product
+does (the fourth letter of a word its first answer has nothing for): 152 requests per 1,000 characters, 126 before.
 
 Not done on purpose: use counted per clause (0.01 and 0.5 points, for twice the stored rows). JOIN items are slice 3's.
 

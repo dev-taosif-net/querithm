@@ -216,3 +216,77 @@ describe("what was accepted before", () => {
     expect(columns(e, where, { usage: new Map([["code", 4], ["cost", 31]]) }).slice(1, 3)).toEqual(["v.cost", "v.code"]);
   });
 });
+
+// The review of these rules (2026-12-16): a guess about what is meant orders what matches the typed word equally well; it
+// never lifts a worse match, and with a letter typed it never pushes a column below names and functions.
+describe("what is typed decides before any guess", () => {
+  each("a whole word, then a prefix, a hump, a substring, then a typo", (e) => {
+    expect(labels(e, "SELECT code, notes FROM visits ORDER BY code|")[0]).toBe("code");
+    // `cost` whole before a column it starts; the select list's own name does not lift over it.
+    expect(columns(e, "SELECT v.cost AS costs, v.cost FROM visits v ORDER BY cost|")[0]).toBe("v.cost");
+    expect(columns(e, "SELECT 1 FROM visits v WHERE v.notes = co|")[0]).toBe("v.code");
+    const match = (sql: string) => items(e, sql).map((i) => i.sortText.slice(0, 2));
+    for (const sql of ["SELECT 1 FROM visits v, patients p WHERE v.began = c|", "SELECT SUM(co|) FROM visits v", "INSERT INTO visits (e|", "SELECT v.code FROM visits v GROUP BY c|"]) expect(match(sql), sql).toEqual([...match(sql)].sort());
+  });
+
+  each("a type that does not fit orders the columns, and no more than them", (e) => {
+    // began is a date: a typed `no` still means notes, and a typed `co` the columns before COUNT and COALESCE.
+    expect(labels(e, "SELECT 1 FROM visits v WHERE v.began > no|")[0]).toBe("v.notes");
+    const rows = items(e, "SELECT 1 FROM visits v, patients p WHERE v.began > co|"), last = rows.map((i) => i.kind).lastIndexOf("column");
+    expect(rows.slice(0, last + 1).filter((i) => i.kind !== "column").map((i) => i.label)).toEqual([]);
+    expect(labels(e, "SELECT SUM(no|) FROM visits v")[0]).toBe("v.notes");
+    // Named in the list already: after the others, before the functions.
+    expect(columns(e, "SELECT code, cost FROM visits ORDER BY code, co|").slice(0, 2)).toEqual(["cost", "code"]);
+  });
+
+  each("with one table its columns stand above its bare name", (e) => {
+    const fix = (sql: string) => labels(e, sql);
+    for (const sql of ["SELECT id FROM patients WHERE surname = |", "UPDATE patients SET surname = |"]) {
+      const l = fix(sql);
+      expect(l.indexOf("code"), sql).toBeGreaterThanOrEqual(0);
+      expect(l.indexOf("code"), sql).toBeLessThan(l.indexOf("patients"));
+    }
+    expect(columns(e, "SELECT id FROM visits WHERE patient_id = |")[0]).not.toBe("patient_id");
+    // A number is often set from itself (`cost = cost + 1`), any other value never.
+    const set = (c: string) => { const l = columns(e, `UPDATE visits SET ${c} = |`); return l.indexOf(c) < l.indexOf("notes"); };
+    expect(set("cost")).toBe(true);
+    const code = columns(e, "UPDATE visits SET code = |");
+    expect(code.indexOf("code")).toBeGreaterThan(code.indexOf("notes"));
+  });
+
+  each("an INSERT's columns by their place only while nothing is typed", (e) => {
+    expect(columns(e, "INSERT INTO visits (|")[1]).toBe("patient_id");
+    expect(columns(e, "INSERT INTO visits (co|")).toEqual(["code", "cost"]);
+  });
+
+  each("the template that sets every column only where a column is set", (e) => {
+    const has = (sql: string) => labels(e, sql).some((l) => l.startsWith("(all columns) ="));
+    expect(has("UPDATE patients SET |")).toBe(true);
+    for (const sql of ["UPDATE patients SET weight = |", "UPDATE patients SET weight = weight + |", "UPDATE patients SET code = 'a', weight = |"]) expect(has(sql), sql).toBe(false);
+    if (e.dialect === "mySql") expect(has("UPDATE patients SET code = 'a', |")).toBe(true);
+  });
+
+  each("an action is never the first row of a typed word", (e) => {
+    const first = (sql: string) => labels(e, sql)[0];
+    expect(first("SELECT p.id, (SELECT co| FROM visits v WHERE v.patient_id = p.id) FROM patients p")).not.toMatch(/pick|all columns/);
+    expect(labels(e, "SELECT columns| FROM wards w")[0] ?? "").not.toMatch(/pick/);
+    expect(labels(e, "SELECT | FROM wards w")).toContain("pick columns…");
+  });
+
+  each("a member of a composite key is no table's own key", (e) => {
+    const N = (s: string) => (e.dialect === "oracle" ? s.toUpperCase() : s);
+    const col = (name: string, pk: boolean, ordinal: number) => ({ name: N(name), type: "bigint", nullable: false, identity: false, computed: false, pk, ordinal });
+    const table = (id: number, name: string, ...cols: [string, boolean][]): SnapObject => ({ id, schema: e.schema, name: N(name), kind: "table", columns: cols.map(([n, pk], i) => col(n, pk, i + 1)) });
+    const index = (declared: boolean) => buildSchemaIndex({
+      profileId: "p", database: "lab", status: "fresh", objects: [table(1, "stays", ["id", true], ["bed_no", false], ["age", false]), table(2, "stay_days", ["stay_id", true], ["day_no", true], ["id", false])],
+      fks: declared ? [{ name: "fk", parent: 2, referenced: 1, columns: [{ parent: N("stay_id"), referenced: N("id") }] }] : [],
+    }, e.dialect, ["lab"], e.dialect === "oracle" ? "APP" : null);
+    for (const declared of [true, false]) for (const [sql, first] of [
+      ["SELECT 1 FROM stay_days d JOIN stays s ON d.stay_id = s.|", "id"], ["SELECT 1 FROM stays s JOIN stay_days d ON s.id = d.|", "stay_id"], ["SELECT 1 FROM stays s, stay_days d WHERE d.stay_id = |", "s.id"], ["SELECT 1 FROM stays s, stay_days d WHERE s.id = |", "d.stay_id"],
+    ]) {
+      const at = sql.indexOf("|");
+      const list = complete({ text: sql.slice(0, at), offset: at, dialect: e.dialect, engine: e.engine, schema: index(declared) }).items;
+      expect(list[0].label.toLowerCase(), `${sql} ${declared}`).toBe(first);
+    }
+  });
+});

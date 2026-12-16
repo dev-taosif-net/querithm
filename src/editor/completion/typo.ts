@@ -1,12 +1,18 @@
 // Names one typo away from the word typed (one letter left out, added, wrong, or swapped with the next), for a word nothing
 // matches as it stands (`custmer` → customers, `oredr` → orders). The word may be the start of the name, so a name fits
 // when one edit makes the word a prefix of it. Looked for only when nothing matches better, and ranked below everything
-// that does (rank.ts MATCH_TYPO). The sidecar finds the same names (CompletionFilter).
+// that does (rank.ts MATCH_TYPO). Never for a word that may be right (complete.ts mayBeRight): `cast` is no `cust`. The sidecar finds the same names (CompletionFilter).
 
 /** Shorter words are another word's start as often as a typo. */
 export const TYPO_MIN = 4;
 /** A longer word is compared no further: it is no name's start by then. */
 const TYPO_MAX = 128;
+
+/**
+ * Whether a keyword or a built-in function may stand in for the word: only whole, and from six letters. A shorter or an
+ * unfinished one is another word too often, and what is meant is nearly always a name of the schema or the statement.
+ */
+export const typoOfWord = (word: string, label: string): boolean => word.length >= 6 && label.length === word.length;
 
 /** One edit makes `word` a prefix of `name` (both lower case), and nothing less does. */
 export function oneTypo(word: string, name: string): boolean {
@@ -27,6 +33,9 @@ function rest(word: string, i: number, name: string, j: number): boolean {
   for (; i < word.length; i++, j++) if (word.charCodeAt(i) !== name.charCodeAt(j)) return false;
   return true;
 }
+
+/** The code unit after `letter`; none after the last one (a name is the server's, and may hold it). */
+const after = (letter: string): string | undefined => (letter === "\uffff" ? undefined : String.fromCharCode(letter.charCodeAt(0) + 1));
 
 /** Names in ascending order (by code unit), all lower case. */
 export interface SortedNames { readonly length: number; at(i: number): string }
@@ -61,13 +70,16 @@ export function typoNames(names: SortedNames, word: string, limit: number): numb
         take(head + letter + word.slice(p + 1)); // wrong
         take(head + letter + word.slice(p)); // left out
       }
-      i = first(head + String.fromCharCode(letter.charCodeAt(0) + 1), i, to); // the next letter
+      const next = after(letter);
+      if (next === undefined) break;
+      i = first(head + next, i, to); // the next letter
     }
     if (p + 1 <= n) take(head + word.slice(p + 1)); // one too many
     if (p + 1 < n) take(head + word[p + 1] + word[p] + word.slice(p + 2)); // swapped
     // On to the names that share the next letter too.
     from = first(head + word[p], from, to);
-    to = first(head + String.fromCharCode(word.charCodeAt(p) + 1), from, to);
+    const next = after(word[p]);
+    if (next !== undefined) to = first(head + next, from, to);
   }
   return [...found];
 }

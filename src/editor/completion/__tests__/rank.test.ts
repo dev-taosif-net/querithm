@@ -90,9 +90,11 @@ describe("rank: best match", () => {
 
 describe("rank: sortText", () => {
   it("encodes fields as fixed-width zero-padded segments", () => {
-    expect(sortText(key({ tier: 0, match: 1, group: 3, usage: 5, order: 2, label: "Foo" }))).toBe("0103" + "2" + "999994" + "0002" + "000" + "foo");
-    expect(sortText(key({ tier: 0, match: 1, group: 3, pk: true, usage: 5, order: 2, label: "Foo" }))).toBe("0103" + "1" + "999994" + "0002" + "000" + "foo");
-    expect(sortText(key({ tier: 0, match: 1, group: 3, exact: true, usage: 5, order: 2, label: "Foo" }))).toBe("0103" + "0" + "999994" + "0002" + "000" + "foo");
+    expect(sortText(key({ tier: 0, match: 1, group: 3, usage: 5, order: 2, label: "Foo" }))).toBe("0203" + "2" + "999994" + "0002" + "000" + "foo");
+    expect(sortText(key({ tier: 0, match: 1, group: 3, pk: true, usage: 5, order: 2, label: "Foo" }))).toBe("0203" + "1" + "999994" + "0002" + "000" + "foo");
+    expect(sortText(key({ tier: 0, match: 1, group: 3, exact: true, usage: 5, order: 2, label: "Foo" }))).toBe("0003" + "2" + "999994" + "0002" + "000" + "foo");
+    // The whole word before what it only starts, in any group.
+    expect(sortText(key({ match: 0, group: 8, exact: true, label: "IN" })) < sortText(key({ match: 0, group: 0, pk: true, label: "in_stock" }))).toBe(true);
   });
 
   it("a column named exactly as typed comes before the key, the key before the rest", () => {

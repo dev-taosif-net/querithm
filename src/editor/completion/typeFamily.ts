@@ -40,6 +40,7 @@ export function typeFamily(type: string | null | undefined, dialect: Dialect): F
   let end = 0;
   while (end < t.length && (t[end] === "_" || (t[end] >= "A" && t[end] <= "Z") || (t[end] >= "0" && t[end] <= "9"))) end++;
   const word = t.slice(0, end);
+  if (dialect === "oracle" && word === "LONG" && t.slice(end).trim() === "RAW") return "binary";
   if (dialect === "mySql" && word === "TINYINT" && t.slice(end).trimStart().startsWith("(1)")) return "bool"; // BOOLEAN's own spelling there
   const own = OWN[dialect];
   if (own?.has(word)) return own.get(word);

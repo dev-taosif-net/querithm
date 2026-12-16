@@ -4,7 +4,7 @@
 // review 2026-12-16). It covers the common shape of SELECT, INSERT … SELECT, UPDATE and DELETE on purpose, not a dialect.
 import type { Dialect } from "../../ipc/contract";
 import type { Token } from "./lexer";
-import { reservedWords } from "./keywords";
+import { builtinFunctions, clauseKeywords, dataTypes, queryTailKeywords, reservedWords, statementStartKeywords } from "./keywords";
 import { DIALECTS } from "../../engines";
 
 export interface Reading {
@@ -38,6 +38,19 @@ const grammarWords = (): ReadonlySet<string> => {
   }
   return known;
 };
+
+const WORDS: Partial<Record<Dialect, string[]>> = {};
+/** `word` starts a word of the language: a keyword of any engine, or a function or a type of this one. */
+export function startsWord(word: string, dialect: Dialect): boolean {
+  const sorted = (WORDS[dialect] ??= [...new Set([
+    ...grammarWords(), ...builtinFunctions(dialect), ...dataTypes(dialect).map((t) => t.name), ...statementStartKeywords(dialect), ...queryTailKeywords(dialect),
+    ...["select", "where", "on", "groupBy", "having", "orderBy", "set"].flatMap((c) => clauseKeywords(c, dialect)),
+  ].flatMap((w) => w.toUpperCase().split(/[^\p{L}\p{N}_]+/u)).filter(Boolean))].sort());
+  const key = word.toUpperCase();
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < key) lo = mid + 1; else hi = mid; }
+  return lo < sorted.length && sorted[lo].startsWith(key);
+}
 
 const LITERALS = set("NULL TRUE FALSE");
 /** Types written as one word, after `::`. */

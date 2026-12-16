@@ -86,7 +86,14 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
                 var answer = Complete(service, source, e, r.Doc, text, r.Head.Length + length);
                 ms.Add(Stopwatch.GetElapsedTime(t0).TotalMilliseconds);
                 given.Add(new Answer(length, [.. answer.Select(Number)]));
-                if (answer.Length < CompletionFilter.MaxItems) break;
+                // The next length the webview asks at (list.ts covers): each while the answer is capped, else the first one long
+                // enough for a typo that nothing of a shorter word's answer matches.
+                if (answer.Length >= CompletionFilter.MaxItems) continue;
+                var quote = r.Word.Length > 0 && r.Word[0] is '[' or '"' or '`' ? 1 : 0;
+                if (length - quote >= CompletionTypo.MinWord) break;
+                var longer = Math.Max(length + 1, quote + CompletionTypo.MinWord);
+                while (longer < r.Word.Length && answer.Any(x => CompletionMatch.Matches(r.Word[quote..longer], x.Label))) longer++;
+                length = longer - 1;
             }
             answers[i] = [.. given];
         }
@@ -132,10 +139,11 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
         };
         const string head = "SELECT * FROM orders o WHERE o.";
         var a = AnswerAll(new EngineRequests("x", engine, DialectOf(engine), "shop", engine == Engine.Oracle ? "APP" : null, snapshot, [],
-            [new Request("d", head, "customer_id", "", 0), new Request("d", head, "customer_id", "", 3)]));
-        Assert.Equal([0, 3], a.Answers.Select(x => Assert.Single(x).Length));
-        Assert.All(a.Answers, x => Assert.Contains(x[0].Items, n => a.Items[n].Label == id));
-        Assert.Equal(2, a.Ms.Length);
+            [new Request("d", head, "customer_id", "", 0), new Request("d", head, "customer_id", "", 3), new Request("d", head, "custmer_id", "", 1)]));
+        // Once a word; a second time where the first answer has nothing for it and a typo may (list.ts covers).
+        Assert.Equal([[0], [3], [1, 5]], a.Answers.Select(x => x.Select(y => y.Length).ToArray()));
+        Assert.All(a.Answers, x => Assert.Contains(x[^1].Items, n => a.Items[n].Label == id));
+        Assert.Equal(4, a.Ms.Length);
     }
 
     static string DefaultSchema(Engine engine, string database) => engine switch

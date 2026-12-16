@@ -28,6 +28,12 @@ describe("oneTypo", () => {
     expect(typoNames({ length: names.length, at: (i) => names[i] }, "aboc", 3).length).toBeLessThanOrEqual(3);
   });
 
+  it("ends on a name with the last code unit there is (names come from the server)", () => {
+    const names = ["abc\uffff", "abc\uffffd", "abd", "\uffff", "\uffffbcd", "\uffff\uffff\uffff\uffff"].sort();
+    const at = (i: number) => names[i];
+    for (const w of ["abcd", "abc\uffff", "\uffffbcde", "\uffff\uffff\uffff\uffff", "xbcd"]) expect(typoNames({ length: names.length, at }, w, 10).map(at).sort()).toEqual(names.filter((n) => oneTypo(w, n)));
+  });
+
   it("initials of a snake_case name match as they are", () => {
     for (const [w, n] of [["cid", "customer_id"], ["ol", "order_lines"], ["ola", "order_line_audit"], ["cuid", "customer_id"]]) expect(humpMatch(w, n), w).toBe(true);
   });
@@ -53,7 +59,6 @@ for (const [name, dialect, engine, schemaName] of ENGINES) {
         expect(labels("SELECT p.surnme| FROM patients p", schema)[0]).toBe("surname");
         expect(labels("SELECT * FROM patients p WHERE wieght|", schema)[0]).toBe("p.weight");
       }
-      expect(labels("SELECT * FROM patients p WEHRE|")[0]).toBe("where");
       expect(run("SELECT * FROM patinets|").typos).toBe(true);
     });
 
@@ -64,6 +69,25 @@ for (const [name, dialect, engine, schemaName] of ENGINES) {
       expect(labels("SELECT * FROM qqqqqq|")).toEqual([]);
       // Where a new name is typed there is nothing to correct it to.
       expect(labels("SELECT p.surname AS wieght| FROM patients p")).toEqual([]);
+    });
+
+    it("is not looked for in a word the language has, nor in the start of one", () => {
+      // Each is right as it stands, wherever a list does not offer it.
+      for (const w of ["ILIKE", "RLIKE", "INNER", "DESC", "INTO", "NULLS", "CAST", "DISTINCT", "DIST", "INNE", "COALE", "BETW", "PARTI"]) expect(run(`SELECT * FROM patients p WHERE ${w}|`).typos, w).toBeUndefined();
+      expect(run("SELECT COUNT(DISTINCT cust|").items.filter((i) => i.kind === "func")).toEqual([]);
+    });
+
+    it("is not looked for where the word may be right: before the list's FROM, or written elsewhere in the statement", () => {
+      for (const sql of ["SELECT surnme|", "SELECT surname, wieght|", "SELECT (SELECT surnme| ", "SELECT 1 FROM wards w WHERE w.ward_id IN (SELECT surnme|"]) expect(run(sql).typos, sql).toBeUndefined();
+      expect(run("SELECT wieght| FROM patients").typos).toBe(true);
+      expect(run("SELECT p.floor_no AS wieghtx FROM patients p ORDER BY p.surname, wieght|").typos).toBeUndefined();
+    });
+
+    it("is corrected to a name of the schema or the statement; to a keyword or a built-in only letter for letter", () => {
+      expect(labels("WITH recent AS (SELECT 1 AS x) SELECT * FROM recnet|")[0]).toBe("recent");
+      expect(run("SELECT * FROM patients p WEHRE|").items).toEqual([]); // five letters
+      expect(run("SELECT coalsce| FROM patients").items.filter((i) => i.kind === "func")).toEqual([]); // one letter short
+      expect(labels("SELECT coalecse| FROM patients")[0]).toBe("coalesce");
     });
 
     it("gives way to what tier 2 knows by the word itself, and takes its near names when nobody does", () => {

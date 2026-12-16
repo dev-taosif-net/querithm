@@ -588,6 +588,16 @@ describe("a keyword is ranked, never left out", () => {
     }
   });
 
+  it("ON after a JOIN in a DELETE's or a MERGE's USING", () => {
+    for (const e of by("MySQL", "TiDB")) {
+      expect(top(e, "DELETE FROM o USING orders o JOIN customers c O|", 2), e.name).toContain("ON");
+      expect(keywords(e, "DELETE FROM o USING orders o JOIN customers c ON c.id = o.id |"), e.name).not.toContain("ON");
+      // A join's own USING closes it.
+      expect(keywords(e, "SELECT 1 FROM orders o JOIN customers c USING (id) |"), e.name).not.toContain("ON");
+    }
+    for (const e of by("PostgreSQL", "CockroachDB", "DuckDB")) expect(top(e, "DELETE FROM orders USING customers c JOIN tags t O|", 2), e.name).toContain("ON");
+  });
+
   it("SQL Server's DELETE has a second FROM", () => {
     const ms = one("SQL Server");
     for (const sql of ["DELETE FROM orders F|", "DELETE FROM o F|", "DELETE orders F|", "DELETE FROM orders OUTPUT deleted.id F|"]) expect(top(ms, sql, 2), sql).toContain("FROM");

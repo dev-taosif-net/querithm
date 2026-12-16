@@ -480,8 +480,9 @@ function placeAt(T: readonly Token[], start: number, k: number, dialect: Dialect
     if (w === "FROM" && p !== "DISTINCT") out.froms++;
     if (inJoins) {
       if (w === "JOIN" || w === "STRAIGHT_JOIN") { if (joinCondition(T, i, dialect) === "wants" && !(w === "STRAIGHT_JOIN" && beforeList(T, i))) out.openJoins++; }
-      else if ((w === "ON" && p !== "DISTINCT" && !["CONFLICT", "DUPLICATE", "CLUSTER"].includes(word(T, i + 1))) || w === "USING") out.openJoins--;
-      else if (w === "FROM" || w === "SELECT" || w === "UPDATE" || SET_OPERATORS.has(w)) inJoins = false;
+      else if ((w === "ON" && p !== "DISTINCT" && !["CONFLICT", "DUPLICATE", "CLUSTER"].includes(word(T, i + 1))) || (w === "USING" && isSign(T[i + 1], "(") && !QUERY_VERBS.has(word(T, i + 2)))) out.openJoins--;
+      // The USING of a DELETE or a MERGE starts a list of tables, as FROM does.
+      else if (w === "USING" || w === "FROM" || w === "SELECT" || w === "UPDATE" || SET_OPERATORS.has(w)) inJoins = false;
     }
     if (w === "SELECT") out.selected = true;
     // A verb, not the function REPLACE(…) or the hint of an INNER MERGE JOIN.

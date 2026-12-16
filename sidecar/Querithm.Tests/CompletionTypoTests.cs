@@ -28,6 +28,14 @@ public class CompletionTypoTests
         Assert.Empty(Filter("qqqqqqq", "customers"));
     }
 
+    [Theory]
+    [InlineData("cust", "CAST", false), InlineData("slect", "SELECT", false), InlineData("coalsce", "coalesce", false), InlineData("coalecse", "coalesce", true), InlineData("SELCET", "SELECT", true)]
+    public void A_keyword_or_a_function_only_whole_and_from_six_letters(string word, string label, bool listed)
+    {
+        foreach (var kind in (CompletionKind[])[CompletionKind.Keyword, CompletionKind.Func])
+            Assert.Equal(listed ? [label] : [], CompletionFilter.Apply([new CompletionItem { Label = label, Kind = kind }], "SELECT " + word, 7 + word.Length, CancellationToken.None).Select(i => i.Label));
+    }
+
     [Fact]
     public void A_cancelled_request_stops_in_the_second_pass_too()
     {
