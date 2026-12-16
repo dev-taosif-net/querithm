@@ -1,5 +1,5 @@
 {
-  "date": "2026-12-16T06:43:41.528Z",
+  "date": "2026-12-16T06:48:35.387Z",
   "os": "Windows_NT 10.0.26300",
   "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
   "cores": 12,
@@ -389,6 +389,27 @@
         "tidb:3 `ON DUPLICATE KEY UPDATE messages = |` column m.id → \"m.id\": no source m (2×)"
       ]
     },
+    "43holdout": {
+      "metric": "Hold-out statements: words that a list lacks at some length while they are typed or edited",
+      "unit": "words",
+      "target": 12000,
+      "value": 5418,
+      "pass": true,
+      "exact": "count",
+      "parts": {
+        "mssql": 859,
+        "pg": 898,
+        "mysql": 766,
+        "oracle": 760,
+        "sqlite": 446,
+        "duckdb": 447,
+        "clickhouse": 560,
+        "cockroachdb": 344,
+        "tidb": 338
+      },
+      "statements": 920,
+      "words": 26390
+    },
     "43empty": {
       "metric": "Completion corpus: lists asked for that have no row",
       "unit": "%",
@@ -434,87 +455,87 @@
       "metric": "Completion corpus: tier 1 per position (p95, node, slowest engine)",
       "unit": "ms",
       "target": 5,
-      "value": 0.77,
+      "value": 1.29,
       "pass": true,
       "slowest": "mssql",
       "parts": {
-        "mssql": 0.77,
-        "pg": 0.5,
-        "mysql": 0.51,
-        "oracle": 0.45,
-        "sqlite": 0.37,
-        "duckdb": 0.5,
-        "clickhouse": 0.39,
-        "cockroachdb": 0.37,
-        "tidb": 0.46
+        "mssql": 1.29,
+        "pg": 0.97,
+        "mysql": 0.56,
+        "oracle": 0.63,
+        "sqlite": 0.69,
+        "duckdb": 0.64,
+        "clickhouse": 0.5,
+        "cockroachdb": 0.63,
+        "tidb": 0.84
       },
       "mergeAndMonacoOrder": {
-        "mssql": 0.42,
-        "pg": 0.28,
-        "mysql": 0.27,
-        "oracle": 0.24,
-        "sqlite": 0.22,
-        "duckdb": 0.25,
-        "clickhouse": 0.22,
-        "cockroachdb": 0.2,
-        "tidb": 0.25
+        "mssql": 0.67,
+        "pg": 0.54,
+        "mysql": 0.33,
+        "oracle": 0.31,
+        "sqlite": 0.4,
+        "duckdb": 0.35,
+        "clickhouse": 0.26,
+        "cockroachdb": 0.36,
+        "tidb": 0.52
       }
     },
     "43tier2": {
       "metric": "Completion corpus: tier 2 per request (p95, in process, slowest engine)",
       "unit": "ms",
       "target": 150,
-      "value": 3.51,
+      "value": 64.93,
       "pass": true,
       "slowest": "mssql",
       "parts": {
-        "mssql": 3.51,
-        "pg": 0.32,
-        "mysql": 0.23,
-        "oracle": 0.29,
-        "sqlite": 0.3,
-        "duckdb": 0.35,
+        "mssql": 64.93,
+        "pg": 0.24,
+        "mysql": 0.21,
+        "oracle": 0.23,
+        "sqlite": 0.15,
+        "duckdb": 0.32,
         "clickhouse": 0.21,
-        "cockroachdb": 0.29,
-        "tidb": 0.31
+        "cockroachdb": 0.23,
+        "tidb": 0.25
       }
     },
     "43tier2large": {
       "metric": "Tier 2 on the 5,000-table schema of #4b: FROM | / FROM Tab| / JOIN | (p95, in process, slowest engine and statement)",
       "unit": "ms",
       "target": 150,
-      "value": 53.35,
+      "value": 86.52,
       "pass": true,
-      "slowest": "mssql",
+      "slowest": "duckdb",
       "parts": {
-        "mssql": 53.35,
-        "pg": 31.96,
-        "mysql": 25.97,
-        "oracle": 16.03,
-        "sqlite": 14.09,
-        "duckdb": 15.6,
-        "clickhouse": 14.93,
-        "cockroachdb": 21.87,
-        "tidb": 13.66
+        "mssql": 43.1,
+        "pg": 31.36,
+        "mysql": 27.88,
+        "oracle": 26.73,
+        "sqlite": 39.84,
+        "duckdb": 86.52,
+        "clickhouse": 58.2,
+        "cockroachdb": 41.7,
+        "tidb": 51.36
       }
     },
     "43tier2ctes": {
       "metric": "Tier 2 through 8 chained CTEs of 30 columns (#5c's statement; p95, in process, slowest engine)",
       "unit": "ms",
       "target": 50,
-      "value": 3.53,
-      "pass": true,
+      "value": 108.04,
+      "pass": false,
       "slowest": "mssql",
       "parts": {
-        "mssql": 3.53,
-        "pg": 1.28,
-        "mysql": 1.36,
-        "oracle": 1.22,
-        "sqlite": 1.05,
-        "duckdb": 1.36,
-        "clickhouse": 1.21,
-        "cockroachdb": 1.49,
-        "tidb": 1.43
+        "mssql": 108.04,
+        "pg": 2.91,
+        "mysql": 2.8,
+        "oracle": 2.06,
+        "sqlite": 2.93,
+        "duckdb": 2.89,
+        "clickhouse": 2.35,
+        "cockroachdb": 1.44,
+        "tidb": 2.03
       }
     }
   }

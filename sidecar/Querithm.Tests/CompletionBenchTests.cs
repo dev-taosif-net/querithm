@@ -27,7 +27,7 @@ namespace Querithm.Tests;
 public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
 {
     public sealed record Request(string Doc, string Head, string Word, string Tail, int From);
-    public sealed record EngineRequests(string File, Engine Engine, Dialect Dialect, string Database, string? Schema, SchemaSnapshot Snapshot, string[] Queries, Request[] Requests);
+    public sealed record EngineRequests(string File, Engine Engine, Dialect Dialect, string Database, string? Schema, SchemaSnapshot Snapshot, string[] Queries, Request[] Requests, Request[]? Holdout = null);
     public sealed record Answer(int Length, int[] Items);
     public sealed record EngineAnswers(CompletionItem[] Items, Answer[][] Answers, double[] Ms);
 
@@ -114,6 +114,8 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
             var sw = Stopwatch.StartNew();
             var a = AnswerAll(e);
             File.WriteAllText(Path.Combine(dir, $"answers-{e.File}.json"), JsonSerializer.Serialize(a, Json.Options));
+            // The hold-out set (holdout.ts), apart: its times are not the corpus'.
+            if (e.Holdout is { } holdout) File.WriteAllText(Path.Combine(dir, $"holdout-{e.File}.json"), JsonSerializer.Serialize(AnswerAll(e with { Requests = holdout }), Json.Options));
             output.WriteLine($"{e.File}: {a.Ms.Length} requests in {sw.ElapsedMilliseconds} ms, {a.Items.Length} items");
         }
         File.WriteAllText(Path.Combine(dir, "fixtures.json"), JsonSerializer.Serialize(new { large = all.ToDictionary(e => e.File, LargeSchemaP95), ctes = all.ToDictionary(e => e.File, ChainedCtesP95) }, Json.Options));

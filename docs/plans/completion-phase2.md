@@ -120,7 +120,7 @@ offers `tag.id`: ClickHouse compares names exactly (C4). The corpus names no tab
 ### The wrong insertions fixed (2026-12-16)
 
 What a list puts first follows what is written before it (ARCHITECTURE §9 "What can follow"), and seven scopes were read
-wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-06-43-41-windows.json`):
+wrong. No ranking rule changed. Before → after, on the same scorer (the baseline above; `2026-12-16-06-48-35-windows.json`):
 
 | Engine | Name starts | Inside a word, before | Inside a word, after | Keys per 100 characters | Wrong text | Wrong top row | Empty |
 |---|---|---|---|---|---|---|---|
@@ -140,7 +140,7 @@ met; the wrong top rows left are in [OPEN-ITEMS](../OPEN-ITEMS.md#completion-and
 this compared every position of this corpus one by one and lost none, and was still wrong: a review typed 512 statements of
 its own and found 134 contexts where the right word was gone. The corpus cannot prove what it does not hold. Since then an
 item is left out only in a statement read to its last token, ranked lower anywhere else, and the review's statements are a
-second set that is checked word by word.
+second set that is checked word by word (`43holdout`, `scripts/bench/completion/holdout/`).
 
 ### The goals by kind of position
 

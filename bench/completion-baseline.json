@@ -1,6 +1,6 @@
 {
-  "corpus": "6dd5b6d45507e300",
-  "scorer": "541b6288d6833b56",
+  "corpus": "dbcd52e7e18a48fe",
+  "scorer": "68f7f93e731ca945",
   "metrics": {
     "43start": {
       "value": 81.54,
@@ -126,6 +126,20 @@
         "clickhouse": 0,
         "cockroachdb": 2,
         "tidb": 2
+      }
+    },
+    "43holdout": {
+      "value": 5418,
+      "parts": {
+        "mssql": 859,
+        "pg": 898,
+        "mysql": 766,
+        "oracle": 760,
+        "sqlite": 446,
+        "duckdb": 447,
+        "clickhouse": 560,
+        "cockroachdb": 344,
+        "tidb": 338
       }
     },
     "43empty": {

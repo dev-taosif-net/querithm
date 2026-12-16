@@ -50,6 +50,9 @@ const p95 = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s
 const round = (x) => Math.round(x * 100) / 100;
 const caseText = (c) => `${c.query} \`${c.at}\` ${c.row}: ${c.why}${c.times > 1 ? ` (${c.times}×)` : ""}`;
 
+/** The hold-out set's result per engine, apart from the corpus' metrics: what each list lacks (completion/holdout.ts). */
+export const holdoutOfRun = ({ score }) => score.holdout;
+
 /**
  * The run as §14's metrics: [id, value, extra fields of the result]. An `exact` one is the same for a commit on any
  * machine, and is held to the committed baseline by its rule (completion/baseline.mjs ALLOWED): a "share" of misses, a
@@ -75,6 +78,10 @@ export function completionResults({ score, fixtures }) {
     exact("43keys", "keys", { detail: Object.fromEntries(score.engines.map((e) => [e.file, e.keys])) }),
     exact("43wrong", "wrongIntended", { cases: score.engines.flatMap((e) => e.wrongIntended.map(caseText)) }, "count"),
     exact("43tab", "wrongTop", { positionsWithList: sum((e) => e.topRows), cases: score.engines.flatMap((e) => e.wrongTop.map(caseText)) }, "count"),
+    ["43holdout", Object.values(score.holdout).reduce((n, h) => n + Object.keys(h.missing).length, 0), {
+      exact: "count", parts: Object.fromEntries(Object.entries(score.holdout).map(([file, h]) => [file, Object.keys(h.missing).length])),
+      statements: Object.values(score.holdout).reduce((n, h) => n + h.statements, 0), words: Object.values(score.holdout).reduce((n, h) => n + h.words, 0),
+    }],
     exact("43empty", "empty"),
     exact("43requests", "requests", { fastTyping: Math.round((1000 * sum((e) => e.requests.fast)) / sum((e) => e.requests.characters)), afterSpace: Math.round((1000 * sum((e) => e.requests.afterSpace)) / sum((e) => e.requests.characters)), characters: sum((e) => e.requests.characters) }, "perThousand"),
     slowest("43tier1", times("tier1Ms"), { mergeAndMonacoOrder: times("listMs") }),

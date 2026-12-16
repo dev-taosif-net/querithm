@@ -28,8 +28,8 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { bigPlpgsql, bigPlsqlTier2, bigProc, bigResultQuery } from "./gen-schema.mjs";
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
-import { completionResults, runCompletionBench } from "./completion.mjs";
-import { BASELINE, UPDATE, baselineOf, benchHash, compareWithBaseline, readBaseline, writeBaseline } from "./completion/baseline.mjs";
+import { completionResults, holdoutOfRun, runCompletionBench } from "./completion.mjs";
+import { BASELINE, HOLDOUT, UPDATE, baselineOf, benchHash, compareHoldout, compareWithBaseline, holdoutOf, readBaseline, readHoldoutFile, writeBaseline, writeHoldoutFile } from "./completion/baseline.mjs";
 import { findRegressions } from "./regression.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -181,6 +181,8 @@ const TARGETS = {
   "43before": ["Completion corpus: a column typed before its FROM: positions where the right row is not the first", "%", 40],
   "43before5": ["Completion corpus: a column typed before its FROM: positions where the right row is not among the first five", "%", 15],
   "43empty": ["Completion corpus: lists asked for that have no row", "%", 2],
+  // The hold-out set (completion/holdout.ts): no goal to reach, a number that must not grow; a word lost fails by itself.
+  "43holdout": ["Hold-out statements: words that a list lacks at some length while they are typed or edited", "words", 5500],
   "43requests": ["Completion corpus: lang.complete requests per 1,000 typed characters (200 ms a key, nothing accepted)", "requests", 200],
   "43tier1": ["Completion corpus: tier 1 per position (p95, node, slowest engine)", "ms", 5],
   "43tier2": ["Completion corpus: tier 2 per request (p95, in process, slowest engine)", "ms", 150],
@@ -2472,6 +2474,7 @@ function compare(file) {
  * The completion corpus against its committed baseline (completion/baseline.mjs): the number of regressions, and whether
  * the run fails for having nothing to compare with — on CI, where the committed baseline must be the committed corpus'.
  */
+let holdout; // the completion bench's hold-out set, when this run measured it
 function compareCompletion() {
   if (!Object.values(results).some((r) => r?.exact)) {
     if (args.includes("--update-baseline")) console.log("  baseline NOT rewritten: this run did not measure the completion corpus");
@@ -2482,18 +2485,23 @@ function compareCompletion() {
   const line = (r) => `#${r.id} ${r.metric}: ${r.from} → ${r.to} ${r.unit}`;
   for (const r of c.better) console.log(`  better than the baseline ${line(r)}`);
   for (const r of c.slipped) console.log(`  WORSE, within the tolerance ${line(r)}`);
+  // Word by word: one that a list held and lacks now is a regression whatever else was gained (completion/holdout.ts).
+  const h = compareHoldout(holdout, readHoldoutFile(), hash);
+  for (const l of h.lost) console.log(`  ${args.includes("--update-baseline") ? "WORSE" : "REGRESSION"} #43holdout no longer in the list: ${l.engine} ${l.id} \`${l.where}\``);
+  if (h.found) console.log(`  #43holdout: ${h.found} words are in the list that were not`);
   if (args.includes("--update-baseline")) {
     for (const r of c.worse) console.log(`  WORSE than the old baseline, past the tolerance ${line(r)}`);
     if (!c.compared) console.log(`  ${c.why}: a difference above may come from that, not from the product`);
-    console.log(`  taken over: ${c.better.length} better, ${c.slipped.length} worse within the tolerance, ${c.worse.length} worse past it`);
+    console.log(`  taken over: ${c.better.length} better, ${c.slipped.length} worse within the tolerance, ${c.worse.length} worse past it, ${h.lost.length} words of the hold-out lost`);
     writeBaseline(baselineOf(results, hash));
-    console.log(`  baseline rewritten: ${path.relative(root, BASELINE)}; commit it with the change it is of`);
+    writeHoldoutFile(holdoutOf(holdout, hash));
+    console.log(`  baseline rewritten: ${path.relative(root, BASELINE)}, ${path.relative(root, HOLDOUT)}; commit them with the change they are of`);
     return { regressions: 0, missing: false };
   }
   if (!c.compared) console.log(`  COMPLETION ACCURACY NOT COMPARED: ${c.why}. Rewrite it on the commit to compare with: ${UPDATE}`);
   for (const r of c.worse) console.log(`  ${c.compared ? "REGRESSION" : "worse"} ${line(r)} (against the committed baseline)`);
   if (c.better.length && !c.worse.length) console.log(`  if this change is meant to improve completion, commit the new baseline with it: ${UPDATE}`);
-  return { regressions: c.compared ? c.worse.length : 0, missing: !c.compared && !!process.env.CI };
+  return { regressions: (c.compared ? c.worse.length : 0) + h.lost.length, missing: (!c.compared || !h.compared) && !!process.env.CI };
 }
 
 if (only === "engine" || only === "all") await engineMetrics();
@@ -2521,6 +2529,7 @@ if (only === "all" || only === "completion") {
   console.log("completion corpus (tier 1, tier 2 and Monaco's ranking, nine engines)");
   await runCompletionBench().then((run) => {
     for (const [id, value, extra] of completionResults(run)) record(id, value, extra);
+    holdout = holdoutOfRun(run);
   }).catch((e) => {
     stepErrors.push("completion corpus");
     for (const k of Object.keys(TARGETS).filter((k) => k.startsWith("43"))) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };

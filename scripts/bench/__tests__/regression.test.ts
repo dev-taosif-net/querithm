@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 // @ts-expect-error -- a plain .mjs script without type declarations.
 import { findRegressions } from "../regression.mjs";
 // @ts-expect-error -- as above.
-import { baselineOf, benchHash, compareWithBaseline, readBaseline } from "../completion/baseline.mjs";
+import { baselineOf, benchHash, compareHoldout, compareWithBaseline, holdoutOf, readBaseline, readHoldoutFile } from "../completion/baseline.mjs";
 
 const here = { cpu: "A", cores: 8 };
 const ms = (value: number, target = 100) => ({ metric: "m", unit: "ms", target, value });
@@ -74,5 +74,31 @@ describe("the completion baseline", () => {
   it("is committed for the committed corpus and scorer (else: pnpm bench -- --completion --update-baseline)", () => {
     const { corpus, scorer } = readBaseline();
     expect({ corpus, scorer }).toEqual(benchHash());
+    const holdout = readHoldoutFile();
+    expect({ corpus: holdout.corpus, scorer: holdout.scorer }).toEqual(benchHash());
+  });
+});
+
+describe("the hold-out set's file", () => {
+  const hash = { corpus: "c", scorer: "s" };
+  const run = (missing: Record<string, number>) => ({ pg: { statements: 2, words: 9, missing, where: Object.fromEntries(Object.keys(missing).map((k) => [k, `at ${k}`])) } });
+  const file = holdoutOf(run({ "common#1:2": 3, "common#1:7e": 1, "pg#4:1": 2 }), hash);
+  const lost = (missing: Record<string, number>) => compareHoldout(run(missing), file, hash).lost.map((l: { id: string }) => l.id);
+
+  it("keeps the words some list lacks, a statement a line", () => {
+    expect(file).toEqual({ ...hash, engines: { pg: { "common#1": "2:3 7e:1", "pg#4": "1:2" } } });
+  });
+
+  it("names every word lost, also when as many were gained", () => {
+    expect(lost({ "common#1:2": 3, "common#1:7e": 1, "pg#4:1": 2 })).toEqual([]);
+    expect(lost({ "pg#4:1": 2 })).toEqual([]);
+    expect(lost({ "common#1:3": 1 })).toEqual(["common#1:3"]); // three words found, one lost
+    expect(lost({ "common#1:2": 4 })).toEqual(["common#1:2"]); // at one more of its lengths
+    expect(compareHoldout(run({ "common#1:3": 1 }), file, hash)).toMatchObject({ compared: true, found: 3, lost: [{ engine: "pg", where: "at common#1:3" }] });
+  });
+
+  it("compares nothing without a file of the same corpus and scorer", () => {
+    expect(compareHoldout(run({ a: 1 }), null, hash)).toMatchObject({ compared: false, lost: [] });
+    expect(compareHoldout(run({ a: 1 }), file, { ...hash, scorer: "other" })).toMatchObject({ compared: false, lost: [] });
   });
 });

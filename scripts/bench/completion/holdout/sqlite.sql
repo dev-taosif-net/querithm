@@ -1,0 +1,69 @@
+SELECT id FROM customers WHERE email GLOB 'a*' AND email NOT GLOB 'b*' OR email REGEXP 'c' AND email NOT REGEXP 'd' ORDER BY id
+
+SELECT id FROM customers WHERE email MATCH 'x' AND id = 1
+
+SELECT id FROM customers WHERE email NOT NULL AND phone ISNULL AND id NOTNULL
+
+SELECT id FROM orders WHERE status IS 'x' AND status IS NOT 'y' AND id IS NOT NULL
+
+SELECT name COLLATE NOCASE AS n FROM products WHERE name = 'x' COLLATE NOCASE AND id = 1 ORDER BY name COLLATE NOCASE DESC NULLS LAST LIMIT 5 OFFSET 5
+
+SELECT id FROM orders INDEXED BY ix1 WHERE id = 1
+
+SELECT id FROM orders NOT INDEXED WHERE id = 1
+
+INSERT OR REPLACE INTO tags (id, name) VALUES (1, 'a')
+
+INSERT OR IGNORE INTO tags (id, name) SELECT id, name FROM brands WHERE true ON CONFLICT (id) DO UPDATE SET name = excluded.name WHERE excluded.id > 1
+
+REPLACE INTO tags (id, name) VALUES (1, 'a')
+
+UPDATE OR IGNORE tags SET name = 'x' WHERE id = 1
+
+UPDATE orders SET status = c.status FROM customers c WHERE c.id = orders.customer_id RETURNING id
+
+DELETE FROM orders WHERE id = 1 RETURNING id AS gone
+
+CREATE TABLE t8 (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE ON CONFLICT REPLACE, total REAL GENERATED ALWAYS AS (a * b) STORED, FOREIGN KEY (id) REFERENCES orders (id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED) STRICT, WITHOUT ROWID
+
+CREATE INDEX IF NOT EXISTS ix8 ON orders (status COLLATE NOCASE DESC) WHERE status IS NOT NULL AND id > 1
+
+CREATE TRIGGER tr AFTER INSERT ON orders WHEN NEW.id > 1 AND NEW.status IS NOT NULL BEGIN UPDATE tags SET name = 'x' WHERE id = NEW.id; INSERT INTO tags (name) VALUES ('x'); END
+
+CREATE TRIGGER tr2 BEFORE UPDATE OF status ON orders FOR EACH ROW BEGIN SELECT RAISE(ABORT, 'x') WHERE NEW.id < 1; END
+
+CREATE VIRTUAL TABLE ft USING fts5(a, b)
+
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10) SELECT i FROM n
+
+WITH n(i) AS (VALUES (1), (2)) SELECT i FROM n WHERE i > 1
+
+SELECT COUNT(*) FILTER (WHERE id > 1) OVER (PARTITION BY status) AS n FROM orders
+
+SELECT value FROM json_each('[1]') WHERE value > 1
+
+SELECT j.value AS v FROM orders o, json_each(o.notes) j WHERE j.value = 'x'
+
+SELECT notes ->> '$.a' AS a FROM orders WHERE notes ->> '$.a' IS NOT NULL
+
+PRAGMA table_info(orders)
+
+EXPLAIN QUERY PLAN SELECT * FROM orders WHERE id = 1
+
+SELECT id, offset, name FROM orders WHERE id = 1
+
+SELECT id FROM orders LEFT JOIN customers USING (id) WHERE id = 1
+
+SELECT id FROM orders NATURAL LEFT JOIN customers
+
+SELECT SUM(total_amount) OVER w AS s FROM orders WINDOW w AS (PARTITION BY status ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)
+
+SELECT id FROM orders UNION VALUES (1)
+
+SELECT IIF(id = 1 AND status = 'x', 1, 0) AS f FROM orders
+
+BEGIN IMMEDIATE TRANSACTION
+
+ATTACH DATABASE 'x' AS y
+
+SELECT id FROM orders WHERE id IN (1, 2) AND status LIKE 'a' ESCAPE '!' AND id = 1
