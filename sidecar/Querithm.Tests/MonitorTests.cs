@@ -241,10 +241,36 @@ public class MonitorTests
         Assert.Contains(99L, g.HeadBlockers);
     }
 
+    /// <summary>A list that counts the rows read from it, one by one or in a loop.</summary>
+    sealed class CountedRows(ActivityRow[] rows) : IReadOnlyList<ActivityRow>
+    {
+        public long Reads { get; private set; }
+        public int Count => rows.Length;
+        public ActivityRow this[int i] { get { Reads++; return rows[i]; } }
+        public IEnumerator<ActivityRow> GetEnumerator() { foreach (var r in rows) { Reads++; yield return r; } }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    static ActivityRow[] Tree(int nodes) => Enumerable.Range(1, nodes).Select(i => Row(i, blockedBy: i == 1 ? [] : [Math.Max(1, i / 2)])).ToArray();
+
+    /// <summary>
+    /// The tree reads each row three times, however many there are. The time below let a lookup through that scans the list
+    /// (4.2 ms of its 5, at 253 reads a row); a scan of Build's own collections shows only there.
+    /// </summary>
+    [Theory]
+    [InlineData(1_000)]
+    [InlineData(4_000)]
+    public void B10_the_tree_reads_each_row_a_few_times(int nodes)
+    {
+        var rows = new CountedRows(Tree(nodes));
+        Assert.Equal([1L], BlockingGraph.Build(rows).HeadBlockers);
+        Assert.InRange(rows.Reads, nodes, 4L * nodes);
+    }
+
     [Fact]
     public void B10_a_1000_node_tree_builds_within_5ms()
     {
-        var rows = Enumerable.Range(1, 1_000).Select(i => Row(i, blockedBy: i == 1 ? [] : [Math.Max(1, i / 2)])).ToArray();
+        var rows = Tree(1_000);
         // Warm up past tiered JIT: a method is recompiled at tier 1 after 30 calls, counted only once the 100 ms
         // call-counting delay has passed, and the compile runs in the background. One warm-up call measured tier-0
         // code (p95 9–44 ms on a loaded machine against a median under 1 ms). The monitor builds the tree on every
