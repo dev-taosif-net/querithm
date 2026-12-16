@@ -951,6 +951,7 @@ class Analyzer {
     let i = s + 1;
     const w0 = W(T[i]);
     if (w0 === "DISTINCT" || w0 === "ALL") i++;
+    if (w0 === "DISTINCT" && W(T[i]) === "ON" && isPunct(T[i + 1], "(")) i = (this.match(i + 1) < 0 ? this.b : this.match(i + 1)) + 1; // DISTINCT ON (a) b
     if (W(T[i]) === "TOP") {
       i++;
       if (isPunct(T[i], "(")) i = (this.match(i) < 0 ? e : this.match(i)) + 1; else i++;
@@ -1134,6 +1135,11 @@ class Analyzer {
     return out;
   }
 
+  /** The ORDER BY the cursor is in is the query's own, not a window's or an aggregate's: no parenthesis is open around it but the query's. */
+  isOwnOrderBy(open: number, cursor: number): boolean {
+    return open < this.a || W(this.T[open + 1]) === "SELECT" || W(this.T[open + 1]) === "WITH" || cursor < open;
+  }
+
   nonAggregatedProjections(open: number, cursor: number): string[] {
     const T = this.T;
     let s = -1;
@@ -1145,6 +1151,7 @@ class Analyzer {
     let i = s + 1;
     const w0 = W(T[i]);
     if (w0 === "DISTINCT" || w0 === "ALL") i++;
+    if (w0 === "DISTINCT" && W(T[i]) === "ON" && isPunct(T[i + 1], "(")) i = (this.match(i + 1) < 0 ? this.b : this.match(i + 1)) + 1; // DISTINCT ON (a) b
     if (W(T[i]) === "TOP") {
       i++;
       if (isPunct(T[i], "(")) i = (this.match(i) < 0 ? this.b : this.match(i)) + 1; else i++;
@@ -2269,8 +2276,13 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
       ctx.setTarget = true;
     }
   }
-  if (clause === "groupBy") {
-    ctx.nonAggregatedColumns = an.nonAggregatedProjections(frame.open, k);
+  if (clause === "groupBy" || clause === "orderBy") {
+    const listed = listedAt(text, T, k);
+    if (listed.length) ctx.listedColumns = listed;
+    const plain = an.nonAggregatedProjections(frame.open, k);
+    // `GROUP BY a, |`: the ones still to come.
+    if (clause === "groupBy") ctx.nonAggregatedColumns = plain.filter((c) => !listed.includes(c.toLowerCase()));
+    else if (plain.length && an.isOwnOrderBy(frame.open, k)) ctx.selectedColumns = plain;
   }
   // After `x.` too in ORDER BY: postfix completion takes an alias there (`x.desc`).
   if (clause === "orderBy" || (clause === "groupBy" && GROUP_BY_ALIASES[dialect] && qualifier === undefined)) {
@@ -2283,6 +2295,7 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   }
   if (slot) ctx.slot = slot;
   if (qualifier === undefined && (clause === "from" || clause === "join") && isPunct(T[k], "(") && (["FROM", "JOIN", "APPLY", "LATERAL"].includes(W(T[k - 1])) || isPunct(T[k - 1], "(") || isPunct(T[k - 1], ","))) ctx.opensQuery = true;
+  if (clause === "on" && W(T[beforeQualifier]) === "ON") ctx.startsJoinCondition = true;
   if (EXPRESSION_CLAUSES.has(clause) || clause === "set") {
     const expected = expectedAt(T, loc.start, beforeQualifier, clause === "set");
     if (expected) ctx.expected = expected;
@@ -2290,6 +2303,29 @@ function scanImpl(text: string, offset: number, dialect: Dialect, depth: number,
   if (qualifier === undefined) ctx.follow = followAt(T, loc.start, k, dialect, frame.fn === "colDefs" ? "unknown" : clause);
   if (dialect === "tsql") attachTempColumns(ctx.tablesInScope, text, T, k, dialect, stream.marks);
   return ctx;
+}
+
+/** The plain columns a GROUP BY / ORDER BY list holds before the item being typed after token `k`, lower case, as written. */
+function listedAt(text: string, T: Token[], k: number): string[] {
+  const out: string[] = [];
+  let end = -1;
+  for (let i = k, depth = 0, n = 0; i >= 0 && n < 400; i--, n++) {
+    if (isPunct(T[i], ")")) depth++;
+    else if (isPunct(T[i], "(")) { if (depth === 0) return []; depth--; }
+    if (depth > 0) continue;
+    const by = W(T[i]) === "BY";
+    if (!by && !isPunct(T[i], ",")) continue;
+    if (end >= 0) {
+      let last = end;
+      while (last > i + 1 && ["ASC", "DESC", "FIRST", "LAST", "NULLS"].includes(W(T[last]))) last--;
+      let name = i + 1 <= last;
+      for (let j = i + 1; j <= last; j++) if ((j - i) % 2 === 1 ? !isNameTok(T[j]) : !isPunct(T[j], ".")) name = false;
+      if (name) out.push(text.slice(T[i + 1].start, T[last].end).toLowerCase());
+    }
+    if (by) return out;
+    end = i - 1;
+  }
+  return [];
 }
 
 /**

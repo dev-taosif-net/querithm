@@ -298,7 +298,7 @@ describe("complete: DECLARE, USE, INSERT", () => {
   it("insert columns: non-identity first, identity last, computed excluded", () => {
     const items = itemsOf("INSERT INTO dbo.Orders (|");
     const cols = labels(items.filter((i) => i.kind === "column"));
-    expect(cols).toEqual(["CustomerId", "OrderDate", "Status", "TotalAmount", "OrderId"]);
+    expect(cols).toEqual(["CustomerId", "OrderDate", "TotalAmount", "Status", "OrderId"]); // in the table's order
     expect(labels(itemsOf("INSERT INTO dbo.OrderItems (|"))).not.toContain("LineTotal");
   });
   it("insert columns exclude already listed ones", () => {

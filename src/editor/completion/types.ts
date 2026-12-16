@@ -108,12 +108,18 @@ export interface CursorContext {
   selectAliases?: { name: string; quoted: boolean }[];
   /** Non-aggregated columns extracted from SELECT projection for GROUP BY. */
   nonAggregatedColumns?: string[];
+  /** ORDER BY: the select list's plain columns, as they are written there. */
+  selectedColumns?: string[];
+  /** GROUP BY / ORDER BY: the columns the list names already (lower case, as written). */
+  listedColumns?: string[];
   /**
    * A slot of context breadth (breadth.ts; completion audit Phase 1 item 5): DDL / DCL / session statements, hints, date
    * parts, collations, CONVERT styles, sequences. When set, it alone says what the list holds, and the sidecar's tier 2
    * is not asked (it reads none of these slots).
    */
   special?: Special;
+  /** A join's condition starts here (`JOIN b ON |`, `ON b.|`). */
+  startsJoinCondition?: boolean;
   /** What kind of value the place wants, from the tokens before it (expected.ts). */
   expected?: Expected;
   /** A `(` was opened right before the word in a FROM clause (`FROM (|`, `JOIN (|`): a query comes there. */

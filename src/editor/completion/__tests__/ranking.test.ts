@@ -168,3 +168,51 @@ describe("the row an upsert was to insert", () => {
     for (const e of ENGINES) for (const sql of ["UPDATE wards SET floor = |", "SELECT 1 FROM wards WHERE floor = |"]) expect(labels(e, sql).filter((l) => l.startsWith("excluded") || l.startsWith("values(")), `${e.name} ${sql}`).toEqual([]);
   });
 });
+
+describe("the table and the columns at hand", () => {
+  each("a join's condition: whole ones first, then the ends of the keys between the tables, the new table's before the others'", (e) => {
+    const sql = "SELECT 1 FROM patients p JOIN visits v ON |";
+    expect(items(e, sql)[0], e.name).toMatchObject({ kind: "snippet" });
+    expect(labels(e, sql)[0]).toMatch(/^v\.patient_id = p\.id$|^p\.id = v\.patient_id$/);
+    expect(columns(e, sql).slice(0, 2)).toEqual(["v.patient_id", "p.id"]);
+    expect(columns(e, sql, { fks: false }).slice(0, 2)).toEqual(["v.patient_id", "p.id"]);
+    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.|")[0]).toBe("patient_id");
+    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON p.|")[0]).toBe("id");
+    // Three tables: the last one's keys to what stands before it.
+    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.patient_id = p.id JOIN doctors d ON |")[0]).toBe("d.id");
+    // A joined CTE has no key we know: its columns and its name all the same, the condition has to name it.
+    const cte = `WITH seen AS (SELECT patient_id, MAX(began) AS latest FROM visits GROUP BY patient_id) SELECT 1 FROM patients p JOIN seen s ON |`;
+    expect(columns(e, cte).slice(0, 2).sort()).toEqual(["s.latest", "s.patient_id"]);
+    expect(labels(e, cte).indexOf("s")).toBeLessThan(labels(e, cte).indexOf("p.surname"));
+    // Once the key is written, what follows AND is another condition.
+    expect(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.patient_id = p.id AND |")).toEqual(columns(e, "SELECT 1 FROM patients p JOIN visits v ON v.patient_id = p.id WHERE |"));
+    // The rest of the columns stay.
+    expect(columns(e, sql)).toEqual(expect.arrayContaining(["v.notes", "p.surname"]));
+  });
+
+  each("GROUP BY: the plain columns of the select list that the list does not name yet", (e) => {
+    const sql = "SELECT v.code, p.surname, COUNT(*) AS n FROM visits v JOIN patients p ON p.id = v.patient_id GROUP BY ";
+    expect(columns(e, `${sql}|`).slice(0, 2).sort()).toEqual(["p.surname", "v.code"]);
+    expect(columns(e, `${sql}v.code, |`)[0]).toBe("p.surname");
+    expect(columns(e, `${sql}v.code, |`).indexOf("v.code")).toBeGreaterThan(columns(e, `${sql}v.code, |`).indexOf("v.notes"));
+    expect(columns(e, `${sql}v.code, p.surname, |`)).toEqual(expect.arrayContaining(["v.code", "p.surname"]));
+  });
+
+  each("ORDER BY: the select list's names, then its columns, then the rest; never what it names already", (e) => {
+    const sql = "SELECT v.code, p.surname, COUNT(*) AS total FROM visits v JOIN patients p ON p.id = v.patient_id GROUP BY v.code, p.surname ORDER BY ";
+    expect(columns(e, `${sql}|`)[0]).toBe("total");
+    expect(columns(e, `${sql}|`).slice(1, 3).sort()).toEqual(["p.surname", "v.code"]);
+    const next = columns(e, `${sql}total DESC, v.code ASC, |`);
+    expect(next[0]).toBe("p.surname");
+    expect(next.indexOf("v.code")).toBeGreaterThan(next.indexOf("v.notes"));
+    expect(columns(e, "SELECT surname FROM patients ORDER BY |")[0]).toBe("surname");
+    if (["pg", "cockroachDb", "duckDb", "clickHouse"].includes(e.dialect)) expect(columns(e, "SELECT DISTINCT ON (v.code) v.notes, v.cost FROM visits v ORDER BY |").slice(0, 2).sort()).toEqual(["v.cost", "v.notes"]);
+    // A window's ORDER BY is not the query's.
+    expect(columns(e, "SELECT v.code, SUM(v.cost) OVER (ORDER BY | FROM visits v")[0]).toBe("v.id");
+  });
+
+  each("INSERT: the columns in the table's order", (e) => {
+    expect(columns(e, "INSERT INTO visits (|")).toEqual(["id", "patient_id", "doctor_id", "notes", "cost", "began", "ended", "code"]);
+    expect(columns(e, "INSERT INTO visits (id, patient_id, |")).toEqual(["doctor_id", "notes", "cost", "began", "ended", "code"]);
+  });
+});

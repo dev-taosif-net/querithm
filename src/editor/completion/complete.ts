@@ -1387,6 +1387,28 @@ class Builder {
     return param && typeFamily(param.type, this.dialect);
   }
 
+  /**
+   * The columns of a table in scope that are an end of a key to another one (declared, or by their names): what a join's
+   * condition is written with (`JOIN b ON |`, `ON b.|`).
+   */
+  private keyColumns(t: TableInScope): ReadonlySet<string> {
+    const { obj, idx, cols } = this.columnsOf(t);
+    const out = new Set<string>();
+    if (!obj || !idx) return out;
+    const key = (n: string) => nameKey(n, true, idx.dialect);
+    const others = new Set(this.ctx.tablesInScope.filter((x) => x !== t).map((x) => this.columnsOf(x)).filter((x) => x.obj && x.idx === idx).map((x) => x.obj!));
+    const ids = new Set([...others].map((o) => o.id));
+    const fks = fkLookup(idx);
+    for (const fk of fks.byParent.get(obj.id) ?? []) if (ids.has(fk.referenced)) for (const p of fk.columns ?? []) out.add(key(p.parent));
+    for (const fk of fks.byReferenced.get(obj.id) ?? []) if (ids.has(fk.parent)) for (const p of fk.columns ?? []) out.add(key(p.referenced || singleKey(obj) || ""));
+    if (out.size === 0) {
+      const names = nameJoinIndex(idx), own = singleKey(obj);
+      for (const c of cols) if (c.name !== own && names.keyFor(c.name).some((k) => ids.has(k.obj.id))) out.add(key(c.name));
+      if (own !== undefined) for (const o of others) if ((o.columns ?? []).some((c) => c.name !== singleKey(o) && names.keyFor(c.name).some((k) => k.obj.id === obj.id))) out.add(key(own));
+    }
+    return out;
+  }
+
   /** A column's group as the argument of a call: one whose type the call cannot take goes last, a key below the quantities in a SUM. */
   private argumentGroup(group: number, wanted: Family | undefined, c: ColInfo, references: boolean): number {
     if (wanted === undefined) return group;
@@ -1406,6 +1428,12 @@ class Builder {
     this.cands.push({ label, kind: "column", detail: "the value that was to be inserted", group: COMPARED.partner, match: [other.name, label], filterText: label });
   }
 
+  /** The column candidate is one of `names` (as written: `o.status`, or bare where one table in scope has it). */
+  private isNamed(c: Cand, names: ReadonlySet<string>): boolean {
+    const label = c.label.toLowerCase(), bare = label.slice(label.lastIndexOf(".") + 1);
+    return names.has(label) || names.has(bare) || (label === bare && this.ctx.tablesInScope.some((t) => names.has(`${(t.alias ?? t.name).toLowerCase()}.${bare}`)));
+  }
+
   /** A table of a query around the one the cursor is in (a correlated subquery sees it). */
   private isOuter(t: TableInScope): boolean {
     this.ownDepth ??= Math.max(0, ...this.ctx.tablesInScope.map((x) => x.depth ?? 0));
@@ -1421,13 +1449,20 @@ class Builder {
     const prefixWith = qualify ? t.alias ?? this.fullNames.get(t)?.join(".") ?? t.name : undefined;
     const prefixText = qualify ? this.refText(t) : "";
     const compared = this.other() !== null, argument = compared ? undefined : this.argumentFamily();
+    const keys = this.ctx.startsJoinCondition ? this.keyColumns(t) : undefined;
+    const place = (c: ColInfo, references: boolean): number => {
+      if (compared) return this.comparedGroup(t, c, obj, idx);
+      // No key is known to the new table (a CTE, a view): the condition still has to name it.
+      if (keys) return keys.has(nameKey(c.name, true, this.dialect)) || (keys.size === 0 && group === 1) ? group : group + 2;
+      return this.argumentGroup(group, argument, c, references);
+    };
     for (const c of cols) {
       const name = c.name;
       const fk = obj && c.col ? fkReference(idx ?? null, obj.id, name) : undefined;
       const label = prefixWith ? `${prefixWith}.${name}` : name;
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
       const cand: Cand = {
-        label, kind: "column", group: compared ? this.comparedGroup(t, c, obj, idx) : this.argumentGroup(group, argument, c, fk !== undefined), match: prefixWith ? [name, label] : [name],
+        label, kind: "column", group: place(c, fk !== undefined), match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
         detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk))} · ${source}`,
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
@@ -1689,6 +1724,16 @@ class Builder {
         this.cands.push({ label: col, kind: "column", detail: "non-aggregated column", insertText: col, group: 0, order: 1 });
       }
     }
+    if (clause === "orderBy" && this.ctx.selectedColumns) {
+      // The names the select list gives come first (group 0), then its plain columns, then the rest.
+      const selected = new Set(this.ctx.selectedColumns.map((c) => c.toLowerCase()));
+      for (let i = first; i < this.cands.length; i++) if (this.cands[i].kind === "column") this.cands[i].group = this.isNamed(this.cands[i], selected) ? 1 : this.cands[i].group + 1;
+    }
+    // What the list names already is not meant again.
+    if (this.ctx.listedColumns) {
+      const listed = new Set(this.ctx.listedColumns);
+      for (const c of this.cands) if (c.kind === "column" && this.isNamed(c, listed)) c.group = COMPARED.misfit;
+    }
     if (clause === "select") for (const t of tables) this.allColumnsCand(t, qualify(t));
     // A one-table SET list the scanner keeps every source of (MySQL / MariaDB, whose UPDATE may join tables).
     if (clause === "set" && tables.length === 1) this.updateExpansion();
@@ -1697,7 +1742,7 @@ class Builder {
       if (this.hidden(t)) continue;
       if (t.alias) {
         const target = t.isDerived ? "derived table" : t.schema ? `${t.schema}.${t.name}` : t.name;
-        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
+        this.cands.push({ label: t.alias, kind: "alias", detail: `alias · ${target}`, group: this.isOuter(t) ? OUTER : this.ctx.startsJoinCondition && t === nearest ? 2 : 3, insertText: this.refText(t) });
       } else {
         this.cands.push({ label: this.fullNames.get(t)?.join(".") ?? t.name, kind: t.isCte ? "cte" : "table", detail: t.isCte ? "CTE" : "table in scope", group: this.isOuter(t) ? OUTER : 3, insertText: this.refText(t) });
       }
@@ -1891,9 +1936,10 @@ class Builder {
     if (!obj) return;
     const used = new Set((this.ctx.insertColumnList ?? []).map((c) => this.colKey(c)));
     const rest: string[] = [];
-    for (const col of obj.columns ?? []) {
+    // In the table's order, which is how a column list is written.
+    for (const [order, col] of (obj.columns ?? []).entries()) {
       if (col.computed || used.has(this.colKey(col.name))) continue;
-      const c: Cand = { label: col.name, kind: "column", detail: col.type ? columnDetail(col) : "column", group: col.identity ? 3 : 1 };
+      const c: Cand = { label: col.name, kind: "column", detail: col.type ? columnDetail(col) : "column", group: col.identity ? 3 : 1, order };
       const ins = this.q(col.name);
       if (ins !== col.name) c.insertText = ins;
       this.cands.push(c);
