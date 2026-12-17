@@ -263,7 +263,8 @@ sealed class PgSplitter
         var n1 = Near(i, 1, 1);
         if (U(n1) == "RECURSIVE") return true;
         var n2 = Near(i, 1, 2);
-        return NameIsh(n1) && (U(n2) == "AS" || Paren(n2));
+        // A body follows AS, or what says how it is kept; WITH ORDINALITY AS t(tag, ord) names a function's rows.
+        return NameIsh(n1) && (Paren(n2) || U(n2) == "AS" && Near(i, 1, 3) is var body && (body == null && U(n1) != "ORDINALITY" || Paren(body) || U(body) is "NOT" or "MATERIALIZED"));
     }
 
     string Effective => _kind is "WITH" or "EXPLAIN" ? _verb : _kind;

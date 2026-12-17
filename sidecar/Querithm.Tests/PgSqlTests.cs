@@ -461,6 +461,23 @@ public class PgLanguageServiceTests
     [InlineData("PREPARE p AS SELECT 1\nSELECT 2", 2)]
     public void A_prepared_insert_keeps_its_select(string sql, int batches) => Assert.Equal(batches, Pg.Classify(sql).Batches.Length);
 
+    // WITH ORDINALITY AS t(tag, ord) was taken for a CTE and began a statement: "missing FROM-clause entry for table t" from a
+    // query psql runs (review of slice 5, 2026-12-16).
+    [Theory]
+    [InlineData("SELECT t.tag, t.ord FROM orders o, unnest(o.tags) WITH ORDINALITY AS t(tag, ord)", 1)]
+    [InlineData("SELECT *\nFROM unnest(ARRAY[1, 2])\nWITH ORDINALITY AS t", 1)]
+    [InlineData("SELECT * FROM a JOIN LATERAL generate_series(1, 3) WITH ORDINALITY AS g(n, i) ON true WHERE g.i > 1", 1)]
+    [InlineData("SELECT * FROM unnest(ARRAY[1]) WITH ORDINALITY t(a, b)", 1)]
+    [InlineData("SELECT 1\nWITH ordinality AS (SELECT 2 AS a) SELECT a FROM ordinality", 2)]
+    [InlineData("SELECT 1\nWITH x AS MATERIALIZED (SELECT 2 AS a) SELECT a FROM x", 2)]
+    [InlineData("SELECT 1\nWITH x AS NOT MATERIALIZED (SELECT 2 AS a) SELECT a FROM x", 2)]
+    [InlineData("SELECT 1\nWITH x (a) AS (SELECT 2) SELECT a FROM x", 2)]
+    public void With_ordinality_is_no_cte(string sql, int batches)
+    {
+        Assert.Equal(batches, Pg.Classify(sql).Batches.Length);
+        Assert.Equal(batches, new CockroachDbLanguageService().Classify(sql).Batches.Length);
+    }
+
     [Fact]
     public void Statements_without_semicolons_become_separate_batches()
     {
