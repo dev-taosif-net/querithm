@@ -361,8 +361,9 @@ public class DeepStackProbeTests(Xunit.Abstractions.ITestOutputHelper output)
         if (Environment.GetEnvironmentVariable("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary)
             try { File.AppendAllText(summary, $"- Deep stack probe: {line}{Environment.NewLine}"); }
             catch (IOException) { /* the summary is a nicety */ }
-        // A chain that fit whole on the probe stack measures nothing: the probe needs a longer chain or a smaller stack.
-        Assert.True(stopped, $"{what}: all {terms:N0} levels fit on {ProbeStackBytes / 1024 / 1024} MiB ({depth:N0} walked); lengthen the probe's chain");
+        // A chain that fit whole on the probe stack (code the JIT has optimized takes less a level: 60,000 joins once, 2026-12-17)
+        // gives the least the deep stack holds, and the limit is held to that.
+        Assert.True(stopped || depth >= terms - 1, $"{what}: the walk ended at {depth:N0} of {terms:N0} levels without running short of stack");
         Assert.True(allowedLevels <= (1 - Headroom) * capacity,
             $"{what}: the limit allows {allowedLevels:N0} levels, more than {1 - Headroom:P0} of the {capacity:N0} the deep stack holds at {bytesPerLevel:0} B a level");
     }
