@@ -336,7 +336,7 @@ public sealed class OraclePlanIntegrationTests
 
         Assert.Equal(["ID", "V"], await Labels("select t.| from q_s09_t t"));
         Assert.Equal(["ID", "V"], await Labels("select s.| from q_s09_syn s"));
-        Assert.Contains("Q_S09_SYN", await Labels("SELECT * FROM |"));
+        Assert.Contains("Q_S09_SYN", await Labels("SELECT * FROM q_s|")); // typed: the list is cut at 500, and the bench leaves 750 tables and views here
         Assert.Equal(["ID", "V"], await Labels("BEGIN\n  FOR r IN (SELECT t.| FROM q_s09_t t) LOOP NULL; END LOOP;\nEND;"));
         Assert.Empty(await Labels("SELECT q'[t.|]' FROM q_s09_t t"));
 

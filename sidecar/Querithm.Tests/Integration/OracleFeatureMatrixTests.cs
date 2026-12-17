@@ -65,7 +65,8 @@ public sealed class OracleFeatureMatrixTests
         var values = new Dictionary<string, string> { ["table_name"] = "q_s12_snip", ["column_name"] = "col", ["pkg_name"] = "q_s12_snip_pkg" };
         try
         {
-            foreach (var snippet in Querithm.Core.Store.BuiltInSnippets.All.Where(b => b.Dialect == Dialect.Oracle))
+            // A surround is a statement only around one: CompletionOnServersTests runs those.
+            foreach (var snippet in Querithm.Core.Store.BuiltInSnippets.All.Where(b => b.Dialect == Dialect.Oracle && !b.Tags.Contains("surround")))
             {
                 var (done, _, id) = await h.RunAsync(sid, SnippetTests.Expanded(snippet.Body, values));
                 Assert.True(done.State == ExecState.Done, $"{snippet.Prefix}: {done.Error?.Message} {string.Join(" | ", h.Messages(id))}");
