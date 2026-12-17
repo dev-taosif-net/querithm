@@ -36,8 +36,9 @@ public sealed class MySqlResultShape
     /// </summary>
     public static bool ChangesNames(string statement)
     {
-        if (statement.Contains("TEMPORARY", StringComparison.OrdinalIgnoreCase) || NameChanges.MoveNames(statement) || Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase))) return true;
+        if (Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase)) || NameChanges.MoveNames(statement, Lexed)) return true;
         if (NameChanges.FirstWord(statement, Lexed) is not { } first) return true;
+        if (first is "CREATE" or "DROP" && statement.Contains("TEMPORARY", StringComparison.OrdinalIgnoreCase)) return true;
         if (first.Length == 0) return false;
         var second = first is "SET" or "BEGIN" ? Lexed(statement.Length > 4_096 ? statement[..4_096] : statement).SkipWhile(t => !t.Is(first)).Skip(1).FirstOrDefault() : default;
         return first switch
@@ -49,21 +50,13 @@ public sealed class MySqlResultShape
     }
 
     /// <summary>
-    /// ROW_COUNT() is the count of the last statement, whatever it was: SHOW WARNINGS and SHOW CREATE TABLE make it -1; FOUND_ROWS()
-    /// and LAST_INSERT_ID() stand, the list of warnings is cleared by SHOW CREATE TABLE (measured on MySQL 8.4 and MariaDB 11.8).
+    /// ROW_COUNT() is the count of the last statement, whatever it was: SHOW WARNINGS makes it -1 (measured on MySQL 8.4 and MariaDB
+    /// 11.8; 0 on TiDB 8.5). FOUND_ROWS(), LAST_INSERT_ID() and the list of warnings stand. True as well for what runs other
+    /// text: a routine, a prepared statement, MariaDB's blocks. (A function or view that reads it is not seen.)
     /// </summary>
-    public static bool ReadsLastStatement(string statement) =>
+    public static bool ReadsRowCount(string statement) =>
         NameChanges.FirstWord(statement, Lexed) is null or "CALL" or "EXECUTE" or "GET" or "BEGIN" or "IF" or "CASE" or "FOR" or "LOOP" or "WHILE" or "REPEAT"
-        || Executable.Any(c => statement.Contains(c, StringComparison.OrdinalIgnoreCase)) || Names(statement, LastWords);
-
-    public static bool ReadsRowCount(string statement) => Names(statement, RowCount);
-
-    static bool Names(string statement, string[] words) =>
-        words.Any(w => statement.Contains(w, StringComparison.OrdinalIgnoreCase))
-        && Lexed(statement).Any(t => t.Kind != PgTokenKind.String && words.Contains(t.Text[(t.Text.LastIndexOfAny(['@', '.']) + 1)..], StringComparer.OrdinalIgnoreCase)); // @@session.warning_count is one token
-
-    static readonly string[] RowCount = ["ROW_COUNT"];
-    static readonly string[] LastWords = ["ROW_COUNT", "FOUND_ROWS", "warning_count", "error_count"];
+        || statement.Contains("ROW_COUNT", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The tables the statement names, however its quotes are read; null when it is not read.</summary>
     public static IReadOnlyList<(string? Schema, string Name)>? Tables(string statement)

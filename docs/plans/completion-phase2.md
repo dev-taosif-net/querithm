@@ -604,6 +604,16 @@ in SHOW WARNINGS and left the tab's transaction unusable, ROLLBACK too. The gene
 review's, 0 wrong; the two reviews' own files (91, on all engines) keep 12 marks, each a row that is right: the user's own
 uncommitted change, a value from before a trigger or a generated column, a row the batch then deleted, the tab's new database after USE.
 
+**Last review (2026-12-16).** (1) SQL Server: the question about names ended the user's transaction, as a deadlock victim or at its own
+10 s limit under XACT_ABORT, and nobody was told. It is now asked at most once a run, before its first statement, with no
+transaction open (ARCHITECTURE §7 (6), §16); `ReadsLastStatement` and what depended on it are gone. (2) Four shapes tied one
+statement's rows to another's table (SET STATISTICS PROFILE from an earlier run, a new table under a default schema of the
+user's own, nested DML into a temporary table, a DDL trigger behind SELECT INTO and UPDATE STATISTICS): any set that does not look
+like its statement's ends the batch's editable results, and every statement but a short list may have a trigger's rows behind
+it. (3) ROW_COUNT() after a warning and in a routine: the driver sends SHOW WARNINGS itself while somebody listens. (4) Columns and
+tables that differ only in case. (5) A refresh could keep a table without its columns for good: the marker and the
+columns are read by two statements.
+
 **Tests.** `ResultProofTests` (each shape's proof), `JoinedResultTests` (the traced joins on Oracle and DuckDB; each shape on PostgreSQL, CockroachDB, SQLite,
 DuckDB, Oracle and SQL Server), `FileEngines/JoinedResultFileEngineTests` (SQLite and DuckDB files: Apply changes exactly
 the row shown, a self-join by one alias too, a NULL row of an outer join names none, views, temporary tables),

@@ -478,53 +478,174 @@ public class EditRecheckTests
         Assert.StartsWith("Read-only: an earlier statement of the batch may have returned rows of its own", rig.First(id).Reason);
     }
 
+    /// <summary>
+    /// Last review: a set nothing in the text speaks of (SET STATISTICS PROFILE, on since an earlier run) stands between the
+    /// statements' own, and a later one was taken for the statement whose turn it was.
+    /// </summary>
     [Fact]
-    public async Task What_names_mean_is_asked_only_on_a_connection_where_a_run_may_have_changed_it()
+    public async Task After_a_set_that_is_not_its_statements_no_later_set_of_the_batch_is_taken_for_one()
     {
-        await using var rig = Known((_, _) => null);
-        rig.Provider.Changes = sql => sql.StartsWith("USE", StringComparison.Ordinal);
-        rig.Provider.Names = _ => { rig.Provider.Emit?.Invoke(new ProviderMessage(Severity.Info, "Querithm's own question")); return Task.FromResult<string?>("here"); };
-        await rig.RunAsync();
-        Assert.Empty(rig.Provider.Asked);
-        await rig.RunAsync("USE x");
+        await using var rig = Known((_, _) => new BatchResults(3, Firm: true));
+        rig.Provider.Handler = (_, _) => Task.FromResult(Rows(3));
+        var known = rig.Provider.Origins!;
+        rig.Provider.Origins = (sql, set, snap) => set == 1 ? new TracedOrigins(null, "other columns") { AnotherSet = true } : known(sql, set, snap);
         var id = await rig.RunAsync();
-        Assert.Equal(["SELECT id, v FROM app.t"], rig.Provider.Asked);
-        Assert.Equal("here", rig.Provider.Scopes.Last());
-        Assert.DoesNotContain(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Message.Contains("own question", StringComparison.Ordinal));
-        // No answer is an answer too: not known, and the run goes on.
-        rig.Provider.Names = _ => throw new InvalidOperationException("gone");
-        await rig.RunAsync();
-        Assert.Equal(IDbProvider.NamesUnknown, rig.Provider.Scopes.Last());
+        Assert.True(rig.First(id, 0).Editable, rig.First(id, 0).Reason);
+        Assert.False(rig.First(id, 1).Editable);
+        Assert.StartsWith("Read-only: an earlier result of the batch did not have the columns of its statement", rig.First(id, 2).Reason);
+        rig.Provider.Origins = known;
+        id = await rig.RunAsync();
+        Assert.True(rig.First(id, 2).Editable, rig.First(id, 2).Reason);
     }
 
-    /// <summary>Fourth review: @@ROWCOUNT read Querithm's own question, and the user's script wrote 1 for 2.</summary>
-    [Fact]
-    public async Task Nothing_is_asked_before_a_batch_that_reads_what_the_one_before_it_left()
+    // ------------------------------------------------------------------------------- what names mean (third to fifth review)
+
+    static Rig Marked()
     {
-        await using var rig = Known((_, _) => null);
-        rig.Provider.Changes = sql => sql.StartsWith("USE", StringComparison.Ordinal);
+        var rig = Known((_, _) => null);
+        rig.Provider.Changes = sql => sql.TrimStart().StartsWith("USE", StringComparison.Ordinal);
         rig.Provider.Names = _ => Task.FromResult<string?>("here");
-        rig.Provider.Reads = sql => sql.Contains("@@ROWCOUNT", StringComparison.Ordinal);
+        return rig;
+    }
+
+    const string Two = "SELECT id, v FROM app.t\nGO\nSELECT id, v FROM app.t";
+
+    /// <summary>Between two statements of the user's the question answered @@ROWCOUNT, and as a deadlock victim it ended their transaction.</summary>
+    [Fact]
+    public async Task What_names_mean_is_asked_once_before_the_runs_first_statement_and_only_where_a_run_may_have_changed_it()
+    {
+        await using var rig = Marked();
+        var order = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) => { order.Enqueue(cmd.CommandText.Trim()); return handle(cmd, ct); };
+        rig.Provider.Asking = _ => { order.Enqueue("asked"); return Task.CompletedTask; };
+        await rig.RunAsync();
+        Assert.Empty(rig.Provider.Asked);
         await rig.RunAsync("USE x");
-        await rig.RunAsync("SELECT id, v FROM app.t WHERE id = @@ROWCOUNT");
-        Assert.Empty(rig.Provider.Asked);
-        Assert.Equal(IDbProvider.NamesNotAsked, rig.Provider.Scopes.Last());
-        // A provider that cannot tell is not asked either.
-        rig.Provider.Reads = _ => throw new InvalidOperationException("no");
-        await rig.RunAsync();
-        Assert.Empty(rig.Provider.Asked);
-        rig.Provider.Reads = null;
-        await rig.RunAsync();
-        Assert.Single(rig.Provider.Asked);
+        order.Clear();
+        var id = await rig.RunAsync(Two);
+        Assert.Equal(["SELECT id, v FROM app.t|SELECT id, v FROM app.t"], rig.Provider.Asked);
+        Assert.Equal("asked", order.First(o => o == "asked" || o.StartsWith("SELECT id", StringComparison.Ordinal)));
+        Assert.Equal("here", rig.Provider.Scopes.Last());
+        Assert.True(rig.First(id, 1).Editable, rig.First(id, 1).Reason);
     }
 
     [Fact]
-    public async Task The_warnings_of_a_statement_are_not_read_before_one_that_reads_its_row_count()
+    public async Task Nothing_is_asked_inside_the_users_transaction_and_its_results_say_so()
+    {
+        await using var rig = Marked();
+        await rig.RunAsync("USE x");
+        await rig.Sessions.TxAsync(rig.SessionId, "begin", default);
+        var id = await rig.RunAsync(Two);
+        Assert.Empty(rig.Provider.Asked);
+        Assert.Contains("commit or roll back, then run the SELECT again", rig.First(id).Reason);
+        Assert.False(rig.First(id, 1).Editable);
+        // A result that is read-only for a reason of its own keeps it.
+        rig.Provider.EditRefusal = (_, _) => "it combines several queries";
+        Assert.Equal("Read-only: it combines several queries", rig.First(await rig.RunAsync()).Reason);
+        rig.Provider.EditRefusal = null;
+        await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+        id = await rig.RunAsync();
+        Assert.Single(rig.Provider.Asked);
+        Assert.True(rig.First(id).Editable, rig.First(id).Reason);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task After_a_statement_that_changes_names_no_result_of_the_run_is_edited(bool markedBefore)
+    {
+        await using var rig = Marked();
+        if (markedBefore) await rig.RunAsync("USE x");
+        var id = await rig.RunAsync("SELECT id, v FROM app.t\nGO\nUSE x\nGO\nSELECT id, v FROM app.t");
+        Assert.True(rig.First(id, 0).Editable, rig.First(id, 0).Reason);
+        Assert.StartsWith("Read-only: an earlier statement of this run may have changed which table its name means", rig.First(id, 2).Reason);
+        // Asked of what stands before that statement alone.
+        Assert.Equal(markedBefore ? ["SELECT id, v FROM app.t|USE x"] : [], rig.Provider.Asked);
+        // Metadata read again after the run does not change it.
+        rig.Schema.Current = Snap(Other);
+        id = await rig.RunAsync("USE x\nGO\nSELECT id, v FROM app.t");
+        Assert.False((await rig.FinalAsync(id, 1)).Editable);
+    }
+
+    [Fact]
+    public async Task A_question_that_fails_costs_the_edit_alone_and_what_the_server_said_is_shown()
+    {
+        await using var rig = Marked();
+        await rig.RunAsync("USE x");
+        rig.Provider.Names = _ => throw new InvalidOperationException("chosen as the deadlock victim");
+        var id = await rig.RunAsync();
+        Assert.Contains("the server could not say which tables", rig.First(id).Reason);
+        Assert.Contains(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Severity == Severity.Warning && m.Message.EndsWith("chosen as the deadlock victim", StringComparison.Ordinal));
+        foreach (var (answer, reason) in new[] { (IDbProvider.NamesUnknown, "the server did not say which tables"), (IDbProvider.NamesNotAsked, "would open a transaction"), (IDbProvider.NamesTooMany, "names more tables than Querithm asks") })
+        {
+            rig.Provider.Names = _ => Task.FromResult<string?>(answer);
+            id = await rig.RunAsync();
+            Assert.Contains(reason, rig.First(id).Reason);
+            Assert.DoesNotContain(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id);
+            Assert.Null(rig.Provider.Scopes.Last()); // no provider takes it for a name
+        }
+    }
+
+    /// <summary>A renamed table is so on every connection, and a connection keeps its temporary tables for the next tab that gets it.</summary>
+    [Fact]
+    public async Task The_question_follows_both_the_tab_to_another_connection_and_the_connection_to_another_tab()
+    {
+        await using var rig = Marked();
+        var profile = rig.Sessions.Get(rig.SessionId).Profile.Id;
+        var second = rig.Sessions.Open(new SessionOpenParams { ProfileId = profile, Secret = "x" }).SessionId;
+        await rig.RunAsync("USE x");
+        Assert.Single(rig.Provider.Opened);
+
+        // The other tab gets the connection, and keeps it busy while the first one runs on a new one.
+        var on = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText.Contains("hold", StringComparison.Ordinal)) { on.TrySetResult(); await release.Task.WaitAsync(ct); }
+            return await handle(cmd, ct);
+        };
+        var held = rig.Executions.Execute(new QueryExecuteParams { SessionId = second, Sql = "SELECT id, v FROM app.t /* hold */" }).ExecutionId!;
+        await on.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        Assert.Equal(["SELECT id, v FROM app.t /* hold */"], rig.Provider.Asked);
+        await rig.RunAsync();
+        Assert.Equal(2, rig.Provider.Opened.Count);
+        Assert.Equal(2, rig.Provider.Asked.Count);
+        release.SetResult();
+        await rig.Notifier.WaitDone(held);
+    }
+
+    [Fact]
+    public async Task A_run_that_moved_to_another_database_is_not_read_by_what_was_said_of_the_first()
+    {
+        await using var rig = Marked();
+        await rig.RunAsync("USE x");
+        rig.Provider.Changes = _ => false; // the driver follows USE itself (SQL Server, MySQL)
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) => { if (cmd.CommandText.Contains("MOVE", StringComparison.Ordinal)) cmd.Fake.ChangeDatabase("elsewhere"); return handle(cmd, ct); };
+        var id = await rig.RunAsync("SELECT id, v FROM app.t /* MOVE */\nGO\nSELECT id, v FROM app.t");
+        Assert.True(rig.First(id, 0).Editable, rig.First(id, 0).Reason);
+        Assert.False(rig.First(id, 1).Editable);
+    }
+
+    /// <summary>The driver reads the warnings itself while somebody listens (MySqlConnector), and a statement after it reads another row count.</summary>
+    [Fact]
+    public async Task Nobody_reads_the_warnings_of_a_statement_before_one_that_reads_its_row_count()
     {
         await using var rig = Known((_, _) => null);
         var read = new List<string>();
+        var heard = new List<(string Sql, bool Listening)>();
         rig.Provider.AfterBatchText = sql => { read.Add(sql); return []; };
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) => { heard.Add((cmd.CommandText.Trim(), rig.Provider.Emit != null)); return cmd.CommandText.Contains("boom", StringComparison.Ordinal) ? throw new InvalidOperationException("boom") : handle(cmd, ct); };
         await rig.RunAsync("UPDATE app.t SET v = 1\nGO\nINSERT INTO app.t VALUES (ROW_COUNT())\nGO\nUPDATE app.t SET v = 2");
         Assert.Equal(["INSERT INTO app.t VALUES (ROW_COUNT())", "UPDATE app.t SET v = 2"], read.Select(s => s.Trim()));
+        Assert.Equal([("UPDATE app.t SET v = 1", false), ("INSERT INTO app.t VALUES (ROW_COUNT())", true), ("UPDATE app.t SET v = 2", true)], heard.Where(h => h.Sql.Contains("app.t", StringComparison.Ordinal)));
+        // One that fails is listened to again after it.
+        heard.Clear();
+        var run = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "boom\nGO\nSELECT ROW_COUNT()" }).ExecutionId!;
+        await rig.Notifier.WaitDone(run);
+        Assert.Equal([("boom", false), ("SELECT ROW_COUNT()", true)], heard.Where(h => h.Sql is "boom" or "SELECT ROW_COUNT()"));
     }
 }

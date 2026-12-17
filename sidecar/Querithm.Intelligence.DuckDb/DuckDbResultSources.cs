@@ -22,7 +22,7 @@ public static class DuckDbResultSources
     /// <summary>What the user is told when the statement is not a shape the tracer reads.</summary>
     const string NotRead = "on DuckDB only a plain SELECT from tables, joined or not, can be edited (no DISTINCT, GROUP BY, HAVING, QUALIFY, set operation, sample or PIVOT)";
 
-    static List<PgToken> Code(string statement) => DuckDbTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).ToList();
+    public static List<PgToken> Code(string statement) => DuckDbTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).ToList();
 
     /// <summary>One origin per result column, or null when the statement's shape is not predicted (or no table is known).</summary>
     public static ColumnOrigin?[]? Predict(string statement, SchemaSnapshot snapshot, string defaultSchema, IReadOnlyList<string> resultNames) =>

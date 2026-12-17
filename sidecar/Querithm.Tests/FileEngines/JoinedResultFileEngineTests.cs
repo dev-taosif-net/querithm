@@ -2,6 +2,7 @@ using DuckDB.NET.Data;
 using Microsoft.Data.Sqlite;
 using System.Data.Common;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 
 namespace Querithm.Tests.FileEngines;
 
@@ -296,7 +297,8 @@ public sealed class JoinedResultFileEngineTests
         // Regression (third review): the metadata still has the table under that name.
         await using var tab = await Open("duckdb");
         var (_, edit) = await tab.Run("BEGIN; ALTER TABLE dept RENAME TO dept_old; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept");
-        Assert.Equal("Read-only: dept is a view now", edit.Reason);
+        Assert.StartsWith("Read-only: an earlier statement of this run may have changed which table its name means", edit.Reason);
+        Assert.Contains("commit or roll back", (await tab.Run("SELECT id, title FROM dept")).Edit.Reason);
         await tab.Do("ROLLBACK");
         Assert.True((await tab.Run("SELECT id, title FROM dept")).Edit.Editable);
         // Committed: the metadata read meanwhile settles it, and says what it is.
@@ -343,6 +345,86 @@ public sealed class JoinedResultFileEngineTests
             await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "2", "name", "boss", "x"));
             Assert.Equal("1:boss,2:ann,3:bob", tab.Employees());
         }
+    }
+
+    /// <summary>
+    /// The one exception to "nothing is asked inside the user's transaction" (ARCHITECTURE §7): DuckDB and SQLite run in our process, and what
+    /// hides a table there is read from the connection as a result starts. The same script with and without that read: what
+    /// the open transaction wrote, sees of another connection's commit, and leaves after its end is the same, and an aborted one
+    /// (DuckDB) stays aborted until it is rolled back.
+    /// </summary>
+    [Theory]
+    [InlineData("duckdb", "COMMIT")]
+    [InlineData("duckdb", "ROLLBACK")]
+    [InlineData("sqlite", "COMMIT")]
+    [InlineData("sqlite", "ROLLBACK")]
+    public void Reading_the_connections_own_state_leaves_a_transaction_as_it_was(string engine, string end)
+    {
+        string Script(bool reads)
+        {
+            var dir = Directory.CreateTempSubdirectory("qstate-").FullName;
+            try
+            {
+                var duck = engine == "duckdb";
+                DbConnection Connect()
+                {
+                    DbConnection c = duck ? new DuckDB.NET.Data.DuckDBConnection($"Data Source={Path.Combine(dir, "s.duckdb")}") : new SqliteConnection($"Data Source={Path.Combine(dir, "s.db")};Pooling=False");
+                    c.Open();
+                    return c;
+                }
+                IDbProvider provider = duck ? new Querithm.Providers.DuckDb.DuckDbProvider() : new Querithm.Providers.Sqlite.SqliteProvider();
+                using var mine = Connect();
+                using var other = Connect();
+                var log = new List<string>();
+                // As a run does it: the statement, and the read while its result set is open.
+                void Run(DbConnection c, string sql)
+                {
+                    using var cmd = c.CreateCommand();
+                    cmd.CommandText = sql;
+                    try
+                    {
+                        using var r = cmd.ExecuteReader();
+                        if (r.FieldCount == 0) return;
+                        var columns = provider.ColumnSchema(r);
+                        if (reads && c == mine)
+                            try { provider.OriginScope(c, columns, sql, null); }
+                            catch (DbException) { /* the result is refused */ }
+                        var rows = new List<string>();
+                        while (r.Read()) rows.Add(string.Join(",", Enumerable.Range(0, r.FieldCount).Select(r.GetValue)));
+                        log.Add(string.Join(" / ", rows));
+                    }
+                    catch (DbException e) { log.Add(e.Message.Split('\n')[0]); }
+                }
+                foreach (var sql in new[] { "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", "CREATE TABLE u (id INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)" }.Concat(duck ? [] : new[] { "PRAGMA journal_mode = WAL" })) Run(mine, sql);
+                // A transaction only begun has no snapshot yet: the read must not take one for it.
+                Run(mine, "BEGIN");
+                Run(mine, "SELECT 1 AS one");
+                Run(other, "INSERT INTO t VALUES (2, 2)");
+                Run(mine, "SELECT id, a FROM t ORDER BY id");
+                Run(mine, "INSERT INTO t VALUES (3, 3)");
+                Run(mine, "SELECT t.id FROM t JOIN t x ON x.id = t.id ORDER BY t.id");
+                if (duck)
+                {
+                    Run(mine, "COMMIT");
+                    Run(mine, "BEGIN");
+                    Run(mine, "INSERT INTO t VALUES (4, 4)");
+                    Run(mine, "INSERT INTO t VALUES (1, 1)"); // a duplicate key ends every later statement of it
+                    using (var cmd = mine.CreateCommand())
+                        if (reads)
+                            try { provider.OriginScope(mine, [], "SELECT id FROM t", null); } catch (DbException) { /* refused */ }
+                    Run(mine, "SELECT id FROM t ORDER BY id");
+                }
+                Run(mine, end);
+                Run(mine, "SELECT id, a FROM t ORDER BY id");
+                Run(other, "SELECT id, a FROM t ORDER BY id");
+                return string.Join("\n", log);
+            }
+            finally { Directory.Delete(dir, true); }
+        }
+        var plain = Script(reads: false);
+        Assert.Equal(plain, Script(reads: true));
+        Assert.Contains("1,1 / 2,2", plain); // the other connection's row was seen, so there was something to lose
+        if (engine == "duckdb") Assert.Contains("aborted", plain);
     }
 
     [Fact]

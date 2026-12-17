@@ -531,4 +531,34 @@ public class GridApplyRecoveryTests
         Assert.DoesNotContain("COMMIT TRANSACTION", log);
         Assert.Equal(TxState.Open, s.TxState);
     }
+
+    /// <summary>
+    /// A connection where an earlier run may have put a temporary table in the table's place: the provider is asked before anything
+    /// is written, and told when a transaction is open, where it may not ask the server. Elsewhere it is not asked at all.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_write_that_would_reach_another_table_is_refused_before_anything_is_written(bool inTransaction)
+    {
+        await using var rig = new Rig("mysql");
+        var s = rig.Open();
+        var asked = new List<(string, bool)>();
+        rig.Provider.Hidden = (table, inTx) => { asked.Add((table, inTx)); return "a TEMPORARY table hides it"; };
+        var (edit, patch) = rig.Inserts(s, 1);
+        Assert.True((await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait)).Result.Ok);
+        Assert.Empty(asked);
+
+        s.NamesChanged = true;
+        if (inTransaction) await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var writes = rig.Writes;
+        var (run, _) = await rig.ApplyAsync(s, edit, patch);
+        var e = await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait));
+        Assert.Equal(("tableHidden", "The grid changes were not applied: a TEMPORARY table hides it."), (e.Code, e.Message));
+        e = await Assert.ThrowsAsync<QuerithmException>(() => rig.Editor.ReadRowTokensAsync(s, edit, new RowTokensParams { SessionId = s.Id, ExecutionId = "x", Keys = [[new GridValue { Text = "1" }]] }, default));
+        Assert.Equal("tableHidden", e.Code);
+        Assert.Equal([("t", inTransaction), ("t", inTransaction)], asked);
+        Assert.Equal(writes, rig.Writes);
+        Assert.Equal(inTransaction ? TxState.Open : TxState.None, s.TxState);
+    }
 }

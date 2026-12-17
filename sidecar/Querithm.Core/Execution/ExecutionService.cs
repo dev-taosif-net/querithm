@@ -107,8 +107,11 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     internal string? StaleDatabase;
     /// <summary>Errors the server reported as messages so far: SQL Server runs on after one, with one result set less.</summary>
     internal int ServerErrors;
-    /// <summary>Querithm asks the server something of its own on the run's connection: what it says then is no message of the run (SET STATISTICS TIME).</summary>
-    internal volatile bool Asking;
+    /// <summary>
+    /// What the server said before the run of the table names in it, the database it was asked in, and why no result of the run
+    /// (from here on) is tied to a table, where that is not known. All null: no name is in doubt.
+    /// </summary>
+    internal string? Names, NamesDatabase, NamesRefusal;
 
     /// <summary>
     /// The connection the run holds, from the moment it has one until it hands it back (pool or pin); guarded by
@@ -178,7 +181,8 @@ public sealed record RecordedResult(ResultColumn[] Columns, Contract.Providers.C
 /// column schema, the batch text, the connection's scope — so the second reading touches neither reader nor connection.
 /// </summary>
 /// <param name="scopeOf">Reads the connection's scope (<see cref="Contract.Providers.IDbProvider.OriginScope"/>), once, while the reader is open.</param>
-internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, string text, int inBatch, Func<IReadOnlyList<DbColumn>, string?> scopeOf, string? database, ILogger log)
+/// <param name="inDoubt">Why the names of the run are not known to be the metadata's: an editable result is refused with it.</param>
+internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, string text, int inBatch, Func<IReadOnlyList<DbColumn>, string?> scopeOf, string? database, string? inDoubt, ILogger log)
 {
     IReadOnlyList<DbColumn>? _columns;
     string? _scope;
@@ -214,6 +218,8 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
         if (Refusal != null) return null;
         try { Origins = provider.ResultOrigins(columns, text, inBatch, snapshot, _scope); }
         catch (Exception ex) { log.LogDebug("Result origins skipped: {Message}", ex.Message); Origins = Contract.Providers.TracedOrigins.None; }
+        // Last: a result that is not edited anyway keeps its own reason.
+        if (inDoubt != null && Origins.Columns?.Any(c => c != null) == true) (Refusal, Origins) = (inDoubt, Contract.Providers.TracedOrigins.None);
         return Origins.Columns;
     }
 
@@ -630,9 +636,10 @@ public sealed class ExecutionService : IAsyncDisposable
             stopSafe = session.TxState == TxState.None && session.Pinned == null;
             session.Spid = await session.Provider.GetSpidAsync(conn.Db, ct).ConfigureAwait(false);
 
-            using var sub = session.Provider.SubscribeMessages(conn.Db, m =>
+            await AskNamesAsync(exec, session, conn, batches, ct).ConfigureAwait(false);
+
+            using var messages = new Listening(() => session.Provider.SubscribeMessages(conn.Db, m =>
             {
-                if (exec.Asking) return;
                 var b = batches.Length > 0 ? batches[Math.Min(batchIndex, batches.Length - 1)] : null;
                 int? editorLine = m.Line is > 0 && b != null ? b.StartLine + m.Line.Value - 1 + lineOffset : null;
                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, b, m.Line, m.Column) : null;
@@ -648,7 +655,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     ExecutionId = exec.IdText, Severity = m.Severity, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn,
                     Procedure = m.Procedure, Number = m.Number, State = m.State, Class = m.Class, BatchIndex = batchIndex, Ts = Time.NowMs(),
                 });
-            });
+            }));
 
             var (before, after) = session.Provider.SessionOptionsSql(exec.Options);
             if (before != null) await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
@@ -683,20 +690,23 @@ public sealed class ExecutionService : IAsyncDisposable
                     for (var rep = 0; rep < reps; rep++)
                     {
                         ct.ThrowIfCancellationRequested();
+                        // Reading the warnings is a statement too, and the driver does it by itself while somebody listens: not
+                        // before a statement that reads this one's row count (MySQL's ROW_COUNT() was -1 there). The warnings of
+                        // this one are lost then.
+                        var next = rep < reps - 1 ? text : batchIndex < batches.Length - 1 ? exec.Sql.Substring(batches[batchIndex + 1].StartOffset, batches[batchIndex + 1].Length) : null;
+                        var counted = next != null && session.Provider.ReadsRowCount(next);
                         try
                         {
-                            var (rows, trunc, stoppedAtLimit) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
+                            if (counted) messages.Stop();
+                            var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
                             // A cancel requested before the driver came back stopped the statement even when the driver
                             // returns normally (MySQL's KILL QUERY makes SELECT SLEEP(n) return 1): Cancelled, not Done.
                             ct.ThrowIfCancellationRequested();
                             if (batchIndex == batches.Length - 1 && rep == reps - 1) workDone = true;
-                            // Reading the warnings is a statement too: not before one that reads this one's row count (MySQL's
-                            // ROW_COUNT() was -1 there). The warnings of this one are lost then.
-                            var next = rep < reps - 1 ? text : batchIndex < batches.Length - 1 ? exec.Sql.Substring(batches[batchIndex + 1].StartOffset, batches[batchIndex + 1].Length) : null;
-                            if (next != null && session.Provider.ReadsRowCount(next)) continue;
-                            foreach (var m in await AfterBatchAsync(session, conn.Db, text, ct).ConfigureAwait(false))
+                            if (counted) continue;
+                            foreach (var m in await AfterBatchAsync(session, conn.Db, text, returnedRows, ct).ConfigureAwait(false))
                             {
                                 // P2: the server's own record of the stop the row limit asked for (MariaDB lists 1317 "Query
                                 // execution was interrupted" in SHOW WARNINGS) is not an error of the run.
@@ -749,6 +759,7 @@ public sealed class ExecutionService : IAsyncDisposable
                             stopped = session.Provider.StopOnBatchError;
                             break; // like SSMS: an error ends this batch, the next batch still runs
                         }
+                        finally { messages.Start(); }
                     }
                     if (stopped)
                     {
@@ -898,7 +909,7 @@ public sealed class ExecutionService : IAsyncDisposable
         }
     }
 
-    async Task<(long Rows, bool Truncated, bool Stopped)> RunBatchAsync(Execution exec, Session session, DbConnection db, string text, int batchIndex,
+    async Task<(long Rows, bool Truncated, bool Stopped, bool ReturnedRows)> RunBatchAsync(Execution exec, Session session, DbConnection db, string text, int batchIndex,
         int maxRows, bool mayStopAtLimit, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand();
@@ -912,9 +923,9 @@ public sealed class ExecutionService : IAsyncDisposable
         var dataResult = 0;
         SchemaSnapshot? snapshot = null;
         string? database = null;
-        // What the table names of this text mean where an earlier run (of the connection or the tab) may have changed that: asked
-        // before it runs. Nothing is asked where runs only ever read and changed rows.
-        var names = exec.Connection is { NamesChanged: true } || session.NamesChanged ? await ReadNamesAsync(exec, session, db, text, ct).ConfigureAwait(false) : null;
+        // A result set of this batch that was not its statement's: no later one is known to be.
+        var anotherSet = false;
+        if (exec.NamesDatabase != null && exec.NamesDatabase != db.Database) exec.NamesRefusal ??= NamesMovedOn;
         // Result sets whose statement is proven by the batch's whole count (BatchResults.Firm), with their own verdicts.
         List<(int ResultIndex, ResultTrace Trace, ResultEditInfo Edit)>? counted = null;
         int? expected = null;
@@ -980,11 +991,13 @@ public sealed class ExecutionService : IAsyncDisposable
                 var inBatch = dataResult++;
                 var snap = snapshot;
                 // A statement shape whose origins cannot name the row shown (self-join, UNION): no origins, and the reason.
-                var trace = new ResultTrace(session.Provider, text, inBatch, columns => session.Provider.OriginScope(db, columns, text, names), database, _log);
+                var trace = new ResultTrace(session.Provider, text, inBatch, columns => session.Provider.OriginScope(db, columns, text, exec.Names), database, exec.NamesRefusal, _log);
                 trace.ReadShape(snap);
                 var match = SetsOf(session, text, inBatch, snap);
                 if (match != null && exec.ServerErrors > errorsBefore && match.Count != 1)
                     trace.Block("a statement before it in the same batch failed, so Querithm cannot tell which statement returned these rows — run the SELECT on its own to edit them");
+                else if (anotherSet)
+                    trace.Block("an earlier result of the batch did not have the columns of its statement, so Querithm cannot tell which statement returned these rows — run the SELECT on its own to edit them");
                 else if (match is { Firm: false, Count: null })
                     trace.Block("an earlier statement of the batch may have returned rows of its own (a trigger), and the batch's result sets cannot be counted — run the SELECT on its own to edit its rows");
                 var waits = match is { Firm: false, Count: not null } ? counted ??= [] : null;
@@ -993,21 +1006,26 @@ public sealed class ExecutionService : IAsyncDisposable
                 // The index is spent once the set started, even when it fails part-way: the UI may already hold its schema.
                 try { truncated = await StreamResultSetAsync(exec, reader, session.Provider, resultIndex, batchIndex, maxRows, ct, trace, snap, driverCt, waits).ConfigureAwait(false); }
                 finally { exec.NextResultIndex = resultIndex + 1; }
+                anotherSet |= trace.Origins.AnotherSet;
                 truncatedAny |= truncated;
                 if (!truncated) continue;
                 var stop = session.Provider.Traits.ReadsRemainingRows && mayStopAtLimit
                     ? await StopAtLimitAsync(exec, session, cmd, reader, text, snapshot, ct, driverCt).ConfigureAwait(false)
                     : LimitStop.NotTried;
                 RowLimitMessage(exec, session, resultIndex, batchIndex, maxRows, stop);
-                if (stop != LimitStop.NotTried) return (-1, true, stop == LimitStop.Stopped);
+                if (stop != LimitStop.NotTried) return (-1, true, stop == LimitStop.Stopped, true);
             } while (await reader.NextResultAsync(driverCt).ConfigureAwait(false));
             ended = true;
-            return (reader.RecordsAffected, truncatedAny, false);
+            return (reader.RecordsAffected, truncatedAny, false, dataResult > 0);
         }
         finally
         {
             exec.CurrentCommand = null;
-            if (exec.Connection is { } conn && !(conn.NamesChanged && session.NamesChanged) && ChangesNames(session, text)) conn.NamesChanged = session.NamesChanged = true;
+            if (exec.Connection is { } conn && ChangesNames(session, conn, text, snapshot ?? SafeSnapshot(session, session.Database ?? session.Profile.DatabaseDefault)))
+            {
+                conn.NamesChanged = session.NamesChanged = true;
+                exec.NamesRefusal ??= NamesMovedOn;
+            }
             if (counted != null) SettleCounted(exec, session, counted, ended && exec.ServerErrors == errorsBefore && dataResult == expected);
         }
     }
@@ -1017,43 +1035,74 @@ public sealed class ExecutionService : IAsyncDisposable
     /// that reached the driver in it left the connection, and the transaction pinned to it, refusing every later statement
     /// ("ClearingPendingCancellation"): the driver gets a token that fires late, as for the batch itself.
     /// </summary>
-    async Task<IReadOnlyList<Contract.Providers.ProviderMessage>> AfterBatchAsync(Session session, DbConnection db, string text, CancellationToken ct)
+    async Task<IReadOnlyList<Contract.Providers.ProviderMessage>> AfterBatchAsync(Session session, DbConnection db, string text, bool returnedRows, CancellationToken ct)
     {
         await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
-        return await driver.Run(session.Provider.AfterBatchMessagesAsync(db, text, driver.Token)).ConfigureAwait(false);
+        return await driver.Run(session.Provider.AfterBatchMessagesAsync(db, text, returnedRows, driver.Token)).ConfigureAwait(false);
     }
 
-    /// <summary>The server's answer about the names of a text (<see cref="Contract.Providers.IDbProvider.ReadNamesAsync"/>); any failure but the user's cancel is "not known".</summary>
-    async Task<string?> ReadNamesAsync(Execution exec, Session session, DbConnection db, string text, CancellationToken ct)
+    const string NamesMovedOn = "an earlier statement of this run may have changed which table its name means — run the SELECT again on its own to edit its rows";
+
+    /// <summary>
+    /// The one question Querithm asks beside the user's statements: which tables the names of the run mean, where an earlier run
+    /// of the tab or the connection may have changed that. Asked before the run's first statement and only with no
+    /// transaction open, so that whatever becomes of it (a deadlock, a lost connection) costs the user nothing of theirs (§16, 2026-12-16).
+    /// </summary>
+    async Task AskNamesAsync(Execution exec, Session session, PhysicalConnection conn, BatchInfo[] batches, CancellationToken ct)
     {
-        if (ReadsLast(session, text)) return Contract.Providers.IDbProvider.NamesNotAsked;
-        exec.Asking = true;
-        // Not the user's token where the driver's own cancel breaks the connection (TiDB): the stop goes through the provider.
-        await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
+        if (!conn.NamesChanged && !session.NamesChanged) return;
+        if (session.TxState != TxState.None)
+        {
+            exec.NamesRefusal = "this tab has run statements that can change which table a name means, and Querithm does not ask the server inside your transaction — commit or roll back, then run the SELECT again to edit its rows";
+            return;
+        }
+        // What follows a statement that changes names is refused anyway.
+        var texts = new List<string>();
+        foreach (var b in batches)
+        {
+            var text = exec.Sql.Substring(b.StartOffset, b.Length);
+            texts.Add(text);
+            if (ChangesNames(session, conn, text, null)) break;
+        }
         try
         {
-            var names = await session.Provider.ReadNamesAsync(db, text, driver.Token).ConfigureAwait(false);
+            // Not the user's token where the driver's own cancel breaks the connection (TiDB): the stop goes through the provider.
+            await using var driver = DriverToken.For(session.Provider, conn.Db, ct, DriverCancelDelay);
+            exec.NamesDatabase = conn.Db.Database;
+            var names = await session.Provider.ReadNamesAsync(conn.Db, texts, driver.Token).ConfigureAwait(false);
             driver.ThrowIfStopped();
-            return names;
+            exec.NamesRefusal = names switch
+            {
+                Contract.Providers.IDbProvider.NamesUnknown => "the server did not say which tables the names of this run mean now, and an earlier statement may have changed that",
+                Contract.Providers.IDbProvider.NamesNotAsked => "this tab has run statements that can change which table a name means, and asking the server would open a transaction here (autocommit is off, or IMPLICIT_TRANSACTIONS is on) — change that, then run the SELECT again to edit its rows",
+                Contract.Providers.IDbProvider.NamesTooMany => "an earlier statement of this tab may have changed which tables its names mean, and this run names more tables than Querithm asks the server about — run the SELECT on its own to edit its rows",
+                _ => null,
+            };
+            if (exec.NamesRefusal == null) exec.Names = names;
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            _log.LogDebug("The names of a statement could not be read: {Message}", Logging.LogScrubber.Scrub(ex.Message));
-            return Contract.Providers.IDbProvider.NamesUnknown;
+            // The run goes on as if nothing had been asked, and what the server said is said.
+            var why = session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+            exec.NamesRefusal = "the server could not say which tables the names of this run mean now (see Messages) — run the SELECT again to edit its rows";
+            Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(), Message = $"Before this run Querithm asked the server which tables its names mean, and the server answered: {why}" }, server: false);
         }
-        finally { exec.Asking = false; }
     }
 
-    bool ReadsLast(Session session, string text)
+    /// <param name="snapshot">The metadata the names are read against, or null: they are in doubt already.</param>
+    bool ChangesNames(Session session, PhysicalConnection conn, string text, SchemaSnapshot? snapshot)
     {
-        try { return session.Provider.ReadsLastStatement(text); }
-        catch (Exception ex) { _log.LogDebug("What a statement reads of the one before it is not known: {Message}", ex.Message); return true; }
-    }
-
-    bool ChangesNames(Session session, string text)
-    {
-        try { return session.Provider.ChangesNames(text); }
+        try { return session.Provider.ChangesNames(text, conn.NamesChanged || session.NamesChanged ? null : snapshot); }
         catch (Exception ex) { _log.LogDebug("Name changes not read: {Message}", ex.Message); return true; }
+    }
+
+    /// <summary>The run's subscription to the server's messages, which a batch may go without.</summary>
+    sealed class Listening(Func<IDisposable> listen) : IDisposable
+    {
+        IDisposable? _on = listen();
+        public void Stop() { _on?.Dispose(); _on = null; }
+        public void Start() => _on ??= listen();
+        public void Dispose() => Stop();
     }
 
     Contract.Providers.BatchResults? SetsOf(Session session, string text, int inBatch, SchemaSnapshot? snapshot)

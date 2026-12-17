@@ -6,6 +6,7 @@ using Querithm.Intelligence.PgSql.Structure;
 using Querithm.Intelligence.Sqlite;
 using Querithm.Providers.DuckDb;
 using Querithm.Providers.MySql;
+using Querithm.Providers.Oracle;
 using Querithm.Providers.Postgres;
 using Querithm.Providers.Postgres.CockroachDb;
 using Querithm.Providers.Sqlite;
@@ -311,13 +312,13 @@ public sealed class ResultProofTests
     [Fact]
     public void A_statement_that_may_change_what_names_mean_is_known_by_what_it_is_not()
     {
-        foreach (var harmless in new[] { "SELECT 1", "  -- x\n/* y */ (SELECT 1)", "INSERT INTO t VALUES (1)", "with x as (select 1) select * from x", "COMMIT", "UPDATE t SET a = 1", "SHOW TABLES" })
+        foreach (var harmless in new[] { "SELECT 1", "  -- x\n/* y */ (SELECT 1)", "INSERT INTO t VALUES (1)", "with x as (select 1) select * from x", "COMMIT", "UPDATE t SET a = 1", "SHOW TABLES", "SELECT * FROM page_views", "INSERT INTO renames SELECT * FROM reviews" })
         {
-            Assert.False(Drivers["mysql"].ChangesNames(harmless), harmless);
-            Assert.False(Drivers["cockroachdb"].ChangesNames(harmless), harmless);
+            Assert.False(Drivers["mysql"].ChangesNames(harmless, null), harmless);
+            Assert.False(Drivers["cockroachdb"].ChangesNames(harmless, null), harmless);
         }
-        foreach (var may in new[] { "SET search_path = a, b", "CREATE TEMPORARY TABLE t (a int)", "CALL p()", "EXECUTE s", "DROP VIEW v", "SELECT set_config('search_path', 'a', false)", "RESET ALL", "-- " + new string('x', 5_000) + "\nSET search_path = a" })
-            Assert.True(Drivers["cockroachdb"].ChangesNames(may), may);
+        foreach (var may in new[] { "SET search_path = a, b", "CALL p()", "EXECUTE s", "DROP VIEW v", "SELECT set_config('search_path', 'a', false)", "RESET ALL", "-- " + new string('x', 5_000) + "\nSET search_path = a" })
+            Assert.True(Drivers["cockroachdb"].ChangesNames(may, null), may);
         // The MySQL family: a temporary table, a name given away, or text that is run from elsewhere. The driver itself follows USE.
         // MariaDB runs a statement inside SET STATEMENT … FOR and a block without a procedure (fourth review).
         foreach (var may in new[]
@@ -325,33 +326,42 @@ public sealed class ResultProofTests
             "CREATE TEMPORARY TABLE t (a int)", "call p()", "EXECUTE s", "EXECUTE IMMEDIATE @s", "/*!50000 CREATE TEMPORARY */ TABLE t (a int)", "/*! USE other */ SELECT 1", "ALTER TABLE t RENAME TO u", "CREATE VIEW v AS SELECT 1",
             "SET STATEMENT max_statement_time=5 FOR CALL mk()", "set /* x */ statement a=1 for select 1", "BEGIN NOT ATOMIC CALL mk(); END", "IF 1 THEN CALL mk(); END IF", "DO f()", "WHILE 0 DO CALL mk(); END WHILE",
         })
-            Assert.True(Drivers["mysql"].ChangesNames(may), may);
+            Assert.True(Drivers["mysql"].ChangesNames(may, null), may);
         foreach (var known in new[] { "USE other", "SET sql_mode = 'ANSI_QUOTES'", "SET statement_x = 1", "CREATE TABLE t (a int)", "BEGIN", "begin work", "BEGIN;", "LOCK TABLES t READ", "-- only a comment" })
-            Assert.False(Drivers["mysql"].ChangesNames(known), known);
+            Assert.False(Drivers["mysql"].ChangesNames(known, null), known);
+        // CockroachDB names the table itself, and a view stands before one only by a path, a name given away or the view itself.
+        foreach (var known in new[] { "SET application_name = 'x'", "SET TIME ZONE 'UTC'", "CREATE TABLE t (a int)", "CREATE TEMP TABLE t (a int)", "CREATE UNIQUE INDEX i ON t (a)", "ALTER TABLE t ADD COLUMN b int" })
+            Assert.False(Drivers["cockroachdb"].ChangesNames(known, null), known);
+        foreach (var may in new[] { "SET \"search_path\" = a", "SET ROLE u", "ALTER TABLE t RENAME TO u", "ALTER TABLE t SET SCHEMA s", "CREATE VIEW v AS SELECT 1", "CREATE FUNCTION f() RETURNS int LANGUAGE SQL AS 'SELECT 1'" })
+            Assert.True(Drivers["cockroachdb"].ChangesNames(may, null), may);
+        // Oracle and DuckDB: a name given to another object. A table whose name holds the word is none.
+        foreach (var (engine, driver) in new (string, IDbProvider)[] { ("oracle", new OracleProvider(Path.GetTempPath())), ("duckdb", new DuckDbProvider()) })
+        {
+            foreach (var may in new[] { "ALTER TABLE t RENAME TO u", "CREATE OR REPLACE VIEW v AS SELECT 1 AS a FROM t", "BEGIN EXECUTE IMMEDIATE 'CREATE VIEW v AS SELECT 1 FROM t'; END;", "CALL make_view()" })
+                Assert.True(driver.ChangesNames(may, null), $"{engine}: {may}");
+            foreach (var known in new[] { "SELECT * FROM page_views", "UPDATE reviews SET a = 'rename'", "CREATE TABLE reviews (a int)", "WITH v AS (SELECT * FROM page_views) SELECT * FROM v", "SELECT \"view\" FROM t" })
+                Assert.False(driver.ChangesNames(known, null), $"{engine}: {known}");
+        }
         // PostgreSQL and SQLite name the table themselves.
-        Assert.False(Drivers["postgres"].ChangesNames("SET search_path = a"));
-        Assert.False(Drivers["sqlite"].ChangesNames("CREATE TEMP VIEW v AS SELECT 1"));
+        Assert.False(Drivers["postgres"].ChangesNames("SET search_path = a", null));
+        Assert.False(Drivers["sqlite"].ChangesNames("CREATE TEMP VIEW v AS SELECT 1", null));
     }
 
     [Theory]
-    [InlineData("INSERT INTO lg VALUES (ROW_COUNT())", true, true)]
-    [InlineData("SET @n = row_count ()", true, true)]
-    [InlineData("SELECT FOUND_ROWS(), a FROM t", true)]
-    [InlineData("INSERT INTO lg SELECT @@warning_count", true)]
-    [InlineData("SELECT @@session.error_count, a FROM t", true)]
-    [InlineData("SELECT SQL_CALC_FOUND_ROWS error, warnings FROM t LIMIT 1", false)]
-    [InlineData("GET DIAGNOSTICS @n = NUMBER", true)]
+    [InlineData("INSERT INTO lg VALUES (ROW_COUNT())", true)]
+    [InlineData("SET @n = row_count ()", true)]
+    [InlineData("GET DIAGNOSTICS @n = ROW_COUNT", true)]
     [InlineData("CALL p()", true)]
+    [InlineData("/* x */ EXECUTE s", true)]
     [InlineData("BEGIN NOT ATOMIC SELECT * FROM t; END", true)]
-    [InlineData("SELECT LAST_INSERT_ID(), 'ROW_COUNT()' FROM t -- ROW_COUNT()", false)]
     [InlineData("SELECT * FROM t", false)]
-    public void A_statement_that_reads_what_the_one_before_it_left_is_known(string sql, bool reads, bool count = false)
+    [InlineData("INSERT INTO lg SELECT FOUND_ROWS()", false)]
+    [InlineData("UPDATE t SET a = 1", false)]
+    public void A_statement_that_reads_the_row_count_before_it_or_runs_one_that_may_is_known(string sql, bool reads)
     {
-        Assert.Equal(reads, Drivers["mysql"].ReadsLastStatement(sql));
-        Assert.Equal(reads, Drivers["tidb"].ReadsLastStatement(sql));
-        Assert.Equal(count, Drivers["mysql"].ReadsRowCount(sql));
-        // No other engine keeps such a value between two statements that Querithm's questions change.
-        foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.False(Drivers[engine].ReadsLastStatement(sql) || Drivers[engine].ReadsRowCount(sql));
+        Assert.Equal(reads, Drivers["mysql"].ReadsRowCount(sql));
+        Assert.Equal(reads, Drivers["tidb"].ReadsRowCount(sql));
+        foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.False(Drivers[engine].ReadsRowCount(sql));
     }
 
     /// <summary>CockroachDB reads shop.orders as shop.public.orders where the database has no schema shop (fourth review: refused as "a view").</summary>

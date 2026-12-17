@@ -20,13 +20,15 @@ public sealed record TracedOrigins(ColumnOrigin?[]? Columns, string? Why = null,
 {
     /// <summary>Nothing traced, no reason known.</summary>
     public static readonly TracedOrigins None = new((ColumnOrigin?[]?)null);
+    /// <summary>The columns are not those of the statement whose turn it is: the batch's later result sets are not the ones their place says either.</summary>
+    public bool AnotherSet { get; init; }
 }
 
 /// <summary>
 /// How one data result set of a batch matches the batch's statements, where the driver gives no more than its number (SQL
 /// Server). <see cref="Count"/>: the data result sets the statements return when each runs; null when that cannot be counted.
 /// <see cref="Firm"/>: no earlier statement can have added one (a trigger that returns rows), so the number alone says which
-/// statement it is, as long as none failed. Otherwise only the count at the batch's end proves it.
+/// statement it is, as long as none failed and each before it looked like its own. Otherwise only the count at the batch's end proves it.
 /// </summary>
 public sealed record BatchResults(int? Count, bool Firm);
 
@@ -168,30 +170,27 @@ public interface IDbProvider
 
     /// <summary>
     /// The text may leave its connection reading table names another way than the metadata was read (USE, SET search_path, a
-    /// temporary table, EXECUTE AS, a routine that can do any of them): from then on <see cref="ReadNamesAsync"/> is asked
-    /// before each batch on that connection. False where the driver names every table beyond doubt. A false alarm costs a
-    /// round trip, a missed one may cost a wrong row (third review of the grid-edit proof, 2026-12-16).
+    /// temporary table, EXECUTE AS, a routine that can do any of them): later results of the same run are not edited, and before
+    /// each later run <see cref="ReadNamesAsync"/> is asked. False where the driver names every table beyond doubt. A false alarm
+    /// costs edits, a missed one may cost a wrong row (third review of the grid-edit proof, 2026-12-16).
+    /// <paramref name="snapshot"/>: null when the names are already in doubt on the connection.
     /// </summary>
-    bool ChangesNames(string batchText) => false;
+    bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => false;
 
     /// <summary>
-    /// What the names of <paramref name="batchText"/>'s tables mean on the connection now, asked of the server before the batch
-    /// runs (no reader is open then), for <see cref="OriginScope"/>; null when it reads no table. <see cref="NamesUnknown"/>
-    /// when it cannot be told. It must not fail inside the user's transaction where that would end it.
+    /// What the names of the tables in <paramref name="batches"/> mean on the connection now, for <see cref="OriginScope"/>; null when
+    /// they read no table. Asked at most once a run, before its first statement, with no transaction open: a question of
+    /// Querithm's between two statements of the user's has answered @@ROWCOUNT, and has ended their transaction (§16,
+    /// 2026-12-16). <see cref="NamesUnknown"/> when it cannot be told, <see cref="NamesNotAsked"/> when asking would itself open
+    /// a transaction, <see cref="NamesTooMany"/> when the run names more tables than are asked about. It may wait for a lock as the statement will
+    /// (SQL Server: a second at most, for its locks on names), and Cancel ends it.
     /// </summary>
-    Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct) => Task.FromResult<string?>(null);
+    Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct) => Task.FromResult<string?>(null);
 
     /// <summary>
-    /// Whether the text reads what the statement before it left in the session (SQL Server's @@ROWCOUNT and @@ERROR, MySQL's
-    /// ROW_COUNT()): a question of Querithm's own in between would answer it, and the user's script would go on with a wrong
-    /// value (fourth review, 2026-12-16). Nothing is asked then: <see cref="NamesNotAsked"/>.
-    /// </summary>
-    bool ReadsLastStatement(string batchText) => false;
-
-    /// <summary>
-    /// Whether the text names the count that reading the warnings of the statement before it overwrites
-    /// (<see cref="AfterBatchMessagesAsync(DbConnection, CancellationToken)"/>; MySQL, MariaDB, TiDB: ROW_COUNT()): they are not read then.
-    /// Asked after every batch that another follows, so it must cost little on a text that does not.
+    /// Whether the text reads the row count of the statement before it, itself or in a routine it runs (MySQL, MariaDB, TiDB:
+    /// ROW_COUNT()). The warnings of that statement are not read then, by Querithm or by the driver for it: reading them is a
+    /// statement, and the count would be its own. Asked before every batch that another follows, so it must cost little.
     /// </summary>
     bool ReadsRowCount(string batchText) => false;
 
@@ -199,15 +198,12 @@ public interface IDbProvider
     /// Why a write to <paramref name="schema"/>.<paramref name="table"/> on this connection would reach another table than the
     /// metadata's (MySQL, MariaDB, TiDB: a TEMPORARY table hides it, also under its full name), or null. Asked before the grid
     /// writes on a connection where <see cref="ChangesNames"/> found something: it need not be the one the rows were read on.
+    /// <paramref name="inTransaction"/>: the server is not asked, and the write is refused where it would have to be.
     /// </summary>
-    Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, CancellationToken ct) => Task.FromResult<string?>(null);
+    Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct) => Task.FromResult<string?>(null);
 
-    /// <summary>The answer of <see cref="ReadNamesAsync"/> when the server gave none: nothing of the result is edited.</summary>
-    const string NamesUnknown = "\u0001";
-    /// <summary>In its place when nothing was asked (<see cref="ReadsLastStatement"/>).</summary>
-    const string NamesNotAsked = "\u0003";
-    /// <summary>Why a result is not edited then.</summary>
-    const string NotAskedReason = "the statement reads what the one before it left (a row count, an error, or it runs a procedure that may), so Querithm did not ask the server in between which tables its names mean now — run the SELECT on its own to edit its rows";
+    /// <summary>The answers of <see cref="ReadNamesAsync"/> that are none: no result of the run is edited.</summary>
+    const string NamesUnknown = "\u0001", NamesNotAsked = "\u0003", NamesTooMany = "\u0004";
 
     /// <summary>See <see cref="BatchResults"/>; null when a result set is its statement's beyond doubt (one statement a batch) or the batch is not read.</summary>
     BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => null;
@@ -261,9 +257,10 @@ public interface IDbProvider
     /// <summary>
     /// Phase D4: <see cref="AfterBatchMessagesAsync(DbConnection, CancellationToken)"/> with the batch that just ran, for
     /// messages that depend on it (Oracle: the compile errors of the PL/SQL unit a <c>CREATE</c> made, which the driver
-    /// does not raise). Lines are relative to <paramref name="batchText"/>; a message with <see cref="ProviderMessage.FailsRun"/> marks the run failed.
+    /// does not raise). <paramref name="returnedRows"/>: it gave a result set (MySqlConnector reports the warnings of any other
+    /// statement itself). Lines are relative to <paramref name="batchText"/>; a message with <see cref="ProviderMessage.FailsRun"/> marks the run failed.
     /// </summary>
-    Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, CancellationToken ct) =>
+    Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct) =>
         AfterBatchMessagesAsync(connection, ct);
 
     /// <summary>

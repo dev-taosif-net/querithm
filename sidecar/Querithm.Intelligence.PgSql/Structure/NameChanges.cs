@@ -13,12 +13,24 @@ public static class NameChanges
         "SELECT WITH INSERT UPDATE DELETE REPLACE UPSERT MERGE VALUES TABLE SHOW EXPLAIN DESCRIBE DESC BEGIN START COMMIT ROLLBACK SAVEPOINT RELEASE ANALYZE TRUNCATE GRANT REVOKE KILL FETCH CLOSE"
             .Split(' '), StringComparer.OrdinalIgnoreCase);
 
+    static readonly string[] Moves = ["RENAME", "VIEW", "SYNONYM"];
+
+    /// <summary>First words of statements that only read or change rows, whatever words stand in them.</summary>
+    static readonly HashSet<string> Rows = new("SELECT INSERT UPDATE DELETE REPLACE MERGE VALUES TABLE SHOW FROM".Split(' '), StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
-    /// For an engine whose origins Querithm predicts from the text (Oracle, DuckDB): a run that gives a table's name to another
-    /// object (RENAME, then a view or synonym of the old name) before the metadata is read again.
+    /// The statement may give a table's name to another object (RENAME, then a view or synonym of the old name) before the
+    /// metadata is read again. In DDL the words are looked for as such, so that a table <c>page_views</c> is none; a block or
+    /// a call is taken by the mere text, which may be a string it runs.
     /// </summary>
-    public static bool MoveNames(string statement) =>
-        statement.Contains("RENAME", StringComparison.OrdinalIgnoreCase) || statement.Contains("VIEW", StringComparison.OrdinalIgnoreCase) || statement.Contains("SYNONYM", StringComparison.OrdinalIgnoreCase);
+    public static bool MoveNames(string statement, Func<string, IEnumerable<PgToken>?> code)
+    {
+        if (!Moves.Any(w => statement.Contains(w, StringComparison.OrdinalIgnoreCase))) return false;
+        if (FirstWord(statement, t => code(t) ?? []) is not { Length: > 0 } first) return true;
+        if (Rows.Contains(first)) return false;
+        if (first is not ("CREATE" or "ALTER" or "DROP" or "RENAME" or "WITH")) return true;
+        return code(statement) is not { } tokens || tokens.Any(t => t.Kind == PgTokenKind.Word && (Moves.Contains(t.Text, StringComparer.OrdinalIgnoreCase) || first == "WITH" && t.Is("FUNCTION")));
+    }
 
     public static bool IsHarmless(string firstWord) => Harmless.Contains(firstWord);
 
@@ -29,12 +41,26 @@ public static class NameChanges
     {
         // A function that sets the path, in a SELECT.
         if (statement.Contains("set_config", StringComparison.OrdinalIgnoreCase)) return true;
-        return FirstWord(statement, tokenize) is not { } first || first.Length > 0 && !Harmless.Contains(first);
+        if (FirstWord(statement, tokenize) is not { } first) return true;
+        bool Says(params string[] words) => words.Any(w => statement.Contains(w, StringComparison.OrdinalIgnoreCase));
+        return first.Length > 0 && first switch
+        {
+            // A setting the path does not depend on, a table or an index (the driver names the table itself; a view is another thing).
+            "SET" => Says("search_path", "schema", "database", "role", "authorization", "names"),
+            "CREATE" or "ALTER" => Says("view", "rename", "schema", "synonym") || !Says("table", "index", "sequence"),
+            _ => !Harmless.Contains(first),
+        };
     }
 
     /// <summary>The statement's first word in upper case; empty when it has no token, null when that cannot be told.</summary>
     public static string? FirstWord(string statement, Func<string, IEnumerable<PgToken>> tokenize)
     {
+        // Most statements begin with it: no token is needed then.
+        var at = 0;
+        while (at < statement.Length && char.IsWhiteSpace(statement[at])) at++;
+        var end = at;
+        while (end < statement.Length && (char.IsAsciiLetter(statement[end]) || statement[end] == '_')) end++;
+        if (end > at && (end == statement.Length || char.IsWhiteSpace(statement[end]) || statement[end] is '(' or ';')) return statement[at..end].ToUpperInvariant();
         foreach (var t in tokenize(statement.Length > Head ? statement[..Head] : statement))
             if (!t.IsTrivia && t.Text != "(" && t.Text != ";") return t.Kind == PgTokenKind.Word ? t.Text.ToUpperInvariant() : null;
         return statement.Length > Head ? null : "";

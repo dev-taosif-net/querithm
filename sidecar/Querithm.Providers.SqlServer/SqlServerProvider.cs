@@ -254,31 +254,44 @@ public sealed partial class SqlServerProvider : IDbProvider
     public BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) =>
         snapshot == null ? null : ResultSources.Results(batchText, snapshot, resultInBatch);
 
-    public bool ChangesNames(string batchText) => ResultSources.ChangesNames(batchText);
-
-    /// <summary>@@ROWCOUNT, @@ERROR and ROWCOUNT_BIG(); a procedure may read them too. (@@IDENTITY, SCOPE_IDENTITY() and @@TRANCOUNT stand: measured.)</summary>
-    public bool ReadsLastStatement(string batchText) => ResultSources.ReadsLastStatement(batchText);
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => ResultSources.ChangesNames(batchText, snapshot);
 
     const int MaxAsked = 64;
 
     /// <summary>
-    /// What each table name of the batch is for the connection's user now: its kind and its schema, as OBJECT_ID finds it (an
-    /// unqualified name in the user's default schema, then in dbo). Metadata functions only: reading sys.objects opened a
-    /// transaction under IMPLICIT_TRANSACTIONS (measured on 2022), and kept locks under SERIALIZABLE.
+    /// What each table name of the run is for the connection's user now: its kind and its schema, as OBJECT_ID finds it (an
+    /// unqualified name in the user's default schema, then in dbo). Metadata functions only, and not even those under
+    /// IMPLICIT_TRANSACTIONS, where a question could open a transaction.
     /// </summary>
-    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
-        if (ResultSources.Tables(batchText) is not { } tables || tables.Count > MaxAsked) return IDbProvider.NamesUnknown;
+        var tables = new HashSet<(string? Schema, string Name)>();
+        foreach (var text in batches)
+        {
+            if (ResultSources.Tables(text) is not { } named) return IDbProvider.NamesUnknown;
+            tables.UnionWith(named);
+            if (tables.Count > MaxAsked) return IDbProvider.NamesTooMany;
+        }
         if (tables.Count == 0) return null;
         static string Quoted(string n) => "[" + n.Replace("]", "]]") + "]";
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandTimeout = 10;
-        cmd.CommandText = "SELECT " + string.Join(", ", tables.Select((_, i) => $"IIF(OBJECTPROPERTY(OBJECT_ID(@n{i}), 'IsUserTable') = 1, 'U.', '-.') + OBJECT_SCHEMA_NAME(OBJECT_ID(@n{i}))"));
-        for (var i = 0; i < tables.Count; i++)
-            cmd.Parameters.Add(new SqlParameter($"@n{i}", System.Data.SqlDbType.NVarChar, 600) { Value = (tables[i].Schema is { } s ? Quoted(s) + "." : "") + Quoted(tables[i].Name) });
-        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown; // SET FMTONLY, SHOWPLAN, ROWCOUNT
-        return string.Join('\0', tables.Select((t, i) => $"{t.Name}\u0002{(r.IsDBNull(i) ? "" : r.GetString(i))}\u0002{t.Schema}"));
+        var sql = (SqlConnection)connection;
+        var asMessages = sql.FireInfoMessageEventOnUserErrors;
+        sql.FireInfoMessageEventOnUserErrors = false; // an error of the question is its answer, not a message nobody hears
+        try
+        {
+            await using var cmd = connection.CreateCommand();
+            // Another session's ALTER TABLE holds the name: no wait for it before the user's own first statement, which may be what ends
+            // it. The setting is the parametrized batch's own and ends with it (measured on 2022).
+            cmd.CommandText = "IF @@LOCK_TIMEOUT NOT BETWEEN 0 AND 1000 SET LOCK_TIMEOUT 1000; IF @@OPTIONS & 2 = 2 SELECT NULL ELSE SELECT " + string.Join(", ", tables.Select((_, i) => $"IIF(OBJECTPROPERTY(OBJECT_ID(@n{i}), 'IsUserTable') = 1, 'U.', '-.') + OBJECT_SCHEMA_NAME(OBJECT_ID(@n{i}))"))
+                + ", 'asked'";
+            foreach (var (t, i) in tables.Select((t, i) => (t, i)))
+                cmd.Parameters.Add(new SqlParameter($"@n{i}", System.Data.SqlDbType.NVarChar, 600) { Value = (t.Schema is { } s ? Quoted(s) + "." : "") + Quoted(t.Name) });
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown; // SET FMTONLY, SHOWPLAN, ROWCOUNT
+            if (r.FieldCount == 1) return IDbProvider.NamesNotAsked;
+            return string.Join('\0', tables.Select((t, i) => $"{t.Name}\u0002{(r.IsDBNull(i) ? "" : r.GetString(i))}\u0002{t.Schema}"));
+        }
+        finally { sql.FireInfoMessageEventOnUserErrors = asMessages; }
     }
 
     /// <summary>The database the connection is in as the result set starts (the driver follows USE), then what <see cref="ReadNamesAsync"/> said.</summary>
@@ -290,8 +303,6 @@ public sealed partial class SqlServerProvider : IDbProvider
         var said = scope?.Split('\0') ?? [""];
         if (said[0].Length > 0 && !string.Equals(said[0], snapshot.Database, StringComparison.OrdinalIgnoreCase))
             return new TracedOrigins(null, $"the batch reads database {said[0]} here (USE), not this tab's database ({snapshot.Database})");
-        if (said is [_, IDbProvider.NamesNotAsked]) return new TracedOrigins(null, IDbProvider.NotAskedReason);
-        if (said is [_, IDbProvider.NamesUnknown]) return new TracedOrigins(null, "what the names of this query's tables mean on this connection now could not be read");
         var traced = ResultSources.Trace(batchText, snapshot, resultInBatch);
         if (traced.Columns is not { } predicted) return new TracedOrigins(null, traced.Why, traced.Stale);
         // The prediction is checked against what the server returned. A difference means the cached columns are not the
@@ -302,12 +313,16 @@ public sealed partial class SqlServerProvider : IDbProvider
         if (!same)
             return new TracedOrigins(null, traced.Tables != null
                 ? $"the columns this query returned are not the ones cached for {traced.Tables} — name the columns instead of * if the table has hidden columns"
-                : "the columns this query returned are not the ones Querithm predicted from the batch", Stale: true);
+                : "the columns this query returned are not the ones Querithm predicted from the batch", Stale: true) { AnotherSet = true };
+        // A table the batch made before this statement: a bare name finds it first when the user's default schema is not the one
+        // the metadata's table is in.
+        if (ResultSources.NamesAfterACreate(batchText, snapshot, resultInBatch, inDoubt: said.Length > 1) is { } made)
+            return new TracedOrigins(null, $"the batch made {made} before this statement, which may be the one its name means — write the table with its schema, or run the SELECT again on its own");
         // After EXECUTE AS, sp_rename and the like: each name must still be the table the metadata has under it.
         var bare = said.Length > 1 && ResultSources.ReadsBareTable(batchText, snapshot, resultInBatch);
         if (said.Length > 1)
             foreach (var table in predicted.Select(x => x.Origin?.ObjectId).OfType<long>().Distinct().Select(id => snapshot.Objects.First(o => o.Id == id)))
-                if (said.Skip(1).Select(n => n.Split('\u0002')).FirstOrDefault(n => (n[2].Length > 0 || bare) && string.Equals(n[0], table.Name, StringComparison.OrdinalIgnoreCase) && !string.Equals(n[1], $"U.{table.Schema}", StringComparison.OrdinalIgnoreCase)) != null)
+                if (said.Skip(1).Select(n => n.Split('\u0002')).FirstOrDefault(n => (n[2].Length > 0 ? string.Equals(n[2], table.Schema, StringComparison.OrdinalIgnoreCase) : bare) && string.Equals(n[0], table.Name, StringComparison.OrdinalIgnoreCase) && !string.Equals(n[1], $"U.{table.Schema}", StringComparison.OrdinalIgnoreCase)) != null)
                     return new TracedOrigins(null, $"{table.Name} is not {table.Schema}.{table.Name} on this connection now (EXECUTE AS, or an object renamed or made a moment ago)", Stale: true);
         return new TracedOrigins(predicted.Select(x => x.Origin).ToArray(), traced.Why, traced.Stale);
     }

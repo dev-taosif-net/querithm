@@ -195,23 +195,26 @@ public sealed class CockroachDbProvider : IDbProvider
     /// does not hold yet is called stale in that range rather than from PostgreSQL's 16384.
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
-        scope == IDbProvider.NamesUnknown ? new TracedOrigins(null, "this connection may look tables up in other schemas, and the server did not say which table the name means there")
-            : PostgresProvider.Proven(PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId, Reach(columns, scope));
+        PostgresProvider.Proven(PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId, Reach(columns, scope));
 
-    public bool ChangesNames(string batchText) => PgResultShape.ChangesNames(batchText);
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => PgResultShape.ChangesNames(batchText);
 
     /// <summary>
     /// Which table each name of the statement is on this connection now. CockroachDB plans a view as its query, so a view the
     /// metadata does not hold (made a moment ago, or first on a search_path that was set) gives the columns of the tables
-    /// under it, one of which may have the view's own name. to_regclass answers NULL for a name it does not find: nothing
-    /// here fails inside the user's transaction.
+    /// under it, one of which may have the view's own name. to_regclass answers NULL for a name it does not find.
     /// </summary>
-    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
-        if (PgResultShape.CockroachTables(batchText) is not { } tables || tables.Count > 64) return IDbProvider.NamesUnknown;
+        var tables = new List<(string? Schema, string Name)>();
+        foreach (var text in batches)
+        {
+            if (PgResultShape.CockroachTables(text) is not { } named) return IDbProvider.NamesUnknown;
+            tables = [.. tables.Union(named)];
+            if (tables.Count > 64) return IDbProvider.NamesTooMany;
+        }
         if (tables.Count == 0) return null;
         await using var cmd = ((NpgsqlConnection)connection).CreateCommand();
-        cmd.CommandTimeout = 10;
         cmd.CommandText = $"SELECT {string.Join(", ", tables.Select((_, i) => $"COALESCE(to_regclass(${i + 1})::oid::int8, 0)"))}";
         static string Quoted(string n) => "\"" + n.Replace("\"", "\"\"") + "\"";
         foreach (var (schema, name) in tables) cmd.Parameters.Add(new NpgsqlParameter { Value = (schema == null ? "" : Quoted(schema) + ".") + Quoted(name) });

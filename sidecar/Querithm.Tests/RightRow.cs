@@ -55,7 +55,7 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         using var cmd = connection.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = 20;
-        _changed |= provider.ChangesNames(sql);
+        _changed |= provider.ChangesNames(sql, _changed ? null : snapshot);
         using var r = cmd.ExecuteReader();
         columns = r.FieldCount == 0 ? [] : provider.ColumnSchema(r);
         var rows = new List<object?[]>();
@@ -99,7 +99,7 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         cmd.CommandText = sql;
         cmd.CommandTimeout = 20;
         try { cmd.ExecuteNonQuery(); }
-        finally { _changed |= provider.ChangesNames(sql); }
+        finally { _changed |= provider.ChangesNames(sql, _changed ? null : snapshot); }
     }
 
     /// <summary>As PhysicalConnection.NamesChanged: from then on the provider is asked what names mean, before each statement.</summary>
@@ -108,7 +108,7 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
     string? NamesOf(string sql)
     {
         if (!_changed) return null;
-        try { return provider.ReadNamesAsync(connection, sql, CancellationToken.None).GetAwaiter().GetResult(); }
+        try { return provider.ReadNamesAsync(connection, [sql], CancellationToken.None).GetAwaiter().GetResult(); }
         catch (DbException) { return IDbProvider.NamesUnknown; }
     }
 

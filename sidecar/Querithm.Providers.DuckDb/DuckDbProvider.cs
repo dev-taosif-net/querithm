@@ -87,24 +87,29 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         if (snapshot == null || resultInBatch != 0) return TracedOrigins.None;
         // What ReadNamesAsync said stands after the session's own state.
         var moved = scope?.IndexOf(Moved) is >= 0 and var at ? scope[(at + 1)..] : "";
-        if (moved == IDbProvider.NamesUnknown) return new TracedOrigins(null, "what the names of this query's tables mean now could not be read");
         // A view the metadata has as one is read as such.
         if (moved.Length > 0 && moved.Split('\0').FirstOrDefault(v => !snapshot.Objects.Any(o => o.Kind == ObjectKind.View && o.Name.Equals(v, StringComparison.OrdinalIgnoreCase)
-            && !snapshot.Objects.Any(t => t.Kind == ObjectKind.Table && t.Schema == o.Schema && t.Name.Equals(v, StringComparison.OrdinalIgnoreCase)))) is { } view)
+            )) is { } view)
             return new TracedOrigins(null, $"{view} is a view now", Stale: true);
         var session = DuckDbResultSources.Session.Parse(scope?.Split(Moved)[0]);
         var traced = DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList(), session);
-        return session == null && traced.Columns != null ? new TracedOrigins(null, "the session's current schema could not be read, so which table this query read is not known") : traced;
+        return session == null && traced.Columns?.Any(c => c != null) == true ? new TracedOrigins(null, "the session's current schema could not be read, so which table this query read is not known") : traced;
     }
 
     const char Moved = '\u0002';
 
-    public bool ChangesNames(string batchText) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText);
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText, DuckDbResultSources.Code);
 
     /// <summary>The table names of the statement that a view has now: an earlier statement may have renamed the table and given its name away, which the metadata does not know yet.</summary>
-    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
-        if (DuckDbResultSources.AllTables(batchText) is not { } tables || tables.Count > MaxProbes) return IDbProvider.NamesUnknown;
+        var tables = new List<string>();
+        foreach (var text in batches)
+        {
+            if (DuckDbResultSources.AllTables(text) is not { } named) return IDbProvider.NamesUnknown;
+            tables = [.. tables.Union(named, StringComparer.OrdinalIgnoreCase)];
+            if (tables.Count > MaxAsked) return IDbProvider.NamesTooMany;
+        }
         if (tables.Count == 0) return null;
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = $"SELECT view_name FROM duckdb_views() WHERE NOT internal AND lower(view_name) IN ({string.Join(", ", tables.Select((_, i) => $"lower($n{i})"))})";
@@ -114,6 +119,8 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         while (await r.ReadAsync(ct).ConfigureAwait(false)) views.Add(r.GetString(0));
         return views.Count == 0 ? null : string.Join('\0', views);
     }
+
+    const int MaxAsked = 64;
 
     /// <summary>Bare table names one result asks the temp schema for; a statement with more is not traced.</summary>
     const int MaxProbes = 16;
@@ -126,6 +133,9 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     /// </summary>
     public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names)
     {
+        // A statement that names no table has not looked at the file: asking would take the snapshot of a transaction the user had
+        // only begun, and it would not see what is committed until its first own read.
+        if (DuckDbResultSources.AllTables(batchText) is not { Count: > 0 }) return null;
         var tables = DuckDbResultSources.BareTables(batchText);
         if (tables.Count > MaxProbes) return null;
         string database, schema, path;

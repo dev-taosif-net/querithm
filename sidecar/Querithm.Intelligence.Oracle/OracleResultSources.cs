@@ -25,7 +25,7 @@ public static class OracleResultSources
     static readonly Querithm.Intelligence.PgSql.Completion.PgCompletionRules Facts = OracleCompletion.RulesFor("");
 
     /// <summary>The statement's code tokens without a trailing <c>;</c>; null when the text holds more than one statement.</summary>
-    static List<PgToken>? Code(string statement)
+    public static List<PgToken>? Code(string statement)
     {
         var code = OracleTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).Select(OracleCompletion.ToPg).ToList();
         while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);

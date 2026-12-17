@@ -100,7 +100,14 @@ public class ProfileEditMetadataTests
             return [new ObjectStamp(1, "dbo", "old_orders", ObjectKind.Table, 1, null)];
         }
 
-        public Task<MetadataBundle> GetDetailsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => Task.FromResult(new MetadataBundle([], [], [], []));
+        /// <summary>What the second statement of a refresh finds: nothing when the table was renamed or dropped since the first.</summary>
+        public ColumnRow[] Columns = [];
+        public int DetailsRead;
+        public Task<MetadataBundle> GetDetailsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct)
+        {
+            DetailsRead++;
+            return Task.FromResult(new MetadataBundle(Columns, [], [], []));
+        }
         public Task<string?> GetDefinitionAsync(DbConnection c, ObjectRef obj, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection c, IReadOnlyList<long> objectIds, CancellationToken ct) => throw new NotSupportedException();
         public Task<Dependency[]> GetDependenciesAsync(DbConnection c, ObjectRef obj, CancellationToken ct) => throw new NotSupportedException();
@@ -136,5 +143,34 @@ public class ProfileEditMetadataTests
         // Its last word is the empty snapshot, so the explorer does not stay at 'refreshing' or show the old error.
         var last = h.Notifier.Of<MetaUpdatedEvent>().Last(e => e.ProfileId == p.Id);
         Assert.Equal(SnapshotStatus.Empty, last.Status);
+    }
+
+    /// <summary>
+    /// The catalog is read by two statements. A table renamed away between them and back later had its marker kept without its
+    /// columns, so every later refresh found it unchanged: "column metadata … is not loaded yet (checked against freshly read
+    /// metadata)", until the table changed (a MariaDB test failed so once in six runs, 2026-12-16).
+    /// </summary>
+    [Fact]
+    public async Task A_table_read_without_its_columns_is_read_again_by_the_next_refresh()
+    {
+        await using var h = new TestHostWithFake();
+        var catalog = new GatedCatalog();
+        catalog.Release.SetResult();
+        h.Provider.MetadataImpl = catalog;
+        var p = await h.Rpc.ProfileSave(new Profile { Id = "", Name = "srv", Engine = Engine.Mssql, Host = "h.invalid", Auth = AuthKind.Sql, Username = "u" });
+        h.Services.Sessions.RememberSecret(p.Id, "pw-zz1");
+        async Task<SnapObject> Read()
+        {
+            await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "db" });
+            await h.Services.Metadata.WaitAsync(p.Id, "db").WaitAsync(Wait);
+            return Assert.Single((await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = "db" })).Objects);
+        }
+        Assert.Empty((await Read()).Columns ?? []);
+        catalog.Columns = [new ColumnRow(1, 1, "id", "int", null, null, null, false, false, false, null)];
+        Assert.Equal("id", Assert.Single((await Read()).Columns!).Name);
+        // With its columns its marker is kept: an unchanged table is not read a third time.
+        Assert.Equal(2, catalog.DetailsRead);
+        await Read();
+        Assert.Equal(2, catalog.DetailsRead);
     }
 }

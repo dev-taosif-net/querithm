@@ -99,7 +99,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             var (conn, borrowed) = await sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
             try
             {
-                await EnsureTheTableAsync(session, conn, edit.Schema!, edit.Table!, "The grid changes were not applied", ct).ConfigureAwait(false);
+                await EnsureTheTableAsync(session, conn, edit.Schema!, edit.Table!, "The grid changes were not applied", session.TxState != TxState.None, ct).ConfigureAwait(false);
                 // On the pinned connection the reads run inside a savepoint where a failed or cancelled one would abort the
                 // user's transaction (PostgreSQL), and a stopped read re-reads the state. On TiDB a stopped read is stopped
                 // through the provider first (DriverToken), so the connection and that transaction stay.
@@ -124,9 +124,9 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     }
 
     /// <summary>The write would reach the table it names (the grid's Apply, an import): a pooled connection keeps the temporary tables an earlier run made on it.</summary>
-    internal static async Task EnsureTheTableAsync(Session session, PhysicalConnection conn, string schema, string table, string said, CancellationToken ct)
+    internal static async Task EnsureTheTableAsync(Session session, PhysicalConnection conn, string schema, string table, string said, bool inTransaction, CancellationToken ct)
     {
-        if ((conn.NamesChanged || session.NamesChanged) && await session.Provider.HiddenTableAsync(conn.Db, schema, table, ct).ConfigureAwait(false) is { } hidden)
+        if ((conn.NamesChanged || session.NamesChanged) && await session.Provider.HiddenTableAsync(conn.Db, schema, table, inTransaction, ct).ConfigureAwait(false) is { } hidden)
             throw new QuerithmException("tableHidden", $"{said}: {hidden}.");
     }
 
@@ -253,7 +253,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         var db = ctx.Connection.Db;
         var tx = session.Provider.Transactions;
         var inTx = await ctx.InTransactionAsync("write the grid changes").ConfigureAwait(false);
-        await EnsureTheTableAsync(session, ctx.Connection, edit.Schema!, edit.Table!, "The grid changes were not applied", ctx.Ct).ConfigureAwait(false);
+        await EnsureTheTableAsync(session, ctx.Connection, edit.Schema!, edit.Table!, "The grid changes were not applied", inTx, ctx.Ct).ConfigureAwait(false);
         // The statements' driver token (TiDB: the driver's own cancel only 4 s after the run's; the run's Cancel stops the
         // running statement itself, Execution.CurrentCommand, so no second stop is sent). Disposed before the commit or
         // undo; whether the patch was cancelled is read on the run's own token (ctx.Ct), checked before each statement.

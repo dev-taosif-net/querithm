@@ -719,6 +719,7 @@ public sealed class MetadataService
             var (localChanged, localRemoved) = localDb != null && !inMemory ? Diff(_cache.Ephemeral.GetMarkers(p.ProfileId, localDb), local, p.Full) : ([], []);
             var wanted = mainChanged.Concat(localChanged).Select(c => c.Id).ToList();
             var details = wanted.Count == 0 ? new MetadataBundle([], [], [], []) : await provider.Metadata.GetDetailsAsync(db, wanted, ct).ConfigureAwait(false);
+            (mainChanged, localChanged) = (Reread(mainChanged, details), Reread(localChanged, details));
             // What the login could not read (Phase D4, Oracle): kept with the snapshot and shown, instead of failing the refresh.
             var notes = provider.Metadata.Notes(db).ToArray();
             // M6: where unqualified names resolve for this login. Only for the shared snapshot (a session's own view has
@@ -863,6 +864,16 @@ public sealed class MetadataService
                 "this tab's transaction is open and another connection does not see its uncommitted changes (commit or roll back, then run the query again)",
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// The markers and the columns are read by two statements: a table renamed or dropped between them has a marker and no
+    /// columns. That marker is not kept, so that the next refresh finds the table changed and reads it.
+    /// </summary>
+    static List<ObjectStamp> Reread(List<ObjectStamp> changed, MetadataBundle details)
+    {
+        var read = details.Columns.Select(c => c.ObjectId).ToHashSet();
+        return [.. changed.Select(s => s.Kind == ObjectKind.Table && !read.Contains(s.Id) ? s with { Marker = ~s.Marker } : s)];
     }
 
     static (List<ObjectStamp> Changed, List<long> Removed) Diff(Dictionary<long, long> markers, List<ObjectStamp> stamps, bool full)

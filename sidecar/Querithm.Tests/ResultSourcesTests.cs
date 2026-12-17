@@ -1,3 +1,4 @@
+using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.TSql;
 
@@ -392,6 +393,19 @@ public class ResultSourcesTests
     [InlineData("UPDATE #a SET Status = 'a' FROM Orders AS #a; SELECT * FROM Orders", 0, 1, false)]
     [InlineData("DELETE #a FROM Orders #a; SELECT * FROM Orders", 0, 1, false)]
     [InlineData("WITH #a AS (SELECT * FROM Orders) DELETE FROM #a; SELECT * FROM Orders", 0, 1, false)]
+    // Last review: another table is changed on the way to a temporary one, and every other statement a DDL trigger answers.
+    [InlineData("INSERT INTO #t SELECT CustomerId FROM (UPDATE Orders SET Status = Status OUTPUT inserted.CustomerId) AS d; SELECT * FROM Customers", 0, 1, false)]
+    [InlineData("INSERT INTO #t EXEC p; SELECT * FROM Customers", 0, 1, false)]
+    [InlineData("SELECT * INTO Copied FROM Orders; SELECT * FROM Customers", 0, 1, false)]
+    [InlineData("SELECT * INTO #t FROM Orders; SELECT * FROM Customers", 0, 1, true)]
+    [InlineData("UPDATE STATISTICS Orders; SELECT * FROM Customers", 0, 1, false)]
+    [InlineData("GRANT SELECT ON Orders TO u; SELECT * FROM Customers", 0, 1, false)]
+    [InlineData("TRUNCATE TABLE Orders; SELECT * FROM Customers", 0, 1, false)]
+    // A set whose columns are not predicted cannot be told from one of an earlier setting (SET STATISTICS PROFILE).
+    [InlineData("SELECT * FROM #t; SELECT * FROM Orders", 1, 2, false)]
+    [InlineData("SELECT 1 UNION SELECT 2; SELECT * FROM Orders", 1, 2, false)]
+    [InlineData("SELECT COUNT(*) FROM Orders; SELECT * FROM Orders", 1, 2, false)]
+    [InlineData("SELECT COUNT(*) AS n FROM Orders; SELECT * FROM Orders", 1, 2, true)]
     [InlineData("UPDATE #a SET Status = o.Status FROM #a JOIN Orders o ON 1 = 1; SELECT * FROM Orders", 0, 1, true)]
     public void A_batch_says_how_its_result_sets_match_its_statements(string sql, int result, int? count, bool firm) =>
         Assert.Equal(new BatchResults(count, firm), ResultSources.Results(sql, Sales, result));
@@ -408,23 +422,6 @@ public class ResultSourcesTests
         Assert.StartsWith($"this result comes after {word} in the same batch", traced.Why);
     }
 
-    [Theory]
-    [InlineData("INSERT INTO t VALUES (@@ROWCOUNT)", true)]
-    [InlineData("IF @@rowcount <> 3 SELECT * FROM t", true)]
-    [InlineData("DECLARE @e int = @@Error; SELECT * FROM t", true)]
-    [InlineData("SELECT ROWCOUNT_BIG(), a FROM t", true)]
-    [InlineData("EXEC p; SELECT * FROM t", true)]
-    [InlineData("p 1", true)]
-    [InlineData("INSERT INTO t EXEC p", true)]
-    [InlineData("SELECT * FROM", true)] // not read
-    [InlineData("SELECT [@@ROWCOUNT], '@@ERROR', executed_at, @@IDENTITY, SCOPE_IDENTITY(), @@TRANCOUNT FROM t -- @@ROWCOUNT", false)]
-    [InlineData("EXECUTE AS USER = 'u'; SELECT * FROM t", false)]
-    public void A_batch_that_reads_what_the_one_before_it_left_is_known(string sql, bool reads)
-    {
-        Assert.Equal(reads, ResultSources.ReadsLastStatement(sql));
-        Assert.Equal(reads, ((IDbProvider)new Querithm.Providers.SqlServer.SqlServerProvider()).ReadsLastStatement(sql));
-    }
-
     [Fact]
     public void Another_user_or_database_in_the_batch_gives_no_table_of_this_one()
     {
@@ -437,16 +434,94 @@ public class ResultSourcesTests
         Assert.NotNull(ResultSources.Trace("CREATE SYNONYM Orders2 FOR dbo.Customers; SELECT * FROM Orders", Sales, 0).Why);
     }
 
+    /// <summary>A synonym stands for another table: a bare name of both is the one in the user's default schema, which may be either.</summary>
+    [Fact]
+    public void A_bare_name_a_synonym_has_as_well_is_ambiguous()
+    {
+        var orders = Sales.Objects.First(o => o.Name == "Orders");
+        var schema = Sales with { Objects = [.. Sales.Objects, new SnapObject { Id = 999_999, Schema = "s2", Name = "Orders", Kind = ObjectKind.Synonym }] };
+        Assert.StartsWith("table Orders exists in more than one schema", ResultSources.Refusal("SELECT * FROM Orders", schema, 0));
+        Assert.Null(ResultSources.Refusal($"SELECT * FROM {orders.Schema}.Orders", schema, 0));
+        Assert.Null(ResultSources.Refusal("SELECT * FROM Orders", Sales, 0));
+    }
+
+    const string Line = "-- 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0123456789 0\n";
+    const string Lines = Line + Line + Line + Line + Line + Line + Line + Line;
+    /// <summary>More than the 4,096 characters the first word is looked for in.</summary>
+    const string LongComment = Lines + Lines + Lines + Lines + Lines;
+
     [Theory]
     [InlineData("EXECUTE AS USER = 'u'", true)]
     [InlineData("exec /* x */ as login = 'u'", true)]
     [InlineData("EXEC sp_rename 'a', 'b'", true)]
     [InlineData("CREATE VIEW v AS SELECT 1 AS a", true)]
     [InlineData("ALTER SCHEMA s TRANSFER dbo.t", true)]
-    [InlineData("EXEC dbo.p @as = 1", false)]
+    [InlineData("EXEC dbo.p @as = 1", false, true)] // the procedure may make a table there
+    [InlineData("EXEC('SELECT * INTO s2.emp FROM dbo.emp_old')", false, true)]
+    [InlineData("; dbo.p_tab 1", false, true)]
+    [InlineData("[p tab]", false, true)]
+    [InlineData(LongComment + "dbo.p_tab", false, true)]
+    [InlineData("WITH c AS (SELECT 1 AS a) SELECT a FROM c", false)]
+    [InlineData("UPDATE dbo.t SET a = 1", false)]
     [InlineData("SELECT a AS b FROM t -- EXECUTE AS", false)]
-    [InlineData("UPDATE t SET a = 'sp_rename'", true)] // a false alarm costs one question
-    public void A_batch_that_may_change_what_names_mean_is_known(string sql, bool may) => Assert.Equal(may, ResultSources.ChangesNames(sql));
+    [InlineData("UPDATE t SET a = 'sp_rename'", true)] // a false alarm costs the edits of the results after it
+    [InlineData("SELECT * FROM page_views", false)]
+    // Last review: a table made under a default schema of the user's own stands before dbo's.
+    [InlineData("CREATE TABLE emp (id int)", false, true)]
+    [InlineData("SELECT * INTO emp FROM t", false, true)]
+    [InlineData("create /* x */ table s2.emp (id int)", false, true)]
+    [InlineData("CREATE TABLE #t (id int); SELECT * INTO #u FROM t; INSERT INTO t SELECT 1; DECLARE @x TABLE (a int); FETCH NEXT FROM c INTO @y", false, false)]
+    public void A_batch_that_may_change_what_names_mean_is_known(string sql, bool may, bool? unlessDbo = null)
+    {
+        Assert.Equal(may, ResultSources.ChangesNames(sql, Sales with { SearchPath = ["dbo"] }));
+        foreach (var other in new[] { Sales with { SearchPath = ["s2"] }, Sales with { SearchPath = null }, null }) Assert.Equal(unlessDbo ?? may, ResultSources.ChangesNames(sql, other));
+    }
+
+    [Fact]
+    public void A_table_the_batch_made_stands_before_the_metadatas_under_a_default_schema_of_the_users_own()
+    {
+        TracedOrigins Origins(string sql, string schema, string? said = null)
+        {
+            var snapshot = Sales with { SearchPath = [schema] };
+            var columns = ResultSources.Predict(sql, snapshot)![^1]!.Select(c => (System.Data.Common.DbColumn)new Column(c.Name!)).ToList();
+            return new Querithm.Providers.SqlServer.SqlServerProvider().ResultOrigins(columns, sql, 0, snapshot, snapshot.Database + said);
+        }
+        foreach (var make in new[] { "CREATE TABLE Customers (CustomerId int)", "SELECT * INTO Customers FROM Orders", "IF 1 = 1 CREATE TABLE Customers (CustomerId int)" })
+        {
+            Assert.Contains("the batch made a table Customers before this statement", Origins(make + "; SELECT CustomerId FROM Customers", "s2").Why);
+            Assert.NotNull(Origins(make + "; SELECT CustomerId FROM dbo.Customers", "s2").Columns);
+            Assert.NotNull(Origins(make + "; SELECT CustomerId FROM Customers", "dbo").Columns);
+            Assert.Null(Origins(make + "; SELECT CustomerId FROM Customers", "dbo", "\0Customers\u0002U.dbo\u0002").Columns); // another user runs it, it may be
+        }
+        Assert.NotNull(Origins("CREATE TABLE #t (a int); SELECT CustomerId FROM Customers", "s2").Columns);
+        // The procedure may have made it.
+        Assert.StartsWith("the batch made what may be a table (INSERT … EXEC) before this statement", Origins("INSERT INTO #t EXEC dbo.p_tab; SELECT CustomerId FROM Customers", "s2").Why);
+    }
+
+    /// <summary>The columns are another set's: the provider says so, and the batch's later sets are not taken for their statements.</summary>
+    [Fact]
+    public void A_set_with_other_columns_than_its_statement_is_said_to_be_another()
+    {
+        TracedOrigins Origins(params string[] columns) => new Querithm.Providers.SqlServer.SqlServerProvider().ResultOrigins([.. columns.Select(c => new Column(c))], "SELECT CustomerId FROM Customers", 0, Sales, Sales.Database);
+        Assert.False(Origins("CustomerId").AnotherSet);
+        Assert.True(Origins("Rows", "Executes", "StmtText").AnotherSet);
+        Assert.True(Origins("StmtText").AnotherSet);
+    }
+
+    sealed class Column : System.Data.Common.DbColumn { public Column(string name) => ColumnName = name; }
+
+    /// <summary>A case-sensitive database: a name tied to the column (the table) that differs only in case wrote into the wrong one.</summary>
+    [Fact]
+    public void Names_that_differ_only_in_case_are_two()
+    {
+        static Contract.SnapObject Table(long id, string name, params string[] columns) =>
+            new() { Id = id, Schema = "dbo", Name = name, Kind = Contract.ObjectKind.Table, Columns = [.. columns.Select((c, i) => new Contract.SnapColumn { Name = c, Type = "int", Pk = i == 0, Ordinal = i + 1 })] };
+        var snapshot = Sales with { Objects = [Table(1, "emp", "id", "name", "Name"), Table(2, "Emp", "id", "name"), Table(3, "dept", "id", "title")] };
+        ColumnOrigin?[] Of(string sql) => [.. ResultSources.Predict(sql, snapshot)!.Single()!.Select(c => c.Origin)];
+        Assert.Equal([new(1, "id"), new(1, "Name"), new(1, "name"), null], Of("SELECT id, Name, name, NAME FROM dbo.emp"));
+        Assert.Equal([new(2, "id")], Of("SELECT id FROM dbo.Emp"));
+        Assert.Equal([new(3, "title")], Of("SELECT TITLE FROM DEPT")); // anywhere else case means nothing
+    }
 
     [Fact]
     public void The_tables_a_batch_names_are_listed_as_written()

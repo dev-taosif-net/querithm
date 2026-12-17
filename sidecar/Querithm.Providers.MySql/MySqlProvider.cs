@@ -282,8 +282,6 @@ public class MySqlProvider : IDbProvider
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope)
     {
-        if (scope == IDbProvider.NamesNotAsked) return new TracedOrigins(null, IDbProvider.NotAskedReason);
-        if (scope == IDbProvider.NamesUnknown) return new TracedOrigins(null, "this connection may have temporary tables of its own or use another database, and the server did not say what the table's name means there");
         // The database an unqualified name is looked up in, then the names of the statement that are no saved table's (Temporary, View).
         var names = scope?.Split('\0') ?? [""];
         return MySqlResultShape.Read(batchText, snapshot).Keep(Named(columns, snapshot),
@@ -304,25 +302,35 @@ public class MySqlProvider : IDbProvider
 
     const string Temporary = "t:", View = "v:";
 
-    public bool ChangesNames(string batchText) => MySqlResultShape.ChangesNames(batchText);
-    public bool ReadsLastStatement(string batchText) => MySqlResultShape.ReadsLastStatement(batchText);
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => MySqlResultShape.ChangesNames(batchText);
     public bool ReadsRowCount(string batchText) => MySqlResultShape.ReadsRowCount(batchText);
 
-    /// <summary>Tables of one statement the server is asked about; a statement with more is not edited on such a connection.</summary>
+    /// <summary>Tables of one run the server is asked about, a round trip each; nothing is edited in a run with more on such a connection.</summary>
     const int MaxAsked = 16;
 
     /// <summary>
     /// The database the connection is in, then each table of the statement that is a TEMPORARY one or a view: no catalog lists
     /// the first (SHOW CREATE TABLE says it), and the protocol names them like the table they hide, even in another database's name.
     /// </summary>
-    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
-        if (MySqlResultShape.Tables(batchText) is not { } tables || tables.Count > MaxAsked) return IDbProvider.NamesUnknown;
+        var tables = new HashSet<(string? Schema, string Name)>();
+        foreach (var text in batches)
+        {
+            if (MySqlResultShape.Tables(text) is not { } named) return IDbProvider.NamesUnknown;
+            tables.UnionWith(named);
+            if (tables.Count > MaxAsked) return IDbProvider.NamesTooMany;
+        }
         if (tables.Count == 0) return null;
         await using var cmd = connection.CreateCommand();
-        cmd.CommandTimeout = 10;
-        cmd.CommandText = "SELECT DATABASE()";
-        var database = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? "";
+        cmd.CommandText = "SELECT DATABASE(), @@autocommit";
+        string database;
+        await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown;
+            if (Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture) == 0) return IDbProvider.NamesNotAsked; // SHOW CREATE TABLE would open a transaction
+            database = r.IsDBNull(0) ? "" : r.GetString(0);
+        }
         var found = new List<string> { database };
         foreach (var (schema, name) in tables)
             if (await KindAsync(cmd, schema, name, ct).ConfigureAwait(false) is { } kind) found.Add($"{kind}{schema ?? database}.{name}");
@@ -343,10 +351,11 @@ public class MySqlProvider : IDbProvider
         catch (MySqlException e) when (e.ErrorCode is MySqlErrorCode.NoSuchTable or MySqlErrorCode.UnknownDatabase) { return null; /* the statement will say it itself */ }
     }
 
-    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, CancellationToken ct)
+    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct)
     {
+        if (inTransaction)
+            return $"this tab has run statements that can put a TEMPORARY table in the place of {schema}.{table}, and Querithm does not ask the server inside your transaction. Commit or roll back, and apply again";
         await using var cmd = connection.CreateCommand();
-        cmd.CommandTimeout = 10;
         return await KindAsync(cmd, schema, table, ct).ConfigureAwait(false) switch
         {
             Temporary => $"a TEMPORARY table hides {schema}.{table} on this connection, so the change would go into it. Drop the temporary table, or reconnect, and apply again",
@@ -453,9 +462,19 @@ public class MySqlProvider : IDbProvider
     static List<(int Number, string Message)> RaisedOn(DbConnection c) => Raised.GetValue(c, _ => []);
 
     /// <summary>
-    /// The warnings of the batch that just ran: SHOW WARNINGS after each successful statement (a diagnostic statement: it
-    /// reads, and does not clear, the list), minus those the driver raised itself (<see cref="Raised"/>).
+    /// The warnings of the batch that just ran: SHOW WARNINGS after each successful statement that returned rows (a diagnostic
+    /// statement: it reads, and does not clear, the list), minus those the driver raised itself (<see cref="Raised"/>). After any
+    /// other the driver has read them, and only when there were some: a statement of ours there made ROW_COUNT() -1 for the
+    /// routine or prepared statement that came next.
     /// </summary>
+    public Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
+    {
+        if (returnedRows) return AfterBatchMessagesAsync(connection, ct);
+        var raised = RaisedOn(connection);
+        lock (raised) raised.Clear();
+        return Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
+    }
+
     public virtual Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
         WarningsAsync(connection, "SHOW WARNINGS LIMIT 50", ct);
 

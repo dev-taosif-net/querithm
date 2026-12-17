@@ -307,16 +307,18 @@ public sealed class FakeDbProvider : IDbProvider
     public Func<string, int, BatchResults?>? Sets { get; set; }
     public BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Sets?.Invoke(batchText, resultInBatch);
     public Func<string, bool>? Changes { get; set; }
-    public bool ChangesNames(string batchText) => Changes?.Invoke(batchText) ?? false;
-    public Func<string, bool>? Reads { get; set; }
-    public bool ReadsLastStatement(string batchText) => Reads?.Invoke(batchText) ?? false;
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => Changes?.Invoke(batchText) ?? false;
+    /// <summary>Why a grid write would reach another table (the table, whether a transaction is open).</summary>
+    public Func<string, bool, string?>? Hidden { get; set; }
+    public Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct) => Task.FromResult(Hidden?.Invoke(table, inTransaction));
     public bool ReadsRowCount(string batchText) => batchText.Contains("ROW_COUNT()", StringComparison.Ordinal);
     public Func<string, Task<string?>>? Names { get; set; }
     /// <summary>The token a names question got.</summary>
     public Func<CancellationToken, Task>? Asking { get; set; }
     public ConcurrentQueue<string> Asked { get; } = new();
-    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
+        var batchText = string.Join('|', batches.Select(b => b.Trim()));
         Asked.Enqueue(batchText);
         if (Asking != null) await Asking(ct).ConfigureAwait(false);
         return Names == null ? null : await Names(batchText).ConfigureAwait(false);
@@ -374,7 +376,7 @@ public sealed class FakeDbProvider : IDbProvider
     /// <summary>D4 S04 tests: messages after a batch, from its text (Oracle's compile errors).</summary>
     public Func<string, IReadOnlyList<ProviderMessage>>? AfterBatchText { get; set; }
 
-    public async Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
     {
         var first = await AfterBatchMessagesAsync(connection, ct).ConfigureAwait(false);
         return AfterBatchText == null ? first : [.. first, .. AfterBatchText(batchText)];

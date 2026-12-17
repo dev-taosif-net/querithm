@@ -232,16 +232,21 @@ public sealed class OracleProvider : IDbProvider
     public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) =>
         names == null ? OracleSessionSchema.Of(connection) : OracleSessionSchema.Of(connection) + "\0" + names;
 
-    public bool ChangesNames(string batchText) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText);
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText, OracleResultSources.Code);
 
     /// <summary>The table names of the statement that a view or synonym has now in its schema: an earlier statement may have renamed the table and given its name to a view or synonym.</summary>
-    public async Task<string?> ReadNamesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
-        if (OracleResultSources.Tables(batchText) is not { } tables || tables.Count > 32) return IDbProvider.NamesUnknown;
+        var tables = new List<(string? Schema, string Name)>();
+        foreach (var text in batches)
+        {
+            if (OracleResultSources.Tables(text) is not { } named) return IDbProvider.NamesUnknown;
+            tables = [.. tables.Union(named)];
+            if (tables.Count > 64) return IDbProvider.NamesTooMany;
+        }
         if (tables.Count == 0) return null;
         await using var cmd = (OracleCommand)connection.CreateCommand();
         cmd.BindByName = true;
-        cmd.CommandTimeout = 10;
         cmd.CommandText = $"""
             SELECT object_name, owner FROM all_objects WHERE object_type IN ('VIEW', 'SYNONYM') AND ({string.Join(" OR ", tables.Select((t, i) =>
                 $"object_name = :n{i} AND owner = {(t.Schema == null ? "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" : $":s{i}")}"))})
@@ -265,12 +270,9 @@ public sealed class OracleProvider : IDbProvider
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
         snapshot == null || resultInBatch != 0 ? TracedOrigins.None
-            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n && !snapshot.Objects.Any(t => t.Kind == ObjectKind.Table && t.Schema == o.Schema && t.Name == n))) is { } moved ? Moved(moved)
+            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n)) is { } moved ? new TracedOrigins(null, $"{moved} is a view or synonym now", Stale: true)
             // A view or synonym the metadata holds has its own answer (a synonym of a table is traced).
             : OracleResultSources.Trace(batchText, snapshot, scope?.Split('\0')[0] is { Length: > 0 } schema ? schema : null, columns.Select(c => c.ColumnName).ToList());
-
-    static TracedOrigins Moved(string name) =>
-        new(null, name == IDbProvider.NamesUnknown ? "what the names of this query's tables mean now could not be read" : $"{name} is a view or synonym now", Stale: name != IDbProvider.NamesUnknown);
 
     /// <summary>A set operator (MINUS too), the same table twice, a database link, a synonym for a remote object.</summary>
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => OracleResultSources.EditRefusal(batchText, snapshot);
@@ -405,7 +407,7 @@ public sealed class OracleProvider : IDbProvider
     /// DBMS_OUTPUT lines (while server output is on) and the compile errors of a PL/SQL unit the batch created (<see cref="OracleOutput"/>).
     /// Also reads the current schema again after a batch that may have changed it (<see cref="OracleSessionSchema"/>).
     /// </summary>
-    public async Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, CancellationToken ct)
+    public async Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
     {
         var messages = await OracleOutput.AfterBatchAsync(connection, batchText, ct).ConfigureAwait(false);
         await OracleSessionSchema.RefreshAsync(connection, ct).ConfigureAwait(false);
