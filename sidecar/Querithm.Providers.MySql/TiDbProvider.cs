@@ -25,7 +25,7 @@ namespace Querithm.Providers.MySql;
 /// threads, no <c>SHOW WARNINGS LIMIT</c>, no <c>EXPLAIN FORMAT=JSON</c>; <c>@@tidb_current_ts</c> tells an open transaction.</item>
 /// </list>
 /// </summary>
-public sealed class TiDbProvider : MySqlProvider
+public sealed class TiDbProvider : MySqlProvider, IDbProvider
 {
     /// <summary>The oldest TiDB Querithm opens: the LTS the fixture pins (8.5); older releases are untested.</summary>
     public static readonly Version Minimum = new(8, 5);
@@ -58,6 +58,7 @@ public sealed class TiDbProvider : MySqlProvider
         // max_execution_time when the connection opens instead.
         FixedCommandTimeoutS = 0,
         CancelsOnlyThroughProvider = true,
+        DatabaseNotReported = true,
     };
 
 
@@ -151,6 +152,32 @@ public sealed class TiDbProvider : MySqlProvider
     /// <summary>TiDB knows no <c>SHOW WARNINGS LIMIT</c>: the first 50 rows are kept.</summary>
     public override Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
         WarningsAsync(connection, "SHOW WARNINGS", ct);
+
+    /// <summary>
+    /// As on MySQL, and after a USE (<see cref="MySqlResultShape.MaySwitchDatabase"/>) the database the connection is in now: TiDB 8.5
+    /// sends no session tracking, so the driver still names the old one. The tab then follows its USE. One round trip after such a
+    /// statement, none after others, where a question would reset what the next one reads of them.
+    /// </summary>
+    async Task<IReadOnlyList<ProviderMessage>> IDbProvider.AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
+    {
+        var messages = await AfterBatchMessagesAsync(connection, batchText, returnedRows, ct).ConfigureAwait(false);
+        if (!MySqlResultShape.MaySwitchDatabase(batchText)) return messages;
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT DATABASE()";
+        if (await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string { Length: > 0 } now) Databases.AddOrUpdate(connection, now);
+        return messages;
+    }
+
+    /// <summary>The database of each connection a USE switched, until Querithm switches it.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, string> Databases = new();
+
+    string? IDbProvider.CurrentDatabase(DbConnection connection) => Databases.TryGetValue(connection, out var now) ? now : CurrentDatabase(connection);
+
+    async Task IDbProvider.ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
+    {
+        await ChangeDatabaseAsync(connection, database, ct).ConfigureAwait(false);
+        Databases.Remove(connection);
+    }
 
     /// <summary>
     /// Each connection's id as <c>CONNECTION_ID()</c> reads it at open. On a PD / TiKV cluster TiDB's ids pass 2^31 (measured:

@@ -208,8 +208,10 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                     return null;
                 }
             }
-            if (db != null && !Provider.DatabaseScopedConnections &&
-                !string.Equals(Provider.CurrentDatabase(conn.Db), db, StringComparison.Ordinal))
+            // Where the server does not report a USE, the driver's word is worth nothing on a connection somebody had before: a tab ran in
+            // the database another one had switched to (TiDB, 2026-12-16).
+            if (db != null && !Provider.DatabaseScopedConnections && (!fresh && Provider.Traits.DatabaseNotReported ||
+                !string.Equals(Provider.CurrentDatabase(conn.Db), db, StringComparison.Ordinal)))
                 await Provider.ChangeDatabaseAsync(conn.Db, db, ct).ConfigureAwait(false);
         }
         catch

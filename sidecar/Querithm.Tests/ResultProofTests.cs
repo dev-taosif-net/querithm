@@ -347,6 +347,24 @@ public sealed class ResultProofTests
         Assert.False(Drivers["sqlite"].ChangesNames("CREATE TEMP VIEW v AS SELECT 1", null));
     }
 
+    /// <summary>TiDB is asked which database the connection is in after these alone: the question resets what the next statement reads of the last.</summary>
+    [Theory]
+    [InlineData("USE other", true)]
+    [InlineData("/* a */ use `other`", true)]
+    [InlineData("-- a\nUSE other", true)]
+    [InlineData("/*! USE other */", true)]
+    [InlineData("/*T! use other */", true)]
+    [InlineData("SELECT 1; USE other", true)]
+    [InlineData("EXECUTE s", true)] // PREPARE s FROM 'USE other'
+    [InlineData("SELECT 1; EXECUTE s", true)]
+    [InlineData("SELECT * FROM t WHERE a = 'execute'", false)]
+    [InlineData("SELECT 1; SELECT * FROM t USE INDEX (a)", false)]
+    [InlineData("UPDATE users SET user_id = 1", false)]
+    [InlineData("SELECT * FROM t USE INDEX (a) WHERE b = 'use other'", false)]
+    [InlineData("SELECT 1 /* use other */", false)]
+    [InlineData("", false)]
+    public void A_statement_that_may_switch_the_database_is_known(string sql, bool may) => Assert.Equal(may, Querithm.Intelligence.MySql.MySqlResultShape.MaySwitchDatabase(sql));
+
     [Theory]
     [InlineData("INSERT INTO lg VALUES (ROW_COUNT())", true)]
     [InlineData("SET @n = row_count ()", true)]

@@ -58,6 +58,25 @@ public sealed class MySqlResultShape
         NameChanges.FirstWord(statement, Lexed) is null or "CALL" or "EXECUTE" or "GET" or "BEGIN" or "IF" or "CASE" or "FOR" or "LOOP" or "WHILE" or "REPEAT"
         || statement.Contains("ROW_COUNT", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// A statement of the batch may be a USE (under a DELIMITER a batch holds several): its first word, what an executable comment may
+    /// hold, or a prepared statement (TiDB 8.5 and MariaDB 11.8 prepare a USE, measured; MySQL 8.4 does not).
+    /// </summary>
+    public static bool MaySwitchDatabase(string batch)
+    {
+        var uses = batch.Contains("USE", StringComparison.OrdinalIgnoreCase);
+        if (!uses && !batch.Contains("EXECUTE", StringComparison.OrdinalIgnoreCase)) return false;
+        if (uses && Executable.Any(c => batch.Contains(c, StringComparison.OrdinalIgnoreCase)) || NameChanges.FirstWord(batch, Lexed) is "USE" or "EXECUTE") return true;
+        if (!batch.Contains(';')) return false;
+        var first = true;
+        foreach (var t in Lexed(batch))
+        {
+            if (first && (t.Is("USE") || t.Is("EXECUTE"))) return true;
+            first = t.Text == ";";
+        }
+        return false;
+    }
+
     /// <summary>The tables the statement names, however its quotes are read; null when it is not read.</summary>
     public static IReadOnlyList<(string? Schema, string Name)>? Tables(string statement)
     {

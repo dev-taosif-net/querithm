@@ -56,6 +56,30 @@ public class ConnectionLifecycleTests
 
     // ------------------------------------------------------------------ regressions
 
+    /// <summary>
+    /// 2026-12-16: after a USE the server does not report (TiDB), the driver still names the old database, and the next borrower ran in
+    /// the other one. Where the engine says so the pool sets the database on every connection somebody had before, and only there.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_reused_connection_is_switched_where_the_server_does_not_report_its_database(bool unreported)
+    {
+        var provider = new FakeDbProvider();
+        provider.Traits = provider.Traits with { DatabaseNotReported = unreported };
+        var switched = 0;
+        provider.CanonicalDatabase = d => { switched++; return d; };
+        var pool = NewPool(provider, max: 1);
+        var first = await pool.BorrowAsync("shop", null, CancellationToken.None);
+        switched = 0;
+        pool.Return(first);
+        var again = await pool.BorrowAsync("shop", null, CancellationToken.None);
+        Assert.Same(first, again);
+        Assert.Equal(unreported ? 1 : 0, switched);
+        pool.Return(again);
+        await pool.CloseAllAsync();
+    }
+
     [Fact]
     public async Task A_borrow_cancelled_during_the_idle_validation_probe_does_not_leak_the_connection()
     {

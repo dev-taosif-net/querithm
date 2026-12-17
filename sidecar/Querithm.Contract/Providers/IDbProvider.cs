@@ -386,6 +386,12 @@ public sealed record EngineTraits
     /// provider also sets <see cref="FixedCommandTimeoutS"/> to 0 and applies the profile's timeout itself.
     /// </summary>
     public bool CancelsOnlyThroughProvider { get; init; }
+    /// <summary>
+    /// The server does not tell the driver when a statement switches the database (TiDB sends no session tracking), so
+    /// <see cref="IDbProvider.CurrentDatabase"/> proves nothing of a connection another run had: the pool sets the database at every
+    /// reuse. One round trip each.
+    /// </summary>
+    public bool DatabaseNotReported { get; init; }
 }
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>
