@@ -2804,8 +2804,9 @@ SQLite's and DuckDB's own parsers check their queries on every run, and `corpus.
   carries a hash of the corpus and one of the scorer (every file that reads, asks or judges): with another hash, or no
   file, the run says that nothing was compared, and fails on CI; `regression.test.ts` fails too. The times keep the 20 %
   rule against the last run on the same hardware (`regression.mjs`).
-- *Targets*: a goal per kind of position (the table in the
-  [plan](plans/completion-phase2.md#slice-0--the-benchmark-and-its-baseline)), weighted by the corpus' positions: 72.9 % /
+- *Targets*: a goal per kind of position, the right row first (in the first five) in percent, with nothing typed yet / inside
+  the word: table 8 (20) / 80 (95), join target 30 (60) / 85 (97), join condition 65 (85) / 92 (98.5), column 30 (75) / 90 (96),
+  qualified column 25 (70) / 94 (99), alias 20 (55) / 50 (85), function 3 (5) / 70 (90), keyword – / 65 (90). Weighted by the corpus' positions: 72.9 % /
   43.6 % and 20.4 % / 5.6 %, rounded up. Inside a word no goal is more than a point above the kind that does best today
   (93 % first); where a name starts the largest are for what the slices know better than today: a key's partner and a join's table. `43keys`: 62.2 is what today's lists would cost if the right row were first from the
   second letter of every word whose table is known (58.5 from the first letter). `43before`: guessing, of all the
