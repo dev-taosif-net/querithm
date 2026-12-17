@@ -110,6 +110,63 @@ public sealed record Diagnostic
     public int EndColumn { get; init; }
     public required string Message { get; init; }
     public Severity Severity { get; init; }
+    /// <summary>What the message is about (<see cref="CheckCodes"/>); null for a syntax error.</summary>
+    public string? Code { get; init; }
+    /// <summary>Changes that would settle it, the likeliest first; null when there is none.</summary>
+    public QuickFix[]? Fixes { get; init; }
+    /// <summary>It is in the statement the cursor is in (<see cref="CheckParams.Offset"/>), which may still be being typed: true, else left out.</summary>
+    public bool? AtCursor { get; init; }
+}
+
+/// <summary>One change offered for a <see cref="Diagnostic"/>: its edits are offsets in the text the request sent.</summary>
+public sealed record QuickFix
+{
+    public required string Title { get; init; }
+    public required TextEdit[] Edits { get; init; }
+}
+
+/// <summary>The stable codes of <c>lang.check</c>.</summary>
+public static class CheckCodes
+{
+    public const string UnknownTable = "unknown-table";
+    public const string UnknownColumn = "unknown-column";
+    public const string UnknownAlias = "unknown-alias";
+    public const string AmbiguousColumn = "ambiguous-column";
+    public const string QualifiedSetTarget = "qualified-set-target";
+    public const string NotGrouped = "not-grouped";
+    public const string MissingJoin = "missing-join";
+}
+
+/// <summary>
+/// lang.check (completion Phase 2 slice 5): the names of a document compared with the cached schema. CPU work on the
+/// snapshot the sidecar holds: it never asks a server and never starts a load.
+/// </summary>
+public sealed record CheckParams
+{
+    public required string DocId { get; init; }
+    public required string Text { get; init; }
+    public Dialect Dialect { get; init; }
+    public string? ProfileId { get; init; }
+    public string? Database { get; init; }
+    /// <summary>The tab's session (see <see cref="CompleteParams.SessionId"/>).</summary>
+    public string? SessionId { get; init; }
+    /// <summary>See <see cref="CompleteParams.Schema"/>.</summary>
+    public string? Schema { get; init; }
+    /// <summary>UTF-16 offset of the cursor; null when the editor has none.</summary>
+    public int? Offset { get; init; }
+    /// <summary>UTF-16 offsets of the part to check; the rest is read for what it does to names. A long document is checked around them (<see cref="CheckResult.From"/>).</summary>
+    public int? From { get; init; }
+    public int? To { get; init; }
+}
+
+public sealed record CheckResult
+{
+    /// <summary>False: the schema is not here, is being read, or is known to have changed, so nothing was checked.</summary>
+    public bool Ready { get; init; }
+    public required Diagnostic[] Diagnostics { get; init; }
+    /// <summary>The part of the text that was checked (UTF-16 offsets): all of it, unless it is long.</summary>
+    public int From { get; init; }
+    public int To { get; init; }
 }
 
 public enum KeywordCase { Upper, Lower, Preserve }

@@ -23,6 +23,7 @@ import { tier1SignatureHelp } from "./signature";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
 import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestRowFocused, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
+import { installNameChecks } from "./nameChecks";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
 import { useTabs } from "../store/tabs";
@@ -917,6 +918,7 @@ export function installProviders() {
   onColumnsFound(refreshOpenLists);
   // CTE names and schema prefixes (App Themes §5.3); answers only while semantic colours are switched on.
   installSemanticTokens(DIALECT_LIST.map((d) => DIALECTS[d].language), docContext);
+  installNameChecks(DIALECT_LIST.map((d) => DIALECTS[d].language), docContext, schemaParam);
   for (const d of DIALECT_LIST) {
     const lang = DIALECTS[d].language;
     monaco.languages.registerCompletionItemProvider(lang, {

@@ -356,6 +356,7 @@ public sealed class CockroachDbLanguageService : IDialectService
     }
 
     public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) => _pg.Complete(p, schema, ct);
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => _pg.Check(p, schema, ct);
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => _pg.Diagnostics(p);
     public FormatResult Format(FormatParams p) => _pg.Format(p);
     public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct) => _pg.Signature(p, schema, ct);

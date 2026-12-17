@@ -16,14 +16,17 @@ namespace Querithm.Tests.Integration;
 /// shown, and a few thousand random ones of a fixed seed (QUERITHM_RIGHTROW_SEED, QUERITHM_RIGHTROW_COUNT as on the file
 /// engines). Each engine's tables are in a database of their own, dropped at the end (Oracle: in the app user's schema).
 /// </summary>
+[Collection("q_rightrow")] // LiveCheckIntegrationTests makes and drops the same database
 public sealed class RightRowIntegrationTests(ITestOutputHelper output)
 {
     const string Own = "q_rightrow";
 
-    sealed class Opened(TestHost host, DbConnection connection, RightRow check, string profileId, string session, Func<Task> drop) : IAsyncDisposable
+    internal sealed class Opened(TestHost host, DbConnection connection, RightRow check, IDbProvider provider, SchemaSnapshot snapshot, string profileId, string session, Func<Task> drop) : IAsyncDisposable
     {
         public RightRow Check => check;
         public DbConnection Connection => connection;
+        public IDbProvider Provider => provider;
+        public SchemaSnapshot Snapshot => snapshot;
         public string Session => session;
         public async Task<(string Id, ResultEditInfo? Edit)> Run(string sql)
         {
@@ -112,7 +115,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         }, TestHost.MssqlPassword),
     };
 
-    static async Task<Opened> OpenAsync(string engine, params string[] more)
+    /// <param name="more">Statements run after the tables are made and before the metadata is read; a CREATE TABLE there is dropped with them (Oracle has no database to drop).</param>
+    internal static async Task<Opened> OpenAsync(string engine, params string[] more)
     {
         var (provider, profile, secret) = Server(engine);
         var oracle = engine == "oracle";
@@ -123,7 +127,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
                 try { await Exec(c, sql); }
                 catch (DbException) when (sql.StartsWith("DROP", StringComparison.Ordinal)) { /* not there */ }
         }
-        string[] drop = oracle ? ["DROP VIEW nv", "DROP VIEW dept", "DROP TABLE dept_old PURGE", "DROP TABLE kw PURGE", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
+        string[] drop = oracle ? [.. more.Where(m => m.StartsWith("CREATE TABLE ", StringComparison.Ordinal)).Select(m => $"DROP TABLE {m.Split(' ')[2]} PURGE").Reverse(), "DROP VIEW nv", "DROP VIEW dept", "DROP TABLE dept_old PURGE", "DROP TABLE kw PURGE", "DROP TABLE emp PURGE", "DROP TABLE dept PURGE", "DROP SYNONYM emp_syn"]
             : [engine is "pg" or "pg17" ? $"DROP DATABASE IF EXISTS {Own} WITH (FORCE)" : engine == "crdb" ? $"DROP DATABASE IF EXISTS {Own} CASCADE" : $"DROP DATABASE IF EXISTS {Own}"];
         await Admin(oracle ? drop : [.. drop, $"CREATE DATABASE {Own}"]);
         var database = oracle ? profile.DatabaseDefault! : Own;
@@ -138,7 +142,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid });
         Assert.Contains(snap.Objects, o => o.Name.Equals("nv", StringComparison.OrdinalIgnoreCase) && o.Kind == ObjectKind.View);
         Assert.Contains(snap.Objects, o => o.Name.Equals("emp", StringComparison.OrdinalIgnoreCase) && o is { Kind: ObjectKind.Table, Columns: not null });
-        return new Opened(h, connection, new RightRow(provider, connection, snap), p.Id, sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
+        return new Opened(h, connection, new RightRow(provider, connection, snap), provider, snap, p.Id, sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
     }
 
     static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;

@@ -48,6 +48,21 @@ public sealed class LanguageRpcBoundsTests
     }
 
     [Fact]
+    public async Task Lang_check_bounds_the_document_the_names_and_its_range()
+    {
+        var (svc, _) = Rpc();
+        var ok = new CheckParams { DocId = "d", Text = "select", Dialect = Dialect.Tsql };
+        foreach (var bad in new[]
+        {
+            ok with { DocId = "" }, ok with { DocId = LongDocId }, ok with { Text = null! }, ok with { Text = TooLong }, ok with { Offset = 7 }, ok with { Offset = -1 },
+            ok with { ProfileId = LongName }, ok with { Database = LongName }, ok with { SessionId = LongName }, ok with { Schema = LongName },
+            ok with { From = -1 }, ok with { From = 7 }, ok with { To = 7 }, ok with { From = 4, To = 3 },
+        })
+            await Invalid(() => svc.CheckAsync(bad));
+        Assert.True((await svc.CheckAsync(ok with { From = 2, To = 6, Offset = 6 })).Ready);
+    }
+
+    [Fact]
     public async Task Lang_diagnostics_folding_and_forget_bound_the_document()
     {
         var (svc, _) = Rpc();

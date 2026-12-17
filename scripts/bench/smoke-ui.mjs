@@ -35,6 +35,39 @@ const out = path.resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) 
 mkdirSync(out, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /**
+ * Names checked while typing (completion Phase 2 slice 5): a misspelt column gets a warning mark from the cached schema,
+ * Ctrl+. on it offers the real name, and Enter writes it. `sql` holds the column `wrong` once; `table` is already listed
+ * in the explorer, so the schema is here.
+ */
+async function misspeltColumn(page, engine, errors, shot, sql, wrong, right) {
+  await page.evaluate((x) => window.__bench.setEditorText?.(x), sql);
+  await page.click(".monaco-editor .view-lines");
+  // The end of the line, then back into the word: the mark of a word just typed waits for the cursor to leave it.
+  await page.keyboard.press("End");
+  const marked = await page.waitForSelector(".monaco-editor .squiggly-warning", { timeout: 10_000 }).then(() => true, () => false);
+  if (!marked) {
+    await shot(`${engine}-name-check-missing`);
+    // What the sidecar says to the same text, so that a failure names its side.
+    const said = await page.evaluate(async (x) => {
+      const p = (await window.__bench.rpc("profile.list")).at(-1);
+      return JSON.stringify(await window.__bench.rpc("lang.check", { docId: "smoke", text: x, dialect: p.engine === "tiDb" ? "mySql" : p.engine, profileId: p.id, database: p.databaseDefault ?? "querithm" }).catch((e) => String(e)));
+    }, sql);
+    return errors.push(`${engine}: ${wrong} got no mark from the name check; lang.check says ${said.slice(0, 300)}`);
+  }
+  await page.keyboard.press("Home");
+  for (let i = 0; i < sql.indexOf(wrong) + 1; i++) await page.keyboard.press("ArrowRight");
+  await shot(`${engine}-name-check`);
+  await page.keyboard.down("Control"); await page.keyboard.press("."); await page.keyboard.up("Control");
+  const offered = await page.waitForFunction((t) => [...document.querySelectorAll(".action-widget .action")].some((x) => x.textContent?.includes(t)), { timeout: 5_000 }, `Change to ${right}`).then(() => true, () => false);
+  await shot(`${engine}-name-check-fix`);
+  if (!offered) return errors.push(`${engine}: Ctrl+. does not offer "Change to ${right}"`);
+  await page.keyboard.press("Enter");
+  const fixed = await page.waitForFunction((t) => (document.querySelector(".monaco-editor .view-lines")?.textContent ?? "").replace(/\u00a0/g, " ").includes(t), { timeout: 5_000 }, sql.replace(wrong, right)).then(() => true, () => false);
+  if (!fixed) return errors.push(`${engine}: the fix did not write ${right}`);
+  const gone = await page.waitForFunction(() => !document.querySelector(".monaco-editor .squiggly-warning"), { timeout: 10_000 }).then(() => true, () => false);
+  if (!gone) errors.push(`${engine}: the mark stays after the fix`);
+}
+/**
  * Puts the grid cursor on column `name` of the first row, the way a user would: click the first row's first cell, then
  * Go to column (Ctrl+G) by name. Column widths fit the data, so a fixed x offset no longer lands on a known column.
  * `grid` is the canvas's top-left. Returns an error text, or null when the cursor is there and the grid has focus.
@@ -471,6 +504,7 @@ try {
       await shot("40c-cockroach-explorer");
 
       // The estimated plan: CockroachDB's text EXPLAIN read into the plan view.
+      await misspeltColumn(page, "cockroach", errors, shot, "SELECT id, nam FROM public.smoke_crdb_t WHERE id = 2", "nam", "name");
       await typeSql("SELECT * FROM public.smoke_crdb_t WHERE name = 'two'");
       await page.keyboard.down("Control"); await page.keyboard.press("L"); await page.keyboard.up("Control");
       // The plan graph's operator cards: SCAN with its row estimate.

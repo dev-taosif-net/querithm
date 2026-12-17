@@ -185,6 +185,9 @@ static class PgScopeBuilder
     /// <summary>ClickHouse <c>ARRAY JOIN Tags AS tag</c> at its JOIN: an array of the tables before it, no table.</summary>
     internal static bool IsArrayJoin(List<Tok> s, int k) => k >= 1 && s[k].Is("JOIN") && s[k - 1].Is("ARRAY");
 
+    /// <summary>MySQL's <c>FORCE INDEX FOR JOIN (ix)</c> at its JOIN: the index is no table.</summary>
+    static bool IsIndexHint(List<Tok> s, int k) => k >= 2 && s[k - 1].Is("FOR") && (s[k - 2].Is("INDEX") || s[k - 2].Is("KEY"));
+
     /// <summary>DuckDB's <c>PIVOT t ON c USING sum(x)</c>: the table follows PIVOT, and USING names aggregates.</summary>
     internal static bool PivotStatement(List<Tok> s) => s.Count > 0 && (s[0].Is("PIVOT") || s[0].Is("UNPIVOT"));
 
@@ -230,6 +233,23 @@ static class PgScopeBuilder
     internal static bool IsCallFrom(List<Tok> s, int k, int open) =>
         s[k].Is("FROM") && open >= 1 && open < k && s[open].IsP("(") && s[open - 1].Kind == PgTokenKind.Word && FromFunctions.Contains(s[open - 1].Text)
         && !(open >= 2 && s[open - 2].IsP(".")) && !QueryAt(s, open + 1); // INSERT INTO trim (SELECT … FROM t): a query
+
+    /// <summary>
+    /// USING names no table: a call's own (<c>CONVERT(x USING utf8mb4)</c>, Oracle's <c>TRANSLATE(x USING NCHAR_CS)</c>; <paramref name="open"/>
+    /// is its parenthesis), and ClickHouse's <c>JOIN b USING id</c>, which needs no brackets around the columns.
+    /// </summary>
+    static bool UsingNoTable(List<Tok> s, int open) =>
+        PgCompletionRules.Current.Dialect == Dialect.ClickHouse
+        || open >= 1 && s[open - 1].IsIdent && !s[open - 1].Is("AS") && !s[open - 1].Is("MATERIALIZED") && !QueryAt(s, open + 1);
+
+    /// <summary>ClickHouse's <c>INSERT INTO TABLE t</c>: the word before the name.</summary>
+    static bool IntoWordTable(List<Tok> s, int into) =>
+        PgCompletionRules.Current.Dialect == Dialect.ClickHouse && into + 2 < s.Count && s[into + 1].Is("TABLE") && s[into + 2].IsIdent;
+
+    /// <summary>ClickHouse's <c>INSERT INTO FUNCTION f(…)</c> and Oracle's <c>INSERT INTO TABLE (SELECT …)</c> name no table.</summary>
+    static bool IntoNoTable(List<Tok> s, int into) =>
+        into + 1 < s.Count && (PgCompletionRules.Current.Dialect == Dialect.ClickHouse && (s[into + 1].Is("FUNCTION") || into + 2 < s.Count && s[into + 1].Is("TABLE") && s[into + 2].Is("FUNCTION"))
+                               || into + 2 < s.Count && s[into + 1].Is("TABLE") && s[into + 2].IsP("("));
 
     /// <summary>The innermost '(' still open before <paramref name="k"/>, or -1 (a walk back: for one lookup, not per token).</summary>
     internal static int OpenBefore(List<Tok> s, int k)
@@ -369,17 +389,17 @@ static class PgScopeBuilder
             // STRAIGHT_JOIN: MySQL's JOIN that keeps the table order (a reserved word there, never a name in practice elsewhere).
             // SELECT STRAIGHT_JOIN a, b FROM …: there it is a select option, not a join.
             var straight = t.Is("STRAIGHT_JOIN") && !(prev.Is("SELECT") || prev.Is("ALL") || prev.Is("DISTINCT") || prev.Is("DISTINCTROW") || prev.Is("HIGH_PRIORITY"));
-            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || (t.Is("JOIN") && !IsArrayJoin(s, i)) || straight || update
-                        || (t.Is("INTO") && IsTargetInto(s, i, out insert))
+            var intro = (t.Is("FROM") && !IsDistinctFrom(s, i) && !IsCallFrom(s, i, stack.Count > 0 ? stack.Peek() : -1)) || (t.Is("JOIN") && !IsArrayJoin(s, i) && !IsIndexHint(s, i)) || straight || update
+                        || (t.Is("INTO") && IsTargetInto(s, i, out insert) && !IntoNoTable(s, i))
                         // USING (cols) is a join condition, and DuckDB's USING SAMPLE a sample clause; else USING names a source —
                         // MERGE … USING (SELECT …) s too, a derived table (completion audit M10).
-                        || (t.Is("USING") && !(i + 1 < s.Count && ((s[i + 1].IsP("(") && !QueryAt(s, i + 2)) || EndsItem(s, i + 1))) && !PivotStatement(s))
+                        || (t.Is("USING") && !(i + 1 < s.Count && ((s[i + 1].IsP("(") && !QueryAt(s, i + 2)) || EndsItem(s, i + 1))) && !PivotStatement(s) && !UsingNoTable(s, stack.Count > 0 ? stack.Peek() : -1))
                         || (i == 0 && PivotStatement(s))
                         || (t.Is("TABLE") && i == 0)
                         || apply;
             if (!intro) continue;
             var span = OperandSpan(i);
-            var j = Item(s, update ? AfterUpdateModifiers(s, i) : i + 1, match, span, sources, insert, grouping, lateral: apply);
+            var j = Item(s, update ? AfterUpdateModifiers(s, i) : insert && IntoWordTable(s, i) ? i + 2 : i + 1, match, span, sources, insert, grouping, lateral: apply);
             // FROM a, b, LATERAL (…) c: more items at the same level; also MySQL's multi-table UPDATE a, b SET (code audit
             // 2026-11-25, M8).
             // A comma after a join's condition starts another item as well (`FROM a JOIN b ON …, c`; review 2026-12-16: c was
@@ -405,6 +425,8 @@ static class PgScopeBuilder
     static int AfterCondition(List<Tok> s, int j, int[] match)
     {
         if (j >= s.Count || !(s[j].Is("ON") || s[j].Is("USING"))) return j;
+        // ClickHouse's USING a, b: the commas are the list's.
+        if (s[j].Is("USING") && PgCompletionRules.Current.Dialect == Dialect.ClickHouse && !(j + 1 < s.Count && s[j + 1].IsP("("))) return s.Count;
         for (j++; j < s.Count; j++)
         {
             var t = s[j];

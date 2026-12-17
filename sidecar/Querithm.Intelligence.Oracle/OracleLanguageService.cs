@@ -374,6 +374,13 @@ public sealed class OracleLanguageService : IDialectService
 
     /// <summary>The webview's login schema (untrusted): a possible Oracle name, else none.</summary>
     static string? LoginSchema(string? schema) => schema != null && OracleIdentifiers.Invalid(schema) == null ? schema : null;
+    /// <summary>lang.check in the login's schema: after an ALTER SESSION SET CURRENT_SCHEMA or a PL/SQL block nothing is checked.</summary>
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct)
+    {
+        var login = LoginSchema(p.Schema) ?? "";
+        using var _ = OracleCompletion.Use(login);
+        return Querithm.Intelligence.PgSql.Checks.TokenChecks.Check(p, schema, OracleCompletion.RulesFor(login), ct);
+    }
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
     public FormatResult Format(FormatParams p) => new() { Text = p.Text, Error = NoFormatter };
 

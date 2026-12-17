@@ -902,6 +902,11 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         return PgTier2Completion.Signature(p with { Database = database }, schema, ct);
     }
 
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct)
+    {
+        var (mode, exact) = ServerReading(schema, p.ProfileId, p.Database);
+        return Querithm.Intelligence.PgSql.Checks.TokenChecks.Check(p, schema, MySqlCompletion.RulesFor(mode, p.Database ?? "", exact), ct);
+    }
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
     public FormatResult Format(FormatParams p) => new() { Text = p.Text };
 

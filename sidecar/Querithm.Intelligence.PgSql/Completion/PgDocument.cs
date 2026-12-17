@@ -445,6 +445,16 @@ sealed class PgDocument
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
+    /// <summary>Where a statement's first and last tokens stand in the text, without listing them; (0, 0) for one without tokens.</summary>
+    public (int Start, int End) SpanOf(int statement)
+    {
+        var (b, k) = Place(statement);
+        var n = _blocks[b].StatementLength(k);
+        if (n == 0) return (0, 0);
+        var last = _blocks[b].StatementToken(k, n - 1);
+        return (_offsets[b] + _blocks[b].StatementToken(k, 0).Offset, _offsets[b] + last.Offset + last.Length);
+    }
+
     /// <summary>The block that holds a statement, and its index there.</summary>
     (int Block, int Index) Place(int statement)
     {

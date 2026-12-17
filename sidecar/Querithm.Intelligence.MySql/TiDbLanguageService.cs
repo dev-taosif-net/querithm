@@ -247,6 +247,7 @@ public sealed class TiDbLanguageService : IDialectService
 
     public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) => _tidb.Complete(p, schema, ct);
     public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct) => _tidb.Signature(p, schema, ct);
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => _tidb.Check(p, schema, ct);
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => _tidb.Diagnostics(p);
     public FormatResult Format(FormatParams p) => _tidb.Format(p);
     public FoldingRange[] Folding(FoldingParams p) => _tidb.Folding(p);

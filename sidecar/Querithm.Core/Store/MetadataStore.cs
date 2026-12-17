@@ -14,11 +14,11 @@ public sealed class MetadataStore(LocalStore store)
     public SnapshotRow? GetSnapshotRow(string profileId, string database)
     {
         using var c = store.Open();
-        using var cmd = c.Cmd("SELECT status, refreshed_at, server_version, error, notes, search_path, ansi_quotes, table_names_case_sensitive FROM schema_snapshot WHERE profile_id=$p AND database=$d", null,
+        using var cmd = c.Cmd("SELECT status, refreshed_at, server_version, error, notes, search_path, ansi_quotes, table_names_case_sensitive, only_full_group_by FROM schema_snapshot WHERE profile_id=$p AND database=$d", null,
             ("$p", profileId), ("$d", database));
         using var r = cmd.ExecuteReader();
         if (!r.Read()) return null;
-        var rules = r.Long(6) is { } aq && r.Long(7) is { } cs ? new NameRules { AnsiQuotes = aq != 0, TableNamesCaseSensitive = cs != 0 } : null;
+        var rules = r.Long(6) is { } aq && r.Long(7) is { } cs ? new NameRules { AnsiQuotes = aq != 0, TableNamesCaseSensitive = cs != 0, OnlyFullGroupBy = r.Long(8) is { } gb ? gb != 0 : null } : null;
         return new SnapshotRow(EnumText.Parse(r.Str(0), SnapshotStatus.Empty), r.Long(1), r.Str(2), r.Str(3), NotesOf(r.Str(4)), NotesOf(r.Str(5)), rules);
     }
 
@@ -175,14 +175,15 @@ public sealed class MetadataStore(LocalStore store)
             }
         }
         c.Cmd("""
-            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error, notes, search_path, ansi_quotes, table_names_case_sensitive)
-            VALUES ($p,$d,$t,$v,'fresh',NULL,$n,$sp,$aq,$cs)
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error, notes, search_path, ansi_quotes, table_names_case_sensitive, only_full_group_by)
+            VALUES ($p,$d,$t,$v,'fresh',NULL,$n,$sp,$aq,$cs,$gb)
             ON CONFLICT(profile_id, database) DO UPDATE SET refreshed_at=$t, server_version=$v, status='fresh', error=NULL, notes=$n, search_path=$sp,
-              ansi_quotes=$aq, table_names_case_sensitive=$cs
+              ansi_quotes=$aq, table_names_case_sensitive=$cs, only_full_group_by=$gb
             """, tx, ("$p", profileId), ("$d", database), ("$t", Time.NowMs()), ("$v", serverVersion),
             ("$n", notes is { Count: > 0 } ? JsonSerializer.Serialize(notes.ToArray(), StoreJsonContext.Default.StringArray) : null),
             ("$sp", SearchPathJson(searchPath)),
-            ("$aq", nameRules is null ? null : nameRules.AnsiQuotes ? 1L : 0L), ("$cs", nameRules is null ? null : nameRules.TableNamesCaseSensitive ? 1L : 0L)).ExecuteNonQuery();
+            ("$aq", nameRules is null ? null : nameRules.AnsiQuotes ? 1L : 0L), ("$cs", nameRules is null ? null : nameRules.TableNamesCaseSensitive ? 1L : 0L),
+            ("$gb", nameRules?.OnlyFullGroupBy is { } grouped ? grouped ? 1L : 0L : null)).ExecuteNonQuery();
         tx.Commit();
     }
 

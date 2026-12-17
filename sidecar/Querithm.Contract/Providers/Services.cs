@@ -7,6 +7,12 @@ public interface ISchemaSource
 {
     SchemaSnapshot? Get(string? profileId, string? database);
     IReadOnlyList<string> Databases(string? profileId);
+
+    /// <summary>
+    /// The session ran something that may have given it names no snapshot lists: a temporary table, an attached file, another
+    /// search path, a routine (lang.check then says nothing about unqualified table names).
+    /// </summary>
+    bool SessionMayDiffer => false;
 }
 
 /// <summary>Dialect intelligence: AST/token based, never regex over query text (§15 rule 6).</summary>
@@ -21,6 +27,12 @@ public interface IDialectService
     /// </summary>
     CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct);
     Diagnostic[] Diagnostics(DiagnosticsParams p);
+
+    /// <summary>
+    /// lang.check: the document's names against the cached schema. Nothing is reported that the snapshot does not prove, so
+    /// an unread or changing one answers <see cref="CheckResult.Ready"/> = false. <paramref name="ct"/> as for <see cref="Complete"/>.
+    /// </summary>
+    CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => new() { Ready = false, Diagnostics = [] };
     FormatResult Format(FormatParams p);
 
     /// <summary>Signature help; <paramref name="ct"/> as for <see cref="Complete"/>.</summary>

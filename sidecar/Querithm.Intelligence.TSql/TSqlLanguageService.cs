@@ -26,6 +26,7 @@ public sealed class TSqlLanguageService : IDialectService
         TSqlParsing.Forget(docId);
         var gone = Completion.DocModel.Forget(docId);
         ChunkedDiagnostics.Forget(docId);
+        Querithm.Intelligence.Checks.CheckCache.Forget(docId);
         // The statement parses completion cached are shared by every document: they go with the last one; before that,
         // the closed document's own (those no open document holds) go now, the rest once stale.
         var last = Completion.DocModel.CachedDocuments == 0;
@@ -58,6 +59,8 @@ public sealed class TSqlLanguageService : IDialectService
             if (t.Offset == offset) return t.Text?.Split('\n')[0].Length ?? 1;
         return 1;
     }
+
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => DeepStack.Run(() => Checks.TSqlChecks.Check(p, schema, ct));
 
     public FormatResult Format(FormatParams p) => DeepStack.Run(() => Formatting.Format(p.Text, p.Options));
 

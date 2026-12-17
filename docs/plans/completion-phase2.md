@@ -20,7 +20,7 @@ before done, `/review-fix`, and open items written down.
 | 2 | Ranking that understands the query: FK partner key after `a.x = \|`, type compatibility, nearest table, decayed usage, typo tolerance | Done 2026-12-16 ([what each rule gave](#slice-2--ranking-that-understands-the-query)) |
 | 3 | Join intelligence: virtual FKs (user-defined, inferred by naming), two-way FK graph, two-hop paths, joins with CTEs and temp tables ([detail](#slice-3--join-intelligence)) | Done 2026-12-16 |
 | 4 | Column-first completion: a column whose table is not in FROM adds the table (and join) ([detail](#slice-4--column-first-completion)) | Done 2026-12-16 |
-| 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Planned |
+| 5 | Live diagnostics and quick fixes on every engine (unresolved name, ambiguous column, qualified SET target, missing GROUP BY; qualify, add to GROUP BY, add the JOIN) — needs 1d | Done 2026-12-16 ([detail](#slice-5--names-checked-while-typing), ARCHITECTURE §9, §14 #44, §16) |
 | 6 | Surround-with snippets (`$SELECTEDTEXT$`) and postfix completion | Done 2026-12-16 (ARCHITECTURE §9 "Postfix completion", §16 "Surround with and postfix completion"; accuracy numbers unchanged) |
 | 7a | A keystroke in a script of 2 MB or more within the 150 ms of §14 #5, on every engine ([detail](#slice-7a--a-keystroke-in-a-script-of-2-mb-or-more)) | Done 2026-12-16 (§14 #5g) |
 | 7b | Large-schema mode: 100,000 objects with an unchanged keystroke budget ([detail](#slice-7b--a-schema-of-100000-objects)) | Done 2026-12-16 (§14 #4f, #5h, #9c–#9e) |
@@ -665,3 +665,52 @@ PostgreSQL 1.01 × (minimum of the runs), MySQL 1.02 ×, Oracle 0.98–1.01 ×, 
 two rounds. Reading the structure of a 111-token view: scope 5.0 µs, clauses 3.4 µs more, all references 4.0 µs more. 1,000 /
 2,000 / 4,000 / 8,000 `UNION ALL` branches (28,000–224,000 tokens): references 1.6 / 3.4 / 10.9 / 26.2 ms (minimum,
 garbage collection held off).
+
+## Slice 5 — names checked while typing
+
+**Design.** ARCHITECTURE §9 "Names checked while typing" and §16. One set of rules (`Querithm.Intelligence.Catalog/Checks`:
+`CheckModel`, `NameChecks`) reads `CheckQuery`s — a query's sources, the names in each clause, its grouping — and two
+readers make them: `TokenChecks` / `StatementCheck` / `ScriptFacts` on slice 1d's structure, `TSqlChecks` / `StatementReader`
+on ScriptDom. `ScriptFacts` (what a statement does to the names of the others) is kept with the document's blocks (slice
+7a), so a keystroke reads one block's again. The webview part is `src/editor/nameChecks.ts`.
+
+**How "no false warning" was checked.** The benchmark's 238 queries on their nine engines, and `LiveCheckJudge`: random
+statements in the shapes people write (`RandomQuery`, half of them with one seeded mistake) and the odd ones of the grid-edit
+test (`RandomSelect`), run on the engine; none it accepts may have a warning. Three seeds, nine engines, PostgreSQL 16 and
+17, MySQL and MariaDB. Every wrong warning it found became a rule and a case of `LiveCheckRuleTests`.
+
+| Engine | Usual statements run, with a warning | Refused, reported | A fix made it run |
+|---|---|---|---|
+| SQLite | 2,027, 0 | 973, 963 | 854 of 881 |
+| DuckDB | 1,809, 0 | 1,191, 1,065 | 947 of 1,033 |
+| PostgreSQL 16, 17 | 1,697, 0 | 1,303, 1,167 | 976 of 1,081 |
+| CockroachDB | 1,693, 0 | 1,307, 1,167 | 976 of 1,081 |
+| MySQL 8.4 | 2,139, 0 | 861, 802 | 699 of 728 |
+| MariaDB | 2,120, 0 | 880, 789 | 666 of 690 |
+| TiDB | 2,058, 0 | 942, 802 | 703 of 728 |
+| SQL Server | 1,886, 0 | 1,114, 1,029 | 915 of 994 |
+| Oracle | 1,864, 0 | 1,136, 1,019 | 920 of 991 |
+| ClickHouse | 1,673, 0 | 1,327, 874 | 681 of 845 |
+(The default seed, 3,000 statements per engine. "Refused" also counts what no name check can find: types, syntax, joins the
+engine does not have.) With one letter added to a name of the benchmark's queries, at each place in turn: reported at SQLite 200 of 207 places, DuckDB 189 of 217, PostgreSQL 272 of 281, CockroachDB 198 of 211, MySQL 238 of 256, TiDB 210 of 220, SQL Server 286 of 308, Oracle 227 of 257, ClickHouse 197 of 209.
+
+**Review (2026-12-16).** About 2,800 statements of a reviewer's own found 11 kinds of warnings on right statements, one fix that
+did not run, one that would have written other values, one statement that ended the checks of its whole script, and 14 to
+21 s for 200 unknown tables among 20,000 (0.13 to 0.23 s now, 2026-12-17). Each is a case of `LiveCheckRuleTests` (61 of them failed before
+the fix), and `RandomQuery` writes the forms it lacked: brackets around AND and ON, ROLLUP, USING, subqueries of an upsert and
+of RETURNING, names before USING, packages, the engines' own tables. That found one more (an alias inside ROLLUP on
+DuckDB). The reviewer's statements again: 0 of the ones that run are marked but three whose table or function was
+made after the metadata was read.
+
+**Second review (2026-12-16).** About 500 new texts, the statements of ORMs, dbt, dumps and monitoring tools among them, and the
+judge with seeds 7 and 99: five more wrong marks (an Oracle package's function over a table with a column of that name,
+ClickHouse aggregates with parameters, MySQL's `@@sql_mode`, its SET_VAR hint, DuckDB's GROUP BY 1 of a name that is an alias
+too) and fixes that ran and gave other values: a package's function became a column, and GROUP BY got the column of a selected
+expression. Cases: `LiveCheckSecondReviewTests` (115 of 146 failed before). After the fixes, one letter added to every name of
+those texts is marked in as many places as before or more (`@@sql_mode` scripts aside), and none of 110,000 places to pause at in
+the texts shows a mark outside the statement being typed.
+
+**Tests.** `LiveCheckRuleTests` (each rule on each engine, its first fix applied and checked again, what must stay silent,
+ranges, long scripts), `LiveCheckTests`, the judges, `LiveCheckTimingTests`, `LanguageRpcBoundsTests`, `CompletionBudgetTests`
+(newest wins, deadline), `nameChecks.test.ts` (when a mark may be seen, fixes, cells, settings), and a step of the UI smoke
+run (`--cockroach`): a misspelt column, Ctrl+., the fix.

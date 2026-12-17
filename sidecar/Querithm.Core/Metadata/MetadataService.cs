@@ -210,12 +210,44 @@ public sealed class SchemaCache(MetadataStore store, MetadataStore? ephemeral = 
         return true;
     }
 
+    /// <summary>Sessions that ran something a snapshot cannot show (<see cref="ISchemaSource.SessionMayDiffer"/>).</summary>
+    readonly ConcurrentDictionary<string, byte> _differing = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Words of a run that may give its session names of its own: a temporary table, an attached file, another search path,
+    /// another role, a routine or a block that can do any of them; and MySQL's sql_mode, which decides what GROUP BY must name. Looked for as plain text, comments and strings included: a false find
+    /// only makes lang.check say less.
+    /// </summary>
+    static readonly System.Buffers.SearchValues<string> SessionWords = System.Buffers.SearchValues.Create(
+        ["temporary", "temp ", "temp\t", "temp\n", "temp\r", "pg_temp", "attach", "search_path", "current_schema", "set schema", "set role", "local role", "session role", "authorization", "sql_mode", "call ", "call\t", "call\n", "call\r", "exec", "do $", "do language"],
+        StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A run of the session ended, whatever its outcome.</summary>
+    /// <param name="useIsSchema">USE does not change the tab's database: it chooses a schema (DuckDB).</param>
+    public void NoteRun(string sessionId, string sql, bool useIsSchema = false)
+    {
+        if (!_differing.ContainsKey(sessionId) && (sql.AsSpan().ContainsAny(SessionWords) || useIsSchema && sql.Contains("use ", StringComparison.OrdinalIgnoreCase))) _differing[sessionId] = 0;
+    }
+
+    /// <summary>The snapshot a <see cref="Get(string?, string?, string?)"/> would answer with, when it is in memory; null instead of loading it.</summary>
+    public SchemaSnapshot? Held(string? profileId, string? database, string? sessionId)
+    {
+        if (profileId == null || database == null) return null;
+        var scoped = sessionId != null && _scopes.TryGetValue(sessionId, out var scope) && scope.ProfileId == profileId ? scope : default((string ProfileId, bool InMemory)?);
+        if (scoped != null && !_session.ContainsKey(Key(profileId, SessionDatabase(database, sessionId!)))) return null;
+        if (scoped is not { InMemory: true } && !_snapshots.ContainsKey(Key(profileId, database))) return null;
+        return Get(profileId, database, sessionId); // dropped this very moment: one load, as any reader's
+    }
+
+    public bool MayDiffer(string? sessionId) => sessionId != null && _differing.ContainsKey(sessionId);
+
     public void AddScope(string sessionId, string profileId, bool inMemory) => _scopes[sessionId] = (profileId, inMemory);
 
     /// <summary>Drops a closed session's views (memory and disk caches).</summary>
     public void RemoveScope(string sessionId, string profileId)
     {
         _scopes.TryRemove(sessionId, out _);
+        _differing.TryRemove(sessionId, out _);
         var marker = $"\u001fsession:{sessionId}";
         Drop(() =>
         {
@@ -313,6 +345,15 @@ public sealed class ScopedSchemaSource(SchemaCache cache, string? sessionId) : I
 {
     public SchemaSnapshot? Get(string? profileId, string? database) => cache.Get(profileId, database, sessionId);
     public IReadOnlyList<string> Databases(string? profileId) => cache.Databases(profileId);
+    public bool SessionMayDiffer => cache.MayDiffer(sessionId);
+}
+
+/// <summary>The schemas in memory, for lang.check: it answers "not ready" rather than start or wait for a load.</summary>
+public sealed class HeldSchemaSource(SchemaCache cache, string? sessionId) : ISchemaSource
+{
+    public SchemaSnapshot? Get(string? profileId, string? database) => cache.Held(profileId, database, sessionId);
+    public IReadOnlyList<string> Databases(string? profileId) => cache.Databases(profileId);
+    public bool SessionMayDiffer => cache.MayDiffer(sessionId);
 }
 
 /// <summary>MetadataRefresher (§8): stamps diff, chunked detail fetch, one SQLite transaction, meta.updated.</summary>

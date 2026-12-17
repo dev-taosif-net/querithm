@@ -305,6 +305,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
 
     readonly ConcurrentDictionary<string, CancellationTokenSource> _completing = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, CancellationTokenSource> _signing = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, CancellationTokenSource> _checking = new(StringComparer.Ordinal);
 
     /// <summary>
     /// The longest a tier-2 answer may take (§9). Tier 1 answered within milliseconds; an answer this late is for a word
@@ -330,6 +331,19 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
     {
         CheckDocument(p.DocId, p.Text, null);
         return Tracked(p.DocId, () => For(p.Dialect).Diagnostics(p));
+    }
+
+    /// <summary>
+    /// lang.check (completion Phase 2 slice 5): the newest request of a document cancels the one before it and ends at the
+    /// deadline, as completion's. It reads the snapshots in memory alone: it never starts a load, nor waits for one.
+    /// </summary>
+    public Task<CheckResult> CheckAsync(CheckParams p)
+    {
+        CheckDocument(p.DocId, p.Text, p.Offset);
+        CheckNames(p.ProfileId, p.Database, p.SessionId, p.Schema);
+        if (p.From is { } from && (from < 0 || from > p.Text.Length) || p.To is { } to && (to < (p.From ?? 0) || to > p.Text.Length))
+            throw QuerithmException.Invalid("The range in view is outside the document.");
+        return Latest(_checking, p.DocId, ct => For(p.Dialect).Check(p, schema is SchemaCache cache ? new HeldSchemaSource(cache, p.SessionId) : schema, ct));
     }
 
     public Task<FormatResult> FormatAsync(FormatParams p)
@@ -407,7 +421,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
     /// <summary>Diagnostics and folding requests running per document (see <see cref="Tracked{T}"/>).</summary>
     readonly ConcurrentDictionary<string, int> _plain = new(StringComparer.Ordinal);
 
-    bool Running(string docId) => _completing.ContainsKey(docId) || _signing.ContainsKey(docId) || _plain.ContainsKey(docId);
+    bool Running(string docId) => _completing.ContainsKey(docId) || _signing.ContainsKey(docId) || _checking.ContainsKey(docId) || _plain.ContainsKey(docId);
 
     /// <summary>The last request of a document forgotten while it ran forgets the document again once it is done.</summary>
     void ForgetIfForgotten(string docId)
@@ -454,7 +468,7 @@ public sealed class LanguageService(ProviderRegistry providers, ISchemaSource sc
         if (string.IsNullOrEmpty(docId) || docId.Length > MaxDocIdLength) throw QuerithmException.Invalid($"docId must be 1–{MaxDocIdLength} characters.");
         // A request still running for the closed document stops first: it ran on to its deadline, then cached the document
         // again after the forget (review 2026-11-26).
-        foreach (var running in new[] { _completing, _signing })
+        foreach (var running in new[] { _completing, _signing, _checking })
             if (running.TryGetValue(docId, out var cts))
             {
                 _forgotten[docId] = 0; // the request's own end forgets the document again

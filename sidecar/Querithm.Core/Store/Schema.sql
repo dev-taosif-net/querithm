@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS schema_snapshot (
   notes TEXT,                                                             -- JSON array: what the last refresh could not read (v7)
   search_path TEXT,                                                       -- JSON array: where unqualified names resolve for the login (v14)
   ansi_quotes INTEGER, table_names_case_sensitive INTEGER,                -- MySQL / MariaDB name reading, NULL when not read (v16)
+  only_full_group_by INTEGER,                                             -- MySQL / MariaDB / TiDB sql_mode ONLY_FULL_GROUP_BY, NULL when not read (v19)
   PRIMARY KEY (profile_id, database)
 );
 

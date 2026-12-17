@@ -231,6 +231,7 @@ public sealed class SqliteLanguageService : IDialectService
         return PgTier2Completion.Signature(p, schema, ct);
     }
 
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => Querithm.Intelligence.PgSql.Checks.TokenChecks.Check(p, schema, SqliteCompletion.Rules, ct);
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
     public FormatResult Format(FormatParams p) => new() { Text = p.Text };
 

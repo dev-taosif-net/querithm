@@ -217,7 +217,7 @@ public sealed class LocalStore
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>
-    public const int Version = 18;
+    public const int Version = 19;
 
     /// <summary>
     /// Steps from version N-1 to N for files written by older builds, run before Schema.sql so its CREATE … IF NOT
@@ -398,6 +398,14 @@ public sealed class LocalStore
         // Joins the user declared (completion Phase 2 slice 3): the user_join table, created by Schema.sql's CREATE TABLE IF NOT
         // EXISTS in the same transaction. Additive: an older build ignores the table (and leaves a deleted profile's rows).
         (18, (_, _, _) => { }),
+        // lang.check (completion Phase 2 slice 5): whether a MySQL / MariaDB / TiDB server refuses a column that is neither grouped
+        // nor aggregated (SchemaSnapshot.NameRules.OnlyFullGroupBy), read with each refresh. Additive and downgrade-safe (§8); NULL
+        // until the next refresh, when nothing is said about GROUP BY.
+        (19, (_, c, tx) =>
+        {
+            if (HasTable(c, tx, "schema_snapshot") && !HasColumn(c, tx, "schema_snapshot", "only_full_group_by"))
+                c.Cmd("ALTER TABLE schema_snapshot ADD COLUMN only_full_group_by INTEGER;", tx).ExecuteNonQuery();
+        }),
     ];
 
     /// <summary>A table's primary key columns, in key order.</summary>

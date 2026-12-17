@@ -89,10 +89,12 @@ public class MySqlMetadata : IMetadataProvider
             : Convert.ToString(r.GetValue(i), System.Globalization.CultureInfo.InvariantCulture) ?? "";
         var mode = Text(r, 0);
         var caseSensitive = long.TryParse(Text(r, 1).Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var lctn) && lctn == 0;
+        var modes = mode.Split(',', StringSplitOptions.TrimEntries);
         return new NameRules
         {
-            AnsiQuotes = mode.Split(',', StringSplitOptions.TrimEntries).Contains("ANSI_QUOTES", StringComparer.OrdinalIgnoreCase),
+            AnsiQuotes = modes.Contains("ANSI_QUOTES", StringComparer.OrdinalIgnoreCase),
             TableNamesCaseSensitive = caseSensitive,
+            OnlyFullGroupBy = modes.Contains("ONLY_FULL_GROUP_BY", StringComparer.OrdinalIgnoreCase),
         };
     }
 

@@ -559,6 +559,9 @@ public sealed class PgLanguageService : IDialectService
         return o => { var idx = starts.BinarySearch(o); return (idx >= 0 ? idx : ~idx - 1) + 1; };
     }
 
+    /// <summary>lang.check: the rules of the login's own search path; after a SET search_path in the script nothing is checked.</summary>
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) =>
+        Checks.TokenChecks.Check(p, schema, RulesAt(null, null, 0, ServerPath(schema, p.ProfileId, p.Database)), ct);
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
 
     /// <summary>PostgreSQL formatting runs in the webview with sql-formatter (§10).</summary>

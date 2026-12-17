@@ -65,6 +65,7 @@ public sealed class Services : IAsyncDisposable
         // A read-only verdict that out-of-date metadata may explain is decided again once the metadata was read again.
         executions.RefreshMetadata = metadata.RefreshedAsync;
         executions.DdlExecuted += metadata.OnDdlExecuted;
+        executions.Ran += (s, sql) => cache.NoteRun(s.Id, sql, useIsSchema: s.Provider.Engine is Engine.DuckDb);
         sessions.SessionOpened += s => { if (s.SessionOwned) cache.AddScope(s.Id, s.Profile.Id, s.InMemory); };
         sessions.SessionClosed += metadata.ForgetSession;
         sessions.TransactionEnded += metadata.OnTransactionEnded;
@@ -742,6 +743,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     // ---- language ----
     public Task<CompletionItem[]> LangComplete(CompleteParams p) => s.Language.CompleteAsync(Required(p, "lang.complete"));
     public Task<Diagnostic[]> LangDiagnostics(DiagnosticsParams p) => s.Language.DiagnosticsAsync(Required(p, "lang.diagnostics"));
+    public Task<CheckResult> LangCheck(CheckParams p) => s.Language.CheckAsync(Required(p, "lang.check"));
     public Task<FormatResult> LangFormat(FormatParams p) => s.Language.FormatAsync(Required(p, "lang.format"));
     public Task<SignatureHelp> LangSignature(SignatureParams p) => s.Language.SignatureAsync(Required(p, "lang.signature"));
     public Task<FoldingRange[]> LangFolding(FoldingParams p) => s.Language.FoldingAsync(Required(p, "lang.folding"));

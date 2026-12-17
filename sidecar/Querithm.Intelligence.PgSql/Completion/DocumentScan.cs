@@ -60,6 +60,7 @@ public static class DocumentCaches
     {
         BackgroundBuild.Forget(docId); // first: a read still running must not store the document again afterwards
         PgDocument.Forget(docId);
+        Querithm.Intelligence.Checks.CheckCache.Forget(docId);
         List<(Action<string> Forget, Func<string, bool> Holds)> scans;
         lock (Gate) scans = [.. Scans];
         foreach (var s in scans) s.Forget(docId);

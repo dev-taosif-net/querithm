@@ -12,6 +12,7 @@ sealed class FakeSchema(SchemaSnapshot? snap, params string[] databases) : ISche
 {
     public SchemaSnapshot? Get(string? profileId, string? database) => profileId == null ? null : snap;
     public IReadOnlyList<string> Databases(string? profileId) => databases;
+    public bool SessionMayDiffer { get; init; }
 
     public static SchemaSnapshot SalesDb() => new()
     {

@@ -184,6 +184,7 @@ public class CompletionBudgetTests(Xunit.Abstractions.ITestOutputHelper output)
             Work(p.Text, ct, new[] { new CompletionItem { Label = "fast", Kind = CompletionKind.Keyword, SortText = "fast" } });
 
         public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct) => Work(p.Text, ct, new SignatureHelp { Signatures = [] });
+        public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => Work(p.Text, ct, new CheckResult { Ready = true, Diagnostics = [] });
         public Classification Classify(string text) => throw new NotSupportedException();
         public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
         public FormatResult Format(FormatParams p) => throw new NotSupportedException();
@@ -227,6 +228,19 @@ public class CompletionBudgetTests(Xunit.Abstractions.ITestOutputHelper output)
         await language.Started.Task.WaitAsync(Soon);
         await svc.SignatureAsync(new SignatureParams { DocId = "doc", Text = "fast", Offset = 0, Dialect = Dialect.Tsql }).WaitAsync(Soon);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => older.WaitAsync(Soon));
+    }
+
+    [Fact]
+    public async Task A_newer_check_cancels_the_older_one_and_one_alone_ends_at_the_deadline()
+    {
+        CheckParams Check(string text) => new() { DocId = "doc", Text = text, Dialect = Dialect.Tsql };
+        var (svc, language) = Rpc();
+        var older = svc.CheckAsync(Check("slow"));
+        await language.Started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True((await svc.CheckAsync(Check("fast")).WaitAsync(TimeSpan.FromSeconds(10))).Ready);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => older.WaitAsync(TimeSpan.FromSeconds(10)));
+        (svc, _) = Rpc(TimeSpan.FromMilliseconds(200));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => svc.CheckAsync(Check("slow")).WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
     [Fact]

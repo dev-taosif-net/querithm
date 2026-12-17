@@ -352,6 +352,9 @@ public sealed class ExecutionService : IAsyncDisposable
     /// </summary>
     public event Action<Session, string?, string?>? DdlExecuted;
 
+    /// <summary>A run that got a connection is ending, whatever its outcome: the text it ran (lang.check, <see cref="Metadata.SchemaCache.NoteRun"/>).</summary>
+    public event Action<Session, string>? Ran;
+
     /// <summary>Decides whether the grid may edit a result set (set by the composition root; null = never editable).</summary>
     public Func<Session, ResultColumn[], Contract.Providers.TracedOrigins, SchemaSnapshot?, ResultEditInfo?>? Editability { get; set; }
 
@@ -867,6 +870,7 @@ public sealed class ExecutionService : IAsyncDisposable
             var stats = statistics.Snapshot();
             exec.Finished = true;
             exec.LastTouchedMs = Time.NowMs();
+            if (conn != null) Ran?.Invoke(session, exec.Sql);
             if (lockTaken) session.ActiveExecutionId = null; // a queued run that never ran must not clear the running one's id
             exec.Batcher?.Complete();
             _notifier.Notify("query.done", new QueryDoneEvent

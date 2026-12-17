@@ -275,6 +275,8 @@ sealed class DocModel
                     else cur.IntoTable = true;
                 }
                 if (kw == "END" && caseDepth > 0) { caseDepth--; continue; }
+                // CASE … ELSE … END: not the ELSE of an IF, which cut the statement in two (found by lang.check, 2026-12-16).
+                if (kw == "ELSE" && caseDepth > 0) continue;
                 if (cur.Kind == SegKind.Header && !cur.HeaderClosed)
                 {
                     if (kw == "AS" && depth == 0 && i + 1 < b.EndTok && (T[i + 1].Kw is { } nk && (StatementKw.Contains(nk) || nk == "EXTERNAL")))

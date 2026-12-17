@@ -107,6 +107,8 @@ public interface IQuerithmRpc
 
     [RpcMethod("lang.complete")] Task<CompletionItem[]> LangComplete(CompleteParams p);
     [RpcMethod("lang.diagnostics")] Task<Diagnostic[]> LangDiagnostics(DiagnosticsParams p);
+    /// <summary>Names that the cached schema does not have, ambiguous and ungrouped columns, with quick fixes (§9); never a server round trip.</summary>
+    [RpcMethod("lang.check")] Task<CheckResult> LangCheck(CheckParams p);
     [RpcMethod("lang.format")] Task<FormatResult> LangFormat(FormatParams p);
     [RpcMethod("lang.signature")] Task<SignatureHelp> LangSignature(SignatureParams p);
     [RpcMethod("lang.folding")] Task<FoldingRange[]> LangFolding(FoldingParams p);

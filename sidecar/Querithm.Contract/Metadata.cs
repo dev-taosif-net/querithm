@@ -172,7 +172,7 @@ public sealed record SchemaSnapshot
 }
 
 /// <summary>
-/// MySQL / MariaDB settings that change how names are read: <see cref="AnsiQuotes"/> (sql_mode ANSI_QUOTES: "x" is a
+/// MySQL / MariaDB / TiDB settings that change how a script is read: <see cref="AnsiQuotes"/> (sql_mode ANSI_QUOTES: "x" is a
 /// name, not a string) and <see cref="TableNamesCaseSensitive"/> (lower_case_table_names = 0: `Sales` and `sales` are
 /// two tables; database names too).
 /// </summary>
@@ -180,6 +180,8 @@ public sealed record NameRules
 {
     public bool AnsiQuotes { get; init; }
     public bool TableNamesCaseSensitive { get; init; }
+    /// <summary>sql_mode ONLY_FULL_GROUP_BY: a column neither grouped nor aggregated is refused (lang.check); null when it was not read.</summary>
+    public bool? OnlyFullGroupBy { get; init; }
 }
 
 /// <summary>meta.objects: objects of the cached snapshot with their details — changed ones, or those a schema sent by name left out.</summary>

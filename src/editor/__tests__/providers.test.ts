@@ -85,7 +85,8 @@ beforeEach(() => {
   toast.mockClear();
   useConnections.setState({ disconnected: {} });
   useSnippets.setState({ loaded: true, snippets: [], error: undefined });
-  useSettings.setState({ tier2: true, keywordCase: "upper", keywordCaseOnType: true, autoAlias: true, indentSize: 4, leadingCommas: false, newlineBeforeJoin: true });
+  // Names checked while typing (lang.check) have their own tests: nameChecks.test.ts.
+  useSettings.setState({ checkNames: false, tier2: true, keywordCase: "upper", keywordCaseOnType: true, autoAlias: true, indentSize: 4, leadingCommas: false, newlineBeforeJoin: true });
 });
 afterEach(() => vi.useRealTimers());
 
@@ -147,15 +148,15 @@ describe("Oracle tier 2 (D4 S09)", () => {
 describe("document lifetime (M12)", () => {
   it("a disposed model (a closed tab, a deleted notebook cell) is forgotten by the sidecar under its docId", async () => {
     rpc.mockResolvedValue(undefined);
-    expect(hooks.disposed).toHaveLength(1);
-    hooks.disposed[0]("tab42");
-    hooks.disposed[0]("nb:cell7");
+    expect(hooks.disposed).toHaveLength(2); // the name checks forget theirs first (nameChecks.ts)
+    hooks.disposed.at(-1)!("tab42");
+    hooks.disposed.at(-1)!("nb:cell7");
     expect(rpc).toHaveBeenCalledWith("lang.forget", { docId: "tab42" });
     expect(rpc).toHaveBeenCalledWith("lang.forget", { docId: "nb:cell7" });
   });
   it("a sidecar that is down does not make closing a tab fail", async () => {
     rpc.mockRejectedValue(new Error("sidecar unavailable"));
-    expect(() => hooks.disposed[0]("tab43")).not.toThrow();
+    expect(() => hooks.disposed.at(-1)!("tab43")).not.toThrow();
     await Promise.resolve();
   });
 });

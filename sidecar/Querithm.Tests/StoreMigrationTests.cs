@@ -381,6 +381,30 @@ public class StoreMigrationTests : IDisposable
     }
 
     [Fact]
+    public void A_v18_file_gains_the_group_by_mode_and_keeps_its_snapshots()
+    {
+        // lang.check: what MySQL's sql_mode says of GROUP BY is not known until the next refresh, and then nothing is said.
+        var path = Path.Combine(_dir, "v18.db");
+        _ = new LocalStore(path);
+        Exec(path, """
+            ALTER TABLE schema_snapshot DROP COLUMN only_full_group_by;
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, status, ansi_quotes, table_names_case_sensitive) VALUES ('p', 'db', 5, 'fresh', 1, 0);
+            PRAGMA user_version = 18;
+            """);
+        SqliteConnection.ClearAllPools();
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        Assert.True(HasColumn(path, "schema_snapshot", "only_full_group_by"));
+        var metadata = new MetadataStore(store);
+        Assert.Equal(new Querithm.Contract.NameRules { AnsiQuotes = true }, metadata.GetSnapshotRow("p", "db")!.NameRules);
+        foreach (var mode in new bool?[] { true, false, null })
+        {
+            metadata.ApplyRefresh("p", "db", true, [], [], new Querithm.Contract.Providers.MetadataBundle([], [], [], []), "8.4", nameRules: new Querithm.Contract.NameRules { OnlyFullGroupBy = mode });
+            Assert.Equal(mode, metadata.Load("p", "db").NameRules!.OnlyFullGroupBy);
+        }
+    }
+
+    [Fact]
     public void A_v15_file_gains_the_usage_score_seeded_from_its_counts()
     {
         // Completion audit low item: a decayed score replaces lifetime count x decay; existing rows rank as before.

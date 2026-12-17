@@ -233,6 +233,11 @@ export const settingDefs: SettingDef[] = [
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "completion", "postfix", "wrap", "dot", "template"],
   },
   {
+    id: "checkNames", keys: ["checkNames"], page: "editor", group: "IntelliSense", label: "Check names while typing",
+    description: "Marks a table, column or alias the cached schema does not have, a column two tables share, and a column missing from GROUP BY. Press Ctrl+. on a mark for the fixes. Nothing is marked while the schema is being read.",
+    control: { kind: "switch" }, keywords: ["diagnostics", "warnings", "squiggle", "unknown column", "ambiguous", "group by", "quick fix", "lint", "errors"],
+  },
+  {
     id: "commentInlineBlock", keys: ["commentInlineBlock"], page: "editor", group: "Commenting", label: "Block-comment inline selections",
     description: "Pressing Ctrl+/ on a partial selection within one line wraps or unwraps it with /* ... */ instead of commenting the whole line.",
     control: { kind: "switch" }, keywords: ["comment", "block", "inline", "ctrl+/"],
