@@ -136,6 +136,23 @@ describe("performance: semantic spans", () => {
 });
 
 describe("performance", () => {
+  it.each(["tsql", "oracle", "pg", "mySql"] as const)("%s: a table nobody knows is looked for among the names that can make it, once for a text", (dialect) => {
+    // §14 #4.oracle read 15 ms (0.7 before): every name of a 12,000-line package was folded and compared, at each request.
+    const block = "UPDATE orders SET note = 'x' WHERE customer_id = 1;\nSELECT o.total_amount FROM orders o WHERE o.order_id = 2;\n";
+    const script = `${block.repeat(1_500)}SELECT n.id FROM nowhere n JOIN orders o ON n.`;
+    clearTokenCache();
+    const ask = () => complete({ text: script, offset: script.length, dialect, schema: IDX });
+    const { code } = getStream(script, dialect);
+    const compared = countReads(code, "value");
+    ask();
+    expect(code.length).toBeGreaterThan(30_000);
+    expect(compared.reads, "names compared").toBeLessThan(code.length / 20);
+    const passed = countReads(code, "upper");
+    ask();
+    expect(passed.reads, "tokens looked at by the next request").toBeLessThan(code.length / 4);
+    clearTokenCache(); // the counting tokens
+  });
+
   it("tier-1 completion on a ~12,000-line procedure while typing", () => {
     clearTokenCache();
     const { text, cursor } = bigScript();

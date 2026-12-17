@@ -5,7 +5,7 @@ import type { Dialect, SnapObject } from "../../ipc/contract";
 import { nameKey } from "../../engines";
 import { detailsPending } from "../../ipc/snapObject";
 import { isWord } from "./expressionStart";
-import { getStream, type Token } from "./lexer";
+import { getStream, type Token, type TokenStream } from "./lexer";
 import { W, isPunct, lastStartingBefore, scan } from "./scanner";
 import { joinGraph, linkedColumns, tableColumnsOf } from "./joinGraph";
 import type { TableHit } from "./schemaIndex";
@@ -136,13 +136,13 @@ function once(columns: SourceColumn[] | undefined, dialect: Dialect): SourceColu
 }
 
 function read(t: TableInScope, env: SourceEnv, depth: number, as: Known): SourceColumn[] | undefined {
-  const T = getStream(env.text, env.dialect).code;
+  const stream = getStream(env.text, env.dialect), T = stream.code;
   let select = -1;
   if (t.bodyOpen !== undefined) {
     const open = lastStartingBefore(T, t.bodyOpen + 1);
     if (isPunct(T[open], "(")) select = firstSelect(T, open + 1);
   } else if (!t.isCte && !t.isDerived) {
-    const made = temporary(T, t, env);
+    const made = temporary(stream, t, env);
     if (typeof made !== "number") return made;
     select = made;
   }
@@ -179,13 +179,32 @@ function firstSelect(T: readonly Token[], i: number): number {
 /** How far back the statement that makes a temporary table is looked for (tokens). */
 const LOOK_BACK = 50_000;
 
+/**
+ * The names that follow INTO, TABLE or EXISTS, last first: all that can make a table. Found once for each version of the text:
+ * kept by the stream, never by its `code`, which the next keystroke changes in place.
+ */
+const MADE = new WeakMap<TokenStream, number[]>();
+function madeNames(stream: TokenStream): number[] {
+  let at = MADE.get(stream);
+  if (!at) {
+    MADE.set(stream, (at = []));
+    const T = stream.code;
+    for (let i = T.length - 1, end = Math.max(0, i - LOOK_BACK); i > end; i--) {
+      const before = T[i - 1].upper;
+      if ((before === "INTO" || before === "TABLE" || before === "EXISTS") && (T[i].kind === "ident" || T[i].kind === "qident")) at.push(i);
+    }
+  }
+  return at;
+}
+
 /** Where an earlier statement of the script makes the table: its SELECT's token, or its columns from CREATE TABLE. */
-function temporary(T: readonly Token[], t: TableInScope, env: SourceEnv): number | SourceColumn[] | undefined {
+function temporary(stream: TokenStream, t: TableInScope, env: SourceEnv): number | SourceColumn[] | undefined {
   if (t.schema !== undefined) return undefined;
+  const T = stream.code;
   const key = nameKey(t.name, !!t.quoted, env.dialect);
-  const is = (x: Token) => (x.kind === "ident" || x.kind === "qident") && nameKey(x.value, x.kind === "qident", env.dialect) === key;
-  for (let at = T.length - 1, n = 0; at > 0 && n < LOOK_BACK; at--, n++) {
-    if (!is(T[at])) continue;
+  // Comparing every name of the script took 11 ms a key for a table nobody knows (12,000-line package, 2026-12-17).
+  for (const at of madeNames(stream)) {
+    if (nameKey(T[at].value, T[at].kind === "qident", env.dialect) !== key) continue;
     const before = W(T[at - 1]);
     if (before === "INTO") {
       // SQL Server, PostgreSQL `SELECT … INTO t`; `INSERT INTO t SELECT …` makes no table.

@@ -290,6 +290,18 @@ describe("temporary tables", () => {
     ["cockroachDb", "CREATE TEMP TABLE recent (customer_id INT8, CONSTRAINT x CHECK (customer_id > 0));\nSELECT * FROM recent r JOIN |"],
   ])("%s: %s", (d, sql) => expect(texts(d, sql, shop(d))).toContain("customers cus ON r.customer_id = cus.id"));
 
+  it("are found where they stand now, after the text above them has changed", () => {
+    // The lexer moves a long script's tokens in place: a position kept for the text before is another token's in this one.
+    const idx = shop("pg"), join = "customers cus ON r.customer_id = cus.id";
+    const filler = Array.from({ length: 60 }, (_, i) => `SELECT id, total FROM orders WHERE customer_id = ${i};`).join("\n");
+    const make = "CREATE TEMP TABLE recent AS SELECT customer_id FROM orders;\n", ask = "\nSELECT * FROM recent r JOIN |;\n", tail = `${filler}\nINSERT INTO archive VALUES (1);`;
+    expect(texts("pg", filler + ask + tail, idx)).not.toContain(join);
+    expect(texts("pg", make + filler + ask + tail, idx)).toContain(join); // written above
+    expect(texts("pg", `SELECT 1;\n${make}${filler}${ask}${tail}`, idx)).toContain(join); // and moved down
+    expect(texts("pg", filler + ask + tail, idx)).not.toContain(join); // and deleted: the script ends before the last position kept
+    expect(texts("pg", ask + tail, idx)).not.toContain(join);
+  });
+
   it("an INSERT INTO … SELECT makes no table", () => {
     expect(texts("pg", "INSERT INTO archive SELECT customer_id FROM orders;\nSELECT * FROM archive a JOIN |", shop("pg"))).toEqual([]);
   });
