@@ -14,8 +14,8 @@ public class TSqlReferenceScaleTests(ITestOutputHelper output)
 {
     static readonly RefContext Ctx = new() { DefaultSchema = "dbo", Columns = (_, _) => ["a"], SchemasOf = _ => ["dbo"] };
 
-    static string Joins(int n) =>
-        "SELECT t0.a FROM dbo.t t0" + string.Concat(Enumerable.Range(1, n).Select(i => $" JOIN dbo.t t{i} ON t{i - 1}.a = t{i}.a"));
+    static string Joins(int n, bool resolveFirst = false) =>
+        (resolveFirst ? "SELECT t0.a FROM t t0" : "SELECT t0.a FROM dbo.t t0") + string.Concat(Enumerable.Range(1, n).Select(i => $" JOIN dbo.t t{i} ON t{i - 1}.a = t{i}.a"));
 
     static string Unions(int n) => string.Join(" UNION ALL ", Enumerable.Range(0, n).Select(i => $"SELECT a FROM dbo.t"));
 
@@ -53,10 +53,15 @@ public class TSqlReferenceScaleTests(ITestOutputHelper output)
     [Fact]
     public void The_request_s_token_stops_the_walk()
     {
-        var sql = Joins(50_000);
+        var sql = Joins(50_000, resolveFirst: true);
         using var cts = new CancellationTokenSource();
-        cts.CancelAfter(TimeSpan.FromMilliseconds(50)); // fires during the parse; the walk stops at its next check
-        var ctx = new RefContext { DefaultSchema = "dbo", Columns = Ctx.Columns, SchemasOf = Ctx.SchemasOf, Cancel = cts.Token };
+        // Cancel inside the walk, when it resolves the first table. A thread-pool
+        // timer can fire after the entire walk on a busy runner.
+        var ctx = new RefContext
+        {
+            DefaultSchema = "dbo", Columns = Ctx.Columns, Cancel = cts.Token,
+            SchemasOf = name => { cts.Cancel(); return Ctx.SchemasOf(name); },
+        };
         Assert.ThrowsAny<OperationCanceledException>(() => new TSqlReferenceFinder().Find(sql, new RefTarget(RefKind.Column, "dbo", "t", "a"), ctx));
     }
 }
