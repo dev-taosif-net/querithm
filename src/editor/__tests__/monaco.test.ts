@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const hover = vi.hoisted(() => ({ created: vi.fn(), setFactory: vi.fn(), createInstance: vi.fn() }));
+vi.mock("monaco-editor/esm/vs/base/browser/ui/hover/hoverDelegateFactory.js", () => ({ setHoverDelegateFactory: hover.setFactory }));
+vi.mock("monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js", () => ({
+  StandaloneServices: { initialize: () => ({ createInstance: hover.createInstance }) },
+}));
+vi.mock("monaco-editor/esm/vs/platform/hover/browser/hover.js", () => ({ WorkbenchHoverDelegate: "delegate" }));
 vi.mock("../monacoContrib", () => ({}));
 vi.mock("monaco-editor/esm/vs/editor/editor.worker?worker", () => ({ default: class FakeWorker {} }));
 vi.mock("monaco-editor/esm/vs/editor/editor.api", async () => {
   const { fake } = await import("./fakeMonaco");
-  return fake.monaco;
+  return { ...fake.monaco, editor: { ...fake.monaco.editor, onDidCreateDiffEditor: hover.created } };
 });
 
 const { fake } = await import("./fakeMonaco");
@@ -34,6 +40,16 @@ describe("monaco bootstrap", () => {
     expect(fake.monaco.editor.defineTheme).toHaveBeenCalledTimes(1);
     expect(fake.monaco.editor.setTheme).toHaveBeenCalledWith("querithm");
     expect((self as any).MonacoEnvironment.getWorker()).toBeTruthy();
+  });
+
+  it("restores the root hover factory when a diff opens so suggestions and Find survive its disposal", () => {
+    m.initMonaco();
+    expect(hover.created).toHaveBeenCalledTimes(1);
+    hover.created.mock.calls[0][0]();
+    const factory = hover.setFactory.mock.calls[0][0];
+    factory("element", false);
+    factory("mouse", true);
+    expect(hover.createInstance.mock.calls).toEqual([["delegate", "element", false, {}], ["delegate", "mouse", true, {}]]);
   });
 
   it("gives Monaco an identical theme once (each setTheme re-colors every model); a changed variable applies again", () => {

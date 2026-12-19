@@ -7,9 +7,13 @@ using Querithm.Providers.SqlServer;
 
 namespace Querithm.Tests.Integration;
 
+// BlockedSession is one alert for the whole server. Even a lock in another test database
+// can fire it first or prevent the ten consecutive clear seconds needed to resolve it.
+[CollectionDefinition("monitor-health", DisableParallelization = true)]
+public sealed class MonitorHealthCollection;
+
 /// <summary>
-/// Server health, Query Store and local alerts (B8, B9) on the real fixture engines. Enable with QUERITHM_IT=1. Same
-/// collections as the other monitor classes, so they never run beside them.
+/// Server health, Query Store and local alerts (B8, B9) on the real fixture engines. Enable with QUERITHM_IT=1. Runs alone.
 /// </summary>
 public class MonitorHealthTests
 {
@@ -44,10 +48,8 @@ public class MonitorHealthTests
             var m = await StartAsync(MonitorPane.Deadlocks);
             await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 5 }] });
             var (holder, victim, done) = await BlockingPairAsync();
-            // The monitor sees the whole server, including waits from other fixture databases.
-            long victimId = Spid(victim);
-            var fired = await WaitAlert(e => e.Notify.Any(a => a.SessionId == victimId));
-            var alert = Assert.Single(fired.Notify, a => a.SessionId == victimId);
+            var fired = await WaitAlert(e => e.Notify.Length > 0);
+            var alert = Assert.Single(fired.Notify);
             Assert.Equal((AlertRuleKind.BlockedSession, AlertState.Firing), (alert.Kind, alert.State));
             Assert.Equal(Spid(victim), alert.SessionId);
             Assert.Contains($"by session {Spid(holder)}", alert.Message);
@@ -57,8 +59,8 @@ public class MonitorHealthTests
             await ExecAsync(holder, "ROLLBACK");
             await done.WaitAsync(TimeSpan.FromSeconds(15));
             var resolved = await WaitAlert(e => e.Alerts.Alerts.Any(a => a.Id == alert.Id && a.State == AlertState.Resolved));
-            Assert.DoesNotContain(resolved.Notify, a => a.SessionId == victimId);
-            Assert.Single(Host.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify), a => a.SessionId == victimId); // one notification for the episode
+            Assert.Empty(resolved.Notify);
+            Assert.Single(Host.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify)); // one notification for the episode
         }
 
         [IntegrationFact]
@@ -84,7 +86,7 @@ public class MonitorHealthTests
         }
     }
 
-    [Collection("monitor-mssql")]
+    [Collection("monitor-health")]
     public class SqlServer() : Rows(Engine.Mssql)
     {
         static HealthCard One(HealthCard[] cards, HealthKind kind, string subject) =>
@@ -298,7 +300,7 @@ public class MonitorHealthTests
         }
     }
 
-    [Collection("monitor-pg")]
+    [Collection("monitor-health")]
     public class Postgres() : Rows(Engine.Pg)
     {
         [IntegrationFact]

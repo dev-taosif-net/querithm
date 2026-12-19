@@ -11,3 +11,13 @@ declare module "monaco-editor/esm/vs/platform/storage/common/storage.js" {
 declare module "monaco-editor/esm/vs/base/common/marked/marked.js" {
   export const marked: { parse(markdown: string): string };
 }
+
+declare module "monaco-editor/esm/vs/base/browser/ui/hover/hoverDelegateFactory.js" {
+  export function setHoverDelegateFactory(factory: (placement: "element" | "mouse", instant: boolean) => unknown): void;
+}
+declare module "monaco-editor/esm/vs/editor/standalone/browser/standaloneServices.js" {
+  export const StandaloneServices: { initialize(overrides: object): { createInstance(ctor: unknown, ...args: unknown[]): unknown } };
+}
+declare module "monaco-editor/esm/vs/platform/hover/browser/hover.js" {
+  export const WorkbenchHoverDelegate: unknown;
+}
