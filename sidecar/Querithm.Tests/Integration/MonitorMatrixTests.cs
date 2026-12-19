@@ -6,7 +6,7 @@ namespace Querithm.Tests.Integration;
 
 /// <summary>
 /// Matrix rows typed I that the first integration pass left without a test: K5, S2, S7, S10, S14, B9, D7, X7, P5, O10.
-/// Enable with QUERITHM_IT=1 (same fixture and collections as <see cref="MonitorIntegrationTests"/>).
+/// Enable with QUERITHM_IT=1 (same fixture as <see cref="MonitorIntegrationTests"/>).
 /// </summary>
 public class MonitorMatrixTests
 {
@@ -244,7 +244,8 @@ public class MonitorMatrixTests
         }
     }
 
-    [Collection("monitor-mssql")]
+    // The server-wide blocking graph and control-connection timing require an otherwise idle fixture.
+    [Collection("monitor-isolated")]
     public class SqlServer() : Rows(Engine.Mssql)
     {
         [IntegrationFact]
@@ -288,25 +289,39 @@ public class MonitorMatrixTests
             var m = await StartAsync(MonitorPane.Sessions);
             var c = await OpenForeignAsync("s7-parallel");
             await ExecAsync(c, MonitorIntegrationTests.EnsureNumbersSql);
-            _ = Blocked(c, MonitorIntegrationTests.LongParallelSql); // runs until killed: no 30 s client timeout
             var id = Spid(c);
             await using var admin = await OpenForeignAsync("s7-admin");
-            var tasks = 0;
-            for (var i = 0; i < 50 && tasks < 2; i++)
+            await using var scan = c.CreateCommand();
+            scan.CommandText = MonitorIntegrationTests.LongParallelSql;
+            scan.CommandTimeout = 60;
+            using var stop = new CancellationTokenSource();
+            var running = Busy[c] = scan.ExecuteNonQueryAsync(stop.Token);
+            try
             {
-                await Task.Delay(200);
-                tasks = Convert.ToInt32(await ScalarAsync(admin, $"SELECT COUNT(*) FROM sys.dm_os_tasks WHERE session_id = {id}"));
+                var tasks = 0;
+                for (var i = 0; i < 50 && tasks < 2; i++)
+                {
+                    await Task.Delay(200);
+                    tasks = Convert.ToInt32(await ScalarAsync(admin, $"SELECT COUNT(*) FROM sys.dm_os_tasks WHERE session_id = {id}"));
+                }
+                Assert.True(tasks >= 2, $"the query did not go parallel ({tasks} task)");
+                // A tick can catch every task running (no wait is then correct): wait for one that shows the longest task wait.
+                var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(r => r.Key.Id == id && r.ElapsedMs != null && r.WaitType != null) == true);
+                Assert.All(Host.Notifier.Of<MonitorSnapshot>().Where(x => x.MonitorId == m.MonitorId && x.Sessions != null),
+                    x => Assert.True(x.Sessions!.Count(r => r.Key.Id == id) <= 1, $"seq {x.Seq}: the parallel query as several rows")); // S7, every tick
+                var row = s.Sessions!.Single(r => r.Key.Id == id);
+                Assert.DoesNotContain(id, row.BlockedBy); // B5: exchange waits name the session itself; never an edge
+                Assert.DoesNotContain(id, s.Blocking?.HeadBlockers ?? []);
+                Assert.True(row.Dop is null or >= 2, $"dop {row.Dop}");
             }
-            Assert.True(tasks >= 2, $"the query did not go parallel ({tasks} task)");
-            // A tick can catch every task running (no wait is then correct): wait for one that shows the longest task wait.
-            var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(r => r.Key.Id == id && r.ElapsedMs != null && r.WaitType != null) == true);
-            Assert.All(Host.Notifier.Of<MonitorSnapshot>().Where(x => x.MonitorId == m.MonitorId && x.Sessions != null),
-                x => Assert.True(x.Sessions!.Count(r => r.Key.Id == id) <= 1, $"seq {x.Seq}: the parallel query as several rows")); // S7, every tick
-            var row = s.Sessions!.Single(r => r.Key.Id == id);
-            Assert.DoesNotContain(id, row.BlockedBy); // B5: exchange waits name the session itself; never an edge
-            Assert.DoesNotContain(id, s.Blocking?.HeadBlockers ?? []);
-            Assert.True(row.Dop is null or >= 2, $"dop {row.Dop}");
-            await ExecAsync(admin, $"KILL {id}");
+            finally
+            {
+                // A failed assertion must not leave a four-worker scan running into the next test.
+                stop.Cancel();
+                try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (OperationCanceledException) when (running.IsCanceled) { }
+                catch (DbException ex) when (new Querithm.Providers.SqlServer.SqlServerProvider().IsCancelError(ex)) { /* TDS Attention */ }
+            }
         }
 
         [IntegrationFact]

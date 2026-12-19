@@ -9,8 +9,8 @@ namespace Querithm.Tests.Integration;
 
 // BlockedSession is one alert for the whole server. Even a lock in another test database
 // can fire it first or prevent the ten consecutive clear seconds needed to resolve it.
-[CollectionDefinition("monitor-health", DisableParallelization = true)]
-public sealed class MonitorHealthCollection;
+[CollectionDefinition("monitor-isolated", DisableParallelization = true)]
+public sealed class IsolatedMonitorCollection;
 
 /// <summary>
 /// Server health, Query Store and local alerts (B8, B9) on the real fixture engines. Enable with QUERITHM_IT=1. Runs alone.
@@ -86,7 +86,7 @@ public class MonitorHealthTests
         }
     }
 
-    [Collection("monitor-health")]
+    [Collection("monitor-isolated")]
     public class SqlServer() : Rows(Engine.Mssql)
     {
         static HealthCard One(HealthCard[] cards, HealthKind kind, string subject) =>
@@ -301,7 +301,7 @@ public class MonitorHealthTests
         }
     }
 
-    [Collection("monitor-health")]
+    [Collection("monitor-isolated")]
     public class Postgres() : Rows(Engine.Pg)
     {
         [IntegrationFact]
