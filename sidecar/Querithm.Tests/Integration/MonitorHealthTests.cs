@@ -44,8 +44,10 @@ public class MonitorHealthTests
             var m = await StartAsync(MonitorPane.Deadlocks);
             await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 5 }] });
             var (holder, victim, done) = await BlockingPairAsync();
-            var fired = await WaitAlert(e => e.Notify.Length > 0);
-            var alert = Assert.Single(fired.Notify);
+            // The monitor sees the whole server, including waits from other fixture databases.
+            long victimId = Spid(victim);
+            var fired = await WaitAlert(e => e.Notify.Any(a => a.SessionId == victimId));
+            var alert = Assert.Single(fired.Notify, a => a.SessionId == victimId);
             Assert.Equal((AlertRuleKind.BlockedSession, AlertState.Firing), (alert.Kind, alert.State));
             Assert.Equal(Spid(victim), alert.SessionId);
             Assert.Contains($"by session {Spid(holder)}", alert.Message);
@@ -55,8 +57,8 @@ public class MonitorHealthTests
             await ExecAsync(holder, "ROLLBACK");
             await done.WaitAsync(TimeSpan.FromSeconds(15));
             var resolved = await WaitAlert(e => e.Alerts.Alerts.Any(a => a.Id == alert.Id && a.State == AlertState.Resolved));
-            Assert.Empty(resolved.Notify);
-            Assert.Single(Host.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify)); // one notification for the episode
+            Assert.DoesNotContain(resolved.Notify, a => a.SessionId == victimId);
+            Assert.Single(Host.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify), a => a.SessionId == victimId); // one notification for the episode
         }
 
         [IntegrationFact]
@@ -122,10 +124,11 @@ public class MonitorHealthTests
             await ExecAsync(admin, "USE MonitorSmallLog; CREATE TABLE dbo.fill(b char(7000) NOT NULL);");
             try
             {
-                var m = await StartAsync(MonitorPane.Health);
-                await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 60 }] });
                 var filler = await OpenForeignAsync("he2-filler");
                 await ExecAsync(filler, "USE MonitorSmallLog; BEGIN TRAN; DECLARE @i int = 0; WHILE @i < 900 BEGIN INSERT dbo.fill VALUES ('x'); SET @i += 1; END; CHECKPOINT;"); // the checkpoint refreshes why the log cannot be reused
+                // Start sampling after CHECKPOINT so a mid-fill snapshot cannot precede the reuse reason.
+                var m = await StartAsync(MonitorPane.Health);
+                await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 60 }] });
                 var cards = await HealthAsync(m.MonitorId, h => h.Any(c => c.Subject == "MonitorSmallLog" && c.Value > 60));
                 var log = One(cards, HealthKind.LogSpace, "MonitorSmallLog");
                 Assert.Contains("cannot grow", log.Note);

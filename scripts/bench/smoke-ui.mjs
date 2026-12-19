@@ -172,6 +172,9 @@ function cockroachNow(sql) {
   return (r.stdout ?? "").trim().split("\n").slice(1).join("\n").trim();
 }
 const background = [];
+// ROLLBACK IMMEDIATE breaks pooled connections. A driver reconnect with an unknown
+// session id correctly prevents the monitor from killing even a foreign blocker.
+const databasesToDrop = [];
 let browser;
 try {
   await sleep(3000);
@@ -1735,6 +1738,7 @@ try {
   // height, Chrome left it out of the line's width, and the pin covered the end of the database.
   {
     const longDb = "Querithm_Smoke_PeopleDeskMatador_Reporting";
+    databasesToDrop.push(longDb);
     sqlNow(`IF DB_ID(N'${longDb}') IS NULL CREATE DATABASE [${longDb}];`, "master");
     let opened;
     try {
@@ -1742,8 +1746,7 @@ try {
         { title: "sprEmployeeLeaveBalancePinned.sql", database: db, pinned: true },
         { title: "sprPyrSalaryGenerateModified.sql", database: db, dirty: true },
       ]), longDb);
-      // The database is dropped right after this step (ROLLBACK IMMEDIATE): wait until no schema load of these tabs is
-      // still running, or the drop cuts it off and its console error fails the run. A tab whose load has not started
+      // Wait for active schema loads before closing these tabs. A tab whose load has not started
       // after the first 1.5 s counts as settled (opened inactive, it may never load).
       {
         const start = Date.now();
@@ -1777,9 +1780,6 @@ try {
       await shot("03c-tab-strip-pins");
     } finally {
       if (opened) await page.evaluate((o) => window.__bench.closeStripTabs(o), opened).catch((e) => errors.push(`tab strip, one line: closing the test tabs failed: ${e.message}`));
-      // A pooled connection of the app can still sit in the database: end it, then check the drop really happened.
-      sqlNow(`IF DB_ID(N'${longDb}') IS NOT NULL BEGIN ALTER DATABASE [${longDb}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${longDb}]; END;`, "master");
-      if (sqlNow(`SELECT COUNT(*) FROM sys.databases WHERE name = N'${longDb}'`, "master") !== "0") errors.push(`tab strip, one line: the test database ${longDb} was not dropped`);
     }
   }
   console.log("[step] Schema compare");
@@ -1962,6 +1962,7 @@ try {
   {
     console.log("[step] Completion: a list opened while the schema loads gets the tables");
     const db = "Querithm_Smoke_SchemaLoading";
+    databasesToDrop.push(db);
     sqlNow(`IF DB_ID(N'${db}') IS NULL CREATE DATABASE [${db}];`, "master");
     sqlNow("IF OBJECT_ID(N'dbo.smoke_late_rows') IS NULL CREATE TABLE dbo.smoke_late_rows (id int PRIMARY KEY, note nvarchar(40));", db);
     const listRows = () => page.evaluate(() => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")].map((r) => r.getAttribute("aria-label") ?? ""));
@@ -1993,7 +1994,6 @@ try {
       try { hold.kill(); } catch { /* ended */ }
       await ended(hold, 10_000);
       if (opened) await page.evaluate((o) => window.__bench.closeStripTabs(o), opened).catch((e) => errors.push(`schema loading: closing the test tab failed: ${e.message}`));
-      sqlNow(`IF DB_ID(N'${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}]; END;`, "master");
     }
   }
   // Estimated plan. The editor is clicked first: the step above closed its tab, which leaves the focus nowhere.
@@ -2883,6 +2883,10 @@ try {
   await browser?.close();
   preview.kill();
   bridge.kill();
+  for (const db of databasesToDrop) {
+    sqlNow(`IF DB_ID(N'${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}]; END;`, "master");
+    if (sqlNow(`SELECT COUNT(*) FROM sys.databases WHERE name = N'${db}'`, "master") !== "0") errors.push(`test database ${db} was not dropped`);
+  }
 }
 console.log(`screenshots in ${out}`);
 writeFileSync(path.join(out, "layout-issues.json"), JSON.stringify([...layoutIssues.values()], null, 2));

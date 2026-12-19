@@ -1278,16 +1278,16 @@ public class CancelRecoveryTests
         Assert.Contains("either committed it or the server rolled it back", ex.Message);
     }
 
-    static Task<object?> SlowRead(Rig rig, Session s, int deadlineMs = 200)
+    static Task<object?> SlowRead(Rig rig, Session s, int deadlineMs = 200, CancellationToken? stop = null)
     {
         var objects = new Querithm.Core.Metadata.ObjectService(rig.Sessions, null!);
-        var deadline = new CancellationTokenSource(deadlineMs);
+        var deadline = stop ?? new CancellationTokenSource(deadlineMs).Token;
         return objects.OnConnectionAsync(s.Id, null, async (c, dct) =>
         {
             await using var cmd = c.CreateCommand();
             cmd.CommandText = "SLOW READ";
             return await cmd.ExecuteScalarAsync(dct);
-        }, deadline.Token);
+        }, deadline);
     }
 
     /// <summary>
@@ -1302,7 +1302,8 @@ public class CancelRecoveryTests
         await using var rig = new Rig();
         rig.Provider.Traits = rig.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
         var stopStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        rig.Provider.OnCancel = _ => { stopStarted.TrySetResult(); Thread.Sleep(400); };
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnCancel = _ => stopStarted.TrySetResult();
         var s = rig.Open();
         await rig.Sessions.TxAsync(s.Id, "begin", default);
         var ran = 0;
@@ -1310,20 +1311,29 @@ public class CancelRecoveryTests
         {
             if (cmd.CommandText == "UPDATE t SET v = 1") Interlocked.Increment(ref ran);
             if (cmd.CommandText != "SLOW READ") return FakeResult.None;
-            await stopStarted.Task;
+            reading.TrySetResult();
+            await stopStarted.Task.WaitAsync(Wait);
             cmd.Fake.Break(); // the driver closed it: the KILL did not land
             throw new InvalidOperationException("Connection was closed");
         };
-        var read = SlowRead(rig, s);
-        await stopStarted.Task.WaitAsync(Wait);
+        // Queue the request while the read owns the transaction, before cancellation can lose it.
+        using var stop = new CancellationTokenSource(Wait);
+        var read = SlowRead(rig, s, stop: stop.Token);
+        await reading.Task.WaitAsync(Wait);
         if (next == "run")
         {
-            var done = await rig.Done(rig.Run(s, "UPDATE t SET v = 1"));
+            var id = rig.Run(s, "UPDATE t SET v = 1");
+            stop.Cancel();
+            var done = await rig.Done(id);
             Assert.Equal(ExecState.Failed, done.State);
             Assert.Contains("nothing was run", done.Error!.Message);
         }
         else
-            Assert.Contains("nothing was committed", (await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(s.Id, "commit", default))).Message);
+        {
+            var commit = rig.Sessions.TxAsync(s.Id, "commit", default);
+            stop.Cancel();
+            Assert.Contains("nothing was committed", (await Assert.ThrowsAsync<QuerithmException>(() => commit)).Message);
+        }
         Assert.Contains("transaction", (await Assert.ThrowsAsync<QuerithmException>(() => read)).Message);
         Assert.Equal((0, TxState.None), (ran, s.TxState));
         // Asked for again, it runs.
