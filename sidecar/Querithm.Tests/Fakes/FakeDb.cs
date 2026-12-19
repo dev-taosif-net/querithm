@@ -91,7 +91,10 @@ public sealed class FakeDbConnection : DbConnection
     public string DatabaseName { get; set; } = "db";
     public override string DataSource => "fake";
     public override string ServerVersion => "1.0";
-    public override ConnectionState State => _state;
+    public bool ClosingBetweenStates { get; set; }
+    public override ConnectionState State => ClosingBetweenStates
+        ? throw new InvalidOperationException("Connection open, connector closed")
+        : _state;
     public override void ChangeDatabase(string databaseName) => DatabaseName = databaseName;
     public override void Close() => _state = ConnectionState.Closed;
     public override void Open() => _state = ConnectionState.Open;

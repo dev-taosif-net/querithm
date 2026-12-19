@@ -170,5 +170,14 @@ public sealed class ConnectionRegistry
         }
     }
 
-    static bool IsGone(DbConnection c) => c.State is ConnectionState.Closed or ConnectionState.Broken;
+    static bool IsGone(DbConnection c)
+    {
+        try { return c.State is ConnectionState.Closed or ConnectionState.Broken; }
+        catch (InvalidOperationException)
+        {
+            // Npgsql can close its connector just before publishing Closed. Keep the kill
+            // guard in place until a later read confirms the connection is gone.
+            return false;
+        }
+    }
 }

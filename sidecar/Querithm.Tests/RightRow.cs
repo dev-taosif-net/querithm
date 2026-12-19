@@ -76,11 +76,16 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
     }
 
     /// <summary>Reads the tables before a statement gives their names to something else.</summary>
-    void ReadTables()
+    void ReadTables(string engine)
     {
         foreach (var t in snapshot.Objects)
+        {
+            // Oracle shares the app schema with unrelated fixtures (including NUMBERs outside decimal range).
+            // Only these tables back the generator's Oracle sources, including nv and emp_syn.
+            if (engine == "oracle" && t.Name is not ("EMP" or "DEPT" or "KW")) continue;
             if (t is { Kind: ObjectKind.Table, Columns: { } columns } && columns.Where(c => c.Pk).ToList() is [var key])
                 Truth(new ResultEditInfo { Editable = true, ObjectId = t.Id, Schema = t.Schema, Table = t.Name, KeyColumns = [key.Name] });
+        }
     }
 
     /// <summary>The result's column names as the driver gives them, or the error.</summary>
@@ -221,7 +226,7 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
     public void CheckRandom(string engine, int seed, int count, int editable, Action<string>? log = null)
     {
         var generator = new RandomSelect(new Random(seed), engine, snapshot.Database);
-        ReadTables();
+        ReadTables(engine);
         var (ran, edited) = (0, 0);
         var wrong = new List<string>();
         var refusals = new Dictionary<string, int>();

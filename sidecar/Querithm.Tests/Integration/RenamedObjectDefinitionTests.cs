@@ -31,6 +31,7 @@ public sealed class RenamedObjectDefinitionTests
     public async Task Sql_server_reads_the_procedure_that_has_the_name_now()
     {
         await using var h = new TestHost();
+        await h.EnsureDatabaseAsync(Engine.Mssql, "querithm_edit");
         var (p, sid) = await h.OpenMssqlAsync("querithm_edit");
         await Ok(h, sid, "DROP PROCEDURE IF EXISTS dbo.q_ren, dbo.q_ren_old;\nGO\nCREATE PROCEDURE dbo.q_ren AS SELECT 'first' AS v;\nGO");
         try

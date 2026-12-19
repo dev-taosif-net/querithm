@@ -483,6 +483,19 @@ public class MonitorServiceTests
     });
 
     [Fact]
+    public void Unidentified_connection_blocks_kills_until_the_driver_reports_closed()
+    {
+        var registry = new ConnectionRegistry();
+        using var connection = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None));
+        registry.RegisterUnidentified(connection, ConnectionRegistry.Kinds.Pool, "token", "identity refused");
+        connection.ClosingBetweenStates = true;
+        Assert.Equal("identity refused", registry.UnidentifiedReason());
+        connection.Close();
+        connection.ClosingBetweenStates = false;
+        Assert.Null(registry.UnidentifiedReason());
+    }
+
+    [Fact]
     public Task O17_O19_a_driver_reopen_records_the_new_identity_and_the_registry_stays_bounded() => Sim(async () =>
     {
         await using var rig = new Rig();

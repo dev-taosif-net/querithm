@@ -1409,6 +1409,10 @@ try {
     await page.waitForFunction(() => ![...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].some((x) => x.getAttribute("aria-label")?.startsWith("Group Smoke Group")), { timeout: 10_000 })
       .catch(() => errors.push("groups: deleting the group left its row in the Explorer"));
   }
+  // Exercise Kill before compare/import and the temporary databases can leave
+  // reconnected sessions in the pool. The monitor ends by disconnecting the profile.
+  await checkSqlServerMonitor();
+  await page.evaluate((id, pw) => window.__bench.useProd(id, pw), fx.profileId, MSSQL_PW);
   // Type a query and run it with F5.
   await page.click(".monaco-editor .view-lines");
   await page.keyboard.type("SELECT TOP 200 o.OrderId, o.CustomerId, o.OrderDate, o.TotalAmount, o.Status FROM dbo.Orders o;\nSELECT name, object_id, type_desc FROM sys.objects WHERE is_ms_shipped = 0 ORDER BY name;");
@@ -2081,7 +2085,7 @@ try {
   }
   // ---- Activity monitor (Phase B): open → identify the blocker → why → kill it safely → resulting state;
   // own tab → Go to tab → banner → Rollback; deadlock graph; pause / resume; tab close; disconnect.
-  {
+  async function checkSqlServerMonitor() {
     const waitText = (t, timeout = 20_000) => page.waitForFunction((x) => document.body.innerText.includes(x), { timeout }, t);
     // Dockview activates a tab on pointer events: a real click, not a synthetic DOM event.
     const activateTab = async (text) => {
@@ -2126,7 +2130,10 @@ try {
     await page.click('[data-testid="kill-confirm"]');
     await page.click('[data-testid="kill-rollback"]');
     await page.click('[data-testid="kill-submit"]');
-    await waitText("was terminated", 20_000).catch(async () => errors.push(`kill did not succeed: ${await openDialogText()}`));
+    await waitText("was terminated", 20_000).catch(async () => {
+      // The modal would intercept the next transaction and hide the first failure.
+      throw new Error(`kill did not succeed: ${await openDialogText()}`);
+    });
     await page.waitForFunction(() => document.body.innerText.includes("No blocking right now"), { timeout: 60_000 }).catch(() => errors.push("blocking did not clear after the kill"));
     await shot("17-monitor-after-kill");
     // Own tab: an open transaction in a query tab blocks a foreign session → badge, Go to tab, banner, Rollback.
@@ -2153,14 +2160,15 @@ try {
     await page.evaluate(() => {
       window.__deadlockToasts = 0;
       const shown = new Map();
-      new MutationObserver(() => {
+      window.__deadlockObserver = new MutationObserver(() => {
         for (const t of document.querySelectorAll("[data-q-toast]")) {
           if (!t.textContent?.includes("Deadlock in")) continue;
           const times = Number(/×(\d+)/.exec(t.textContent)?.[1] ?? 1);
           shown.set(t, Math.max(shown.get(t) ?? 0, times));
         }
         window.__deadlockToasts = [...shown.values()].reduce((a, b) => a + b, 0);
-      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+      });
+      window.__deadlockObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
     });
     background.push(sqlBg("BEGIN TRAN; UPDATE dbo.smoke_mon SET v = v WHERE id = 1; WAITFOR DELAY '00:00:02'; UPDATE dbo.smoke_mon SET v = v WHERE id = 2; COMMIT;"));
     await sleep(500);
@@ -2173,7 +2181,11 @@ try {
     // The deadlock poll runs every 30 s: the toast comes with the first poll after it, and the next poll does not repeat it.
     await page.waitForFunction(() => window.__deadlockToasts >= 1, { timeout: 45_000 }).catch(() => errors.push("no toast for the new deadlock"));
     await sleep(35_000);
-    const toasts = await page.evaluate(() => window.__deadlockToasts);
+    const toasts = await page.evaluate(() => {
+      window.__deadlockObserver.disconnect();
+      delete window.__deadlockObserver;
+      return window.__deadlockToasts;
+    });
     if (toasts !== 1) errors.push(`deadlock toast shown ${toasts} times (expected once)`);
     // Pause / resume.
     await page.evaluate(() => [...document.querySelectorAll('[role="tab"]')].find((b) => b.textContent === "Sessions")?.click());
