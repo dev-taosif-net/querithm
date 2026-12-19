@@ -128,6 +128,27 @@ public class MonitorIntegrationTests
             return (holder, victim, done);
         }
 
+        protected async Task WhileRunningAsync(DbConnection c, string sql, Func<Task> inspect)
+        {
+            await using var scan = c.CreateCommand();
+            scan.CommandText = sql;
+            scan.CommandTimeout = 60;
+            using var stop = new CancellationTokenSource();
+            var running = Busy[c] = scan.ExecuteNonQueryAsync(stop.Token);
+            try
+            {
+                await inspect();
+            }
+            finally
+            {
+                // A failed assertion must not leave a four-worker scan running into the next test.
+                stop.Cancel();
+                try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (OperationCanceledException) when (running.IsCanceled) { }
+                catch (DbException ex) when (Ms && new Querithm.Providers.SqlServer.SqlServerProvider().IsCancelError(ex)) { /* TDS Attention */ }
+            }
+        }
+
         protected async Task<MonitorSnapshot> WaitSnapshot(string monitorId, Func<MonitorSnapshot, bool> until, int timeoutMs = 20_000)
         {
             var deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
@@ -448,33 +469,29 @@ public class MonitorIntegrationTests
         [IntegrationFact]
         public async Task RD1_request_detail_returns_the_text_and_a_plan_or_the_reason_there_is_none()
         {
-            var m = await StartAsync(MonitorPane.Sessions);
-            await using var c = await OpenForeignAsync("it-long");
+            var c = await OpenForeignAsync("it-long");
             if (Ms) await ExecAsync(c, EnsureNumbersSql);
-            var running = Busy[c] = Task.Run(async () =>
+            // No snapshot may match the setup batch: it is gone by the time detail asks for its plan.
+            var m = await StartAsync(MonitorPane.Sessions);
+            await WhileRunningAsync(c, Ms ? LongParallelSql : "SELECT pg_sleep(8), count(*) FROM monitor_it", async () =>
             {
-                // Runs until killed whatever the shared test table holds (other tests change it).
-                try { await ExecAsync(c, Ms ? LongParallelSql : "SELECT pg_sleep(8), count(*) FROM monitor_it"); }
-                catch { /* cancelled */ }
+                var id = Spid(c);
+                bool Mine(ActivityRow r) => r.Key.Id == id && r.Program == "it-long" && r.ElapsedMs != null;
+                var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(Mine) == true);
+                var key = s.Sessions!.Single(Mine).Key;
+                var d = await Host.Rpc.MonitorRequestDetail(new MonitorSessionParams { MonitorId = m.MonitorId, Key = key });
+                Assert.False(string.IsNullOrEmpty(d.Text));
+                if (Ms)
+                {
+                    Assert.True(d.Plan != null, $"no plan: {d.PlanReason}");
+                    Assert.True(d.PlanSource is "live" or "cached");
+                }
+                else
+                {
+                    Assert.Null(d.Plan);
+                    Assert.Contains("EXPLAIN", d.PlanReason);
+                }
             });
-            var id = Spid(c);
-            bool Mine(ActivityRow r) => r.Key.Id == id && r.Program == "it-long" && r.ElapsedMs != null;
-            var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(Mine) == true);
-            var key = s.Sessions!.Single(Mine).Key;
-            var d = await Host.Rpc.MonitorRequestDetail(new MonitorSessionParams { MonitorId = m.MonitorId, Key = key });
-            Assert.False(string.IsNullOrEmpty(d.Text));
-            if (Ms)
-            {
-                Assert.True(d.Plan != null, $"no plan: {d.PlanReason}");
-                Assert.True(d.PlanSource is "live" or "cached");
-            }
-            else
-            {
-                Assert.Null(d.Plan);
-                Assert.Contains("EXPLAIN", d.PlanReason);
-            }
-            try { await ExecAsync(await OpenForeignAsync("it-admin2"), Ms ? $"KILL {id}" : $"SELECT pg_cancel_backend({id})"); } catch { }
-            await running.WaitAsync(TimeSpan.FromSeconds(20));
         }
     }
 

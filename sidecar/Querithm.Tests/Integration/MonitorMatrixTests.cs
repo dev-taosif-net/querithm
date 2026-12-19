@@ -286,17 +286,12 @@ public class MonitorMatrixTests
         [IntegrationFact]
         public async Task S7_B5_a_parallel_query_is_one_row_with_its_longest_task_wait_and_never_blocks_itself()
         {
-            var m = await StartAsync(MonitorPane.Sessions);
             var c = await OpenForeignAsync("s7-parallel");
             await ExecAsync(c, MonitorIntegrationTests.EnsureNumbersSql);
+            var m = await StartAsync(MonitorPane.Sessions);
             var id = Spid(c);
             await using var admin = await OpenForeignAsync("s7-admin");
-            await using var scan = c.CreateCommand();
-            scan.CommandText = MonitorIntegrationTests.LongParallelSql;
-            scan.CommandTimeout = 60;
-            using var stop = new CancellationTokenSource();
-            var running = Busy[c] = scan.ExecuteNonQueryAsync(stop.Token);
-            try
+            await WhileRunningAsync(c, MonitorIntegrationTests.LongParallelSql, async () =>
             {
                 var tasks = 0;
                 for (var i = 0; i < 50 && tasks < 2; i++)
@@ -313,15 +308,7 @@ public class MonitorMatrixTests
                 Assert.DoesNotContain(id, row.BlockedBy); // B5: exchange waits name the session itself; never an edge
                 Assert.DoesNotContain(id, s.Blocking?.HeadBlockers ?? []);
                 Assert.True(row.Dop is null or >= 2, $"dop {row.Dop}");
-            }
-            finally
-            {
-                // A failed assertion must not leave a four-worker scan running into the next test.
-                stop.Cancel();
-                try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
-                catch (OperationCanceledException) when (running.IsCanceled) { }
-                catch (DbException ex) when (new Querithm.Providers.SqlServer.SqlServerProvider().IsCancelError(ex)) { /* TDS Attention */ }
-            }
+            });
         }
 
         [IntegrationFact]
