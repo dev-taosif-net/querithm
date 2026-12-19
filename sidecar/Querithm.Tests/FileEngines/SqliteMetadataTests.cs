@@ -245,17 +245,28 @@ public sealed class SqliteMetadataTests(Xunit.Abstractions.ITestOutputHelper out
     static string Wide(int tables) => "BEGIN;\n" + string.Join("\n", Enumerable.Range(0, tables).Select(i =>
         $"CREATE TABLE t{i} ({string.Join(", ", Enumerable.Range(0, 20).Select(k => $"c{k} INTEGER"))}); CREATE INDEX ix{i} ON t{i} (c1);")) + "\nCOMMIT;";
 
-    static double Ms(Func<Task> work)
+    // Warm both paths and alternate their order so one side of a ratio never gets
+    // all its samples in a single scheduling or garbage collection pause.
+    static async Task<(double Small, double Large)> BestTimesAsync(Func<Task> small, Func<Task> large)
     {
-        work().GetAwaiter().GetResult(); // warm
-        var best = double.MaxValue;
-        for (var i = 0; i < 5; i++)
+        static async Task<double> Measure(Func<Task> work)
         {
             var sw = Stopwatch.StartNew();
-            work().GetAwaiter().GetResult();
-            best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
+            await work();
+            return sw.Elapsed.TotalMilliseconds;
         }
-        return best;
+
+        await small();
+        await large();
+        var bestSmall = double.MaxValue;
+        var bestLarge = double.MaxValue;
+        for (var i = 0; i < 5; i++)
+        {
+            if (i % 2 == 0) bestSmall = Math.Min(bestSmall, await Measure(small));
+            bestLarge = Math.Min(bestLarge, await Measure(large));
+            if (i % 2 != 0) bestSmall = Math.Min(bestSmall, await Measure(small));
+        }
+        return (bestSmall, bestLarge);
     }
 
     [Fact]
@@ -265,8 +276,9 @@ public sealed class SqliteMetadataTests(Xunit.Abstractions.ITestOutputHelper out
         var stamps = await Meta.GetStampsAsync(c, CancellationToken.None);
         var all = stamps.Select(s => s.Id).ToList();
         var one = new List<long> { Id(stamps, "t1234") };
-        var allMs = Ms(() => Meta.GetDetailsAsync(c, all, CancellationToken.None));
-        var oneMs = Ms(() => Meta.GetDetailsAsync(c, one, CancellationToken.None));
+        var (oneMs, allMs) = await BestTimesAsync(
+            () => Meta.GetDetailsAsync(c, one, CancellationToken.None),
+            () => Meta.GetDetailsAsync(c, all, CancellationToken.None));
         output.WriteLine($"details: one table {oneMs:F1} ms, all 2,000 {allMs:F1} ms");
         Assert.True(oneMs * 10 < allMs, $"one table {oneMs:F1} ms, all 2,000 {allMs:F1} ms");
         var bundle = await Meta.GetDetailsAsync(c, one, CancellationToken.None);
@@ -279,8 +291,9 @@ public sealed class SqliteMetadataTests(Xunit.Abstractions.ITestOutputHelper out
     {
         await using var small = await Open(Wide(500));
         await using var big = await Open(Wide(4000));
-        var smallMs = Ms(() => Meta.GetStampsAsync(small, CancellationToken.None));
-        var bigMs = Ms(() => Meta.GetStampsAsync(big, CancellationToken.None));
+        var (smallMs, bigMs) = await BestTimesAsync(
+            () => Meta.GetStampsAsync(small, CancellationToken.None),
+            () => Meta.GetStampsAsync(big, CancellationToken.None));
         output.WriteLine($"stamps: 500 tables {smallMs:F1} ms, 4,000 tables {bigMs:F1} ms");
         // 8× the tables: linear work is about 8×, the earlier scan of every entry per table about 64×.
         Assert.True(bigMs < smallMs * 30, $"500 tables {smallMs:F1} ms, 4,000 tables {bigMs:F1} ms");

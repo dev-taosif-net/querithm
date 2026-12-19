@@ -16,6 +16,7 @@ namespace Querithm.Tests;
 /// never acknowledges the driver's cancel, a run queued or still connecting, a grid / import write. Each case failed
 /// (hung) before its fix: the tab spun forever, Cancel did nothing and the session stayed locked.
 /// </summary>
+[Collection("timing")] // Cooperative cancellation must finish before the 300 ms escalation timer.
 public class CancelRecoveryTests
 {
     static readonly TimeSpan Wait = TestTime.Of(TimeSpan.FromSeconds(10));
