@@ -5,6 +5,7 @@ using Querithm.Intelligence.TSql;
 namespace Querithm.Tests;
 
 /// <summary>Bench metric 6 (§14): diagnostics on a 12k-line procedure, via statement chunks parsed in parallel.</summary>
+[Collection("lang-caches")] // Concurrent scans can evict the PostgreSQL document during the warm allocation check.
 public class LargeDocumentTests
 {
     public static string BigProc(int lines = 12_000)
@@ -115,8 +116,7 @@ public class LargeDocumentTests
         var p95 = warm.Order().ElementAt((int)Math.Ceiling(warm.Count * 0.95) - 1);
         // A request on an unchanged document does not read it again (it costs 2 % of that), and one after an edit reads it
         // once, not for each thing it looks up. The 150 ms gate (metric 27) is the bench's, through lang.complete.
-        // Some may all the same: the documents kept are shared, and a test beside this one that opens its 65th empties them all (4 times on a
-        // busy machine). Not the 13 of any one of the three places.
+        // Keep the reread limit below the 13 samples of any one completion site.
         var again = warmWork.Count(w => w >= whole / 10);
         Assert.True(again <= 9, $"{whole:N0} bytes to read the document; {again} of {warmWork.Count} later requests read it again, the dearest {warmWork.Max():N0}");
         Assert.True(coldWork.Max() < whole * 3 / 2, $"{whole:N0} bytes to read the document, {coldWork.Max():N0} after an edit");

@@ -2880,9 +2880,9 @@ try {
   errors.push(`smoke failed: ${e.stack ?? e}`);
 } finally {
   for (const b of background) try { b.kill(); } catch { /* ended */ }
-  await browser?.close();
-  preview.kill();
-  bridge.kill();
+  try { await browser?.close(); } catch (e) { errors.push(`closing browser: ${e.message}`); }
+  try { preview.kill(); } catch (e) { errors.push(`stopping preview: ${e.message}`); }
+  try { bridge.kill(); } catch (e) { errors.push(`stopping bridge: ${e.message}`); }
   for (const db of databasesToDrop) {
     sqlNow(`IF DB_ID(N'${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}]; END;`, "master");
     if (sqlNow(`SELECT COUNT(*) FROM sys.databases WHERE name = N'${db}'`, "master") !== "0") errors.push(`test database ${db} was not dropped`);
