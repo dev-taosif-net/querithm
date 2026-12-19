@@ -291,6 +291,7 @@ public class MonitorHealthTests
             var db = await QueryStoreDatabasesAsync(admin);
             await ExecAsync(admin, $"USE {db};");
             await ExecAsync(admin, "SELECT COUNT(*) AS marker_azure FROM sys.objects WHERE type = 'U';");
+            await ExecAsync(admin, "EXEC sp_query_store_flush_db;");
             var store = new SqlServerQueryStore(new SqlServerProvider().Plans!, new SqlServerProvider().DataEdit!, azure: true, (_, _, _) => throw new InvalidOperationException("no cross-database names"));
             var list = await store.DatabasesAsync(admin, null, 50, 8_000, CancellationToken.None);
             Assert.Equal(OddName, Assert.Single(list.Databases).Name);

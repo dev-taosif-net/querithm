@@ -21,3 +21,7 @@ declare module "monaco-editor/esm/vs/editor/standalone/browser/standaloneService
 declare module "monaco-editor/esm/vs/platform/hover/browser/hover.js" {
   export const WorkbenchHoverDelegate: unknown;
 }
+
+declare module "monaco-editor/esm/vs/editor/contrib/stickyScroll/browser/stickyScrollController.js" {
+  export const StickyScrollController: { prototype: { _updateState(): Promise<void> } };
+}

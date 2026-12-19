@@ -3,6 +3,10 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## CI dependency review (2026-12-20)
+
+- **2026-12-20 · Frontend dependencies · moderate semver advisory.** The existing Babel dependency chain through Glide and Linaria resolves to `semver@6.3.1` ([lockfile](../pnpm-lock.yaml#L1842), [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)). It falls below the CI high-severity gate and is outside the Monaco fix. Update the transitive 6.x dependency to at least 6.3.2 and verify with `pnpm audit --prod`, `pnpm build:web` and `pnpm test`.
+
 ## Left by the open-items work (2026-12-15)
 
 Found while the entries above were worked through (agents' reports, six review rounds, the UI smoke), and not fixed.

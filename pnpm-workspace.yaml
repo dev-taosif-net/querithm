@@ -10,3 +10,5 @@ allowBuilds:
 # compile time of long wildcard patterns (a high advisory against 11.0.0–11.0.6).
 overrides:
   minimatch: ^11.0.7
+patchedDependencies:
+  monaco-editor@0.52.2: patches/monaco-editor@0.52.2.patch
