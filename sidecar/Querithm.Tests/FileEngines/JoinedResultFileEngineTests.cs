@@ -24,14 +24,16 @@ public sealed class JoinedResultFileEngineTests
         CREATE VIEW next_names AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1;
         """;
 
-    sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, Func<string, ResultEditInfo> edit,
+    sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, CapturingNotifier notifier,
         Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, string sid, string path) : IAsyncDisposable
     {
-        public async Task<(string Id, ResultEditInfo Edit)> Run(string sql)
+        public async Task<(string Id, ResultEditInfo Edit)> Run(string sql, bool waitForEdit = false)
         {
             var (done, id) = await run(sql);
             Assert.Null(done.Error);
-            return (id, edit(id));
+            var edit = notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == id).Edit!;
+            if (waitForEdit && edit.Rechecking) edit = await notifier.WaitEdit(id);
+            return (id, edit);
         }
 
         public async Task Do(string sql) => Assert.Null((await run(sql)).Done.Error);
@@ -67,7 +69,7 @@ public sealed class JoinedResultFileEngineTests
             await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "main", SessionId = sid, Full = true });
             await h.Services.Metadata.WaitAsync(p.Id, "main", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
             return new Tab(h, async sql => { var r = await h.RunAsync(sid, sql); return (r.Item1, r.Item3); },
-                id => h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == id).Edit!, x => h.Rpc.DataApplyPatch(x),
+                h.Notifier, x => h.Rpc.DataApplyPatch(x),
                 sql =>
                 {
                     using var c = new SqliteConnection($"Data Source={path};Mode=ReadOnly;Pooling=False");
@@ -85,7 +87,7 @@ public sealed class JoinedResultFileEngineTests
             await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "staff", SessionId = sid, Full = true });
             await h.Services.Metadata.WaitAsync(p.Id, "staff", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
             return new Tab(h, async sql => { var r = await h.RunAsync(sid, sql); return (r.Item1, r.Item3); },
-                id => h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == id).Edit!, x => h.Rpc.DataApplyPatch(x),
+                h.Notifier, x => h.Rpc.DataApplyPatch(x),
                 sql =>
                 {
                     using var c = new DuckDBConnection($"Data Source={path}");
@@ -189,7 +191,9 @@ public sealed class JoinedResultFileEngineTests
         await using var tab = await Open("sqlite");
         // Regression: temp.emp's rows traced to main.emp by the name alone.
         await tab.Do("CREATE TEMP TABLE emp (id INTEGER PRIMARY KEY, name TEXT NOT NULL, mgr INTEGER); INSERT INTO temp.emp VALUES (1, 'shadow', 2)");
-        var (id, edit) = await tab.Run("SELECT id, name FROM emp");
+        // The first verdict may still be checking. Apply uses the final one after temp.emp is discovered.
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp", waitForEdit: true);
+        Assert.False(edit.Rechecking);
         if (edit.Editable) Assert.Equal("temp", edit.Schema); // the tab's own metadata may list it: then Apply writes temp.emp
         else await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "shadow", "x"));
         var (own, main) = await tab.Run("SELECT id, name FROM main.emp WHERE id = 1");

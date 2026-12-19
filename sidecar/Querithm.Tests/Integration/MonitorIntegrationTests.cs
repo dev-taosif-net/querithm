@@ -394,9 +394,11 @@ public class MonitorIntegrationTests
             await WaitSnapshot(m.MonitorId, x => x.Status.Any(st => st.Pane == MonitorPane.TopQueries && st.State == PaneState.Ok) || x.TopQueries != null, 20_000);
             // SQL Server auto-parameterises a plain SELECT and caches it under the normalised text (comment stripped); a
             // batch with a variable is cached as written.
+            // PostgreSQL ranks by duration across the server. Give even one execution enough
+            // duration to make the list beside other suites, including when a sample splits the seven.
             for (var i = 0; i < 7; i++)
                 // The statement text ends at its last token (a trailing comment is not part of it): the tag is an alias.
-                await ScalarAsync(c, Ms ? $"DECLARE @x int = -{i + 1}; SELECT COUNT(*) AS {tag} FROM {Table} WHERE v >= @x" : $"SELECT COUNT(*) FROM {tag} WHERE v >= -{i + 1}");
+                await ScalarAsync(c, Ms ? $"DECLARE @x int = -{i + 1}; SELECT COUNT(*) AS {tag} FROM {Table} WHERE v >= @x" : $"SELECT COUNT(*), pg_sleep(0.05) FROM {tag} WHERE v >= -{i + 1}");
             // T11: each refresh carries its own deltas once, so their sum over the run is N; one more refresh adds nothing.
             List<TopQueryRow> Rows() => Host.Notifier.Of<MonitorSnapshot>().Where(x => x.MonitorId == m.MonitorId && x.TopQueries != null)
                 .SelectMany(x => x.TopQueries!.Where(q => q.TextId != null && IsTheQuery(TextOf(m.MonitorId, x, q.TextId) ?? ""))).ToList();

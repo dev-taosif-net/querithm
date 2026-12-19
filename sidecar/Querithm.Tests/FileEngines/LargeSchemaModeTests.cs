@@ -165,8 +165,14 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
             }
         }
         services.Metadata.SentDetails = 3;
+        // query.done precedes the DDL callback. Let it schedule the automatic read first.
+        var scheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        services.Executions.DdlExecuted += (_, _, _) => scheduled.TrySetResult();
         await Run("CREATE TEMP TABLE scratch (x INTEGER)");
+        await scheduled.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(20)));
         await rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = database, SessionId = sid, Full = true });
+        // CREATE and the explicit refresh can queue two reads. Compare the two projections after both finish.
+        await services.Metadata.WaitAsync(p.Id, database, sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(20)));
         var snap = await Ready(s => s.Objects.Any(o => o.Name == "scratch") && s.Objects.Any(o => o.Name == "orders"));
         Assert.True(snap.NamesOnly);
         var orders = snap.Objects.Single(o => o.Name == "orders");
