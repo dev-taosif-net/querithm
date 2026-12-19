@@ -2374,7 +2374,21 @@ try {
         if (!d.write) errors.push("prod grid edit: the review has no Write to PROD button");
       }
       await shot("08b-prod-grid-review");
-      await page.evaluate(() => [...document.querySelectorAll("[data-q-modal-box] button")].find((b) => b.textContent?.trim() === "Write to PROD")?.click());
+      // The server can commit before React removes the review. Wait only for that
+      // element, so a second confirmation still fails the dialog and read-back checks.
+      const review = await page.$("[data-q-modal-box]");
+      if (!review) throw new Error("the production review disappeared before confirmation");
+      try {
+        await review.evaluate((box) => {
+          const write = [...box.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Write to PROD");
+          if (!write) throw new Error("no Write to PROD button in the review");
+          write.click();
+        });
+        await page.waitForFunction((box) => !box.isConnected, { timeout: 10_000 }, review)
+          .catch(() => { throw new Error("the original review stayed open after Write to PROD"); });
+      } finally {
+        await review.dispose();
+      }
       let stored = "";
       for (let i = 0; i < 50 && (stored = sqlNow(`SELECT FullName FROM dbo.Customers WHERE CustomerId = ${Number(firstId)}`)) !== value; i++) {
         if ((await modals()).length) break; // a second question: reported below
