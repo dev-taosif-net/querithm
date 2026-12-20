@@ -683,6 +683,11 @@ const startingRuns = new Set<string>();
 const sendingRuns = new Map<string, number>();
 /** The tab has a run on its way to the sidecar: its session is not moved to another database or server under it. */
 const runStarting = (tabId: string) => startingRuns.has(tabId) || sendingRuns.has(tabId);
+/**
+ * The tab's run is between F5 (or Run) and the execution the sidecar accepted, its confirmations included: Run's mark
+ * is not shown over it then (src/app/TopBar.tsx; a dialog hands focus back to Run before the run is busy).
+ */
+export const isRunStarting = (tabId: string): boolean => runStarting(tabId);
 /** A database or connection switch asked for while the tab's run is still being sent. */
 const STILL_STARTING_SWITCH = "This tab's query is still starting. Switch once it has started and ended, or cancel it.";
 

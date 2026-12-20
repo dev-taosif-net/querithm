@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import "./domPolyfills";
 
 const h = vi.hoisted(() => ({
-  a: { cancelQuery: vi.fn(), newQueryTab: vi.fn(), runQuery: vi.fn(), showPlan: vi.fn(), txAction: vi.fn() },
+  a: { cancelQuery: vi.fn(), isRunStarting: vi.fn(() => false), newQueryTab: vi.fn(), runQuery: vi.fn(), showPlan: vi.fn(), txAction: vi.fn() },
   cmd: {} as Record<string, ReturnType<typeof vi.fn>>,
   scope: { showRunScope: vi.fn(), showCommentScope: vi.fn(), clearRunScope: vi.fn() },
 }));
@@ -459,6 +459,30 @@ describe("TopBar: Run", () => {
     render(<TopBar />);
     fireEvent.pointerEnter(run());
     expect(h.scope.showRunScope).not.toHaveBeenCalled();
+  });
+
+  // Owner report 2026-12-20, review: a Production or destructive confirmation hands focus back to Run when it closes,
+  // before the run is busy; the mark must not come back over what is being run.
+  it("nothing is marked while the tab's run is starting, its confirmations included", () => {
+    h.a.isRunStarting.mockReturnValue(true);
+    try {
+      render(<TopBar />);
+      run().focus();
+      fireEvent.pointerEnter(run());
+      expect(h.scope.showRunScope).not.toHaveBeenCalled();
+      expect(h.scope.clearRunScope).toHaveBeenCalled();
+      expect(h.a.isRunStarting).toHaveBeenCalledWith("t1");
+    } finally {
+      h.a.isRunStarting.mockReturnValue(false);
+    }
+  });
+
+  it("a run that starts while the mark shows ends it", () => {
+    render(<TopBar />);
+    fireEvent.pointerEnter(run());
+    h.scope.clearRunScope.mockClear();
+    act(() => setTab({ busy: true }));
+    expect(h.scope.clearRunScope).toHaveBeenCalled();
   });
 
   it.each([

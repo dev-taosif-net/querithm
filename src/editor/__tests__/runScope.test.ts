@@ -5,9 +5,11 @@ import { useProfiles } from "../../store/profiles";
 
 const h = vi.hoisted(() => ({ editor: undefined as unknown, model: undefined as unknown }));
 vi.mock("../monaco", async () => ({ monaco: (await import("./fakeMonaco")).fake.monaco }));
-vi.mock("../editors", () => ({ editorForTab: () => h.editor, getModel: () => h.model }));
+vi.mock("../editors", () => ({ editorForTab: () => h.editor, getModel: () => h.model, focusedEditor: () => undefined }));
 
-import { clearRunScope, runScopeRange, showRunScope } from "../runScope";
+import { clearRunScope, markedRange, runScopeRange, scopeClasses, showCommentScope, showRunScope } from "../runScope";
+import { ENGINES } from "../../engines";
+import type { Engine } from "../../ipc/contract";
 
 const SCRIPT = "SELECT 1;\n\nDELETE FROM t\nWHERE id < 5;\n";
 
@@ -39,6 +41,30 @@ describe("runScopeRange: what a Run control executes", () => {
   });
 });
 
+describe("markedRange and scopeClasses", () => {
+  it("a statement or script loses the blank space around it; a selection keeps all of it", () => {
+    const text = "\n  SELECT 1;\t\n";
+    expect(markedRange(text, { start: 0, end: text.length }, false)).toEqual({ start: 3, end: 12 });
+    expect(markedRange(text, { start: 0, end: text.length }, true)).toEqual({ start: 0, end: text.length });
+  });
+
+  it("only blank space marks nothing (an empty range)", () => {
+    const r = markedRange("  \n\t", { start: 0, end: 4 }, false);
+    expect(r.end - r.start).toBe(0);
+  });
+
+  it("whitespace inside a string or comment is kept: only the ends are trimmed", () => {
+    const text = " SELECT '  x  ' -- end \n";
+    const r = markedRange(text, { start: 0, end: text.length }, false);
+    expect(text.slice(r.start, r.end)).toBe("SELECT '  x  ' -- end");
+  });
+
+  it("the fill and the bar share one color: the accent, or the environment color on prod", () => {
+    expect(scopeClasses(false)).toEqual({ className: "q-run-scope", linesDecorationsClassName: "q-run-scope-bar" });
+    expect(scopeClasses(true)).toEqual({ className: "q-run-scope-prod", linesDecorationsClassName: "q-run-scope-bar q-run-scope-bar-prod" });
+  });
+});
+
 describe("showRunScope / clearRunScope", () => {
   let ed: FakeEditor;
   let model: FakeModel;
@@ -52,26 +78,133 @@ describe("showRunScope / clearRunScope", () => {
     useTabs.setState({ tabs: { t1: { id: "t1", profileId: "p" } as never }, order: ["t1"], activeId: "t1" });
     clearRunScope();
   });
-  type Deco = { range: FakeRange; options: { className: string; isWholeLine: boolean } };
+  type Deco = { range: FakeRange; options: { className?: string; linesDecorationsClassName?: string; isWholeLine: boolean } };
   const decorations = () => (ed.createDecorationsCollection.mock.calls.at(-1) as unknown as [Deco[]])[0];
+  const at = (d: Deco) => [d.range.startLineNumber, d.range.startColumn, d.range.endLineNumber, d.range.endColumn];
+  const markedText = (d: Deco) => model.getValueInRange(d.range);
+  /** The lines the gutter bar is on (the second decoration). */
+  const barLines = () => { const b = decorations()[1]; return [b.range.startLineNumber, b.range.endLineNumber]; };
 
-  it("marks the whole script as whole lines, without the empty line its end touches", () => {
+  // One look in every case (owner report 2026-12-20): the text itself with a gutter bar, never a full-width band.
+  it("marks the whole script as its text, from its first to its last character, not as full-width lines", () => {
     showRunScope("t1", "auto");
-    const [d] = decorations();
-    expect([d.range.startLineNumber, d.range.endLineNumber, d.options.isWholeLine, d.options.className]).toEqual([1, 4, true, "q-run-scope"]);
+    const [d, bar] = decorations();
+    expect(at(d)).toEqual([1, 1, 4, 14]);
+    expect(d.options).toEqual({ className: "q-run-scope", isWholeLine: false });
+    expect(bar.options).toEqual({ linesDecorationsClassName: "q-run-scope-bar", isWholeLine: false });
+    expect(barLines()).toEqual([1, 4]);
   });
 
-  it("marks a selection exactly", () => {
+  it("marks a selection exactly, in the same look as a statement", () => {
     ed.selection = new FakeRange(3, 1, 3, 7);
     showRunScope("t1", "statement");
-    const [d] = decorations();
-    expect([d.range.startLineNumber, d.range.startColumn, d.range.endLineNumber, d.range.endColumn, d.options.isWholeLine]).toEqual([3, 1, 3, 7, false]);
+    const [d, bar] = decorations();
+    expect(at(d)).toEqual([3, 1, 3, 7]);
+    expect(d.options).toEqual({ className: "q-run-scope", isWholeLine: false });
+    expect(bar.options).toEqual({ linesDecorationsClassName: "q-run-scope-bar", isWholeLine: false });
+    expect(barLines()).toEqual([3, 3]);
   });
 
-  it("uses the environment color on a prod connection", () => {
+  it("a selection keeps the blank space it holds: what is selected is what runs", () => {
+    ed.selection = new FakeRange(1, 1, 3, 1);
+    showRunScope("t1", "auto");
+    expect(markedText(decorations()[0])).toBe("SELECT 1;\n\n");
+  });
+
+  it("a selection that ends at the start of a line gets no bar on that line: none of it runs", () => {
+    ed.selection = new FakeRange(1, 1, 3, 1);
+    showRunScope("t1", "auto");
+    expect(barLines()).toEqual([1, 2]);
+    // One that ends inside the line keeps the bar there.
+    ed.selection = new FakeRange(1, 1, 3, 2);
+    showRunScope("t1", "auto");
+    expect(barLines()).toEqual([1, 3]);
+    // So does a one-line selection that starts at column 1.
+    ed.selection = new FakeRange(3, 1, 3, 7);
+    showRunScope("t1", "auto");
+    expect(barLines()).toEqual([3, 3]);
+  });
+
+  it("the mark ends when the selection or cursor moves, the text changes or the model changes: it would show stale text", () => {
+    for (const change of [() => ed.selectionCbs.forEach((cb) => cb({})), () => ed.contentCbs.forEach((cb) => cb({})), () => ed.modelCbs.forEach((cb) => cb())]) {
+      showRunScope("t1", "auto");
+      const collection = ed.createDecorationsCollection.mock.results.at(-1)!.value;
+      expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(true);
+      change();
+      expect(collection.clear).toHaveBeenCalled();
+      expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(false);
+    }
+    // Cleared marks stop listening.
+    showRunScope("t1", "auto");
+    clearRunScope();
+    expect(ed.selectionCbs.size).toBe(0);
+  });
+
+  it("the whole script is marked without the blank lines around it", () => {
+    model.text = "\n\n  SELECT 1;\n\nSELECT 2;  \n\n";
+    showRunScope("t1", "auto");
+    expect(markedText(decorations()[0])).toBe("SELECT 1;\n\nSELECT 2;");
+  });
+
+  it.each(Object.keys(ENGINES) as Engine[])("%s: the statement at the cursor is marked as its text, the other statement left out", (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "crm", engine, environment: "dev" } as never] });
+    model.text = "SELECT 1;\n\nDELETE FROM t\n  WHERE id < 5;\n";
+    ed.position = { lineNumber: 3, column: 3 };
+    showRunScope("t1", "statement");
+    const [d] = decorations();
+    const text = markedText(d);
+    expect(text.startsWith("DELETE FROM t")).toBe(true);
+    expect(text).toContain("WHERE id < 5");
+    expect(text).not.toContain("SELECT 1");
+    expect(text).toBe(text.trim());
+    expect(d.options.isWholeLine).toBe(false);
+  });
+
+  it("uses the environment color on a prod connection, for the fill and the gutter bar, in either case", () => {
     useProfiles.setState({ profiles: [{ id: "p", name: "crm", engine: "mssql", environment: "prod" } as never] });
     showRunScope("t1", "auto");
-    expect(decorations()[0].options.className).toBe("q-run-scope-prod");
+    expect(decorations().map((d) => d.options)).toEqual([{ className: "q-run-scope-prod", isWholeLine: false }, { linesDecorationsClassName: "q-run-scope-bar q-run-scope-bar-prod", isWholeLine: false }]);
+    ed.selection = new FakeRange(3, 1, 3, 7);
+    showRunScope("t1", "auto");
+    expect(decorations().map((d) => d.options)).toEqual([{ className: "q-run-scope-prod", isWholeLine: false }, { linesDecorationsClassName: "q-run-scope-bar q-run-scope-bar-prod", isWholeLine: false }]);
+  });
+
+  it("while the mark shows, the editor is flagged so the selection and current line step aside; clearing unflags it", () => {
+    showRunScope("t1", "auto");
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(true);
+    clearRunScope();
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(false);
+  });
+
+  it("nothing to mark leaves the editor unflagged (a blank script)", () => {
+    model.text = "  \n ";
+    showRunScope("t1", "auto");
+    expect(ed.createDecorationsCollection).not.toHaveBeenCalled();
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(false);
+  });
+
+  it("a new preview in another editor unflags the first one", () => {
+    showRunScope("t1", "auto");
+    const first = ed;
+    ed = new FakeEditor(null, {});
+    ed.model = model;
+    h.editor = ed;
+    showRunScope("t1", "auto");
+    expect(first.dom.hasAttribute("data-q-run-preview")).toBe(false);
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(true);
+  });
+
+  it("Toggle current statement is previewed in the same look: its lines from their first column, no prod color", () => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "crm", engine: "mssql", environment: "prod" } as never] });
+    model.text = "SELECT 1;\n\n  DELETE FROM t\n  WHERE id < 5;\n";
+    ed.position = { lineNumber: 3, column: 5 };
+    showCommentScope("t1");
+    const [d, bar] = decorations();
+    expect(at(d)).toEqual([3, 1, 4, 16]);
+    expect(d.options).toEqual({ className: "q-run-scope", isWholeLine: false });
+    expect(bar.options).toEqual({ linesDecorationsClassName: "q-run-scope-bar", isWholeLine: false });
+    expect(barLines()).toEqual([3, 4]);
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(true);
   });
 
   it("clearing removes the marks; a new preview replaces the previous one", () => {

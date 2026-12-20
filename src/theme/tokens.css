@@ -1420,12 +1420,30 @@ select {
 .q-error-line {
   background: color-mix(in srgb, var(--q-err) 12%, transparent);
 }
-/* What Run would execute, while the pointer or focus is on a Run control; the env color on a prod connection. */
+/* What Run would execute, while the pointer or focus is on a Run control; the env color on a prod connection
+   (src/editor/runScope.ts). One look in every case: the text itself, as a selection, with a 3 px bar in the gutter on
+   each line; the selection and the current line step aside while it shows, so it is never stacked on them (word,
+   find and debug highlights still draw over it) (its size and depth were different with and without a selection, owner report 2026-12-20). Its
+   fill is the selection's (every syntax palette keeps 4.5:1 on it, appThemeSyntax.test.ts); on prod the environment
+   color at 8 %, the most that keeps 4.5:1 on every App Theme (12 % dropped some comments to 4.18:1 on Vellum), with
+   the bar (3:1 or more on the editor, appThemeSyntax.test.ts) as the loud part. */
 .q-run-scope {
-  background: color-mix(in srgb, var(--q-accent) 12%, transparent);
+  background: var(--q-sel);
 }
 .q-run-scope-prod {
-  background: color-mix(in srgb, var(--q-env-prod) 12%, transparent);
+  background: color-mix(in srgb, var(--q-env-prod) 8%, transparent);
+}
+.monaco-editor .margin-view-overlays .cldr.q-run-scope-bar {
+  box-shadow: inset 3px 0 0 var(--q-accent);
+}
+.monaco-editor .margin-view-overlays .cldr.q-run-scope-bar-prod {
+  box-shadow: inset 3px 0 0 var(--q-env-prod);
+}
+.monaco-editor[data-q-run-preview] .selected-text,
+.monaco-editor[data-q-run-preview] .view-overlays .current-line,
+.monaco-editor[data-q-run-preview] .margin-view-overlays .current-line {
+  background-color: transparent !important;
+  border-color: transparent !important;
 }
 .q-pair-match {
   background: color-mix(in srgb, var(--q-accent) 12%, transparent);

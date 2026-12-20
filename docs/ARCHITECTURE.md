@@ -1921,7 +1921,14 @@ place: the top bar carries the environment badge (solid only for prod), the data
 pickers, what Run will do (`+plan` while the actual plan is included, `Continue` while the debugger is
 paused) and the transaction clock; the tab strip and the status bar repeat them quietly. Hovering or
 focusing Run, or an item of its menu, marks in the editor exactly the text it would run (one Monaco
-decoration, the environment color on prod; `src/editor/runScope.ts`). Run and Cancel are one element
+decoration collection: a fill and a gutter bar, the environment color on prod; `src/editor/runScope.ts`). The mark has one look with a selection or
+without: the text itself (a statement or the script without the blank lines around it), never a full-width band, with
+a 3 px gutter bar on each of its lines; while it shows, the selection and current-line fills step aside
+(`data-q-run-preview`), so it is never stacked on them (word, find and debug highlights still draw over it). Its fill is `--q-sel`, on prod `--q-env-prod` at 8 %, the most
+that keeps every syntax palette at 4.5:1 on every App Theme (`appThemeSyntax.test.ts`). No mark is shown once the
+tab's run starts (its Production or destructive confirmation included, which hands focus back to Run) or while it
+runs; one already showing ends when the run is busy, or when the selection, the text, the model or the front tab
+changes under it. Run and Cancel are one element
 that ignores pointer clicks for 400 ms after it swaps, so a double-click cannot run and then cancel.
 Comment ▾ sits left of the search box with a fixed line-comment face (click toggles line comments or inline `/* */` selections; Shift+click toggles block comments), and its menu holds block, statement, convert, header, strip and quick toggles alongside the editor's right-click menu, shortcuts and palette.
 Below 1440 px labels drop, never functions; the environment, Run / Cancel and the transaction never

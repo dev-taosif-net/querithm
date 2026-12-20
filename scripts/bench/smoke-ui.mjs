@@ -2495,6 +2495,85 @@ try {
     await closeDialogs();
   };
 
+  /**
+   * Run's mark (src/editor/runScope.ts, owner report 2026-12-20): hovering Run marks what it runs in one look, with a
+   * selection or without: the text itself (never a full-width band), a gutter bar on each of its lines, and the only fill
+   * there (the selection and current line step aside, so nothing is stacked); after a press it does not come back while
+   * the pointer rests on Run. Screenshots here keep captureBeyondViewport off: its resize moves the top bar under a
+   * resting pointer, which is a real leave and enter.
+   */
+  const runMarkLooksTheSame = async (key) => {
+    console.log(`[step] ${key}: Run's mark`);
+    const run = 'button[aria-keyshortcuts][aria-label^="Run"]';
+    const away = () => page.mouse.move(700, 860);
+    const read = () => page.evaluate(() => {
+      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("run_mark_probe"));
+      if (!ed) return null;
+      const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; };
+      const shown = (s) => [...ed.querySelectorAll(s)].filter((el) => el.getBoundingClientRect().width > 0);
+      const sel = shown(".selected-text");
+      return {
+        flagged: ed.hasAttribute("data-q-run-preview"),
+        marks: shown(".q-run-scope, .q-run-scope-prod").map(box),
+        bars: shown(".margin-view-overlays .q-run-scope-bar").map(box),
+        selection: sel.map(box),
+        selectionFill: sel.map((el) => getComputedStyle(el).backgroundColor),
+        currentLineFill: shown(".view-overlays .current-line").map((el) => getComputedStyle(el).backgroundColor),
+        content: box(ed.querySelector(".lines-content") ?? ed),
+        width: ed.querySelector(".overflow-guard")?.getBoundingClientRect().width ?? ed.getBoundingClientRect().width,
+      };
+    });
+    const clear = "rgba(0, 0, 0, 0)";
+    const missing = (step) => errors.push(`${key}: Run's mark: no editor holding the probe text ${step}`);
+    await page.evaluate(() => window.__bench.setEditorText("SELECT * FROM t\nWHERE id = 1;\n\nSELECT 2 AS run_mark_probe;"));
+    await page.evaluate(() => {
+      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("run_mark_probe"));
+      ed?.querySelector("textarea")?.focus();
+    });
+    // The selection "id = 1;" on line 2: Ctrl+Home, Down, six to the right, Shift+End.
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.press("ArrowDown");
+    for (let i = 0; i < 6; i++) await page.keyboard.press("ArrowRight");
+    await page.keyboard.down("Shift"); await page.keyboard.press("End"); await page.keyboard.up("Shift");
+    await page.hover(run);
+    await sleep(400);
+    const withSel = await read();
+    await page.screenshot({ path: path.join(out, "25e-sqlite-run-mark-selection.png"), captureBeyondViewport: false });
+    if (!withSel) missing("with a selection");
+    else {
+      const [m] = withSel.marks;
+      const [s] = withSel.selection;
+      if (withSel.marks.length !== 1 || !s || m.x !== s.x || m.w !== s.w || m.y !== s.y || m.h !== s.h) errors.push(`${key}: Run's mark over a selection is not the selection exactly: ${JSON.stringify({ marks: withSel.marks, selection: withSel.selection })}`);
+      if (withSel.bars.length !== 1 || withSel.bars[0].y !== s?.y) errors.push(`${key}: Run's mark over a one-line selection has no gutter bar on that line: ${JSON.stringify(withSel.bars)}`);
+      if (!withSel.flagged || withSel.selectionFill.some((c) => c !== clear)) errors.push(`${key}: the selection was not stepped aside under Run's mark (fill stacked): ${JSON.stringify(withSel.selectionFill)}`);
+    }
+    await away();
+    await sleep(300);
+    const left = await read();
+    if (!left) missing("after the pointer left Run");
+    if (left?.flagged || left?.marks.length) errors.push(`${key}: Run's mark stayed after the pointer left Run: ${JSON.stringify(left)}`);
+    // Without a selection: the whole script, as its text on each line (the empty line 3 holds none), never a full band.
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.hover(run);
+    await sleep(400);
+    const all = await read();
+    await page.screenshot({ path: path.join(out, "25f-sqlite-run-mark-script.png"), captureBeyondViewport: false });
+    if (!all) missing("without a selection");
+    else {
+      if (all.marks.length !== 3 || all.marks.some((b) => b.w >= all.width * 0.5)) errors.push(`${key}: Run's mark over the script is not its text on lines 1, 2 and 4 (a full-width band?): ${JSON.stringify(all.marks)} in ${all.width}px`);
+      if (all.bars.length !== 4) errors.push(`${key}: Run's mark over 4 lines has ${all.bars.length} gutter bars`);
+      if (!all.flagged || all.currentLineFill.some((c) => c !== clear)) errors.push(`${key}: the current line was not stepped aside under Run's mark: ${JSON.stringify(all.currentLineFill)}`);
+    }
+    // A press: the mark goes and stays away while the pointer rests on Run, through the run.
+    await page.click(run);
+    await sleep(1500);
+    const pressed = await read();
+    if (!pressed) missing("after Run was pressed");
+    if (pressed?.flagged || pressed?.marks.length) errors.push(`${key}: Run's mark came back after Run was pressed, with the pointer still on it: ${JSON.stringify(pressed?.marks)}`);
+    await away();
+    await sleep(300);
+  };
+
   /** A file engine's critical workflow: profile on a picked empty file with writes allowed → execute → grid edit → import → a refusal. */
   const fileEngine = async (e) => {
     console.log(`[step] ${e.label} file database`);
@@ -2564,6 +2643,7 @@ try {
         // without running again — it used to stay read-only until a second run.
         await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
           .catch(async () => errors.push(`${e.key}: Edit did not appear for the table the script itself created: ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
+        if (e.key === "sqlite") await runMarkLooksTheSame(e.key);
         // Grid edit on SQLite (dynamically typed column v): applied, then read from the file outside Querithm, on a result
         // of a run of its own.
         await sleep(1500);

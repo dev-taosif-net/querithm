@@ -10,7 +10,7 @@ import { envColor, envLabel, useProfiles } from "../store/profiles";
 import { useExecutions } from "../store/executions";
 import { useConnections } from "../store/connections";
 import { useDiag } from "../store/diag";
-import { cancelQuery, newQueryTab, showPlan, txAction } from "./actions";
+import { cancelQuery, isRunStarting, newQueryTab, showPlan, txAction } from "./actions";
 import { commands, displayKeys, keysFor } from "./commands";
 import { goBack, goForward, useNav } from "./navigation";
 import { Logo } from "./Logo";
@@ -220,8 +220,17 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
   const prod = profile?.environment === "prod";
   const database = shown?.database ?? "(default)";
   const target = profile ? `${env} ${profile.name} › ${database}` : "";
-  const scope = (mode: ScopeMode) => (on: boolean) => (on && tab && profile && !running ? showRunScope(tab.id, mode) : clearRunScope());
+  // Nothing is marked while the tab's run starts or runs: a confirmation (Production, destructive) hands focus back to
+  // Run before the run is busy, and the mark would cover what is being run (owner report 2026-12-20).
+  const scope = (mode: ScopeMode) => (on: boolean) => (on && tab && profile && !running && !isRunStarting(tab.id) ? showRunScope(tab.id, mode) : clearRunScope());
   const plan = !!profile && actualPlanWithRun(profile.engine) && !!tab?.actualPlan;
+
+  // A run that starts while the mark shows (F5 while Run has focus or the pointer) ends it, and so does another tab
+  // coming to the front (its editor can be in another group, whose model never changes under the mark).
+  useEffect(() => {
+    if (running) clearRunScope();
+  }, [running]);
+  useEffect(() => clearRunScope(), [tab?.id]);
 
   const onRun = (e: MouseEvent) => {
     // A pointer click right after the slot swapped is the second half of a double-click; keyboard activation is not.

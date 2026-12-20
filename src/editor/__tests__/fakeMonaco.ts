@@ -77,6 +77,12 @@ export class FakeEditor {
   }
   layout = vi.fn();
   createDecorationsCollection = vi.fn(() => ({ set: vi.fn(), clear: vi.fn() }));
+  /** The `.monaco-editor` element: only its attributes (the tests run without a DOM). */
+  attrs = new Map<string, string>();
+  dom = { setAttribute: (k: string, v: string) => void this.attrs.set(k, v), removeAttribute: (k: string) => void this.attrs.delete(k), hasAttribute: (k: string) => this.attrs.has(k) };
+  getDomNode() { return this.dom; }
+  selectionCbs = new Set<(e: unknown) => void>();
+  onDidChangeCursorSelection(cb: (e: unknown) => void) { this.selectionCbs.add(cb); return { dispose: () => void this.selectionCbs.delete(cb) }; }
   cursorPositionCbs: Array<(e: unknown) => void> = [];
   onDidChangeCursorPosition(cb: (e: unknown) => void) { this.cursorPositionCbs.push(cb); return { dispose() {} }; }
   constructor(public host: unknown, public opts: Record<string, unknown>) {}

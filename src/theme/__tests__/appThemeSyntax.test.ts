@@ -8,7 +8,7 @@ import { APP_THEMES, tokenVars } from "../appThemes";
 import { appSqlPalette } from "../resolve";
 import { roleColor, SYNTAX_THEMES, type SyntaxPalette } from "../../editor/syntaxTheme";
 import { WARN_MARK_FALLBACK } from "../../editor/themeState";
-import { contrast, deltaE2000, over, parseHex, simulate, CVD, type Rgb } from "../../editor/__tests__/colorScience";
+import { contrast, deltaE2000, over, parseHex, simulate, toHex, CVD, type Rgb } from "../../editor/__tests__/colorScience";
 
 const css = readFileSync(new URL("../tokens.css", import.meta.url), "utf8");
 function block(selector: string): Record<string, string> {
@@ -92,5 +92,50 @@ describe.each(APP_THEMES.map((t) => [t.id, t] as const))("%s", (_, theme) => {
         if (d < 10) failures.push(`warning mark / error ${k} ΔE ${d.toFixed(1)}`);
       }
     expect(failures).toEqual([]);
+  });
+
+  // Run's mark (src/editor/runScope.ts): the one fill on its lines (never stacked on the selection or current line), so
+  // it is checked alone on the editor, as the fill tokens.css gives it.
+  it("Run's mark: every palette reads on it, it shows against the editor, and its gutter bar reaches 3:1", () => {
+    const bg = parseHex(v["--q-bg"]);
+    const marks = { "run mark": runMarkFill("q-run-scope", v, bg), "run mark on prod": runMarkFill("q-run-scope-prod", v, bg) };
+    const failures: string[] = [];
+    for (const [layer, fill] of Object.entries(marks)) {
+      for (const [id, p] of palettes)
+        for (const [role, hex] of Object.entries(roles(p))) {
+          if (!hex) continue;
+          const r = contrast(hex, fill);
+          if (r < 4.5) failures.push(`${id}.${role} ${hex} on ${layer}: ${r.toFixed(2)}`);
+        }
+      // ΔE 2.3 is a just-noticeable step; 3.5 keeps the fill visible beside the plain editor on every theme.
+      const d = deltaE2000(toHex(fill), v["--q-bg"]);
+      if (d < 3.5) failures.push(`${layer} ΔE ${d.toFixed(1)} from the editor`);
+    }
+    for (const [bar, token] of [["bar", "--q-accent"], ["prod bar", "--q-env-prod"]] as const) {
+      const r = contrast(v[token], bg);
+      if (r < 3) failures.push(`${bar} ${v[token]} on the gutter: ${r.toFixed(2)}`);
+    }
+    expect(failures).toEqual([]);
+  });
+});
+
+/** A run-mark class's fill over the editor, read from tokens.css: `var(--q-x)` or `color-mix(… var(--q-x) N%, transparent)`. */
+function runMarkFill(cls: string, v: Record<string, string>, bg: Rgb): Rgb {
+  const start = css.indexOf(`.${cls} {`);
+  const body = css.slice(start, css.indexOf("}", start));
+  const mix = body.match(/background:\s*color-mix\(in srgb, var\((--q-[\w-]+)\) (\d+)%, transparent\);/);
+  if (mix) return tint(v[mix[1]], Number(mix[2]) / 100, bg);
+  const plain = body.match(/background:\s*var\((--q-[\w-]+)\);/);
+  if (!plain) throw new Error(`.${cls} has no background this test reads`);
+  return over(v[plain[1]], bg);
+}
+
+describe("Run's mark is never stacked on the selection or the current line", () => {
+  it("while it shows, both fills step aside in the editor it is in", () => {
+    const rule = css.slice(css.indexOf(".monaco-editor[data-q-run-preview] .selected-text"));
+    const body = rule.slice(0, rule.indexOf("}"));
+    for (const sel of [".monaco-editor[data-q-run-preview] .selected-text", ".monaco-editor[data-q-run-preview] .view-overlays .current-line", ".monaco-editor[data-q-run-preview] .margin-view-overlays .current-line"])
+      expect(body).toContain(sel);
+    expect(body).toContain("background-color: transparent !important");
   });
 });
