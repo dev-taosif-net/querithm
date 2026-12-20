@@ -483,7 +483,18 @@ public class MonitorIntegrationTests
                 Assert.False(string.IsNullOrEmpty(d.Text));
                 if (Ms)
                 {
-                    Assert.True(d.Plan != null, $"no plan: {d.PlanReason}");
+                    // A request still compiling has neither a live nor a cached plan yet. The scan runs far longer than
+                    // this: a plan must come once it executes. Only that answer is asked again; any other fails at once.
+                    const string NoPlanYet = "The server has no plan for this request (not cached, or too large to return).";
+                    var asked = System.Diagnostics.Stopwatch.StartNew();
+                    var tries = 1;
+                    while (d.Plan == null && d.PlanReason == NoPlanYet && asked.Elapsed < TimeSpan.FromSeconds(15))
+                    {
+                        await Task.Delay(250);
+                        d = await Host.Rpc.MonitorRequestDetail(new MonitorSessionParams { MonitorId = m.MonitorId, Key = key });
+                        tries++;
+                    }
+                    Assert.True(d.Plan != null, $"no plan after {tries} requests in {asked.ElapsedMilliseconds} ms: {d.PlanReason}");
                     Assert.True(d.PlanSource is "live" or "cached");
                 }
                 else
