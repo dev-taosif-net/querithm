@@ -1,8 +1,8 @@
 diff --git a/esm/vs/editor/contrib/stickyScroll/browser/stickyScrollController.js b/esm/vs/editor/contrib/stickyScroll/browser/stickyScrollController.js
-index 3f705be3480438d46b977c789b43685f5f09d326..c172c14b0bcf16cfabf457b04610c5c23bfdbc59 100644
+index 3f705be3480438d46b977c789b43685f5f09d326..61ef2bfcc46ebdeda4aa98f06d06130c04949120 100644
 --- a/esm/vs/editor/contrib/stickyScroll/browser/stickyScrollController.js
 +++ b/esm/vs/editor/contrib/stickyScroll/browser/stickyScrollController.js
-@@ -465,7 +465,14 @@ let StickyScrollController = class StickyScrollController extends Disposable {
+@@ -465,7 +465,16 @@ let StickyScrollController = class StickyScrollController extends Disposable {
      }
      async _updateState(rebuildFromLine) {
          this._minRebuildFromLine = undefined;
@@ -10,8 +10,10 @@ index 3f705be3480438d46b977c789b43685f5f09d326..c172c14b0bcf16cfabf457b04610c5c2
 +        const model = this._editor.getModel();
 +        const version = model?.getVersionId();
 +        const folding = await FoldingController.get(this._editor)?.getFoldingModel() ?? undefined;
-+        // A tab switch or edit can invalidate the candidate lines during the await.
++        // A tab switch or edit can invalidate the candidate lines during the await. Keep the line
++        // this render was asked to rebuild from: the render that follows the change uses it.
 +        if (!model || model !== this._editor.getModel() || model.getVersionId() !== version) {
++            this._updateAndGetMinRebuildFromLine(rebuildFromLine);
 +            return;
 +        }
 +        this._foldingModel = folding;

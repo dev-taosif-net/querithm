@@ -23,5 +23,7 @@ declare module "monaco-editor/esm/vs/platform/hover/browser/hover.js" {
 }
 
 declare module "monaco-editor/esm/vs/editor/contrib/stickyScroll/browser/stickyScrollController.js" {
-  export const StickyScrollController: { prototype: { _updateState(): Promise<void> } };
+  export const StickyScrollController: {
+    prototype: { _updateState(rebuildFromLine?: number): Promise<void>; _updateAndGetMinRebuildFromLine(rebuildFromLine?: number): number | undefined };
+  };
 }

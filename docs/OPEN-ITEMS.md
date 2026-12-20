@@ -7,6 +7,11 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 - **2026-12-20 · Frontend dependencies · moderate semver advisory.** The existing Babel dependency chain through Glide and Linaria resolves to `semver@6.3.1` ([lockfile](../pnpm-lock.yaml#L1842), [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)). It falls below the CI high-severity gate and is outside the Monaco fix. Update the transitive 6.x dependency to at least 6.3.2 and verify with `pnpm audit --prod`, `pnpm build:web` and `pnpm test`.
 
+## Left by the CI-green test work (review of 8c773ee..87c7997, 2026-12-20)
+
+- **2026-12-20 · Activity monitor integration tests (SQL Server, PostgreSQL) · a timeout can hide the real failure.** `WhileRunningAsync` ([MonitorIntegrationTests.cs:141](../sidecar/Querithm.Tests/Integration/MonitorIntegrationTests.cs#L141)) awaits the cancelled scan for 15 s in `finally` without catching `TimeoutException` or a non-cancel `DbException`, so when an assertion fails and the scan does not stop in time, the test reports the timeout instead of the assertion. Wrap the wait so the original exception wins (rethrow it, log the cleanup failure); verify by forcing an assertion failure in RD1 with `QUERITHM_IT=1`.
+- **2026-12-20 · Sidecar unit tests · unmeasured run time.** `CancelRecoveryTests` moved into the serial `timing` collection ([CancelRecoveryTests.cs:19](../sidecar/Querithm.Tests/CancelRecoveryTests.cs#L19)) so its 300 ms escalation timings hold, which runs its ~50 cases one after another. How much this adds to `dotnet test sidecar` is not measured. Compare the suite's duration on the CI `test` jobs before (run 50018475340) and after this change; if it grew noticeably, move only the timing-sensitive cases into the collection.
+
 ## Left by the open-items work (2026-12-15)
 
 Found while the entries above were worked through (agents' reports, six review rounds, the UI smoke), and not fixed.
