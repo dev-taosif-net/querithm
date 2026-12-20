@@ -1678,6 +1678,8 @@ async function applyBound(tabId: string, bound: Bound) {
         : { title: `Server definition changed: ${b.schema}.${b.name} was modified on the server since you opened this tab`, leftTitle: "SERVER DEFINITION", okLabel: "Overwrite Server Version" }),
       left: current!.sql, right: local, rightTitle: "YOUR LOCAL EDITS",
       language: getModel(tabId)!.getLanguageId(), resolve,
+      leftSource: `${useProfiles.getState().byId(b.profileId)?.name ?? b.profileId} / ${b.database}`, rightUnsaved: unsavedFile(tab(tabId)),
+      prod: useProfiles.getState().byId(b.profileId)?.environment === "prod",
     }));
     if (!ok) return;
   }
@@ -1762,9 +1764,89 @@ export async function compareWithServer(tabId: string) {
     return;
   }
   const server = current.sql;
+  // An Apply that ended (or a re-bind) during the read: the text read may be before or after it, so neither a verdict
+  // nor a dialog would be certain.
+  if (!stillBound(tabId, b)) {
+    toast("info", `${b.database}.${b.schema}.${b.name} changed while it was read from the server. Compare again.`);
+    return;
+  }
+  // Nothing to look at: said, with no empty dialog (plan compare-with-server, decision 1).
+  // With the database, as the bound header names it: two tabs on one name in two databases give two toasts, not one.
+  const name = `${b.database}.${b.schema}.${b.name}`;
+  switch (textDifference(server, getModel(tabId)!.getValue())) {
+    case "same":
+      toast("success", `${name} in this tab matches the server.`);
+      return;
+    case "whitespace":
+      toast("info", `${name}: only whitespace differs from the server.`, { label: "Show", run: () => void openCompare(tabId, b, server, true) });
+      return;
+    case "different":
+      await openCompare(tabId, b, server, false);
+  }
+}
+
+/**
+ * How two texts differ, as the diff dialog with Ignore whitespace on shows them: Monaco splits lines at \r\n, \r and
+ * \n (so line endings alone show nothing) and, ignoring whitespace, compares each line trimmed (JS trim, as its
+ * DefaultLinesDiffComputer does). Same line count and every trimmed line equal: only whitespace differs. A leading byte
+ * order mark is dropped first, as Monaco's text buffer drops it.
+ */
+export function textDifference(a: string, b: string): "same" | "whitespace" | "different" {
+  a = withoutBom(a);
+  b = withoutBom(b);
+  if (a === b) return "same";
+  const la = splitLines(a), lb = splitLines(b);
+  if (la.length !== lb.length) return "different";
+  if (la.every((l, i) => l === lb[i])) return "same";
+  // Monaco diffs an empty side as one whole change, whitespace ignored or not (its fast path).
+  if (a === "" || b === "") return "different";
+  return la.every((l, i) => l.trim() === lb[i].trim()) ? "whitespace" : "different";
+}
+
+/**
+ * The diff's "unsaved" mark: the tab's file has changes not saved to it. Only a tab with a file is ever dirty
+ * (persistence.ts); a Modify tab without one has nothing to save, and how it differs from the server is the diff itself.
+ */
+const unsavedFile = (t: TabState | undefined) => !!t?.filePath && t.dirty;
+
+const withoutBom = (text: string) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
+/** Lines of a text at \r\n, \r or \n (a model's line breaks; not SQL parsing). */
+function splitLines(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c !== 10 && c !== 13) continue;
+    out.push(text.slice(start, i));
+    if (c === 13 && text.charCodeAt(i + 1) === 10) i++;
+    start = i + 1;
+  }
+  out.push(text.slice(start));
+  return out;
+}
+
+/** The tab is still bound to the object `b` names, as it was when `b` was read: the same object, the same definition. */
+function stillBound(tabId: string, b: NonNullable<TabState["boundObject"]>) {
+  const now = tab(tabId)?.boundObject;
+  return !!now && now.profileId === b.profileId && now.database === b.database && now.schema === b.schema && now.name === b.name
+    && (now.objectId ?? null) === (b.objectId ?? null) && now.definitionHash === b.definitionHash;
+}
+
+/** The compare dialog of a bound tab: the server's text on the left, the tab's as it is now on the right. */
+async function openCompare(tabId: string, b: NonNullable<TabState["boundObject"]>, server: string, showWhitespace: boolean) {
+  const t = tab(tabId), model = getModel(tabId);
+  if (!t || !model) return; // closed since (the whitespace toast's Show comes later)
+  // Applied or bound to something else since: the text read is not the server's now.
+  if (!stillBound(tabId, b)) {
+    toast("info", `${b.database}.${b.schema}.${b.name} changed since it was read from the server. Compare again.`);
+    return;
+  }
+  const profile = useProfiles.getState().byId(b.profileId);
   await ask<boolean>((resolve) => ({
-    kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: server, right: getModel(tabId)!.getValue(),
-    leftTitle: "SERVER DEFINITION", rightTitle: "THIS TAB", language: getModel(tabId)!.getLanguageId(), resolve,
+    kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: server, right: model.getValue(),
+    leftTitle: "SERVER", rightTitle: "THIS TAB", language: model.getLanguageId(), resolve,
+    leftSource: `${profile?.name ?? b.profileId} / ${b.database}`, rightUnsaved: unsavedFile(t), prod: profile?.environment === "prod", showWhitespace,
   }));
 }
 

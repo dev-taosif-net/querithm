@@ -193,11 +193,18 @@ describe("QueryTabPanel", () => {
       panel(fakeApi().api);
       expect(screen.queryByText(/BOUND/)).toBeNull();
       expect(screen.queryByText(/Read-only/)).toBeNull();
+      // Compare comes only with a bound tab (Modify): an engine with nothing to modify never shows it.
+      expect(screen.queryByText(/Compare with server/)).toBeNull();
     });
     it.each([
       ["proc", "BOUND STORED PROCEDURE"],
       ["view", "BOUND VIEW"],
-      ["function", "BOUND FUNCTION"],
+      ["func", "BOUND FUNCTION"],
+      ["tvf", "BOUND FUNCTION"],
+      // Before 2026-12-20 everything but a procedure or a view was called a FUNCTION.
+      ["trigger", "BOUND TRIGGER"],
+      ["package", "BOUND PACKAGE"],
+      ["packageBody", "BOUND PACKAGE BODY"],
     ])("bound %s shows its badge, hash, and the compare/apply buttons", async (kind, badge) => {
       setTab({ boundObject: { profileId: "ms1", database: "Sales", schema: "dbo", name: "p", kind, definitionHash: "abcdef0123456789" } });
       panel(fakeApi().api);

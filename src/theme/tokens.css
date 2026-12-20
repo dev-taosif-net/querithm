@@ -52,6 +52,8 @@
   --color-obj-synonym: var(--q-obj-synonym);
   --color-obj-index: var(--q-obj-index);
   --color-ident: var(--q-ident);
+  --color-diff-insert: var(--q-diff-insert-bar);
+  --color-diff-remove: var(--q-diff-remove-bar);
   /* The same order as src/theme/fonts.ts MONO_FALLBACK (the stack every editor and grid font falls back to). */
   --font-mono: "Cascadia Mono Variable", "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Noto Sans", sans-serif;
@@ -129,6 +131,11 @@
      syntax theme's colors stay at 4.5:1 on both layers; the gutter's +/− marks the change too. */
   --q-diff-insert: rgba(16, 185, 129, 0.045);
   --q-diff-remove: rgba(220, 38, 38, 0.085);
+  /* The loud diff colours, drawn where no text sits on them: the gutter bar, the overview ruler's marks, the edge of a
+     changed word, and the compare dialog's +/− summary and side chips (text: 4.5:1 on --q-panel and --q-bg). Insert and
+     removal stay apart for colour-blind users (ΔE 10 or more, contrast.test.ts); the summary carries + and − too. */
+  --q-diff-insert-bar: #4abb7a;
+  --q-diff-remove-bar: #f84c41;
   /* Result charts (Phase C1): categorical series colors in this fixed order, never cycled (a 9th series folds into
      "Other", drawn in the "other" token). Validated as a set on the dark background and panel: adjacent CVD ΔE ≥ 8.4,
      normal-vision ΔE ≥ 19.3, every slot ≥ 3 to 1 (src/charts/__tests__/draw.test.ts). Marks only: chart text uses the
@@ -199,6 +206,8 @@
   --q-suggest-match: #1d3fa8;
   --q-diff-insert: rgba(5, 150, 105, 0.038);
   --q-diff-remove: rgba(220, 38, 38, 0.027);
+  --q-diff-insert-bar: #048149;
+  --q-diff-remove-bar: #d01c29;
   /* Same eight hues stepped for the light surface; slots 3, 4 and 5 sit below 3:1 on white, so every chart has a
      legend (two or more series) and the Grid view is its table. */
   --q-chart-1: #2a78d6;
@@ -1438,6 +1447,17 @@ select {
 }
 .monaco-editor .margin-view-overlays .cldr.q-run-scope-bar-prod {
   box-shadow: inset 3px 0 0 var(--q-env-prod);
+}
+/* Diff editors (compare with server, schema compare, rename preview): the line tints stay faint (--q-diff-insert), so
+   the loud colour goes where no text sits: a 3 px bar on the gutter's edge, not Monaco's gutter fill (that fill sits
+   behind the line numbers). No mark under changed words: Monaco's markup does not tell a changed word from a block of
+   new lines that starts at column 1 (both `left:0px;width:100%`), so any such rule stripes whole blocks. */
+.monaco-diff-editor .margin-view-overlays .gutter-insert {
+  box-shadow: inset 3px 0 0 var(--q-diff-insert-bar);
+}
+.monaco-diff-editor .margin-view-overlays .gutter-delete,
+.monaco-diff-editor .inline-deleted-margin-view-zone {
+  box-shadow: inset 3px 0 0 var(--q-diff-remove-bar);
 }
 .monaco-editor[data-q-run-preview] .selected-text,
 .monaco-editor[data-q-run-preview] .view-overlays .current-line,

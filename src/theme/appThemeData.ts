@@ -42,6 +42,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#93c5fd",
       diffInsert: "rgba(16, 185, 129, 0.045)",
       diffRemove: "rgba(220, 38, 38, 0.085)",
+      diffInsertBar: "#4abb7a",
+      diffRemoveBar: "#f84c41",
     },
     sql: {
       keyword: "#a5aaff",
@@ -98,6 +100,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#ecca76",
       diffInsert: "rgba(66, 156, 90, 0.05)",
       diffRemove: "rgba(204, 51, 54, 0.085)",
+      diffInsertBar: "#4abb7a",
+      diffRemoveBar: "#f84c41",
     },
     states: {
       btnHover: "#443429",
@@ -187,6 +191,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#6be5de",
       diffInsert: "rgba(66, 156, 90, 0.05)",
       diffRemove: "rgba(204, 51, 54, 0.085)",
+      diffInsertBar: "#4abb7a",
+      diffRemoveBar: "#f84c41",
     },
     states: {
       btnHover: "#093944",
@@ -276,6 +282,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#c9acff",
       diffInsert: "rgba(66, 156, 90, 0.05)",
       diffRemove: "rgba(204, 51, 54, 0.085)",
+      diffInsertBar: "#4abb7a",
+      diffRemoveBar: "#f84c41",
     },
     states: {
       btnHover: "#392141",
@@ -365,6 +373,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#ffbad4",
       diffInsert: "rgba(66, 156, 90, 0.05)",
       diffRemove: "rgba(204, 51, 54, 0.085)",
+      diffInsertBar: "#3bbc83",
+      diffRemoveBar: "#f75e51",
     },
     states: {
       btnHover: "#562e35",
@@ -454,6 +464,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#bde07e",
       diffInsert: "rgba(66, 156, 90, 0.05)",
       diffRemove: "rgba(204, 51, 54, 0.085)",
+      diffInsertBar: "#52c180",
+      diffRemoveBar: "#fc5045",
     },
     states: {
       btnHover: "#273f2e",
@@ -544,6 +556,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#1d3fa8",
       diffInsert: "rgba(5, 150, 105, 0.038)",
       diffRemove: "rgba(220, 38, 38, 0.027)",
+      diffInsertBar: "#048149",
+      diffRemoveBar: "#d01c29",
     },
     sql: {
       keyword: "#22309a",
@@ -600,6 +614,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#005468",
       diffInsert: "rgba(51, 133, 74, 0.04)",
       diffRemove: "rgba(197, 54, 55, 0.03)",
+      diffInsertBar: "#127946",
+      diffRemoveBar: "#c90d23",
     },
     states: {
       btnHover: "#c3dddc",
@@ -689,6 +705,8 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       suggestMatch: "#7d2e67",
       diffInsert: "rgba(62, 131, 67, 0.04)",
       diffRemove: "rgba(197, 54, 55, 0.03)",
+      diffInsertBar: "#367646",
+      diffRemoveBar: "#c90d23",
     },
     states: {
       btnHover: "#e0d5c7",

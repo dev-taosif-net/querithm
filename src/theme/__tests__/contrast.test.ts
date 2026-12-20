@@ -4,6 +4,7 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 import { contrastRatio } from "../../app/tabStyle";
 import { SYNTAX_THEMES } from "../../editor/syntaxTheme";
+import { CVD, deltaE2000, simulate } from "../../editor/__tests__/colorScience";
 import { APP_THEMES, tokenVars } from "../appThemes";
 
 // WCAG AA for body text; every button and chip label in the app is below the 18.66 px bold "large text" size.
@@ -425,6 +426,46 @@ describe("diff tint contrast (tokens.css)", () => {
         }
     }
     expect(failures, theme).toEqual([]);
+  });
+});
+
+// ---- The loud diff colours (--q-diff-*-bar): the gutter bar and the changed word's edge (tokens.css), the overview
+// ruler's marks (src/editor/monaco.ts), and the compare dialog's +/− summary and side chips (src/app/DiffDialog.tsx).
+describe("diff bars and chips (tokens.css)", () => {
+  it.each(Object.entries(themes))("%s: bars and edges reach 3:1 on the editor and on a changed line, the chips' text 4.5:1 on the dialog, and insert and removal stay apart for colour-blind users", (theme, vars) => {
+    const failures: string[] = [];
+    const bg = color("var(--q-bg)", vars);
+    const hexes: string[] = [];
+    for (const [bar, tint] of [["--q-diff-insert-bar", "--q-diff-insert"], ["--q-diff-remove-bar", "--q-diff-remove"]] as const) {
+      const v = vars[bar];
+      // Opaque hex: Monaco's ruler takes #RRGGBB, and a translucent bar would change with what is under it.
+      if (!/^#[0-9a-f]{6}$/i.test(v ?? "")) { failures.push(`${bar} is ${v}, not #rrggbb`); continue; }
+      hexes.push(v);
+      const c = color(v, vars);
+      const t = color(`var(${tint})`, vars);
+      const line = over(t, bg), text = over(t, line);
+      for (const [on, under] of [["the editor", bg], ["a changed line", line], ["changed text", text]] as const)
+        if (ratio(c, under) < 3) failures.push(`${bar} on ${on}: ${ratio(c, under).toFixed(2)}`);
+      for (const surface of ["--q-panel", "--q-bg"]) {
+        const r = ratio(c, color(`var(${surface})`, vars));
+        if (r < MIN) failures.push(`${bar} text on ${surface}: ${r.toFixed(2)}`);
+      }
+    }
+    if (hexes.length === 2) {
+      const [ins, rem] = hexes;
+      if (deltaE2000(ins, rem) < 20) failures.push(`insert / removal ΔE ${deltaE2000(ins, rem).toFixed(1)}`);
+      for (const k of Object.keys(CVD) as (keyof typeof CVD)[]) {
+        const d = deltaE2000(simulate(ins, k), simulate(rem, k));
+        if (d < 10) failures.push(`insert / removal ${k} ΔE ${d.toFixed(1)}`);
+      }
+    }
+    expect(failures, theme).toEqual([]);
+  });
+  it("tokens.css draws the gutter bar in the bar colours, never Monaco's gutter fill behind the line numbers, and no mark under changed words", () => {
+    expect(css).toMatch(/\.gutter-insert[^{]*\{\s*box-shadow: inset 3px 0 0 var\(--q-diff-insert-bar\)/);
+    expect(css).toMatch(/\.gutter-delete[^{]*\{\s*box-shadow: inset 3px 0 0 var\(--q-diff-remove-bar\)/);
+    // A rule on .char-insert / .char-delete striped whole blocks of new lines (Monaco draws them like a changed word).
+    expect(css).not.toMatch(/\.char-(insert|delete)\b/);
   });
 });
 

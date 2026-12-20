@@ -35,9 +35,14 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
  * Cancel cancels.
  */
 export function Modal({
-  title, subtitle, children, footer, onClose, width = 520, danger = false, warn = false, alert = danger || warn, onEnter, onEscape, bodyClassName = "p-4 overflow-auto", topRule, closeButton = false,
+  title, subtitle, children, footer, onClose, width = 520, height, danger = false, warn = false, alert = danger || warn, onEnter, onEscape, bodyClassName = "p-4 overflow-auto", topRule, closeButton = false,
 }: {
-  title: ReactNode; subtitle?: ReactNode; children: ReactNode; footer?: ReactNode; onClose: () => void; width?: number; danger?: boolean;
+  title: ReactNode; subtitle?: ReactNode; children: ReactNode; footer?: ReactNode; onClose: () => void;
+  /** Pixels, or any CSS length ("92vw"); never wider than the window. */
+  width?: number | string;
+  /** A fixed height (any CSS length, "85vh"), never taller than the window; the body then fills what the header and footer leave. */
+  height?: string;
+  danger?: boolean;
   /** Calm amber alert styling (non-destructive Production confirmation); still behaves as an alertdialog with Cancel focused. */
   warn?: boolean;
   /** A × in the header that closes the dialog (the footer then needs no Close button). Not a tab stop: Esc does the same. */
@@ -136,7 +141,7 @@ export function Modal({
         aria-describedby={subtitle ? `${id}-subtitle` : undefined}
         tabIndex={-1}
         className={`q-modal-dialog bg-panel rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-full outline-none ${danger ? "border-2 border-err shadow-[0_0_50px_rgba(239,68,68,0.3)]" : warn ? "border-2 border-warn/70" : "border border-line"}`}
-        style={{ width, maxWidth: "100%", ...(topRule ? { borderTop: `3px solid ${topRule}` } : {}) }}
+        style={{ width, maxWidth: "100%", ...(height ? { height } : {}), ...(topRule ? { borderTop: `3px solid ${topRule}` } : {}) }}
       >
         <div className={`px-4 py-3 flex items-start gap-2 ${danger ? "bg-err-solid text-white" : warn ? "bg-warn/(--q-warn-row-alpha) border-b border-warn/40 text-fg" : "border-b border-line"}`}>
           <div className="flex-1 min-w-0">
@@ -153,7 +158,7 @@ export function Modal({
             </button>
           )}
         </div>
-        <div className={`${bodyClassName} text-xs`}>{children}</div>
+        <div className={`${bodyClassName} text-xs${height ? " flex-1 min-h-0" : ""}`}>{children}</div>
         {footer && <div className="q-profile-reveal px-4 py-3 bg-panel-2 border-t border-line flex justify-end gap-2.5">{footer}</div>}
       </div>
     </div>

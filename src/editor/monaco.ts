@@ -151,6 +151,10 @@ export function applyMonacoTheme(): boolean {
       "diffEditor.insertedTextBackground": hex("--q-diff-insert"),
       "diffEditor.removedLineBackground": hex("--q-diff-remove"),
       "diffEditor.removedTextBackground": hex("--q-diff-remove"),
+      // The scrollbar shows where every change is, in the loud colours (no text sits on the ruler). The gutter bar and the
+      // changed word's edge are CSS in tokens.css: Monaco's gutter fill would sit behind the line numbers.
+      "diffEditorOverview.insertedForeground": hex("--q-diff-insert-bar"),
+      "diffEditorOverview.removedForeground": hex("--q-diff-remove-bar"),
       "focusBorder": hex("--q-accent"),
       // Find (docs/app-themes §4.3, DA2 R1): Monaco's opaque default dropped tokens to 2.3–2.7:1. A warn tint at 10 % keeps
       // every token at 4.5:1 (comments 4.0) and is never read as the selection or the accent; the current match gets a

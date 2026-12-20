@@ -50,7 +50,17 @@ export type Dialog =
   | { kind: "txSwitch"; tabId: string; resolve: (ok: boolean) => void }
   | { kind: "params"; names: string[]; dialect?: Dialect; resolve: (values: { name: string; value: string; isNull: boolean; type?: string }[] | null) => void }
   | { kind: "confirm"; title: string; body: string; danger?: boolean; ok?: string; cancel?: string; resolve: (ok: boolean) => void }
-  | { kind: "diff"; title: string; left: string; right: string; leftTitle: string; rightTitle: string; resolve?: (ok: boolean) => void; okLabel?: string; language: string }
+  | {
+      kind: "diff"; title: string; left: string; right: string; leftTitle: string; rightTitle: string; resolve?: (ok: boolean) => void; okLabel?: string; language: string;
+      /** Where the left text was read, on its chip after the title: "Sales / db". */
+      leftSource?: string;
+      /** The right text is a tab with unsaved changes: its chip says so. */
+      rightUnsaved?: boolean;
+      /** The left text came from a Production server: the dialog carries the Production rule. */
+      prod?: boolean;
+      /** Opens with Ignore whitespace off (a whitespace-only difference shown on request). Default: on. */
+      showWhitespace?: boolean;
+    }
   | { kind: "execProc"; tabId?: string; profileId: string; database: string; objectId: number }
   | { kind: "cellViewer"; title: string; value: string; language?: string; onSave?: (value: string) => void }
   /** `guard`: the Production confirmation Apply needs (the server's guard): shown in the same dialog, so Apply confirms both. */

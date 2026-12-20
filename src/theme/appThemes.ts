@@ -15,7 +15,7 @@ export const UI_TOKENS = {
   ok: "--q-ok", warn: "--q-warn", err: "--q-err", errSolid: "--q-err-solid", null: "--q-null", sel: "--q-sel",
   active: "--q-active", rowSel: "--q-row-sel", overlaySel: "--q-overlay-sel", warnSolid: "--q-warn-solid",
   warnSolidFg: "--q-warn-solid-fg", ident: "--q-ident", suggestMatch: "--q-suggest-match",
-  diffInsert: "--q-diff-insert", diffRemove: "--q-diff-remove",
+  diffInsert: "--q-diff-insert", diffRemove: "--q-diff-remove", diffInsertBar: "--q-diff-insert-bar", diffRemoveBar: "--q-diff-remove-bar",
 } as const;
 export type UiKey = keyof typeof UI_TOKENS;
 

@@ -53,11 +53,31 @@ vi.mock("../../import/ImportWizardDialog", () => ({ ImportWizardDialog: () => <d
 vi.mock("../../refactor/RenameDialog", () => ({ RenameDialog: () => <div>rename-dialog</div> }));
 vi.mock("../../store/connections", () => ({ useConnections: { getState: () => ({ sessionFor: h.sessionFor }) } }));
 
+// The diff editor's diff: onDidUpdateDiff listeners (fired by the test, as Monaco does once its diff is computed), the
+// changes getLineChanges gives, and the right side's cursor.
+const diffs = { listeners: new Set<() => void>(), changes: [] as any[], line: 1 };
+const right = {
+  setPosition: vi.fn((p: { lineNumber: number }) => { diffs.line = p.lineNumber; }),
+  getPosition: () => ({ lineNumber: diffs.line, column: 1 }),
+  revealLinesInCenter: vi.fn(),
+  getModel: () => ({ getLineCount: () => 100 }),
+};
+Object.assign(h.diff, {
+  onDidUpdateDiff: (cb: () => void) => { diffs.listeners.add(cb); return { dispose: () => diffs.listeners.delete(cb) }; },
+  getLineChanges: () => diffs.changes,
+  getModifiedEditor: () => right,
+});
+/** Monaco computed the diff: these are its changes now. */
+const computed = (changes: any[]) => act(() => { diffs.changes = changes; diffs.listeners.forEach((f) => f()); });
+/** A change as getLineChanges gives it (an end of 0: none on that side). */
+const change = (os: number, oe: number, ms: number, me: number) => ({ originalStartLineNumber: os, originalEndLineNumber: oe, modifiedStartLineNumber: ms, modifiedEndLineNumber: me });
+
 import { Dialogs, oracleArguments } from "../Dialogs";
+import { changeStart, diffSummary, stepChange } from "../DiffDialog";
 import { useUi } from "../../store/ui";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
-import { ENGINES } from "../../engines";
+import { ENGINES, languageOf } from "../../engines";
 import { useSnapshots } from "../../store/snapshots";
 import { useSettings } from "../../store/settings";
 
@@ -459,6 +479,17 @@ describe("params", () => {
 
 describe("diff", () => {
   const diff = (extra: any = {}) => ({ kind: "diff", title: "Compare", left: "a", right: "b", leftTitle: "SERVER", rightTitle: "LOCAL", language: "sql", ...extra });
+  // A changed line (3 → 3–4), a removal after line 10 (orig 11–13), new lines 20–22.
+  const three = [change(3, 3, 3, 4), change(11, 13, 10, 0), change(19, 0, 20, 22)];
+  beforeEach(() => {
+    diffs.listeners.clear();
+    diffs.changes = [];
+    diffs.line = 1;
+    useSettings.setState({ diffLayout: "sideBySide" } as any);
+  });
+  const counter = () => screen.getByRole("status").textContent;
+  const createdWith = () => h.createDiff.mock.lastCall![1];
+
   it("creates a Monaco diff editor with both texts and disposes it on close", () => {
     const { unmount } = render(<Dialogs />);
     show(diff());
@@ -467,8 +498,10 @@ describe("diff", () => {
     expect(h.createModel).toHaveBeenCalledWith("b", "sql");
     expect(h.diff.setModel).toHaveBeenCalled();
     expect(screen.getByText("SERVER")).toBeInTheDocument();
+    expect(diffs.listeners.size).toBe(1);
     unmount();
     expect(h.diff.dispose).toHaveBeenCalled();
+    expect(diffs.listeners.size).toBe(0);
   });
   it("informational diff: Close dismisses the dialog itself", async () => {
     render(<Dialogs />);
@@ -481,6 +514,7 @@ describe("diff", () => {
     const resolve = vi.fn();
     render(<Dialogs />);
     show(diff({ resolve, okLabel: "Overwrite Server Version" }));
+    expect(createdWith()).toMatchObject({ ignoreTrimWhitespace: true });
     const user = userEvent.setup();
     await user.click(screen.getByLabelText("Ignore whitespace"));
     expect(h.diff.updateOptions).toHaveBeenLastCalledWith({ ignoreTrimWhitespace: false });
@@ -488,6 +522,211 @@ describe("diff", () => {
     expect(resolve).toHaveBeenLastCalledWith(true);
     await user.click(screen.getByText("Cancel"));
     expect(resolve).toHaveBeenLastCalledWith(false);
+  });
+  it("a whitespace-only difference shown on request opens with Ignore whitespace off", () => {
+    render(<Dialogs />);
+    show(diff({ showWhitespace: true }));
+    expect(createdWith()).toMatchObject({ ignoreTrimWhitespace: false });
+    expect(screen.getByLabelText("Ignore whitespace")).not.toBeChecked();
+  });
+
+  it("opens on the first change once the diff is computed; until then it stays at the top and waits on nothing", () => {
+    render(<Dialogs />);
+    show(diff());
+    expect(counter()).toBe("Comparing…");
+    expect(right.revealLinesInCenter).not.toHaveBeenCalled();
+    expect(screen.getByText("↓ Next")).toBeDisabled();
+    computed(three);
+    expect(right.setPosition).toHaveBeenLastCalledWith({ lineNumber: 3, column: 1 });
+    expect(right.revealLinesInCenter).toHaveBeenLastCalledWith(3, 4);
+    expect(counter()).toBe("Change 1 of 3");
+    // Later updates (whitespace toggled, a layout) never move the view again by themselves.
+    right.revealLinesInCenter.mockClear();
+    computed(three);
+    expect(right.revealLinesInCenter).not.toHaveBeenCalled();
+    expect(counter()).toBe("Change 1 of 3");
+  });
+  it("a diff with no changes says so; the first change to come later is the one it opens on", () => {
+    render(<Dialogs />);
+    show(diff());
+    computed([]);
+    expect(counter()).toBe("No changes");
+    expect(right.revealLinesInCenter).not.toHaveBeenCalled();
+    computed([change(5, 5, 5, 5)]);
+    expect(right.revealLinesInCenter).toHaveBeenLastCalledWith(5, 5);
+    expect(counter()).toBe("Change 1 of 1");
+  });
+
+  it("Next and Previous step through the changes with a counter and wrap at the ends", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    const user = userEvent.setup();
+    const steps: [string, number, string][] = [
+      ["↓ Next", 11, "Change 2 of 3"], // a removal: the line after it
+      ["↓ Next", 20, "Change 3 of 3"],
+      ["↓ Next", 3, "Change 1 of 3"], // wraps to the first
+      ["↑ Previous", 20, "Change 3 of 3"], // and back to the last
+      ["↑ Previous", 11, "Change 2 of 3"],
+    ];
+    for (const [button, line, text] of steps) {
+      await user.click(screen.getByText(button));
+      expect(right.setPosition).toHaveBeenLastCalledWith({ lineNumber: line, column: 1 });
+      expect(counter()).toBe(text);
+    }
+    // From where the cursor is: a click on line 15 and Next goes to the change below it.
+    diffs.line = 15;
+    await user.click(screen.getByText("↓ Next"));
+    expect(right.revealLinesInCenter).toHaveBeenLastCalledWith(20, 22);
+    expect(counter()).toBe("Change 3 of 3");
+  });
+  it("a removal at the end: Next lands on the last line and then wraps to the first change (it stayed there before)", async () => {
+    const lines = right.getModel;
+    right.getModel = () => ({ getLineCount: () => 20 });
+    try {
+      render(<Dialogs />);
+      show(diff());
+      computed([change(3, 3, 3, 3), change(21, 22, 20, 0)]);
+      const user = userEvent.setup();
+      await user.click(screen.getByText("↓ Next"));
+      expect(right.setPosition).toHaveBeenLastCalledWith({ lineNumber: 20, column: 1 });
+      expect(counter()).toBe("Change 2 of 2");
+      await user.click(screen.getByText("↓ Next"));
+      expect(right.setPosition).toHaveBeenLastCalledWith({ lineNumber: 3, column: 1 });
+      expect(counter()).toBe("Change 1 of 2");
+    } finally {
+      right.getModel = lines;
+    }
+  });
+  it("F7 / Shift+F7 and Alt+F5 / Shift+Alt+F5 step from anywhere in the dialog, before Monaco and the app see them", () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    const box = document.querySelector("[data-q-modal-box]")!;
+    const inner = screen.getByText("SERVER");
+    const keys: [Element, Partial<KeyboardEventInit>, string][] = [
+      [box, { key: "F7" }, "Change 2 of 3"],
+      [inner, { key: "F7" }, "Change 3 of 3"],
+      [inner, { key: "F7", shiftKey: true }, "Change 2 of 3"],
+      [box, { key: "F5", altKey: true }, "Change 3 of 3"],
+      [box, { key: "F5", altKey: true, shiftKey: true }, "Change 2 of 3"],
+    ];
+    for (const [target, init, text] of keys) {
+      const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => { target.dispatchEvent(e); });
+      expect(e.defaultPrevented).toBe(true);
+      expect(counter()).toBe(text);
+    }
+    // Inside Monaco's accessible diff viewer F7 stays its own (it moves the reader between changes).
+    const reader = document.createElement("div");
+    reader.className = "diff-review";
+    box.appendChild(reader);
+    const own = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "F7" });
+    act(() => { reader.dispatchEvent(own); });
+    expect(own.defaultPrevented).toBe(false);
+    reader.remove();
+    // F5 alone, Ctrl+F7: not this dialog's.
+    for (const init of [{ key: "F5" }, { key: "F7", ctrlKey: true }]) {
+      const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => { box.dispatchEvent(e); });
+      expect(e.defaultPrevented).toBe(false);
+    }
+    expect(counter()).toBe("Change 2 of 3");
+  });
+
+  it("the summary counts added and removed lines and the changes, and follows the diff", () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    const summary = document.querySelector("[data-q-diff-summary]")!;
+    const shown = () => summary.querySelector("[data-q-diff-shown]")!.textContent;
+    expect(shown()).toBe("+5 −4 · 3 changes");
+    // Said in words to a screen reader (the signs alone read as "plus five minus four").
+    expect(summary.querySelector(".sr-only")!.textContent).toBe("5 lines added, 4 removed, 3 changes");
+    // Whitespace counted again: fewer changes, and the counter no longer claims a place in the old list.
+    computed([change(11, 13, 10, 0)]);
+    expect(shown()).toBe("+0 −3 · 1 change");
+    expect(counter()).toBe("1 change");
+  });
+  it("diffSummary, changeStart and stepChange", () => {
+    expect(diffSummary(three)).toEqual({ added: 5, removed: 4, changes: 3 });
+    expect(diffSummary([])).toEqual({ added: 0, removed: 0, changes: 0 });
+    expect(three.map((c) => changeStart(c))).toEqual([3, 11, 20]);
+    expect(changeStart(change(1, 2, 0, 0))).toBe(1); // a removal at the top
+    expect([0, 3, 10, 11, 25].map((l) => stepChange(three, l, 1))).toEqual([0, 1, 1, 2, 0]);
+    expect([0, 3, 4, 11, 25].map((l) => stepChange(three, l, -1))).toEqual([2, 2, 0, 0, 2]);
+    expect(stepChange([], 1, 1)).toBe(-1);
+    // A removal after the last line sits on it (line 20 of 20): Next from there goes on, it does not stay.
+    const tail = [change(3, 3, 3, 3), change(21, 22, 20, 0)];
+    expect(changeStart(tail[1], 20)).toBe(20);
+    expect(stepChange(tail, 20, 1, 20)).toBe(0);
+    expect(stepChange(tail, 3, 1, 20)).toBe(1);
+    expect(stepChange(tail, 3, -1, 20)).toBe(1);
+  });
+
+  it("Show full text turns folding off; it starts folded with 3 lines around each change", async () => {
+    render(<Dialogs />);
+    show(diff());
+    expect(createdWith()).toMatchObject({ hideUnchangedRegions: { enabled: true, contextLineCount: 3 } });
+    await userEvent.setup().click(screen.getByLabelText("Show full text"));
+    // The whole fold setting each time: Monaco fills a missing count with its own default.
+    expect(h.diff.updateOptions).toHaveBeenLastCalledWith({ hideUnchangedRegions: { enabled: false, contextLineCount: 3, minimumLineCount: 3, revealLineCount: 20 } });
+  });
+  it("Side by side / Inline is saved in settings and used by the next diff dialog", async () => {
+    render(<Dialogs />);
+    show(diff());
+    // Monaco's own switch to inline in a narrow window is off: the pressed button is what shows.
+    expect(createdWith()).toMatchObject({ renderSideBySide: true, useInlineViewWhenSpaceIsLimited: false });
+    expect(screen.getByText("Side by side")).toHaveAttribute("aria-pressed", "true");
+    await userEvent.setup().click(screen.getByText("Inline"));
+    expect(useSettings.getState().diffLayout).toBe("inline");
+    expect(h.diff.updateOptions).toHaveBeenLastCalledWith({ renderSideBySide: false });
+    expect(screen.getByText("Inline")).toHaveAttribute("aria-pressed", "true");
+    act(() => useUi.getState().closeDialog());
+    show(diff({ title: "Again" }));
+    expect(createdWith()).toMatchObject({ renderSideBySide: false });
+  });
+
+  it("chips: where the server text came from, an unsaved tab, and the Production rule", () => {
+    render(<Dialogs />);
+    show(diff({ leftSource: "Sales / db", rightUnsaved: true, prod: true }));
+    expect(document.querySelector('[data-q-diff-side="left"]')!.textContent).toBe("● SERVER · Sales / db");
+    expect(document.querySelector('[data-q-diff-side="right"]')!.textContent).toBe("● LOCALunsaved");
+    expect((document.querySelector("[data-q-modal-box]") as HTMLElement).style.borderTop).toContain("var(--q-env-prod)");
+  });
+  it("the Apply conflict on Production keeps its red border whole (no rule over its top edge)", () => {
+    render(<Dialogs />);
+    show(diff({ prod: true, okLabel: "Overwrite Server Version", resolve: vi.fn() }));
+    expect((document.querySelector("[data-q-modal-box]") as HTMLElement).style.borderTop).toBe("");
+  });
+  it("Accessible view opens Monaco's line-by-line reader, which F7 no longer opens here", async () => {
+    (h.diff as any).accessibleDiffViewerNext = vi.fn();
+    render(<Dialogs />);
+    show(diff());
+    expect(screen.getByText("Accessible view")).toBeDisabled();
+    computed(three);
+    await userEvent.setup().click(screen.getByText("Accessible view"));
+    expect((h.diff as any).accessibleDiffViewerNext).toHaveBeenCalledTimes(1);
+  });
+  it("no Production rule and no unsaved mark when neither applies", () => {
+    render(<Dialogs />);
+    show(diff());
+    expect(screen.queryByText("unsaved")).toBeNull();
+    expect((document.querySelector("[data-q-modal-box]") as HTMLElement).style.borderTop).toBe("");
+  });
+
+  // Compare is engine-neutral but for the language id: every engine's opens, steps and counts.
+  it.each(Object.keys(ENGINES))("%s: the compare opens in the engine's language and steps and counts its changes", async (engine) => {
+    const language = languageOf(engine as any);
+    render(<Dialogs />);
+    show(diff({ language }));
+    expect(h.createModel).toHaveBeenCalledWith("a", language);
+    expect(h.createModel).toHaveBeenCalledWith("b", language);
+    computed(three);
+    expect(counter()).toBe("Change 1 of 3");
+    await userEvent.setup().click(screen.getByText("↓ Next"));
+    expect(counter()).toBe("Change 2 of 3");
+    expect(document.querySelector("[data-q-diff-shown]")!.textContent).toBe("+5 −4 · 3 changes");
   });
 });
 

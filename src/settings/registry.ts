@@ -415,9 +415,9 @@ export const settingDefs: SettingDef[] = [
 /**
  * Settings keys deliberately not shown as rows: keybindings has its own page; the others are saved state rather than
  * preferences (custom group/profile order, per-database grouping, the Explorer window flags behind explorerMode, where the results panel is
- * docked, the Connect dialog's recent profiles and its muted "name says prod" hints), or have no reader yet.
+ * docked, the diff dialogs' layout (their own toggle), the Connect dialog's recent profiles and its muted "name says prod" hints), or have no reader yet.
  */
-export const notRows: (keyof Settings)[] = ["keybindings", "explorerSchemaGroups", "groupOrder", "profileOrder", "recentProfiles", "prodHintMuted", "formatOnSave", "panelDock"];
+export const notRows: (keyof Settings)[] = ["keybindings", "explorerSchemaGroups", "groupOrder", "profileOrder", "recentProfiles", "prodHintMuted", "formatOnSave", "panelDock", "diffLayout"];
 
 export const defOf = (id: SettingDef["id"]) => settingDefs.find((d) => d.id === id)!;
 

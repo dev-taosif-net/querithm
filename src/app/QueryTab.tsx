@@ -2,6 +2,7 @@ import { BlockingBanner } from "../monitor/BlockingBanner";
 import { useEffect, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import type { IDockviewPanelHeaderProps, IDockviewPanelProps } from "dockview";
+import type { ObjectKind } from "../ipc/contract";
 import { useTabs, type TabState } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { isSingleLineLayout, useSettings } from "../store/settings";
@@ -213,7 +214,7 @@ function ContextBar({ tab }: { tab: TabState }) {
         {b && (
           <>
             <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold tracking-wide border ${prod ? "bg-err/(--q-toast-alpha) border-err/40 text-err" : "bg-accent/15 border-accent/40 text-accent"}`}>
-              BOUND {b.kind === "proc" ? "STORED PROCEDURE" : b.kind === "view" ? "VIEW" : "FUNCTION"}
+              BOUND {BOUND_KIND[b.kind] ?? "OBJECT"}
             </span>
             <span className="q-mono text-fg font-medium truncate">
               {b.database}.{b.schema}.{b.name}
@@ -244,6 +245,12 @@ function ContextBar({ tab }: { tab: TabState }) {
     </div>
   );
 }
+
+/** The bound header's name of each kind (a trigger or a package is no FUNCTION). */
+const BOUND_KIND: Record<ObjectKind, string> = {
+  proc: "STORED PROCEDURE", func: "FUNCTION", tvf: "FUNCTION", view: "VIEW", trigger: "TRIGGER", package: "PACKAGE", packageBody: "PACKAGE BODY",
+  table: "TABLE", type: "TYPE", sequence: "SEQUENCE", synonym: "SYNONYM", dbLink: "DATABASE LINK", foreignServer: "FOREIGN SERVER",
+};
 
 /** Fields of a tab its header shows. Results, executions and the bottom panel change often and never re-render it (D26). */
 function headerFields(t: TabState | undefined) {

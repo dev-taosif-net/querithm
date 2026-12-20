@@ -128,6 +128,18 @@ describe("monaco bootstrap", () => {
     expect(c["editorLineNumber.foreground"]).toBe("#8c949e");
   });
 
+  it("the overview ruler marks every change in the loud --q-diff-*-bar colours; the gutter fill is left to CSS (it sits behind the line numbers)", () => {
+    const s = document.documentElement.style;
+    s.setProperty("--q-diff-insert-bar", "#4abb7a");
+    s.setProperty("--q-diff-remove-bar", "#f84c41");
+    m.applyMonacoTheme();
+    const c = theme().colors;
+    expect(c["diffEditorOverview.insertedForeground"]).toBe("#4abb7a");
+    expect(c["diffEditorOverview.removedForeground"]).toBe("#f84c41");
+    expect(c["diffEditorGutter.insertedLineBackground"]).toBeUndefined();
+    expect(c["diffEditorGutter.removedLineBackground"]).toBeUndefined();
+  });
+
   it("find, squiggles, word highlight and bracket match follow the theme tokens (docs/app-themes §4.3)", () => {
     const s = document.documentElement.style;
     s.setProperty("--q-warn", "#f59e0b");

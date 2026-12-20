@@ -132,6 +132,8 @@ export interface Settings {
    * another (as SSMS shows them), or side by side. New tabs use it; each tab can choose its own in the Results tools.
    */
   resultLayout: "tabs" | "stacked" | "side";
+  /** How every diff dialog (Compare with server, the Apply conflict) shows the two texts: side by side, or inline. */
+  diffLayout: "sideBySide" | "inline";
   /** Interface scale in percent (L26): the webview's page zoom, so text, the grid and the editor grow together (src/app/uiScale.ts). */
   uiScale: number;
   /**
@@ -239,6 +241,7 @@ export const defaultSettings: Settings = {
   notebookStopOnError: true,
   panelDock: "bottom",
   resultLayout: "tabs",
+  diffLayout: "sideBySide",
   uiScale: 100,
   prodConfirmations: "risky",
 };
@@ -258,6 +261,7 @@ const choices: Partial<Record<keyof Settings, readonly string[]>> = {
   theme: ["dark", "light", "system"],
   panelDock: ["bottom", "right"],
   resultLayout: ["tabs", "stacked", "side"],
+  diffLayout: ["sideBySide", "inline"],
   darkTheme: DARK_APP_THEME_IDS,
   lightTheme: LIGHT_APP_THEME_IDS,
   syntaxColors: SYNTAX_CHOICES,

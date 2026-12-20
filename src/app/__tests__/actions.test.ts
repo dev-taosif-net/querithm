@@ -1848,11 +1848,129 @@ describe("objects", () => {
     });
     it("compareWithServer opens a diff of server vs tab", async () => {
       h.rpc.mockResolvedValue({ sql: "server" });
+      // "unsaved": the tab's file has unsaved changes (only a tab with a file is ever dirty).
+      useTabs.getState().update(id, { dirty: true, filePath: "C:/work/p.sql" });
       const p = A.compareWithServer(id);
       await tick();
-      expect(dialogOf("diff")).toMatchObject({ left: "server", right: "alter proc p" });
+      expect(dialogOf("diff")).toMatchObject({
+        left: "server", right: "alter proc p", leftTitle: "SERVER", rightTitle: "THIS TAB", leftSource: "Sales / db", rightUnsaved: true, prod: false, showWhitespace: false,
+      });
       answer("diff", true);
       await p;
+      useTabs.getState().update(id, { filePath: undefined });
+      const q = A.compareWithServer(id);
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ rightUnsaved: false }));
+      answer("diff", true);
+      await q;
+    });
+    it("compareWithServer: an Apply that ends while the server is read gives no verdict and no dialog, but says to compare again", async () => {
+      h.rpc.mockImplementation(async (m: string) => {
+        if (m !== "meta.definition") return {};
+        const b = tabOf(id).boundObject!;
+        useTabs.getState().update(id, { boundObject: { ...b, definitionHash: "h2" } });
+        return { sql: "alter proc p", definitionHash: "h2" };
+      });
+      await A.compareWithServer(id);
+      expect(dialogOf("diff")).toBeUndefined();
+      expect(toasts().at(-1)).toBe("db.dbo.p changed while it was read from the server. Compare again.");
+    });
+    it("compareWithServer on a Production profile marks the dialog", async () => {
+      useProfiles.setState({ profiles: useProfiles.getState().profiles.map((p) => (p.id === "ms1" ? { ...p, environment: "prod" } : p)) });
+      h.rpc.mockResolvedValue({ sql: "server" });
+      const p = A.compareWithServer(id);
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ prod: true }));
+      answer("diff", false);
+      await p;
+    });
+    it("compareWithServer: the same text, or only other line endings, is said in a toast and opens no dialog", async () => {
+      h.rpc.mockResolvedValue({ sql: "alter proc p" });
+      await A.compareWithServer(id);
+      expect(dialogOf("diff")).toBeUndefined();
+      expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "success", text: "db.dbo.p in this tab matches the server." });
+      useUi.setState({ toasts: [] });
+      h.models.get(id).text = "alter proc p\r\nas select 1";
+      h.rpc.mockResolvedValue({ sql: "alter proc p\nas select 1" });
+      await A.compareWithServer(id);
+      expect(dialogOf("diff")).toBeUndefined();
+      expect(toasts().at(-1)).toBe("db.dbo.p in this tab matches the server.");
+    });
+    it("compareWithServer: only whitespace differs: a toast whose Show opens the diff with whitespace shown", async () => {
+      h.models.get(id).text = "alter proc p\n  as select 1  ";
+      h.rpc.mockResolvedValue({ sql: "alter proc p\nas select 1" });
+      await A.compareWithServer(id);
+      expect(dialogOf("diff")).toBeUndefined();
+      const t = useUi.getState().toasts.at(-1)!;
+      expect(t).toMatchObject({ kind: "info", text: "db.dbo.p: only whitespace differs from the server.", action: { label: "Show" } });
+      t.action!.run();
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ left: "alter proc p\nas select 1", right: "alter proc p\n  as select 1  ", showWhitespace: true }));
+      answer("diff", false);
+      // The tab bound to another object before Show (its profile deleted unbinds it): nothing opens.
+      await A.compareWithServer(id);
+      const unbound = useUi.getState().toasts.at(-1)!;
+      const bound = tabOf(id).boundObject;
+      useTabs.getState().update(id, { boundObject: undefined });
+      unbound.action!.run();
+      await tick();
+      expect(dialogOf("diff")).toBeUndefined();
+      useTabs.getState().update(id, { boundObject: { ...bound!, name: "other" } });
+      unbound.action!.run();
+      await tick();
+      expect(dialogOf("diff")).toBeUndefined();
+      // Applied before Show (the hash moved on): the text read is old; said, and nothing opens.
+      useTabs.getState().update(id, { boundObject: { ...bound!, definitionHash: "h2" } });
+      unbound.action!.run();
+      await tick();
+      expect(dialogOf("diff")).toBeUndefined();
+      expect(toasts().at(-1)).toBe("db.dbo.p changed since it was read from the server. Compare again.");
+      useTabs.getState().update(id, { boundObject: bound });
+      // The tab closed before Show: nothing opens.
+      await A.compareWithServer(id);
+      // A toast with the same text is joined to the shown one (its action is the newest): found by its text.
+      const again = useUi.getState().toasts.find((x) => x.text === "db.dbo.p: only whitespace differs from the server.")!;
+      await A.closeTab(id);
+      again.action!.run();
+      await tick();
+      expect(dialogOf("diff")).toBeUndefined();
+    });
+    it("compareWithServer on PostgreSQL: the same toast, named by its database", async () => {
+      const pgTab = A.newQueryTab({
+        profileId: "pg1", database: "app", text: "create or replace view v as select 1",
+        boundObject: { profileId: "pg1", database: "app", objectId: 3, schema: "public", name: "v", kind: "view", definitionHash: "h1" },
+      });
+      useTabs.getState().update(pgTab, { sessionId: "s2" });
+      h.rpc.mockResolvedValue({ sql: "create or replace view v as select 1" });
+      await A.compareWithServer(pgTab);
+      expect(dialogOf("diff")).toBeUndefined();
+      expect(toasts().at(-1)).toBe("app.public.v in this tab matches the server.");
+      h.rpc.mockResolvedValue({ sql: "create or replace view v as select 2" });
+      const p = A.compareWithServer(pgTab);
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ leftSource: "Pg / app", language: "pgsql" }));
+      answer("diff", false);
+      await p;
+    });
+    it("compareWithServer: a line more or less is a change, even a blank one", async () => {
+      h.rpc.mockResolvedValue({ sql: "alter proc p\n" });
+      const p = A.compareWithServer(id);
+      await vi.waitFor(() => expect(dialogOf("diff")).toBeTruthy());
+      answer("diff", false);
+      await p;
+    });
+    it("textDifference judges as the diff with Ignore whitespace on shows it", () => {
+      expect(A.textDifference("a\nb", "a\nb")).toBe("same");
+      expect(A.textDifference("a\r\nb", "a\nb")).toBe("same");
+      expect(A.textDifference("a\rb", "a\nb")).toBe("same");
+      expect(A.textDifference("a\n  b\t", "a\nb")).toBe("whitespace");
+      expect(A.textDifference("a\u00a0\nb", "a\nb")).toBe("whitespace"); // JS trim, as Monaco's
+      expect(A.textDifference("a b", "ab")).toBe("different"); // inside a line, whitespace is a change
+      expect(A.textDifference("a\nb\n", "a\nb")).toBe("different");
+      expect(A.textDifference("a\n\nb", "a\nb")).toBe("different");
+      expect(A.textDifference("", "")).toBe("same");
+      // Monaco shows an empty side as one change even with whitespace ignored.
+      expect(A.textDifference("", "   ")).toBe("different");
+      expect(A.textDifference(" ", "")).toBe("different");
+      // A byte order mark: Monaco's buffer drops it, so the diff would show nothing.
+      expect(A.textDifference("\ufeffa\nb", "a\nb")).toBe("same");
+      expect(A.textDifference("\ufeffa\n b", "a\nb")).toBe("whitespace");
     });
   });
 });

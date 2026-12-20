@@ -28,6 +28,7 @@ import { tabForNewConnection } from "./tabActions";
 import { useConnections } from "../store/connections";
 import { GridConflictsDialog, GridPendingDialog, GridPreviewDialog } from "../results/GridDialogs";
 import { UpdateDialog } from "./UpdateDialog";
+import { DiffDialog } from "./DiffDialog";
 import { assertNever, dialectOf, DIALECTS, engineTraits, markEngine, pgFamily } from "../engines";
 
 // The wizard (and its grid preview) loads when first opened.
@@ -520,58 +521,6 @@ function ParamsDialog({ d }: { d: Extract<Dialog, { kind: "params" }> }) {
           </div>
         ))}
       </div>
-    </Modal>
-  );
-}
-
-function DiffDialog({ d, close }: { d: Extract<Dialog, { kind: "diff" }>; close: () => void }) {
-  const host = useRef<HTMLDivElement>(null);
-  const [ignoreWs, setIgnoreWs] = useState(true);
-  const editor = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
-  useEffect(() => {
-    initMonaco();
-    const ed = monaco.editor.createDiffEditor(host.current!, {
-      readOnly: true, automaticLayout: true, ignoreTrimWhitespace: true, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(),
-      originalEditable: false, scrollBeyondLastLine: false,
-      // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
-      renderLineHighlight: "none",
-    });
-    const original = monaco.editor.createModel(d.left, d.language);
-    const modified = monaco.editor.createModel(d.right, d.language);
-    ed.setModel({ original, modified });
-    editor.current = ed;
-    return () => {
-      ed.dispose();
-      original.dispose();
-      modified.dispose();
-    };
-  }, [d]);
-  useEffect(() => editor.current?.updateOptions({ ignoreTrimWhitespace: ignoreWs }), [ignoreWs]);
-  const done = (ok: boolean) => {
-    if (d.resolve) d.resolve(ok);
-    else close();
-  };
-  return (
-    <Modal
-      title={d.title}
-      onClose={() => done(false)}
-      width={1100}
-      danger={!!d.okLabel}
-      footer={
-        <>
-          <label className="flex items-center gap-1.5 mr-auto text-muted">
-            <input type="checkbox" checked={ignoreWs} onChange={(e) => setIgnoreWs(e.target.checked)} /> Ignore whitespace
-          </label>
-          <button className="q-btn" data-modal-cancel onClick={() => done(false)}>{d.okLabel ? "Cancel" : "Close"}</button>
-          {d.okLabel && <button className="q-btn q-btn-danger" onClick={() => done(true)}>{d.okLabel}</button>}
-        </>
-      }
-    >
-      <div className="grid grid-cols-2 text-[11px] font-bold mb-1">
-        <span className="text-muted">{d.leftTitle}</span>
-        <span className="text-accent">{d.rightTitle}</span>
-      </div>
-      <div ref={host} className="h-[60vh] border border-line rounded" />
     </Modal>
   );
 }
