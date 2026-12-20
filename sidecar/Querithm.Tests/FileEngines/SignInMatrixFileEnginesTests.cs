@@ -240,6 +240,19 @@ public sealed class SignInMatrixFileEnginesTests
         Assert.False(other.Ok);
     }
 
+    [Theory]
+    [MemberData(nameof(Engines))]
+    public async Task Test_connection_lists_no_databases_for_a_file_and_says_why(Engine engine)
+    {
+        // The editor's Database list (TestDatabaseList): a file is one database, so the test connects and says so.
+        await using var r = new Rig(engine);
+        var path = r.NewDatabase();
+        var t = await r.Rpc.ProfileTest(new ProfileTestParams { Profile = r.FileProfile(), FileGrant = Rig.Grant(path), ListDatabases = true });
+        Assert.True(t.Ok, t.Error);
+        Assert.Null(t.Databases);
+        Assert.Contains($"A {(engine == Engine.Sqlite ? "SQLite" : "DuckDB")} connection is one database", t.DatabasesNote);
+    }
+
     // ---------------------------------------------------------------------------------------------- no sign-in fields
 
     [Theory]

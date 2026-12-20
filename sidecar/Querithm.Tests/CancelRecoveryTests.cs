@@ -1650,4 +1650,68 @@ public class CancelRecoveryTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(Wait));
         Assert.Equal(1, calls);
     }
+
+    /// <summary>A connection whose Close ends whatever read is waiting on it, as SqlClient's does for a command.</summary>
+    sealed class ClosingConnection : System.Data.Common.DbConnection
+    {
+        public readonly TaskCompletionSource Closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        [System.Diagnostics.CodeAnalysis.AllowNull] public override string ConnectionString { get; set; } = "";
+        public override string Database => "db";
+        public override string DataSource => "fake";
+        public override string ServerVersion => "1.0";
+        public override ConnectionState State => Closed.Task.IsCompleted ? ConnectionState.Closed : ConnectionState.Open;
+        public override void ChangeDatabase(string databaseName) { }
+        public override void Close() => Closed.TrySetResult();
+        public override void Open() { }
+        protected override System.Data.Common.DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException();
+        protected override System.Data.Common.DbCommand CreateDbCommand() => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task Test_connections_database_list_on_a_server_that_never_acknowledges_the_cancel_still_ends()
+    {
+        // The editor's Database list (TestDatabaseList): a SQL Server read whose cancel is never acknowledged ignores its
+        // token; a grace after the limit the test's own connection is closed under it, so profile.test always answers.
+        var conn = new ClosingConnection();
+        var provider = new MetadataRefreshTests.FakeProvider(new MetadataRefreshTests.SlowMetadata())
+        {
+            CloseAbortsCommand = true,
+            Databases = async _ => { await conn.Closed.Task; throw new InvalidOperationException("A severe error occurred on the current command."); },
+        };
+        using var cts = new CancellationTokenSource(Wait);
+        var r = await TestDatabaseList.ReadAsync(provider, conn, cts.Token, TimeSpan.FromMilliseconds(50), Grace).WaitAsync(Wait);
+        Assert.True(conn.Closed.Task.IsCompleted);
+        Assert.Null(r.Databases);
+        Assert.Contains("took too long", r.Note);
+    }
+
+    [Fact]
+    public async Task Test_connections_database_list_leaves_the_connection_open_where_closing_is_unsafe_or_the_read_stopped()
+    {
+        // An engine where closing does not abort the command keeps its connection, even under a read that ignores the
+        // token past the grace; a read that stops in time keeps it everywhere.
+        var slow = new ClosingConnection();
+        var unsafeClose = new MetadataRefreshTests.FakeProvider(new MetadataRefreshTests.SlowMetadata())
+        {
+            CloseAbortsCommand = false,
+            Databases = async _ => { await Task.Delay(Grace * 3); return []; },
+        };
+        using (var cts = new CancellationTokenSource(Wait))
+            await TestDatabaseList.ReadAsync(unsafeClose, slow, cts.Token, TimeSpan.FromMilliseconds(50), Grace).WaitAsync(Wait);
+        Assert.False(slow.Closed.Task.IsCompleted, "closed where closing does not abort the command");
+
+        var quick = new ClosingConnection();
+        var stopsInTime = new MetadataRefreshTests.FakeProvider(new MetadataRefreshTests.SlowMetadata())
+        {
+            CloseAbortsCommand = true,
+            Databases = async ct => { await Task.Delay(Timeout.Infinite, ct); return []; },
+        };
+        using (var cts = new CancellationTokenSource(Wait))
+        {
+            var r = await TestDatabaseList.ReadAsync(stopsInTime, quick, cts.Token, TimeSpan.FromMilliseconds(50), Grace).WaitAsync(Wait);
+            Assert.Contains("took too long", r.Note);
+        }
+        await Task.Delay(Grace + Grace);
+        Assert.False(quick.Closed.Task.IsCompleted, "closed after the read had stopped");
+    }
 }

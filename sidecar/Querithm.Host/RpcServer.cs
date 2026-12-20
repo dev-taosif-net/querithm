@@ -416,7 +416,14 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
                 return new ProfileTestResult { Ok = false, Error = "Pick the database file first (no access to it was granted).", ElapsedMs = sw.Elapsed.TotalMilliseconds };
             if (p.FileGrant != null) Core.Logging.LogScrubber.RegisterPath(p.FileGrant.Path);
             await using var conn = await s.Sessions.OpenConnectionAsync(profile, provider, p.Secret, p.SshSecret, profile.DatabaseDefault, cts.Token, tunnel, file: p.FileGrant);
-            return new ProfileTestResult { Ok = true, ServerVersion = provider.ServerVersion(conn), ElapsedMs = sw.Elapsed.TotalMilliseconds, Notes = notes.ToArray() };
+            var version = provider.ServerVersion(conn);
+            var elapsed = sw.Elapsed.TotalMilliseconds;
+            // The editor's Database list: read after the connect was timed, and never a reason for the test to fail.
+            var listed = p.ListDatabases ? await Core.Sessions.TestDatabaseList.ReadAsync(provider, conn, cts.Token) : null;
+            return new ProfileTestResult
+            {
+                Ok = true, ServerVersion = version, ElapsedMs = elapsed, Notes = notes.ToArray(), Databases = listed?.Databases, DatabasesNote = listed?.Note,
+            };
         }
         catch (Core.QuerithmException q) when (q.DataPayload is SshHostKey key)
         {

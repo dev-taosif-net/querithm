@@ -81,7 +81,13 @@ public class MetadataRefreshTests
         public IDataCompareDialect? DataCompare => null;
         public IReferenceFinder? References => null;
         public IActivityProvider? Activity => null;
-        public string? FeatureRefusal(Feature feature) => null;
+        /// <summary>What <see cref="ListDatabasesAsync"/> answers (default: no databases).</summary>
+        public Func<CancellationToken, Task<DatabaseInfo[]>>? Databases { get; init; }
+        /// <summary>What <see cref="FeatureRefusal"/> answers (default: every feature is supported).</summary>
+        public Func<Feature, string?>? Refuse { get; init; }
+        /// <summary>Whether closing the connection aborts a running command (SQL Server); default false.</summary>
+        public bool CloseAbortsCommand { get; init; }
+        public string? FeatureRefusal(Feature feature) => Refuse?.Invoke(feature);
         public string? ValidateProfile(Profile profile) => null;
         public ProductInfo Product(DbConnection connection) => new() { Name = "Fake" };
         public ConnectionLifetime LifetimeFor(Profile profile) => ConnectionLifetime.Pooled;
@@ -106,7 +112,7 @@ public class MetadataRefreshTests
         public string? ReadAsString(DbDataReader reader, int ordinal) => null;
         public bool IsPlanResultSet(DbDataReader reader) => false;
         public Task<Capabilities> GetCapabilitiesAsync(DbConnection connection, CancellationToken ct) => throw new NotSupportedException();
-        public Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(Array.Empty<DatabaseInfo>());
+        public Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct) => Databases?.Invoke(ct) ?? Task.FromResult(Array.Empty<DatabaseInfo>());
         public Task ValidateAsync(DbConnection connection, CancellationToken ct) => Task.CompletedTask;
         public void Cancel(DbCommand command) { }
     }

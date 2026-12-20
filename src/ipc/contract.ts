@@ -1421,6 +1421,7 @@ export interface ProfileTestParams {
   secret?: string | null;
   sshSecret?: string | null;
   fileGrant?: FileGrant | null;
+  listDatabases: boolean;
 }
 export interface ProfileTestResult {
   ok: boolean;
@@ -1430,6 +1431,8 @@ export interface ProfileTestResult {
   notes: string[];
   untrustedHostKey?: SshHostKey | null;
   untrustedCertificate?: TlsCertError | null;
+  databases?: DatabaseInfo[] | null;
+  databasesNote?: string | null;
 }
 export interface QueryDoneEvent {
   executionId: string;

@@ -93,7 +93,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         await cmd.ExecuteNonQueryAsync();
     }
 
-    static (IDbProvider Provider, Profile Profile, string Secret) Server(string engine) => engine switch
+    internal static (IDbProvider Provider, Profile Profile, string Secret) Server(string engine) => engine switch
     {
         "pg" or "pg17" => (new PostgresProvider(), new Profile
         {

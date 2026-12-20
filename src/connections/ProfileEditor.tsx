@@ -28,6 +28,7 @@ import { cleanGroupName, compareGroupNames, describeGroupChoice, findGroup } fro
 import { pickDatabaseFile, requestWriteAccess } from "./fileGrants";
 import { loadEngineInfo, offeredEngines, unavailableEngines } from "./engineInfo";
 import { EngineLogo } from "./EngineLogo";
+import { DatabaseField, type DatabaseChoices } from "./DatabasePicker";
 import { DEFAULT_ENGINE, ENGINES as ENGINE_TRAITS, engineTraits, knownEngine } from "../engines";
 
 /** Profile fields only some engines' drivers take. */
@@ -303,6 +304,21 @@ export function transportSummary(p: Pick<Profile, "engine" | "tlsMode" | "trustC
   return { text: "Encrypted · certificate checked", tone: "ok", risk: null };
 }
 
+/**
+ * Whether the Database field offers the server's databases, as the editor shows that field: a server engine whose
+ * connection may open any of them. Oracle's field is a service name (one per connection) and a file engine has none;
+ * the sidecar refuses the list for those with the reason too (TestDatabaseList).
+ */
+export function hasDatabaseList(p: Profile): boolean {
+  return !isLocal(p) && knownEngine(p.engine) !== "oracle";
+}
+
+/** A box the user types into (not a checkbox, radio or button). */
+const NOT_TYPED = new Set(["checkbox", "radio", "button", "submit", "reset", "range", "color", "file"]);
+function isTextField(el: EventTarget | null): boolean {
+  return el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !NOT_TYPED.has(el.type));
+}
+
 /** The name offered until the user types one: host / database for a server, the file's name for a file. */
 export function suggestedName(p: Profile): string {
   if (isLocal(p)) return locationOf(p) === "file" ? (p.file?.displayName ?? "") : `${engineTraits(p.engine).shortLabel} (in-memory)`;
@@ -410,6 +426,19 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     return source ? { p: duplicateProfile(source), known: true, fromEnv: source.environment } : { p: empty(preset ?? DEFAULT_ENGINE), known: false };
   });
   const [p, setP] = useState<Profile>(start.p);
+  // The fields as they are now, for an answer that arrives after the user went on typing (the Database list).
+  const pRef = useRef(p);
+  pRef.current = p;
+  // Every edit the user makes while the editor is open (any input event, the secret fields and drafts included): a
+  // Database list that arrives after one does not open over the user's typing.
+  const editsRef = useRef(0);
+  useEffect(() => {
+    const count = (e: Event) => {
+      if (isTextField(e.target)) editsRef.current++; // ticking a box or choosing an option is not typing
+    };
+    document.addEventListener("input", count, true);
+    return () => document.removeEventListener("input", count, true);
+  }, []);
   // A new profile names neither its server type nor its environment until the user picks them (a preset names the type).
   const [engineChosen, setEngineChosen] = useState(start.known || !!preset);
   const [animated, setAnimated] = useState(false);
@@ -458,6 +487,10 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
   const [sshSecretTouched, setSshSecretTouched] = useState(false);
   const [sshForget, setSshForget] = useState(false);
   const [test, setTest] = useState<{ ok: boolean; text: string; key: string } | null>(null);
+  // The Database field's list from the last Test, kept with the endpoint it was read from (endpointKey: server, sign-in,
+  // encryption, tunnel), so it is offered only while the fields still point there; the database itself may change.
+  const [dbChoices, setDbChoices] = useState<(DatabaseChoices & { key: string }) | null>(null);
+  const [dbOpen, setDbOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<"parse" | "test" | "save" | "saveConnect" | null>(null);
   const busyRef = useRef(false);
   const mountedRef = useRef(true);
@@ -576,6 +609,19 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
   // What a test result belongs to: a later change to anything that reaches the server marks it out of date.
   const connKey = testKey(p, secret, sshSecret, [forget, sshForget]);
   const testStale = !!test && test.key !== connKey;
+  // The Database field's list belongs to the server it was read from; the tip shows until the user has a name or a list.
+  const dbList = dbChoices && dbChoices.key === endpointKey(p) ? dbChoices : null;
+  const dbHint = !hasDatabaseList(p)
+    ? null
+    : dbList
+      ? (dbList.items.length
+        ? (dbOpen ? null : `${dbList.items.length} database${dbList.items.length === 1 ? "" : "s"} found. Click the field to choose one, or type a name.`)
+        : dbList.note ?? "The server listed no databases you can open. Type the name instead.")
+      : ownDatabase(p) ? null : "Not sure of the name? Test connection lists this server's databases.";
+  // A list that no longer applies (another server) never opens by itself when the fields come back to it.
+  useEffect(() => {
+    if (dbOpen && !dbList) setDbOpen(false);
+  }, [dbOpen, dbList]);
   const dirty = profileText(p) !== initial || !!secret || !!sshSecret || forget || sshForget || !!connStr || (!start.known && (engineChosen !== !!preset || envChosen));
 
   /** A tunnel needs its bastion and user (the sidecar would refuse an empty one with a driver message). */
@@ -666,7 +712,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     }
   };
 
-  const probe = async (d: Draft): Promise<{ ok: boolean; text: string; key: string; cert?: TlsCertError }> => {
+  const probe = async (d: Draft, listDatabases = false): Promise<{ ok: boolean; text: string; key: string; cert?: TlsCertError; listed?: DatabaseChoices }> => {
     const endpointChanged = !!existing && endpointKey(existing) !== endpointKey(d.p);
     const kindChanged = !!existing && needsSecretFor(existing.auth) && needsSecretFor(d.p.auth) && secretKind(existing.auth) !== secretKind(d.p.auth);
     const sshKindChanged = !!existing?.ssh && !!d.p.ssh && existing.ssh.auth !== d.p.ssh.auth;
@@ -678,6 +724,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     for (let round = 0; round < 2; round++) {
       const r = await rpc("profile.test", {
         profileId: typed && sshTyped ? null : existing!.id, profile: d.p, secret: typed ? d.secret : null, sshSecret: sshTyped ? (sshSecret || (sshForget || sshKindChanged || endpointChanged ? "" : null)) : null,
+        listDatabases,
       });
       // An untrusted bastion key is shown to the user, never accepted automatically.
       if (!r.ok && r.untrustedHostKey && round === 0) {
@@ -689,20 +736,33 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
       }
       const notes = r.notes.length ? ` — ${r.notes.join(" ")}` : "";
       if (r.ok) {
-        return { ok: true, text: `Connected: ${shownVersion(r.serverVersion)} (${Math.round(r.elapsedMs)} ms)${d.p.ssh ? " through the SSH tunnel" : ""}${notes}`, key };
+        const items = Array.isArray(r.databases) ? r.databases.filter((x) => typeof x?.name === "string" && x.name.length > 0) : null;
+        const listed = listDatabases && (items || r.databasesNote) ? { items: items ?? [], note: r.databasesNote ?? null } : undefined;
+        const found = items?.length ? ` · ${items.length} database${items.length === 1 ? "" : "s"}` : "";
+        return { ok: true, text: `Connected: ${shownVersion(r.serverVersion)} (${Math.round(r.elapsedMs)} ms)${d.p.ssh ? " through the SSH tunnel" : ""}${found}${notes}`, key, listed };
       }
       return { ok: false, text: r.error || "Failed", key, cert: r.untrustedCertificate ?? undefined };
     }
     return { ok: false, text: "Failed", key };
   };
 
-  const runTest = async (override?: Draft) => {
+  /**
+   * Test connection. It also lists the server's databases for the Database field (an engine with one database per
+   * connection has no list), and opens that list when the field still holds no name of the user's own, or when the
+   * field's list button asked for it (`openList`).
+   */
+  const runTest = async (override?: Draft, { openList = false }: { openList?: boolean } = {}) => {
     if (!beginBusy("test")) return;
     setShowSummary(false);
     setTest(null);
     setCertOffer(null);
     setSaveConnectFailedKey(null);
     let activeKey = connKey;
+    // Where focus was and how many edits were made when the test started (before a pasted string is read): "typing
+    // during the test" is any edit since (a field, the password, the paste box) or focus moved into another text field.
+    // Focus alone does not say it: WebKit (macOS) and the footer leave focus in the last field after a mouse click.
+    const startFocus = document.activeElement;
+    const startEdits = editsRef.current;
     try {
       const d = override ? { ...override, p: withDefaultHost(withName(override.p)) } : await draft();
       if (!d) return;
@@ -718,13 +778,28 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
         reveal([], tunnel.map((x) => x.key));
         return setTest({ ok: false, text: tunnel[0].text, key: activeKey });
       }
-      const res = await probe(d);
+      const res = await probe(d, hasDatabaseList(d.p));
       if (!mountedRef.current) return;
       if (!res.ok && res.cert) {
         setOpen((o) => ({ ...o, enc: true }));
         setCertOffer({ cert: res.cert, key: res.key, fromSaveConnect: false });
       }
       setTest({ ok: res.ok, text: res.text, key: res.key });
+      if (!res.ok) setDbChoices(null); // a list read with settings that no longer connect is not offered again
+      else if (res.listed) {
+        const key = endpointKey(d.p);
+        setDbChoices({ ...res.listed, key });
+        // Test connection only loads the list (the field opens it on a click, owner's choice 2026-12-20); the field's
+        // button asked for it to open. Decided on the fields as they are now, only while they still point at the server
+        // that was listed, and never over typing the user did while the test ran (the list takes focus into the field).
+        const now = pRef.current;
+        const el = document.activeElement;
+        const typing = editsRef.current !== startEdits || (isTextField(el) && el !== startFocus);
+        if (openList && endpointKey(now) === key && !typing) {
+          const seen = editsRef.current;
+          requestAnimationFrame(() => mountedRef.current && editsRef.current === seen && setDbOpen(true));
+        }
+      }
     } catch (e) {
       if (mountedRef.current) setTest({ ok: false, text: (e as Error).message || "Failed", key: activeKey });
     } finally {
@@ -947,6 +1022,10 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     setUndo({ before: p, access, text: `Switched to ${t.shortLabel}: ${changes.join("; ")}.` });
     pickEngine(e);
   };
+  /** A database name of the user's own: typed (not the engine's default), or the one this saved profile already names. */
+  function ownDatabase(x: Profile): boolean {
+    return typedOver(x).database || (!!existing?.databaseDefault && x.databaseDefault === existing.databaseDefault);
+  }
   /** Which of the current user and database the user typed (a value equal to this engine's default was not typed). */
   function typedOver(x: Profile) {
     const t = engineTraits(x.engine);
@@ -1447,17 +1526,24 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                 <div className={`${GRID} items-start`}>
                   <label htmlFor={`${fid}-db`} className={`${LABEL} h-8 flex items-center`}>{oracleSid ? "SID" : "Service name"}</label>
                   <div className="min-w-0 space-y-1">
-                    <input
-                      id={`${fid}-db`} ref={refs.service} className={`${INPUT} q-mono`} value={p.databaseDefault ?? ""} onChange={(e) => set({ databaseDefault: e.target.value || null })}
-                      placeholder={oracleSid ? "ORCL" : "FREEPDB1"} autoComplete="off" spellCheck={false} aria-required {...invalidProps("service")}
+                    <DatabaseField
+                      inputProps={{ id: `${fid}-db`, ref: refs.service, className: `${INPUT} q-mono`, placeholder: oracleSid ? "ORCL" : "FREEPDB1", "aria-required": true, ...invalidProps("service") }}
+                      value={p.databaseDefault ?? ""} onType={(v) => set({ databaseDefault: v || null })}
+                      choices={null} loading={false} open={false} onOpenChange={() => {}} onLoad={() => {}} onPick={() => {}}
+                      unavailable={`An Oracle connection reaches one ${oracleSid ? "instance" : "service"}, so there is no list to choose from. Type the ${oracleSid ? "SID" : "service name"}.`}
                     />
                     {errorLine("service")}
                     <Check checked={oracleSid} onChange={(v) => set({ options: { ...(p.options ?? {}), [ORACLE_SID_OPTION]: String(v) } })}>Connect by SID (older servers without a service name)</Check>
                   </div>
                 </div>
               ) : (
-                <Row label="Database" htmlFor={`${fid}-db`}>
-                  <input id={`${fid}-db`} className={`${INPUT} q-mono`} value={p.databaseDefault ?? ""} onChange={(e) => set({ databaseDefault: e.target.value || null })} placeholder={traits.defaultDatabase ?? "(login default)"} autoComplete="off" spellCheck={false} />
+                <Row label="Database" htmlFor={`${fid}-db`} hint={dbHint && <span data-q-db-hint>{dbHint}</span>} hintId={`${fid}-db-hint`}>
+                  <DatabaseField
+                    inputProps={{ id: `${fid}-db`, className: `${INPUT} q-mono`, placeholder: traits.defaultDatabase ?? "(login default)", "aria-describedby": dbHint ? `${fid}-db-hint` : undefined }}
+                    value={p.databaseDefault ?? ""} onType={(v) => set({ databaseDefault: v || null })}
+                    choices={dbList} loading={busyAction === "test"} open={dbOpen && !!dbList} onOpenChange={setDbOpen}
+                    onLoad={() => void runTest(undefined, { openList: true })} onPick={(name) => set({ databaseDefault: name })}
+                  />
                 </Row>
               )}
             </Section>

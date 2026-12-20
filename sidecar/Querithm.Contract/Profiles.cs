@@ -162,6 +162,11 @@ public sealed record ProfileTestParams
     public string? SshSecret { get; init; }
     /// <summary>A file profile's grant, injected by the shell (Phase D0c).</summary>
     public FileGrant? FileGrant { get; init; }
+    /// <summary>
+    /// Also list the server's databases for the editor's Database field (<see cref="ProfileTestResult.Databases"/>), on
+    /// the connection the test opened. A list that cannot be read never fails the test.
+    /// </summary>
+    public bool ListDatabases { get; init; }
 }
 
 /// <summary>Microsoft Entra device-code sign-in: show the code and URL to the user.</summary>
@@ -214,6 +219,14 @@ public sealed record ProfileTestResult
     public SshHostKey? UntrustedHostKey { get; init; }
     /// <summary>The server's TLS certificate could not be verified (self-signed, unknown CA, host mismatch or expired).</summary>
     public TlsCertError? UntrustedCertificate { get; init; }
+    /// <summary>
+    /// With <see cref="ProfileTestParams.ListDatabases"/> on a test that connected: the databases this login may open, the
+    /// user's first and the server's own after (at most <c>TestDatabaseList.MaxListed</c>, each name one profile.save
+    /// accepts). Null when not asked for, or when the list could not be read (<see cref="DatabasesNote"/> says why).
+    /// </summary>
+    public DatabaseInfo[]? Databases { get; init; }
+    /// <summary>Why <see cref="Databases"/> is missing or shortened (the engine has one database per connection, no permission, a timeout).</summary>
+    public string? DatabasesNote { get; init; }
 }
 
 public sealed record ParseConnectionStringParams
