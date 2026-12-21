@@ -5,10 +5,11 @@
 // - It shows 200 ms after a mouse-up that leaves a selection, never for a keyboard selection, at the selection's active
 //   end: below it when the selection was made downwards, above it when upwards; when there is no room there, beyond the
 //   other end; never over the selection (with no room either side it does not show).
-// - It hides on Esc (the first Esc: the selection stays), typing or any other key, a selection change, a scroll, a
+// - It hides on Esc (the first Esc: the selection stays), typing or any other key the editor sees (app shortcuts are
+//   handled before it: F5 ends it through the run starting, Ctrl+/ through the edit), a selection change, a scroll, a
 //   resize, blur, a new mouse press, a model change, the tab's run starting, and the editor's disposal.
 // - Clicks in its first 300 ms are ignored: the bar appears under a pointer that is still moving.
-// - Nothing listens per keystroke while it is hidden: only the editor's mouse-up and dispose events. The listeners that
+// - Nothing listens per keystroke while it is hidden: only the editor's mouse events and dispose. The listeners that
 //   hide it exist only between a mouse-up and the hide (CLAUDE.md "Zero frame drops on hot paths").
 // - Run reads what the selection holds from the engine's tokens (selectionScope.ts, S0's rule): a selection of comments or
 //   blank space greys Run with the reason, as the top bar's count says it.
@@ -26,6 +27,8 @@ export const CLICK_GUARD_MS = 300;
 export const BAR_ROOM_PX = 30;
 
 const ID = "querithm.selectionBar";
+/** Monaco's MouseTargetType for a press that selects: GUTTER_LINE_NUMBERS, CONTENT_TEXT, CONTENT_EMPTY. */
+const MADE_BY_PRESS = new Set([3, 6, 7]);
 // Monaco's ContentWidgetPositionPreference (editor.api.d.ts), as numbers so this module does not load Monaco itself.
 const ABOVE = 1 as monaco.editor.ContentWidgetPositionPreference;
 const BELOW = 2 as monaco.editor.ContentWidgetPositionPreference;
@@ -248,7 +251,6 @@ function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone:
       editor.onDidScrollChange(() => hide()),
       editor.onDidLayoutChange(() => hide()),
       editor.onDidBlurEditorWidget(() => hide()),
-      editor.onMouseDown((e) => void (!inBar(e) && hide())),
       editor.onKeyDown((e) => {
         // Modifiers alone (Shift before a click, Ctrl of a coming shortcut) keep it.
         if (["Shift", "Control", "Alt", "Meta"].includes((e.browserEvent as KeyboardEvent | undefined)?.key ?? "")) return;
@@ -262,14 +264,45 @@ function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone:
     );
   }
 
+  /** The selection as Monaco left it at the press (it sets the selection before it reports the press). */
+  let atPress = "";
+  /** A press in this editor not yet released, and what it was on: a mouse-up without one (a drag from the results panel
+   *  that ends over the editor) shows nothing. */
+  let press: { type: number | undefined } | null = null;
+  const selKey = () => {
+    const s = editor.getSelection();
+    return s ? `${s.startLineNumber}:${s.startColumn}:${s.endLineNumber}:${s.endColumn}` : "";
+  };
   const always: Disposable[] = [
+    editor.onMouseDown((e) => {
+      if (inBar(e)) return;
+      hide();
+      atPress = selKey();
+      // The left button only (a right-click's release lands on the context menu).
+      press = (e as { event?: { leftButton?: boolean } }).event?.leftButton === false ? null : { type: (e as { target?: { type?: number } }).target?.type };
+      // A press released outside the editor gets no editor mouse-up: the window's release forgets it once this
+      // event has reached the editor (a later release over the editor then shows nothing).
+      if (press) {
+        const win = editor.getDomNode()?.ownerDocument?.defaultView;
+        const pending = press;
+        win?.addEventListener("mouseup", () => timers.set(() => void (press === pending && (press = null)), 0), { capture: true, once: true });
+      }
+    }),
     editor.onMouseUp((e) => {
       if (inBar(e)) return;
       hide();
+      const pressed = press;
+      press = null;
+      if (!pressed) return;
       // The left button only: a right-click opens the context menu.
       if ((e as { event?: { leftButton?: boolean } }).event?.leftButton === false) return;
       const sel = editor.getSelection();
       if (!sel || sel.isEmpty() || !useSettings.getState().selectionActions) return;
+      // A selection made by this press: a drag changed it, or the press was on the text or the line numbers (a double
+      // or Shift+click sets it at the press). A click on a folding chevron, a breakpoint, a quick-diff bar, the find
+      // widget or the scrollbar leaves an older selection (one whose bar Esc hid) without a bar. The press's target
+      // decides, not the release's (a press on a chevron that drifts onto the text).
+      if (selKey() === atPress && !(pressed.type !== undefined && MADE_BY_PRESS.has(pressed.type))) return;
       arm();
       timer = timers.set(show, SHOW_DELAY_MS);
     }),

@@ -318,7 +318,7 @@ select {
    1 px inset default (checked in Chrome on the built CSS). */
 /* The bar's focus ring sits outside the control, 2 px: the 1 px inset default disappears on a bordered control.
    :where() keeps it at the default's specificity (it wins by coming later), so a solid button's own ring wins in the bar. */
-:where(.q-topbar) :focus-visible {
+:where(.q-topbar, .q-titlebar) :focus-visible {
   outline: 2px solid var(--q-focus-ring, var(--q-accent));
   outline-offset: 1px;
 }
@@ -1548,7 +1548,6 @@ select {
   color: var(--q-fg);
   white-space: nowrap;
   user-select: none;
-  z-index: 5;
 }
 .monaco-editor .q-selection-bar .q-sb-btn {
   display: flex;

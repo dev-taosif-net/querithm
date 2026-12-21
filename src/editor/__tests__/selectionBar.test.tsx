@@ -70,17 +70,20 @@ function setup(o: { prod?: boolean; unavailable?: string; tab?: Record<string, u
     editor.selection = s as never;
     editor.selectionCbs.forEach((cb) => cb({}));
   };
-  const mouseUp = (e: unknown = { event: { leftButton: true } }) => editor.mouseUpCbs.forEach((cb) => cb(e));
+  // Monaco's MouseTargetType: 6 CONTENT_TEXT, 4 GUTTER_LINE_DECORATIONS (a folding chevron), 2 the glyph margin.
+  const mouseDown = (e: unknown = { target: { type: 6 } }) => editor.mouseDownCbs.forEach((cb) => cb(e));
+  const mouseUp = (e: unknown = { target: { type: 6 }, event: { leftButton: true } }) => editor.mouseUpCbs.forEach((cb) => cb(e));
   // The bar inside the widget's node (Monaco owns that node's display).
   const bar = () => (editor.widgets.get("querithm.selectionBar")?.getDomNode() as HTMLElement | undefined)?.querySelector<HTMLElement>("[data-q-selection-bar]") ?? undefined;
   const btn = (k: string) => bar()!.querySelector<HTMLButtonElement>(`[data-q-sb="${k}"]`)!;
   /** A drag that ends with a selection, then the delay. */
   const dragSelect = (s = selection(1, 1, 2, 10)) => {
+    mouseDown();
     select(s);
     mouseUp();
     advance(SHOW_DELAY_MS);
   };
-  return { host, editor, model, advance, uninstall, select, mouseUp, bar, btn, dragSelect, listenersAtRest, timers };
+  return { host, editor, model, advance, uninstall, select, mouseDown, mouseUp, bar, btn, dragSelect, listenersAtRest, timers };
 }
 
 beforeEach(() => {
@@ -93,6 +96,7 @@ beforeEach(() => {
 describe("the selection bar", () => {
   it("shows 200 ms after a mouse-up that leaves a selection, with the user's shortcuts", () => {
     const t = setup();
+    t.mouseDown();
     t.select();
     t.mouseUp();
     expect(t.bar()).toBeUndefined();
@@ -116,14 +120,79 @@ describe("the selection bar", () => {
     t.select();
     t.advance(1000);
     expect(t.bar()).toBeUndefined();
+    t.mouseDown();
     t.select(selection(2, 3, 2, 3));
     t.mouseUp();
     t.advance(1000);
     expect(t.bar()).toBeUndefined();
+    t.mouseDown();
     t.select();
-    t.mouseUp({ event: { leftButton: false } });
+    t.mouseUp({ target: { type: 6 }, event: { leftButton: false } });
     t.advance(1000);
     expect(t.bar()).toBeUndefined();
+  });
+
+  it("a click in the gutter, the find widget or the scrollbar never brings back the bar of an older selection", () => {
+    const t = setup();
+    t.dragSelect();
+    t.editor.keyDownCbs.forEach((cb) => cb({ browserEvent: { key: "Escape" }, preventDefault() {}, stopPropagation() {} }));
+    expect(t.bar()).toBeUndefined();
+    for (const type of [4, 2, 12, 11, undefined]) {
+      t.mouseDown({ target: { type } });
+      t.mouseUp({ target: { type }, event: { leftButton: true } });
+      t.advance(1000);
+      expect(t.bar(), `target ${type}`).toBeUndefined();
+    }
+  });
+
+  it("a mouse-up without a press in this editor, or after a press on the gutter that drifts onto the text, shows nothing", () => {
+    const t = setup();
+    t.select();
+    // A drag that started in the results panel and ends over the editor: no press here.
+    t.mouseUp();
+    t.advance(1000);
+    expect(t.bar()).toBeUndefined();
+    // A press on a folding chevron released over the text: the older selection stays without a bar.
+    t.mouseDown({ target: { type: 4 } });
+    t.mouseUp();
+    t.advance(1000);
+    expect(t.bar()).toBeUndefined();
+  });
+
+  it("a press released outside the editor, or a right-click, leaves no press for a later foreign mouse-up", () => {
+    const t = setup();
+    (t.editor.dom as unknown as { ownerDocument: Document }).ownerDocument = document;
+    // A drag-select released over the results panel: the window sees the release, the editor does not.
+    t.mouseDown();
+    t.select();
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    t.advance(0);
+    // Then the splitter is dragged and released over the editor.
+    t.mouseUp();
+    t.advance(1000);
+    expect(t.bar()).toBeUndefined();
+    // A right-click (its release lands on the context menu), then a foreign release over the editor.
+    t.mouseDown({ target: { type: 6 }, event: { leftButton: false } });
+    t.mouseUp();
+    t.advance(1000);
+    expect(t.bar()).toBeUndefined();
+    // A press and release in the editor still shows it: the editor's mouse-up comes before the window's release is settled.
+    t.mouseDown();
+    t.select(selection(1, 1, 3, 2));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    t.mouseUp();
+    t.advance(SHOW_DELAY_MS);
+    expect(t.bar()).toBeDefined();
+  });
+
+  it("a drag that ends over the gutter still shows it: the press changed the selection", () => {
+    const t = setup();
+    t.editor.selection = null;
+    t.mouseDown();
+    t.select();
+    t.mouseUp({ target: { type: 4 }, event: { leftButton: true } });
+    t.advance(SHOW_DELAY_MS);
+    expect(t.bar()).toBeDefined();
   });
 
   it("stays off while the setting is off", () => {
@@ -169,6 +238,7 @@ describe("the selection bar", () => {
     });
     it(`a pending bar never shows after ${name}`, () => {
       const t = setup();
+      t.mouseDown();
       t.select();
       t.mouseUp();
       fire(t);
@@ -282,6 +352,7 @@ describe("the selection bar", () => {
     expect(t.editor.disposeCbs.size).toBe(0);
     t.uninstall();
     const u = setup();
+    u.mouseDown();
     u.select();
     u.mouseUp();
     u.uninstall();
