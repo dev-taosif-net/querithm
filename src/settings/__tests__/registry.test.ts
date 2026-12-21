@@ -37,6 +37,18 @@ describe("settings registry", () => {
     for (const q of ["selection bar", "run selection", "don't show again"]) expect(searchSettings(q).map((x) => x.id), q).toContain("selectionActions");
   });
 
+  // Two-row top bar plan S3 (§3.2): Querithm (two rows) / System, System by default until S4, applied at the next start.
+  it("Title bar offers Querithm (two rows) and System, System by default, and says why it does nothing in the browser", () => {
+    const d = defOf("titleBar");
+    expect(d.page).toBe("appearance");
+    expect(d.control).toEqual({ kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] });
+    expect(defaultSettings.titleBar).toBe("system");
+    expect(d.description).toMatch(/next start/);
+    // The tests run outside the desktop app, as the browser dev mode does.
+    expect(d.disabledWhy?.(s())).toMatch(/desktop app/);
+    for (const q of ["title bar", "two rows", "window frame"]) expect(searchSettings(q).map((x) => x.id), q).toContain("titleBar");
+  });
+
   it("rows have unique ids, known pages and their defaults inside their own range and choices", () => {
     expect(new Set(settingDefs.map((d) => d.id)).size).toBe(settingDefs.length);
     for (const d of settingDefs) {

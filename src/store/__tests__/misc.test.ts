@@ -360,6 +360,20 @@ describe("settings store", () => {
     useSettings.getState().set({ resultLayout: "tabs" });
   });
 
+  it("the title bar (two-row top bar S3): System by default; only Querithm (two rows) or System is kept", async () => {
+    expect(defaultSettings.titleBar).toBe("system");
+    rpc.mockResolvedValueOnce([{ key: "ui.settings", valueJson: JSON.stringify({ titleBar: "frameless" }) }]);
+    await useSettings.getState().load();
+    expect(useSettings.getState().titleBar).toBe("system");
+    rpc.mockResolvedValueOnce([{ key: "ui.settings", valueJson: JSON.stringify({ titleBar: "app" }) }]);
+    await useSettings.getState().load();
+    expect(useSettings.getState().titleBar).toBe("app");
+    useSettings.getState().set({ titleBar: 1 as never });
+    expect(useSettings.getState().titleBar).toBe("app");
+    useSettings.getState().set({ titleBar: "system" });
+    expect(useSettings.getState().titleBar).toBe("system");
+  });
+
   it("the tab layout: Single line by default; an unknown value in store.db or from set() is refused", async () => {
     expect(defaultSettings.tabLayout).toBe("singleLine");
     rpc.mockResolvedValueOnce([{ key: "ui.settings", valueJson: JSON.stringify({ tabLayout: "threeLines" }) }]);

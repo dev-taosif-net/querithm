@@ -1,12 +1,13 @@
 // Every user preference shown in Settings, declared once (settings redesign 2026-10-30): the page draws its rows from
 // here, search reads the labels, descriptions and keywords, and "modified" / reset compare with defaultSettings. No
-// React and no app imports beyond the settings store and the pure Explorer layout rules.
+// React and no app imports beyond the settings store, the pure Explorer layout rules and the window chrome rule.
 import { defaultSettings, settingLimits, type Settings } from "../store/settings";
 import { modeOf } from "../explorer/layoutState";
 import { engineNames, ENGINES, ENGINES_BY_PLACE } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { FONT_WEIGHT_LABELS, FONT_WEIGHTS, GRID_DENSITIES, GRID_DENSITY_LABELS } from "../theme/fonts";
 import { FALLBACK_FONT_LABEL, fontKeyInUse, missingFontWarning, SMALL_TEXT_NOTE, SMALL_TEXT_PX } from "./fontSettings";
+import { titleBarAtStart, titleBarUnavailable } from "../app/windowChrome";
 
 export type PageId = "appearance" | "editor" | "formatting" | "execution" | "tabs" | "explorer" | "keyboard" | "about";
 
@@ -122,6 +123,19 @@ export const settingDefs: SettingDef[] = [
     control: { kind: "number", ...settingLimits.uiScale, unit: "%" }, keywords: ["zoom", "scale", "text size", "font", "bigger", "smaller", "magnify", "accessibility", "low vision"],
     // The layout is laid out for windows of at least 960 × 560; scaled up, the window needs as much more room.
     note: (s) => (s.uiScale > 100 ? `At ${s.uiScale} % the layout has the room of the smallest window (960 × 560) only in a window of at least ${Math.round(9.6 * s.uiScale)} × ${Math.round(5.6 * s.uiScale)}.` : null),
+  },
+  {
+    // Two-row top bar plan S3 (§3.2): the switch exists now; S4 makes "Querithm (two rows)" frameless and the default.
+    id: "titleBar", keys: ["titleBar"], page: "appearance", group: "Window", label: "Title bar",
+    description: "Querithm (two rows): the search, History and Settings get a row of their own at the top, and the toolbar below keeps the query's tools. System: one row of tools. Used from the next start.",
+    control: { kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] },
+    keywords: ["title bar", "titlebar", "window", "frame", "decorations", "two rows", "toolbar", "native", "system", "layout"],
+    disabledWhy: () => titleBarUnavailable(),
+    // Applied at start only: the window and the layout agree for the whole run.
+    note: (s) => {
+      const at = titleBarAtStart();
+      return at && s.titleBar !== at ? "Restart Querithm to see this change." : null;
+    },
   },
   // Appearance › Readability, Editor font, Results grid font (ARCHITECTURE §12 "Fonts").
   {

@@ -115,3 +115,36 @@ describe("F6 and the tab strip (D22)", () => {
     expect(focused()).toBe("two");
   });
 });
+
+// Two-row top bar plan S3: row 1 (the title bar, "Application") comes before row 2 when it is shown; with the one-row
+// layout it is absent and F6 starts at the top bar as before (the cases above).
+describe("F6 and the title bar (two-row layout)", () => {
+  beforeEach(() => {
+    const row1 = document.createElement("div");
+    row1.dataset.focusRegion = "titlebar";
+    row1.innerHTML = `<div role="toolbar" aria-label="Application"><button tabindex="-1">Go back</button><button tabindex="0">Settings</button></div>`;
+    document.body.prepend(row1);
+    shown(row1);
+  });
+
+  it("F6 goes title bar → top bar → editor → results → title bar, each at its current tab stop", () => {
+    cycleFocus(1);
+    expect(focused()).toBe("Settings");
+    cycleFocus(1);
+    expect(focused()).toBe("Run");
+    cycleFocus(1);
+    expect(focused()).toBe("TEXTAREA");
+    cycleFocus(1);
+    expect(focused()).toBe("Results");
+    cycleFocus(1);
+    expect(focused()).toBe("Settings");
+  });
+
+  it("Shift+F6 from the top bar goes back to the title bar, and from the title bar to the last area", () => {
+    (document.querySelector('[data-focus-region="toolbar"] [tabindex="0"]') as HTMLElement).focus();
+    cycleFocus(-1);
+    expect(focused()).toBe("Settings");
+    cycleFocus(-1);
+    expect(focused()).toBe("Results");
+  });
+});

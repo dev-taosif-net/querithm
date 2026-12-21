@@ -14,7 +14,8 @@ import { useProfiles } from "../store/profiles";
 import { installSnapshotListeners } from "../store/snapshots";
 import { installDiagListeners } from "../store/diag";
 import { ExplorerHost } from "../explorer/ExplorerHost";
-import { TopBar } from "./TopBar";
+import { TopBars } from "./TitleBar";
+import { windowChrome } from "./windowChrome";
 import { StatusBar } from "./StatusBar";
 import { Workspace } from "./Workspace";
 import { Dialogs } from "./Dialogs";
@@ -259,7 +260,8 @@ export function App() {
   return (
     <div className="h-full flex flex-col bg-bg text-fg">
       <SettingsEffects />
-      <TopBar />
+      {/* Row 1 and row 2, or the one bar (the Title bar setting, read at start: windowChrome.ts). */}
+      <TopBars chrome={windowChrome()} />
       <Banner />
       <div className="flex-1 flex min-h-0 relative">
         <ErrorBoundary name="Explorer">

@@ -144,6 +144,11 @@ export interface Settings {
   /** Interface scale in percent (L26): the webview's page zoom, so text, the grid and the editor grow together (src/app/uiScale.ts). */
   uiScale: number;
   /**
+   * The Title bar setting (two-row top bar plan S3, §3.2): "app" draws row 1 (search, History, Settings) above the top bar
+   * on Windows and macOS; "system" keeps one row of tools. Read at start only (src/app/windowChrome.ts).
+   */
+  titleBar: TitleBarStyle;
+  /**
    * Production confirmations (§13 rule 7, §16 2026-11-18 / 2026-11-27): "strict" (first run + destructive + writes),
    * "risky" (default: destructive + writes, SELECT runs without asking), or "off". The sidecar enforces it and owns
    * the value (store.db key `guard.prodConfirmations`, PROD_GUARD_KEY), so it is not part of ui.settings.
@@ -171,6 +176,10 @@ export function parseProdGuardSetting(valueJson: string | null | undefined): Pro
 
 export const TAB_LAYOUTS = ["singleLine", "numbered", "twoLine", "guard"] as const;
 export type TabLayout = (typeof TAB_LAYOUTS)[number];
+
+/** The Title bar setting's values: `Querithm (two rows)` and `System`. */
+export const TITLE_BAR_STYLES = ["app", "system"] as const;
+export type TitleBarStyle = (typeof TITLE_BAR_STYLES)[number];
 /** One line, 32 px high; the two-line layouts are 40 px (the strip and the Object Explorer's header follow it). */
 export const isSingleLineLayout = (l: TabLayout) => l === "singleLine" || l === "numbered";
 
@@ -252,6 +261,8 @@ export const defaultSettings: Settings = {
   resultLayout: "tabs",
   diffLayout: "sideBySide",
   uiScale: 100,
+  // System until S4 makes the window frameless with "Querithm (two rows)" (the plan's §4 S3).
+  titleBar: "system",
   prodConfirmations: "risky",
 };
 
@@ -276,6 +287,7 @@ const choices: Partial<Record<keyof Settings, readonly string[]>> = {
   syntaxColors: SYNTAX_CHOICES,
   keywordCase: ["upper", "lower", "preserve"],
   tabLayout: TAB_LAYOUTS,
+  titleBar: TITLE_BAR_STYLES,
   commentPlacement: ["indent", "column1"],
   mysqlLineCommentStyle: ["-- ", "# "],
   prodConfirmations: PROD_CONFIRM_MODES,

@@ -3,20 +3,12 @@
 import type { monaco } from "../editor/monaco";
 import type { SelectionBarHost } from "../editor/selectionBar";
 import { runCommentInEditor } from "../editor/commentMenu";
-import { commands, keysFor } from "./commands";
-import { displayKeys } from "./shortcuts";
+import { keyOf } from "./appControls";
 import { isRunStarting, runQuery } from "./actions";
 import { useTabs } from "../store/tabs";
 import { envColor, useProfiles } from "../store/profiles";
 import { toast } from "../store/ui";
 import { readableOnSurface } from "./tabStyle";
-
-/** A command's first shortcut as the user bound it ("" when it has none). */
-function keyOf(id: string): string {
-  const c = commands.find((x) => x.id === id);
-  const k = c ? keysFor(c)[0] : undefined;
-  return k ? displayKeys(k) : "";
-}
 
 export const selectionBarHost: SelectionBarHost = {
   keys: () => ({ comment: keyOf("editor.toggleComment"), run: keyOf("query.run") }),

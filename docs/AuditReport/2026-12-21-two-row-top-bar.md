@@ -1,6 +1,6 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready; S0, S1 and S2 done on 2026-12-22 (§4), the other slices not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
+**Status:** plan ready; S0 to S3 done on 2026-12-22 (§4), S4 to S6 not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
 will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
 so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
@@ -159,6 +159,13 @@ The order puts the user-visible wins that need no frameless window first, so the
   a smoke step (drag-select two lines, see the bar, click Comment, see the lines commented and the bar gone).
 
 ### S3: row 1 in the webview (behind the "Title bar" setting, default `System` until S4)
+
+- **Done 2026-12-22.** [TitleBar.tsx](../../src/app/TitleBar.tsx), [windowChrome.ts](../../src/app/windowChrome.ts) and the
+  setting Appearance › Window › Title bar (default `System`), as below. Until S4 the system frame stays, so
+  "Querithm (two rows)" shows row 1 under it, and a press on its drag areas does not move the window (no `start-dragging`
+  permission yet; a double-click there already maximizes, `core:default` grants that). Beyond the plan,
+  and why: ARCHITECTURE §16 "Title bar row in the webview". Open items it left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by
+  the two-row top bar S3".
 
 - **New `src/app/TitleBar.tsx`:**
   - Logo on the left; Back/Forward at the right end of the left column, so they sit just left of the search (owner, 2026-12-21) while the search stays centred on the window (a `1fr auto 1fr` grid); History, Settings, `UpdateButton` on the right.

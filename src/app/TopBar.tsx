@@ -1,11 +1,12 @@
 // Top bar (§12). Left, in the order of the two-row top bar plan's row 2 (slice S1): New ▾ · Format and Comment ▾ (icon
 // only, never beside Run: a mis-click there would run the lines being switched off) · the launch strip (environment ·
 // connection › database joined to Run ▾) and the row limit · Plan ▾ and the transaction, last so that opening one
-// moves no button under the pointer; right: search, history, settings, update. Each state is loud in one place and
+// moves no button under the pointer; right, in the one-row layout only: search, history, settings, update (with the
+// two-row layout they are in row 1, TitleBar.tsx; plan S3). Each state is loud in one place and
 // that place is here: where a query will run, what Run will do (its scope count, actual plan, debugger), and how long a
 // transaction has been open. The status bar keeps the quiet detail. Below 1440 px labels drop, never functions; state
 // (environment, Run/Cancel, transaction) never collapses.
-import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useActiveTab, useTabs, type TabBinding, type TabState } from "../store/tabs";
 import { useUi } from "../store/ui";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
@@ -13,8 +14,7 @@ import { useExecutions } from "../store/executions";
 import { useConnections } from "../store/connections";
 import { useDiag } from "../store/diag";
 import { cancelQuery, isRunStarting, newQueryTab, showPlan, txAction } from "./actions";
-import { commands, displayKeys, keysFor } from "./commands";
-import { goBack, goForward, useNav } from "./navigation";
+import { guarded, HistoryButton, keyOf, NavButtons, runCommand, SearchButton, SettingsButton, tip, useRovingToolbar } from "./appControls";
 import { Logo } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
 import { EngineLogo } from "../connections/EngineLogo";
@@ -36,67 +36,9 @@ export const LONG_TX_MS = 5 * 60_000;
 /** Clicks on Run / Cancel are ignored this long after the slot swapped, so a double-click cannot run then cancel. */
 export const SWAP_GUARD_MS = 400;
 
-function keyOf(id: string) {
-  const c = commands.find((x) => x.id === id);
-  const k = c ? keysFor(c)[0] : undefined;
-  return k ? displayKeys(k) : "";
-}
-
-const tip = (label: string, id: string) => (keyOf(id) ? `${label} (${keyOf(id)})` : label);
-
-function runCommand(id: string) {
-  void commands.find((x) => x.id === id)?.run();
-}
-
-/** Click handler for a control that keeps focus when unavailable (aria-disabled): it says why, it does nothing. */
-const guarded = (unavailable: boolean, run: (e: MouseEvent) => void) => (e: MouseEvent) => {
-  if (unavailable) e.preventDefault();
-  else run(e);
-};
-
 function useRunning(tab: TabState | undefined) {
   const view = useExecutions((s) => (tab?.activeExecutionId ? s.views[tab.activeExecutionId] : undefined));
   return !!tab?.busy || (!!view && ["queued", "running", "streaming"].includes(view.state));
-}
-
-/**
- * WAI-ARIA toolbar: one Tab stop, ←/→/Home/End move between its controls, and it returns to the control used last.
- * Tab stops live in the DOM (no React state), so focus moves never re-render the bar; a control that a child
- * component adds later (Reconnect, Update) is folded in by a MutationObserver.
- */
-function useRovingToolbar(ref: RefObject<HTMLDivElement | null>) {
-  const last = useRef<HTMLElement | null>(null);
-  const controls = () => [...(ref.current?.querySelectorAll<HTMLElement>("button") ?? [])];
-  useEffect(() => {
-    const root = ref.current;
-    if (!root) return;
-    const normalize = () => {
-      const all = controls();
-      const stop = last.current && all.includes(last.current) ? last.current : all[0];
-      for (const el of all) el.tabIndex = el === stop ? 0 : -1;
-    };
-    normalize();
-    const observer = new MutationObserver(normalize);
-    observer.observe(root, { childList: true, subtree: true });
-    return () => observer.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const onFocus = (e: FocusEvent) => {
-    const all = controls();
-    if (!all.includes(e.target as HTMLElement)) return;
-    last.current = e.target as HTMLElement;
-    for (const el of all) el.tabIndex = el === e.target ? 0 : -1;
-  };
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
-    const all = controls();
-    const i = all.indexOf(document.activeElement as HTMLElement);
-    if (i < 0) return;
-    e.preventDefault();
-    const n = e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + all.length) % all.length;
-    all[n].focus();
-  };
-  return { onFocus, onKeyDown };
 }
 
 /** A face button and its ▾ menu, as two real buttons (each with its own name, focus ring and target). */
@@ -136,21 +78,6 @@ function SplitButton({ face, caretLabel, menuLabel, items, caretClass = "", disa
         <Icon name="chevron" size={12} strokeWidth={2.25} />
       </button>
       {open && <DropMenu anchor={caret} label={menuLabel} items={items()} onClose={close} />}
-    </div>
-  );
-}
-
-function NavButtons() {
-  const { canBack, canForward } = useNav();
-  const cls = "q-tb w-7 !px-0 text-muted hover:text-fg";
-  return (
-    <div className="flex items-center gap-0.5">
-      <button type="button" className={cls} aria-disabled={!canBack || undefined} onClick={guarded(!canBack, goBack)} title={tip("Go back", "nav.back")} aria-label="Go back">
-        <Icon name="back" />
-      </button>
-      <button type="button" className={cls} aria-disabled={!canForward || undefined} onClick={guarded(!canForward, goForward)} title={tip("Go forward", "nav.forward")} aria-label="Go forward">
-        <Icon name="forward" />
-      </button>
     </div>
   );
 }
@@ -722,23 +649,33 @@ function CommentButton({ tab }: { tab: TabState | undefined }) {
   );
 }
 
-export function TopBar() {
+/**
+ * `oneRow`: the one-row layout (the Title bar setting System, Linux, the browser): row 1's items (logo, Back / Forward,
+ * search, History, Settings, Update) sit in this bar as before. `row2`: the two-row layout's row 2, below the title bar
+ * (TitleBar.tsx), which holds them instead (two-row top bar plan S3).
+ */
+export function TopBar({ layout = "oneRow" }: { layout?: "oneRow" | "row2" }) {
   const tab = useActiveTab();
   const query = useRef<HTMLDivElement>(null);
   const app = useRef<HTMLDivElement>(null);
   const queryNav = useRovingToolbar(query);
   const appNav = useRovingToolbar(app);
+  const oneRow = layout === "oneRow";
   return (
     // The left toolbar never shrinks; the search box gives up its width down to icon + key, and below 1024 px to its
     // icon. Below 1100 px the gaps, the launch strip and the transaction group tighten so the bar fits the 960 px
     // minimum window with a transaction open and the Update button showing.
-    <div data-focus-region="toolbar" className="q-topbar h-[40px] bg-panel border-b border-line flex items-center justify-between px-3 max-[1100px]:px-2 shrink-0 gap-3 max-[1100px]:gap-1.5">
+    <div data-focus-region="toolbar" data-top-bar={layout} className="q-topbar h-[40px] bg-panel border-b border-line flex items-center justify-between px-3 max-[1100px]:px-2 shrink-0 gap-3 max-[1100px]:gap-1.5">
       <div ref={query} role="toolbar" aria-label="Query" className="flex items-center gap-3 max-[1100px]:gap-1.5 shrink-0 whitespace-nowrap" {...queryNav}>
-        <div className="flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight mr-1 max-[1100px]:mr-0">
-          <Logo className="w-[18px] h-[18px]" />
-          <span className="hidden xl:inline">Querithm</span>
-        </div>
-        <NavButtons />
+        {oneRow && (
+          <>
+            <div className="flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight mr-1 max-[1100px]:mr-0">
+              <Logo className="w-[18px] h-[18px]" />
+              <span className="hidden xl:inline">Querithm</span>
+            </div>
+            <NavButtons />
+          </>
+        )}
         <NewButton />
         {/* Format and Comment sit left of the connection, never beside Run (owner 2026-12-21). */}
         <div className="flex items-center gap-1">
@@ -756,29 +693,14 @@ export function TopBar() {
           <TxSlot tab={tab} />
         </div>
       </div>
-      <div ref={app} role="toolbar" aria-label="App" className="flex items-center justify-end gap-1 min-w-0" {...appNav}>
-        <button
-          type="button"
-          className="mr-2 max-[1100px]:mr-0 w-[200px] min-[1440px]:w-80 max-[1100px]:w-auto min-w-0 shrink bg-bg border border-line-strong rounded-md pl-2 pr-1 h-[28px] text-[12px] text-muted flex items-center justify-between gap-2 hover:border-accent"
-          onClick={() => useUi.getState().setPalette({ mode: "objects" })}
-          title={tip("Go to table, proc, or command", "palette.objects")}
-          aria-label="Go to table, proc, or command"
-          aria-haspopup="dialog"
-        >
-          <span className="flex items-center gap-1.5 min-w-0">
-            <Icon name="search" size={14} strokeWidth={2} />
-            <span className="truncate max-[1100px]:hidden">Go to table, proc… (&gt; for commands)</span>
-          </span>
-          <kbd className="px-1 bg-panel border border-line rounded text-[10px] text-fg q-mono shrink-0 max-[1024px]:hidden">{keyOf("palette.objects")}</kbd>
-        </button>
-        <button type="button" className="q-tb w-7 !px-0 text-muted hover:text-fg" title={tip("Query history", "view.history")} aria-label="Query history" onClick={() => useUi.getState().openDialog({ kind: "history" })}>
-          <Icon name="history" />
-        </button>
-        <button type="button" className="q-tb w-7 !px-0 text-muted hover:text-fg" title={tip("Settings", "view.settings")} aria-label="Settings" onClick={() => useUi.getState().openDialog({ kind: "settings" })}>
-          <Icon name="settings" />
-        </button>
-        <UpdateButton />
-      </div>
+      {oneRow && (
+        <div ref={app} role="toolbar" aria-label="App" className="flex items-center justify-end gap-1 min-w-0" {...appNav}>
+          <SearchButton place="bar" />
+          <HistoryButton />
+          <SettingsButton />
+          <UpdateButton />
+        </div>
+      )}
       <LiveStatus tab={tab} />
     </div>
   );
