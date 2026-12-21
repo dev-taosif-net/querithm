@@ -1,7 +1,7 @@
 # Results grid: export only the selected columns (audit and plan, 2026-12-21)
 
-**Status:** plan only, nothing implemented. The open questions at the end are for the owner; the plan follows the
-recommended answer to each. Implement it in one change.
+**Status:** plan only, nothing implemented. The owner took the recommended answer to all four questions on 2026-12-22
+(see "Owner's decisions" at the end); the plan below already follows them. Ready to implement in one change.
 
 ## What the owner asked
 
@@ -126,7 +126,8 @@ Vitest; every new behaviour gets a case, and the engine cases go through the exi
   selection; `[]` for a set never shown, and it leaves no view memory behind.
 - `ResultsPanel.test.tsx`: no selection → the menu is as today; two columns selected → the four `Selected 2 columns`
   entries, after the full ones, and one runs `exportResultSet` with those indices; one column → `Selected column "x"`;
-  chart view → no selected entries; a pane's download button uses that pane's selection, not the selected pane's.
+  a cell range with no whole column selected → the menu is as today (decision 3); chart view → no selected entries;
+  a pane's download button uses that pane's selection, not the selected pane's.
 
 UI smoke (`scripts/bench/smoke-ui.mjs`): the Export popup audit already opens the menu; add a step that Ctrl+clicks two
 headers, opens Export, and checks the `Selected 2 columns` entries are there and not clipped. Saving the file is not
@@ -146,20 +147,25 @@ No speed claim is made: writing fewer columns does less work, but no number is m
 **Export ignores the grid's sort and filter.** A sorted or filtered grid exports every fetched row in fetched order
 (`setBuffers` sends `rs.batches`; the view's row order `rs.view` is never used). A user who filters to 10 rows and
 exports gets all of them. This is older than this plan and the owner has not decided whether export should follow the
-view. Recorded in `docs/OPEN-ITEMS.md`.
+view. Exporting only the selected rows (decision 4) is left to the same decision. Recorded in `docs/OPEN-ITEMS.md`.
 
-## Questions for the owner (recommended answer first)
+## Owner's decisions (2026-12-22)
 
-1. **Separate entries or a different Export?** Recommended: separate `Selected N columns: …` entries below the full
-   ones (the plan above). Alternative: when columns are selected, the normal entries export only them. Risk: a
-   selection left from earlier silently gives a file with fewer columns.
-2. **Column order:** recommended: grid order (left to right), which is the query's order today, since columns cannot be
-   moved. Alternative: the order in which they were Ctrl+clicked (the selection does not keep that order, so it needs
-   extra state).
-3. **A cell range selection** (drag over cells, no whole column): recommended: not covered; only whole-column
-   selections. Alternative: export the range's columns too (every row), or only the range's rows and columns.
-4. **Selected rows** (row header selection): recommended: not in this change. It would join naturally with the sort /
-   filter question in "Related finding".
+The owner took the recommended answer to each question. The rejected alternatives are kept for the record.
+
+1. **Separate entries, not a different Export.** `Selected N columns: …` entries sit below the full ones (plan step 4);
+   the full entries keep writing every column. Rejected: making the normal entries export only the selected columns,
+   because a selection left from earlier would silently give a file with fewer columns.
+2. **Column order: grid order (left to right).** This is the query's order today, since columns cannot be moved
+   (fact 3); `selectedColumns` sorts ascending (plan step 3). Rejected: the order of the Ctrl+clicks, because the
+   selection does not keep that order and it would need extra state.
+3. **A cell range selection is not covered.** Only whole-column selections (Ctrl+click / Shift+click on headers) give
+   the `Selected …` entries; a range dragged over cells adds none. `selectedColumns` reads only
+   `selection.columns`, never the range. Rejected: exporting the range's columns (every row), or only the range's
+   rows and columns. Add a `ResultsPanel.test.tsx` case: a cell range with no whole column selected → the menu is as
+   today.
+4. **Selected rows are not in this change.** They belong with the sort / filter question in "Related finding" and are
+   recorded with it in `docs/OPEN-ITEMS.md`.
 
 ## Release note lines (when it lands)
 

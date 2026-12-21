@@ -1,8 +1,8 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
 **Status:** plan ready, nothing implemented. The owner approved the design (§2, decision log §10) on 2026-12-21 and
-will start the work later. Slices S0–S3 and S5 can start now; the four questions in §3 need the owner's answer before
-slice S4. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
+will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
+so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
 full windows at 1920×1080 dark and 1440×900 light, every state of the two bars, and the row-limit menu.
 
@@ -50,28 +50,28 @@ The rules behind the design (the build detail for each is in its slice, §4):
 | Controls never hide: greyed in place with the reason in the tooltip | A stable layout and an honest reason. |
 | Labels drop below 1440 px; the database tools fold into `Tools ▾` below 1280 px; below 1100 px Commit, Roll back and Update show icons only | It fits 960 px with Production, an open transaction and an update waiting (checked on paper; slice S6 measures it). |
 
-## 3. Decisions the owner still has to make (before S4)
+## 3. Window decisions (owner, 2026-12-22: the recommended option on all four)
 
-1. **Windows 11 snap-layout flyout.** With app-drawn window buttons, hovering Maximize no longer shows the layout menu.
-   Win+Z, drag-to-top snap and Win+arrows keep working.
-   - Recommended: accept it for v1 and record it in OPEN-ITEMS.
+1. **Windows 11 snap-layout flyout: accepted as lost for v1.** With app-drawn window buttons, hovering Maximize no
+   longer shows the layout menu. Win+Z, drag-to-top snap and Win+arrows keep working.
+   - S4 records the loss in OPEN-ITEMS (§8) and the release notes name it (S6).
    - The fix is a Win32 "input sink" child window, about 200 lines of unsafe Rust, testable only in CI. It is a
-     separate spike.
-2. **A "Title bar" setting: `Querithm (two rows)` / `System`, applied at the next start.** Recommended, VS Code has the
-   same switch.
+     separate spike, not part of this plan.
+2. **A "Title bar" setting: `Querithm (two rows)` / `System`, applied at the next start: yes.** VS Code has the same
+   switch.
    - It is the escape hatch if the frameless window misbehaves on someone's machine: odd DPI, a remote desktop, a
      window manager.
    - It follows the `theme.rs` pattern: the webview tells the shell, the shell keeps one line in `<config>/chrome`, and
      it applies `set_decorations` before the window is shown. About 30 Rust lines.
    - **Verify in CI** that resize borders work when decorations are switched off at runtime before the window is
      shown. If they do not, fall back to two config files plus a restart that picks the file.
-3. **Linux and the "System" style.** Recommended: the native frame stays on Linux by default, because without it
-   there is no shadow and resize edges are unreliable on Wayland.
+3. **Linux and the "System" style: the native frame stays on Linux by default**, because without it there is no shadow
+   and resize edges are unreliable on Wayland.
    - With the native frame, row 1 would only add height. So under "System" the app uses a **one-row layout**: row 1's
      items (search, History, Settings, Update) join the right end of row 2, as today.
    - The same rule applies in the browser dev mode.
-4. **History's row.** The owner first placed it in row 2; the review moved it to row 1 because its dialog lists every
-   connection. Recommended: row 1. Moving it back is one line.
+4. **History's row: row 1.** The owner first placed it in row 2; the review moved it to row 1 because its dialog lists
+   every connection, and the owner kept it there. Moving it back is one line.
 
 ## 4. Slices, in order (each one shippable alone, with its tests)
 
@@ -324,7 +324,10 @@ The owner then refined the design over several rounds; §10 lists every decision
 | 7 | Row limit: an icon and a number, no words; always quiet colours; `∞` for No limit. |
 | 8 | The row limit's Settings row is removed; the chip is the one place to set it. |
 | 9 | One plan document, in `docs/AuditReport/`. |
-| – | Still open: the four questions in §3 (snap-layout flyout, the "Title bar" setting, Linux, History's row). |
+| 10 | (2026-12-22) The Windows 11 snap-layout flyout is accepted as lost for v1; recorded in OPEN-ITEMS with S4; the fix is a separate spike. |
+| 11 | (2026-12-22) A "Title bar" setting, `Querithm (two rows)` / `System`, applied at the next start. |
+| 12 | (2026-12-22) Linux keeps the native frame by default; under `System` (and in the browser dev mode) the app uses the one-row layout. |
+| 13 | (2026-12-22) History stays in row 1. |
 
 ## 11. Picking this up later
 
@@ -333,7 +336,8 @@ The owner then refined the design over several rounds; §10 lists every decision
    (status bar repetition, tool-tab connection, 150 % scale) belong to this work.
 3. Start with **S0**: reproduce the comments-only F5 bug on SQLite in the app; write the per-engine regression tests
    (they must fail first); then fix it with lexer tokens. It is independent of the bars and ships alone.
-4. Then S1 and S2 (no window changes), then S3. Ask the owner the four questions in §3 before S4.
+4. Then S1 and S2 (no window changes), then S3, then S4. The §3 questions are answered (§10 rows 10–13); before S4
+   ships, run the CI check in §3.2 (resize borders after a runtime `set_decorations`).
 5. Each slice: tests beside the code, the §7 gate, `/review-fix`, and remove or update its OPEN-ITEMS entries in the
    same change.
 
