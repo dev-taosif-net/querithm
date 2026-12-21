@@ -71,6 +71,36 @@ describe("editor model registry", () => {
     expect(seen).toEqual([cell, t]);
   });
 
+  it("disposeModel first takes the tab's model out of a diff editor showing it (Compare with server), and leaves other diffs alone", () => {
+    const t = tid();
+    const m = ed.createModel(t, "a", "tsql") as any;
+    const showing = fake.monaco.editor.createDiffEditor({}, {}) as any;
+    const other = fake.monaco.editor.createDiffEditor({}, {}) as any;
+    const server = { id: "server" }, unrelated = { original: { id: "x" }, modified: { id: "y" } };
+    showing.setModel({ original: server, modified: m });
+    other.setModel(unrelated);
+    let shownAtDispose: unknown = "unset";
+    const dispose = m.dispose.bind(m);
+    m.dispose = () => { shownAtDispose = showing.getModel(); dispose(); };
+    ed.disposeModel(t);
+    expect(shownAtDispose).toBeNull(); // let go of before the model went
+    expect(other.getModel()).toBe(unrelated);
+  });
+
+  it("disposeModel passes over a diff editor that was disposed but stays listed (Monaco 0.52), and still disposes the model", () => {
+    const t = tid();
+    const m = ed.createModel(t, "a", "tsql") as any;
+    const closed = fake.monaco.editor.createDiffEditor({}, {}) as any;
+    closed.setModel({ original: { id: "server" }, modified: m });
+    closed.dispose(); // a compare closed without letting go first: still listed, still answering getModel()
+    let disposed = false;
+    const dispose = m.dispose.bind(m);
+    m.dispose = () => { disposed = true; dispose(); };
+    expect(() => ed.disposeModel(t)).not.toThrow();
+    expect(disposed).toBe(true);
+    expect(ed.getModel(t)).toBeUndefined();
+  });
+
   it("switches the language only when it differs (T-SQL vs PostgreSQL tabs)", () => {
     const t = tid();
     const m = ed.createModel(t, "x", "tsql");

@@ -7,7 +7,7 @@ import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData } from "../results/model";
 import { useExecutions } from "../store/executions";
-import { useTabs, newTabId, type BottomTab, type TabBinding, type TabState } from "../store/tabs";
+import { useTabs, newTabId, sameBinding, type BottomTab, type TabBinding, type TabState } from "../store/tabs";
 import { useToolTabs } from "../store/toolTabs";
 import { useProfiles } from "../store/profiles";
 import { isDisconnected, obtainSecret, REPICK_HINT, useConnections } from "../store/connections";
@@ -1828,9 +1828,7 @@ function splitLines(text: string): string[] {
 
 /** The tab is still bound to the object `b` names, as it was when `b` was read: the same object, the same definition. */
 function stillBound(tabId: string, b: NonNullable<TabState["boundObject"]>) {
-  const now = tab(tabId)?.boundObject;
-  return !!now && now.profileId === b.profileId && now.database === b.database && now.schema === b.schema && now.name === b.name
-    && (now.objectId ?? null) === (b.objectId ?? null) && now.definitionHash === b.definitionHash;
+  return sameBinding(tab(tabId)?.boundObject, b);
 }
 
 /** The compare dialog of a bound tab: the server's text on the left, the tab's as it is now on the right. */
@@ -1847,6 +1845,8 @@ async function openCompare(tabId: string, b: NonNullable<TabState["boundObject"]
     kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: server, right: model.getValue(),
     leftTitle: "SERVER", rightTitle: "THIS TAB", language: model.getLanguageId(), resolve,
     leftSource: `${profile?.name ?? b.profileId} / ${b.database}`, rightUnsaved: unsavedFile(t), prod: profile?.environment === "prod", showWhitespace,
+    // Slice 3: the right side is the tab itself; Apply… runs the tab's Apply, with all its checks (the sidecar's guards).
+    rightTabId: tabId, bound: b, onApply: () => void applyProcedure(tabId),
   }));
 }
 

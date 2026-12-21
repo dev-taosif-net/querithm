@@ -1854,9 +1854,20 @@ describe("objects", () => {
       await tick();
       expect(dialogOf("diff")).toMatchObject({
         left: "server", right: "alter proc p", leftTitle: "SERVER", rightTitle: "THIS TAB", leftSource: "Sales / db", rightUnsaved: true, prod: false, showWhitespace: false,
+        // Slice 3: the right side is the tab itself, bound as read.
+        rightTabId: id, bound: tabOf(id).boundObject,
       });
-      answer("diff", true);
+      // Apply… in the dialog runs the tab's own Apply (its checks and the sidecar's guards), not a path of its own.
+      const onApply = dialogOf("diff").onApply as () => void;
+      answer("diff", false);
       await p;
+      h.rpc.mockClear();
+      onApply();
+      await vi.waitFor(() => expect(h.rpc.mock.calls.some(([m]) => m === "meta.definition")).toBe(true));
+      // The server's hash differs from the tab's here, so Apply asks with its own conflict dialog: declined.
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ okLabel: "Overwrite Server Version" }));
+      answer("diff", false);
+      await tick();
       useTabs.getState().update(id, { filePath: undefined });
       const q = A.compareWithServer(id);
       await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ rightUnsaved: false }));

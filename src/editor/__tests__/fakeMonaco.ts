@@ -119,10 +119,24 @@ export class FakeEditor {
 }
 
 /** A diff editor: only what the font update touches. */
+/**
+ * As Monaco 0.52's diff editor: a disposed one stays in getDiffEditors() and still answers getModel() with its last pair,
+ * its inner editors have let go of their models, and setModel throws ("InstantiationService has been disposed").
+ */
 export class FakeDiffEditor {
   options: Record<string, unknown> = {};
+  model: { original: unknown; modified: unknown } | null = null;
+  disposed = false;
   constructor(public host: unknown, public opts: Record<string, unknown>) {}
   updateOptions(o: Record<string, unknown>) { Object.assign(this.options, o); }
+  getModel() { return this.model; }
+  setModel(m: { original: unknown; modified: unknown } | null) {
+    if (this.disposed) throw new Error("InstantiationService has been disposed");
+    this.model = m;
+  }
+  getModifiedEditor() { return { getModel: () => (this.disposed ? null : this.model?.modified ?? null) }; }
+  getOriginalEditor() { return { getModel: () => (this.disposed ? null : this.model?.original ?? null) }; }
+  dispose() { this.disposed = true; }
 }
 
 export function makeFakeMonaco() {

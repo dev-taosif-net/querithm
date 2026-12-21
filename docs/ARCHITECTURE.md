@@ -1624,7 +1624,13 @@ dialog (`src/app/DiffDialog.tsx`, shared with Apply's conflict) opens on the fir
 between changes (F7 / Shift+F7, Alt+F5 / Shift+Alt+F5, wrapping) with a counter, folds unchanged
 text (3 lines of context; Show full text), and shows +added / −removed lines and the number of
 changes; Side by side or Inline is the saved `diffLayout` setting. F7 steps there, so Monaco's
-accessible diff viewer (its F7) opens from an "Accessible view" button.
+accessible diff viewer (its F7) opens from an "Accessible view" button. In Compare with server the
+right side is the tab's own model (the dialog's diff widget is a separate viewer; the main editor
+stays the one shared instance): edits land in the tab with its undo, revert arrows (Side by side)
+put one change back, Reset tab to server replaces the whole tab in one undo step after a question,
+and Apply… closes the dialog and runs the tab's Apply with all its checks. Closing disposes only
+the server's model. A read-only tab, and a tab applied or bound otherwise while the dialog is open,
+get a read-only right side; a tab that closes closes the dialog.
 Script as CREATE/ALTER/DROP+CREATE/EXEC goes through `IObjectScripter` (SMO first, catalog
 fallback). Script as EXEC puts one parameter per line, with a comment giving its type and whether it is
 required: SQL Server reads defaults from the definition's ScriptDom AST (`sys.parameters.has_default_value`

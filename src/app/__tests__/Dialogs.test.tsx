@@ -10,12 +10,14 @@ const h = vi.hoisted(() => ({
   a: { newQueryTab: vi.fn(() => "newtab"), openDefinition: vi.fn(), runQuery: vi.fn() },
   explorerAction: vi.fn(),
   refresh: vi.fn(),
-  diff: { setModel: vi.fn(), updateOptions: vi.fn(), dispose: vi.fn() },
+  diff: { setModel: vi.fn(), updateOptions: vi.fn(), dispose: vi.fn(), createViewModel: vi.fn((model: any) => ({ model, dispose: vi.fn() })) },
   ed: { getValue: vi.fn(() => "edited"), getModel: vi.fn(() => ({ dispose: vi.fn() })), dispose: vi.fn(), createDecorationsCollection: vi.fn(() => ({ set: vi.fn(), clear: vi.fn() })) },
   create: vi.fn(),
   createDiff: vi.fn(),
   createModel: vi.fn((v: string) => ({ v, dispose: vi.fn() })),
   sessionFor: vi.fn(async () => "sess"),
+  /** The tabs' own models (getModel in editor/editors). */
+  tabModels: new Map<string, any>(),
 }));
 
 vi.mock("../../ipc/client", () => ({ rpc: (...a: any[]) => h.rpc(...a), shell: h.shell }));
@@ -31,6 +33,7 @@ vi.mock("../commands", () => ({
 vi.mock("../../explorer/explorerWindow", () => ({ explorerAction: (...a: any[]) => h.explorerAction(...a) }));
 vi.mock("../../editor/editors", () => ({
   refreshEditorOptions: () => h.refresh(), languageFor: () => "tsql", editorForTab: () => undefined,
+  getModel: (id: string) => h.tabModels.get(id),
   borrowEditor: () => ({ editor: {}, getValue: () => "", release: () => {} }),
 }));
 vi.mock("../../editor/monaco", () => ({
@@ -60,7 +63,9 @@ const right = {
   setPosition: vi.fn((p: { lineNumber: number }) => { diffs.line = p.lineNumber; }),
   getPosition: () => ({ lineNumber: diffs.line, column: 1 }),
   revealLinesInCenter: vi.fn(),
-  getModel: () => ({ getLineCount: () => 100 }),
+  getModel: () => ({ getLineCount: () => 100, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
+  pushUndoStop: vi.fn(),
+  executeEdits: vi.fn(),
 };
 Object.assign(h.diff, {
   onDidUpdateDiff: (cb: () => void) => { diffs.listeners.add(cb); return { dispose: () => diffs.listeners.delete(cb) }; },
@@ -550,7 +555,7 @@ describe("diff", () => {
     render(<Dialogs />);
     show(diff());
     computed([]);
-    expect(counter()).toBe("No changes");
+    expect(counter()).toBe("No changes (whitespace ignored)");
     expect(right.revealLinesInCenter).not.toHaveBeenCalled();
     computed([change(5, 5, 5, 5)]);
     expect(right.revealLinesInCenter).toHaveBeenLastCalledWith(5, 5);
@@ -582,7 +587,7 @@ describe("diff", () => {
   });
   it("a removal at the end: Next lands on the last line and then wraps to the first change (it stayed there before)", async () => {
     const lines = right.getModel;
-    right.getModel = () => ({ getLineCount: () => 20 });
+    right.getModel = () => ({ ...lines(), getLineCount: () => 20 });
     try {
       render(<Dialogs />);
       show(diff());
@@ -713,6 +718,142 @@ describe("diff", () => {
     show(diff());
     expect(screen.queryByText("unsaved")).toBeNull();
     expect((document.querySelector("[data-q-modal-box]") as HTMLElement).style.borderTop).toBe("");
+  });
+
+  describe("the right side is the tab's own model (Slice 3)", () => {
+    const bound = { profileId: "ms1", database: "db", objectId: 7, schema: "dbo", name: "p", kind: "proc", definitionHash: "h1" };
+    let tabModel: any, willDispose: (() => void) | undefined;
+    beforeEach(() => {
+      willDispose = undefined;
+      tabModel = { id: "tab model", dispose: vi.fn(), onWillDispose: vi.fn((f: () => void) => { willDispose = f; return { dispose: () => { willDispose = undefined; } }; }) };
+      h.tabModels.clear();
+      h.tabModels.set("t1", tabModel);
+      useTabs.setState({ tabs: { t1: { id: "t1", title: "p.sql", boundObject: bound } as any }, order: ["t1"], activeId: "t1" });
+    });
+    const live = (extra: any = {}) => diff({ rightTabId: "t1", bound, resolve: vi.fn(), onApply: vi.fn(), ...extra });
+
+    it("edits land in the tab: its model is the right side, editable with revert arrows; closing disposes only the server's", () => {
+      const { unmount } = render(<Dialogs />);
+      show(live());
+      expect(createdWith()).toMatchObject({ readOnly: false, renderMarginRevertIcon: true, renderGutterMenu: false, originalEditable: false });
+      expect(h.createModel).toHaveBeenCalledTimes(1); // the server's text only
+      const server = h.createModel.mock.results[0].value;
+      expect(h.diff.createViewModel).toHaveBeenCalledWith({ original: server, modified: tabModel });
+      const view = h.diff.createViewModel.mock.results[0].value;
+      expect(h.diff.setModel).toHaveBeenCalledWith(view);
+      unmount();
+      expect(server.dispose).toHaveBeenCalled();
+      // Our view model goes too (Monaco's own, from setModel({ original, modified }), would never be disposed and would
+      // keep listening to the tab's model), after the diff editor let go of it.
+      expect(view.dispose).toHaveBeenCalledTimes(1);
+      expect(view.dispose.mock.invocationCallOrder[0]).toBeGreaterThan(h.diff.dispose.mock.invocationCallOrder.at(-1)!);
+      // The tab keeps its model: alive, never handed to anything else (the main editor still has it), and the closed
+      // diff editor (Monaco keeps it listed) lets go of it before it is disposed.
+      expect(tabModel.dispose).not.toHaveBeenCalled();
+      expect(h.diff.setModel).toHaveBeenCalledTimes(2);
+      expect(h.diff.setModel).toHaveBeenLastCalledWith(null);
+      expect(h.diff.setModel.mock.invocationCallOrder[1]).toBeLessThan(h.diff.dispose.mock.invocationCallOrder.at(-1)!);
+      expect(willDispose).toBeUndefined(); // its listener is gone too
+    });
+    it("Reset tab to server asks first, then replaces the whole tab in one undo step", async () => {
+      render(<Dialogs />);
+      show(live());
+      const user = userEvent.setup();
+      await user.click(screen.getByText("Reset tab to server"));
+      await user.click(screen.getByText("Cancel", { selector: "[role=alertdialog] button" }));
+      expect(right.executeEdits).not.toHaveBeenCalled();
+      await user.click(screen.getByText("Reset tab to server"));
+      await user.click(screen.getAllByText("Reset tab").at(-1)!); // the cancelled question may still be leaving
+      expect(right.executeEdits).toHaveBeenCalledWith("querithm.resetToServer", [{ range: { startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }, text: "a" }]);
+      expect(right.pushUndoStop).toHaveBeenCalledTimes(2);
+      expect(right.pushUndoStop.mock.invocationCallOrder[0]).toBeLessThan(right.executeEdits.mock.invocationCallOrder[0]);
+      expect(right.pushUndoStop.mock.invocationCallOrder[1]).toBeGreaterThan(right.executeEdits.mock.invocationCallOrder[0]);
+    });
+    it("Escape in the editor is Monaco's first (a suggestion list closes, not the dialog); one Monaco leaves alone closes the dialog", () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      const inEditor = document.createElement("textarea");
+      document.querySelector("[data-own-escape]")!.appendChild(inEditor);
+      // Monaco handled it (its keybinding prevents the default): the dialog stays.
+      inEditor.addEventListener("keydown", (e) => e.preventDefault(), { once: true });
+      act(() => { inEditor.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(d.resolve).not.toHaveBeenCalled();
+      // Nothing of Monaco's took it: the dialog closes.
+      act(() => { inEditor.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(d.resolve).toHaveBeenCalledWith(false);
+    });
+    it("Escape outside the editors still closes the dialog as before", () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      act(() => { screen.getByText("↓ Next").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(d.resolve).toHaveBeenCalledWith(false);
+    });
+    it("Reset is not written when the tab was bound otherwise while the question was open", async () => {
+      render(<Dialogs />);
+      show(live());
+      const user = userEvent.setup();
+      await user.click(screen.getByText("Reset tab to server"));
+      useTabs.setState((s) => ({ tabs: { ...s.tabs, t1: { ...s.tabs.t1, boundObject: { ...bound, definitionHash: "h2" } } as any } }));
+      await user.click(screen.getAllByText("Reset tab").at(-1)!);
+      expect(right.executeEdits).not.toHaveBeenCalled();
+    });
+    it("Apply… closes the dialog, then runs the tab's Apply", async () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      await userEvent.setup().click(screen.getByText("Apply…"));
+      expect(d.resolve).toHaveBeenCalledWith(false);
+      expect(d.onApply).toHaveBeenCalledTimes(1);
+      expect(d.resolve.mock.invocationCallOrder[0]).toBeLessThan(d.onApply.mock.invocationCallOrder[0]);
+    });
+    it("the tab closes: the dialog lets go of its model before it goes, then closes", () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      act(() => willDispose!());
+      expect(h.diff.setModel).toHaveBeenLastCalledWith(null);
+      expect(d.resolve).toHaveBeenCalledWith(false);
+    });
+    it("the tab leaves the store (closed) with its model kept: the dialog closes", () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      act(() => useTabs.setState({ tabs: {}, order: [], activeId: undefined }));
+      expect(d.resolve).toHaveBeenCalledWith(false);
+    });
+    it("applied or re-bound while open: says so, goes read-only, and offers no Reset or Apply (nothing written from a stale text)", () => {
+      render(<Dialogs />);
+      show(live());
+      expect(screen.queryByRole("alert")).toBeNull();
+      act(() => useTabs.getState().update("t1", { boundObject: { ...bound, definitionHash: "h2" } } as any));
+      expect(screen.getByRole("alert").textContent).toMatch(/applied or bound to another object/);
+      expect(h.diff.updateOptions).toHaveBeenLastCalledWith({ readOnly: true, renderMarginRevertIcon: false });
+      expect(screen.queryByText("Reset tab to server")).toBeNull();
+      expect(screen.queryByText("Apply…")).toBeNull();
+    });
+    it("a read-only tab: the right side stays read-only, no revert arrows, no Reset or Apply", () => {
+      useTabs.getState().update("t1", { readOnly: true } as any);
+      render(<Dialogs />);
+      show(live());
+      expect(createdWith()).toMatchObject({ readOnly: true, renderMarginRevertIcon: false });
+      expect(screen.queryByText("Reset tab to server")).toBeNull();
+    });
+    it("unsaved follows the tab's file while the dialog is open", () => {
+      render(<Dialogs />);
+      show(live());
+      expect(screen.queryByText("unsaved")).toBeNull();
+      act(() => useTabs.getState().update("t1", { filePath: "C:/w/p.sql", dirty: true } as any));
+      expect(screen.getByText("unsaved")).toBeInTheDocument();
+    });
+    it("the Apply conflict (no tab) stays a read-only copy with no arrows", () => {
+      render(<Dialogs />);
+      show(diff({ okLabel: "Overwrite Server Version", resolve: vi.fn() }));
+      expect(createdWith()).toMatchObject({ readOnly: true, renderMarginRevertIcon: false });
+      expect(h.createModel).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText("Reset tab to server")).toBeNull();
+    });
   });
 
   // Compare is engine-neutral but for the language id: every engine's opens, steps and counts.

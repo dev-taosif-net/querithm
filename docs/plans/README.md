@@ -7,7 +7,7 @@ Start here for work that is still open. The order below is a suggested implement
 | 1 | [Release verification](release-verification.md) | Needs verification | Capture a fresh Windows baseline, then rerun the native Linux WebKitGTK gate. |
 | 2 | [Local-first AI Copilot](ai-copilot.md) | Planned | Write the privacy and network tests, then add the sidecar provider interface and loopback Ollama integration. |
 | 3 | [Headless CLI and team snippets](devops-cli.md) | Planned | Define the CLI exit-code contract and implement read-only `compare-schema`. Team snippets can start independently using the existing local snippet library. |
-| 4 | [Compare with server: straight to the changes](compare-with-server.md) | Slices 1–2 done (2026-12-20); decisions 2 and 3 still open | Slice 3: the right side becomes the tab's own model, with per-change revert, Reset tab to server and Apply… in the dialog. |
+| 4 | [Compare with server: straight to the changes](compare-with-server.md) | Slices 1–3 done (2026-12-20, recommended decisions) | Slice 4, as its own workstream: quick-diff bars in the main editor, with a §14 typing row and a bench run. |
 
 Local Copilot and the read-only CLI can start independently against the current app. ClickHouse, CockroachDB and TiDB ship behind the dev setting (see [OPEN-ITEMS](../OPEN-ITEMS.md) for what stays open and the owner decisions before exposing each); when one of them meets a shared feature, extend that engine's capability checks and tests before claiming support for the combination.
 

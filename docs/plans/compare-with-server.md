@@ -29,7 +29,7 @@ The plan follows the recommended choice unless the owner picks the other one.
 
 ## Status (2026-12-20)
 
-Slices 1 and 2 are done, with the recommended answer to decisions 1 and 4 (a toast when the tab matches the server; a 92vw × 85vh modal). The dialog is [`DiffDialog.tsx`](../../src/app/DiffDialog.tsx); it serves the Apply conflict too, which so already has Slice 1's navigation and Slice 2's colours. Open from the gate: the smoke step and the §14 row ([OPEN-ITEMS](../OPEN-ITEMS.md)). Next: Slice 3.
+Slices 1, 2 and 3 are done, with the recommended answer to every decision (owner, 2026-12-20): a toast when the tab matches the server (1), editing inside the diff in this workstream (2), quick-diff bars left to a later workstream (3), a 92vw × 85vh modal (4). The dialog is [`DiffDialog.tsx`](../../src/app/DiffDialog.tsx); it serves the Apply conflict too. Open from the gate: the smoke step, the §14 row and a look at the colours in the running app ([OPEN-ITEMS](../OPEN-ITEMS.md)). Next: Slice 4 as its own workstream.
 
 ## Slice 1: go straight to the changes
 
@@ -62,17 +62,17 @@ Slices 1 and 2 are done, with the recommended answer to decisions 1 and 4 (a toa
 
 ## Slice 3: act from the diff
 
-- [ ] **The right side is the tab's own model, not a copy.** Edits in the diff land in the tab, and Ctrl+Z works. On close, the dialog disposes only the server model, never the tab's. A test checks that the tab's model is alive and still attached to the main editor after the dialog closes.
+- [x] **The right side is the tab's own model, not a copy.** Edits in the diff land in the tab, and Ctrl+Z works. On close, the dialog disposes only the server model, never the tab's. A test checks that the tab's model is alive and still attached to the main editor after the dialog closes.
   - The main editor stays the single shared Monaco instance (§12). The diff widget is the separate viewer it already is today.
-- [ ] **Per-change revert arrow** (`renderMarginRevertIcon`) replaces that change in the tab with the server's text.
-- [ ] **Footer actions:**
+- [x] **Per-change revert arrow** (`renderMarginRevertIcon`) replaces that change in the tab with the server's text. *Monaco draws these arrows in Side by side only, and only with its newer gutter menu off (`renderGutterMenu: false`); in Inline, Reset tab to server and the tab's own editing are the way back.*
+- [x] **Footer actions:**
   - **Reset tab to server** asks for confirmation, then replaces the whole tab with the server text in a single undo step.
   - **Apply…** closes the dialog and calls [`applyProcedure`](../../src/app/actions.ts). The production guard and destructive checks run in the sidecar as today; this adds no new path around them.
-- [ ] **Read-only tab:** the right side stays read-only and the revert arrows are hidden.
+- [x] **Read-only tab:** the right side stays read-only and the revert arrows are hidden.
 - [x] **Apply conflict dialog:** it gets Slice 1's navigation and Slice 2's colours. It stays read-only because it is a yes/no decision. *Done with Slices 1–2: it is the same dialog.*
-- [ ] **The tab changes while the dialog is open** (another apply ends, the tab closes):
+- [x] **The tab changes while the dialog is open** (another apply ends, the tab closes):
   - if the tab closes, the dialog closes;
-  - if the bound object is re-bound, the summary recomputes and nothing is written to a stale model.
+  - if the bound object is re-bound, the summary recomputes and nothing is written to a stale model. *Done as: once the tab is applied or bound otherwise (`sameBinding`), the dialog says so, the right side goes read-only, and the arrows, Reset and Apply… go: the left text is no longer the server's.*
 
 ## Slice 4 (separate workstream, decision 3): quick-diff bars in the editor
 

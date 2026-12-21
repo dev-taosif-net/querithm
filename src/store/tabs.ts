@@ -21,6 +21,13 @@ export interface BoundObject {
   definitionHash: string;
 }
 
+/** Two bindings name the same object in the same state: same object (id and name), same definition. */
+export function sameBinding(a: BoundObject | undefined, b: BoundObject | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.profileId === b.profileId && a.database === b.database && a.schema === b.schema && a.name === b.name
+    && (a.objectId ?? null) === (b.objectId ?? null) && a.definitionHash === b.definitionHash;
+}
+
 /** How a result set is shown (Phase C1): the grid or a chart, and the chart's spec (kept while the grid shows). */
 export interface ResultChart {
   view: "grid" | "chart";

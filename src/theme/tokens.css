@@ -52,8 +52,9 @@
   --color-obj-synonym: var(--q-obj-synonym);
   --color-obj-index: var(--q-obj-index);
   --color-ident: var(--q-ident);
-  --color-diff-insert: var(--q-diff-insert-bar);
-  --color-diff-remove: var(--q-diff-remove-bar);
+  /* The loud diff colours (text on the dialog's chips); the faint line tints have no Tailwind name. */
+  --color-diff-insert-bar: var(--q-diff-insert-bar);
+  --color-diff-remove-bar: var(--q-diff-remove-bar);
   /* The same order as src/theme/fonts.ts MONO_FALLBACK (the stack every editor and grid font falls back to). */
   --font-mono: "Cascadia Mono Variable", "Cascadia Mono", Consolas, Menlo, "DejaVu Sans Mono", "Liberation Mono", monospace;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, "Noto Sans", sans-serif;

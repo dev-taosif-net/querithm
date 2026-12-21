@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { PickerChoices } from "../editor/columnPicker";
 import type { GridConflictRow, GuardBlock, SshHostKey, TlsCertError, Dialect, Engine, RefactorTarget, Snippet, TextSpan } from "../ipc/contract";
 import type { GridStaging } from "../results/staging";
+import type { BoundObject } from "./tabs";
 import type { PageId as SettingsPage } from "../settings/registry";
 import { announce } from "./announce";
 
@@ -60,6 +61,15 @@ export type Dialog =
       prod?: boolean;
       /** Opens with Ignore whitespace off (a whitespace-only difference shown on request). Default: on. */
       showWhitespace?: boolean;
+      /**
+       * The right side is this tab's own model, not a copy of `right`: edits in the diff land in the tab, with its undo,
+       * and per-change revert arrows put the server's text back (plan compare-with-server, Slice 3).
+       */
+      rightTabId?: string;
+      /** The binding the left text was read for: once the tab is applied or bound otherwise, the dialog writes nothing. */
+      bound?: BoundObject;
+      /** Apply… in the footer: closes the dialog, then runs this. */
+      onApply?: () => void;
     }
   | { kind: "execProc"; tabId?: string; profileId: string; database: string; objectId: number }
   | { kind: "cellViewer"; title: string; value: string; language?: string; onSave?: (value: string) => void }
