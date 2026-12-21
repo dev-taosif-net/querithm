@@ -723,7 +723,8 @@ it `Done`, or `Failed` with its first error.
 menu), Explain / actual plan and a notebook's cells first read the text with the engine's tier-1 lexer tokens
 (`src/editor/runnable.ts`; MySQL / TiDB `#` and `-- ` with whitespace, ClickHouse `#`, nesting or not, never a regex).
 Text that is only comments and terminators (`;`, `GO`, Oracle's `/` line) sends nothing: a selection says "The selection is only comments.
-Press Esc, then F5 to run the script." (the statement, the script and a notebook cell say which), never falling back to
+Press Esc, then F5 to run the script." (the whole script and a notebook cell say which; Run current statement picks
+a statement by its code tokens, so it finds code when the script has any), never falling back to
 the whole script; blank space or terminators alone (no comment) still send nothing without a word, as blank text did. Hint and executable comments count as code (Oracle `/*+` and `--+`, MySQL `/*+` and `/*!`, MariaDB
 `/*M!`, TiDB `/*T!`, PostgreSQL pg_hint_plan `/*+`), and so does a ClickHouse `#` not followed by a space or `!`,
 which the server does not read as a comment. The sidecar needs no refusal of its own: every engine's classifier

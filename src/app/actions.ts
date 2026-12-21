@@ -1908,7 +1908,7 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
   const profile = profileOf(t);
   if (!t || !profile) return;
   // Before the actual plan's confirmation: a comments-only selection is said at once, not after "Run the query?". A
-  // notebook keeps no text under its tab (its cells have their own models): its actual plan runs the focused cell below.
+  // notebook keeps no text under its tab (its cells have their own models): left to the paths below, as before.
   if (!t.notebook) {
     const first = executableText(tabId);
     if (!hasCodeToSend(first.sql, profile.engine, first.isSelection ? "selection" : "script", "plan")) return;
