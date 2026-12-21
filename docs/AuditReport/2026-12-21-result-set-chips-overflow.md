@@ -1,9 +1,10 @@
 # Results panel: result set chips that do not fit (audit and plan, 2026-12-21)
 
-**Status:** S1 (the scrolling strip, the selected chip kept in view), S2 (the "≡ N" list, the error pin, "Show all,
-stacked") and S3 (the wide row's split) done 2026-12-22; S4 (smoke, `37ledger`, the rest of the spec) open. The owner
-asked for the best option at each decision ("jeta best hoy"); those choices are recorded in §4. Implement in the slices
-of §5, one reviewable change each. What S1–S3 did beyond the text of §5 is in §8 and §9.
+**Status:** done 2026-12-22: S1 (the scrolling strip, the selected chip kept in view), S2 (the "≡ N" list, the error
+pin, "Show all, stacked"), S3 (the wide row's split) and S4 (smoke, `37ledger`, spec). The owner asked for the best
+option at each decision ("jeta best hoy"); those choices are recorded in §4. What the slices did beyond the text of §5 is
+in §8–§10. Left (CI smoke and bench reads, `37ledgerend` near its target, small gaps): `docs/OPEN-ITEMS.md`, "Left by the
+result set chips plan".
 
 ## 1. What the owner reported
 
@@ -247,11 +248,46 @@ touched (Security suite unaffected), no sidecar change (`QUERITHM_IT` not needed
 - **"Free to go back"** is a new tablist element (a new run: Results and Messages key the ledger by run; also the ledger
   coming back after edit mode locked it) or a new row width. Tools that shrink within a run (a chart shown, a set with one
   column hides Go to column) keep the split: going back on them made the row jump each time the user picked another set.
-- **Edit mode does not measure** (its tools fill the row, so their natural width cannot be read): the row stays as the
-  run left it. This settles the S1–S2 open gap (7): chips that did not fit beside the normal tools had already split the
-  row, so the edit tools get a row of their own instead of being squeezed to 0 px.
+- **Edit mode** (its tools fill the row, so their natural width cannot be read) decides with the last width the normal
+  tools had, measured in `wide` or `mid` (review round 1: an edit started on a `mid` panel and then widened kept one row
+  and squeezed the edit tools). With no width known yet nothing is decided. In edit mode a new tablist is not a new run:
+  staging the first change locks the ledger into one chip and Apply or Discard unlocks it, and taking those as new runs
+  put the row back on one line under the cell just edited and split it again after (review round 2); the locked chip's
+  own width counts. This settles the S1–S2 open gap (7): chips
+  that do not fit beside the tools give the edit tools a row of their own instead of squeezing them to 0 px.
 - **Plan** is not keyed by run (OPEN-ITEMS, gap (6)), so a new plan run decides again only on a resize.
 - **Tests:** panelKit (fit / no fit, growth splits once and never goes back in the run, no re-render for a measure that
   changes nothing, a new run, a resize with the 24 px band and the 1 px slack, no element moved by a split, mid / narrow /
   hidden / edit mode) and one case each in Results (10 sets: two rows; 2: one), Messages and Plan. Written first: the 9
-  new cases failed against S2's code (6 panelKit, 1 each in Results, Messages and Plan).
+  new cases failed against S2's code (6 panelKit, 1 each in Results, Messages and Plan). Review round 1 added the case
+  "edit mode started on a mid panel, then widened" and round 2 "staging an edit locks the ledger and unlocks it later"
+  (each failed before its fix).
+
+## 10. Implementation notes (S4, 2026-12-22)
+
+- **Where the smoke step runs.** The plan put it after the results layout steps, on SQLite; those come after the SQL
+  Server steps, which a machine without the Docker fixture never passes. So the step is in two halves sharing one check
+  (`checkManyChips` in `smoke-ui.mjs`): a synthetic run of 10 sets with an error after the 9th
+  (`__bench.manyResultSets`: the sidecar's synthetic rows, no database) right after the update dialog, before any
+  fixture step, so every default run checks it; and 10 real `SELECT`s on SQLite in the file engine step (CI). The check,
+  at 1440 × 900 and 1280 × 800: End selects and shows the last chip; "≡ N" → set 1 selects and shows it; Export and the
+  layout switch are inside their row; a row shared with the tools has every chip in view; the pin shows exactly while an
+  error chip is out of view, and takes you to it (the synthetic half fails if the pin never showed). Screenshot
+  `03b-results-ten` is in `NARROW` and its row popups are audited. The error sits after set 9, not in the middle: at
+  1440 px the split row shows all 11 chips, and at 1280 px only the last two are out of view.
+- **`37ledger*` is measured by its own bench function**, `__bench.ledgerStrip(500)`, which shares `resultLayouts`' set-up
+  (`syntheticSets`), not inside `resultLayouts`: four metrics (§14 row `37ledger`). The pass time comes from a
+  `ledgerBench` hook in `ledgerStrip.ts` (as `benchMarks` in actions.ts), on only while the bench measures. End → painted
+  includes the new set's grid; one warm-up press, then 7 samples.
+- **Measured 2026-12-22** (development machine, Windows 11, headless Chrome 1440 × 900, dev bridge with the Release
+  sidecar and synthetic rows; an ad-hoc script with `run.mjs`'s UI launch, since its UI part needs the SQL Server fixture
+  before metric 37; `dotnet build-server shutdown` first). Three runs each, S2's `panelKit.tsx` (before S3) against
+  this change: `37switch` medians 45.1 / 41.2 / 51.1 ms before, 49.5 / 53.8 / 46.7 ms after (≤ 100 ms); `37frames` 0 / 0 /
+  0 before, 0 / 0 / 0 after; `37mounted` 3 before, 4 after (≤ 8); `37memory` +9.0 to +9.7 MB before, +9.9 to +10.2 MB
+  after (≤ 60); `37ledger` pass p95 0.1–0.3 ms both (≤ 2); `37ledgerscroll` 0 frames > 32 ms both; `37ledgerlong` 0 long
+  tasks both; `37ledgerend` 8.5 / 15.9 / 17.1 ms before (5 samples), 18.9 / 14.6 / 14.8 ms after (7 samples after a
+  warm-up). The runs vary by more than the differences. `37ledgerend` misses its 16.7 ms in some runs before and after
+  alike; a CPU profile of 5 presses (scratch CDP profile, not kept) puts 1–3 ms in the key handler and the rest in the new
+  set's grid draw (`ResultGrid`, `textPhysical`, canvas `fillText`) and the style and layout of the 500 re-rendered chips.
+  Not optimised here: OPEN-ITEMS names the next step (memoised chip buttons). Metric 35 is a Vitest measure and passed in
+  `pnpm test`.

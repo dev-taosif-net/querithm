@@ -21,6 +21,7 @@ import { APP_THEMES } from "../theme/appThemes";
 import { fontStack, gridMetrics } from "../theme/fonts";
 import { cellFont } from "../results/gridScale";
 import { useFontStatus } from "./fontEffects";
+import { ledgerBench } from "./ledgerStrip";
 
 const raf = () => new Promise<number>((r) => requestAnimationFrame(r));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -648,14 +649,12 @@ async function chartToggle(rows = 1_000_000, samples = 3) {
 }
 
 /**
- * §14 metric 37 (results layouts): a run of `sets` result sets of 20 rows × 10 columns (the sidecar's synthetic rows,
- * one batch shared by every set), shown in a tab. Tabs → Stacked painted (median of 3), then the stack scrolled from
- * top to bottom: every frame interval, the most grids mounted at any frame (the mount window caps them), and the JS
- * heap with the stack shown minus the same run in Tabs. The tab shows Tabs again afterwards.
+ * A run of `sets` result sets of 20 rows × 10 columns (the sidecar's synthetic rows, one batch shared by every set),
+ * shown in the active tab in Tabs. With `open` the run is still streaming and its last set still receives rows; with
+ * `errorAt` it failed with one error (line 6) after that many sets, which the ledger draws as an error chip there.
  */
-async function resultLayouts(sets = 500) {
+async function syntheticSets(sets: number, { open = false, errorAt }: { open?: boolean; errorAt?: number } = {}) {
   const { ArrowResultSet } = await import("../results/model");
-  const perf = performance as Performance & { memory?: { usedJSHeapSize: number } };
   const tabId = useTabs.getState().activeId ?? newQueryTab();
   const src = await rpc("bench.synthetic", { rows: 20, columns: 10 });
   const tmp = new ExecutionData(src.executionId!);
@@ -674,14 +673,28 @@ async function resultLayouts(sets = 500) {
     const rs = new ArrowResultSet(i);
     rs.setSchema(one.schema!);
     for (const b of one.batches) rs.append(b);
-    rs.finish(false);
+    // An open run: its last set still receives rows.
+    if (!open || i < sets - 1) rs.finish(false);
     data.resultSets.push(rs);
   }
-  data.finishStream(); // a finished run, as the view says
+  if (!open) data.finishStream(); // a finished run, as the view says
   executionData.set(exId, data);
-  const setAfter = Object.fromEntries(Array.from({ length: sets }, (_, i) => [i, 0]));
-  useExecutions.getState().put({ id: exId, tabId, sessionId: "", state: "done", startedAt: Date.now(), resultSetCount: sets, truncated: false, messages: [], statistics: [], plans: [], sql: "-- synthetic", lineOffset: 1, setAfter });
+  const setAfter = Object.fromEntries(Array.from({ length: sets }, (_, i) => [i, errorAt != null && i >= errorAt ? 1 : 0]));
+  const messages = errorAt != null ? [{ executionId: exId, severity: "error" as const, message: "Invalid object name 'dbo.Invoce'.", batchIndex: 0, ts: Date.now(), editorLine: 6 }] : [];
+  useExecutions.getState().put({ id: exId, tabId, sessionId: "", state: open ? "streaming" : errorAt != null ? "failed" : "done", startedAt: Date.now(), resultSetCount: sets, truncated: false, messages, statistics: [], plans: [], sql: "-- synthetic", lineOffset: 1, setAfter });
   useTabs.getState().update(tabId, { activeExecutionId: exId, executions: [...useTabs.getState().tabs[tabId].executions, exId], resultIndex: 0, bottomOpen: true, bottomTab: "results", resultLayout: "tabs" });
+  return { tabId, exId, data, batch: one.batches[0] };
+}
+
+/**
+ * §14 metric 37 (results layouts): a run of `sets` result sets of 20 rows × 10 columns (the sidecar's synthetic rows,
+ * one batch shared by every set), shown in a tab. Tabs → Stacked painted (median of 3), then the stack scrolled from
+ * top to bottom: every frame interval, the most grids mounted at any frame (the mount window caps them), and the JS
+ * heap with the stack shown minus the same run in Tabs. The tab shows Tabs again afterwards.
+ */
+async function resultLayouts(sets = 500) {
+  const perf = performance as Performance & { memory?: { usedJSHeapSize: number } };
+  const { tabId } = await syntheticSets(sets);
   await sleep(500);
   const heapTabs = perf.memory?.usedJSHeapSize ?? null;
   const stack = () => document.querySelector<HTMLElement>("[data-q-layout=stacked]");
@@ -716,6 +729,129 @@ async function resultLayouts(sets = 500) {
     switchMs, frames, longFrames: frames.filter((f) => f > 32).length, worstFrameMs: frames.length ? Math.max(...frames) : 0, mounted, sets,
     memoryDeltaBytes: heapTabs != null && heapStacked != null ? heapStacked - heapTabs : null,
   };
+}
+
+/**
+ * §14 metric 37, the result set chips (chips overflow S4, `37ledger*`): a run of `sets` sets in Tabs, its ledger in the
+ * 1440 px window. Long tasks while 50 batches stream into the run's last set (its chip's count grows; the ledger, the
+ * badges and the footer follow at most every 250 ms); then, the run finished, every measure pass of the chip strip
+ * (`useLedgerStrip`: its reads and the state it sets, not the render that follows) while the strip is resized 20 times
+ * and scrolled from its start to its end 400 px per frame (every frame interval); and End on the first chip → the last
+ * one selected, the strip at its end and that frame painted, the newly selected set's grid included (median of 7 after a
+ * warm-up press: the key is pressed at the start of a frame and the time read after that frame's rendering, so the
+ * wait for a frame is not counted). Also reports the panel's rows (two at 1440 px: 500 chips do not fit beside the tools).
+ */
+async function ledgerStrip(sets = 500) {
+  const { exId, data, batch } = await syntheticSets(sets, { open: true });
+  const root = () => document.querySelector<HTMLElement>("[data-q-results]");
+  const scroller = () => root()?.querySelector<HTMLElement>(".q-ledger-scroller") ?? null;
+  const chips = () => scroller()?.querySelectorAll<HTMLElement>("[data-q-chip]") ?? [];
+  for (const until = performance.now() + 10_000; chips().length < sets && performance.now() < until; ) await raf();
+  await sleep(300);
+  const rows = [...(root()?.querySelectorAll("[data-q-panel-row]") ?? [])].map((r) => r.getAttribute("data-q-panel-row") ?? "");
+
+  // Long tasks while rows stream into the last set.
+  const longTasks: number[] = [];
+  const observer = typeof PerformanceObserver !== "undefined" && PerformanceObserver.supportedEntryTypes?.includes("longtask")
+    ? new PerformanceObserver((list) => { for (const e of list.getEntries()) longTasks.push(e.duration); })
+    : null;
+  observer?.observe({ type: "longtask", buffered: false });
+  const last = data.resultSets[sets - 1];
+  for (let i = 0; i < 50; i++) {
+    last.append(batch);
+    data.notify();
+    await sleep(20);
+  }
+  await sleep(400); // the throttled chrome's last render
+  observer?.disconnect();
+  last.finish(false);
+  data.finishStream();
+  useExecutions.getState().patch(exId, { state: "done", seen: true });
+  await sleep(300);
+
+  ledgerBench.passes = [];
+  ledgerBench.on = true;
+  const frames: number[] = [];
+  let end = { ms: [] as number[], revealed: false };
+  try {
+    // The strip resized: the ledger's box narrowed to half its row and back.
+    const ledger = scroller()?.closest<HTMLElement>("[data-q-ledger]");
+    for (let i = 0; i < 20 && ledger; i++) {
+      ledger.style.maxWidth = i % 2 ? "" : "50%";
+      for (let f = 0; f < 3; f++) await raf();
+    }
+    if (ledger) ledger.style.maxWidth = "";
+    await sleep(200);
+    // The strip scrolled end to end, 400 px per frame.
+    const s = scroller();
+    if (s) {
+      s.scrollLeft = 0;
+      await raf();
+      let at = await raf();
+      while (s.scrollLeft < s.scrollWidth - s.clientWidth - 1 && frames.length < 3000) {
+        s.scrollLeft += 400;
+        const now = await raf();
+        frames.push(now - at);
+        at = now;
+      }
+      await raf();
+    }
+  } finally {
+    ledgerBench.on = false;
+  }
+  end = await ledgerEnd(scroller, chips, sets);
+  return {
+    sets, chips: chips().length, rows, passes: ledgerBench.passes.splice(0), endMs: end.ms, endRevealed: end.revealed,
+    scrollFrames: frames, longScrollFrames: frames.filter((f) => f > 32).length, worstScrollFrameMs: frames.length ? Math.max(...frames) : 0,
+    longTasks, longTasksObserved: !!observer,
+  };
+}
+
+/** End on the first chip → the last chip selected and the strip at its end, painted (a warm-up press, then 7 samples,
+ *  Home before each). */
+async function ledgerEnd(scroller: () => HTMLElement | null, chips: () => ArrayLike<HTMLElement>, sets: number) {
+  const key = (k: string) => {
+    const on = Array.from(chips()).find((c) => c.getAttribute("aria-selected") === "true");
+    on?.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+  };
+  const ms: number[] = [];
+  let revealed = true;
+  for (let i = 0; i < 8; i++) {
+    key("Home");
+    await sleep(150);
+    await raf();
+    const t0 = performance.now();
+    key("End");
+    // A task queued at the start of a frame runs after that frame's style, layout and paint.
+    await new Promise((r) => setTimeout(r, 0));
+    if (i) ms.push(performance.now() - t0); // the first press warms the path up
+    const s = scroller();
+    if (!s || chips()[sets - 1]?.getAttribute("aria-selected") !== "true" || s.scrollLeft < s.scrollWidth - s.clientWidth - 1) revealed = false;
+  }
+  key("Home");
+  await sleep(150);
+  return { ms, revealed };
+}
+
+/** What the active tab showed before `manyResultSets`, put back by `manyResultSetsDone`. */
+let beforeMany: { tabId: string; patch: Record<string, unknown> } | null = null;
+
+/**
+ * UI smoke (chips overflow S4): a finished run of `sets` synthetic result sets in the active tab, in Tabs, with an
+ * error after `errorAt` of them; no database needed. `manyResultSetsDone` puts the tab back as it was.
+ */
+async function manyResultSets(sets = 10, errorAt?: number) {
+  const id = useTabs.getState().activeId;
+  const t = id ? useTabs.getState().tabs[id] : undefined;
+  if (t) beforeMany = { tabId: t.id, patch: { activeExecutionId: t.activeExecutionId, executions: t.executions, resultIndex: t.resultIndex, ledgerError: t.ledgerError, bottomOpen: t.bottomOpen, bottomTab: t.bottomTab, resultLayout: t.resultLayout } };
+  const { exId } = await syntheticSets(sets, { errorAt });
+  return exId;
+}
+
+function manyResultSetsDone() {
+  if (!beforeMany) return;
+  useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  beforeMany = null;
 }
 
 /** Metric 14: frame times while typing and scrolling during concurrent long queries (caller starts the queries). */
@@ -1237,6 +1373,9 @@ export function installBench() {
     },
     chartToggle,
     resultLayouts,
+    ledgerStrip,
+    manyResultSets,
+    manyResultSetsDone,
     frameDrops,
     messageFlood,
     ipcTimings,

@@ -56,14 +56,19 @@ export function decideSplit(split: boolean, need: number, room: number, free: bo
 }
 
 /**
- * Measures the wide row for `decideSplit` while `on`: one ResizeObserver on the row, the ledger's tablist (it grows as
- * chips arrive and their counts grow) and the tools. A notification reads three widths the browser has just laid out
- * (no forced layout, nothing per batch beyond that) and re-renders the row only when the split flips; the ledger and
- * the tools themselves do not re-render.
+ * Measures the row for `decideSplit` while `on` (wide and mid: mid always draws two rows, but its measures keep the
+ * tools' width for edit mode): one ResizeObserver on the row, the ledger's tablist (it grows as chips arrive and their
+ * counts grow) and the tools. A notification reads a few widths the browser has just laid out (no forced layout, nothing
+ * per batch beyond that) and re-renders the row only when the split flips; the ledger and the tools themselves do not
+ * re-render. In edit mode (`fill`) the tools fill their row, so their natural width cannot be read: the last width the
+ * normal tools had stands in for it (none yet: nothing is decided).
  */
-function useWideSplit(on: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>): boolean {
+function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>): boolean {
   const [split, setSplitState] = useState(false);
   const shown = useRef(false);
+  const filling = useRef(fill);
+  filling.current = fill;
+  const toolsWidth = useRef(0);
   const seen = useRef<{ list: Element | null; room: number } | null>(null);
   const watch = useRef<{ ro?: ResizeObserver; targets: (Element | null)[] } | null>(null);
   const tablistOf = (b: HTMLElement | null) => b?.querySelector("[data-q-ledger] [role=tablist]") ?? null;
@@ -77,11 +82,17 @@ function useWideSplit(on: boolean, box: RefObject<HTMLElement | null>, toolsBox:
     const list = tablistOf(b) as HTMLElement | null;
     // "≡ N" sits beside the strip, after up to 500 chips: looked up among the ledger's own children, not the whole tree.
     const more = list?.closest("[data-q-ledger]")?.querySelector<HTMLElement>(":scope > [data-q-ledger-list]");
+    if (!filling.current) toolsWidth.current = Math.max(t.offsetWidth, t.scrollWidth);
+    if (!toolsWidth.current) return;
     // The tablist is `w-max`: its width is every chip's, in one row or two. The error pin is left out: it shows only
     // while chips are out of view, which is what a split ends.
-    const need = (list ? list.offsetWidth : 0) + (more ? LIST_GAP + more.offsetWidth : 0) + TOOLS_GAP + Math.max(t.offsetWidth, t.scrollWidth);
+    // Staged edits lock the ledger into one chip that says why (no tablist): that chip's width.
+    const locked = list ? null : b.querySelector<HTMLElement>("[data-q-ledger-locked]");
+    const need = (list ? list.offsetWidth : (locked?.offsetWidth ?? 0)) + (more ? LIST_GAP + more.offsetWidth : 0) + TOOLS_GAP + toolsWidth.current;
     const last = seen.current;
-    const free = !last || last.list !== list || Math.abs(last.room - room) >= 1;
+    // A new tablist is a new run, except in edit mode, where the ledger locks and unlocks within the same run (the row
+    // would jump under the cell just edited).
+    const free = !last || (last.list !== list && !filling.current) || Math.abs(last.room - room) >= 1;
     seen.current = { list, room };
     const next = decideSplit(shown.current, need, room, free);
     if (next === shown.current) return;
@@ -128,8 +139,7 @@ export function PanelRow({ ledger, tools, label, fill }: { ledger?: ReactNode; t
   const box = useRef<HTMLDivElement>(null);
   const toolsBox = useRef<HTMLDivElement>(null);
   const both = !!ledger && !!tools;
-  // Edit mode's tools fill the row, so their natural width cannot be read: the row stays as it was (S3).
-  const wideSplit = useWideSplit(width === "wide" && both && !fill, box, toolsBox);
+  const wideSplit = useWideSplit(width !== "narrow" && both, !!fill, box, toolsBox);
   const split = both && (width === "mid" || (width === "wide" && wideSplit));
   const row = "h-[28px] px-2 flex items-center gap-1.5 border-b border-line shrink-0 min-w-0 overflow-hidden whitespace-nowrap";
   return (

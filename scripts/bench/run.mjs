@@ -108,6 +108,11 @@ const TARGETS = {
   "37frames": ["Results layout: scroll through 500 stacked result sets: frames longer than 32 ms", "frames", 0],
   "37mounted": ["Results layout: most grids mounted at once while scrolling 500 stacked result sets", "grids", 8],
   "37memory": ["Results layout: JS heap with 500 stacked result sets minus the same run in Tabs", "MB", 60],
+  // Result set chips (chips overflow S4, 2026-12-22): the same 500-set run in Tabs, its chip strip (ledgerStrip.ts).
+  "37ledger": ["Result set chips, 500 in Tabs: one measure pass of the chip strip (p95; strip resized 20 times, scrolled end to end)", "ms", 2],
+  "37ledgerend": ["Result set chips, 500 in Tabs: End on the first chip → the last one shown, that frame painted (median of 7)", "ms", 16.7],
+  "37ledgerscroll": ["Result set chips, 500 in Tabs: the strip scrolled end to end 400 px per frame: frames longer than 32 ms", "frames", 0],
+  "37ledgerlong": ["Result set chips, 500 in Tabs: long tasks (> 50 ms) while 50 batches stream into the run", "tasks", 0],
   // Performance stress 2026-11-30. P2: the row limit stops a plain query on the server instead of the driver reading
   // the rest (SQL Server 3.0 s against 0.4 s by TOP before: +2.6 s; PostgreSQL reads on by decision, §16). P4: the engine
   // gives back what editor work took once it is quiet (+126 MB before, 60 s after the same work).
@@ -2265,6 +2270,16 @@ async function uiMetrics() {
     record("37frames", lay.longFrames, { frames: lay.frames.length, worstMs: Math.round(lay.worstFrameMs * 10) / 10 });
     record("37mounted", lay.mounted, { sets: lay.sets });
     record("37memory", lay.memoryDeltaBytes == null ? NaN : lay.memoryDeltaBytes / 1024 / 1024);
+    await page.evaluate(() => window.gc?.());
+    const led = await page.evaluate(() => window.__bench.ledgerStrip(500));
+    const r2 = (a) => Math.round(a * 100) / 100;
+    record("37ledger", p95(led.passes), { passes: led.passes.length, worstMs: r2(Math.max(...led.passes)), rows: led.rows.join(" + ") });
+    // Not revealed (End left the last chip out of view) fails the metric, whatever the time.
+    record("37ledgerend", led.endRevealed ? median(led.endMs) : NaN, { samples: led.endMs.map(r2), revealed: led.endRevealed });
+    // No frame (no strip, or one that does not scroll) measured nothing: a fail, not a pass.
+    record("37ledgerscroll", led.scrollFrames.length ? led.longScrollFrames : NaN, { frames: led.scrollFrames.length, worstMs: r2(led.worstScrollFrameMs) });
+    // A ledger that never drew its 500 chips measured nothing: a fail.
+    record("37ledgerlong", led.longTasksObserved && led.chips === led.sets ? led.longTasks.length : NaN, { worstMs: led.longTasks.length ? Math.round(Math.max(...led.longTasks)) : 0 });
     const { frames, left } = await page.evaluate(async () => {
       const ids = await window.__bench.startConcurrent(5, 60);
       let frames, left;

@@ -19,6 +19,10 @@ export interface LedgerFit {
 
 export const NO_FIT: LedgerFit = { hidden: 0, hiddenErrors: 0, comparedHidden: false };
 
+/** §14 metric `37ledger`: the time of each measure pass (reads, binary search, counts, fades and the state update it
+ *  schedules, not the render that follows), recorded only while `__bench.ledgerStrip` turns it on (bench.ts). */
+export const ledgerBench = { on: false, passes: [] as number[] };
+
 /** Fractional chip widths at 125 % / 150 % scale round differently from the strip's edge (as `hiddenIds`). */
 const SLACK = 1;
 /** Room left beside a revealed chip when there are more chips that way, so the next one shows cut, under the fade. */
@@ -152,6 +156,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     let raf = 0;
     let revealPending = false;
     const measure = () => {
+      const t0 = ledgerBench.on ? performance.now() : 0;
       const { count, errors, compared } = latest.current;
       const view = s.clientWidth;
       // Hidden (a background tab, a collapsed panel): nothing to measure; the list still lists every chip.
@@ -185,6 +190,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       }
       const next = fitOf(n, range, errors, compared);
       setFit(next);
+      if (ledgerBench.on) ledgerBench.passes.push(performance.now() - t0);
     };
     const run = () => {
       raf = 0;

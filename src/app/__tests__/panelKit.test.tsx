@@ -494,12 +494,12 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
   beforeEach(() => void (lay = stubLedgerLayout({ row: 1200, tools: 700 })));
   afterEach(() => lay.restore());
   const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
-  const Row = ({ items, run = "r1", width = "wide", fill, onRender }: { items: ChipModel[]; run?: string; width?: PanelWidth; fill?: boolean; onRender?: () => void }) => (
+  const Row = ({ items, run = "r1", width = "wide", fill, locked, onRender }: { items: ChipModel[]; run?: string; width?: PanelWidth; fill?: boolean; locked?: string; onRender?: () => void }) => (
     <Profiler id="row" onRender={() => onRender?.()}>
       <PanelWidthContext.Provider value={width}>
         <PanelRow
           label="Result tools"
-          ledger={<Chips key={run} label="Result sets and errors" chips={items} selected="s0" onSelect={() => {}} />}
+          ledger={<Chips key={run} label="Result sets and errors" chips={items} selected="s0" onSelect={() => {}} locked={locked} />}
           tools={<button type="button">Export</button>}
           fill={fill}
         />
@@ -584,6 +584,35 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
     expect(screen.getByRole("button", { name: "Export" })).toBe(exportButton);
   });
 
+  it("staging an edit locks the ledger and unlocks it later: the row keeps its split through it (no jump under the edited cell)", () => {
+    const { rerender } = render(<Row items={many(10)} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    const seen: string[] = [];
+    for (const locked of [undefined, "Apply or discard the staged changes", undefined]) {
+      rerender(<Row items={many(10)} fill locked={locked} />);
+      lay.resized(lay.panelTools());
+      seen.push(rows().join("+"));
+    }
+    rerender(<Row items={many(10)} />);
+    lay.resized(lay.tablist());
+    seen.push(rows().join("+"));
+    expect(seen).toEqual(Array(4).fill("ledger+tools"));
+  });
+
+  it("edit mode started on a mid panel, then widened: the tools' width from before Edit decides (they are not squeezed)", () => {
+    const { rerender } = render(<Row items={many(10)} width="mid" />);
+    rerender(<Row items={many(10)} width="mid" fill />);
+    lay.setTools(60);
+    lay.resized(lay.panelTools());
+    rerender(<Row items={many(10)} fill />);
+    lay.resized(lay.panelBox());
+    expect(rows()).toEqual(["ledger", "tools"]);
+    cleanup();
+    // Edit mode from the first render: no tools width known, nothing decided (one row, as before S3).
+    render(<Row run="r2" items={many(10)} fill />);
+    expect(rows()).toEqual(["both"]);
+  });
+
   it("mid always gives two rows and narrow one; a hidden row (0 px) measures nothing; edit mode keeps the row it had", () => {
     const { rerender } = render(<Row items={many(2)} width="mid" />);
     expect(rows()).toEqual(["ledger", "tools"]);
@@ -591,10 +620,14 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
     expect(rows()).toEqual(["both"]);
     rerender(<Row items={many(10)} />);
     expect(rows()).toEqual(["ledger", "tools"]);
-    // Edit mode: its tools fill their row, so their natural width cannot be read; the row stays as the run left it.
+    // Edit mode: its tools fill their row, so their natural width cannot be read; the normal tools' last width stands in.
     rerender(<Row items={many(10)} fill />);
     expect(rows()).toEqual(["ledger", "tools"]);
     expect(lay.panelTools().className).toMatch(/\bflex-1\b.*\bmin-w-0\b/);
+    lay.setTools(50); // the edit tools as they fill the row: not their natural width, not read
+    lay.setRow(1310);
+    lay.resized(lay.panelBox());
+    expect(rows()).toEqual(["ledger", "tools"]);
     cleanup();
     lay.restore();
     lay = stubLedgerLayout({ row: 0, tools: 700 });

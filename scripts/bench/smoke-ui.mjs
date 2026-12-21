@@ -1208,6 +1208,118 @@ try {
   await shot("01b-update-failed");
   await clickButton("Later");
   if (await page.evaluate(() => !document.querySelector('button[aria-label="Update to Querithm 9.9.9"]'))) errors.push("Update button vanished after a failed install");
+  // Many result sets (chips overflow S4, docs/AuditReport/2026-12-21-result-set-chips-overflow.md): with the run shown
+  // in Tabs, at 1440 × 900 and 1280 × 800: End on the chips selects the last set and shows its chip inside the strip; a
+  // pick from "≡ N" selects set 1 and shows it; Export and the layout switch stay inside their row; a row shared by the
+  // chips and the tools has every chip in view (else the chips take a row of their own); the error pin shows exactly
+  // while an error chip is out of view (strip scrolled to its start) and takes you to it. Returns whether the pin was
+  // seen. `shotName`: a screenshot (and the 960 × 560 audit, NARROW) with its row popups audited, at 1440 × 900.
+  const checkManyChips = async (tag, { last = "s9", shotName } = {}) => {
+    let pinSeen = false;
+    const vp = page.viewport();
+    try {
+      for (const [w, h] of [[1440, 900], [1280, 800]]) {
+        const at = `${tag} at ${w}×${h}`;
+        await page.setViewport({ width: w, height: h });
+        await sleep(600);
+        const chipKeys = await page.evaluate(() => [...document.querySelectorAll("[data-q-results] [role=tablist] [data-q-chip]")].map((c) => c.getAttribute("data-q-chip")));
+        if (chipKeys.at(-1) !== last) {
+          errors.push(`${at}: the ledger does not end with ${last}: ${chipKeys.join(" ")}`);
+          continue;
+        }
+        // Chip `key` entirely inside the strip's box, and selected.
+        const shown = (key) => page.evaluate((k) => {
+          const c = document.querySelector(`[data-q-results] [data-q-chip="${k}"]`);
+          const s = c?.closest(".q-ledger-scroller");
+          if (!c || !s) return { selected: false, inView: false };
+          const a = c.getBoundingClientRect(), b = s.getBoundingClientRect();
+          return { selected: c.getAttribute("aria-selected") === "true", inView: a.left >= b.left - 1 && a.right <= b.right + 1 && a.width > 0 };
+        }, key);
+        await page.evaluate(() => document.querySelector("[data-q-results] [role=tablist] [aria-selected=true]")?.focus());
+        await page.keyboard.press("End");
+        await sleep(300);
+        const end = await shown(last);
+        if (!end.selected || !end.inView) errors.push(`${at}: End on the chips did not select and show the last chip (${JSON.stringify(end)})`);
+        const layout = await page.evaluate(() => {
+          const root = document.querySelector("[data-q-results]");
+          const rows = [...root.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
+          const inRow = (el) => {
+            const row = el?.closest("[data-q-panel-row]");
+            if (!el || !row) return false;
+            const a = el.getBoundingClientRect(), b = row.getBoundingClientRect();
+            return a.width > 0 && a.left >= b.left - 1 && a.right <= b.right + 1;
+          };
+          const exportButton = [...root.querySelectorAll("[data-q-panel-row] button[aria-haspopup=menu]")].find((x) => (x.getAttribute("aria-label") ?? x.textContent?.trim()) === "Export");
+          const layoutSwitch = root.querySelector('[data-q-panel-row] [role=group][aria-label="Lay out the result sets"]');
+          return { rows, exportInRow: inRow(exportButton), switchInRow: inRow(layoutSwitch), list: root.querySelector("[data-q-ledger-list]")?.getAttribute("aria-label") ?? "" };
+        });
+        if (!layout.exportInRow || !layout.switchInRow) errors.push(`${at}: Export or the layout switch is not inside its row (${JSON.stringify(layout)})`);
+        if (layout.rows.join("+") === "both" && !layout.list.startsWith("All ")) errors.push(`${at}: the chips share the tools' row with chips out of view (${layout.list})`);
+        console.log(`  ${at}: rows ${layout.rows.join(" + ")}; ≡ "${layout.list}"`);
+        // "≡ N" → set 1.
+        await page.evaluate(() => document.querySelector("[data-q-results] [data-q-ledger-list]")?.click());
+        const listed = await page.waitForFunction(() => document.querySelectorAll('[role="menu"] [role="menuitemcheckbox"]').length > 0, { timeout: 3_000 }).then(() => true, () => false);
+        if (!listed) errors.push(`${at}: ≡ did not open the list of result sets`);
+        else {
+          await page.evaluate(() => document.querySelector('[role="menu"] [role="menuitemcheckbox"]')?.click());
+          await sleep(300);
+          const first = await shown("s0");
+          if (!first.selected || !first.inView) errors.push(`${at}: picking set 1 from the list did not select and show it (${JSON.stringify(first)})`);
+        }
+        // The error pin: the strip at its start; shown exactly while an error chip is out of view.
+        await page.evaluate(() => {
+          const s = document.querySelector("[data-q-results] .q-ledger-scroller");
+          if (s) s.scrollLeft = 0;
+        });
+        await sleep(300);
+        const pin = await page.evaluate(() => {
+          const s = document.querySelector("[data-q-results] .q-ledger-scroller");
+          const b = s?.getBoundingClientRect();
+          const errs = [...(s?.querySelectorAll("[data-q-chip^='e']") ?? [])].map((c) => {
+            const a = c.getBoundingClientRect();
+            return { key: c.getAttribute("data-q-chip"), out: !(a.left >= b.left - 1 && a.right <= b.right + 1) };
+          });
+          return { errs, pin: !!document.querySelector("[data-q-results] [data-q-ledger-err]") };
+        });
+        const firstOut = pin.errs.find((e) => e.out);
+        if (pin.pin !== !!firstOut) errors.push(`${at}: the error pin is ${pin.pin ? "shown" : "missing"} with ${firstOut ? "an error chip out of view" : "every error chip in view"} (${JSON.stringify(pin.errs)})`);
+        if (pin.pin && firstOut) {
+          pinSeen = true;
+          await page.evaluate(() => document.querySelector("[data-q-results] [data-q-ledger-err]")?.click());
+          await sleep(300);
+          const err = await shown(firstOut.key);
+          if (!err.selected || !err.inView) errors.push(`${at}: the error pin did not select and show ${firstOut.key} (${JSON.stringify(err)})`);
+        }
+        if (shotName && w === 1440) {
+          await shot(shotName);
+          await auditRowPopups(shotName);
+        }
+      }
+    } finally {
+      await page.setViewport(vp);
+      await sleep(400);
+    }
+    return pinSeen;
+  };
+  // A synthetic run of 10 result sets with an error after the 9th (no database: runs before the fixture steps, in every
+  // default run); the same checks on 10 real SELECTs run on SQLite in the file engine step.
+  {
+    console.log("[step] Many result sets: the chip strip, ≡ N, the error pin and the wide row (synthetic run)");
+    NARROW.add("03b-results-ten");
+    await closeDialogs();
+    try {
+      const exId = await page.evaluate(() => window.__bench.manyResultSets(10, 9));
+      const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s9"]'), { timeout: 10_000 }).then(() => true, () => false);
+      if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 10th chip`);
+      else if (!(await checkManyChips("many result sets", { shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
+    } catch (e) {
+      errors.push(`many result sets: ${e.message}`);
+    } finally {
+      // The tab as it was, so the fixture steps that follow start from an empty query tab.
+      await page.evaluate(() => window.__bench.manyResultSetsDone()).catch(() => {});
+      await sleep(300);
+    }
+  }
   const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);
   console.log("fixture", fx);
   await sleep(1500);
@@ -1696,7 +1808,7 @@ try {
         for (let n = 1; n <= down; n++) await page.mouse.move(hx, hy + n * cell.h, { steps: 4 });
         await page.mouse.up();
         const filled = await page.waitForFunction((n) => document.body.innerText.includes(`${n} changed`), { timeout: 5_000 }, down).then(() => true, () => false);
-        if (!filled) errors.push(`fill handle: dragging it ${down} row(s) down did not stage "${down} changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+        if (!filled) errors.push(`fill handle: dragging it ${down} row(s) down did not stage "${down} changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row=tools], [data-q-panel-row=both]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
         else await shot("03a2-grid-fill-handle");
         await editMenu("Discard all");
         await sleep(200);
@@ -1763,7 +1875,7 @@ try {
         await page.keyboard.press("ArrowDown");
         await page.keyboard.press("Delete");
         const staged = await page.waitForFunction(() => document.body.innerText.includes("2 changed"), { timeout: 5_000 }).then(() => true, () => false);
-        if (!staged) errors.push(`grid NULL: Delete did not stage NULL (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+        if (!staged) errors.push(`grid NULL: Delete did not stage NULL (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row=tools], [data-q-panel-row=both]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
       }
       await shot("03a3-grid-null-staged");
       await page.evaluate(() => document.querySelector('[aria-label="More edit actions"]')?.click());
@@ -2868,6 +2980,19 @@ try {
     await sleep(300);
   };
 
+  /** Many result sets on a file engine (chips overflow S4): 10 SELECTs run for real, then the chip checks. */
+  const manyResultSetsOn = async (key) => {
+    console.log(`[step] ${key}: many result sets (10 SELECTs)`);
+    await closeDialogs();
+    const sql = Array.from({ length: 10 }, (_, i) => `SELECT ${i + 1} AS n;`).join("\n");
+    if (!(await page.evaluate((x) => window.__bench.setEditorText(x), sql))) errors.push(`${key}: many result sets: no editor to put the SELECTs in`);
+    await page.click(".monaco-editor .view-lines");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("F5");
+    const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s9"]') && document.querySelectorAll('[data-q-results] [role=tablist] [data-q-chip]').length === 10, { timeout: 20_000 }).then(() => true, () => false);
+    if (!arrived) errors.push(`${key}: many result sets: 10 SELECTs did not give 10 result set chips: ${await page.evaluate(() => [...document.querySelectorAll("[data-q-chip]")].map((c) => c.getAttribute("data-q-chip")).join(" "))}`);
+    else await checkManyChips(`${key}: many result sets`);
+  };
   /** A file engine's critical workflow: profile on a picked empty file with writes allowed → execute → grid edit → import → a refusal. */
   const fileEngine = async (e) => {
     console.log(`[step] ${e.label} file database`);
@@ -2939,6 +3064,7 @@ try {
           .catch(async () => errors.push(`${e.key}: Edit did not appear for the table the script itself created: ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
         if (e.key === "sqlite") await runMarkLooksTheSame(e.key);
         if (e.key === "sqlite") await compareWithServerStep(e.key);
+        if (e.key === "sqlite") await manyResultSetsOn(e.key);
         // Grid edit on SQLite (dynamically typed column v): applied, then read from the file outside Querithm, on a result
         // of a run of its own.
         await sleep(1500);
