@@ -210,6 +210,31 @@ public sealed class OracleEditImportTests
         Assert.Equal(TxState.None, (await o.H.Rpc.SessionStateGet(new SessionRef { SessionId = o.Sid })).TxState);
     }
 
+    /// <summary>The grid's NULL on an existing row (audit 2026-12-21): IsNull writes SQL NULL in a DATE and a NUMBER column; the text NULL stays text.</summary>
+    [IntegrationFact]
+    public async Task An_update_to_null_writes_null_in_a_date_and_a_number_column_and_the_text_null_stays_text()
+    {
+        await OrdersAsync();
+        await using var o = await OpenAsync();
+        var (_, exec, _) = await SelectAsync(o, $"SELECT id, name, qty, born FROM {Orders} ORDER BY id");
+        var r = await o.H.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = o.Sid, ExecutionId = exec,
+            Updates =
+            [
+                new GridRowUpdate
+                {
+                    RowIndex = 0, Key = [V("1")],
+                    Changes = new() { ["QTY"] = V(null), ["BORN"] = V(null), ["NAME"] = V("NULL") },
+                    Original = new() { ["QTY"] = V("1"), ["BORN"] = V("2026-01-02 00:00:00"), ["NAME"] = V("one") },
+                },
+            ],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal("yes", await ScalarAsync($"SELECT CASE WHEN qty IS NULL AND born IS NULL AND name = 'NULL' THEN 'yes' ELSE 'no' END FROM {Orders} WHERE id = 1"));
+    }
+
     [IntegrationFact]
     public async Task A_joined_result_is_traced_and_a_self_join_shown_by_one_alias_writes_the_row_shown()
     {

@@ -31,6 +31,7 @@ import { useSettings } from "../store/settings";
 import { chosenLayout, LAYOUT_LABEL, MAX_SIDE, pinUnavailable, samePin, setResultLayout, shownLayout, sideColumns, togglePin, type ResultLayout } from "./resultLayout";
 import { SideSets, StackedSets, paneTitle, type PaneModel, type StackItem } from "./ResultLayouts";
 import { plural } from "../app/plural";
+import { displayKeys } from "../app/shortcuts";
 import { useTabVisible } from "../app/tabVisibility";
 import { createVisibleColumns, GOTO_COLUMN, gotoColumnKeys, registerGoToColumn } from "./goToColumn";
 import { ColumnReadout, GoToColumnPopover, type GotoClose } from "./GoToColumnBox";
@@ -747,13 +748,16 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
         {problems > 0 && <span className="text-err"> · {problems} invalid</span>} · stays local until applied as one transaction
       </span>
     ) : (
-      <span className="truncate">Type or double-click to edit · Ctrl+0 NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply</span>
+      <span className="truncate" title={NULL_HINT}>Type or double-click to edit · Ctrl+0 or Delete NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply</span>
     );
   } else if (comparing) {
     left = <CompareCount a={rs} b={comparing} />;
   }
   return <PanelFooter left={left} right={stats ? <StatsLine stats={stats} /> : undefined} />;
 }
+
+/** The edit hint's tooltip: every way to NULL, and how the word NULL can still be saved as text. */
+const NULL_HINT = "Ctrl+0, Delete or the ⋯ menu set the selected cells to NULL. Typing NULL in a cell sets NULL too, and clearing a number, date or similar cell sets NULL (a text cell keeps an empty text). The cell viewer, which opens for multi-line, long, XML and JSON values, keeps the word NULL as text.";
 
 /** How many cells differ, over the first 2,000 rows (read once per version of either side, not per render). */
 const COMPARE_COUNT_ROWS = 2000;
@@ -981,6 +985,7 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
         icon="more"
         disabled={busy ? WAIT : undefined}
         items={() => [
+          { label: "Set selected cells to NULL", hint: displayKeys("Ctrl+0"), unavailable: busy ? WAIT : loading, run: () => handle.current?.setNull?.() },
           { label: "Duplicate selected rows", unavailable: insertBlocked, run: duplicate },
           ...(goto ? [{ label: "Go to column…", hint: goto.keys || undefined, run: goto.open }] : []),
           { label: "Revert selected rows", unavailable: any ? undefined : "Nothing is staged", run: () => staging.revert(selected()) },

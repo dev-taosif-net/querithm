@@ -920,6 +920,16 @@ means what the connection says when the result starts (`OriginScope`: the curren
 temporary table hides the name); a search path of several schemas is not resolved, and a write names the tab's database, so
 that a later `USE` cannot move it. Edits are staged in the webview
 (`src/results/staging.ts`: cell edits, new rows, deletions, undo/redo) and never sent on blur.
+Typed, pasted and cell-viewer text becomes a staged cell through one rule (`typedCell`): exactly `NULL` is SQL NULL (the
+viewer keeps it as text, the one place the word can still be written), and an empty value is NULL in a column whose type
+has no empty value — numbers, dates and times, booleans, GUIDs, hex binary, JSON, arrays — per engine type name
+(`emptyIsNull` in `src/results/cellInput.ts`; SQLite by the declared type's affinity), while text types and any type not
+known there keep `''`. Ctrl+0, Delete (Backspace too) on a cell range and the edit row's ⋯ menu set NULL as one undo step;
+Delete on whole selected rows sets nothing and says to use Ctrl+Delete. Glide's own delete stays off (its `onDelete`
+returns `false`): Delete and Backspace are the grid's `onKeyDown` keys, and Glide's cut (Ctrl+X), which calls `onDelete`
+too, only copies. Cells already NULL are left out (no empty undo step), more than `MAX_FILL_CELLS` (100,000) at once are
+refused with a toast (§14 40fill), and on a new row an emptied value that would be NULL (a number, date… column) goes back to DEFAULT when the column
+has one (typed, pasted, a row a paste adds, the cell viewer).
 Lost updates are caught with the engine's row version — PostgreSQL `xmin`, SQL Server a
 `rowversion` column — read lazily for edited rows (`data.rowTokens`, which also checks that the
 displayed values still hold); without one, the original values of the changed columns are compared
@@ -2236,7 +2246,7 @@ one per tab.
 | Explorer (tree focus): insert name / column list, rename, find usages, refresh, copy name | Ctrl+Enter / Ctrl+Alt+Enter, F2, Shift+F12, F5, Ctrl+C |
 | Explorer (search focus): open the first result / insert its name / its column list | Enter / Ctrl+Enter / Ctrl+Alt+Enter |
 | Apply procedure | Ctrl+Shift+S |
-| Grid (editable result): apply staged changes / NULL / new row / delete rows / undo / redo | Ctrl+S / Ctrl+0 / Alt+Insert / Ctrl+Delete / Ctrl+Z / Ctrl+Y (grid focus only) |
+| Grid (editable result): apply staged changes / NULL / new row / delete rows / undo / redo | Ctrl+S / Ctrl+0 or Delete (Backspace) / Alt+Insert / Ctrl+Delete / Ctrl+Z / Ctrl+Y (grid focus only) |
 | ER diagram (current statement's tables, else the database) | Ctrl+Shift+E |
 | Import data from a file | Ctrl+Alt+I |
 | Schema compare (the tab's database as the source) | Ctrl+Shift+D |

@@ -745,6 +745,30 @@ public sealed class TiDbIntegrationTests
         Assert.Equal(9, Convert.ToInt32(await ScalarAsync("SELECT qty FROM e_orders WHERE id = 1")));
     }
 
+    /// <summary>The grid's NULL on an existing row (audit 2026-12-21): IsNull writes SQL NULL in a DATE and an INT column; the text NULL stays text.</summary>
+    [IntegrationFact]
+    public async Task An_update_to_null_writes_null_in_a_date_and_a_number_column_and_the_text_null_stays_text()
+    {
+        var (h, p, sid) = await OpenAsync();
+        await using var _ = h;
+        await ExecAsync("DROP TABLE IF EXISTS e_null; CREATE TABLE e_null (id INT PRIMARY KEY, d DATE, n INT, s VARCHAR(10)); INSERT INTO e_null VALUES (1, '2026-01-02', 5, 'a');");
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = Db, SessionId = sid, Full = true });
+        await WaitSnapshotAsync(h, p, sid, s => s.Objects.Any(o => o.Name == "e_null" && o.Columns != null));
+        var (done, _, exec) = await Run(h, sid, "SELECT id, d, n, s FROM e_null");
+        Assert.Null(done.Error);
+        var edit = h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == exec).Edit!;
+        Assert.True(edit.Editable, edit.Reason);
+        static GridValue V(string? t) => t == null ? new GridValue { IsNull = true } : new GridValue { Text = t };
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Changes = new() { ["d"] = V(null), ["n"] = V(null), ["s"] = V("NULL") }, Original = new() { ["d"] = V("2026-01-02"), ["n"] = V("5"), ["s"] = V("a") } }],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal("11NULL", Convert.ToString(await ScalarAsync("SELECT CONCAT(d IS NULL, n IS NULL, s) FROM e_null WHERE id = 1"), CultureInfo.InvariantCulture));
+    }
+
     [IntegrationFact]
     public async Task A_self_join_shown_by_one_alias_is_editable_and_a_view_over_one_is_not()
     {

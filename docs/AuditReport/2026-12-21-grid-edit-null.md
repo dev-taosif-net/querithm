@@ -1,6 +1,13 @@
 # Grid edit: setting NULL on existing rows (audit and plan, 2026-12-21)
 
-**Status:** plan only, nothing implemented. Owner's decisions are recorded below; implement in one change.
+**Status:** implemented 2026-12-22 (items 1–5 of the plan, with the tests and the smoke step below). Item 6 (Ctrl+0 inside the
+open cell editor) stays open by design: [OPEN-ITEMS.md](../OPEN-ITEMS.md). Choices made while implementing: the cell
+viewer keeps the word `NULL` as text (the one place it can be written) and maps only a cleared number, date… to NULL;
+Delete and Backspace set NULL on a cell range only, and on whole selected rows say to use Ctrl+Delete (Ctrl+0 still sets
+whole rows); the ⋯ menu item with nothing selected says to select the cells first. From the review rounds: Delete and Backspace are
+handled in the grid's `onKeyDown` and Glide's `onDelete` stays "clear nothing" (Glide's cut calls it, and a cut must only
+copy); cells already NULL are left out (no empty undo step); more than 100,000 cells at once (the fill handle's limit)
+are refused with a toast; on a new row an emptied number, date… cell goes back to DEFAULT when the column has one.
 
 ## What the owner reported
 

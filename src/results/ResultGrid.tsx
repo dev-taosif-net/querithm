@@ -8,7 +8,8 @@ import {
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
 import { StorageClass, type ArrowResultSet, type ColumnModel } from "./model";
-import type { Cell, GridStaging, RowRef } from "./staging";
+import { typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
+import { isDecimal } from "./cellInput";
 import { rpc } from "../ipc/client";
 import { busyKey, isBusy, trackBusy } from "../app/busy";
 import { contrastRatio, parseHex, useThemeKey } from "../app/tabStyle";
@@ -26,6 +27,7 @@ import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./
 import { columnFlashRect, startColumnFlash, type ColumnFlash } from "./columnFlash";
 import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
+import { displayKeys } from "../app/shortcuts";
 import { plural } from "../app/plural";
 
 /**
@@ -947,6 +949,8 @@ export interface ResultGridHandle {
   goToColumn?(col: number): void;
   /** Focuses the grid (where focus goes when the control that had it is gone). */
   focus?(): void;
+  /** Edit mode: sets the selected cells to NULL, as Ctrl+0 does (the edit row's ⋯ menu). */
+  setNull?(): void;
 }
 
 /** A cell's background in a read-only grid (data compare): changed / only in the source / only in the target / dimmed. */
@@ -1107,7 +1111,11 @@ export function ResultGrid({
         displayData: truncated ? `${display} ⋯` : display,
         allowOverlay: lock != null ? text != null : !needsViewer(c, text) && !truncated,
         readonly: lock != null,
-        contentAlign: c.kind === "number" || numberClass || (text == null && memory.auto?.num[String(col)] === true) ? "right" : undefined,
+        // A dynamically typed column that reads as numbers so far: its NULLs and the numbers staged in it (or written by an
+        // earlier apply's new row, which has no storage class) align right too.
+        contentAlign: c.kind === "number" || numberClass
+          || (memory.auto?.num[String(col)] === true
+            && (text == null || ((cell.staged || (ref.kind === "existing" && ref.row >= rs.rowCount)) && c.classField != null && text.length < 64 && isDecimal(text)))) ? "right" : undefined,
         copyData: text ?? "NULL",
         themeOverride: Object.keys(override).length ? override : undefined,
       };
@@ -1322,6 +1330,20 @@ export function ResultGrid({
     [executionId, rs],
   );
 
+  /**
+   * Typed, pasted or cell-viewer text as a staged cell (typedCell); on a new row, an empty value that would be NULL in a
+   * column with a default goes back to DEFAULT, as the cell was before anything was typed, instead of an explicit NULL.
+   * `nullWord: false` (the cell viewer) keeps the word NULL as text.
+   */
+  const entered = useCallback(
+    (text: string, ref: RowRef, ordinal: number, nullWord = true): Cell => {
+      const col = staging?.column(ordinal);
+      const cell = typedCell(text, col, staging?.engine ?? engine, { nullWord });
+      return ref.kind === "inserted" && text === "" && cell.value == null && col?.hasDefault ? { value: null, isDefault: true } : cell;
+    },
+    [staging, engine],
+  );
+
   const openCell = useCallback(
     async ([col, row]: Item) => {
       const c = rs.columns[col];
@@ -1346,10 +1368,11 @@ export function ResultGrid({
           kind: "cellViewer", title: `${c.name} (${c.typeName})`, value, language: lang,
           // The viewer holds the whole value, so a shortened display must not block the save (staging locks inline edits of it).
           // A NULL or DEFAULT cell opens as empty text: saved unchanged it stays NULL / DEFAULT, never becomes ''.
+          // Cleared, a number or date is NULL (typedCell); the word NULL stays text here, the one place it can be written.
           onSave: editable || truncated
             ? (v) => {
                 if (v === value && (cell.isDefault || cell.value == null)) return;
-                stage([{ ref, ordinal: c.ordinal, cell: { value: v } }], truncated);
+                stage([{ ref, ordinal: c.ordinal, cell: entered(v, ref, c.ordinal, false) }], truncated);
               }
             : undefined,
         });
@@ -1370,15 +1393,18 @@ export function ResultGrid({
       const lang = c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined;
       useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value, language: lang });
     },
-    [rs, staging, refAt, stage, onViewCell, fetchCell],
+    [rs, staging, refAt, stage, onViewCell, fetchCell, entered],
   );
 
   const onCellEdited = useCallback(
     ([col, row]: Item, nv: EditableGridCell) => {
       if (!staging || nv.kind !== GridCellKind.Text) return;
-      stage([{ ref: refAt(row), ordinal: rs.columns[col].ordinal, cell: { value: nv.data } }]);
+      const ordinal = rs.columns[col].ordinal;
+      const ref = refAt(row);
+      // Typed NULL is SQL NULL; a cleared number, date… cell is NULL too (a text cell keeps '').
+      stage([{ ref, ordinal, cell: entered(nv.data, ref, ordinal) }]);
     },
-    [staging, refAt, rs, stage],
+    [staging, refAt, rs, stage, entered],
   );
 
   /** Grid rows covered by the selection (range rows plus whole selected rows). */
@@ -1428,20 +1454,62 @@ export function ResultGrid({
     if (made.length) revealRow({ kind: "inserted", index: made[0] });
   }, [staging, selectedRows, refAt, revealRow]);
 
+  /**
+   * Sets cells to NULL as one undo step (staged only; locked cells are skipped with the toast). Ctrl+0 and the ⋯ menu take
+   * the selection's cells, whole selected rows included; Delete and Backspace take only a cell range: on whole rows they
+   * would more likely mean deleting the rows, so they say which keys do that instead.
+   */
+  const setNull = useCallback(
+    (from: "ctrl0" | "delete" | "menu") => {
+      if (!staging || !rs.complete) return;
+      if (from === "delete" && !selection.current) {
+        if (selection.rows.length)
+          toast("info", `Delete sets the selected cells to NULL. To delete rows press ${displayKeys("Ctrl+Delete")}; to set whole rows to NULL press ${displayKeys("Ctrl+0")}.`);
+        return;
+      }
+      const r = selection.current?.range;
+      const count = r ? r.width * r.height : selection.rows.length * rs.columns.length;
+      if (!count) {
+        if (from === "menu") toast("info", "Select the cells to set to NULL first.");
+        return;
+      }
+      // The fill handle's limit (§14 40fill: about 100 ms of staging at 100,000 cells): Ctrl+A then Delete must not
+      // freeze the window over a million cells.
+      if (count > MAX_FILL_CELLS) {
+        toast("warn", `Up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells can be set to NULL at once. Select fewer cells, or use an UPDATE statement.`);
+        return;
+      }
+      // Cells that already are NULL are left out (a second Delete, a held key): no empty undo step, and redo is kept.
+      // A locked cell stays in, so the toast still says why it was not changed.
+      const changes = selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal, cell: { value: null } as Cell }))
+        .filter(({ ref, ordinal }) => {
+          const now = staging.cell(ref, ordinal);
+          return now.value != null || !!now.isDefault || !!now.unknown || staging.lockReason(ref, ordinal) != null;
+        });
+      stage(changes);
+    },
+    [staging, rs, selection, selectedCells, refAt, stage],
+  );
+
   const onKeyDown = useCallback(
     (e: GridKeyEventArgs) => {
       if (!staging) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
+      // Delete / Backspace with no modifier set NULL; never while a text box has the key (the cell editor, Glide's search).
+      const clear = !mod && !e.altKey && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace") && !textBoxFocused();
       // Until every row has arrived only undo/redo work (the buttons are locked the same way; a key must not slip past).
-      const changes = (mod && (key === "0" || key === "d" || e.key === "Delete" || key === "s")) || (e.altKey && e.key === "Insert");
+      const changes = (mod && (key === "0" || key === "d" || e.key === "Delete" || key === "s")) || (e.altKey && e.key === "Insert") || clear;
       if (!rs.complete && changes) {
         e.preventDefault();
         e.cancel();
         return;
       }
       let handled = true;
-      if (mod && key === "0") stage(selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal, cell: { value: null } })));
+      if (mod && key === "0") setNull("ctrl0");
+      // Delete and Backspace are handled here, on every system (Glide maps its delete key to Backspace only on macOS).
+      // Glide's onDelete stays "clear nothing": its cut (Ctrl+X) calls it too, and a cut only copies in edit mode.
+      else if (clear) setNull("delete");
       else if (e.altKey && e.key === "Insert") addRow();
       else if (mod && key === "d" && !e.shiftKey) duplicate();
       else if (mod && e.key === "Delete") staging.toggleDelete(selectedRows().map(refAt));
@@ -1454,7 +1522,7 @@ export function ResultGrid({
         e.cancel();
       }
     },
-    [staging, stage, selectedCells, selectedRows, refAt, rs, addRow, duplicate, onApply],
+    [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply],
   );
 
   /** Pasting a TSV/Excel range stages edits; rows pasted past the end become new rows. */
@@ -1474,9 +1542,11 @@ export function ResultGrid({
         line.forEach((v, j) => {
           const c = rs.columns[x0 + j];
           if (!c) return;
-          const cell: Cell = { value: v === "NULL" ? null : v };
-          if (y < totalRows) changes.push({ ref: refAt(y), ordinal: c.ordinal, cell });
-          else cells.set(c.ordinal, cell);
+          // The same rule as typing: NULL is SQL NULL, an empty number or date… is NULL.
+          if (y < totalRows) {
+            const ref = refAt(y);
+            changes.push({ ref, ordinal: c.ordinal, cell: entered(v, ref, c.ordinal) });
+          } else cells.set(c.ordinal, entered(v, { kind: "inserted", index: -1 }, c.ordinal)); // a row this paste adds
         });
         if (y >= totalRows) fresh.push(cells);
       });
@@ -1492,7 +1562,7 @@ export function ResultGrid({
       if (grow && !changes.length) revealRow({ kind: "inserted", index: staging.inserted.length - fresh.length });
       return false;
     },
-    [staging, rs, totalRows, refAt, stage, revealRow],
+    [staging, rs, totalRows, refAt, stage, revealRow, entered],
   );
 
   /**
@@ -1689,6 +1759,7 @@ export function ResultGrid({
   }, [publishVisible, placeFlash]);
 
   const handle: ResultGridHandle = {
+    setNull: () => setNull("menu"),
     copySelection(formatOrHeaders = false) {
       const mode: CopyFormat =
         typeof formatOrHeaders === "boolean"
@@ -1958,6 +2029,12 @@ export function ResultGrid({
 
 const noSubscribe = () => () => {};
 const zero = () => 0;
+
+/** A text box has the keys (the grid's cell editor, its search box): Backspace and Delete are its own there. */
+function textBoxFocused() {
+  const el = document.activeElement;
+  return el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement || (el instanceof HTMLElement && el.isContentEditable);
+}
 
 /** Portaled: dockview's `contain: layout` re-anchors fixed children to the dock (offset by the explorer and tab strip) and clips them. */
 function HeaderTip({ text, x, y }: { text: string; x: number; y: number }) {

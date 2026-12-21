@@ -499,6 +499,32 @@ public class DuckDbIntegrationTests
         Assert.False(string.IsNullOrEmpty(nkEdit.Reason));
     }
 
+    /// <summary>The grid's NULL on an existing row (audit 2026-12-21): IsNull writes SQL NULL in a DATE and an INTEGER column; the text NULL stays text.</summary>
+    [Fact]
+    public async Task An_update_to_null_writes_null_and_the_text_null_stays_text()
+    {
+        await using var h = new DuckDbHost();
+        var path = h.NewDatabase("nulls.duckdb", "CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, n INTEGER, s VARCHAR); INSERT INTO t VALUES (1, DATE '2026-01-02', 5, 'a');");
+        var (p, sid) = await h.OpenFileAsync(path, FileAccessMode.ReadWrite);
+        await RefreshAsync(h, p, sid, "nulls", s => s.Objects.Any(o => o.Name == "t"));
+        var (done, _, exec) = await h.RunAsync(sid, "SELECT id, d, n, s FROM t");
+        Assert.Null(done.Error);
+        var edit = h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == exec).Edit!;
+        Assert.True(edit.Editable, edit.Reason);
+        var patch = new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Changes = new() { ["d"] = V(null), ["n"] = V(null), ["s"] = V("NULL") }, Original = new() { ["d"] = V("2026-01-02"), ["n"] = V("5"), ["s"] = V("a") } }],
+        };
+        var preview = await h.Rpc.DataPreviewPatch(patch);
+        Assert.Contains("= CAST(NULL AS DATE)", preview.Sql); // values are typed by their column
+        var r = await h.Rpc.DataApplyPatch(patch);
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal(true, Scalar(path, "SELECT d IS NULL AND n IS NULL FROM t WHERE id = 1"));
+        Assert.Equal("NULL", Scalar(path, "SELECT s FROM t WHERE id = 1"));
+    }
+
     [Fact]
     public async Task A_table_created_outside_after_the_metadata_was_read_becomes_editable_on_its_own_and_takes_its_first_row()
     {

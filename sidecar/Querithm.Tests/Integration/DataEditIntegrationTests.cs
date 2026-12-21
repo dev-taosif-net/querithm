@@ -257,6 +257,34 @@ public class DataEditIntegrationTests
         Assert.Contains(h.Services.History.List(new HistoryListParams { Limit = 50 }), e => e.Sql.Contains("Grid changes to"));
     }
 
+    /// <summary>
+    /// The grid sets NULL on an existing row (Delete, a typed NULL, a cleared number or date cell; audit 2026-12-21):
+    /// IsNull writes SQL NULL in a date and a number column, and the text NULL is written as text.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Engines))]
+    public async Task An_update_to_null_writes_null_in_a_date_and_a_number_column_and_the_text_null_stays_text(string engine)
+    {
+        var (h, p, sid) = await SetupAsync(engine);
+        await using var _h = h;
+        await Ok(h, sid, engine == "mssql"
+            ? "DROP TABLE IF EXISTS dbo.q_null; CREATE TABLE dbo.q_null (id int PRIMARY KEY, d date NULL, n int NULL, s nvarchar(10) NULL); INSERT dbo.q_null VALUES (1, '2026-01-02', 5, N'a');"
+            : "DROP TABLE IF EXISTS q_null; CREATE TABLE q_null (id int PRIMARY KEY, d date, n int, s text); INSERT INTO q_null VALUES (1, '2026-01-02', 5, 'a');");
+        await RefreshAsync(h, p);
+        var (exec, edit) = await SelectAsync(h, sid, $"SELECT id, d, n, s FROM {T(engine, "q_null")}");
+        Assert.True(edit.Editable, edit.Reason);
+        var token = edit.TokenKind == null ? null : await TokenAsync(h, sid, exec, "1");
+        var patch = new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Token = token, Changes = new() { ["d"] = V(null), ["n"] = V(null), ["s"] = V("NULL") }, Original = new() { ["d"] = V("2026-01-02"), ["n"] = V("5"), ["s"] = V("a") } }],
+        };
+        Assert.Contains("= NULL", (await h.Rpc.DataPreviewPatch(patch)).Sql);
+        var r = await h.Rpc.DataApplyPatch(patch);
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal("yes", await ScalarAsync(h, sid, $"SELECT CASE WHEN d IS NULL AND n IS NULL AND s = 'NULL' THEN 'yes' ELSE 'no' END FROM {T(engine, "q_null")} WHERE id = 1"));
+    }
+
     [IntegrationTheory, MemberData(nameof(Engines))]
     public async Task A_row_changed_by_another_session_is_a_conflict_not_a_lost_update(string engine)
     {

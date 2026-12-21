@@ -264,6 +264,32 @@ public sealed class SqliteEditImportTests
         Assert.Equal("four", Scalar(path, "SELECT name FROM orders WHERE id = 4"));
     }
 
+    /// <summary>
+    /// The grid sets NULL on an existing row (Delete, a typed NULL, a cleared number or date cell; audit 2026-12-21): the
+    /// patch carries IsNull and the UPDATE writes SQL NULL, while the text NULL (the cell viewer) is written as text.
+    /// </summary>
+    [Fact]
+    public async Task An_update_to_null_writes_null_and_the_text_null_stays_text()
+    {
+        var (h, _, sid, path) = await OpenAsync("CREATE TABLE t (id INTEGER PRIMARY KEY, d DATE, n INTEGER, s TEXT); INSERT INTO t VALUES (1, '2026-01-02', 5, 'a');");
+        await using var _ = h;
+        var (_, _, exec) = await h.RunAsync(sid, "SELECT id, d, n, s FROM t");
+        Assert.True(ResultSet(h, exec).Edit!.Editable, ResultSet(h, exec).Edit!.Reason);
+        var patch = new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Changes = new() { ["d"] = V(null), ["n"] = V(null), ["s"] = V("NULL") }, Original = new() { ["d"] = V("2026-01-02"), ["n"] = V("5"), ["s"] = V("a") } }],
+        };
+        var preview = await h.Rpc.DataPreviewPatch(patch);
+        Assert.Contains("= NULL", preview.Sql);
+        Assert.Contains("'NULL'", preview.Sql);
+        var r = await h.Rpc.DataApplyPatch(patch);
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal(1L, Scalar(path, "SELECT d IS NULL AND n IS NULL FROM t WHERE id = 1"));
+        Assert.Equal("text:NULL", Scalar(path, "SELECT typeof(s) || ':' || s FROM t WHERE id = 1"));
+    }
+
     [Fact]
     public async Task A_row_changed_by_someone_else_is_a_conflict_and_nothing_is_written()
     {

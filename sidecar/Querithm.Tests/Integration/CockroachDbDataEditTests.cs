@@ -103,6 +103,29 @@ public class CockroachDbDataEditTests
         await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
     }
 
+    /// <summary>The grid's NULL on an existing row (audit 2026-12-21): IsNull writes SQL NULL in a DATE and an INT8 column; the text NULL stays text.</summary>
+    [IntegrationFact]
+    public async Task An_update_to_null_writes_null_in_a_date_and_a_number_column_and_the_text_null_stays_text()
+    {
+        var (h, p, sid, s) = await SetupAsync();
+        await using var _ = h;
+        await Ok(h, sid, $"CREATE TABLE {s}.q_null (id INT8 PRIMARY KEY, d DATE, n INT8, t STRING); INSERT INTO {s}.q_null VALUES (1, '2026-01-02', 5, 'a')");
+        h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = TestCockroach.Database, Full = true });
+        await Task.Delay(100);
+        await h.Services.Metadata.WaitAsync(p.Id, TestCockroach.Database);
+        var (exec, edit) = await SelectAsync(h, sid, $"SELECT id, d, n, t FROM {s}.q_null");
+        Assert.True(edit.Editable, edit.Reason);
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Token = await Token(h, sid, exec, "1"), Changes = new() { ["d"] = V(null), ["n"] = V(null), ["t"] = V("NULL") }, Original = new() { ["d"] = V("2026-01-02"), ["n"] = V("5"), ["t"] = V("a") } }],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal("yes", await Scalar(h, sid, $"SELECT CASE WHEN d IS NULL AND n IS NULL AND t = 'NULL' THEN 'yes' ELSE 'no' END FROM {s}.q_null WHERE id = 1"));
+        await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
+    }
+
     /// <summary>CockroachDB's format_type calls STRING(40) "text(44)", a type it does not parse: edit, Script as and the type shown use string(40).</summary>
     [IntegrationFact]
     public async Task A_string_column_with_a_length_is_edited_scripted_and_shown_with_the_type_the_server_takes()

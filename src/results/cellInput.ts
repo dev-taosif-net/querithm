@@ -22,6 +22,8 @@ interface ValueRules {
   intRanges?: Record<string, [bigint, bigint]>;
   /** BIT is a string of bits ('0101', DuckDB), not one bit. */
   bitString?: boolean;
+  /** BLOB columns take the grid's 0x hex form (MySQL, TiDB, DuckDB), so an empty value is `0x`, never ''. */
+  blobHex?: boolean;
 }
 
 const SIGNED_TINYINT: Record<string, [bigint, bigint]> = { tinyint: [-128n, 127n] };
@@ -32,10 +34,10 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
   pg: { nanInfinity: true, moneyIsNumber: false, timestampIsDateTime: true, byteaHex: true, anyValue: false },
   sqlite: { nanInfinity: false, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: true },
   // MySQL's TIMESTAMP is a date and time; it has no money type and no NaN / Infinity. Its TINYINT is signed.
-  mySql: { nanInfinity: false, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, intRanges: SIGNED_TINYINT },
+  mySql: { nanInfinity: false, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, intRanges: SIGNED_TINYINT, blobHex: true },
   // DuckDB: signed TINYINT, unsigned and 128-bit integers, NaN / Infinity in floats and decimals, BIT as a bit string.
   duckDb: {
-    nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, bitString: true,
+    nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, bitString: true, blobHex: true,
     intRanges: {
       ...SIGNED_TINYINT, int1: [-128n, 127n], hugeint: I128, int128: I128, utinyint: [0n, 255n], usmallint: [0n, 65535n],
       uinteger: [0n, 4294967295n], ubigint: [0n, (1n << 64n) - 1n], uhugeint: [0n, (1n << 128n) - 1n],
@@ -45,7 +47,7 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
   // BINARY_FLOAT / BINARY_DOUBLE take NaN and Infinity. S10 sets the rest with the grid-edit tests.
   oracle: { nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false },
   // Phase D7: TiDB's types are MySQL's (signed TINYINT, TIMESTAMP a date and time, no NaN / Infinity).
-  tiDb: { nanInfinity: false, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, intRanges: SIGNED_TINYINT },
+  tiDb: { nanInfinity: false, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, intRanges: SIGNED_TINYINT, blobHex: true },
   // Phase D5 (grid edit refused in the sidecar: a sorting key is no row key): unsigned and 128/256-bit integers, nan / inf.
   clickHouse: {
     nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false,
@@ -97,7 +99,8 @@ function isInteger(s: string) {
   return isDigits(t[0] === "-" || t[0] === "+" ? t.slice(1) : t);
 }
 
-function isDecimal(s: string) {
+/** A plain decimal number (optional sign, digits, one point, an exponent). */
+export function isDecimal(s: string) {
   let t = s.trim();
   if (t[0] === "-" || t[0] === "+") t = t.slice(1);
   const e = t.search(/[eE]/);
@@ -233,4 +236,67 @@ export function validateCellInput(type: string, text: string, engine: Engine): s
     default:
       return null;
   }
+}
+
+// ------------------------------------------------------------------------------------------ cleared cells
+
+/**
+ * Type names with no empty value: a cleared cell of one of these means NULL. Names as `parseType` gives them (lower case,
+ * arguments dropped), for every engine's catalog spelling. Text types are not here, nor any type not listed (a domain, an
+ * enum, a user-defined type): when in doubt the grid keeps what the user typed.
+ */
+const NO_EMPTY_VALUE = new Set([
+  // numbers (integers are matched by INT_RANGES, the engine's intRanges and intName below)
+  "decimal", "dec", "numeric", "number", "money", "smallmoney", "float", "real", "double", "double precision", "float4", "float8", "float32",
+  "float64", "binary_float", "binary_double",
+  // booleans and bits (a bit string needs at least one bit; PostgreSQL's bit varying and varbit take '' and stay text)
+  "bit", "bool", "boolean",
+  // dates and times (timestamp* and interval* are matched by prefix below)
+  "date", "date32", "time", "timetz", "time with time zone", "time without time zone", "datetime", "datetime2", "datetime64", "smalldatetime",
+  "datetimeoffset",
+  // GUIDs, binary in hex form, JSON, network addresses
+  "uuid", "uniqueidentifier", "binary", "varbinary", "image", "bytea", "raw", "long raw", "json", "jsonb", "inet", "cidr", "macaddr", "macaddr8",
+  "ipv4", "ipv6",
+]);
+
+/** Integer names beyond the range tables: MySQL's MEDIUMINT and YEAR, DuckDB's and ClickHouse's widths, serials. */
+const INT_NAMES = new Set(["mediumint", "year", "hugeint", "uhugeint", "utinyint", "usmallint", "uinteger", "ubigint", "varint", "bignum", "int1"]);
+const intName = (n: string) => INT_NAMES.has(n) || /^u?int(eger|\d+)?$/.test(n);
+const BLOBS = new Set(["blob", "tinyblob", "mediumblob", "longblob"]);
+/** Composite types (an array, a map, a struct, a tuple): '' is never one of their values. */
+const COMPOSITE = ["array(", "map(", "struct(", "tuple(", "union(", "list("];
+/** ClickHouse wraps a type in Nullable(…) / LowCardinality(…): the inner type decides. */
+const WRAPPERS = ["nullable(", "lowcardinality("];
+
+/** A SQLite declared type's affinity decides (sqlite.org/datatype3.html §3.1, in its rule order). */
+function sqliteEmptyIsNull(type: string): boolean {
+  const t = type.toUpperCase();
+  if (t.includes("INT")) return true;
+  if (t.includes("CHAR") || t.includes("CLOB") || t.includes("TEXT")) return false;
+  if (!t.trim() || t.includes("BLOB")) return false;
+  if (t.includes("REAL") || t.includes("FLOA") || t.includes("DOUB")) return true;
+  // NUMERIC affinity: only the names that say number, boolean, date or time (STRING, UUID or JSON keep '').
+  return ["NUM", "DEC", "BOOL", "DATE", "TIME"].some((w) => t.includes(w));
+}
+
+/**
+ * Whether clearing a cell of this column type means NULL (the type has no empty value: numbers, dates and times,
+ * booleans, GUIDs, binary, JSON, arrays…) rather than the empty string (text types, and any type not known here).
+ * `type` is the catalog's column type (`EditColumn.type`); it is a type name, never SQL.
+ */
+export function emptyIsNull(type: string, engine: Engine): boolean {
+  const rules = VALUE_RULES[engine];
+  if (rules.anyValue) return sqliteEmptyIsNull(type);
+  let t = type.trim().toLowerCase();
+  for (let w = WRAPPERS.find((x) => t.startsWith(x)); w && t.endsWith(")"); w = WRAPPERS.find((x) => t.startsWith(x))) t = t.slice(w.length, -1).trim();
+  if (COMPOSITE.some((c) => t.startsWith(c))) return true;
+  const { name: raw, array } = parseType(t);
+  if (array || raw.endsWith("]")) return true; // int[], and DuckDB's fixed-size INTEGER[3]
+  // MySQL's modifiers: "int unsigned", "bigint unsigned zerofill".
+  const name = raw.split(" ").filter((w) => w && w !== "unsigned" && w !== "signed" && w !== "zerofill").join(" ");
+  if (rules.intRanges?.[name] || INT_RANGES[name] || intName(name)) return true;
+  if (NO_EMPTY_VALUE.has(name) || name.startsWith("timestamp") || name.startsWith("interval") || name.startsWith("decimal")) return true;
+  if (BLOBS.has(name)) return !!rules.blobHex;
+  if (name === "bytes") return rules.byteaHex; // CockroachDB's BYTES takes hex like PostgreSQL's bytea
+  return false;
 }

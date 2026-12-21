@@ -170,6 +170,33 @@ public sealed class MySqlEditImportTests
         Assert.Equal(0L, Convert.ToInt64(await ScalarAsync(product, "SELECT COUNT(*) FROM e_orders WHERE id = 2")));
     }
 
+    /// <summary>The grid's NULL on an existing row (audit 2026-12-21): IsNull writes SQL NULL in a DATETIME and an INT UNSIGNED column; the text NULL stays text.</summary>
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task An_update_to_null_writes_null_in_a_date_and_a_number_column_and_the_text_null_stays_text(string product)
+    {
+        var (h, _, sid) = await OpenWithAsync(product, Orders);
+        await using var _ = h;
+        var (_, _, exec) = await Run(h, sid, "SELECT id, name, qty, shipped FROM e_orders ORDER BY id");
+        Assert.True(EditOf(h, exec).Editable, EditOf(h, exec).Reason);
+        var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+        {
+            SessionId = sid, ExecutionId = exec,
+            Updates =
+            [
+                new GridRowUpdate
+                {
+                    RowIndex = 0, Key = [V("1")],
+                    Changes = new() { ["qty"] = V(null), ["shipped"] = V(null), ["name"] = V("NULL") },
+                    Original = new() { ["qty"] = V("1"), ["shipped"] = V("2026-01-02 03:04:05.12"), ["name"] = V("one") },
+                },
+            ],
+        });
+        Assert.True(r.Ok, r.Error);
+        Assert.Equal(1, r.AppliedUpdates);
+        Assert.Equal("11NULL", Convert.ToString(await ScalarAsync(product, "SELECT CONCAT(qty IS NULL, shipped IS NULL, name) FROM e_orders WHERE id = 1"), CultureInfo.InvariantCulture));
+    }
+
     [IntegrationTheory]
     [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
     public async Task A_row_changed_by_someone_else_is_a_conflict_and_nothing_is_written(string product)

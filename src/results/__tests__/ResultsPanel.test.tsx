@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoisted(() => ({
-  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn() },
+  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), setNull: vi.fn() },
   chart: { props: null as Record<string, unknown> | null },
   // True: the file was saved (exportResultSet says so; a cancelled save dialog gives false and no row-limit warning).
   exportResultSet: vi.fn(async (..._a: unknown[]) => true),
@@ -21,7 +21,7 @@ vi.mock("../ResultGrid", async (orig) => {
       grid.all.push(props as never);
       if (props.handleRef) {
         grid.props = props as never;
-        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus };
+        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, setNull: grid.setNull };
       }
       return <div data-testid="grid" />;
     },
@@ -823,6 +823,26 @@ describe("ResultsPanel edit mode", () => {
     await openEditing();
     expect(screen.getByText(/Editing starts when all rows have arrived/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Row" }).getAttribute("aria-disabled")).toBe("true");
+  });
+
+  it("the ⋯ menu sets the selected cells to NULL (Ctrl+0), and waits for all rows like the other items", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    expect(screen.getByText(/Ctrl\+0 or Delete NULL/).getAttribute("title")).toMatch(/Typing NULL in a cell sets NULL/);
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    const item = menuItem("Set selected cells to NULL");
+    expect(item.getAttribute("aria-keyshortcuts")).toBe("Ctrl+0");
+    fireEvent.click(item);
+    expect(grid.setNull).toHaveBeenCalledTimes(1);
+    cleanup();
+    setup({ 0: editInfo() }, "mssql", false);
+    await openEditing();
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    const waiting = menuItem(/^Set selected cells to NULL/);
+    expect(waiting.getAttribute("aria-disabled")).toBe("true");
+    expect(waiting.getAttribute("aria-label") ?? waiting.textContent).toMatch(/Wait for all rows to arrive/);
+    fireEvent.click(waiting);
+    expect(grid.setNull).toHaveBeenCalledTimes(1);
   });
 
   it("passes staging callbacks to the grid", async () => {

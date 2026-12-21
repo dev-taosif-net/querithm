@@ -33,6 +33,7 @@ import { decimalData, dynamicColumn, editInfo, makeBatch } from "./fixtures";
 import { EngineValues } from "../../ipc/contract";
 import { columnDetail, columnOffsets, createVisibleColumns, fullyVisibleColumns, matchColumns, readoutText } from "../goToColumn";
 import { ColumnReadout } from "../GoToColumnBox";
+import { MAX_FILL_CELLS } from "../fill";
 
 function build(): ArrowResultSet {
   const rs = new ArrowResultSet(0);
@@ -1683,6 +1684,218 @@ describe("editable grid", () => {
     }
     act(() => void P().onPaste([1, 0], [["x"]]));
     expect(staging.hasChanges).toBe(false);
+    // Delete and Backspace (set NULL) wait for the rows too; Glide's own delete then never runs (cancelled first).
+    for (const k of ["Delete", "Backspace"]) {
+      const e = { key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault: vi.fn(), cancel: vi.fn() };
+      act(() => P().onKeyDown(e));
+      expect(e.cancel).toHaveBeenCalled();
+    }
+    expect(P().onDelete(P().gridSelection)).toBe(false);
+    expect(staging.hasChanges).toBe(false);
+  });
+
+  describe("setting NULL on existing rows (2026-12-21 audit)", () => {
+    const select = (x: number, y: number, width = 1, height = 1) =>
+      act(() => P().onGridSelectionChange({ current: { cell: [x, y], range: { x, y, width, height }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+    const press = (k: string, extra: Record<string, unknown> = {}) => {
+      const e = { key: k, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, preventDefault: vi.fn(), cancel: vi.fn(), ...extra };
+      act(() => P().onKeyDown(e));
+      return e;
+    };
+
+    it("typing exactly NULL stages SQL NULL and draws the NULL chip (lower-case null stays text)", () => {
+      const { staging } = setup();
+      act(() => P().onCellEdited([2, 0], { kind: GridCellKind.Text, data: "NULL", allowOverlay: true }));
+      expect(staging.cell(ex(0), 2)).toMatchObject({ value: null, staged: true });
+      expect(cell(2, 0)).toMatchObject({ data: "", displayData: "NULL", copyData: "NULL" });
+      act(() => P().onCellEdited([1, 0], { kind: GridCellKind.Text, data: "null", allowOverlay: true }));
+      expect(staging.cell(ex(0), 1).value).toBe("null");
+    });
+
+    it("clearing a number cell stages NULL; clearing a text cell stages ''", () => {
+      const { staging } = setup();
+      act(() => P().onCellEdited([2, 0], { kind: GridCellKind.Text, data: "", allowOverlay: true }));
+      expect(staging.cell(ex(0), 2)).toMatchObject({ value: null, staged: true });
+      expect(staging.errorFor(ex(0), 2)).toBeUndefined();
+      act(() => P().onCellEdited([1, 0], { kind: GridCellKind.Text, data: "", allowOverlay: true }));
+      expect(staging.cell(ex(0), 1)).toMatchObject({ value: "", staged: true });
+    });
+
+    it("Delete stages NULL for the selected cells as one undo step, and Glide clears nothing itself", () => {
+      const { staging, onStaged } = setup();
+      select(2, 0, 1, 2);
+      expect(press("Delete").cancel).toHaveBeenCalled(); // Glide's own delete never runs
+      expect(staging.cell(ex(0), 2).value).toBeNull();
+      expect(staging.edits.get(1)).toBeUndefined(); // row 2's qty is NULL already: nothing to stage
+      expect(onStaged).toHaveBeenCalled();
+      act(() => void staging.undo());
+      expect(staging.hasChanges).toBe(false);
+    });
+
+    it("a second Delete (or a held key) on cells already NULL adds no undo step and keeps redo", () => {
+      const { staging } = setup();
+      select(2, 0);
+      press("Delete");
+      expect(staging.undoDepth.steps).toBe(1);
+      press("Delete");
+      press("Backspace");
+      expect(staging.undoDepth.steps).toBe(1);
+      act(() => void staging.undo());
+      expect(staging.canRedo).toBe(true);
+      select(2, 1); // row 2's qty is NULL on the server already
+      press("Delete");
+      expect(staging.canRedo).toBe(true);
+      expect(staging.hasChanges).toBe(false);
+    });
+
+    it("more cells than a fill may write are refused with a toast (Ctrl+A then Delete on a huge result)", () => {
+      const { staging } = setup();
+      select(1, 0, 2, Math.ceil(MAX_FILL_CELLS / 2) + 1);
+      press("Delete");
+      expect(staging.hasChanges).toBe(false);
+      expect(useUi.getState().toasts.at(-1)?.text).toBe("Up to 100,000 cells can be set to NULL at once. Select fewer cells, or use an UPDATE statement.");
+    });
+
+    it("a new row's column with a default goes back to DEFAULT when its typed value is cleared", () => {
+      const info = editFor();
+      const { staging } = setup({ info: { ...info, columns: info.columns.map((c) => (c.ordinal === 2 ? { ...c, hasDefault: true } : c)) } });
+      act(() => void staging.addRow());
+      act(() => P().onCellEdited([2, 3], { kind: GridCellKind.Text, data: "5", allowOverlay: true }));
+      expect(staging.cell({ kind: "inserted", index: 0 }, 2).value).toBe("5");
+      act(() => P().onCellEdited([2, 3], { kind: GridCellKind.Text, data: "", allowOverlay: true }));
+      expect(staging.cell({ kind: "inserted", index: 0 }, 2)).toMatchObject({ value: null, isDefault: true });
+      // Typing NULL there is an explicit NULL, not the default.
+      act(() => P().onCellEdited([2, 3], { kind: GridCellKind.Text, data: "NULL", allowOverlay: true }));
+      expect(staging.cell({ kind: "inserted", index: 0 }, 2).isDefault).toBeFalsy();
+    });
+
+    it("rows a paste adds and the cell viewer on a new row follow the same DEFAULT rule", async () => {
+      const info = editFor();
+      const { staging } = setup({ info: { ...info, columns: info.columns.map((c) => (c.ordinal >= 2 ? { ...c, hasDefault: true } : c)) } });
+      act(() => void P().onPaste([1, 3], [["n", ""]])); // row 3 is past the last row: a new row
+      expect(staging.inserted).toHaveLength(1);
+      expect(staging.cell({ kind: "inserted", index: 0 }, 2)).toMatchObject({ value: null, isDefault: true });
+      act(() => void staging.setCell({ kind: "inserted", index: 0 }, 3, { value: '{"a":1}' }));
+      await act(async () => P().onCellActivated([3, 3]));
+      const d = useUi.getState().dialogs.at(-1) as { onSave: (v: string) => void; value: string };
+      expect(d.value).toBe('{"a":1}');
+      act(() => d.onSave(""));
+      expect(staging.cell({ kind: "inserted", index: 0 }, 3)).toMatchObject({ value: null, isDefault: true });
+    });
+
+    it("Backspace (no editor open) does what Delete does", () => {
+      const { staging } = setup();
+      select(2, 2);
+      const e = press("Backspace");
+      expect(e.cancel).toHaveBeenCalled();
+      expect(staging.cell(ex(2), 2).value).toBeNull();
+      // Shift+Backspace or Ctrl+Backspace are not this key.
+      act(() => void staging.undo());
+      expect(press("Backspace", { ctrlKey: true }).cancel).not.toHaveBeenCalled();
+      expect(staging.hasChanges).toBe(false);
+    });
+
+    it("Backspace while the cell editor has focus is the editor's own key", () => {
+      const { staging } = setup();
+      select(2, 0);
+      const ta = document.createElement("textarea");
+      document.body.append(ta);
+      ta.focus();
+      const e = press("Backspace");
+      ta.remove();
+      expect(e.cancel).not.toHaveBeenCalled();
+      expect(staging.hasChanges).toBe(false);
+    });
+
+    it("Glide's onDelete (also what its cut, Ctrl+X, calls) clears nothing and stages nothing: a cut only copies", () => {
+      const { staging } = setup();
+      select(2, 0, 1, 2);
+      expect(P().onDelete(P().gridSelection)).toBe(false);
+      expect(staging.hasChanges).toBe(false);
+    });
+
+    it("a locked cell in the selection is skipped with the toast; a NOT NULL column gets NULL and its error", () => {
+      const { staging } = setup();
+      select(0, 0, 3, 1);
+      press("Delete");
+      expect(useUi.getState().toasts.at(-1)?.text).toBe("1 cell was not changed: identity values are generated by the server.");
+      expect(staging.cell(ex(0), 1).value).toBeNull();
+      expect(staging.errorFor(ex(0), 1)).toBe("name does not allow NULL");
+      expect(staging.cell(ex(0), 2).value).toBeNull();
+    });
+
+    it("Delete with whole rows selected stages nothing and points to Ctrl+Delete and Ctrl+0", () => {
+      const { staging } = setup();
+      act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(0), current: undefined }));
+      press("Delete");
+      expect(staging.hasChanges).toBe(false);
+      expect(useUi.getState().toasts.at(-1)?.text).toBe("Delete sets the selected cells to NULL. To delete rows press Ctrl+Delete; to set whole rows to NULL press Ctrl+0.");
+      // Ctrl+0 still sets every cell of a selected row (the editable ones).
+      press("0", { ctrlKey: true });
+      expect(staging.cell(ex(0), 2).value).toBeNull();
+    });
+
+    it("the handle's setNull (the ⋯ menu) sets the selection to NULL", () => {
+      const { staging, ref } = setup();
+      select(2, 0);
+      act(() => ref.current!.setNull!());
+      expect(staging.cell(ex(0), 2).value).toBeNull();
+    });
+
+    it("the handle's setNull with nothing selected says what to do", () => {
+      const { staging, ref } = setup();
+      act(() => ref.current!.setNull!());
+      expect(staging.hasChanges).toBe(false);
+      expect(useUi.getState().toasts.at(-1)?.text).toBe("Select the cells to set to NULL first.");
+    });
+
+    it("paste: an empty value into a date column stages NULL, into a text column ''", () => {
+      const info = editFor();
+      const { staging } = setup({ info: { ...info, columns: info.columns.map((c) => (c.ordinal === 2 ? { ...c, type: "date" } : c)) } });
+      act(() => void P().onPaste([1, 0], [["", ""]]));
+      expect(staging.cell(ex(0), 1).value).toBe("");
+      expect(staging.cell(ex(0), 2).value).toBeNull();
+      expect(staging.errorFor(ex(0), 2)).toBeUndefined();
+    });
+
+    it("the cell viewer keeps the word NULL as text and maps a cleared JSON value to NULL", async () => {
+      const { staging } = setup();
+      await act(async () => P().onCellActivated([3, 0]));
+      const d = useUi.getState().dialogs.at(-1) as { onSave: (v: string) => void; value: string };
+      expect(d.value).toBe("{}");
+      act(() => d.onSave("NULL"));
+      expect(staging.cell(ex(0), 3).value).toBe("NULL");
+      act(() => d.onSave(""));
+      expect(staging.cell(ex(0), 3).value).toBeNull();
+    });
+
+    it("SQLite: a number staged in a dynamically typed column that reads as numbers is right-aligned; text stays left", () => {
+      const rs = new ArrowResultSet(0);
+      rs.append(makeBatch([
+        ...dynamicColumn("id", [[1, "1"], [1, "2"]], 0),
+        ...dynamicColumn("qty", [[1, "42"], [0, null]], 1),
+        ...dynamicColumn("note", [[3, "a"], [3, "b"]], 2),
+      ]));
+      rs.finish(false);
+      const col = (ordinal: number, column: string, type: string, key = false) => ({ ordinal, column, type, nullable: !key, hasDefault: false, generated: false, locked: key, lockReason: key ? "key" : null, comparable: true, key });
+      const staging = new GridStaging(editInfo({ tokenKind: null, tokenColumn: null, columns: [col(0, "id", "INTEGER", true), col(1, "qty", "INTEGER"), col(2, "note", "TEXT")] }), rs, "sqlite");
+      render(<ResultGrid rs={rs} executionId="dyn-staged" engine="sqlite" staging={staging} />);
+      expect(cell(1, 0).contentAlign).toBe("right");
+      act(() => P().onCellEdited([1, 1], { kind: GridCellKind.Text, data: "5", allowOverlay: true }));
+      expect(cell(1, 1)).toMatchObject({ data: "5", contentAlign: "right" });
+      act(() => P().onCellEdited([1, 1], { kind: GridCellKind.Text, data: "five", allowOverlay: true }));
+      expect(cell(1, 1).contentAlign).toBeUndefined();
+      act(() => P().onCellEdited([2, 0], { kind: GridCellKind.Text, data: "7", allowOverlay: true }));
+      expect(cell(2, 0).contentAlign).toBeUndefined(); // a text column so far
+      // A new row written by an apply becomes an existing row with no storage class: its number aligns right as well.
+      act(() => {
+        staging.discardAll();
+        const index = staging.addRow();
+        staging.setCell({ kind: "inserted", index }, 1, { value: "8" });
+        staging.commit(staging.buildPatch("s1", "dyn-staged", 0), { ok: true, appliedUpdates: 0, appliedInserts: 1, appliedDeletes: 0, insertedKeys: { 0: [{ isNull: false, useDefault: false, text: "3" }] } } as never);
+      });
+      expect(cell(1, 2)).toMatchObject({ data: "8", contentAlign: "right" });
+    });
   });
 
   it("the cell viewer keeps NULL when saved unchanged", async () => {

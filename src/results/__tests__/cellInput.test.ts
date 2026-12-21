@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseType, validateCellInput } from "../cellInput";
+import { emptyIsNull, parseType, validateCellInput } from "../cellInput";
 import type { Engine } from "../../ipc/contract";
 
 const ok = (type: string, text: string, engine: Engine = "mssql") => expect(validateCellInput(type, text, engine)).toBeNull();
@@ -132,5 +132,68 @@ describe("SQLite and MySQL cell values", () => {
     ok("timestamp", "2026-10-31 12:00:00", "mySql");
     bad("timestamp", "noon", "mySql");
     bad("date", "31/10/2026", "mySql");
+  });
+});
+
+describe("emptyIsNull (a cleared cell: NULL for a type with no empty value, '' for text)", () => {
+  const nul = (engine: Engine, ...types: string[]) => { for (const t of types) expect(emptyIsNull(t, engine), `${engine} ${t}`).toBe(true); };
+  const keep = (engine: Engine, ...types: string[]) => { for (const t of types) expect(emptyIsNull(t, engine), `${engine} ${t}`).toBe(false); };
+
+  it("SQL Server", () => {
+    nul("mssql", "int", "bigint", "tinyint", "decimal(18,2)", "money", "smallmoney", "float", "real", "bit", "date", "time(7)", "datetime", "datetime2(3)",
+      "smalldatetime", "datetimeoffset(7)", "uniqueidentifier", "binary(16)", "varbinary(max)", "image", "json");
+    keep("mssql", "nvarchar(50)", "varchar(max)", "nchar(3)", "char(10)", "text", "ntext", "xml", "sql_variant", "hierarchyid", "");
+  });
+
+  it("PostgreSQL", () => {
+    nul("pg", "integer", "smallint", "bigint", "numeric(10,2)", "real", "double precision", "money", "boolean", "date", "time without time zone",
+      "time(3) with time zone", "timestamp(3) without time zone", "timestamp with time zone", "interval", "interval day to second", "uuid", "bytea",
+      "json", "jsonb", "integer[]", "character varying(20)[]", "bit(3)", "inet", "cidr", "macaddr");
+    keep("pg", "text", "character varying(20)", "character(3)", "name", "citext", "xml", "bit varying(5)", "mood", "my_domain", "tsvector");
+  });
+
+  it("MySQL / MariaDB", () => {
+    nul("mySql", "int", "int(11)", "int unsigned", "bigint(20) unsigned zerofill", "tinyint(1)", "mediumint", "decimal(12,4)", "double", "float",
+      "bit(1)", "year", "date", "time(3)", "datetime(3)", "timestamp", "binary(16)", "varbinary(16)", "blob", "tinyblob", "mediumblob", "longblob", "json");
+    keep("mySql", "varchar(40)", "char(3)", "text", "tinytext", "mediumtext", "longtext", "enum('a','b')", "set('x','y')");
+  });
+
+  it("Oracle", () => {
+    nul("oracle", "NUMBER(10)", "NUMBER", "FLOAT(126)", "BINARY_FLOAT", "BINARY_DOUBLE", "DATE", "TIMESTAMP(3)", "TIMESTAMP(6) WITH TIME ZONE",
+      "TIMESTAMP(6) WITH LOCAL TIME ZONE", "INTERVAL YEAR(2) TO MONTH", "INTERVAL DAY(2) TO SECOND(6)", "RAW(16)", "JSON", "BOOLEAN");
+    keep("oracle", "VARCHAR2(40 CHAR)", "NVARCHAR2(10)", "CHAR(3)", "NCHAR(2)", "CLOB", "NCLOB", "LONG");
+  });
+
+  it("SQLite decides by the declared type's affinity", () => {
+    nul("sqlite", "INTEGER", "INT", "BIGINT", "UNSIGNED BIG INT", "REAL", "DOUBLE", "FLOAT", "NUMERIC", "DECIMAL(10,5)", "BOOLEAN", "DATE", "DATETIME", "TIMESTAMP");
+    keep("sqlite", "TEXT", "VARCHAR(10)", "NCHAR(55)", "CLOB", "BLOB", "", "STRING", "UUID", "JSON");
+    // SQLite's own rule order: INT first ("POINT" holds INT), then CHAR / CLOB / TEXT ("DATETEXT" is text).
+    nul("sqlite", "POINT");
+    keep("sqlite", "DATETEXT");
+  });
+
+  it("DuckDB", () => {
+    nul("duckDb", "INTEGER", "HUGEINT", "UTINYINT", "UBIGINT", "DECIMAL(10,2)", "DOUBLE", "FLOAT", "BOOLEAN", "DATE", "TIME", "TIMESTAMP",
+      "TIMESTAMP WITH TIME ZONE", "TIMESTAMP_NS", "TIMESTAMPTZ", "INTERVAL", "UUID", "BLOB", "BIT", "JSON", "VARCHAR[]", "INTEGER[3]",
+      "STRUCT(a INTEGER)", "MAP(VARCHAR, INTEGER)");
+    keep("duckDb", "VARCHAR", "TEXT", "ENUM('a', 'b')");
+  });
+
+  it("ClickHouse", () => {
+    nul("clickHouse", "Int32", "UInt64", "Int256", "Float64", "Decimal(10, 2)", "Decimal64(4)", "Bool", "Date", "Date32", "DateTime", "DateTime('UTC')",
+      "DateTime64(3)", "UUID", "IPv4", "IPv6", "Array(Int32)", "Map(String, Int32)", "Tuple(Int32, String)", "Nullable(Int32)", "Nullable(DateTime64(3))",
+      "LowCardinality(Nullable(Date))");
+    keep("clickHouse", "String", "FixedString(16)", "Nullable(String)", "LowCardinality(String)", "Enum8('a' = 1)");
+  });
+
+  it("CockroachDB", () => {
+    nul("cockroachDb", "INT8", "bigint", "DECIMAL(12,2)", "FLOAT8", "BOOL", "DATE", "TIME", "TIMETZ", "TIMESTAMP", "TIMESTAMPTZ", "INTERVAL", "UUID",
+      "BYTES", "JSONB", "INET", "STRING[]", "STRING(8)[]");
+    keep("cockroachDb", "STRING", "STRING(40)", "text(44)", "VARCHAR(10)", "CHAR(3)", "my_enum");
+  });
+
+  it("TiDB (MySQL's type names)", () => {
+    nul("tiDb", "int(11)", "bigint unsigned", "decimal(65,30)", "double", "tinyint(1)", "date", "datetime(3)", "timestamp(6)", "year", "json", "varbinary(16)", "blob");
+    keep("tiDb", "varchar(40)", "text", "enum('a','b')", "set('a')");
   });
 });

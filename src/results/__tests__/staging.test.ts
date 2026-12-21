@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ResultEditInfo } from "../../ipc/contract";
-import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, pendingIn, stagingKey, stagings, type StagingSource } from "../staging";
+import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, pendingIn, stagingKey, stagings, typedCell, type StagingSource } from "../staging";
 
 // orders(id PK identity, name NOT NULL, qty NULL, notes NULL truncatable, total computed); a fake Arrow source.
 function source(rows: (string | null)[][], truncated: Set<string> = new Set()): StagingSource {
@@ -405,5 +405,30 @@ describe("GridStaging", () => {
     const p = s.buildPatch("sid", "eid", 0, true);
     expect(p.forceOverwriteConflicts).toBe(true);
     expect(p.updates[0].key).toEqual([gridValue({ value: "1" }), gridValue({ value: "one" })]);
+  });
+});
+
+describe("typedCell (typed or pasted text → the staged cell)", () => {
+  const cols = edit().columns;
+  const qty = cols[2]; // int
+  const name = cols[1]; // nvarchar(5)
+  it("exactly NULL is SQL NULL; lower-case null and other text stay text", () => {
+    expect(typedCell("NULL", qty, "mssql")).toEqual({ value: null });
+    expect(typedCell("NULL", name, "mssql")).toEqual({ value: null });
+    expect(typedCell("null", name, "mssql")).toEqual({ value: "null" });
+    expect(typedCell(" NULL", name, "mssql")).toEqual({ value: " NULL" });
+    expect(typedCell("abc", name, "mssql")).toEqual({ value: "abc" });
+  });
+  it("an empty value is NULL in a column whose type has no empty value, '' in a text column", () => {
+    expect(typedCell("", qty, "mssql")).toEqual({ value: null });
+    expect(typedCell("", name, "mssql")).toEqual({ value: "" });
+    expect(typedCell("", { ...qty, type: "date" }, "pg")).toEqual({ value: null });
+    expect(typedCell("", { ...qty, type: "TEXT" }, "sqlite")).toEqual({ value: "" });
+    expect(typedCell("", { ...qty, type: "INTEGER" }, "sqlite")).toEqual({ value: null });
+    expect(typedCell("", undefined, "mssql")).toEqual({ value: "" });
+  });
+  it("nullWord false (the cell viewer) keeps the word NULL as text, and still maps an empty number to NULL", () => {
+    expect(typedCell("NULL", name, "mssql", { nullWord: false })).toEqual({ value: "NULL" });
+    expect(typedCell("", qty, "mssql", { nullWord: false })).toEqual({ value: null });
   });
 });

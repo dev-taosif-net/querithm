@@ -3,7 +3,7 @@
 // components subscribe to `version`.
 import type { EditColumn, Engine, GridApplyResult, GridPatchParams, GridValue, ResultEditInfo } from "../ipc/contract";
 import { DEFAULT_ENGINE } from "../engines";
-import { validateCellInput } from "./cellInput";
+import { emptyIsNull, validateCellInput } from "./cellInput";
 
 /** What the grid reads from the result set (ArrowResultSet implements it). */
 export interface StagingSource {
@@ -17,6 +17,18 @@ export interface StagingSource {
 export interface Cell {
   value: string | null;
   isDefault?: boolean;
+}
+
+/**
+ * The one way typed or pasted text becomes a staged cell: exactly `NULL` (what Copy writes and the chip shows) is SQL
+ * NULL, and an empty value is NULL in a column whose type has no empty value (a number, a date…; see `emptyIsNull`);
+ * anything else is the text. Lower-case `null` stays text (a common JSON / code value). `nullWord: false` (the cell
+ * viewer) keeps the word NULL as text: the one place the literal text can still be written.
+ */
+export function typedCell(text: string, col: EditColumn | undefined, engine: Engine, opts: { nullWord?: boolean } = {}): Cell {
+  if (text === "NULL" && opts.nullWord !== false) return { value: null };
+  if (text === "" && col && emptyIsNull(col.type ?? "", engine)) return { value: null };
+  return { value: text };
 }
 
 /** A grid row: an existing row (Arrow rows, then rows inserted by an earlier apply) or a pending inserted row. */

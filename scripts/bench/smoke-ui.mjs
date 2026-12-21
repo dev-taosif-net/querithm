@@ -1630,6 +1630,74 @@ try {
     await page.waitForFunction(() => !!document.querySelector("[data-q-selection-stats]"), { timeout: 5_000 })
       .catch(() => errors.push("header selection statistics did not appear"));
   }
+  // NULL on existing rows (docs/AuditReport/2026-12-21-grid-edit-null.md): typing NULL into a number cell and Delete on
+  // a date cell both stage SQL NULL, so Review SQL shows "= NULL" for each (before, typed NULL was the text 'NULL' and
+  // Delete did nothing). dbo.Big's first rows have a value in both columns.
+  {
+    console.log("[step] Grid edit: typed NULL and Delete set NULL");
+    const runBefore = await page.evaluate(() => document.querySelector("[data-q-run-picker]")?.getAttribute("aria-label") ?? "");
+    await page.click(".monaco-editor .view-lines");
+    await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+    await page.keyboard.type("SELECT TOP (3) id, a, d FROM dbo.Big ORDER BY id;");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("F5");
+    // The Customers result left an enabled Edit button: wait for this run to be the one shown first.
+    await page.waitForFunction((before) => (document.querySelector("[data-q-run-picker]")?.getAttribute("aria-label") ?? "") !== before
+      && !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 }, runBefore)
+      .catch(() => errors.push("grid NULL: the Edit button of dbo.Big's result did not appear"));
+    await page.evaluate(() => document.querySelector("[data-q-edit-toggle]:not([aria-disabled])")?.click());
+    await page.waitForFunction(() => document.body.innerText.includes("Ctrl+0 or Delete NULL"), { timeout: 5_000 }).catch(() => errors.push("grid NULL: the edit hint does not name Delete"));
+    await sleep(500);
+    const nullGrid = await page.evaluate(() => {
+      const c = document.querySelector("[data-q-grid-edit] canvas")?.getBoundingClientRect();
+      return c ? { x: c.left, y: c.top } : null;
+    });
+    if (!nullGrid) errors.push("grid NULL: the editable grid canvas was not found");
+    else {
+      let at = await cursorToColumn(page, nullGrid, "a"); // a of the first row
+      if (at) errors.push(`grid NULL: ${at}`);
+      else {
+        await page.keyboard.press("Enter"); // open the cell editor with the value, replace it with NULL
+        await page.waitForFunction(() => document.activeElement?.tagName === "TEXTAREA" && !document.activeElement.closest(".monaco-editor"), { timeout: 5_000 })
+          .catch(() => errors.push("grid NULL: the cell editor did not open"));
+        await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
+        await page.keyboard.type("NULL");
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(() => document.body.innerText.includes("1 changed"), { timeout: 5_000 }).catch(() => errors.push("grid NULL: typed NULL was not staged"));
+      }
+      at = await cursorToColumn(page, nullGrid, "d"); // d of the first row, then the second row's
+      if (at) errors.push(`grid NULL: ${at}`);
+      else {
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("Delete");
+        const staged = await page.waitForFunction(() => document.body.innerText.includes("2 changed"), { timeout: 5_000 }).then(() => true, () => false);
+        if (!staged) errors.push(`grid NULL: Delete did not stage NULL (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+      }
+      await shot("03a3-grid-null-staged");
+      await page.evaluate(() => document.querySelector('[aria-label="More edit actions"]')?.click());
+      await sleep(150);
+      await page.evaluate(() => [...document.querySelectorAll('[role="menuitem"]')].find((b) => b.textContent?.trim().startsWith("Review SQL"))?.click());
+      const sql = await page.waitForFunction(() => {
+        const d = [...document.querySelectorAll('[role="dialog"]')].find((x) => x.textContent?.includes("Changes to dbo.Big"));
+        // Monaco draws spaces as no-break spaces.
+        return d ? d.textContent.replace(/\u00a0/g, " ") : null;
+      }, { timeout: 10_000 }).then((h) => h.jsonValue(), () => null);
+      if (!sql) errors.push("grid NULL: Review SQL did not open");
+      else {
+        if (!sql.includes("2 updated")) errors.push(`grid NULL: Review SQL does not list 2 updated rows: ${sql.slice(0, 200)}`);
+        if (!sql.includes("[a] = NULL")) errors.push("grid NULL: Review SQL does not set [a] = NULL (typed NULL)");
+        if (!sql.includes("[d] = NULL")) errors.push("grid NULL: Review SQL does not set [d] = NULL (Delete)");
+        if (sql.includes("'NULL'")) errors.push("grid NULL: Review SQL writes the text 'NULL'");
+        await shot("03a4-grid-null-review");
+      }
+      await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === "Cancel")?.click());
+      await sleep(200);
+    }
+    await page.evaluate(() => document.querySelector("[data-q-edit-cancel]")?.click());
+    await sleep(200);
+    await page.evaluate(() => [...document.querySelectorAll('[role="alertdialog"] button')].find((b) => b.textContent === "Discard and leave")?.click());
+    await page.waitForFunction(() => !document.querySelector("[data-q-grid-edit]"), { timeout: 5_000 }).catch(() => errors.push("grid NULL: Cancel → Discard and leave did not leave edit mode"));
+  }
   await page.click(".monaco-editor .view-lines");
   await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
   await page.keyboard.type("SELECT CONVERT(int, N'not_an_integer');");
