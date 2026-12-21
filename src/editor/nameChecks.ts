@@ -6,6 +6,7 @@ import type { CheckResult, Diagnostic, Dialect, QuickFix, TextEdit } from "../ip
 import { rpc } from "../ipc/client";
 import { monaco } from "./monaco";
 import { modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
+import { editorShowing } from "./editorShowing";
 import { useSettings } from "../store/settings";
 import { useTabs } from "../store/tabs";
 import { useConnections } from "../store/connections";
@@ -58,7 +59,8 @@ const states = new Map<string, State>();
 let contextOf: (model: monaco.editor.ITextModel) => DocContext | null = () => null;
 let schemaOf: (profileId: string | undefined) => { schema?: string } = () => ({});
 
-const editorOf = (model: monaco.editor.ITextModel) => monaco.editor.getEditors().find((e) => e.getModel() === model);
+/** The editor showing the model where the user types (the compare's right side over the main editor while it has focus). */
+const editorOf = (model: monaco.editor.ITextModel) => editorShowing(model);
 
 function cursorOf(model: monaco.editor.ITextModel): number | undefined {
   const position = editorOf(model)?.getPosition();

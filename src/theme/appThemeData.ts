@@ -44,6 +44,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(220, 38, 38, 0.085)",
       diffInsertBar: "#4abb7a",
       diffRemoveBar: "#f84c41",
+      diffModifyBar: "#1b7abe",
     },
     sql: {
       keyword: "#a5aaff",
@@ -102,6 +103,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(204, 51, 54, 0.085)",
       diffInsertBar: "#4abb7a",
       diffRemoveBar: "#f84c41",
+      diffModifyBar: "#2179b8",
     },
     states: {
       btnHover: "#443429",
@@ -193,6 +195,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(204, 51, 54, 0.085)",
       diffInsertBar: "#4abb7a",
       diffRemoveBar: "#f84c41",
+      diffModifyBar: "#1b7abe",
     },
     states: {
       btnHover: "#093944",
@@ -284,6 +287,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(204, 51, 54, 0.085)",
       diffInsertBar: "#4abb7a",
       diffRemoveBar: "#f84c41",
+      diffModifyBar: "#1b7abe",
     },
     states: {
       btnHover: "#392141",
@@ -375,6 +379,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(204, 51, 54, 0.085)",
       diffInsertBar: "#3bbc83",
       diffRemoveBar: "#f75e51",
+      diffModifyBar: "#2280c3",
     },
     states: {
       btnHover: "#562e35",
@@ -466,6 +471,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(204, 51, 54, 0.085)",
       diffInsertBar: "#52c180",
       diffRemoveBar: "#fc5045",
+      diffModifyBar: "#2280c3",
     },
     states: {
       btnHover: "#273f2e",
@@ -558,6 +564,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(220, 38, 38, 0.027)",
       diffInsertBar: "#048149",
       diffRemoveBar: "#d01c29",
+      diffModifyBar: "#1e88d4",
     },
     sql: {
       keyword: "#22309a",
@@ -616,6 +623,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(197, 54, 55, 0.03)",
       diffInsertBar: "#127946",
       diffRemoveBar: "#c90d23",
+      diffModifyBar: "#1782cf",
     },
     states: {
       btnHover: "#c3dddc",
@@ -707,6 +715,7 @@ export const APP_THEME_DATA: readonly AppThemeData[] = [
       diffRemove: "rgba(197, 54, 55, 0.03)",
       diffInsertBar: "#367646",
       diffRemoveBar: "#c90d23",
+      diffModifyBar: "#1782cf",
     },
     states: {
       btnHover: "#e0d5c7",

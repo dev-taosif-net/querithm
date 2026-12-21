@@ -19,6 +19,11 @@ export interface Toast {
 export interface ToastAction {
   label: string;
   run: () => void;
+  /**
+   * What the action acts on (a tab's id): two toasts with the same text but another key are not joined, so each one's
+   * button still does its own thing (two tabs on one object, both whitespace-only, each Show their own compare).
+   */
+  key?: string;
 }
 
 /**
@@ -63,13 +68,15 @@ export type Dialog =
       showWhitespace?: boolean;
       /**
        * The right side is this tab's own model, not a copy of `right`: edits in the diff land in the tab, with its undo,
-       * and per-change revert arrows put the server's text back (plan compare-with-server, Slice 3).
+       * and per-change revert arrows put the server's text back (ARCHITECTURE §10 "Compare").
        */
       rightTabId?: string;
       /** The binding the left text was read for: once the tab is applied or bound otherwise, the dialog writes nothing. */
       bound?: BoundObject;
       /** Apply… in the footer: closes the dialog, then runs this. */
       onApply?: () => void;
+      /** Opens on the change at this line of the right text (a quick-diff bar clicked in the editor) instead of the first. */
+      revealLine?: number;
     }
   | { kind: "execProc"; tabId?: string; profileId: string; database: string; objectId: number }
   | { kind: "cellViewer"; title: string; value: string; language?: string; onSave?: (value: string) => void }
@@ -175,7 +182,7 @@ export const useUi = create<UiStore>((set, get) => ({
   },
   toast(kind, text, action) {
     // The same message while it is still shown: counted on that toast, its time starts over, and it is not read again.
-    const same = get().toasts.find((t) => t.kind === kind && t.text === text);
+    const same = get().toasts.find((t) => t.kind === kind && t.text === text && t.action?.key === action?.key);
     if (same) {
       // The newest action replaces the shown one: it may close over newer state.
       set({ toasts: get().toasts.map((t) => (t === same ? { ...t, count: (t.count ?? 1) + 1, ...(action ? { action } : {}) } : t)) });

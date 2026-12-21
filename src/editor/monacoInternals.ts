@@ -6,9 +6,11 @@
 // service (`CodeEditorWidget._contextKeyService`, key `suggestWidgetVisible`). A Monaco upgrade that renames either
 // makes this answer false — completion still works, late tier-2 items then wait for the next trigger — and
 // __tests__/monacoInternals.test.ts fails on the bundled sources first, so the upgrade sees it. Also the suggest
-// widget's "Show More" state (bindSuggestDetails, below).
+// widget's "Show More" state (bindSuggestDetails, below). Also: taking a disposed diff editor off Monaco's list
+// (forgetDiffEditor) and the editor worker's line diff (workerLineDiff), for the editor's quick-diff bars.
 import type * as monaco from "monaco-editor";
 import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
+import { IEditorWorkerService } from "monaco-editor/esm/vs/editor/common/services/editorWorker.js";
 
 /** The suggest widget's context key (`historyNavigationVisible` in Monaco's sources). */
 export const SUGGEST_VISIBLE_KEY = "suggestWidgetVisible";
@@ -199,4 +201,67 @@ export function setOpenSuggestDetails(editor: monaco.editor.ICodeEditor, shown: 
   } catch {
     return false;
   }
+}
+
+/**
+ * Takes a diff editor off Monaco's list of diff editors, as VS Code's `removeDiffEditor` does: Monaco 0.52's
+ * `AbstractCodeEditorService` has `addDiffEditor` and no remove, so every closed compare stayed in
+ * `monaco.editor.getDiffEditors()` with its DOM, its last models and the keybinding service's key listeners on its
+ * container. Deletes it from the service's `_diffEditors` (reached through an inner editor's `_codeEditorService`, the
+ * same service) and fires `_onDiffEditorRemove`, which makes the keybinding service drop its listeners. False (nothing
+ * done) when Monaco's internals are not what this build expects: the editor then stays listed, as before.
+ */
+export function forgetDiffEditor(editor: monaco.editor.IDiffEditor): boolean {
+  try {
+    const svc = (editor.getModifiedEditor() as unknown as {
+      _codeEditorService?: { _diffEditors?: Record<string, unknown>; _onDiffEditorRemove?: { fire(e: unknown): void } };
+    })._codeEditorService;
+    const list = svc?._diffEditors;
+    const id = editor.getId();
+    if (!list || typeof svc._onDiffEditorRemove?.fire !== "function" || list[id] !== editor) return false;
+    delete list[id];
+    svc._onDiffEditorRemove.fire(editor);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** One change of a line diff: lines of each side, `endExclusive` = start where that side has none. */
+export interface LineDiff {
+  original: { start: number; endExclusive: number };
+  modified: { start: number; endExclusive: number };
+}
+
+/** The part of Monaco's IEditorWorkerService the quick diff uses. */
+interface WorkerDiffService {
+  computeDiff(original: monaco.Uri, modified: monaco.Uri, options: { ignoreTrimWhitespace: boolean; maxComputationTimeMs: number; computeMoves: boolean }, algorithm: "advanced" | "legacy"): Promise<{
+    quitEarly: boolean;
+    changes: { original: { startLineNumber: number; endLineNumberExclusive: number }; modified: { startLineNumber: number; endLineNumberExclusive: number } }[];
+  } | null>;
+}
+
+/**
+ * Two models' line diff, computed in Monaco's editor worker with the diff editor's own algorithm (`advanced`), so the
+ * editor's bars and Compare with server (opened from a bar with whitespace shown) count changes alike. The worker keeps its copy of each model in step by their
+ * edits, so a keystroke sends the keystroke, not the text. Reached through the editor's instantiation service
+ * (`invokeWithinContext`, not in the public typings), as suggestDetailsStorage reaches the storage. Undefined when
+ * Monaco's internals are not what this build expects or the worker gave up (`quitEarly`, past `maxMs`): no bars then.
+ */
+export async function workerLineDiff(editor: monaco.editor.ICodeEditor, original: monaco.Uri, modified: monaco.Uri, maxMs = 1000): Promise<LineDiff[] | undefined> {
+  let svc: Partial<WorkerDiffService> | undefined;
+  try {
+    const invoke = (editor as unknown as { invokeWithinContext?(fn: (a: { get(id: unknown): unknown }) => unknown): unknown }).invokeWithinContext;
+    if (typeof invoke !== "function") return undefined;
+    svc = invoke.call(editor, (a) => a.get(IEditorWorkerService)) as Partial<WorkerDiffService> | undefined;
+  } catch {
+    return undefined;
+  }
+  if (typeof svc?.computeDiff !== "function") return undefined;
+  const r = await svc.computeDiff(original, modified, { ignoreTrimWhitespace: false, maxComputationTimeMs: maxMs, computeMoves: false }, "advanced");
+  if (!r || r.quitEarly) return undefined;
+  return r.changes.map((c) => ({
+    original: { start: c.original.startLineNumber, endExclusive: c.original.endLineNumberExclusive },
+    modified: { start: c.modified.startLineNumber, endExclusive: c.modified.endLineNumberExclusive },
+  }));
 }

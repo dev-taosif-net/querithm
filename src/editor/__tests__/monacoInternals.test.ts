@@ -3,9 +3,10 @@ import { describe, expect, it } from "vitest";
 import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
 import {
   SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens,
-  detailsVisibleKey, retriggerOpenSuggest, setOpenSuggestDetails, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
-  type DetailsStorage,
+  detailsVisibleKey, forgetDiffEditor, retriggerOpenSuggest, setOpenSuggestDetails, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
+  workerLineDiff, type DetailsStorage,
 } from "../monacoInternals";
+import { IEditorWorkerService } from "monaco-editor/esm/vs/editor/common/services/editorWorker.js";
 
 /** Monaco's storage as far as the details binding uses it: values per key, a change event per key (scope 0 only). */
 function fakeStorage(initial?: boolean) {
@@ -268,6 +269,82 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
       const storage = readFileSync(new URL("platform/storage/common/storage.js", root), "utf8");
       expect(storage).toContain("export const IStorageService = createDecorator('storageService');");
       expect(storage).toContain("onDidChangeValue(scope, key, disposable) {");
+    });
+  });
+
+  describe("a closed diff editor taken off Monaco's list (forgetDiffEditor)", () => {
+    /** Monaco's code editor service as far as the removal uses it, reached through an inner editor. */
+    const service = () => {
+      const removed: unknown[] = [];
+      const svc = { _diffEditors: {} as Record<string, unknown>, _onDiffEditorRemove: { fire: (e: unknown) => removed.push(e) } };
+      const diff = { getId: () => "d1", getModifiedEditor: () => ({ _codeEditorService: svc }) };
+      svc._diffEditors.d1 = diff;
+      svc._diffEditors.d2 = {};
+      return { svc, diff, removed };
+    };
+    it("deletes it from the service's list and fires the remove event the keybinding service drops its listeners on", () => {
+      const { svc, diff, removed } = service();
+      expect(forgetDiffEditor(diff as never)).toBe(true);
+      expect(Object.keys(svc._diffEditors)).toEqual(["d2"]);
+      expect(removed).toEqual([diff]);
+      // Twice: nothing more (it is not listed any more).
+      expect(forgetDiffEditor(diff as never)).toBe(false);
+      expect(removed).toHaveLength(1);
+    });
+    it("does nothing when Monaco's internals are not there or throw", () => {
+      expect(forgetDiffEditor({ getId: () => "x", getModifiedEditor: () => ({}) } as never)).toBe(false);
+      expect(forgetDiffEditor({ getId: () => "x", getModifiedEditor: () => { throw new Error("disposed"); } } as never)).toBe(false);
+      const { svc, diff } = service();
+      delete (svc as Partial<typeof svc>)._onDiffEditorRemove;
+      expect(forgetDiffEditor(diff as never)).toBe(false);
+      expect(Object.keys(svc._diffEditors)).toEqual(["d1", "d2"]);
+    });
+    it("the bundled Monaco still lists diff editors by id with a remove event and no remove method (a change fails here first)", () => {
+      const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+      const svc = readFileSync(new URL("editor/browser/services/abstractCodeEditorService.js", root), "utf8");
+      expect(svc).toContain("this._diffEditors[editor.getId()] = editor;");
+      expect(svc).toContain("this._onDiffEditorRemove = this._register(new Emitter());");
+      expect(svc).not.toContain("removeDiffEditor(");
+      const widget = readFileSync(new URL("editor/browser/widget/codeEditor/codeEditorWidget.js", root), "utf8");
+      expect(widget).toContain("this._codeEditorService = codeEditorService;");
+      const keys = readFileSync(new URL("editor/standalone/browser/standaloneServices.js", root), "utf8");
+      expect(keys).toContain("this._register(codeEditorService.onDiffEditorRemove(removeDiffEditor));");
+    });
+  });
+
+  describe("the editor worker's line diff (workerLineDiff, quick-diff bars)", () => {
+    const withService = (svc: unknown) => ({ invokeWithinContext: (fn: (a: { get(id: unknown): unknown }) => unknown) => fn({ get: (id) => (id === IEditorWorkerService ? svc : undefined) }) }) as never;
+    const uri = (s: string) => ({ toString: () => s }) as never;
+    it("asks the worker with the diff editor's algorithm, whitespace counted, and maps its changes", async () => {
+      const calls: unknown[][] = [];
+      const svc = {
+        computeDiff: async (...a: unknown[]) => {
+          calls.push(a);
+          return { quitEarly: false, changes: [{ original: { startLineNumber: 3, endLineNumberExclusive: 4 }, modified: { startLineNumber: 3, endLineNumberExclusive: 6 } }] };
+        },
+      };
+      const a = uri("base"), b = uri("tab");
+      expect(await workerLineDiff(withService(svc), a, b, 800)).toEqual([{ original: { start: 3, endExclusive: 4 }, modified: { start: 3, endExclusive: 6 } }]);
+      expect(calls).toEqual([[a, b, { ignoreTrimWhitespace: false, maxComputationTimeMs: 800, computeMoves: false }, "advanced"]]);
+    });
+    it("no answer when the worker gave up, has no models, or Monaco's internals are not there", async () => {
+      expect(await workerLineDiff(withService({ computeDiff: async () => ({ quitEarly: true, changes: [] }) }), uri("a"), uri("b"))).toBeUndefined();
+      expect(await workerLineDiff(withService({ computeDiff: async () => null }), uri("a"), uri("b"))).toBeUndefined();
+      expect(await workerLineDiff(withService(undefined), uri("a"), uri("b"))).toBeUndefined();
+      expect(await workerLineDiff({} as never, uri("a"), uri("b"))).toBeUndefined();
+      expect(await workerLineDiff({ invokeWithinContext: () => { throw new Error("disposed"); } } as never, uri("a"), uri("b"))).toBeUndefined();
+    });
+    it("the bundled Monaco still has the service, its computeDiff(original, modified, options, algorithm) and the shape it answers in", () => {
+      const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);
+      expect(readFileSync(new URL("editor/common/services/editorWorker.js", root), "utf8")).toContain("export const IEditorWorkerService = createDecorator('editorWorkerService');");
+      const svc = readFileSync(new URL("editor/browser/services/editorWorkerService.js", root), "utf8");
+      expect(svc).toContain("async computeDiff(original, modified, options, algorithm) {");
+      expect(svc).toContain("quitEarly: result.quitEarly,");
+      expect(svc).toContain("new DetailedLineRangeMapping(new LineRange(c[0], c[1]), new LineRange(c[2], c[3])");
+      const range = readFileSync(new URL("editor/common/core/lineRange.js", root), "utf8");
+      expect(range).toContain("constructor(startLineNumber, endLineNumberExclusive) {");
+      const widget = readFileSync(new URL("editor/browser/widget/codeEditor/codeEditorWidget.js", root), "utf8");
+      expect(widget).toContain("invokeWithinContext(fn) {");
     });
   });
 });

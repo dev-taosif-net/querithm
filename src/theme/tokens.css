@@ -137,6 +137,9 @@
      removal stay apart for colour-blind users (ΔE 10 or more, contrast.test.ts); the summary carries + and − too. */
   --q-diff-insert-bar: #4abb7a;
   --q-diff-remove-bar: #f84c41;
+  /* The editor's quick-diff bar on changed lines (bound tabs; insert and removal use the two above): 3:1 on --q-bg and
+     apart from both for colour-blind users (contrast.test.ts). */
+  --q-diff-modify-bar: #1b7abe;
   /* Result charts (Phase C1): categorical series colors in this fixed order, never cycled (a 9th series folds into
      "Other", drawn in the "other" token). Validated as a set on the dark background and panel: adjacent CVD ΔE ≥ 8.4,
      normal-vision ΔE ≥ 19.3, every slot ≥ 3 to 1 (src/charts/__tests__/draw.test.ts). Marks only: chart text uses the
@@ -209,6 +212,7 @@
   --q-diff-remove: rgba(220, 38, 38, 0.027);
   --q-diff-insert-bar: #048149;
   --q-diff-remove-bar: #d01c29;
+  --q-diff-modify-bar: #1e88d4;
   /* Same eight hues stepped for the light surface; slots 3, 4 and 5 sit below 3:1 on white, so every chart has a
      legend (two or more series) and the Grid view is its table. */
   --q-chart-1: #2a78d6;
@@ -1451,14 +1455,55 @@ select {
 }
 /* Diff editors (compare with server, schema compare, rename preview): the line tints stay faint (--q-diff-insert), so
    the loud colour goes where no text sits: a 3 px bar on the gutter's edge, not Monaco's gutter fill (that fill sits
-   behind the line numbers). No mark under changed words: Monaco's markup does not tell a changed word from a block of
-   new lines that starts at column 1 (both `left:0px;width:100%`), so any such rule stripes whole blocks. */
+   behind the line numbers). No rule on Monaco's own changed-text marks (its char-insert / char-delete): its markup does
+   not tell a changed word from a block of new lines that starts at column 1 (both `left:0px;width:100%`), so any such
+   rule stripes whole blocks. Changed words get the compare dialog's own marks instead (.q-diff-word-*, DiffDialog.tsx
+   changedWords: parts of one line only), a 2 px underline that leaves the text's colour as it is. */
 .monaco-diff-editor .margin-view-overlays .gutter-insert {
   box-shadow: inset 3px 0 0 var(--q-diff-insert-bar);
 }
 .monaco-diff-editor .margin-view-overlays .gutter-delete,
 .monaco-diff-editor .inline-deleted-margin-view-zone {
   box-shadow: inset 3px 0 0 var(--q-diff-remove-bar);
+}
+.monaco-diff-editor .q-diff-word-insert,
+.monaco-diff-editor .q-diff-word-remove {
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+}
+.monaco-diff-editor .q-diff-word-insert {
+  text-decoration-color: var(--q-diff-insert-bar);
+}
+.monaco-diff-editor .q-diff-word-remove {
+  text-decoration-color: var(--q-diff-remove-bar);
+}
+/* Quick-diff bars (src/editor/quickDiff.ts): a bound tab's changes since it was opened or applied, in the main editor's
+   line-decorations lane. A 3 px bar 4 px wide (so the folding arrow beside it keeps its clicks); removed lines are a
+   small triangle on the line above them (inside line 1, from its top edge, for lines removed at the top). */
+.monaco-editor .margin-view-overlays .cldr.q-qd {
+  width: 4px !important;
+  margin-left: 2px;
+  cursor: pointer;
+}
+.monaco-editor .margin-view-overlays .cldr.q-qd-add {
+  box-shadow: inset 3px 0 0 var(--q-diff-insert-bar);
+}
+.monaco-editor .margin-view-overlays .cldr.q-qd-mod {
+  box-shadow: inset 3px 0 0 var(--q-diff-modify-bar);
+}
+.monaco-editor .margin-view-overlays .cldr.q-qd-del::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -4px;
+  border-left: 6px solid var(--q-diff-remove-bar);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+}
+.monaco-editor .margin-view-overlays .cldr.q-qd-del-top::after {
+  top: 0;
+  bottom: auto;
 }
 .monaco-editor[data-q-run-preview] .selected-text,
 .monaco-editor[data-q-run-preview] .view-overlays .current-line,

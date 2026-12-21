@@ -16,6 +16,7 @@
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --completion # completion accuracy, keys saved and latency on the corpus of scripts/bench/completion (#43: no Docker, no sidecar)
 //   pnpm bench -- --completion --update-baseline   # … and make this run the committed baseline (bench/completion-baseline.json)
+//   pnpm bench -- --editor-ui  # quick-diff typing and the compare dialog (3qd, 45compare: no Docker, a sidecar of its own)
 //   pnpm bench -- --app <bin>  # also measure the bundled app (cold start, RSS, orphan check) — Linux/macOS
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -34,7 +35,7 @@ import { findRegressions } from "./regression.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const args = process.argv.slice(2);
-const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : args.includes("--completion") ? "completion" : "all";
+const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--editor-ui") ? "editorui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--tier1") ? "tier1" : args.includes("--completion") ? "completion" : "all";
 const appBin = args.includes("--app") ? args[args.indexOf("--app") + 1] : null;
 const RUNS = 5;
 
@@ -162,6 +163,11 @@ const TARGETS = {
   "16m.clickhouse": ["ClickHouse: monitor.start → first snapshot with the sessions pane read (probe, then processes, metrics and events; median)", "ms", 1000],
   // D4 S06: the editor on an Oracle tab (oracle language, Oracle lexer rules, the app user's snapshot).
   "3.oracle": ["Oracle: typing latency in a 12k-line PL/SQL package body (p95)", "ms", 16],
+  // The editor's quick-diff bars on a bound tab (§10 "Compare"); 3qd.off is the same typing on the tab unbound.
+  "3qd": ["Typing latency in a 5,000-line bound procedure with quick-diff bars on (p95)", "ms", 16],
+  "3qd.off": ["Typing latency in the same 5,000-line procedure, no bars (p95, reference)", "ms", 16],
+  "3qdDiff": ["Quick-diff bars: 300 ms after the last key → bars set on the editor, 5,000 lines, after the tab's first diff (p95)", "ms", 400],
+  "45compare": ["Compare with server dialog: open → first change shown, 5,000 lines (p95)", "ms", 400],
   "4.oracle": ["Oracle: tier-1 completion latency in a 12k-line PL/SQL package body (p95)", "ms", 5],
   // Completion audit 2026-11-25 (H9): tier 1 on a 5,000-table schema, run here so the 20 % rule covers it (perf.test
   // asserts this p95 only under QUERITHM_PERF_STRICT=1).
@@ -2369,6 +2375,54 @@ async function oracleUiMetrics() {
   }
 }
 
+/**
+ * Metrics 3qd, 3qd.off, 3qdDiff and 45compare (§14): the editor's quick-diff bars and Compare with server's dialog on a
+ * 5,000-line bound procedure. Nothing is read from a server (the tab is bound to a made-up object), so no Docker: the dev
+ * bridge with a sidecar of its own, vite preview and headless Chrome, as the other UI metrics.
+ */
+async function editorUiMetrics() {
+  console.log("editor ui metrics: quick-diff bars and the compare dialog (dev bridge + headless Chrome, no fixture)");
+  const chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
+  if (!chrome) return console.log("  skipped: no Chrome found");
+  const { default: puppeteer } = await import("puppeteer-core");
+  const uiPort = Number(process.env.QUERITHM_UI_PORT ?? 1420);
+  const bridgePort = Number(process.env.QUERITHM_BRIDGE_PORT ?? 1421);
+  for (const step of [[path.join(root, "node_modules", "typescript", "bin", "tsc"), "-b"], [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "build"]]) {
+    const r = spawnSync(process.execPath, step, { cwd: root, stdio: "inherit", env: { ...process.env, VITE_BRIDGE_URL: `ws://127.0.0.1:${bridgePort}` } });
+    if (r.status !== 0) throw new Error(`web build failed: ${path.basename(step[0])} ${step[1]} (${r.error?.message ?? "exit " + r.status})`);
+  }
+  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qbench-editor-ui-")) }, stdio: "ignore" });
+  const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
+  let browser;
+  try {
+    await previewUp(uiPort);
+    browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
+    const page = await browser.newPage();
+    await page.goto(`http://127.0.0.1:${uiPort}/?bench`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => window.__bench?.ready === true, { timeout: 60_000 });
+    const round1 = (a) => Math.round(a * 10) / 10;
+    // The reference first, then the same typing with bars, then the dialog.
+    const off = await page.evaluate(() => window.__bench.typingQuickDiff(200, 5000, false));
+    record("3qd.off", p95(off.work), { samples: off.work.length, toPaintP95IncludingVsync: round1(p95(off.toPaint)) });
+    const on = await page.evaluate(() => window.__bench.typingQuickDiff(200, 5000, true));
+    record("3qd", p95(on.work), { samples: on.work.length, toPaintP95IncludingVsync: round1(p95(on.toPaint)), diffs: on.diffs.length, dropped: on.dropped });
+    if (!on.diffs.length) throw new Error("the quick-diff bars never ran: no diff was timed");
+    record("3qdDiff", p95(on.diffs), { samples: on.diffs.length, medianMs: round1(median(on.diffs)), firstMs: on.first.map(round1), dropped: on.dropped });
+    const open = await page.evaluate(() => window.__bench.compareOpen(20, 5000));
+    if (open.some((t) => !Number.isFinite(t))) throw new Error(`the compare dialog did not show its first change within 10 s (${open.filter((t) => !Number.isFinite(t)).length} of ${open.length})`);
+    record("45compare", p95(open), { samples: open.length, medianMs: round1(median(open)) });
+  } finally {
+    await browser?.close();
+    // Gone before the next UI step takes the same ports (vite preview runs with --strictPort); 5 s at most each.
+    await Promise.all([preview, bridge].map((p) => new Promise((done) => {
+      if (p.exitCode !== null || p.signalCode !== null) return done();
+      const t = setTimeout(done, 5000);
+      p.once("exit", () => { clearTimeout(t); done(); });
+      p.kill();
+    })));
+  }
+}
+
 /** Bundled app: cold start (#1), total RSS (#2), orphan check against the real shell (#16), installer size (#17). */
 async function appMetrics() {
   if (!appBin) {
@@ -2547,6 +2601,11 @@ if (only === "all" || only === "oracle") await oracleUiMetrics().catch((e) => {
   stepErrors.push("oracle ui");
   for (const k of ["3.oracle", "4.oracle"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
   console.log(`  oracle ui metrics failed: ${e.message}`);
+});
+if (only === "all" || only === "ui" || only === "editorui") await editorUiMetrics().catch((e) => {
+  stepErrors.push("editor ui");
+  for (const k of ["3qd", "3qd.off", "3qdDiff", "45compare"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
+  console.log(`  editor ui metrics failed: ${e.message}`);
 });
 // A ui run that broke off measured nothing: it fails the run instead of reading as "0 outside target".
 let uiError = null;

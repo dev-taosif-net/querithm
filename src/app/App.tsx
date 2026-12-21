@@ -4,6 +4,7 @@ import { rpc } from "../ipc/client";
 import { isTauri } from "../ipc/transport";
 import { initMonaco, applyMonacoTheme } from "../editor/monaco";
 import { installProviders } from "../editor/providers";
+import { installQuickDiff } from "../editor/quickDiff";
 import { refreshEditorOptions } from "../editor/editors";
 import { applyFonts, fontKey, keepFontBoot, shownFonts } from "./fontEffects";
 import { takeSyntaxMigrationNotice, useSettings, useSettingsStatus } from "../store/settings";
@@ -21,7 +22,7 @@ import { Banner, Palette, Toasts } from "./Palette";
 import { TabSwitcher } from "./TabList";
 import { Announcer } from "./Announcer";
 import { installAnnouncements } from "./announcements";
-import { installExecutionListeners, installResultSeen, newQueryTab } from "./actions";
+import { compareWithServer, installExecutionListeners, installResultSeen, newQueryTab } from "./actions";
 import { installKeybindings } from "./commands";
 import { installMiddleClickPasteGuard } from "./middleClickPaste";
 import { installNavigation } from "./navigation";
@@ -99,6 +100,8 @@ async function boot() {
     installQuitGuard();
     initMonaco();
     installProviders();
+    // A quick-diff bar clicked in a bound tab's gutter opens Compare with server at that change.
+    installQuickDiff((tabId, line) => void compareWithServer(tabId, { line }));
   }
   let ping: Awaited<ReturnType<typeof rpc<"system.ping">>>;
   try {

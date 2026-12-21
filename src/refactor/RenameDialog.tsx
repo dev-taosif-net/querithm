@@ -13,6 +13,7 @@ import { ServerChip } from "../app/EnvTag";
 import { newQueryTab } from "../app/actions";
 import { getModel } from "../editor/editors";
 import { initMonaco, monaco } from "../editor/monaco";
+import { openDiffEditor } from "../editor/diffEditors";
 import { fontOptions } from "../app/fontEffects";
 import { languageFor } from "../editor/editors";
 import { kindLabel, localRenameText, targetLabel } from "./refactor";
@@ -179,17 +180,23 @@ function RenameDiff({ before, after, language }: { before: string; after: string
   const editor = useRef<monaco.editor.IStandaloneDiffEditor | null>(null);
   useEffect(() => {
     initMonaco();
-    const ed = monaco.editor.createDiffEditor(host.current!, {
-      readOnly: true, automaticLayout: true, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(), originalEditable: false, scrollBeyondLastLine: false,
-      // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
-      renderLineHighlight: "none",
-    });
     // One pair of models for the editor's life (swapping models under a running diff makes Monaco reject it).
     const original = monaco.editor.createModel("", language);
     const modified = monaco.editor.createModel("", language);
-    ed.setModel({ original, modified });
-    editor.current = ed;
-    return () => { ed.dispose(); original.dispose(); modified.dispose(); };
+    let diff: ReturnType<typeof openDiffEditor>;
+    try {
+      diff = openDiffEditor(host.current!, {
+        readOnly: true, automaticLayout: true, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(), originalEditable: false, scrollBeyondLastLine: false,
+        // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
+        renderLineHighlight: "none",
+      }, original, modified);
+    } catch (e) {
+      original.dispose();
+      modified.dispose();
+      throw e;
+    }
+    editor.current = diff.editor;
+    return () => { editor.current = null; diff.dispose(); original.dispose(); modified.dispose(); };
   }, [language]);
   useEffect(() => {
     const m = editor.current?.getModel();

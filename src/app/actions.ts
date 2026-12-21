@@ -7,7 +7,7 @@ import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData } from "../results/model";
 import { useExecutions } from "../store/executions";
-import { useTabs, newTabId, sameBinding, type BottomTab, type TabBinding, type TabState } from "../store/tabs";
+import { useTabs, newTabId, sameDefinition, type BottomTab, type TabBinding, type TabState } from "../store/tabs";
 import { useToolTabs } from "../store/toolTabs";
 import { useProfiles } from "../store/profiles";
 import { isDisconnected, obtainSecret, REPICK_HINT, useConnections } from "../store/connections";
@@ -22,6 +22,7 @@ import { snapshotOf, useClosedTabs } from "../store/closedTabs";
 import { useSettings } from "../store/settings";
 import { ask, toast, useUi } from "../store/ui";
 import { createModel, disposeModel, editorForTab, executableText, getModel, languageFor, setModelLanguage } from "../editor/editors";
+import { setBaseline } from "../editor/quickDiff";
 import { statementBoundsAt, statementTitle, undeclaredParameters, unsetUserVariables } from "../editor/completion";
 import { monaco } from "../editor/monaco";
 import { dropStagings, pendingIn } from "../results/staging";
@@ -1467,12 +1468,14 @@ async function openDefinitionNow(profileId: string, database: string, obj: Objec
       return;
     }
     const title = `${obj.name}${obj.kind === "packageBody" ? " BODY" : ""}.sql`;
-    newQueryTab({
+    const id = newQueryTab({
       profileId, database, text: def.sql, title, readOnly: !editable,
       boundObject: editable
         ? { profileId, database, objectId: obj.objectId ?? null, schema: obj.schema, name: obj.name, kind: obj.kind, definitionHash: def.definitionHash }
         : undefined,
     });
+    // The editor's quick-diff bars count changes from the definition as opened (§10 "Compare").
+    if (editable) setBaseline(id, def.sql);
   } catch (e) {
     if (!isCancelled(e)) toast("error", (e as Error).message);
   }
@@ -1709,6 +1712,9 @@ async function applyBound(tabId: string, bound: Bound) {
       if (after) useTabs.getState().update(tabId, { boundObject: { ...b, definitionHash: after.definitionHash, objectId: after.objectId ?? objectId } });
       else if (shared) bindNewId(tabId, sessionId, b, before, wasThere);
       else return; // renamed or dropped
+      // What was applied is the new baseline: the editor's bars start again from it (§10 "Compare"). A tab closed while
+      // the server was read has none (setBaseline ignores a tab with no model).
+      setBaseline(tabId, local);
       // A session-owned engine's tab refreshes its own view (temporary objects, an in-memory database).
       const own = tabScope(tab(tabId));
       const ownSession = own?.profileId === b.profileId && own.database === b.database ? own.sessionId : undefined;
@@ -1741,7 +1747,8 @@ async function applyBound(tabId: string, bound: Bound) {
   });
 }
 
-export async function compareWithServer(tabId: string) {
+/** `line`: open on the change at this line of the tab (a quick-diff bar clicked in the editor) instead of the first. */
+export async function compareWithServer(tabId: string, opts: { line?: number } = {}) {
   const t = tab(tabId);
   const b = t?.boundObject;
   // Already reading for this tab: that read opens the one diff (a second would open a second dialog and toast twice).
@@ -1765,12 +1772,13 @@ export async function compareWithServer(tabId: string) {
   }
   const server = current.sql;
   // An Apply that ended (or a re-bind) during the read: the text read may be before or after it, so neither a verdict
-  // nor a dialog would be certain.
-  if (!stillBound(tabId, b)) {
+  // nor a dialog would be certain. Only the definition counts: an Apply still checking may look its object up again
+  // by name and keep the id it found, which changes nothing that was read.
+  if (!sameDefinition(tab(tabId)?.boundObject, b)) {
     toast("info", `${b.database}.${b.schema}.${b.name} changed while it was read from the server. Compare again.`);
     return;
   }
-  // Nothing to look at: said, with no empty dialog (plan compare-with-server, decision 1).
+  // Nothing to look at: said, with no empty dialog (§10 "Compare").
   // With the database, as the bound header names it: two tabs on one name in two databases give two toasts, not one.
   const name = `${b.database}.${b.schema}.${b.name}`;
   switch (textDifference(server, getModel(tabId)!.getValue())) {
@@ -1778,10 +1786,14 @@ export async function compareWithServer(tabId: string) {
       toast("success", `${name} in this tab matches the server.`);
       return;
     case "whitespace":
-      toast("info", `${name}: only whitespace differs from the server.`, { label: "Show", run: () => void openCompare(tabId, b, server, true) });
+      // From a quick-diff bar (it counts whitespace): the compare at that line, whitespace shown, not a toast.
+      if (opts.line != null) return void (await openCompare(tabId, b, server, true, opts.line));
+      // Keyed by the tab: two tabs on one object get a toast each, each Show opening its own tab's compare.
+      toast("info", `${name}: only whitespace differs from the server.`, { label: "Show", key: `compare:${tabId}`, run: () => void openCompare(tabId, b, server, true) });
       return;
     case "different":
-      await openCompare(tabId, b, server, false);
+      // From a quick-diff bar: whitespace shown, as the bars count it, so a re-indented line clicked is there to see.
+      await openCompare(tabId, b, server, opts.line != null, opts.line);
   }
 }
 
@@ -1826,27 +1838,24 @@ function splitLines(text: string): string[] {
   return out;
 }
 
-/** The tab is still bound to the object `b` names, as it was when `b` was read: the same object, the same definition. */
-function stillBound(tabId: string, b: NonNullable<TabState["boundObject"]>) {
-  return sameBinding(tab(tabId)?.boundObject, b);
-}
-
 /** The compare dialog of a bound tab: the server's text on the left, the tab's as it is now on the right. */
-async function openCompare(tabId: string, b: NonNullable<TabState["boundObject"]>, server: string, showWhitespace: boolean) {
+async function openCompare(tabId: string, read: NonNullable<TabState["boundObject"]>, server: string, showWhitespace: boolean, revealLine?: number) {
   const t = tab(tabId), model = getModel(tabId);
   if (!t || !model) return; // closed since (the whitespace toast's Show comes later)
   // Applied or bound to something else since: the text read is not the server's now.
-  if (!stillBound(tabId, b)) {
-    toast("info", `${b.database}.${b.schema}.${b.name} changed since it was read from the server. Compare again.`);
+  if (!sameDefinition(t.boundObject, read)) {
+    toast("info", `${read.database}.${read.schema}.${read.name} changed since it was read from the server. Compare again.`);
     return;
   }
+  // The binding as it is now (its id may be newer than the one read with): the dialog goes read-only once that changes.
+  const b = t.boundObject!;
   const profile = useProfiles.getState().byId(b.profileId);
   await ask<boolean>((resolve) => ({
     kind: "diff", title: `Compare ${b.schema}.${b.name} with the server`, left: server, right: model.getValue(),
     leftTitle: "SERVER", rightTitle: "THIS TAB", language: model.getLanguageId(), resolve,
     leftSource: `${profile?.name ?? b.profileId} / ${b.database}`, rightUnsaved: unsavedFile(t), prod: profile?.environment === "prod", showWhitespace,
     // Slice 3: the right side is the tab itself; Apply… runs the tab's Apply, with all its checks (the sidecar's guards).
-    rightTabId: tabId, bound: b, onApply: () => void applyProcedure(tabId),
+    rightTabId: tabId, bound: b, onApply: () => void applyProcedure(tabId), revealLine,
   }));
 }
 

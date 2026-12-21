@@ -57,20 +57,46 @@ vi.mock("../../refactor/RenameDialog", () => ({ RenameDialog: () => <div>rename-
 vi.mock("../../store/connections", () => ({ useConnections: { getState: () => ({ sessionFor: h.sessionFor }) } }));
 
 // The diff editor's diff: onDidUpdateDiff listeners (fired by the test, as Monaco does once its diff is computed), the
-// changes getLineChanges gives, and the right side's cursor.
+// changes getLineChanges gives, and each side's cursor, focus, cursor listeners and decorations.
 const diffs = { listeners: new Set<() => void>(), changes: [] as any[], line: 1 };
-const right = {
-  setPosition: vi.fn((p: { lineNumber: number }) => { diffs.line = p.lineNumber; }),
-  getPosition: () => ({ lineNumber: diffs.line, column: 1 }),
-  revealLinesInCenter: vi.fn(),
-  getModel: () => ({ getLineCount: () => 100, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
-  pushUndoStop: vi.fn(),
-  executeEdits: vi.fn(),
-};
+/** One side of the diff editor; the right one's cursor is `diffs.line`. */
+function sideEditor(cursor: { get(): number; set(n: number): void }) {
+  const moves = new Set<(e: { source: string }) => void>();
+  const focuses = new Set<() => void>();
+  const container = document.createElement("div");
+  return {
+    focused: false,
+    marks: [] as any[],
+    setPosition: vi.fn((p: { lineNumber: number }) => { cursor.set(p.lineNumber); moves.forEach((m) => m({ source: "api" })); }),
+    getPosition: () => ({ lineNumber: cursor.get(), column: 1 }),
+    /** The user moved the cursor (a click, a key). */
+    userMoves(line: number) { cursor.set(line); moves.forEach((m) => m({ source: "mouse" })); },
+    onDidChangeCursorPosition: (cb: (e: { source: string }) => void) => { moves.add(cb); return { dispose: () => moves.delete(cb) }; },
+    onDidFocusEditorText: (cb: () => void) => { focuses.add(cb); return { dispose: () => focuses.delete(cb) }; },
+    /** The user clicked into this side (its text took focus). */
+    takesFocus() { focuses.forEach((f) => f()); },
+    hasTextFocus() { return this.focused; },
+    revealLinesInCenter: vi.fn(),
+    getModel: () => ({ getLineCount: () => 100, getLineMaxColumn: () => 41, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
+    createDecorationsCollection() {
+      const self = this;
+      return { set: vi.fn((d: any[]) => { self.marks = d; }), clear: vi.fn(() => { self.marks = []; }) };
+    },
+    getContainerDomNode: () => container,
+    pushUndoStop: vi.fn(),
+    executeEdits: vi.fn(),
+  };
+}
+const right = sideEditor({ get: () => diffs.line, set: (n) => { diffs.line = n; } });
+let leftLine = 1;
+const left = sideEditor({ get: () => leftLine, set: (n) => { leftLine = n; } });
 Object.assign(h.diff, {
   onDidUpdateDiff: (cb: () => void) => { diffs.listeners.add(cb); return { dispose: () => diffs.listeners.delete(cb) }; },
   getLineChanges: () => diffs.changes,
   getModifiedEditor: () => right,
+  getOriginalEditor: () => left,
+  accessibleDiffViewerNext: vi.fn(),
+  accessibleDiffViewerPrev: vi.fn(),
 });
 /** Monaco computed the diff: these are its changes now. */
 const computed = (changes: any[]) => act(() => { diffs.changes = changes; diffs.listeners.forEach((f) => f()); });
@@ -78,7 +104,7 @@ const computed = (changes: any[]) => act(() => { diffs.changes = changes; diffs.
 const change = (os: number, oe: number, ms: number, me: number) => ({ originalStartLineNumber: os, originalEndLineNumber: oe, modifiedStartLineNumber: ms, modifiedEndLineNumber: me });
 
 import { Dialogs, oracleArguments } from "../Dialogs";
-import { changeStart, diffSummary, stepChange } from "../DiffDialog";
+import { changeAt, changeStart, changedWords, diffSummary, stepChange } from "../DiffDialog";
 import { useUi } from "../../store/ui";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
@@ -490,6 +516,11 @@ describe("diff", () => {
     diffs.listeners.clear();
     diffs.changes = [];
     diffs.line = 1;
+    leftLine = 1;
+    left.focused = right.focused = false;
+    left.marks = [];
+    right.marks = [];
+    right.getContainerDomNode().style.visibility = "";
     useSettings.setState({ diffLayout: "sideBySide" } as any);
   });
   const counter = () => screen.getByRole("status").textContent;
@@ -816,6 +847,43 @@ describe("diff", () => {
       expect(h.diff.setModel).toHaveBeenLastCalledWith(null);
       expect(d.resolve).toHaveBeenCalledWith(false);
     });
+    it("the tab closes and the dialog goes: the view model is disposed once, the tab's model never, and the bars of changed words go first", () => {
+      const d = live();
+      const { unmount } = render(<Dialogs />);
+      show(d);
+      computed([{ ...change(3, 3, 3, 3), charChanges: [{ originalStartLineNumber: 3, originalStartColumn: 2, originalEndLineNumber: 3, originalEndColumn: 5, modifiedStartLineNumber: 3, modifiedStartColumn: 2, modifiedEndLineNumber: 3, modifiedEndColumn: 6 }] }]);
+      expect(right.marks).toHaveLength(1);
+      act(() => willDispose!());
+      expect(right.marks).toEqual([]);
+      unmount();
+      const view = h.diff.createViewModel.mock.results[0].value;
+      expect(view.dispose).toHaveBeenCalledTimes(1);
+      expect(tabModel.dispose).not.toHaveBeenCalled();
+    });
+    it("the Reset question goes with the dialog: closing the compare answers it no", async () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      await userEvent.setup().click(screen.getByText("Reset tab to server"));
+      expect(screen.getByText("Reset this tab to the server's text?")).toBeInTheDocument();
+      act(() => willDispose!()); // the tab closes: the compare answers no …
+      act(() => useUi.getState().closeDialog(d as any)); // … and its caller closes it (as ask's resolve does)
+      // The question goes with it; nothing is written.
+      await waitFor(() => expect(useUi.getState().dialogs.some((x: any) => x.kind === "confirm")).toBe(false));
+      expect(right.executeEdits).not.toHaveBeenCalled();
+    });
+    it("Escape in a Monaco hover (Ctrl+K Ctrl+I) only hides the hover: the compare stays", () => {
+      const d = live();
+      render(<Dialogs />);
+      show(d);
+      const hover = document.createElement("div");
+      hover.className = "monaco-hover";
+      const link = document.createElement("a");
+      hover.appendChild(link);
+      document.querySelector("[data-own-escape]")!.appendChild(hover);
+      act(() => { link.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
+      expect(d.resolve).not.toHaveBeenCalled();
+    });
     it("the tab leaves the store (closed) with its model kept: the dialog closes", () => {
       const d = live();
       render(<Dialogs />);
@@ -832,6 +900,13 @@ describe("diff", () => {
       expect(h.diff.updateOptions).toHaveBeenLastCalledWith({ readOnly: true, renderMarginRevertIcon: false });
       expect(screen.queryByText("Reset tab to server")).toBeNull();
       expect(screen.queryByText("Apply…")).toBeNull();
+    });
+    it("an Apply still checking that finds the object by a new id leaves the compare editable: the definition is the same", () => {
+      render(<Dialogs />);
+      show(live());
+      act(() => useTabs.getState().update("t1", { boundObject: { ...bound, objectId: 9 } } as any));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Reset tab to server")).toBeInTheDocument();
     });
     it("a read-only tab: the right side stays read-only, no revert arrows, no Reset or Apply", () => {
       useTabs.getState().update("t1", { readOnly: true } as any);
@@ -854,6 +929,107 @@ describe("diff", () => {
       expect(h.createModel).toHaveBeenCalledTimes(2);
       expect(screen.queryByText("Reset tab to server")).toBeNull();
     });
+  });
+
+  it("opens on the change a quick-diff bar was clicked at, not the first", () => {
+    render(<Dialogs />);
+    show(diff({ revealLine: 21 }));
+    computed(three);
+    expect(right.revealLinesInCenter).toHaveBeenLastCalledWith(20, 22);
+    expect(counter()).toBe("Change 3 of 3");
+  });
+  it("changeAt: the change that holds the line, else the next one, else the last", () => {
+    expect([3, 4, 10, 11, 21, 30].map((l) => changeAt(three, l))).toEqual([0, 0, 1, 1, 2, 2]);
+    expect(changeAt([], 5)).toBe(-1);
+  });
+  it("Next and Previous step from the cursor of the side the user is in", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    // The left side has focus, its cursor on line 12 (in the removal 11–13): Next goes to the change after it there.
+    left.focused = true;
+    leftLine = 12;
+    await userEvent.setup().click(screen.getByText("↓ Next"));
+    expect(right.setPosition).toHaveBeenLastCalledWith({ lineNumber: 20, column: 1 });
+    expect(counter()).toBe("Change 3 of 3");
+    // The left cursor went there too (Monaco keeps each side's own): F7 again goes on, it does not stay.
+    expect(left.setPosition).toHaveBeenLastCalledWith({ lineNumber: 20, column: 1 }); // lines added after left line 19
+    const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, key: "F7" });
+    act(() => { document.querySelector("[data-q-modal-box]")!.dispatchEvent(e); });
+    expect(counter()).toBe("Change 1 of 3");
+  });
+  it("Next on the toolbar steps from the side clicked last, though the click on the button took the focus", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    act(() => left.takesFocus());
+    leftLine = 12; // left.focused stays false: the button has the focus now
+    await userEvent.setup().click(screen.getByText("↓ Next"));
+    expect(counter()).toBe("Change 3 of 3");
+    act(() => right.takesFocus());
+    diffs.line = 1;
+    await userEvent.setup().click(screen.getByText("↓ Next"));
+    expect(counter()).toBe("Change 1 of 3");
+  });
+  it("a cursor moved by the user, on either side, takes the counter's place away; a step puts it back", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    expect(counter()).toBe("Change 1 of 3");
+    act(() => right.userMoves(50));
+    expect(counter()).toBe("3 changes");
+    await userEvent.setup().click(screen.getByText("↓ Next"));
+    expect(counter()).toBe("Change 1 of 3"); // the first change below line 50 wraps to the top
+    act(() => left.userMoves(2));
+    expect(counter()).toBe("3 changes");
+  });
+  it("while the accessible diff viewer shows, Next and Previous are off and F7 moves its reader, not the hidden editor", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    // Monaco hides both editors while its viewer shows (visibility on their containers).
+    await act(async () => { right.getContainerDomNode().style.visibility = "hidden"; await Promise.resolve(); });
+    await waitFor(() => expect(screen.getByText("↓ Next")).toBeDisabled());
+    expect(screen.getByText("↑ Previous")).toBeDisabled();
+    right.setPosition.mockClear();
+    const box = document.querySelector("[data-q-modal-box]")!;
+    for (const init of [{ key: "F7" }, { key: "F7", shiftKey: true }]) {
+      const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      act(() => { box.dispatchEvent(e); });
+      expect(e.defaultPrevented).toBe(true);
+    }
+    expect((h.diff as any).accessibleDiffViewerNext).toHaveBeenCalledTimes(1);
+    expect((h.diff as any).accessibleDiffViewerPrev).toHaveBeenCalledTimes(1);
+    expect(right.setPosition).not.toHaveBeenCalled();
+    expect(counter()).toBe("Change 1 of 3");
+    await act(async () => { right.getContainerDomNode().style.visibility = "visible"; await Promise.resolve(); });
+    await waitFor(() => expect(screen.getByText("↓ Next")).toBeEnabled());
+  });
+  it("changed words: a part of one line is marked on its side; a block of new lines and a whole line are not", () => {
+    render(<Dialogs />);
+    show(diff());
+    const word = (ol: number, oc1: number, oc2: number, ml: number, mc1: number, mc2: number) => ({
+      originalStartLineNumber: ol, originalStartColumn: oc1, originalEndLineNumber: ol, originalEndColumn: oc2,
+      modifiedStartLineNumber: ml, modifiedStartColumn: mc1, modifiedEndLineNumber: ml, modifiedEndColumn: mc2,
+    });
+    computed([
+      // Line 3: "Total" became "Amount".
+      { ...change(3, 3, 3, 3), charChanges: [word(3, 8, 13, 3, 8, 14)] },
+      // A changed line 5 that also grew lines 6–9: the part spanning lines is a block.
+      { ...change(5, 5, 5, 9), charChanges: [{ ...word(5, 1, 41, 5, 1, 41), modifiedEndLineNumber: 9 }] },
+      // A line rewritten whole (columns 1 to its end, 41 here): no word to point at.
+      { ...change(12, 12, 16, 16), charChanges: [word(12, 1, 41, 16, 1, 41)] },
+      // New lines only: Monaco's word marks would stripe them; ours never start there.
+      change(19, 0, 20, 22),
+    ]);
+    expect(left.marks).toEqual([{ range: { startLineNumber: 3, startColumn: 8, endLineNumber: 3, endColumn: 13 }, options: { inlineClassName: "q-diff-word-remove" } }]);
+    expect(right.marks).toEqual([{ range: { startLineNumber: 3, startColumn: 8, endLineNumber: 3, endColumn: 14 }, options: { inlineClassName: "q-diff-word-insert" } }]);
+  });
+  it("changedWords leaves out a side with no lines and an empty part", () => {
+    const w = { originalStartLineNumber: 2, originalStartColumn: 4, originalEndLineNumber: 2, originalEndColumn: 4, modifiedStartLineNumber: 2, modifiedStartColumn: 4, modifiedEndLineNumber: 2, modifiedEndColumn: 9 };
+    const marks = changedWords([{ ...change(2, 2, 2, 2), charChanges: [w] }], () => 40);
+    expect(marks.original).toEqual([]); // a pure insertion inside the line: nothing to mark on the left
+    expect(marks.modified).toEqual([{ line: 2, start: 4, end: 9 }]);
   });
 
   // Compare is engine-neutral but for the language id: every engine's opens, steps and counts.

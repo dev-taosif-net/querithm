@@ -28,7 +28,7 @@ vi.mock("../../app/saveBytes", () => ({ saveBytes: vi.fn() }));
 vi.mock("../../editor/editors", () => ({ languageFor: () => "sql" }));
 vi.mock("../../editor/monaco", () => {
   const model = () => ({ setValue: vi.fn(), getValue: () => "", dispose: vi.fn() });
-  const editor = () => ({ setModel: vi.fn(), getModel: () => null, setValue: vi.fn(), dispose: vi.fn() });
+  const editor = () => ({ setModel: vi.fn(), getModel: () => null, setValue: vi.fn(), createViewModel: (x: any) => ({ ...x, dispose: vi.fn() }), dispose: vi.fn() });
   return { initMonaco: vi.fn(), monaco: { editor: { createModel: model, createDiffEditor: editor, create: editor } } };
 });
 vi.mock("../../results/useExecutionStream", () => ({ useExecutionStream: () => undefined }));

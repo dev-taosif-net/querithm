@@ -23,7 +23,7 @@ vi.mock("../../editor/monaco", () => {
     monaco: {
       editor: {
         createModel: (_v: string, lang: string) => model(lang),
-        createDiffEditor: () => { const d = { model: null as any, setModel(x: any) { this.model = x; }, getModel() { return this.model; }, dispose: vi.fn() }; m.diffs.push(d); return d; },
+        createDiffEditor: () => { const d = { model: null as any, setModel(x: any) { this.model = x; }, getModel() { return this.model; }, createViewModel: (x: any) => ({ ...x, dispose: vi.fn() }), dispose: vi.fn() }; m.diffs.push(d); return d; },
         create: (_h: unknown, o: { language: string }) => {
           m.langs.push(o.language);
           const e = { value: "", setValue(x: string) { this.value = x; }, getModel: () => model(o.language), dispose: vi.fn() };

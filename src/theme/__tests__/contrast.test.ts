@@ -461,11 +461,43 @@ describe("diff bars and chips (tokens.css)", () => {
     }
     expect(failures, theme).toEqual([]);
   });
-  it("tokens.css draws the gutter bar in the bar colours, never Monaco's gutter fill behind the line numbers, and no mark under changed words", () => {
+  it("tokens.css draws the gutter bar in the bar colours, never Monaco's gutter fill behind the line numbers, and no rule on Monaco's changed-text marks", () => {
     expect(css).toMatch(/\.gutter-insert[^{]*\{\s*box-shadow: inset 3px 0 0 var\(--q-diff-insert-bar\)/);
     expect(css).toMatch(/\.gutter-delete[^{]*\{\s*box-shadow: inset 3px 0 0 var\(--q-diff-remove-bar\)/);
-    // A rule on .char-insert / .char-delete striped whole blocks of new lines (Monaco draws them like a changed word).
+    // A rule on .char-insert / .char-delete striped whole blocks of new lines (Monaco draws them like a changed word);
+    // changed words are the dialog's own marks, an underline in the bar colours.
     expect(css).not.toMatch(/\.char-(insert|delete)\b/);
+    expect(css).toMatch(/\.q-diff-word-insert \{\s*text-decoration-color: var\(--q-diff-insert-bar\)/);
+    expect(css).toMatch(/\.q-diff-word-remove \{\s*text-decoration-color: var\(--q-diff-remove-bar\)/);
+  });
+  // The editor's quick-diff bars (src/editor/quickDiff.ts): green, blue and red in the main editor's gutter, which is
+  // --q-bg, or --q-panel on the current line.
+  it.each(Object.entries(themes))("%s: the quick-diff bars reach 3:1 on the gutter and its current line, and the changed-line blue stays apart from green and red for colour-blind users", (theme, vars) => {
+    const failures: string[] = [];
+    const v = vars["--q-diff-modify-bar"];
+    if (!/^#[0-9a-f]{6}$/i.test(v ?? "")) failures.push(`--q-diff-modify-bar is ${v}, not #rrggbb`);
+    else {
+      for (const bar of ["--q-diff-insert-bar", "--q-diff-remove-bar", "--q-diff-modify-bar"])
+        for (const under of ["--q-bg", "--q-panel"]) {
+          const r = ratio(color(vars[bar], vars), color(`var(${under})`, vars));
+          if (r < 3) failures.push(`${bar} on ${under}: ${r.toFixed(2)}`);
+        }
+      for (const other of ["--q-diff-insert-bar", "--q-diff-remove-bar"]) {
+        const o = vars[other];
+        if (deltaE2000(v, o) < 20) failures.push(`modify / ${other} ΔE ${deltaE2000(v, o).toFixed(1)}`);
+        for (const k of Object.keys(CVD) as (keyof typeof CVD)[]) {
+          const d = deltaE2000(simulate(v, k), simulate(o, k));
+          if (d < 10) failures.push(`modify / ${other} ${k} ΔE ${d.toFixed(1)}`);
+        }
+      }
+    }
+    expect(failures, theme).toEqual([]);
+  });
+  it("tokens.css draws the quick-diff bars in their colours, narrow enough to leave the folding arrow its clicks", () => {
+    expect(css).toMatch(/\.cldr\.q-qd-add \{\s*box-shadow: inset 3px 0 0 var\(--q-diff-insert-bar\)/);
+    expect(css).toMatch(/\.cldr\.q-qd-mod \{\s*box-shadow: inset 3px 0 0 var\(--q-diff-modify-bar\)/);
+    expect(css).toMatch(/\.cldr\.q-qd-del::after \{[^}]*border-left: 6px solid var\(--q-diff-remove-bar\)/);
+    expect(css).toMatch(/\.cldr\.q-qd \{\s*width: 4px !important;/);
   });
 });
 

@@ -27,3 +27,8 @@ declare module "monaco-editor/esm/vs/editor/contrib/stickyScroll/browser/stickyS
     prototype: { _updateState(rebuildFromLine?: number): Promise<void>; _updateAndGetMinRebuildFromLine(rebuildFromLine?: number): number | undefined };
   };
 }
+
+// The editor worker service's id (monacoInternals.ts workerLineDiff): the quick-diff bars ask Monaco's worker for a diff.
+declare module "monaco-editor/esm/vs/editor/common/services/editorWorker.js" {
+  export const IEditorWorkerService: unknown;
+}

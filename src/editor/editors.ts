@@ -73,8 +73,9 @@ export function disposeModel(tabId: string) {
   for (const e of editors.values()) if (e.editor.getModel() === m) e.editor.setModel(null);
   // A diff editor showing the tab's model (Compare with server's right side) lets go of it first: a diff editor whose
   // model is disposed under it reports an error (Monaco's "TextModel got disposed before DiffEditorWidget model got reset").
-  // Matched by its inner editors: Monaco 0.52 keeps disposed diff editors in getDiffEditors(), and theirs still answers
-  // getModel() with the old pair while setModel throws; a disposed inner editor has let go of its model.
+  // Matched by its inner editors: a diff editor Monaco still lists after its dispose (openDiffEditor takes ours off the
+  // list; one its internals kept) still answers getModel() with the old pair while setModel throws, and a disposed inner
+  // editor has let go of its model.
   for (const d of monaco.editor.getDiffEditors()) {
     if (d.getModifiedEditor().getModel() === m || d.getOriginalEditor().getModel() === m) d.setModel(null);
   }

@@ -17,8 +17,11 @@ const h = vi.hoisted(() => {
     resolvePending: vi.fn(async (_id: string) => true),
     markers: vi.fn(),
     exec: { sql: "select 1", lineOffset: 1, isSelection: false },
+    /** The quick-diff baselines set (setBaseline in editor/quickDiff): [tabId, text]. */
+    baselines: [] as [string, string][],
   };
 });
+vi.mock("../../editor/quickDiff", () => ({ setBaseline: (tabId: string, text: string) => void h.baselines.push([tabId, text]) }));
 
 vi.mock("../../ipc/client", async (orig) => {
   const real = await orig<typeof import("../../ipc/client")>();
@@ -1387,6 +1390,9 @@ describe("objects", () => {
     await A.openDefinition("ms1", "db", obj, true);
     const t = Object.values(useTabs.getState().tabs).at(-1)!;
     expect(t).toMatchObject({ title: "p.sql", readOnly: false, boundObject: { objectId: 7, definitionHash: "h1", name: "p" } });
+    // The editor's quick-diff bars count from the definition as opened; a read-only one gets none.
+    expect(h.baselines.at(-1)).toEqual([t.id, "create proc p"]);
+    const baselines = h.baselines.length;
     // Go to definition of the object already open for edit activates that tab (D25).
     const activate = vi.fn();
     A.workspaceHooks.activate = activate;
@@ -1398,6 +1404,7 @@ describe("objects", () => {
     const r = Object.values(useTabs.getState().tabs).at(-1)!;
     expect(r).toMatchObject({ title: "q.sql", readOnly: true, preview: true, definitionOf: { schema: "dbo", name: "q" } });
     expect(r.boundObject).toBeUndefined();
+    expect(h.baselines).toHaveLength(baselines);
     h.rpc.mockRejectedValueOnce(new Error("nodef"));
     await A.openDefinition("ms1", "db", obj, true);
     expect(toasts()).toContain("nodef");
@@ -1830,6 +1837,8 @@ describe("objects", () => {
       made = true;
       (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "ex1", state: "done" }));
       await vi.waitFor(() => expect(tabOf(id).boundObject).toMatchObject({ definitionHash: "h2", objectId: undefined }));
+      // What was applied is the tab's new quick-diff baseline.
+      expect(h.baselines.at(-1)).toEqual([id, "alter proc p"]);
     });
     it("Compare with the server: an object with a name of its own is found by name when its id misses; else the server's reason is said", async () => {
       let there = true;
@@ -1942,6 +1951,52 @@ describe("objects", () => {
       again.action!.run();
       await tick();
       expect(dialogOf("diff")).toBeUndefined();
+    });
+    it("compareWithServer: two tabs on one object, both whitespace-only, get a toast each, and each Show opens its own tab", async () => {
+      const other = A.newQueryTab({ profileId: "ms1", database: "db", text: "alter proc p\n\tas select 1", boundObject: tabOf(id).boundObject });
+      useTabs.getState().update(other, { sessionId: "s1" });
+      h.models.get(id).text = "alter proc p\n  as select 1  ";
+      h.rpc.mockResolvedValue({ sql: "alter proc p\nas select 1" });
+      await A.compareWithServer(id);
+      await A.compareWithServer(other);
+      const shown = useUi.getState().toasts.filter((x) => x.text === "db.dbo.p: only whitespace differs from the server.");
+      expect(shown).toHaveLength(2);
+      shown[0].action!.run();
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ rightTabId: id }));
+      answer("diff", false);
+      shown[1].action!.run();
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ rightTabId: other }));
+      answer("diff", false);
+    });
+    it("compareWithServer from a quick-diff bar on a whitespace-only change opens the compare there, whitespace shown, not a toast", async () => {
+      h.models.get(id).text = "alter proc p\n  as select 1";
+      h.rpc.mockResolvedValue({ sql: "alter proc p\nas select 1" });
+      const p = A.compareWithServer(id, { line: 2 });
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ revealLine: 2, showWhitespace: true }));
+      expect(toasts().some((t) => /only whitespace/.test(t))).toBe(false);
+      answer("diff", false);
+      await p;
+    });
+    it("compareWithServer from a quick-diff bar opens on that bar's line", async () => {
+      h.rpc.mockResolvedValue({ sql: "server" });
+      const p = A.compareWithServer(id, { line: 12 });
+      // Whitespace shown, as the bars count it: a re-indented line clicked is there to see.
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ revealLine: 12, showWhitespace: true }));
+      answer("diff", false);
+      await p;
+    });
+    it("compareWithServer: an Apply still checking that finds the object by a new id during the read changes nothing read: the dialog opens, bound as the tab is now", async () => {
+      h.rpc.mockImplementation(async (m: string) => {
+        if (m !== "meta.definition") return {};
+        const b = tabOf(id).boundObject!;
+        useTabs.getState().update(id, { boundObject: { ...b, objectId: 9 } });
+        return { sql: "server", definitionHash: "h1" };
+      });
+      const p = A.compareWithServer(id);
+      await vi.waitFor(() => expect(dialogOf("diff")).toMatchObject({ bound: { objectId: 9, definitionHash: "h1" } }));
+      expect(toasts().some((t) => /changed while it was read/.test(t))).toBe(false);
+      answer("diff", false);
+      await p;
     });
     it("compareWithServer on PostgreSQL: the same toast, named by its database", async () => {
       const pgTab = A.newQueryTab({

@@ -2496,6 +2496,91 @@ try {
   };
 
   /**
+   * Compare with server and the quick-diff bars (ARCHITECTURE §10 "Compare", "Quick-diff bars"), on the SQLite file: a view
+   * opened with Modify, one line edited by keyboard, its blue bar in the gutter, a click on the bar opens the compare at
+   * that change ("Change 1 of 1", "+1 −1", the changed words underlined), screenshots in Side by side, Inline and a light
+   * theme (the diff colours as Monaco draws them), the revert arrow puts the server's text back and the bar goes, and a
+   * second compare of the unchanged tab is a "matches the server" toast with no dialog.
+   */
+  const compareWithServerStep = async (key) => {
+    console.log(`[step] ${key}: Compare with server and the quick-diff bars`);
+    const fail = (what) => errors.push(`${key}: Compare with server: ${what}`);
+    await page.evaluate(() => window.__bench.setEditorText("CREATE VIEW smoke_v AS\nSELECT id,\n  v\nFROM t;"));
+    await page.click(".monaco-editor .view-lines");
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("F5");
+    await sleep(2500);
+    const opened = await page.evaluate(() => window.__bench.modify("main", "smoke_v", "view"));
+    if (!opened) return fail("Modify on the view smoke_v opened no tab");
+    await sleep(800);
+    try {
+      const server = await page.evaluate(() => window.__bench.editorText());
+      const bars = (cls) => page.evaluate((c) => [...document.querySelectorAll(`.monaco-editor .margin-view-overlays .cldr.${c}`)].filter((el) => el.getBoundingClientRect().width > 0).map((el) => { const r = el.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; }), cls);
+      if ((await bars("q-qd")).length) fail("bars show before any edit");
+      // The third line ("  v") gets an alias: one changed line.
+      const lines = server.split(/\r?\n/);
+      const at = lines.findIndex((l) => /^\s*v\s*$/.test(l));
+      if (at < 0) return fail(`the definition read is not the view as created: ${JSON.stringify(server)}`);
+      await page.evaluate(() => [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent)?.querySelector("textarea")?.focus());
+      await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+      for (let i = 0; i < at; i++) await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("End");
+      await page.keyboard.type(" AS w");
+      await page.keyboard.press("Escape");
+      const barShown = await page.waitForFunction(() => [...document.querySelectorAll(".monaco-editor .margin-view-overlays .cldr.q-qd-mod")].some((el) => el.getBoundingClientRect().width > 0), { timeout: 5_000 }).then(() => true, () => false);
+      await shot(`25g-${key}-quick-diff-bar`);
+      if (!barShown) return fail("no blue bar beside the changed line");
+      const [bar] = await bars("q-qd-mod");
+      if (bar.w > 6) fail(`the bar is ${bar.w}px wide (4 px: the folding arrow beside it keeps its clicks)`);
+      if ((await bars("q-qd-add")).length || (await bars("q-qd-del")).length) fail("a changed line also shows an added or removed mark");
+      await page.mouse.click(bar.x + 2, bar.y + bar.h / 2);
+      const counter = () => page.evaluate(() => document.querySelector("[data-q-modal-box] [role=status]")?.textContent ?? "");
+      const onChange = await page.waitForFunction(() => document.querySelector("[data-q-modal-box] [role=status]")?.textContent === "Change 1 of 1", { timeout: 10_000 }).then(() => true, () => false);
+      if (!onChange) return fail(`a click on the bar did not open the compare on its change: ${await counter() || await openDialogText()}`);
+      const summary = await page.evaluate(() => document.querySelector("[data-q-diff-shown]")?.textContent ?? "");
+      if (summary !== "+1 −1 · 1 change") fail(`the summary reads "${summary}", not "+1 −1 · 1 change"`);
+      const words = await page.waitForFunction(() => !!document.querySelector(".monaco-diff-editor .q-diff-word-insert"), { timeout: 3_000 }).then(() => true, () => false);
+      if (!words) fail("the changed words are not underlined");
+      await sleep(400);
+      await shot(`25h-${key}-compare-side-by-side-dark`);
+      await clickButton("Inline");
+      await sleep(600);
+      await shot(`25i-${key}-compare-inline-dark`);
+      await clickButton("Side by side");
+      await page.evaluate(() => window.__bench.themeMode("light"));
+      await sleep(800);
+      await shot(`25j-${key}-compare-side-by-side-light`);
+      await page.evaluate(() => window.__bench.themeMode("dark"));
+      await sleep(600);
+      // The revert arrow (Side by side) puts the server's line back into the tab.
+      const arrow = await page.waitForSelector(".monaco-diff-editor .revertButton", { timeout: 5_000 }).then(() => true, () => false);
+      if (!arrow) fail("no revert arrow beside the change");
+      else {
+        await page.evaluate(() => document.querySelector(".monaco-diff-editor .revertButton")?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true })));
+        const back = await page.waitForFunction((t) => window.__bench.editorText() === t, { timeout: 5_000 }, server).then(() => true, () => false);
+        if (!back) fail(`the revert arrow did not put the server's text back: ${JSON.stringify(await page.evaluate(() => window.__bench.editorText()))}`);
+      }
+      await page.evaluate(() => document.querySelector("[data-q-modal-box] [data-modal-cancel]")?.click());
+      await page.waitForFunction(() => !document.querySelector("[data-q-modal-box]"), { timeout: 5_000 }).catch(() => fail("the compare did not close"));
+      const gone = await page.waitForFunction(() => ![...document.querySelectorAll(".monaco-editor .margin-view-overlays .cldr.q-qd")].some((el) => el.getBoundingClientRect().width > 0), { timeout: 5_000 }).then(() => true, () => false);
+      if (!gone) fail("the bar stays after the change was reverted");
+      // The same text as the server: a toast, and no dialog.
+      await clickButton("⇄ Compare with server");
+      const said = await page.waitForFunction(() => document.body.innerText.includes("in this tab matches the server."), { timeout: 10_000 }).then(() => true, () => false);
+      if (!said) fail(`no "matches the server" toast for an unchanged tab: ${await openDialogText()}`);
+      if (await page.evaluate(() => !!document.querySelector("[data-q-modal-box]"))) fail("a compare dialog opened for an unchanged tab");
+      await shot(`25k-${key}-compare-matches`);
+    } finally {
+      // Also after a failure above: the next SQLite steps start from the tab they used, with no dialog open, in dark.
+      await page.evaluate(() => window.__bench.themeMode("dark"));
+      await closeDialogs();
+      await page.evaluate((t) => window.__bench.closeTabs([t]), opened.tabId);
+      if (opened.before) await page.evaluate((t) => window.__bench.activate(t), opened.before);
+      await sleep(500);
+    }
+  };
+
+  /**
    * Run's mark (src/editor/runScope.ts, owner report 2026-12-20): hovering Run marks what it runs in one look, with a
    * selection or without: the text itself (never a full-width band), a gutter bar on each of its lines, and the only fill
    * there (the selection and current line step aside, so nothing is stacked); after a press it does not come back while
@@ -2644,6 +2729,7 @@ try {
         await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
           .catch(async () => errors.push(`${e.key}: Edit did not appear for the table the script itself created: ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
         if (e.key === "sqlite") await runMarkLooksTheSame(e.key);
+        if (e.key === "sqlite") await compareWithServerStep(e.key);
         // Grid edit on SQLite (dynamically typed column v): applied, then read from the file outside Querithm, on a result
         // of a run of its own.
         await sleep(1500);

@@ -5,10 +5,12 @@ import { streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData } from "../results/model";
 import { useExecutions } from "../store/executions";
 import { useTabs } from "../store/tabs";
-import { useUi } from "../store/ui";
+import { ask, useUi } from "../store/ui";
 import { complete } from "../editor/completion";
 import { editorForTab, getModel } from "../editor/editors";
-import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, runQuery, workspaceHooks } from "./actions";
+import { quickDiffStats, quickDiffTimes, setBaseline } from "../editor/quickDiff";
+import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, openDefinition, runQuery, workspaceHooks } from "./actions";
+import type { ObjectRef } from "../ipc/contract";
 import { shell } from "../ipc/client";
 import { useProfiles } from "../store/profiles";
 import { useConnections } from "../store/connections";
@@ -100,6 +102,88 @@ async function typing(samples = 200, lines = 12_000, dialect: "tsql" | "oracle" 
     toPaint.push(tEnd - t0);
   }
   return { work, toPaint };
+}
+
+/** A tab bound to a made-up object (no server is read): what Explorer → Modify opens, for the quick-diff and compare metrics. */
+function benchBoundTab(lines: number, title: string) {
+  const text = bigProcedure(lines);
+  const id = newQueryTab({
+    text, title,
+    boundObject: { profileId: "bench", database: "bench", objectId: null, schema: "dbo", name: "usp_BenchBig", kind: "proc", definitionHash: "bench" },
+  });
+  setBaseline(id, text);
+  return { id, text };
+}
+
+/**
+ * Metric 3qd (§14): typing in a 5,000-line bound procedure with the editor's quick-diff bars on, as metric 3 measures
+ * typing. Keys come 120 ms apart in bursts of ten with a 600 ms pause after each burst, so the debounced diff runs and
+ * its bars are drawn between bursts, as when someone types and stops. `bars: false` is the same tab unbound (no
+ * baseline), the reference the bars' cost is read against. `diffs`: each later diff's time, request to bars drawn;
+ * `first`: the tab's first (its baseline copied to the worker); `dropped`: answers dropped for a newer edit.
+ */
+async function typingQuickDiff(samples = 200, lines = 5_000, bars = true) {
+  const firstBefore = quickDiffStats.first.length;
+  const { id } = bars ? benchBoundTab(lines, "bench-quickdiff.sql") : { id: newQueryTab({ text: bigProcedure(lines), title: "bench-quickdiff-off.sql" }) };
+  await sleep(800);
+  // The tab's first diff (the baseline copied to the worker) drawn before typing starts, so it is timed on its own.
+  for (let i = 0; bars && i < 100 && quickDiffStats.first.length === firstBefore; i++) await sleep(50);
+  const ed = editorForTab(id);
+  const model = getModel(id)!;
+  ed?.focus();
+  const before = quickDiffTimes.length, droppedBefore = quickDiffStats.dropped;
+  const work: number[] = [];
+  const toPaint: number[] = [];
+  for (let i = 0; i < samples; i++) {
+    const line = 4 + ((i * 37) % (lines - 10));
+    const t0 = performance.now();
+    model.pushEditOperations([], [{ range: { startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: 1 }, text: "x" }], () => null);
+    ed?.setPosition({ lineNumber: line, column: 2 });
+    const tSync = performance.now();
+    const frameStart = await raf();
+    const tEnd = performance.now();
+    work.push(tSync - t0 + (tEnd - Math.max(frameStart, tSync)));
+    toPaint.push(tEnd - t0);
+    await sleep(i % 10 === 9 ? 600 : 120);
+  }
+  const diffs = quickDiffTimes.slice(before);
+  const first = quickDiffStats.first.slice(firstBefore);
+  const dropped = quickDiffStats.dropped - droppedBefore;
+  await closeTab(id);
+  return { work, toPaint, diffs, first, dropped };
+}
+
+/**
+ * Metric 45compare (§14): Compare with server's dialog on a 5,000-line bound procedure with one line changed, from the
+ * dialog's opening to the frame after it shows the first change ("Change 1 of 1"). The server's read is left out (no
+ * server here; it is a `meta.definition`, as Modify's). `samples` dialogs, each closed before the next.
+ */
+async function compareOpen(samples = 20, lines = 5_000) {
+  const { id, text } = benchBoundTab(lines, "bench-compare.sql");
+  const model = getModel(id)!;
+  const mid = Math.floor(lines / 2);
+  model.pushEditOperations([], [{ range: { startLineNumber: mid, startColumn: 1, endLineNumber: mid, endColumn: 1 }, text: "-- changed " }], () => null);
+  await sleep(500);
+  const bound = useTabs.getState().tabs[id].boundObject!;
+  const times: number[] = [];
+  for (let i = 0; i < samples; i++) {
+    const t0 = performance.now();
+    let resolve: (ok: boolean) => void = () => {};
+    const closed = ask<boolean>((r) => {
+      resolve = r;
+      return { kind: "diff", title: "Compare (bench)", left: text, right: model.getValue(), leftTitle: "SERVER", rightTitle: "THIS TAB", language: model.getLanguageId(), resolve: r, rightTabId: id, bound };
+    });
+    const status = () => document.querySelector("[data-q-modal-box] [role=status]")?.textContent ?? "";
+    const limit = t0 + 10_000;
+    while (!/^Change 1 of/.test(status()) && performance.now() < limit) await raf();
+    await raf();
+    times.push(/^Change 1 of/.test(status()) ? performance.now() - t0 : NaN);
+    resolve(false);
+    await closed;
+    await sleep(300);
+  }
+  await closeTab(id);
+  return times;
 }
 
 async function tier1(samples = 300, lines = 12_000, dialect: "tsql" | "oracle" = "tsql") {
@@ -735,6 +819,29 @@ async function setupOracle(m: { host: string; port: number; user: string; passwo
   return { profileId: p.id, objects: useSnapshots.getState().get(p.id, m.service)?.index?.objects.length ?? 0 };
 }
 
+/**
+ * UI smoke (Compare with server): Explorer → Modify on an object of the active tab's connection, through the same action
+ * the tree's menu runs (the definition is read from the server); the new tab's id, and the one that was active before.
+ */
+async function modify(schema: string, name: string, kind: ObjectRef["kind"]) {
+  const before = useTabs.getState().activeId;
+  const t = before ? useTabs.getState().tabs[before] : undefined;
+  if (!t?.profileId || !t.database) return null;
+  await openDefinition(t.profileId, t.database, { schema, name, kind }, true);
+  const now = useTabs.getState().activeId;
+  return now && now !== before ? { tabId: now, before } : null;
+}
+
+/** UI smoke: makes a tab the active one again (after a step that opened another). */
+function activate(tabId: string) {
+  activateTab(tabId);
+}
+
+/** UI smoke: the App Theme mode the smoke's screenshots are taken in. */
+function themeMode(mode: "dark" | "light") {
+  useSettings.getState().set({ theme: mode });
+}
+
 /** UI smoke (D4 S06): replaces the active tab's text in one edit (typing it would meet auto-close and auto-indent). */
 function setEditorText(text: string): boolean {
   const id = useTabs.getState().activeId;
@@ -1102,11 +1209,16 @@ export function installBench() {
     disconnect,
     useProd,
     setEditorText,
+    modify,
+    activate,
+    themeMode,
     editorText,
     editorPosition,
     startConcurrent,
     rpc,
     typing,
+    typingQuickDiff,
+    compareOpen,
     tier1,
     tabSwitch,
     tabSwitch30,

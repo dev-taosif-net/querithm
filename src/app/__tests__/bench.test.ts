@@ -6,6 +6,7 @@ vi.mock("../../ipc/frames", () => ({ streamExecution: vi.fn() }));
 vi.mock("../../editor/completion", () => ({ complete: vi.fn() }));
 vi.mock("../../editor/editors", () => ({ editorForTab: vi.fn(), getModel: vi.fn() }));
 vi.mock("../../editor/providers", () => ({ completionStats: { n: 3 } }));
+vi.mock("../../editor/quickDiff", () => ({ quickDiffTimes: [], quickDiffStats: { first: [], dropped: 0 }, setBaseline: vi.fn() }));
 vi.mock("../actions", () => ({ activateTab: vi.fn(), changeConnection: vi.fn(), newQueryTab: vi.fn(), closeTab: vi.fn(async () => true), runQuery: vi.fn(), benchMarks: { on: false, dbSwitch: [12], firstBatch: [34] } }));
 
 import { bigProcedure, installBench } from "../bench";

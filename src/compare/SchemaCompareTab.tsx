@@ -13,6 +13,7 @@ import { newQueryTab } from "../app/actions";
 import { BusyButtonContent, LoadingStatus, useShowAfter } from "../app/LoadingStatus";
 import { useBusyKey } from "../app/busy";
 import { initMonaco, monaco } from "../editor/monaco";
+import { openDiffEditor } from "../editor/diffEditors";
 import { languageFor } from "../editor/editors";
 import { knownEngine } from "../engines";
 import {
@@ -263,19 +264,26 @@ function ObjectDiff({ compareId, item, language }: { compareId: string; item: Co
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     initMonaco();
-    const ed = monaco.editor.createDiffEditor(host.current!, {
-      readOnly: true, automaticLayout: true, ignoreTrimWhitespace: false, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(),
-      originalEditable: false, scrollBeyondLastLine: false,
-      // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
-      renderLineHighlight: "none",
-    });
     // One pair of models for the editor's life: swapping models under a running diff makes Monaco reject it ("Canceled").
     const original = monaco.editor.createModel("", language);
     const modified = monaco.editor.createModel("", language);
-    ed.setModel({ original, modified });
-    editor.current = ed;
+    let diff: ReturnType<typeof openDiffEditor>;
+    try {
+      diff = openDiffEditor(host.current!, {
+        readOnly: true, automaticLayout: true, ignoreTrimWhitespace: false, renderSideBySide: true, minimap: { enabled: false }, ...fontOptions(),
+        originalEditable: false, scrollBeyondLastLine: false,
+        // A read-only viewer: no current-line fill under the diff tints (their contrast is checked on --q-bg).
+        renderLineHighlight: "none",
+      }, original, modified);
+    } catch (e) {
+      original.dispose();
+      modified.dispose();
+      throw e;
+    }
+    editor.current = diff.editor;
     return () => {
-      ed.dispose();
+      editor.current = null;
+      diff.dispose();
       original.dispose();
       modified.dispose();
     };

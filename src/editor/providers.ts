@@ -26,6 +26,7 @@ import { installSemanticTokens } from "./semanticTokens";
 import { installNameChecks } from "./nameChecks";
 import { monaco } from "./monaco";
 import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
+import { editorShowing } from "./editorShowing";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { onColumnsFound } from "../store/columnSearch";
@@ -213,8 +214,9 @@ export function cancelTier2(modelKey?: string) {
   }
 }
 
+/** The editor showing the model where the user types (the compare's right side over the main editor while it has focus). */
 function findEditor(model: monaco.editor.ITextModel) {
-  return monaco.editor.getEditors().find((e) => e.getModel() === model);
+  return editorShowing(model);
 }
 
 /**

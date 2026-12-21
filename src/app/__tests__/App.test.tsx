@@ -31,6 +31,7 @@ vi.mock("../../ipc/client", () => ({ rpc: (...a: any[]) => h.rpc(...a), shell: {
 vi.mock("../../ipc/transport", () => ({ get isTauri() { return h.tauri; } }));
 vi.mock("../../editor/monaco", () => ({ initMonaco: () => h.calls.push("initMonaco"), applyMonacoTheme: () => h.applyTheme() }));
 vi.mock("../../editor/providers", () => ({ installProviders: () => h.calls.push("providers") }));
+vi.mock("../../editor/quickDiff", () => ({ installQuickDiff: () => {} }));
 vi.mock("../../editor/editors", () => ({ refreshEditorOptions: () => h.refresh() }));
 vi.mock("../fontEffects", async (orig) => ({ ...(await orig<typeof import("../fontEffects")>()), applyFonts: () => h.applyFonts() }));
 vi.mock("../../store/snapshots", () => ({ installSnapshotListeners: () => h.calls.push("snapshots") }));

@@ -28,6 +28,14 @@ export function sameBinding(a: BoundObject | undefined, b: BoundObject | undefin
     && (a.objectId ?? null) === (b.objectId ?? null) && a.definitionHash === b.definitionHash;
 }
 
+/**
+ * Two bindings name the same object with the same definition, whatever id each holds: the server's text read for one is
+ * the other's too (an Apply that is still checking can look the object up by name and keep the id it found).
+ */
+export function sameDefinition(a: BoundObject | undefined, b: BoundObject | undefined): boolean {
+  return !!a && !!b && sameBinding({ ...a, objectId: null }, { ...b, objectId: null });
+}
+
 /** How a result set is shown (Phase C1): the grid or a chart, and the chart's spec (kept while the grid shows). */
 export interface ResultChart {
   view: "grid" | "chart";
