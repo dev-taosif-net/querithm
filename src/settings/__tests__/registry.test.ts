@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../../ipc/client", () => ({ rpc: vi.fn(async () => undefined) }));
 
 import { defaultSettings, type Settings } from "../../store/settings";
+import { platformOf } from "../../app/platform";
 import { ENGINE_LIST, ENGINES } from "../../engines";
 import { defaultsOf, defOf, isModified, notRows, pages, searchElsewhere, searchPages, searchSettings, settingDefs } from "../registry";
 
@@ -37,16 +38,20 @@ describe("settings registry", () => {
     for (const q of ["selection bar", "run selection", "don't show again"]) expect(searchSettings(q).map((x) => x.id), q).toContain("selectionActions");
   });
 
-  // Two-row top bar plan S3 (§3.2): Querithm (two rows) / System, System by default until S4, applied at the next start.
-  it("Title bar offers Querithm (two rows) and System, System by default, and says why it does nothing in the browser", () => {
+  // Two-row top bar plan S3/S4 (§3.2): Querithm (two rows) / System, two rows by default on Windows and macOS (System on
+  // Linux, which keeps its frame), applied at the next start.
+  it("Title bar offers Querithm (two rows) and System, two rows by default except on Linux, and says why it does nothing in the browser", () => {
     const d = defOf("titleBar");
     expect(d.page).toBe("appearance");
     expect(d.control).toEqual({ kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] });
-    expect(defaultSettings.titleBar).toBe("system");
+    expect(defaultSettings.titleBar).toBe(platformOf() === "linux" ? "system" : "app");
     expect(d.description).toMatch(/next start/);
+    expect(d.description).toMatch(/window buttons/);
     // The tests run outside the desktop app, as the browser dev mode does.
     expect(d.disabledWhy?.(s())).toMatch(/desktop app/);
-    for (const q of ["title bar", "two rows", "window frame"]) expect(searchSettings(q).map((x) => x.id), q).toContain("titleBar");
+    // Unavailable here, so no "Restart" note whatever the value.
+    expect(d.note?.({ ...s(), titleBar: "system" })).toBeNull();
+    for (const q of ["title bar", "two rows", "window frame", "maximize", "snap"]) expect(searchSettings(q).map((x) => x.id), q).toContain("titleBar");
   });
 
   it("rows have unique ids, known pages and their defaults inside their own range and choices", () => {

@@ -124,42 +124,45 @@ pub fn apply<R: Runtime>(window: &WebviewWindow<R>, config_dir: Option<&Path>) {
     }
 }
 
-/// Writes the kept line one call at a time, and the newest call to reach the shell wins. The webview sends one line at
+/// Writes a kept line one call at a time, and the newest call to reach the shell wins. The webview sends one line at
 /// a time but gives up on a call after 2 s (SHELL_KEEP_LIMIT_MS, src/app/theme.ts) and sends the next; the call it gave
 /// up on may still be writing. The lock alone does not order the waiting calls, so each takes a ticket when it arrives
-/// and a call older than the line already written writes nothing.
-struct Keeper {
+/// and a call older than the line already written writes nothing. One keeper per file (this one, chrome.rs).
+pub struct Keeper {
+    file: &'static str,
+    tmp: &'static str,
     next: AtomicU64,
     /// The ticket of the line in the file (0: none written in this run).
     written: Mutex<u64>,
 }
 
 impl Keeper {
-    const fn new() -> Self {
-        Self { next: AtomicU64::new(0), written: Mutex::new(0) }
+    /// Keeps `file`, written as `tmp` first and renamed over it so a crash never leaves half a line.
+    pub const fn new(file: &'static str, tmp: &'static str) -> Self {
+        Self { file, tmp, next: AtomicU64::new(0), written: Mutex::new(0) }
     }
 
     /// This call's place in line: taken first, before anything that may wait.
-    fn ticket(&self) -> u64 {
+    pub fn ticket(&self) -> u64 {
         self.next.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Writes `kept` into `dir` (a temporary file renamed over `FILE`); `false` when a newer call already wrote.
-    fn keep(&self, ticket: u64, dir: &Path, kept: &Kept) -> std::io::Result<bool> {
+    /// Writes `line` into `dir` (a temporary file renamed over the kept one); `false` when a newer call already wrote.
+    pub fn keep(&self, ticket: u64, dir: &Path, line: &str) -> std::io::Result<bool> {
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         if *written > ticket {
             return Ok(false);
         }
         std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(TMP_FILE);
-        std::fs::write(&tmp, serialize(kept))?;
-        std::fs::rename(&tmp, dir.join(FILE))?;
+        let tmp = dir.join(self.tmp);
+        std::fs::write(&tmp, line)?;
+        std::fs::rename(&tmp, dir.join(self.file))?;
         *written = ticket;
         Ok(true)
     }
 }
 
-static KEEPER: Keeper = Keeper::new();
+static KEEPER: Keeper = Keeper::new(FILE, TMP_FILE);
 
 /// The webview loaded the Theme setting (or the user changed it): kept for the next start.
 #[tauri::command]
@@ -167,7 +170,7 @@ pub async fn app_theme_keep(app: AppHandle, theme: String) -> Result<(), String>
     let ticket = KEEPER.ticket();
     let kept = parse(&theme).ok_or_else(|| "unknown theme".to_string())?;
     let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    KEEPER.keep(ticket, &dir, &kept).map(|_| ()).map_err(|e| e.to_string())
+    KEEPER.keep(ticket, &dir, &serialize(&kept)).map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -276,20 +279,20 @@ mod tests {
         // A directory of its own: the test above uses the process id alone and the tests run side by side.
         let dir = std::env::temp_dir().join(format!("querithm-theme-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let keeper = Keeper::new();
+        let keeper = Keeper::new(FILE, TMP_FILE);
         let older = keeper.ticket();
         let newer = keeper.ticket();
         assert!(older < newer);
         let light = Kept { mode: Mode::Light, dark: DARK_PICK, light: LIGHT_PICK };
         let dark = Kept { mode: Mode::Dark, dark: DARK_BG, light: LIGHT_BG };
         // The newer call writes first (the older one was slow); the older one, finishing late, writes nothing.
-        assert!(keeper.keep(newer, &dir, &light).unwrap());
-        assert!(!keeper.keep(older, &dir, &dark).unwrap());
+        assert!(keeper.keep(newer, &dir, &serialize(&light)).unwrap());
+        assert!(!keeper.keep(older, &dir, &serialize(&dark)).unwrap());
         assert_eq!(read(&dir.join(FILE)), Some(light));
         assert!(!dir.join(TMP_FILE).exists());
         // A later call replaces the line whole.
         let latest = keeper.ticket();
-        assert!(keeper.keep(latest, &dir, &dark).unwrap());
+        assert!(keeper.keep(latest, &dir, &serialize(&dark)).unwrap());
         assert_eq!(read(&dir.join(FILE)), Some(dark));
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), "dark #0f1117 #ffffff");
         let _ = std::fs::remove_dir_all(&dir);

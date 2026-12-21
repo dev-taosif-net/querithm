@@ -15,6 +15,7 @@ vi.mock("../../ipc/client", () => ({ rpc, onNotify, shell: {}, RpcError: class e
 
 import { useDiag, installDiagListeners, MAX_ORPHAN_IDS, ORPHAN_TTL_MS, orphanIds } from "../diag";
 import { useSettings, useSettingsStatus, defaultSettings, flushSettings, parseProdGuardSetting, retrySettingsSave, schemaGroupKey, settingLimits, SETTINGS_RPC_LIMIT_MS, TAB_LAYOUTS, isSingleLineLayout } from "../settings";
+import { platformOf } from "../../app/platform";
 import { fakeSettingsDb, patchesOf } from "./fakeSettingsDb";
 import { useToolTabs, isToolId, newToolId } from "../toolTabs";
 import { useUsages } from "../usages";
@@ -360,11 +361,12 @@ describe("settings store", () => {
     useSettings.getState().set({ resultLayout: "tabs" });
   });
 
-  it("the title bar (two-row top bar S3): System by default; only Querithm (two rows) or System is kept", async () => {
-    expect(defaultSettings.titleBar).toBe("system");
+  it("the title bar (two-row top bar S4): two rows by default except on Linux; only Querithm (two rows) or System is kept", async () => {
+    const byDefault = platformOf() === "linux" ? "system" : "app";
+    expect(defaultSettings.titleBar).toBe(byDefault);
     rpc.mockResolvedValueOnce([{ key: "ui.settings", valueJson: JSON.stringify({ titleBar: "frameless" }) }]);
     await useSettings.getState().load();
-    expect(useSettings.getState().titleBar).toBe("system");
+    expect(useSettings.getState().titleBar).toBe(byDefault);
     rpc.mockResolvedValueOnce([{ key: "ui.settings", valueJson: JSON.stringify({ titleBar: "app" }) }]);
     await useSettings.getState().load();
     expect(useSettings.getState().titleBar).toBe("app");

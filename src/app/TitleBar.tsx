@@ -2,7 +2,8 @@
 // by the app. The logo on the left; Back / Forward at the right end of the left column, just left of the search; the
 // search centred on the window (a `1fr auto 1fr` grid); History, Settings and Update on the right. Its empty space is the
 // window's drag area (Tauri's data-tauri-drag-region on the bar and its spacers, never on a button; at least 30 px each
-// side of the search). The window buttons join it in S4, when the window loses its system frame.
+// side of the search); a double-click there maximizes or restores. The window has no system title bar (S4, chrome.rs):
+// on Windows the window buttons close the row (WindowControls.tsx); on macOS the traffic lights sit over its left 78 px.
 //
 // Shown only with the two-row layout (windowChrome() custom or mac); with `none` (the Title bar setting System, Linux,
 // the browser) its items sit at the right end of the one top bar instead.
@@ -11,6 +12,7 @@ import { Logo } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
 import { HistoryButton, NavButtons, SearchButton, SettingsButton, useRovingToolbar } from "./appControls";
 import { TopBar } from "./TopBar";
+import { WindowControls } from "./WindowControls";
 import type { WindowChrome } from "./windowChrome";
 
 /** Tauri moves the window from a press on an element carrying this attribute (that element itself, not its children). */
@@ -29,7 +31,7 @@ export function TitleBar({ chrome }: { chrome: Exclude<WindowChrome, "none"> }) 
         className="h-full grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center"
         {...nav}
       >
-        <div {...DRAG} className="flex items-center h-full min-w-0 pl-3 max-[1100px]:pl-2">
+        <div {...DRAG} className={`flex items-center h-full min-w-0 ${chrome === "mac" ? "pl-[78px]" : "pl-3 max-[1100px]:pl-2"}`}>
           {/* No pointer events: a press on the logo or the name moves the window too. */}
           <div className="pointer-events-none flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight shrink-0">
             <Logo className="w-[16px] h-[16px]" />
@@ -41,11 +43,13 @@ export function TitleBar({ chrome }: { chrome: Exclude<WindowChrome, "none"> }) 
         <div className="flex items-center justify-center px-1.5">
           <SearchButton place="title" />
         </div>
-        <div {...DRAG} className="flex items-center justify-end h-full min-w-0 gap-1 pr-2">
+        <div {...DRAG} className={`flex items-center justify-end h-full min-w-0 gap-1 ${chrome === "custom" ? "" : "pr-2"}`}>
           <div {...DRAG} data-q-drag="right" className="flex-1 min-w-[30px] h-full" />
           <HistoryButton />
           <SettingsButton />
           <UpdateButton />
+          {chrome === "custom" && <div {...DRAG} className="w-2 h-full shrink-0" />}
+          {chrome === "custom" && <WindowControls />}
         </div>
       </div>
     </div>

@@ -3,6 +3,7 @@ import type { KeywordCase } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { withTimeLimit } from "../ipc/timeLimit";
 import { joinBinding, splitBinding, UNBOUND, usableShortcut } from "../app/shortcuts";
+import { platformOf } from "../app/platform";
 import { toast } from "./ui";
 import { DEFAULT_SYNTAX_CHOICE, SYNTAX_CHOICES, SYNTAX_THEME_IDS, type SyntaxChoice, type SyntaxThemeId } from "../editor/syntaxTheme";
 import { DARK_APP_THEME_IDS, LIGHT_APP_THEME_IDS } from "../theme/appThemes";
@@ -144,8 +145,10 @@ export interface Settings {
   /** Interface scale in percent (L26): the webview's page zoom, so text, the grid and the editor grow together (src/app/uiScale.ts). */
   uiScale: number;
   /**
-   * The Title bar setting (two-row top bar plan S3, §3.2): "app" draws row 1 (search, History, Settings) above the top bar
-   * on Windows and macOS; "system" keeps one row of tools. Read at start only (src/app/windowChrome.ts).
+   * The Title bar setting (two-row top bar plan S3/S4, §3.2): "app" has no system title bar on Windows and macOS, and the
+   * app draws row 1 (search, History, Settings, the window buttons) above the top bar; "system" keeps the system's title
+   * bar and one row of tools. The shell builds the window with it at the next start (src/app/windowChrome.ts,
+   * src-tauri/src/chrome.rs). Linux always keeps the system's: its default is "system".
    */
   titleBar: TitleBarStyle;
   /**
@@ -261,8 +264,8 @@ export const defaultSettings: Settings = {
   resultLayout: "tabs",
   diffLayout: "sideBySide",
   uiScale: 100,
-  // System until S4 makes the window frameless with "Querithm (two rows)" (the plan's §4 S3).
-  titleBar: "system",
+  // The shell's default too (chrome.rs): no file kept starts Windows and macOS with the app's title bar.
+  titleBar: platformOf() === "linux" ? "system" : "app",
   prodConfirmations: "risky",
 };
 

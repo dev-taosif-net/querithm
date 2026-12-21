@@ -125,14 +125,15 @@ export const settingDefs: SettingDef[] = [
     note: (s) => (s.uiScale > 100 ? `At ${s.uiScale} % the layout has the room of the smallest window (960 × 560) only in a window of at least ${Math.round(9.6 * s.uiScale)} × ${Math.round(5.6 * s.uiScale)}.` : null),
   },
   {
-    // Two-row top bar plan S3 (§3.2): the switch exists now; S4 makes "Querithm (two rows)" frameless and the default.
+    // Two-row top bar plan S3/S4 (§3.2): the window is built with it at the next start (windowChrome.ts, chrome.rs).
     id: "titleBar", keys: ["titleBar"], page: "appearance", group: "Window", label: "Title bar",
-    description: "Querithm (two rows): the search, History and Settings get a row of their own at the top, and the toolbar below keeps the query's tools. System: one row of tools. Used from the next start.",
+    description: "Querithm (two rows): Querithm draws the title bar. The search, History, Settings and the window buttons get a row of their own at the top, and the toolbar below keeps the query's tools. System: the system's title bar and one row of tools; pick it if moving, resizing or snapping the window misbehaves. Used from the next start.",
     control: { kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] },
-    keywords: ["title bar", "titlebar", "window", "frame", "decorations", "two rows", "toolbar", "native", "system", "layout"],
+    keywords: ["title bar", "titlebar", "window", "frame", "decorations", "two rows", "toolbar", "native", "system", "layout", "minimize", "maximize", "snap", "window buttons"],
     disabledWhy: () => titleBarUnavailable(),
     // Applied at start only: the window and the layout agree for the whole run.
     note: (s) => {
+      if (titleBarUnavailable()) return null;
       const at = titleBarAtStart();
       return at && s.titleBar !== at ? "Restart Querithm to see this change." : null;
     },

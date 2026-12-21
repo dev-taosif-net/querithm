@@ -34,7 +34,8 @@ export const guarded = (unavailable: boolean, run: (e: MouseEvent) => void) => (
  */
 export function useRovingToolbar(ref: RefObject<HTMLDivElement | null>) {
   const last = useRef<HTMLElement | null>(null);
-  const controls = () => [...(ref.current?.querySelectorAll<HTMLElement>("button") ?? [])];
+  // The window buttons (WindowControls.tsx) sit in row 1 but are not toolbar stops: never in the Tab order, as the system's.
+  const controls = () => [...(ref.current?.querySelectorAll<HTMLElement>("button") ?? [])].filter((b) => !b.closest("[data-q-window-controls]"));
   useEffect(() => {
     const root = ref.current;
     if (!root) return;

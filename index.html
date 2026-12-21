@@ -13,8 +13,9 @@
   <body>
     <div id="root"></div>
     <div id="portal" style="position: fixed; left: 0; top: 0; z-index: 9999"></div>
-    <!-- Shown until the app has started (src/app/splash.ts sets data-stage and the line of text). -->
-    <div id="splash" data-stage="1">
+    <!-- Shown until the app has started (src/app/splash.ts sets data-stage and the line of text). A press anywhere on it
+         moves the window, which may have no system title bar (two-row top bar S4). -->
+    <div id="splash" data-stage="1" data-tauri-drag-region="deep">
       <svg class="splash-mark" viewBox="62 62 368 368" aria-hidden="true">
         <defs>
           <linearGradient id="splash-body" gradientUnits="userSpaceOnUse" x1="70" y1="70" x2="400" y2="400">

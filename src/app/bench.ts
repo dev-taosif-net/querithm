@@ -10,9 +10,10 @@ import { complete } from "../editor/completion";
 import { editorForTab, getModel } from "../editor/editors";
 import { quickDiffStats, quickDiffTimes, setBaseline } from "../editor/quickDiff";
 import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, openDefinition, runQuery, workspaceHooks } from "./actions";
-import type { ObjectRef } from "../ipc/contract";
+import type { ObjectRef, Profile } from "../ipc/contract";
 import { shell } from "../ipc/client";
 import { useProfiles } from "../store/profiles";
+import { useUpdates } from "../store/updates";
 import { useConnections } from "../store/connections";
 import { snapKey, tabSnapshot, useSnapshots } from "../store/snapshots";
 import { completionStats } from "../editor/providers";
@@ -865,6 +866,20 @@ function editorPosition(): { lineNumber: number; column: number } | null {
   return p ? { lineNumber: p.lineNumber, column: p.column } : null;
 }
 
+/**
+ * UI smoke (two-row top bar S4): the active tab shown on a Production connection with a transaction open, and an update
+ * waiting, from the stores alone (nothing connects, nothing runs), for a layout audit of both rows at the narrowest window.
+ */
+function showProdTxUpdate(): boolean {
+  const id = useTabs.getState().activeId;
+  if (!id) return false;
+  const profile = { id: "smoke-prod-layout", name: "Primary Billing", engine: "mssql", environment: "prod", host: "db-prod-01", port: 1433, auth: "sql", username: "app", databaseDefault: "SalesDB" } as unknown as Profile;
+  useProfiles.setState((s) => ({ profiles: [...s.profiles.filter((p) => p.id !== profile.id), profile] }));
+  useTabs.setState((s) => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], profileId: profile.id, database: "SalesDB", txState: "open", txStartedAt: Date.now() } } }));
+  useUpdates.setState({ phase: "available", info: { version: "9.9.9", currentVersion: "0.1.9" } });
+  return true;
+}
+
 /** Connects a profile (secret into the dev keyring) and opens a new tab on it. */
 async function useProd(profileId: string, secret: string) {
   await useProfiles.getState().load();
@@ -1208,6 +1223,7 @@ export function installBench() {
     openMonitor,
     disconnect,
     useProd,
+    showProdTxUpdate,
     setEditorText,
     modify,
     activate,

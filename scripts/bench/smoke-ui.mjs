@@ -227,15 +227,15 @@ try {
   await page.waitForSelector(".monaco-editor", { timeout: 30_000 });
   // Layout audit at every screenshot, in both themes (the second one toggled and restored), plus the minimum window
   // (960×560, tauri.conf.json) for the screens in NARROW. Screens with findings are saved again as layout-<screen>-<theme>-<width>.png, findings marked.
-  const auditLayout = async (name) => {
-    const vp = page.viewport();
-    const start = await page.evaluate(() => document.documentElement.dataset.theme || "dark");
+  const auditLayout = async (name, p = page) => {
+    const vp = p.viewport();
+    const start = await p.evaluate(() => document.documentElement.dataset.theme || "dark");
     for (const theme of [start, start === "light" ? "dark" : "light"]) {
       if (theme !== start) {
-        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+        await p.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
         await sleep(200);
       }
-      const found = findLayoutIssues(await page.evaluate(collectLayout));
+      const found = findLayoutIssues(await p.evaluate(collectLayout));
       for (const i of found) {
         const key = `${i.kind}|${i.control}|${i.other ?? ""}`;
         const entry = layoutIssues.get(key) ?? { ...i, where: [] };
@@ -243,7 +243,7 @@ try {
         layoutIssues.set(key, entry);
       }
       if (found.length) {
-        await page.evaluate((rects) => {
+        await p.evaluate((rects) => {
           for (const r of rects) {
             const d = document.createElement("div");
             d.dataset.layoutMark = "";
@@ -251,11 +251,11 @@ try {
             document.body.append(d);
           }
         }, found.map((i) => i.at));
-        await page.screenshot({ path: path.join(out, `layout-${name}-${theme}-${vp.width}.png`) });
-        await page.evaluate(() => document.querySelectorAll("[data-layout-mark]").forEach((d) => d.remove()));
+        await p.screenshot({ path: path.join(out, `layout-${name}-${theme}-${vp.width}.png`) });
+        await p.evaluate(() => document.querySelectorAll("[data-layout-mark]").forEach((d) => d.remove()));
       }
     }
-    await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, start);
+    await p.evaluate((t) => { document.documentElement.dataset.theme = t; }, start);
     await sleep(200);
   };
   const NARROW = new Set(["00-welcome", "02-connected", "02b-explorer-search", "02c-explorer-200", "02d-explorer-600", "03-results", "01a-update-dialog", "03d-import-file", "03g-schema-compare", "08-prod-first", "10-postgres", "11-ssh-hostkey", "13-monitor-sessions", "18-monitor-banner"]);
@@ -1294,6 +1294,60 @@ try {
       }
       await page.keyboard.press("Escape");
       if (kept != null) await page.evaluate((t) => window.__bench.setEditorText(t), kept);
+    }
+  }
+  // Two-row top bar plan S4: row 1 as the desktop app draws it when the window has no system title bar (`?chrome=win`;
+  // the window buttons are drawn and do nothing in the browser), audited at the narrowest window (960×560) with
+  // Production, an open transaction and an update waiting (the stores only: nothing connects). No connection needed.
+  {
+    console.log("[step] title bar: ?chrome=win at 960 px with Production, a transaction and an update");
+    const fail = (what) => errors.push(`title bar: ${what}`);
+    // A context of its own: its fake Production tab never reaches the main page's saved workspace (localStorage).
+    const winContext = await browser.createBrowserContext();
+    const win = await winContext.newPage();
+    win.on("pageerror", (e) => fail(`pageerror: ${e.message}`));
+    win.on("console", (m) => { if (m.type() === "error") fail(`console: ${m.text()}`); });
+    try {
+      await win.setViewport({ width: 960, height: 560 });
+      await win.goto(`http://127.0.0.1:${uiPort}/?bench&chrome=win`, { waitUntil: "domcontentloaded" });
+      await win.waitForFunction(() => window.__bench?.ready === true, { timeout: 30_000 });
+      await win.waitForSelector(".monaco-editor", { timeout: 30_000 });
+      if (!(await win.evaluate(() => window.__bench.showProdTxUpdate()))) fail("no tab to show on Production");
+      await win.waitForSelector('[data-q-window-controls] button[aria-label="Close"]', { timeout: 5_000 }).catch(() => fail("no window buttons in row 1"));
+      await win.waitForFunction(() => !!document.querySelector('button[aria-label="Update to Querithm 9.9.9"]') && document.body.innerText.includes("PROD"), { timeout: 5_000 }).catch(() => fail("Update or PROD not shown"));
+      await sleep(500);
+      const r = await win.evaluate(() => {
+        const box = (e) => { const b = e?.getBoundingClientRect(); return b ? { l: Math.round(b.left), r: Math.round(b.right), t: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) } : null; };
+        const row1 = document.querySelector('[data-focus-region="titlebar"]');
+        const ctl = [...document.querySelectorAll("[data-q-window-controls] button")];
+        const label = (b) => b.getAttribute("aria-label");
+        return {
+          vw: innerWidth,
+          row1: box(row1),
+          buttons: ctl.map((b) => ({ name: label(b), tab: b.tabIndex, ...box(b) })),
+          update: box(document.querySelector('button[aria-label="Update to Querithm 9.9.9"]')),
+          drags: ["left", "right"].map((s) => box(document.querySelector(`[data-q-drag="${s}"]`))),
+          tx: [...document.querySelectorAll('[role="toolbar"][aria-label="Query"] button')].map(label).filter((n) => /^(Commit|Roll back)/.test(n ?? "")),
+        };
+      });
+      const names = r.buttons.map((b) => b.name);
+      if (names.join() !== "Minimize,Maximize,Close") fail(`window buttons are ${JSON.stringify(names)}`);
+      for (const b of r.buttons) if (b.w !== 46 || b.h !== 32 || b.t !== 0 || b.tab !== -1) fail(`${b.name} is not a 46 × 32 button at the top, out of the Tab order: ${JSON.stringify(b)}`);
+      if (r.buttons.at(-1)?.r !== r.vw) fail(`Close does not reach the window's right edge: ${JSON.stringify(r.buttons.at(-1))} in ${r.vw}`);
+      if (!r.update || !r.buttons[0] || r.update.r > r.buttons[0].l) fail(`Update is not left of the window buttons: ${JSON.stringify(r.update)}`);
+      for (const [i, d] of r.drags.entries()) if (!d || d.w < 30) fail(`${i ? "right" : "left"} drag area under 30 px at 960: ${JSON.stringify(d)}`);
+      if (r.tx.length !== 2) fail(`Commit and Roll back not both in row 2: ${JSON.stringify(r.tx)}`);
+      if (r.row1?.h !== 32) fail(`row 1 is not 32 px: ${JSON.stringify(r.row1)}`);
+      // Inert in the browser: Close leaves the page as it was.
+      await win.click('[data-q-window-controls] button[aria-label="Close"]');
+      await sleep(200);
+      if (!(await win.$('[data-q-window-controls]'))) fail("Close did something in the browser");
+      await win.screenshot({ path: path.join(out, "01w-title-bar-960.png") });
+      await auditLayout("01w-title-bar", win);
+    } catch (e) {
+      fail(`step failed: ${e.message}`);
+    } finally {
+      await winContext.close();
     }
   }
   const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);

@@ -267,6 +267,14 @@ html {
      neighbour (--q-hover) in seven App Themes. */
   --q-tab-edge: color-mix(in srgb, var(--q-line-strong) 85%, var(--q-fg));
   --q-tab-sep: color-mix(in srgb, var(--q-line-strong) 65%, var(--q-line));
+  /* The window buttons of the two-row title bar (WindowControls.tsx, plan S4): a ghost fill of the text colour on hover
+     and pressed, and Close in Windows' own red with a white glyph (5.66:1 and 7.13:1). Derived or fixed, so every App
+     Theme inherits them (contrast.test.ts checks them over --q-panel-2, row 1's surface, in all of them). */
+  --q-caption-hover: color-mix(in srgb, var(--q-fg) 10%, transparent);
+  --q-caption-pressed: color-mix(in srgb, var(--q-fg) 18%, transparent);
+  --q-caption-close-hover: #c42b1c;
+  --q-caption-close-pressed: #a8251a;
+  --q-caption-close-fg: #fff;
 }
 
 html,
@@ -321,6 +329,29 @@ select {
 :where(.q-topbar, .q-titlebar) :focus-visible {
   outline: 2px solid var(--q-focus-ring, var(--q-accent));
   outline-offset: 1px;
+}
+/* The window buttons (WindowControls.tsx): unlayered like the rings above. In a window that is not focused the glyphs
+   take the muted colour, as the system's do (<html data-window-focused>, set without React state). */
+.q-caption-btn {
+  color: var(--q-fg);
+  background: transparent;
+}
+.q-caption-btn:hover {
+  background: var(--q-caption-hover);
+}
+.q-caption-btn:active {
+  background: var(--q-caption-pressed);
+}
+.q-caption-close:hover {
+  background: var(--q-caption-close-hover);
+  color: var(--q-caption-close-fg);
+}
+.q-caption-close:active {
+  background: var(--q-caption-close-pressed);
+  color: var(--q-caption-close-fg);
+}
+html[data-window-focused="false"] .q-caption-btn:not(:hover) {
+  color: var(--q-muted);
 }
 /* The ring sits 2 px off a solid fill: on several themes the ring and the fill are the same hue (State Critic V6). */
 .q-btn-primary:focus-visible,

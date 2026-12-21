@@ -1,8 +1,9 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready; S0 to S3 done on 2026-12-22 (§4), S4 to S6 not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
-will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
-so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
+**Status:** plan ready; S0 to S4 done on 2026-12-22 (§4), S5 and S6 not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
+will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option).
+The §3.2 resize check did not need CI: the shell builds the window without its frame instead of switching it at run
+time, and resize from the edges was checked on Windows 11 (§4 S4). This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
 full windows at 1920×1080 dark and 1440×900 light, every state of the two bars, and the row-limit menu.
 
@@ -65,6 +66,9 @@ The rules behind the design (the build detail for each is in its slice, §4):
      it applies `set_decorations` before the window is shown. About 30 Rust lines.
    - **Verify in CI** that resize borders work when decorations are switched off at runtime before the window is
      shown. If they do not, fall back to two config files plus a restart that picks the file.
+   - **As built (S4):** neither. The shell builds the main window itself, from its `tauri.conf.json` entry, with the kept
+     frame (ARCHITECTURE §16 "Two-row title bar"), so nothing is switched at run time; resize from the edges was checked on
+     Windows 11 with a local build.
 3. **Linux and the "System" style: the native frame stays on Linux by default**, because without it there is no shadow
    and resize edges are unreliable on Wayland.
    - With the native frame, row 1 would only add height. So under "System" the app uses a **one-row layout**: row 1's
@@ -182,6 +186,13 @@ The order puts the user-visible wins that need no frameless window first, so the
 
 ### S4: the frameless window (Windows + macOS), the window buttons, the setting goes live
 
+- **Done 2026-12-22.** [chrome.rs](../../src-tauri/src/chrome.rs) (the `<config>/chrome` file; the window built with its
+  frame and the frame named to the page), [WindowControls.tsx](../../src/app/WindowControls.tsx), the four permissions,
+  the start and error screens, the default `Querithm (two rows)` (System on Linux), and the smoke's `?chrome=win` step at
+  960 px. Beyond the plan, and why: ARCHITECTURE §16 "Two-row title bar" (the window is built with its frame instead of
+  a runtime `set_decorations`; the layout follows the frame the shell built, not the store). Checked on Windows 11 with a
+  local build; what was not: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S3 and S4".
+
 - **Rust / config:**
   - The `<config>/chrome` file and `set_decorations` before show (§3.2), or the platform config files.
   - macOS: `titleBarStyle: "Overlay"`, `hiddenTitle`, `trafficLightPosition`, and a 78 px inset in row 1.
@@ -247,7 +258,11 @@ The order puts the user-visible wins that need no frameless window first, so the
 | A dialog is open | The window buttons stay clickable (`z-50`); dragging under a backdrop is not possible | OPEN-ITEMS entry |
 | Restored maximized or full-screen state | Restored as today; full screen hides the window buttons and drag areas | Manual matrix |
 
-## 6. Manual check matrix (CI-built installer; no local Rust toolchain)
+## 6. Manual check matrix (a local build or a CI-built installer)
+
+A local Rust toolchain exists since 2026-12-22, so Windows 11 rows can be checked with a local build; Windows 10 and macOS
+still need their machines. What S4 checked and what is left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar
+S3 and S4".
 
 | Check | Win 11 | Win 10 | macOS |
 |---|---|---|---|
@@ -268,8 +283,9 @@ The order puts the user-visible wins that need no frameless window first, so the
 - `QUERITHM_IT=1 dotnet test sidecar` if the Docker fixture is up. S0 and S5 touch per-engine behaviour; otherwise
   name it as skipped.
 - `/review-fix`.
-- Rust is checked in CI only: `cargo check --locked` on Windows, macOS and Linux for S4. No new crate, so `cargo audit`
-  is unchanged.
+- Rust: `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` (no new warning) and `cargo test
+  --locked` locally (a toolchain exists since 2026-12-22), and `cargo check --locked` again in CI on Windows, macOS and
+  Linux. No new crate, so `cargo audit` is unchanged.
 
 ## 8. Open items this plan adds or keeps (`docs/OPEN-ITEMS.md`)
 
@@ -361,8 +377,8 @@ The owner then refined the design over several rounds; §10 lists every decision
    (status bar repetition, tool-tab connection, 150 % scale) belong to this work.
 3. Start with **S0**: reproduce the comments-only F5 bug on SQLite in the app; write the per-engine regression tests
    (they must fail first); then fix it with lexer tokens. It is independent of the bars and ships alone.
-4. Then S1 and S2 (no window changes), then S3, then S4. The §3 questions are answered (§10 rows 10–13); before S4
-   ships, run the CI check in §3.2 (resize borders after a runtime `set_decorations`).
+4. Then S1 and S2 (no window changes), then S3, then S4 (all done 2026-12-22). The §3 questions are answered (§10 rows
+   10–13); the §3.2 check is settled (§3.2 "As built").
 5. Each slice: tests beside the code, the §7 gate, `/review-fix`, and remove or update its OPEN-ITEMS entries in the
    same change.
 

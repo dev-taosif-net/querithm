@@ -148,7 +148,8 @@ describe("index.html", () => {
   });
 
   it("ships the start screen itself, at the first step, with a status line", () => {
-    expect(index).toContain('<div id="splash" data-stage="1">');
+    // A press anywhere on it moves the window, which may have no system title bar (two-row top bar S4).
+    expect(index).toContain('<div id="splash" data-stage="1" data-tauri-drag-region="deep">');
     expect(index).toContain('id="splash-text"');
     expect(index).toContain('id="splash-elapsed"');
     expect(index.indexOf('id="splash"')).toBeLessThan(index.indexOf("/src/main.tsx"));
@@ -228,9 +229,9 @@ describe("the shell's start colour", () => {
     // Parsed before anything touches the disk; what is written is made from the parsed values, never the argument.
     expect(command.indexOf("parse(&theme)")).toBeGreaterThan(-1);
     expect(command).not.toContain("std::fs::");
-    expect(command.indexOf("parse(&theme)")).toBeLessThan(command.indexOf("KEEPER.keep(ticket, &dir, &kept)"));
-    expect(keep).toContain("std::fs::write(&tmp, serialize(kept))");
-    expect(keep).toContain("std::fs::rename(&tmp, dir.join(FILE))");
+    expect(command.indexOf("parse(&theme)")).toBeLessThan(command.indexOf("KEEPER.keep(ticket, &dir, &serialize(&kept))"));
+    expect(keep).toContain("std::fs::write(&tmp, line)");
+    expect(keep).toContain("std::fs::rename(&tmp, dir.join(self.file))");
     for (const body of [command, keep]) expect(body).not.toMatch(/write\([^)]*theme\b(?!\.)/);
   });
 

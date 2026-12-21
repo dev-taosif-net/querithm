@@ -105,6 +105,9 @@ export const shell = {
   /** §16 start screen: the shell keeps the theme for the colour of the window at the next start: `shellThemeText`
    *  (src/app/theme.ts), "<dark|light|system> #rrggbb #rrggbb", parsed strictly by the shell. */
   themeKeep: (theme: string) => transport().invoke<void>("app_theme_keep", { theme }),
+  /** Two-row top bar S4: the shell builds the next start's window with this Title bar setting, "app" or "system"
+   *  (src-tauri/src/chrome.rs, parsed strictly there). */
+  chromeKeep: (style: string) => transport().invoke<void>("app_chrome_keep", { style }),
 };
 
 /** A newer signed release found by the shell's updater (§13 rule 10). */

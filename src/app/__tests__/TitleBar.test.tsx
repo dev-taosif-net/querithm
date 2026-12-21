@@ -2,7 +2,7 @@
 // Row 1 of the two-row top bar (plan S3): its items and order, its drag areas (never on a button), and the one-row layout
 // under `none`, where row 1's items stay at the right end of the one top bar.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import "./domPolyfills";
 
 const h = vi.hoisted(() => ({
@@ -38,14 +38,36 @@ afterEach(cleanup);
 const names = (root: HTMLElement) => within(root).getAllByRole("button").map((b) => b.getAttribute("aria-label"));
 
 describe("TitleBar", () => {
-  it("is the Application toolbar: logo, Back / Forward, the search, History, Settings", () => {
+  it("is the Application toolbar: logo, Back / Forward, the search, History, Settings, then the window buttons", () => {
     render(<TitleBar chrome="custom" />);
     const bar = screen.getByRole("toolbar", { name: "Application" });
-    expect(names(bar)).toEqual(["Go back", "Go forward", "Go to table, proc, or command", "Query history", "Settings"]);
+    expect(names(bar)).toEqual(["Go back", "Go forward", "Go to table, proc, or command", "Query history", "Settings", "Minimize", "Maximize", "Close"]);
     expect(bar.closest("[data-focus-region]")?.getAttribute("data-focus-region")).toBe("titlebar");
     expect(bar.textContent).toContain("Querithm");
-    // One Tab stop (the roving toolbar).
+    // One Tab stop (the roving toolbar); the window buttons are never one, as the system's are not.
     expect(within(bar).getAllByRole("button").filter((b) => b.tabIndex === 0)).toHaveLength(1);
+    for (const name of ["Minimize", "Maximize", "Close"]) expect(screen.getByRole("button", { name }).tabIndex).toBe(-1);
+    // They close the row: the last thing on the right.
+    expect(bar.lastElementChild!.lastElementChild!.hasAttribute("data-q-window-controls")).toBe(true);
+  });
+
+  it("the arrow keys move between the toolbar's controls and skip the window buttons", () => {
+    render(<TitleBar chrome="custom" />);
+    const settings = screen.getByRole("button", { name: "Settings" });
+    settings.focus();
+    fireEvent.keyDown(settings, { key: "ArrowRight" });
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Go back");
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Settings");
+  });
+
+  it("macOS: no window buttons (the traffic lights are the system's) and a 78 px inset on the left for them", () => {
+    const { container } = render(<TitleBar chrome="mac" />);
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(container.querySelector("[data-q-window-controls]")).toBeNull();
+    const left = screen.getByRole("toolbar", { name: "Application" }).firstElementChild as HTMLElement;
+    expect(left.className).toContain("pl-[78px]");
+    expect(left.hasAttribute("data-tauri-drag-region")).toBe(true);
   });
 
   it("centres the search on the window: a 1fr auto 1fr grid, Back / Forward at the right end of the left column", () => {
@@ -56,7 +78,7 @@ describe("TitleBar", () => {
     expect(names(left)).toEqual(["Go back", "Go forward"]);
     expect(left.lastElementChild).toContainElement(screen.getByRole("button", { name: "Go back" }));
     expect(names(middle)).toEqual(["Go to table, proc, or command"]);
-    expect(names(right)).toEqual(["Query history", "Settings"]);
+    expect(names(right)).toEqual(["Query history", "Settings", "Minimize", "Maximize", "Close"]);
   });
 
   it("the search narrows 480 → 400 → 300 px, then icon + key", () => {
