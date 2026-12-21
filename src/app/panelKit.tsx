@@ -202,14 +202,28 @@ export interface ChipModel {
 }
 
 /**
+ * The list of every chip, as the "≡ N" button and the narrow fold open it: `n · text`, the chip's detail, "Error" on an
+ * error chip whose text does not say so and "compared" on the compared one, a check on the selected one. A pick only
+ * selects (a menu pick has no Ctrl state: Compare stays on the chip, its menu and the palette).
+ */
+export function ledgerListItems(chips: readonly ChipModel[], selected: string | undefined, compared: string | undefined, pick: (key: string, index: number) => void): MenuEntry[] {
+  return chips.map((c, i) => {
+    const detail = [c.meta, c.error && !/^error\b/i.test(c.text) ? "Error" : undefined, c.key === compared ? "compared" : undefined].filter(Boolean).join(" · ");
+    return { label: `${c.n} · ${c.text}`, detail: detail || undefined, title: c.title, checked: c.key === selected, run: () => pick(c.key, i) };
+  });
+}
+
+/**
  * The statement ledger (§12 bottom panel): a tablist of chips, one Tab stop, ←/→/Home/End move and select. Ctrl+click
  * (or the chip's menu: Shift+F10, the context-menu key or a right-click) offers the chip's extra actions such as
  * Compare. The chips scroll sideways in a strip (no scrollbar; the wheel scrolls it, edge fades show a cut chip) that
- * always keeps the selected chip in view, however it was selected (ledgerStrip.ts). Below 760 px it folds into one
- * chip that opens the list, with the first error chip pinned beside it so an error never leaves the screen. While
- * `locked` (staged edits) the chips say why and do nothing.
+ * always keeps the selected chip in view, however it was selected (ledgerStrip.ts). After the strip, outside the
+ * tablist: "≡ N", which counts the chips out of view and lists every chip (then `listFooter`), and, while error chips
+ * are out of view, a red pin that shows the first of them, so an error never leaves the screen. Below 760 px it folds
+ * into one chip that opens the same list, with the first error chip pinned beside it. While `locked` (staged edits) the
+ * chips say why and do nothing. Callers key it by run (`key={executionId}`): a new run gets a new strip, at its start.
  */
-export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked }: {
+export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked, listFooter }: {
   label: string;
   chips: ChipModel[];
   selected?: string;
@@ -218,6 +232,8 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   onSelect: (key: string, e: { ctrl: boolean }) => void;
   menuFor?: (key: string) => MenuEntry[];
   locked?: string;
+  /** Entries after every chip in the list, past a separator (Results: "Show all, stacked"). */
+  listFooter?: MenuEntry[];
 }) {
   const width = usePanelWidth();
   const [menu, setMenu] = useState<{ key: string; at?: { x: number; y: number } } | null>(null);
@@ -235,18 +251,29 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     if (c.error) errors.push(i);
     if (c.key === compared) comparedIndex = i;
   });
-  const { reveal } = useLedgerStrip({
+  const { fit, reveal } = useLedgerStrip({
     on: !!chips.length && !locked && width !== "narrow",
     scroller, frame, tablist,
     count: chips.length,
-    firstKey: chips[0]?.key,
     selectedKey: chips[curIndex]?.key,
     selectedIndex: curIndex,
     errors,
     compared: comparedIndex,
   });
+  // A list left open while it cannot be drawn (a new run empties the ledger, edits lock it) must not pop up again later.
+  if (listOpen && (locked || chips.length < (width === "narrow" ? 1 : 2))) setListOpen(false);
   if (!chips.length) return null;
   const cur = chips[curIndex];
+  /** Select and reveal from the list or the pin; focus goes to the chip (the menu item or the pin is about to go). */
+  const pick = (key: string, i: number) => {
+    reveal(i);
+    refs.current[key]?.focus({ preventScroll: true });
+    onSelect(key, { ctrl: false });
+  };
+  const list = () => {
+    const items = ledgerListItems(chips, cur.key, compared, pick);
+    return listFooter?.length ? [...items, "sep" as const, ...listFooter] : items;
+  };
 
   if (locked) {
     return (
@@ -284,7 +311,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           <DropMenu
             anchor={listBtn}
             label={label}
-            items={chips.map((c) => ({ label: `${c.n} · ${c.text}`, detail: c.meta, checked: c.key === cur.key, run: () => onSelect(c.key, { ctrl: false }) }))}
+            items={list()}
             onClose={() => setListOpen(false)}
           />
         )}
@@ -311,7 +338,14 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   const click = (e: MouseEvent, key: string) => onSelect(key, { ctrl: e.ctrlKey || e.metaKey });
 
   // The strip (S1): the chips scroll sideways inside `q-ledger-scroller` (no scrollbar; the wheel scrolls it), the frame
-  // draws the edge fades, and the selected chip is kept in view (ledgerStrip.ts).
+  // draws the edge fades, and the selected chip is kept in view (ledgerStrip.ts). Then the list and the error pin (S2).
+  const listName = label.toLowerCase();
+  const listLabel = fit.hidden
+    ? `${fit.hidden} of ${chips.length} ${listName} out of view${fit.comparedHidden ? ", the compared one among them" : ""}`
+    : `All ${listName}`;
+  // From the last measure: until the next one (a frame at most) the chips may have changed under it.
+  const pinned = fit.hiddenErrors > 0 && fit.firstHiddenError != null && chips[fit.firstHiddenError]?.error ? chips[fit.firstHiddenError] : undefined;
+  const pinLabel = pinned && `${fit.hiddenErrors} ${fit.hiddenErrors === 1 ? "error" : "errors"} out of view: show ${pinned.aria}`;
   return (
     <div className="flex items-center gap-1 min-w-0" data-q-ledger>
       <div ref={frame} className="q-ledger-frame">
@@ -353,6 +387,37 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           </div>
         </div>
       </div>
+      {chips.length > 1 && (
+        <button
+          ref={listBtn}
+          type="button"
+          className="flex items-center justify-center gap-1 h-[22px] min-w-[44px] px-1.5 rounded border border-line text-[11px] text-muted hover:bg-hover hover:text-fg tabular-nums shrink-0 data-[hidden]:text-fg"
+          data-q-ledger-list
+          data-hidden={fit.hidden ? "" : undefined}
+          aria-haspopup="menu"
+          aria-expanded={listOpen}
+          aria-label={listLabel}
+          title={listLabel}
+          onClick={() => setListOpen((o) => !o)}
+        >
+          <Icon name="list" size={12} strokeWidth={2.2} />
+          {fit.hidden > 0 && <span>{fit.hidden}</span>}
+        </button>
+      )}
+      {pinned && (
+        <button
+          type="button"
+          className="flex items-center gap-1 h-[22px] px-1.5 rounded border border-err/60 text-err text-[12px] tabular-nums shrink-0 hover:bg-err/(--q-err-row-alpha)"
+          data-q-ledger-err
+          aria-label={pinLabel}
+          title={pinned.title ? `${pinLabel}\n\n${pinned.title}` : pinLabel}
+          onClick={() => pick(pinned.key, fit.firstHiddenError!)}
+        >
+          <Icon name="errorCircle" size={12} strokeWidth={2} />
+          {fit.hiddenErrors}
+        </button>
+      )}
+      {listOpen && chips.length > 1 && <DropMenu anchor={listBtn} label={label} items={list()} onClose={() => setListOpen(false)} />}
       {menu && menuFor && (
         <DropMenu
           anchor={{ current: refs.current[menu.key] ?? null }}

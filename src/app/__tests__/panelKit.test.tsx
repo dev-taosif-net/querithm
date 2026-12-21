@@ -2,9 +2,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import "./domPolyfills";
-import { Chips, PanelRow, PanelWidthContext, Seg, useWidthBucket, widthBucket, type ChipModel, type PanelWidth } from "../panelKit";
-import { useRef, useState } from "react";
+import { Chips, ledgerListItems, PanelRow, PanelWidthContext, Seg, useWidthBucket, widthBucket, type ChipModel, type PanelWidth } from "../panelKit";
+import { Profiler, useRef, useState } from "react";
 import { stubLedgerLayout } from "./ledgerLayout";
+import { revealLeft } from "../ledgerStrip";
 
 afterEach(cleanup);
 
@@ -203,28 +204,45 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
     expect(lay.scroller().scrollLeft).toBe(400);
   });
 
-  it("a new run (fewer chips, or another first chip) puts the strip back at its start, then shows the selected chip", () => {
-    const wrap = (items: ChipModel[], sel: string) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={items} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
-    const { rerender } = render(wrap(many(10), "s0"));
+  it("a new run (the ledger keyed by run: chip keys repeat) starts at its start and shows the selected chip", () => {
+    const wrap = (run: string, items: ChipModel[], sel: string) => <PanelWidthContext.Provider value="wide"><Chips key={run} label="L" chips={items} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap("r1", many(10), "s0"));
     lay.scrollTo(600);
-    rerender(wrap(many(4), "s0"));
+    // Another run with the same first chip, count and selection (a kept run, Back to latest).
+    rerender(wrap("r2", many(10), "s0"));
     expect(lay.scroller().scrollLeft).toBe(0);
-    // A re-run that keeps the same set index: the strip shows it.
-    rerender(wrap(many(10), "s7"));
-    lay.scrollTo(0);
-    rerender(wrap(many(10, [0]), "s7"));
+    // A run that keeps the same set index: the strip shows it.
+    rerender(wrap("r3", many(10), "s7"));
     expect(lay.scroller().scrollLeft).toBe(7 * 104 + 100 + 24 - 300);
+    // In one run, a chip that moves to the front (a set whose position arrives after its rows) does not reset the strip.
+    lay.scrollTo(400);
+    rerender(wrap("r3", many(10, [0]), "s7"));
+    expect(lay.scroller().scrollLeft).toBe(400);
   });
 
-  it("a resize of the strip keeps the selected chip in view", () => {
+  it("a resize of the strip keeps the selected chip in view; one the user scrolled away is left where it is", () => {
     render(<Ledger items={many(10)} start="s2" />);
+    expect(lay.inView()).toContain("s2"); // [32, 332]
+    lay.setView(150); // s2 [208, 308] now past the right edge
+    lay.resized(lay.scroller());
+    lay.flush();
     expect(lay.inView()).toContain("s2");
+    // Scrolled away on purpose: a resize (the error pin or the count changing width, the panel) does not snap back.
     lay.scrollTo(700);
     expect(lay.inView()).not.toContain("s2");
     lay.setView(200);
     lay.resized(lay.scroller());
     lay.flush();
-    expect(lay.inView()).toContain("s2");
+    expect(lay.scroller().scrollLeft).toBe(700);
+  });
+
+  it("a chip wider than the strip is shown from its start", () => {
+    lay.widths.set("s5", 400);
+    render(<Ledger items={many(10)} start="s0" />);
+    fireEvent.click(screen.getByRole("tab", { name: "Result set 6" }));
+    expect(lay.scroller().scrollLeft).toBe(5 * 104);
+    expect(revealLeft(520, 400, 0, 300, 2000)).toBe(520);
+    expect(revealLeft(520, 400, 600, 300, 2000)).toBe(520);
   });
 
   it("the vertical wheel scrolls the strip sideways, and leaves the page alone at the strip's end", () => {
@@ -243,6 +261,11 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
     expect(lay.scroller().scrollLeft).toBe(736);
     const up = new WheelEvent("wheel", { deltaY: -3, deltaMode: 1, cancelable: true, bubbles: true });
     lay.scroller().dispatchEvent(up);
+    expect(lay.scroller().scrollLeft).toBe(736 - 48);
+    // Ctrl+wheel (a touchpad pinch too) is zoom: left alone.
+    const zoom = new WheelEvent("wheel", { deltaY: -120, ctrlKey: true, cancelable: true, bubbles: true });
+    lay.scroller().dispatchEvent(zoom);
+    expect(zoom.defaultPrevented).toBe(false);
     expect(lay.scroller().scrollLeft).toBe(736 - 48);
   });
 
@@ -292,6 +315,196 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
     unmount();
     at("narrow", <Chips label="L" chips={many(10)} selected="s1" onSelect={() => {}} />);
     expect(document.querySelector(".q-ledger-scroller")).toBeNull();
+  });
+});
+
+describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
+  let lay: ReturnType<typeof stubLedgerLayout>;
+  beforeEach(() => void (lay = stubLedgerLayout()));
+  afterEach(() => lay.restore());
+  const listButton = () => document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
+  const pin = () => document.querySelector<HTMLElement>("[data-q-ledger-err]");
+  const listItems = () => screen.getAllByRole("menuitemcheckbox").map((x) => x.getAttribute("aria-label"));
+
+  it("≡ N counts the chips out of view, follows the scroll, and is the icon alone when every chip fits", () => {
+    render(<Ledger items={many(10)} start="s0" />);
+    expect(listButton().getAttribute("aria-label")).toBe("8 of 10 result sets and errors out of view");
+    expect(listButton().textContent).toBe("8");
+    expect(listButton().getAttribute("aria-haspopup")).toBe("menu");
+    lay.scrollTo(250); // s3, s4 in view
+    expect(listButton().textContent).toBe("8");
+    lay.scrollTo(260);
+    expect(listButton().textContent).toBe("8");
+    cleanup();
+    lay.setView(2000);
+    render(<Ledger items={many(10)} start="s0" />);
+    expect(listButton().getAttribute("aria-label")).toBe("All result sets and errors");
+    expect(listButton().textContent).toBe("");
+  });
+
+  it("scrolling and streaming re-render the ledger only when what is out of view changes", () => {
+    let commits = 0;
+    const wrap = (items: ChipModel[]) => (
+      <Profiler id="ledger" onRender={() => void commits++}>
+        <PanelWidthContext.Provider value="wide"><Chips label="L" chips={items} selected="s0" onSelect={() => {}} /></PanelWidthContext.Provider>
+      </Profiler>
+    );
+    const { rerender } = render(wrap(many(10)));
+    commits = 0;
+    for (const x of [1, 0, 1, 0]) lay.scrollTo(x); // s0, s1 still entirely in view (1 px of slack)
+    lay.resized(lay.tablist());
+    lay.flush();
+    expect(commits).toBe(0);
+    lay.scrollTo(104); // s1, s2: the same count, nothing to draw
+    expect(commits).toBe(0);
+    rerender(wrap(many(11))); // the panel's own render (a throttled batch) …
+    expect(commits).toBe(1);
+    lay.resized(lay.tablist()); // … and its measure: one more chip out of view, one more render
+    lay.flush();
+    expect(commits).toBe(2);
+    expect(listButton().textContent).toBe("9");
+  });
+
+  it("the list holds every chip in order, says Error and compared, checks the selected one, and a pick selects and reveals", () => {
+    const onSelect = vi.fn();
+    const items = many(10, [6]);
+    render(<Ledger items={items} start="s1" compared="s8" onSelect={onSelect} />);
+    expect(listButton().getAttribute("aria-label")).toBe("8 of 10 result sets and errors out of view, the compared one among them");
+    fireEvent.click(listButton());
+    expect(listItems()).toEqual(["1 · 1 rows", "2 · 2 rows", "3 · 3 rows", "4 · 4 rows", "5 · 5 rows", "6 · 6 rows", "! · Error · line 7", "8 · 8 rows", "9 · 9 rows, compared", "10 · 10 rows"]);
+    expect(screen.getByRole("menuitemcheckbox", { name: "2 · 2 rows" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "9 · 9 rows, compared" }));
+    expect(onSelect).toHaveBeenLastCalledWith("s8");
+    expect(lay.inView()).toContain("s8");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Result set 9, compared" }));
+    // Picking the selected chip after scrolling it away brings it back.
+    lay.scrollTo(0);
+    fireEvent.click(listButton());
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "9 · 9 rows, compared" }));
+    expect(lay.inView()).toContain("s8");
+  });
+
+  it("the list's footer entries come after every chip, past a separator (and in the narrow fold's list)", () => {
+    const run = vi.fn();
+    const footer = [{ label: "Show all, stacked", run }];
+    const { unmount } = at("wide", <Chips label="L" chips={many(10)} selected="s0" onSelect={() => {}} listFooter={footer} />);
+    fireEvent.click(listButton());
+    const menu = screen.getByRole("menu");
+    const kids = [...menu.children];
+    expect(kids.at(-2)?.getAttribute("role")).toBe("separator");
+    expect(kids.at(-1)?.textContent).toBe("Show all, stacked");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Show all, stacked" }));
+    expect(run).toHaveBeenCalled();
+    unmount();
+    at("narrow", <Chips label="L" chips={many(10)} selected="s0" onSelect={() => {}} listFooter={footer} />);
+    fireEvent.click(screen.getByRole("button", { name: /10 in all/ }));
+    expect(screen.getByRole("menuitem", { name: "Show all, stacked" })).toBeTruthy();
+    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+  });
+
+  it("the error pin shows only while error chips are out of view, and shows the first of them", () => {
+    const onSelect = vi.fn();
+    render(<Ledger items={many(10, [6, 8])} start="s0" onSelect={onSelect} />);
+    expect(pin()?.getAttribute("aria-label")).toBe("2 errors out of view: show Error at line 7");
+    expect(pin()?.textContent).toBe("2");
+    fireEvent.click(pin()!);
+    expect(onSelect).toHaveBeenLastCalledWith("e6");
+    expect(lay.inView()).toContain("e6");
+    // The pin is about to go: focus is on the chip it showed, not on the page.
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Error at line 7" }));
+    lay.scrollTo(lay.scroller().scrollLeft); // the scroll's measure
+    // e6 in view, e8 not: the pin now leads to e8.
+    expect(pin()?.getAttribute("aria-label")).toBe("1 error out of view: show Error at line 9");
+    lay.scrollTo(6 * 104);
+    expect(lay.inView()).toEqual(expect.arrayContaining(["e6", "s7"]));
+    lay.scrollTo(736);
+    expect(lay.inView()).toContain("e8");
+    expect(pin()?.getAttribute("aria-label")).toBe("1 error out of view: show Error at line 7");
+    lay.setView(2000);
+    lay.resized(lay.scroller());
+    lay.flush();
+    expect(pin()).toBeNull();
+  });
+
+  it("Tab order: the chips (one stop), then ≡ N, then the error pin; both outside the tablist", () => {
+    render(<Ledger items={many(10, [9])} start="s0" />);
+    const list = screen.getByRole("tablist");
+    expect(within(list).getAllByRole("tab")).toHaveLength(10);
+    expect(list.contains(listButton())).toBe(false);
+    expect(list.contains(pin())).toBe(false);
+    const order = [...document.querySelectorAll<HTMLElement>("[tabindex='0'][role=tab], [data-q-ledger-list], [data-q-ledger-err]")];
+    expect(order.map((x) => (x.hasAttribute("data-q-ledger-list") ? "list" : x.hasAttribute("data-q-ledger-err") ? "pin" : "tab"))).toEqual(["tab", "list", "pin"]);
+  });
+
+  it("no list or pin while locked, nor for a single chip; the narrow fold still reads 1 of 3", () => {
+    const { unmount } = at("wide", <Chips label="L" chips={many(10, [8])} selected="s1" onSelect={() => {}} locked="Apply or discard the staged changes" />);
+    expect(document.querySelector("[data-q-ledger-list], [data-q-ledger-err]")).toBeNull();
+    unmount();
+    const one = at("wide", <Chips label="L" chips={many(1)} selected="s0" onSelect={() => {}} />);
+    expect(document.querySelector("[data-q-ledger-list]")).toBeNull();
+    one.unmount();
+    at("narrow", <Chips label="Result sets and errors" chips={chips} selected="s0" onSelect={() => {}} />);
+    expect(screen.getByRole("button", { name: /3 in all/ }).textContent).toContain("1 of 3 · 1,234 rows");
+    expect(document.querySelector("[data-q-ledger-list]")).toBeNull();
+  });
+
+  it("another compared chip or other error chips (same widths, no observer fires) are counted again", () => {
+    const wrap = (items: ChipModel[], compared?: string) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={items} selected="s0" compared={compared} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap(many(10)));
+    expect(listButton().getAttribute("aria-label")).toBe("8 of 10 l out of view");
+    rerender(wrap(many(10), "s7"));
+    lay.flush();
+    expect(listButton().getAttribute("aria-label")).toBe("8 of 10 l out of view, the compared one among them");
+    rerender(wrap(many(10)));
+    lay.flush();
+    expect(listButton().getAttribute("aria-label")).toBe("8 of 10 l out of view");
+    expect(pin()).toBeNull();
+    rerender(wrap(many(10, [7])));
+    lay.flush();
+    expect(pin()?.textContent).toBe("1");
+  });
+
+  it("a list left open when a new run empties the ledger does not open again when the chips come back", () => {
+    const wrap = (items: ChipModel[]) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={items} selected="s0" onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap(many(10)));
+    fireEvent.click(listButton());
+    expect(screen.getByRole("menu")).toBeTruthy();
+    rerender(wrap([]));
+    rerender(wrap(many(3)));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(listButton().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("500 chips: the count, the error pin and the list cover every chip", () => {
+    render(<Ledger items={many(500, [250, 499])} start="s0" />);
+    expect(listButton().textContent).toBe("498");
+    expect(pin()?.textContent).toBe("2");
+    fireEvent.click(listButton());
+    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(500);
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "! · Error · line 500" }));
+    expect(lay.inView()).toContain("e499");
+  });
+});
+
+describe("ledgerListItems", () => {
+  it("n · text, then the detail, Error (when the text does not say it) and compared; a check on the selected chip", () => {
+    const pick = vi.fn();
+    const items = ledgerListItems(
+      [
+        { key: "a", n: "1", icon: "plan", text: "SELECT 1", meta: "0.2 cost", aria: "a" },
+        { key: "b", n: "!", icon: "errorCircle", text: "line 4", error: true, aria: "b" },
+        { key: "c", n: "3", icon: "results", text: "Error · line 9", error: true, aria: "c" },
+      ],
+      "b", "a", pick,
+    );
+    expect(items).toMatchObject([
+      { label: "1 · SELECT 1", detail: "0.2 cost · compared", checked: false },
+      { label: "! · line 4", detail: "Error", checked: true },
+      { label: "3 · Error · line 9", detail: undefined, checked: false },
+    ]);
+    (items[2] as { run: () => void }).run();
+    expect(pick).toHaveBeenCalledWith("c", 2);
   });
 });
 

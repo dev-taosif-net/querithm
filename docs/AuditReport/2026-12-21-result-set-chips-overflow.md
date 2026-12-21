@@ -1,8 +1,9 @@
 # Results panel: result set chips that do not fit (audit and plan, 2026-12-21)
 
-**Status:** S1 done 2026-12-22 (the scrolling strip, the selected chip kept in view); S2–S4 open. The owner asked for
-the best option at each decision ("jeta best hoy"); those choices are recorded in §4. Implement in the slices of §5, one
-reviewable change each.
+**Status:** S1 (the scrolling strip, the selected chip kept in view) and S2 (the "≡ N" list, the error pin, "Show all,
+stacked") done 2026-12-22; S3 (the wide row's split) and S4 (smoke, `37ledger`, the rest of the spec) open. The owner
+asked for the best option at each decision ("jeta best hoy"); those choices are recorded in §4. Implement in the slices
+of §5, one reviewable change each. What S1–S2 did beyond the text of §5 is in §8.
 
 ## 1. What the owner reported
 
@@ -190,3 +191,43 @@ A ResultsPanel case at `wide` with 10 sets draws two rows.
 `pnpm test`; `node scripts/bench/smoke-ui.mjs out/` (S4, and after S1–S3 to keep the existing steps green);
 `pnpm bench` for metrics 35 and 37 (S1, S3, S4); `/review-fix`. No new dependency (no audit run needed), no §13 rule
 touched (Security suite unaffected), no sidecar change (`QUERITHM_IT` not needed).
+
+## 8. Implementation notes (S1–S2, 2026-12-22)
+
+- **The ledger box is sized by its content, not `flex-1`.** `div[data-q-ledger]` stays `flex min-w-0` (shrinks, does not
+  grow), so "≡ N" sits right after the last chip when they all fit, and at the ledger's end when they do not; in edit
+  mode (`PanelRow fill`) the row splits as before. The scroller (`q-ledger-scroller`) is positioned, so a chip's
+  `offsetLeft` is its place in the strip; the fades are on a frame around it (`q-ledger-frame`), which does not scroll.
+- **Fades only over a cut chip** (as the tab strip's D14), and a revealed chip keeps 24 px of its neighbour in view when
+  there is one, so the cut neighbour and its fade show that the strip goes on.
+- **"≡ N" is drawn from two chips**, not for a single chip (a list of one says nothing; nothing can be out of view).
+  Its label is built from the ledger's own label: "8 of 10 result sets and errors out of view" / "All result sets and
+  errors", "All plan statements" in Plan; ", the compared one among them" when the compared chip is out of view.
+- **A new run is a new strip.** Results and Messages key `Chips` by the run (`key={executionId}`), so the strip starts at
+  its start and shows the selected chip. §5's guess from the first chip's key and a falling count was dropped (review
+  round 3): chip keys (`s0`, `e0`) repeat from run to run, so switching to a kept run with the same sets was not seen,
+  and a chip moving to the front mid-run (a set whose position arrives after its rows) reset the strip while rows
+  streamed. Plan's ledger is not keyed (`PlanDiagram` has no run id); see OPEN-ITEMS.
+- **A resize keeps the selected chip in view only if it was in view** at the last measure (or was just revealed). A
+  selected chip the user scrolled away stays away: the error pin or the count changing width resizes the strip too,
+  and bringing the chip back each time snapped the strip away from the error the user was scrolling to (review round 1).
+- **Other error chips or another compared chip** (same widths, so no observer fires) are measured again from the
+  per-render effect; Ctrl+wheel is left to zoom; a chip wider than the strip is shown from its start; a pick from the
+  list or the pin moves focus to the chip, since the menu item or the pin goes (review rounds 1–2).
+- **The fit is compared in a ref before `setState`**: a state updater that returns the same value can still cost React one
+  more render, which the panelKit render-count case caught.
+- **List entries** say "Error" only when the chip's text does not already (Results and Messages error chips read
+  "Error · line 12"); "compared" marks the compared chip; `title` carries the chip's tooltip (the whole error text).
+- **"Show all, stacked"** is offered when the tab's chosen layout is Tabs and the run has two sets or more, in the strip's
+  list and in the narrow fold's list.
+- **Tests** of the strip stub the layout jsdom lacks (`src/app/__tests__/ledgerLayout.ts`: chip widths, the strip's width,
+  queued frames, recorded ResizeObservers). The per-engine cases (F4 to an error chip, the error pin) use each engine's
+  usual "no such table" error text; the ledger itself does not depend on the engine.
+- **§14 metrics, measured 2026-12-22 on the development machine** (Windows 11, headless Chrome, 1440 × 900, dev bridge
+  with synthetic rows; an ad-hoc script with the bench's launch, since `pnpm bench`'s UI part needs the SQL Server fixture
+  before it reaches metric 37). `window.__bench.resultLayouts(500)`, three runs each, before (a934beb's UI files) and
+  after (S1–S2): `37switch` medians 60.7 / 47.2 / 48.2 ms before, 50.3 / 41.3 / 38.8 ms after (target ≤ 100 ms);
+  `37frames` 1 / 0 / 1 frames over 32 ms before, 0 / 0 / 0 after; `37mounted` 3–4 grids both; `37memory` +2.9 to +7.1 MB
+  before, +1.9 to +9.3 MB after. The runs vary by more than the difference, so this shows no regression, not a gain.
+  Metric 35 (chrome renders while rows stream) is a Vitest measure and passed in `pnpm test`; the panelKit case
+  "scrolling and streaming re-render the ledger only when what is out of view changes" adds the strip's own count.

@@ -71,7 +71,7 @@ export function MessagesPanel({ tab }: { tab: TabState }) {
     <div className="flex-1 flex flex-col min-h-0" data-q-messages-view>
       <PanelRow
         label="Message tools"
-        ledger={<Chips label="Result sets and errors" chips={items.map(chipOf)} selected={item?.key} onSelect={select} />}
+        ledger={<Chips key={tab.activeExecutionId} label="Result sets and errors" chips={items.map(chipOf)} selected={item?.key} onSelect={select} />}
         tools={
           <>
             <ServerOutputToggle tab={tab} />

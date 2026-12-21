@@ -2090,12 +2090,17 @@ Messages; a set chip shows its rows, a "limit"/"stopped" state and the change si
 (+4, only for complete, untruncated sets of identical text). Plan's chips are the plan's statements. The chips scroll
 sideways in a strip (`ledgerStrip.ts`, 2026-12-22; no scrollbar, the vertical wheel scrolls it, a fade marks an edge that
 cuts a chip) that keeps the selected chip in view however it was selected (a click, ←/→, Alt+PageDown, F4, the palette,
-a pane click), after the strip is resized and when a new run starts (which also puts the strip back at its start);
-chips that arrive or grow while rows stream never scroll it. Ctrl+click (or the
+a pane click), after the strip is resized (if it was in view: one scrolled away stays away) and when a new run
+starts (a new strip, at its start; Results and Messages key the ledger by run);
+chips that arrive or grow while rows stream never scroll it. After the strip, outside the tablist (Tab order: chips,
+list, pin, tools), "≡ N" counts the chips not entirely in view (the icon alone when none; shown from two chips) and opens
+a list of every chip (`n · text`, its detail, Error, compared, a check on the selected one); a pick selects and reveals.
+While error chips are out of view a red "⊗ K" pin beside it shows the first of them, so an error chip never leaves the
+screen at any width. The ledger re-renders only when what is out of view changes, at most one measure per frame. Ctrl+click (or the
 chip menu, Shift+F10, or the palette's "Compare the shown result set with another") shows a second result set — of
 this run or any kept run — beside the first, read-only; differing cells are tinted and the footer counts them (first
 2,000 rows, by position). **Errors never take the view away**: earlier result sets stay, and the error reaches the user
-through the red chip, the notice line, the Messages badge, the editor marker, the status bar and one announcement per
+through the red chip (or its pin while the chip is scrolled out of view), the notice line, the Messages badge, the editor marker, the status bar and one announcement per
 run (polite, assertive when a statement failed; focus never moves). A run without result sets shows its summary in
 Results (row counts, PRINT output, or its error card). **Layouts for several result sets** (2026-11-14, the user's
 choice): **Tabs** (the default: one set at a time behind the chips, as above), **Stacked** (every set one under another
@@ -2104,7 +2109,8 @@ least 280 px, each column's caption picks its set; below 760 px the panel draws 
 default is a setting (Query execution › Results, "Several result sets"); each tab can choose its own from the icon
 switch at the end of the Results tools, shown only when there are two sets or more to lay out, and saved with the
 workspace (validated on read). The palette has the three layouts, "show the selected set alone" and pin; none has a
-default shortcut. One **selected set** drives the tool row, the footer, Edit, the filter, the selection statistics and
+default shortcut. In Tabs with two sets or more, the chip list's last entry, "Show all, stacked", switches the tab to
+Stacked (Messages and Plan lists have no such entry). One **selected set** drives the tool row, the footer, Edit, the filter, the selection statistics and
 the cell viewer in every layout (a click or keyboard focus selects a pane; the chips, Alt+PageDown and the palette
 select too, and Stacked scrolls the selected set into view, never by itself); only the selected set can be edited, and
 while it has staged changes the other panes are dimmed and a click on them says why. Stacked: a grid's height fits its

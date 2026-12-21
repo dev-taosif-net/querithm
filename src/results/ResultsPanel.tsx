@@ -420,8 +420,14 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     }),
   ];
 
+  // The chip list's last entry (chips overflow D3): every set at once, from the place the user looks for the others.
+  // Not while comparing: the comparison keeps the panel in Tabs, so the entry would seem to do nothing.
+  const showAllStacked: MenuEntry[] | undefined = chosen === "tabs" && sets.length >= 2 && !(tab.compare && compareRs)
+    ? [{ label: "Show all, stacked", detail: "one under another", run: () => setResultLayout(tab.id, "stacked") }]
+    : undefined;
   const ledger = (
     <Chips
+      key={executionId}
       label="Result sets and errors"
       chips={items.map(chipOf)}
       selected={item?.key}
@@ -429,6 +435,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       onSelect={select}
       menuFor={chipMenu}
       locked={lockedWhy}
+      listFooter={showAllStacked}
     />
   );
 

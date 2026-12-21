@@ -79,8 +79,11 @@ const sameFit = (a: LedgerFit, b: LedgerFit) =>
 export function revealLeft(left: number, width: number, scrollLeft: number, view: number, max: number): number {
   const margin = Math.max(0, Math.min(REVEAL_MARGIN, (view - width) / 2));
   let to = scrollLeft;
-  if (left < scrollLeft - SLACK) to = left - margin;
-  else if (left + width > scrollLeft + view + SLACK) to = left + width + margin - view;
+  const before = left < scrollLeft - SLACK;
+  if (before || left + width > scrollLeft + view + SLACK) {
+    // A chip wider than the strip shows its start (its number and the start of its text).
+    to = width >= view ? left : before ? left - margin : left + width + margin - view;
+  }
   return Math.max(0, Math.min(max, to));
 }
 
@@ -94,8 +97,6 @@ export interface LedgerStripInput {
   /** The tablist: its children are the chips, in ledger order. */
   tablist: RefObject<HTMLElement | null>;
   count: number;
-  /** The first chip's key: a different one means a new run. */
-  firstKey?: string;
   /** The selected chip's key and index (the chip drawn selected). */
   selectedKey?: string;
   selectedIndex: number;
@@ -109,18 +110,31 @@ export interface LedgerStripInput {
  * Lays out one ledger strip and returns what is out of view, plus `reveal(i)`, which scrolls chip i entirely into view
  * through the strip's own scrollLeft (never scrollIntoView or a bare focus(): the panel row clips too, and either would
  * scroll it and push the tools off). The selected chip is revealed when the selection changes (a click, ←/→, the list,
- * Alt+PageDown, F4, the palette, a pane click), when the strip is resized and when a new run starts (which also puts the
- * strip back at its start); chips that arrive or grow while a run streams never scroll it.
+ * Alt+PageDown, F4, the palette, a pane click), when the strip is set up and when the strip is resized while the selected chip was in view (kept in view, never brought back: the user may have
+ * scrolled it away, and the pin or the count changing width resizes the strip too); chips that arrive or grow while a
+ * run streams never scroll it.
  */
 export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; reveal: (i: number) => void } {
-  const [fit, setFit] = useState<LedgerFit>(NO_FIT);
+  const [fit, setFitState] = useState<LedgerFit>(NO_FIT);
+  // Compared here, not in a state updater: React can render once more for an updater that returns the same state.
+  const shownFit = useRef<LedgerFit>(NO_FIT);
+  const setFit = useCallback((next: LedgerFit) => {
+    if (sameFit(shownFit.current, next)) return;
+    shownFit.current = next;
+    setFitState(next);
+  }, []);
   const latest = useRef(input);
   latest.current = input;
 
+  // The selected chip was entirely in view at the last measure (or was revealed since): a resize keeps it in view.
+  const keep = useRef(true);
+  // Schedules a measure without a reveal, while the strip is set up.
+  const remeasure = useRef<(() => void) | null>(null);
   const chipAt = (i: number) => latest.current.tablist.current?.children[i] as HTMLElement | undefined;
   const reveal = useCallback((i: number) => {
     const s = latest.current.scroller.current;
     const el = i >= 0 ? chipAt(i) : undefined;
+    if (i === latest.current.selectedIndex) keep.current = true;
     if (!s || !el || s.clientWidth <= 0) return;
     const to = revealLeft(el.offsetLeft, el.offsetWidth, s.scrollLeft, s.clientWidth, s.scrollWidth - s.clientWidth);
     if (Math.abs(to - s.scrollLeft) >= 1) s.scrollLeft = to;
@@ -132,7 +146,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     const s = scroller.current;
     const list = tablist.current;
     if (!on || !s || !list) {
-      setFit((cur) => (cur === NO_FIT || sameFit(cur, NO_FIT) ? cur : NO_FIT));
+      setFit(NO_FIT);
       return;
     }
     let raf = 0;
@@ -149,6 +163,8 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       };
       const sl = s.scrollLeft;
       const range = visibleRange(n, box, sl, view);
+      const sel = latest.current.selectedIndex;
+      keep.current = sel >= range.first && sel <= range.last;
       // A fade only over a chip the edge cuts, never over one entirely in view (as the tab strip, D14).
       const f = frame.current;
       if (f) {
@@ -168,13 +184,13 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
         f.toggleAttribute("data-q-fade-r", fadeR);
       }
       const next = fitOf(n, range, errors, compared);
-      setFit((cur) => (sameFit(cur, next) ? cur : next));
+      setFit(next);
     };
     const run = () => {
       raf = 0;
       if (revealPending) {
         revealPending = false;
-        reveal(latest.current.selectedIndex);
+        if (keep.current) reveal(latest.current.selectedIndex);
       }
       measure();
     };
@@ -182,15 +198,16 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       revealPending ||= withReveal;
       if (!raf) raf = requestAnimationFrame(run);
     };
-    // The strip's own width changed (panel resize, dock, the tools' width): keep the selected chip in view. The
-    // tablist's width changed (chips arrived, a count grew): measure only, never scroll.
+    // The strip's own width changed (panel resize, dock, the tools' width, the pin coming or going): keep the selected
+    // chip in view if it was. The tablist's width changed (chips arrived, a count grew): measure only, never scroll.
     const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver((entries) => schedule(entries.some((e) => e.target === s)));
     ro?.observe(s);
     ro?.observe(list);
     const onScroll = () => schedule(false);
     // The vertical wheel scrolls the strip sideways, and is taken from the page only while the strip can still move.
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaX !== 0 || e.deltaY === 0) return;
+      // Ctrl+wheel (and a touchpad pinch) is zoom, not a scroll.
+      if (e.ctrlKey || e.deltaX !== 0 || e.deltaY === 0) return;
       const max = s.scrollWidth - s.clientWidth;
       if (max <= 0) return;
       const step = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? s.clientWidth : 1);
@@ -200,28 +217,32 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     };
     s.addEventListener("scroll", onScroll, { passive: true });
     s.addEventListener("wheel", onWheel, { passive: false });
+    remeasure.current = () => schedule(false);
     reveal(latest.current.selectedIndex);
     measure();
     return () => {
+      remeasure.current = null;
       if (raf) cancelAnimationFrame(raf);
       ro?.disconnect();
       s.removeEventListener("scroll", onScroll);
       s.removeEventListener("wheel", onWheel);
     };
-  }, [input.on, reveal]);
+  }, [input.on, reveal, setFit]);
 
-  // A new run puts the strip back at its start; a new selection (or a new run) shows the selected chip. Compared with the
-  // last commit, so a render that changes neither (a batch, a count that grew) touches nothing.
-  const prev = useRef<{ first?: string; count: number; sel?: string }>({ count: 0 });
+  // A new selection shows the selected chip; other error chips or another compared chip (same widths: no observer
+  // fires) are measured again. Compared with the last commit, so a render that changes neither (a batch, a count that
+  // grew) touches nothing. A new run is a new strip: the callers key the ledger by run (chip keys such as "s0" repeat
+  // from run to run), so it starts at its start with the selected chip shown.
+  const prev = useRef<{ sel?: string; marks?: string }>({});
   useLayoutEffect(() => {
-    const { on, firstKey, count, selectedKey, selectedIndex, scroller } = latest.current;
+    const { on, selectedKey, selectedIndex, scroller, errors, compared } = latest.current;
     const p = prev.current;
-    prev.current = { first: firstKey, count, sel: selectedKey };
+    const marks = `${errors.join(",")}|${compared}`;
+    prev.current = { sel: selectedKey, marks };
     const s = scroller.current;
     if (!on || !s) return;
-    const newRun = p.first !== undefined && (firstKey !== p.first || count < p.count);
-    if (newRun && s.scrollLeft !== 0) s.scrollLeft = 0;
-    if (newRun || selectedKey !== p.sel) reveal(selectedIndex);
+    if (selectedKey !== p.sel) reveal(selectedIndex);
+    if (p.marks !== undefined && marks !== p.marks) remeasure.current?.();
   });
 
   return { fit, reveal };

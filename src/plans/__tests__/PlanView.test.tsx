@@ -199,6 +199,20 @@ describe("PlanView", () => {
     expect(screen.queryByText("Selected operator")).toBeNull();
   });
 
+  it("the chip list (≡) lists the plan's statements, with no Results-only footer entry; a pick switches the statement", () => {
+    load([stmt(node("0", { operator: "First" }), { text: "select 1" }), stmt(node("0", { operator: "Second" }), { text: "select 2" }), stmt(node("0", { operator: "Third" }), { text: "select 3" })]);
+    render(<PlanView tab={tab} />);
+    const list = document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
+    expect(list.getAttribute("aria-label")).toBe("All plan statements");
+    fireEvent.click(list);
+    const menu = screen.getByRole("menu", { name: "Plan statements" });
+    expect(within(menu).getAllByRole("menuitemcheckbox").map((x) => x.getAttribute("aria-label"))).toEqual(["1 · select 1", "2 · select 2", "3 · select 3"]);
+    expect(within(menu).queryAllByRole("menuitem")).toHaveLength(0);
+    expect(within(menu).queryByRole("separator")).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "3 · select 3" }));
+    expect(screen.getByText("Third")).toBeTruthy();
+  });
+
   it("Table shows the operators as a treegrid: depth, #1–#3 ranks, misestimates in words; Enter opens the inspector", () => {
     const root = node("0", { operator: "Select", children: [
       node("1", { operator: "Hash Match", costPercent: 60, actualRows: 4100, estRows: 120, children: [

@@ -76,7 +76,12 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300 } = {}) {
     scroller,
     frame: () => document.querySelector<HTMLElement>(".q-ledger-frame")!,
     tablist: () => scroller().querySelector<HTMLElement>("[role=tablist]")!,
-    setView: (px: number) => void (strip = px),
+    /** The strip's new width; as a browser does, a strip that grew past its content scrolls back to fit. */
+    setView: (px: number) => {
+      strip = px;
+      const s = document.querySelector<HTMLElement>(".q-ledger-scroller");
+      if (s) s.scrollLeft = Math.max(0, Math.min(s.scrollLeft, contentOf(s) - px));
+    },
     /** Scrolls the strip as a user would (the scroll event, then its frame). */
     scrollTo: (x: number) => {
       scroller().scrollLeft = x;

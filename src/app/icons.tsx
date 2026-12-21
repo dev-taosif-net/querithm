@@ -167,6 +167,8 @@ const paths = {
   layoutTabs: <path d="M3 9h18v11H3zM3 9V5h7v4M10 6h6v3" />,
   layoutStacked: <path d="M3 4h18v7H3zM3 13h18v7H3z" />,
   step: <path d="M5 5v14M9 12h10M15 8l4 4-4 4" />,
+  // A list of everything (the result set chips' "≡ N", as the tab strip's end button draws it).
+  list: <path d="M4 6h16M4 12h16M4 18h10" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof paths;

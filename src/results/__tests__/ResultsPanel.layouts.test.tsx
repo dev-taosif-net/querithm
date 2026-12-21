@@ -516,6 +516,20 @@ describe("the ledger strip with many result sets (chips overflow S1)", () => {
     expect(lay.scroller().scrollLeft).toBe(0);
   });
 
+  it("another kept run with the same sets starts its strip at the start, the selected chip in view", async () => {
+    setup(10);
+    useExecutions.setState({ views: { ...useExecutions.getState().views, e2: view("e2", { resultSetCount: 10 }) } });
+    registerExecution("e2", ...sets(10));
+    act(() => useTabs.getState().update("tab1", { executions: ["e1", "e2"], activeExecutionId: "e2" }));
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    lay.scrollTo(736);
+    expect(lay.inView()).not.toContain("s0");
+    act(() => useTabs.getState().update("tab1", { activeExecutionId: "e1", resultIndex: 0 }));
+    await waitFor(() => expect(lay.scroller().scrollLeft).toBe(0));
+    expect(lay.inView()).toContain("s0");
+  });
+
   it("a click on a Stacked pane selects its set and brings its chip into view", async () => {
     tenWithError("mssql", "stacked");
     render(<LivePanel />);
@@ -534,5 +548,85 @@ describe("the ledger strip with many result sets (chips overflow S1)", () => {
     act(() => stepError("tab1", 1));
     expect(selectedChip()).toBe("e0");
     expect(lay.inView()).toContain("e0");
+  });
+});
+
+describe("the chip list's Show all, stacked (chips overflow S2, D3)", () => {
+  const listButton = () => document.querySelector<HTMLElement>("[data-q-ledger-list]");
+  it("a run of 10 sets in Tabs offers it last, past a separator, and it switches the tab to Stacked", async () => {
+    setup(10);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(listButton()!);
+    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    const menu = screen.getByRole("menu");
+    expect([...menu.children].at(-2)?.getAttribute("role")).toBe("separator");
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Show all, stacked, one under another" }));
+    expect(useTabs.getState().tabs.tab1.resultLayout).toBe("stacked");
+    await waitFor(() => expect(layoutAttr()).toBe("stacked"));
+  });
+
+  it("not offered in Stacked or Side by side, nor with one set (no list at all), nor in the narrow fold of one set", async () => {
+    setup(10, "stacked");
+    const { unmount } = render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid").length).toBeGreaterThan(1));
+    fireEvent.click(listButton()!);
+    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
+    unmount();
+    executionData.clear();
+    setup(1);
+    const one = render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(listButton()).toBeNull();
+    one.unmount();
+    render(<LivePanel width="narrow" />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("button", { name: /1 in all/ }));
+    expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
+  });
+
+  it("narrow: the fold's list offers it too with two sets in Tabs", async () => {
+    setup(2);
+    render(<LivePanel width="narrow" />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("button", { name: /2 in all/ }));
+    expect(screen.getByRole("menuitem", { name: /Show all, stacked/ })).toBeTruthy();
+  });
+});
+
+describe("the error pin with many result sets (chips overflow S2)", () => {
+  let lay: ReturnType<typeof stubLedgerLayout>;
+  beforeEach(() => void (lay = stubLedgerLayout()));
+  afterEach(() => lay.restore());
+
+  it.each(Object.keys(ENGINES) as Engine[])("%s: an error chip out of view is pinned beside the list, and the pin shows it", async (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });
+    const e = { executionId: "e1", severity: "error", message: ENGINE_ERROR[engine], batchIndex: 0, ts: 1, editorLine: 6 } as ServerMessage;
+    setup(10, "tabs", { state: "failed", messages: [e], setAfter: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [i, i < 5 ? 0 : 1])) });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    const pin = document.querySelector<HTMLElement>("[data-q-ledger-err]")!;
+    expect(pin.getAttribute("aria-label")).toBe(`1 error out of view: show Error 1, line 6: ${ENGINE_ERROR[engine]}`);
+    expect(document.querySelector("[data-q-ledger-list]")?.getAttribute("aria-label")).toBe("9 of 11 result sets and errors out of view");
+    fireEvent.click(pin);
+    expect(useTabs.getState().tabs.tab1.ledgerError).toBe(0);
+    await waitFor(() => expect(document.querySelector("[data-q-error-card]")).toBeTruthy());
+    expect(lay.inView()).toContain("e0");
+    lay.scrollTo(lay.scroller().scrollLeft);
+    expect(document.querySelector("[data-q-ledger-err]")).toBeNull();
+  });
+
+  it("the compared chip out of view: the list says so and marks it", async () => {
+    setup(10);
+    act(() => useTabs.getState().update("tab1", { compare: { executionId: "e1", resultIndex: 8 } }));
+    render(<LivePanel />);
+    await waitFor(() => expect(document.querySelector("[data-q-ledger-list]")).toBeTruthy());
+    const list = document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
+    expect(list.getAttribute("aria-label")).toBe("8 of 10 result sets and errors out of view, the compared one among them");
+    fireEvent.click(list);
+    expect(screen.getByRole("menuitemcheckbox", { name: /^9 · .*, compared$/ })).toBeTruthy();
+    // The comparison keeps the panel in Tabs: Show all, stacked would seem to do nothing, so it is not offered.
+    expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
   });
 });

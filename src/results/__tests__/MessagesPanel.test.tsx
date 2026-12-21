@@ -247,6 +247,26 @@ describe("MessagesPanel", () => {
     for (const d of document.querySelectorAll("details")) expect(d.open).toBe(false);
   });
 
+  it("the chip list (≡) lists every result set and error, with no Results-only footer entry; a pick marks that entry", () => {
+    const sets = Array.from({ length: 10 }, (_, i) => ordersSet(i));
+    useExecutions.setState({
+      views: { e1: view("e1", { resultSetCount: 10, messages: [msg({ severity: "error", message: "Invalid object name", editorLine: 12 })], setAfter: Object.fromEntries(sets.map((_, i) => [i, i < 5 ? 0 : 1])) }) },
+    });
+    registerExecution("e1", ...sets);
+    useTabs.setState({ tabs: { tab1: tab() } });
+    render(<MessagesPanel tab={tab()} />);
+    const list = document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
+    expect(list.getAttribute("aria-haspopup")).toBe("menu");
+    fireEvent.click(list);
+    const items = screen.getAllByRole("menuitemcheckbox");
+    expect(items).toHaveLength(11);
+    expect(items[5].getAttribute("aria-label")).toBe("! · Error · line 12");
+    expect(within(screen.getByRole("menu")).queryAllByRole("menuitem")).toHaveLength(0);
+    expect(within(screen.getByRole("menu")).queryByRole("separator")).toBeNull();
+    fireEvent.click(items[5]);
+    expect(useTabs.getState().tabs.tab1.ledgerError).toBe(0);
+  });
+
   it("the log marks where each result set began, between the messages, and the ledger marks the picked entry", () => {
     useExecutions.setState({
       views: { e1: view("e1", { messages: [msg({ message: "(3 rows affected)" }), msg({ severity: "error", message: "Invalid object name", editorLine: 12 })], setAfter: { 0: 1 } }) },
