@@ -1434,8 +1434,8 @@ export function ResultGrid({
         if (from === "menu") toast("info", "Select the cells to set to NULL first.");
         return;
       }
-      // The fill handle's limit (§14 40fill: about 100 ms of staging at 100,000 cells): Ctrl+A then Delete must not
-      // freeze the window over a million cells.
+      // The fill handle's cell limit, shared so Ctrl+A then Delete cannot stage a million cells. §14 40fill measures
+      // the fill handle only; this path's time at the limit is not measured (OPEN-ITEMS 2026-12-22).
       if (count > MAX_FILL_CELLS) {
         toast("warn", `Up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells can be set to NULL at once. Select fewer cells, or use an UPDATE statement.`);
         return;
