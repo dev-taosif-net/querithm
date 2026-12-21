@@ -27,6 +27,16 @@ describe("settings registry", () => {
     expect(searchElsewhere("  ")).toEqual([]);
   });
 
+  // Two-row top bar plan S2: the selection bar's switch, on by default, found by the words people use for it.
+  it("Show selection actions is an Editor switch, on by default", () => {
+    const d = defOf("selectionActions");
+    expect(d.page).toBe("editor");
+    expect(d.label).toBe("Show selection actions");
+    expect(d.control.kind).toBe("switch");
+    expect(defaultSettings.selectionActions).toBe(true);
+    for (const q of ["selection bar", "run selection", "don't show again"]) expect(searchSettings(q).map((x) => x.id), q).toContain("selectionActions");
+  });
+
   it("rows have unique ids, known pages and their defaults inside their own range and choices", () => {
     expect(new Set(settingDefs.map((d) => d.id)).size).toBe(settingDefs.length);
     for (const d of settingDefs) {

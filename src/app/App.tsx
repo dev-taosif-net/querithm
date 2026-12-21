@@ -27,6 +27,8 @@ import { installKeybindings } from "./commands";
 import { installMiddleClickPasteGuard } from "./middleClickPaste";
 import { installNavigation } from "./navigation";
 import { installSelectionScope } from "../editor/selectionScope";
+import { installSelectionBar } from "../editor/selectionBar";
+import { selectionBarHost } from "./selectionBarHost";
 import { EngineDown, installEngineStatus, showStartupNotices, whyEngineDown } from "./engineStatus";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { shell } from "../ipc/client";
@@ -127,6 +129,7 @@ async function boot() {
   installMiddleClickPasteGuard();
   installNavigation();
   installSelectionScope();
+  installSelectionBar(selectionBarHost);
   if (!(await restoreWorkspace())) newQueryTab();
   // After the restore: the servers it brings back still disconnected were not disconnected just now (nothing to say).
   installAnnouncements();

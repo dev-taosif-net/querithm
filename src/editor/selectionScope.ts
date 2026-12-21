@@ -89,6 +89,14 @@ export function refreshSelectionScope(tabId: string): RunnableKind | undefined {
   return undefined;
 }
 
+/**
+ * Reads, now, what this editor's selection holds (cached when the mouse-up read already ran): the selection bar's Run
+ * and Comment items (selectionBar.ts). Undefined without a selection, or for an editor that shows no tab's model.
+ */
+export function readSelection(editor: monaco.editor.ICodeEditor): { kind: RunnableKind; uncomments: boolean } | undefined {
+  return measure(editor, true);
+}
+
 const nextFrame = (f: () => void) => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(f) : setTimeout(f, 16));
 const cancelFrame = (id: unknown) => (typeof cancelAnimationFrame === "function" ? cancelAnimationFrame(id as number) : clearTimeout(id as ReturnType<typeof setTimeout>));
 

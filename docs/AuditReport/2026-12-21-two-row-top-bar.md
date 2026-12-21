@@ -1,6 +1,6 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready; S0 and S1 done on 2026-12-22 (§4), the other slices not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
+**Status:** plan ready; S0, S1 and S2 done on 2026-12-22 (§4), the other slices not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
 will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
 so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
@@ -141,6 +141,11 @@ The order puts the user-visible wins that need no frameless window first, so the
   moves do not re-render TopBar; the row-limit menu (each choice sets `maxRows`; No limit shows its warning text).
 
 ### S2: the selection bar in the editor
+
+- **Done 2026-12-22.** [selectionBar.ts](../../src/editor/selectionBar.ts) (the app's side in
+  [selectionBarHost.ts](../../src/app/selectionBarHost.ts)), as below; the setting is Editor › Text › "Show selection
+  actions". Beyond the plan, and why: ARCHITECTURE §16 "Selection bar". Open items it left:
+  [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S2".
 
 - **Built as:** a Monaco content widget of plain DOM, one per editor, no React.
 - **When it shows:** 200 ms after a mouse-up that leaves a selection. Never for keyboard selections.

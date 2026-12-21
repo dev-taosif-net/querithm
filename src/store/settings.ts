@@ -52,6 +52,8 @@ export interface Settings {
   gridRowDensity: string;
   minimap: boolean;
   wordWrap: boolean;
+  /** After a mouse selection, a small bar in the editor offers Comment and Run selection (two-row top bar plan S2). */
+  selectionActions: boolean;
   /** Default row limit per result set; 0 = unlimited (§7 Row fetch limits). */
   maxRows: number;
   statisticsIo: boolean;
@@ -208,6 +210,7 @@ export const defaultSettings: Settings = {
   gridRowDensity: "comfortable",
   minimap: true,
   wordWrap: false,
+  selectionActions: true,
   maxRows: 50_000,
   statisticsIo: false,
   statisticsTime: true,

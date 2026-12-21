@@ -1246,6 +1246,56 @@ try {
     await sleep(200);
     if ((await face()) !== "50k") errors.push(`row limit: 50,000 rows left the button at ${await face()}`);
   }
+  // Two-row top bar plan S2: drag-select two lines with the mouse, the selection bar appears beside them; its Comment
+  // (after the 300 ms guard) comments both lines and the bar goes. No connection needed.
+  {
+    console.log("[step] selection bar: drag-select two lines, Comment");
+    const fail = (what) => errors.push(`selection bar: ${what}`);
+    const kept = await page.evaluate(() => window.__bench.editorText());
+    if (!(await page.evaluate(() => window.__bench.setEditorText("SELECT 1 AS s2_probe;\nSELECT 2 AS s2_probe;")))) fail("no query tab to type in");
+    else {
+      await sleep(300);
+      // The two probe lines as drawn (Monaco orders its line elements by its own rules, not by top).
+      const lines = await page.evaluate(() => {
+        const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("s2_probe"));
+        return [...(ed?.querySelectorAll(".view-line") ?? [])].filter((l) => l.textContent?.includes("s2_probe")).map((l) => {
+          const text = l.querySelector("span")?.getBoundingClientRect();
+          const r = l.getBoundingClientRect();
+          return { top: r.top, left: text?.left ?? r.left, right: text?.right ?? r.right, mid: r.top + r.height / 2 };
+        }).sort((a, b) => a.top - b.top);
+      });
+      if (lines.length !== 2) fail(`expected the two probe lines on screen, found ${lines.length}`);
+      else {
+        await page.mouse.move(lines[0].left + 1, lines[0].mid);
+        await page.mouse.down();
+        await page.mouse.move(lines[1].right - 1, lines[1].mid, { steps: 8 });
+        await page.mouse.up();
+        const shown = await page.waitForSelector("[data-q-selection-bar]", { visible: true, timeout: 3_000 }).then(() => true, () => false);
+        if (!shown) fail("the bar did not appear after a mouse selection");
+        else {
+          const labels = await page.evaluate(() => [...document.querySelectorAll("[data-q-selection-bar] button")].map((b) => b.getAttribute("aria-label")));
+          if (!labels[0]?.startsWith("Comment the selected lines") || !labels[1]?.startsWith("Run selection")) fail(`unexpected items: ${JSON.stringify(labels)}`);
+          // One row, 26 px, below the second line (the selection was made downwards), not over the selection.
+          const box = await page.evaluate(() => {
+            const r = document.querySelector("[data-q-selection-bar]").getBoundingClientRect();
+            const tops = [...document.querySelectorAll("[data-q-selection-bar] button")].map((b) => Math.round(b.getBoundingClientRect().top));
+            return { top: r.top, height: r.height, rows: new Set(tops).size };
+          });
+          if (box.rows !== 1 || box.height > 28) fail(`the bar is not one row: ${JSON.stringify(box)}`);
+          if (box.top < lines[1].top + 10) fail(`the bar covers the selection: bar top ${box.top}, last selected line top ${lines[1].top}`);
+          await shot("01t-selection-bar");
+          await sleep(350); // past the click guard
+          await page.click('[data-q-selection-bar] [data-q-sb="comment"]');
+          await sleep(300);
+          const text = await page.evaluate(() => window.__bench.editorText());
+          if (!/^-- SELECT 1 AS s2_probe;\r?\n-- SELECT 2 AS s2_probe;$/.test(text ?? "")) fail(`Comment did not comment both lines: ${JSON.stringify(text)}`);
+          if (await page.evaluate(() => !!document.querySelector("[data-q-selection-bar]"))) fail("the bar stayed after Comment");
+        }
+      }
+      await page.keyboard.press("Escape");
+      if (kept != null) await page.evaluate((t) => window.__bench.setEditorText(t), kept);
+    }
+  }
   const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);
   console.log("fixture", fx);
   await sleep(1500);

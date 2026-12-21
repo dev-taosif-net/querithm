@@ -199,6 +199,11 @@ export const settingDefs: SettingDef[] = [
     disabledWhy: (s) => (s.reducedDecorations ? "Off while Reduce visual effects is on (Appearance)." : null),
   },
   {
+    id: "selectionActions", keys: ["selectionActions"], page: "editor", group: "Text", label: "Show selection actions",
+    description: "After you select text with the mouse, a small bar beside it offers Comment and Run selection with their shortcuts. Esc hides it.",
+    control: { kind: "switch" }, keywords: ["selection", "bar", "toolbar", "comment", "run selection", "popup", "floating", "hint", "don't show again"],
+  },
+  {
     id: "tier2", keys: ["tier2"], page: "editor", group: "IntelliSense", label: "Deep completions",
     description: "Columns of CTEs, derived and temp tables, parameters and variables, worked out by the engine from the whole script.",
     control: { kind: "switch" }, keywords: ["intellisense", "autocomplete", "tier-2", "ast", "completion"],

@@ -1531,6 +1531,51 @@ select {
   background-color: transparent !important;
   border-color: transparent !important;
 }
+/* The selection bar (src/editor/selectionBar.ts, two-row top bar S2): Comment │ Run selection beside a mouse selection.
+   26 px tall with 2 px of margin (BAR_ROOM_PX = 30). */
+.monaco-editor .q-selection-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  margin: 2px 0;
+  padding: 0 2px;
+  background: var(--q-raised);
+  border: 1px solid var(--q-line-strong);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  font: 12px var(--font-sans);
+  color: var(--q-fg);
+  white-space: nowrap;
+  user-select: none;
+  z-index: 5;
+}
+.monaco-editor .q-selection-bar .q-sb-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.monaco-editor .q-selection-bar .q-sb-btn:hover:not([aria-disabled="true"]) { background: var(--q-hover); }
+.monaco-editor .q-selection-bar .q-sb-btn[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+.monaco-editor .q-selection-bar .q-sb-run:not([data-q-prod="true"]) { color: var(--q-ok); font-weight: 600; }
+.monaco-editor .q-selection-bar .q-sb-run[data-q-prod="true"] { font-weight: 700; }
+.monaco-editor .q-selection-bar kbd {
+  padding: 0 4px;
+  border: 1px solid var(--q-line);
+  border-radius: 3px;
+  font: 10px var(--font-mono);
+  color: var(--q-muted);
+}
+.monaco-editor .q-selection-bar .q-sb-sep { width: 1px; height: 14px; background: var(--q-line-strong); }
+.monaco-editor .q-selection-bar .q-sb-off { padding: 0 4px; color: var(--q-muted); }
 .q-pair-match {
   background: color-mix(in srgb, var(--q-accent) 12%, transparent);
   border-bottom: 2px solid var(--q-accent);
