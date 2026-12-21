@@ -29,8 +29,8 @@ export const pages: Page[] = [
 ];
 
 /**
- * A row's control. `rowLimit`, `explorerMode`, `appTheme`, `syntaxTheme`, `readability`, `fontFamily` and `lineSpacing`
- * are custom rows drawn by the page itself.
+ * A row's control. `explorerMode`, `appTheme`, `syntaxTheme`, `readability`, `fontFamily` and `lineSpacing` are custom
+ * rows drawn by the page itself.
  */
 export type Control =
   | { kind: "appTheme" }
@@ -40,7 +40,6 @@ export type Control =
   | { kind: "switch" }
   | { kind: "segmented"; options: { value: string; label: string }[] }
   | { kind: "number"; min: number; max: number; unit: string; width?: number }
-  | { kind: "rowLimit" }
   | { kind: "explorerMode" }
   | { kind: "syntaxTheme" }
   | { kind: "text"; placeholder: string; maxLength: number; width?: number };
@@ -83,8 +82,6 @@ const PROD_CHECKLIST_RISKY = [
   { checked: true, text: "Grid edits and data imports" },
   { checked: false, text: "First query on a Prod database — SELECT runs without asking" },
 ] as const;
-
-const ROW_LIMIT_WARN = 1_000_000;
 
 const FONT_KEYWORDS = ["font", "typeface", "readable", "hard to read", "small text", "blurry", "dyslexia", "monospace", "consolas", "cascadia", "jetbrains"];
 const WEIGHT_OPTIONS = FONT_WEIGHTS.map((w) => ({ value: w, label: FONT_WEIGHT_LABELS[w] }));
@@ -299,18 +296,7 @@ export const settingDefs: SettingDef[] = [
     description: "Format document starts every JOIN on a new line.",
     control: { kind: "switch" }, engine: { only: "mssql", other: "On the other engines, Format document decides JOIN line breaks itself." },
   },
-  // Query execution
-  {
-    id: "maxRows", keys: ["maxRows"], page: "execution", group: "Results", label: "Rows fetched per result set",
-    description: "Querithm stops reading after this many rows. It is not TOP or LIMIT: the server still runs the whole query.",
-    control: { kind: "rowLimit" }, keywords: ["row limit", "max rows", "unlimited", "fetch", "50000"],
-    warning: (s) =>
-      s.maxRows === 0
-        ? "No limit keeps every fetched row in memory; a very large result can run Querithm out of memory."
-        : s.maxRows > ROW_LIMIT_WARN
-          ? `More than ${ROW_LIMIT_WARN.toLocaleString("en-US")} rows are kept in memory; a very large result can run Querithm out of memory.`
-          : null,
-  },
+  // Query execution (the row limit is set from the top bar: see `elsewhere` below)
   {
     id: "resultLayout", keys: ["resultLayout"], page: "execution", group: "Results", label: "Several result sets",
     description: "How a run that returns more than one result set is laid out, unless a tab chose its own in the Results tools.",
@@ -418,11 +404,42 @@ export const settingDefs: SettingDef[] = [
 ];
 
 /**
- * Settings keys deliberately not shown as rows: keybindings has its own page; the others are saved state rather than
+ * Settings keys deliberately not shown as rows: keybindings has its own page; maxRows is set from the top bar's row-limit
+ * button only (two-row top bar plan S1, owner 2026-12-21; `elsewhere` points there); the others are saved state rather than
  * preferences (custom group/profile order, per-database grouping, the Explorer window flags behind explorerMode, where the results panel is
  * docked, the diff dialogs' layout (their own toggle), the Connect dialog's recent profiles and its muted "name says prod" hints), or have no reader yet.
  */
-export const notRows: (keyof Settings)[] = ["keybindings", "explorerSchemaGroups", "groupOrder", "profileOrder", "recentProfiles", "prodHintMuted", "formatOnSave", "panelDock", "diffLayout"];
+export const notRows: (keyof Settings)[] = ["keybindings", "maxRows", "explorerSchemaGroups", "groupOrder", "profileOrder", "recentProfiles", "prodHintMuted", "formatOnSave", "panelDock", "diffLayout"];
+
+/** A setting that lives outside Settings, found by Settings search so a search for it never comes back empty. */
+export interface ElsewhereDef {
+  id: string;
+  label: string;
+  description: string;
+  keywords: string[];
+  /** The button that takes the user there. */
+  action: string;
+}
+
+export const elsewhere: ElsewhereDef[] = [
+  {
+    id: "rowLimit", label: "Row limit",
+    description: "How many rows Querithm reads of each result set. It is set from the row-limit button in the toolbar, beside Run.",
+    keywords: ["row limit", "rows fetched", "rows read", "max rows", "maximum rows", "unlimited", "no limit", "fetch", "50000", "result size"],
+    action: "Open the row limit menu",
+  },
+];
+
+/** The `elsewhere` entries whose label or keywords contain every word of the query (not the description: its everyday
+ *  words, "run" or "toolbar", would list it for unrelated searches). */
+export function searchElsewhere(query: string): ElsewhereDef[] {
+  const words = norm(query).split(" ").filter(Boolean);
+  if (!words.length) return [];
+  return elsewhere.filter((d) => {
+    const hay = norm([d.label, ...d.keywords].join(" "));
+    return words.every((w) => hay.includes(w));
+  });
+}
 
 export const defOf = (id: SettingDef["id"]) => settingDefs.find((d) => d.id === id)!;
 

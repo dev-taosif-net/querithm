@@ -2,7 +2,7 @@
 // Each row subscribes to its own values only, so a change re-renders that row, not the dialog.
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
-import { defaultSettings, settingLimits, useSettings, type Settings } from "../store/settings";
+import { defaultSettings, useSettings, type Settings } from "../store/settings";
 import { explorerAction } from "../explorer/explorerWindow";
 import { modeOf, type ExplorerMode } from "../explorer/layoutState";
 import { EngineChip, NumberField, Segmented, Switch } from "../app/controls";
@@ -45,8 +45,6 @@ function defaultText(def: SettingDef): string {
       return def.control.options.find((o) => o.value === v)?.label ?? String(v);
     case "number":
       return `${v} ${def.control.unit}`;
-    case "rowLimit":
-      return `${(v as number).toLocaleString("en-US")} rows`;
     case "explorerMode":
       return EXPLORER_MODES.find((m) => m.value === modeNow(defaultSettings))!.label;
     case "appTheme":
@@ -105,35 +103,6 @@ export function resetRow(def: SettingDef) {
   else set(defaultsOf(def));
 }
 
-/** The last number of rows used before "No limit" was ticked, so unticking it brings that number back. */
-let lastRowLimit = defaultSettings.maxRows;
-
-function RowLimit({ id, describedBy }: { id: string; describedBy: string }) {
-  const v = useSettings((s) => s.maxRows);
-  if (v > 0) lastRowLimit = v;
-  const none = v === 0;
-  return (
-    <span className="inline-flex items-start gap-3">
-      <NumberField
-        id={id}
-        label="Rows fetched per result set"
-        value={none ? lastRowLimit : v}
-        min={1}
-        max={settingLimits.maxRows.max}
-        unit="rows"
-        width={104}
-        disabled={none}
-        describedBy={describedBy}
-        onCommit={(n) => set({ maxRows: n })}
-      />
-      <label className="inline-flex items-center gap-1.5 h-7 text-[12px] text-fg">
-        <input type="checkbox" checked={none} aria-describedby={describedBy} onChange={(e) => set({ maxRows: e.target.checked ? 0 : lastRowLimit })} />
-        No limit
-      </label>
-    </span>
-  );
-}
-
 export function SettingRow({ def, announce }: { def: SettingDef; announce: (text: string) => void }) {
   // A font that finishes (or fails) loading changes a font row's warning without a settings change.
   const fontRow = def.keys.some((k) => k === "editorFontFamily" || k === "gridFontFamily");
@@ -186,9 +155,6 @@ export function SettingRow({ def, announce }: { def: SettingDef; announce: (text
         <TextField id={id} value={String(st.value ?? "")} placeholder={c.placeholder} maxLength={c.maxLength} width={c.width} describedBy={describedBy} disabledWhy={st.why}
           onCommit={(v) => set({ [key]: v } as Partial<Settings>)} />
       );
-      break;
-    case "rowLimit":
-      control = <RowLimit id={id} describedBy={describedBy} />;
       break;
     case "explorerMode":
       control = (

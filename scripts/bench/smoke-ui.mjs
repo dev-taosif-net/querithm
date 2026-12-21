@@ -1208,6 +1208,44 @@ try {
   await shot("01b-update-failed");
   await clickButton("Later");
   if (await page.evaluate(() => !document.querySelector('button[aria-label="Update to Querithm 9.9.9"]'))) errors.push("Update button vanished after a failed install");
+  // Two-row top bar plan S1: row 2's order in today's single bar (Format and Comment left of the connection, never beside
+  // Run; the row limit beside Run; the transaction last), and the row limit set from its toolbar button: the Settings row
+  // is gone, Settings search and the palette's "Row limit…" lead to the button's menu.
+  {
+    console.log("[step] top bar: row 2 order and the row limit button");
+    const want = ["New query", "Format document", "Toggle line comment", "Run", "Row limit:", "Plan:", "Begin transaction"];
+    const order = await page.evaluate((want) => {
+      const names = [...(document.querySelector('[role="toolbar"][aria-label="Query"]')?.querySelectorAll("button") ?? [])].map((b) => b.getAttribute("aria-label") ?? "");
+      return { at: want.map((p) => names.findIndex((n) => n.startsWith(p))), names, inApp: !!document.querySelector('[role="toolbar"][aria-label="App"] [aria-label^="Toggle line comment"]') };
+    }, want);
+    if (order.at.some((i, k) => i < 0 || (k > 0 && i <= order.at[k - 1]))) errors.push(`top bar: row 2 order is not ${want.join(" · ")}: ${JSON.stringify(order.names)}`);
+    if (order.inApp) errors.push("top bar: Comment is still in the App toolbar");
+    const face = () => page.evaluate(() => document.querySelector("[data-q-row-limit]")?.textContent?.trim() ?? null);
+    const menuOpen = () => page.waitForSelector('[role="menu"][aria-label="Rows read per result set"]', { timeout: 5_000 }).then(() => true, () => false);
+    const pick = (prefix) => page.evaluate((p) => [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].find((i) => i.getAttribute("aria-label")?.startsWith(p))?.click(), prefix);
+    if ((await face()) !== "50k") errors.push(`row limit: the button reads ${await face()}, expected 50k`);
+    await clickButton("Settings");
+    await page.waitForSelector('input[aria-label="Search settings"]', { timeout: 5_000 }).catch(() => errors.push("row limit: Settings did not open"));
+    await page.focus('input[aria-label="Search settings"]');
+    await page.keyboard.type("max rows");
+    await sleep(300);
+    if (!(await page.evaluate(() => !!document.querySelector('section[aria-label="In the toolbar"]')))) errors.push("row limit: Settings search for max rows found nothing");
+    await clickButton("Open the row limit menu");
+    if (!(await menuOpen())) errors.push("row limit: Settings search did not open the row limit menu");
+    await shot("01r-row-limit-menu");
+    await pick("10,000 rows");
+    await sleep(200);
+    if ((await face()) !== "10k") errors.push(`row limit: 10,000 rows left the button at ${await face()}`);
+    await clickButton("Go to table, proc, or command");
+    await page.waitForSelector('[role="combobox"]', { timeout: 5_000 }).catch(() => errors.push("row limit: the palette did not open"));
+    await page.keyboard.type(">row limit");
+    await sleep(200);
+    await page.keyboard.press("Enter");
+    if (!(await menuOpen())) errors.push("row limit: the palette's Row limit… did not open the menu");
+    await pick("50,000 rows");
+    await sleep(200);
+    if ((await face()) !== "50k") errors.push(`row limit: 50,000 rows left the button at ${await face()}`);
+  }
   const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);
   console.log("fixture", fx);
   await sleep(1500);

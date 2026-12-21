@@ -1,6 +1,6 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready; S0 done on 2026-12-22 (§4), the other slices not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
+**Status:** plan ready; S0 and S1 done on 2026-12-22 (§4), the other slices not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
 will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
 so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
@@ -103,6 +103,14 @@ The order puts the user-visible wins that need no frameless window first, so the
   - Also the toast path, and that a selection holding one real statement still runs.
 
 ### S1: row 2's order and the run-scope feedback (in today's single bar)
+
+- **Done 2026-12-22.** The Query toolbar has row 2's order; Run's face, the strip, the scope count
+  ([selectionScope.ts](../../src/editor/selectionScope.ts)), the Comment and Format faces, the TX buttons and the
+  row-limit button ([RowLimitChip.tsx](../../src/app/RowLimitChip.tsx)) are as below; the Settings row is gone and the
+  palette's "Row limit…" opens the button's menu. Run's mark shows nothing for a selection of comments or blank space
+  only (S0's rule). `TabState.maxRows` is gone: "Fetch all rows" lifts the limit for its own run only (it used to stay
+  on the tab, so every later run there read without a limit while the button showed the app-wide value). Beyond the plan, and why: ARCHITECTURE §16 "Row 2 of the two-row top bar in today's bar".
+  Open items it left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S1".
 
 - **Comment:** move `CommentButton` from the App toolbar into the Query toolbar, between New ▾ and the connection
   strip. Format joins it as a button (`query.format`, Ctrl+Shift+F). The roving-focus order follows.

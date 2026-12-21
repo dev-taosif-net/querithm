@@ -16,7 +16,7 @@ vi.mock("../commands", () => {
     "query.toggleActualPlan": ["Ctrl+M"], "tab.new": ["Ctrl+N"], "file.open": ["Ctrl+O"], "tab.reopenClosed": ["Ctrl+Shift+T"],
     "palette.connections": ["Ctrl+Shift+U"], "palette.databases": ["Ctrl+U"], "palette.objects": ["Ctrl+T"], "view.history": ["Ctrl+H"],
     "view.settings": ["Ctrl+,"], "nav.back": ["Alt+Left"], "nav.forward": ["Alt+Right"], "editor.toggleComment": ["Ctrl+/"],
-    "editor.blockComment": ["Shift+Alt+A"], "editor.statementComment": ["Ctrl+Alt+/"],
+    "editor.blockComment": ["Shift+Alt+A"], "editor.statementComment": ["Ctrl+Alt+/"], "query.format": ["Ctrl+Shift+F"],
     "editor.comment": ["Ctrl+K Ctrl+C"], "editor.uncomment": ["Ctrl+K Ctrl+U"],
     "editor.sectionComment": [], "editor.docHeaderComment": [], "editor.convertComment": [], "editor.stripComments": [],
   };
@@ -48,6 +48,10 @@ import { useConnections } from "../../store/connections";
 import { useDiag } from "../../store/diag";
 import { executionData } from "../../results/model";
 import { busySource, resetBusy, trackBusy, txBusyKey, TX_BUSY } from "../busy";
+import { useSelectionScope } from "../../editor/selectionScopeStore";
+import { defaultSettings, useSettings } from "../../store/settings";
+
+const defaultMaxRows = defaultSettings.maxRows;
 
 const ms: any = { id: "ms1", name: "Sales", engine: "mssql", environment: "dev", auth: "windows" };
 const pg: any = { id: "pg1", name: "Analytics", engine: "pg", environment: "prod", auth: "trust", color: "#ff0000" };
@@ -68,6 +72,7 @@ beforeEach(() => {
   useDiag.setState({ debugs: {} } as any);
   executionData.clear();
   useEngineStatus.setState({ state: "running" } as any);
+  useSelectionScope.setState({ byTab: {} });
   setTab();
 });
 afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
@@ -131,16 +136,17 @@ describe("TopBar: brand and navigation", () => {
     expect(face.parentElement?.className).toMatch(/\bborder\b/);
   });
 
-  it("has a Comment split button with the Commented Lines icon left of the search box, Shift+click block accelerator, dropdown actions, and statement preview", async () => {
+  it("has a Comment split button with the Commented Lines icon in the Query toolbar, Shift+click block accelerator, dropdown actions, and statement preview", async () => {
     const user = userEvent.setup();
     render(<TopBar />);
-    const commentBtn = btn("Toggle line comment");
+    const commentBtn = btn("Toggle line comment (Ctrl+/)");
     const caretBtn = btn("Comment options");
     expect(commentBtn.querySelector("svg")).not.toBeNull();
     expect(commentBtn).toHaveAttribute("title", "Toggle line comment (Ctrl+/) · Shift+click for block (Shift+Alt+A)");
     expect(commentBtn).toHaveAttribute("aria-keyshortcuts", "Ctrl+/");
     expect(caretBtn).toHaveAttribute("title", "Comment options");
-    expect(commentBtn.parentElement?.nextElementSibling).toBe(btn("Go to table, proc, or command"));
+    expect(screen.getByRole("toolbar", { name: "Query" })).toContainElement(commentBtn);
+    expect(screen.getByRole("toolbar", { name: "App" })).not.toContainElement(commentBtn);
     await user.click(commentBtn);
     expect(h.cmd["editor.toggleComment"]).toHaveBeenCalledTimes(1);
     expect(h.cmd["editor.blockComment"]).not.toHaveBeenCalled();
@@ -181,19 +187,19 @@ describe("TopBar: brand and navigation", () => {
     h.cmd["editor.blockComment"].mockClear();
     setTab({ readOnly: true });
     render(<TopBar />);
-    unavailable(btn("Toggle line comment"));
+    unavailable(btn("Toggle line comment (Ctrl+/)"));
     unavailable(btn("Comment options"));
-    expect(btn("Toggle line comment")).toHaveAttribute("title", "This tab is read-only");
-    fireEvent.click(btn("Toggle line comment"), { shiftKey: true });
+    expect(btn("Toggle line comment (Ctrl+/)")).toHaveAttribute("title", "This tab is read-only");
+    fireEvent.click(btn("Toggle line comment (Ctrl+/)"), { shiftKey: true });
     expect(h.cmd["editor.blockComment"]).not.toHaveBeenCalled();
 
     cleanup();
     useTabs.setState({ tabs: {}, order: [], activeId: undefined });
     render(<TopBar />);
-    unavailable(btn("Toggle line comment"));
+    unavailable(btn("Toggle line comment (Ctrl+/)"));
     unavailable(btn("Comment options"));
-    await user.click(btn("Toggle line comment"));
-    fireEvent.click(btn("Toggle line comment"), { shiftKey: true });
+    await user.click(btn("Toggle line comment (Ctrl+/)"));
+    fireEvent.click(btn("Toggle line comment (Ctrl+/)"), { shiftKey: true });
     expect(h.cmd["editor.toggleComment"]).not.toHaveBeenCalled();
     expect(h.cmd["editor.blockComment"]).not.toHaveBeenCalled();
   });
@@ -254,7 +260,7 @@ describe("TopBar: launch strip", () => {
     expect(btn("Change connection, now DEV Sales")).toHaveAttribute("title", "Change connection: Sales (Ctrl+Shift+U)");
   });
 
-  it("a long server name never hides the database: both names show at every width and each truncates on its own", () => {
+  it("a long server name never hides the database: the profile name gives way first, the database name truncates only past its floor", () => {
     const longServer = "reporting-warehouse-replica-eu-west-2";
     const longDb = "customer_lifetime_value_snapshots_2026";
     useProfiles.setState({ profiles: [{ ...ms, name: longServer }, pg], groups: [] });
@@ -269,17 +275,29 @@ describe("TopBar: launch strip", () => {
       expect(el.className).not.toMatch(/(^|\s)hidden(\s|$)/);
       expect(el.className).toMatch(/\btruncate\b/);
     }
-    // The server name keeps a 3ch floor; the database button keeps its own floor, so neither name can take the other's slot.
+    // The profile name is what people read to know where they are: 12 px, weight 500, full text colour (owner 2026-12-21).
+    expect(server.className).toMatch(/text-\[12px\]/);
+    expect(server.className).toMatch(/\bfont-medium\b/);
+    expect(server.className).toMatch(/\btext-fg\b/);
     expect(server.className).toMatch(/min-w-\[3ch\]/);
-    expect(btn(`Change database, now ${longDb}`).className).toMatch(/min-w-\[52px\]/);
-    // The database gets the larger share (1 : 1.6) and both names are set a size down so more of them fits.
-    expect(btn(`Change database, now ${longDb}`).className).toMatch(/flex-\[1\.6_1_0%\]/);
-    for (const el of [server, db]) expect(el.className).toMatch(/text-\[11px\]/);
+    // It shrinks 1000 times as fast as the database name, down to its floor (badge, logo, 3ch); the database then.
+    const serverBtn = btn(new RegExp(`Change connection, now DEV ${longServer}`));
+    const dbBtn = btn(`Change database, now ${longDb}`);
+    expect(serverBtn.className).toMatch(/flex-\[0_1000_auto\]/);
+    expect(serverBtn.className).toMatch(/!min-w-\[94px\]/);
+    expect(dbBtn.className).toMatch(/flex-\[0_1_auto\]/);
+    expect(dbBtn.className).toMatch(/min-w-\[52px\]/);
     // No chevron after the database name: that width goes to the name.
-    expect(btn(`Change database, now ${longDb}`).querySelector("svg")).toBeNull();
+    expect(dbBtn.querySelector("svg")).toBeNull();
     // Full names stay readable in the tooltips.
-    expect(btn(new RegExp(`Change connection, now DEV ${longServer}`))).toHaveAttribute("title", `Change connection: ${longServer} (Ctrl+Shift+U)`);
-    expect(btn(`Change database, now ${longDb}`)).toHaveAttribute("title", `Change database: ${longDb} (Ctrl+U)`);
+    expect(serverBtn).toHaveAttribute("title", `Change connection: ${longServer} (Ctrl+Shift+U)`);
+    expect(dbBtn).toHaveAttribute("title", `Change database: ${longDb} (Ctrl+U)`);
+  });
+
+  it("the strip has the width Run's F5 text gave up: 325 / 285 / 223 / 202 px", () => {
+    render(<TopBar />);
+    const names = screen.getByTestId("strip-server").closest("button")!.parentElement!;
+    for (const w of ["w-[223px]", "min-[1280px]:w-[285px]", "min-[1440px]:w-[325px]", "max-[1100px]:w-[202px]"]) expect(names.className.split(" ")).toContain(w);
   });
 
   it("a lost connection's Reconnect takes the engine logo's place, so both names keep their room", () => {
@@ -583,7 +601,7 @@ describe("TopBar: transaction", () => {
     expect(h.a.txAction).toHaveBeenCalledWith("t1", "begin");
   });
 
-  it("open: the TX clock ticks on its own, Commit / Rollback act; after 5 minutes the border goes to full strength", async () => {
+  it("open: the TX clock ticks on its own, Commit / Roll back act; after 5 minutes the border goes to full strength", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-01-01T00:10:00Z"));
     setTab({ txState: "open", txStartedAt: Date.now() - 65_000 });
@@ -597,31 +615,212 @@ describe("TopBar: transaction", () => {
     act(() => { vi.advanceTimersByTime(LONG_TX_MS); });
     expect(group.className).toMatch(/border-warn(\s|$)/);
     fireEvent.click(btn("Commit"));
-    fireEvent.click(btn("Rollback"));
+    fireEvent.click(btn("Roll back"));
     expect(h.a.txAction).toHaveBeenCalledWith("t1", "commit");
     expect(h.a.txAction).toHaveBeenCalledWith("t1", "rollback");
   });
 
-  it("unknown state shows TX ? with Commit / Rollback (never an available Begin Tx)", async () => {
+  it("unknown state shows TX ? with Commit / Roll back (never an available Begin Tx)", async () => {
     const user = userEvent.setup();
     setTab({ txState: "unknown" });
     render(<TopBar />);
     expect(screen.getByRole("group", { name: "Transaction state unknown" })).toBeInTheDocument();
     expect(screen.getByRole("timer")).toHaveTextContent("?");
     expect(screen.queryByRole("button", { name: "Begin transaction (Tx)" })).toBeNull();
-    await user.click(btn("Rollback"));
+    await user.click(btn("Roll back"));
     expect(h.a.txAction).toHaveBeenCalledWith("t1", "rollback");
   });
 
-  it("Commit / Rollback are unavailable while a query runs on the pinned connection", async () => {
+  it("Commit and Roll back are two 22 px buttons 4 px apart, last in the group, named even when only their icons show", () => {
+    setTab({ txState: "open", txStartedAt: Date.now() });
+    render(<TopBar />);
+    const group = screen.getByRole("group", { name: "Open transaction" });
+    const [commit, rollback] = [btn("Commit"), btn("Roll back")];
+    expect(group.className).toMatch(/\bgap-1\b/);
+    expect(commit.parentElement).toBe(group);
+    expect(rollback.previousElementSibling).toBe(commit);
+    expect(group.lastElementChild).toBe(rollback);
+    for (const b of [commit, rollback]) {
+      expect(b.className).toMatch(/!h-\[22px\]/);
+      // Below 1100 px the word goes, the name stays.
+      expect([...b.querySelectorAll("span")].some((x) => x.className.includes("max-[1100px]:hidden"))).toBe(true);
+    }
+  });
+
+  it("Commit / Roll back are unavailable while a query runs on the pinned connection", async () => {
     setTab({ txState: "open", txStartedAt: Date.now(), busy: true });
     render(<TopBar />);
-    for (const name of ["Commit", "Rollback"]) {
+    for (const name of ["Commit", "Roll back"]) {
       unavailable(btn(name));
       expect(btn(name)).toHaveAttribute("title", "Wait for the running query");
       await userEvent.setup().click(btn(name));
     }
     expect(h.a.txAction).not.toHaveBeenCalled();
+  });
+});
+
+// Slice S1 of docs/AuditReport/2026-12-21-two-row-top-bar.md: row 2's order and the run-scope feedback, in today's bar.
+describe("TopBar: row 2 order, Format and Comment, Run's scope count", () => {
+  const names = (toolbar: string) => within(screen.getByRole("toolbar", { name: toolbar })).getAllByRole("button").map((b) => b.getAttribute("aria-label"));
+  const scopeOf = (lines: number, commentsOnly = false, blank = false, uncomments = commentsOnly) => act(() => useSelectionScope.setState({ byTab: { t1: { lines, commentsOnly, blank, uncomments } } }));
+  const count = () => run().querySelector("[data-q-run-count]");
+
+  it("the Query toolbar reads New ▾ · Format · Comment ▾ · connection › database · Run ▾ · row limit · Plan ▾ · Tx; the App toolbar keeps search, history and settings", () => {
+    render(<TopBar />);
+    expect(names("Query")).toEqual([
+      "Go back", "Go forward", "New query", "More ways to open a query",
+      "Format document (Ctrl+Shift+F)", "Toggle line comment (Ctrl+/)", "Comment options",
+      "Change connection, now DEV Sales", "Change database, now Sales", "Run on DEV Sales › Sales", "More ways to run",
+      "Row limit: Querithm stops reading after 50,000 rows per result set. The server still runs the whole query.",
+      "Plan: estimated plan, does not run the query", "Plan options", "Begin transaction (Tx)",
+    ]);
+    expect(names("App")).toEqual(["Go to table, proc, or command", "Query history", "Settings"]);
+  });
+
+  it("with Production and an open transaction the order holds and the transaction comes last", () => {
+    setTab({ profileId: "pg1", txState: "open", txStartedAt: Date.now() });
+    render(<TopBar />);
+    const all = names("Query");
+    expect(all.slice(-4)).toEqual(["Plan: estimated plan, does not run the query", "Plan options", "Commit", "Roll back"]);
+    expect(all.indexOf("Toggle line comment (Ctrl+/)")).toBeLessThan(all.indexOf("Change connection, now PROD Analytics"));
+    expect(all.indexOf("Run on PROD Analytics › Sales")).toBeLessThan(all.findIndex((n) => n?.startsWith("Row limit:")));
+    expect(screen.getByText("PROD")).toBeInTheDocument();
+  });
+
+  it("Format and Comment are icon-only 30 px buttons, their names and shortcuts in the tooltip and the accessible name", async () => {
+    render(<TopBar />);
+    for (const name of ["Format document (Ctrl+Shift+F)", "Toggle line comment (Ctrl+/)"]) {
+      const b = btn(name);
+      expect(b.textContent).toBe("");
+      expect(b.querySelector("svg")).not.toBeNull();
+      expect(b.className).toMatch(/!w-\[30px\]/);
+    }
+    expect(btn("Format document (Ctrl+Shift+F)")).toHaveAttribute("title", "Format document (Ctrl+Shift+F)");
+    expect(btn("Format document (Ctrl+Shift+F)")).toHaveAttribute("aria-keyshortcuts", "Ctrl+Shift+F");
+    await userEvent.setup().click(btn("Format document (Ctrl+Shift+F)"));
+    expect(h.cmd["query.format"]).toHaveBeenCalledTimes(1);
+  });
+
+  it("Format on a notebook tab is unavailable and says why (its cells have their own editors)", () => {
+    setTab({ notebook: true });
+    render(<TopBar />);
+    unavailable(btn("Format document (Ctrl+Shift+F)"));
+    expect(btn("Format document (Ctrl+Shift+F)")).toHaveAttribute("title", "Format works in a query tab, not yet in a notebook");
+  });
+
+  it("Format waits for a query tab and does not change a read-only one, and says why", async () => {
+    setTab({ readOnly: true });
+    const { unmount } = render(<TopBar />);
+    unavailable(btn("Format document (Ctrl+Shift+F)"));
+    expect(btn("Format document (Ctrl+Shift+F)")).toHaveAttribute("title", "This tab is read-only");
+    await userEvent.setup().click(btn("Format document (Ctrl+Shift+F)"));
+    unmount();
+    useTabs.setState({ tabs: {}, order: [], activeId: undefined });
+    render(<TopBar />);
+    unavailable(btn("Format document (Ctrl+Shift+F)"));
+    expect(btn("Format document (Ctrl+Shift+F)")).toHaveAttribute("title", "Open a query first");
+    expect(h.cmd["query.format"]).not.toHaveBeenCalled();
+  });
+
+  it("Run shows ▶ Run with no F5 text, at the width of ■ Cancel, so Run ⇄ Cancel never moves the row; F5 is in its tooltip and name", () => {
+    render(<TopBar />);
+    expect(run()).toHaveTextContent(/^Run$/);
+    expect(run().className).toMatch(/!min-w-\[72px\]/);
+    expect(run()).toHaveAttribute("title", "Run on DEV Sales › Sales (F5)");
+    expect(run()).toHaveAttribute("aria-keyshortcuts", "F5");
+    act(() => {
+      view("running");
+      setTab({ activeExecutionId: "e1" });
+    });
+    expect(run()).toHaveTextContent(/^Cancel$/);
+    expect(run().className).toMatch(/!min-w-\[72px\]/);
+  });
+
+  it("the scope count: none without a selection, `2` with two lines, `2 --` in the warn colour when they are only comments", () => {
+    render(<TopBar />);
+    expect(count()).toBeNull();
+    scopeOf(2);
+    expect(count()).toHaveTextContent(/^2$/);
+    expect(count()!.className).toMatch(/\btext-fg\b/);
+    expect(run()).toHaveAttribute("aria-label", "Run selection: 2 lines, on DEV Sales › Sales");
+    expect(run()).toHaveAttribute("title", "Run selection: 2 lines, on DEV Sales › Sales (F5)");
+    scopeOf(1);
+    expect(run()).toHaveAttribute("aria-label", "Run selection: 1 line, on DEV Sales › Sales");
+    scopeOf(2, true);
+    expect(count()).toHaveTextContent(/^2 --$/);
+    expect(count()!.className).toMatch(/\btext-warn\b/);
+    expect(run()).toHaveAttribute("aria-label", "Run selection: 2 lines, only comments: nothing runs");
+    // Blank space only: nothing runs either, in the warn colour, without the comment marks.
+    scopeOf(2, false, true);
+    expect(count()).toHaveTextContent(/^2$/);
+    expect(count()!.className).toMatch(/\btext-warn\b/);
+    expect(run()).toHaveAttribute("aria-label", "Run selection: 2 lines, only blank space: nothing runs");
+    scopeOf(2, true);
+    // It sits over the corner (absolute, ignores the pointer): the button keeps its width.
+    expect(count()!.className).toMatch(/\babsolute\b/);
+    expect(count()!.className).toMatch(/pointer-events-none/);
+    expect(count()).toHaveAttribute("aria-hidden", "true");
+    scopeOf(0);
+    expect(count()).toBeNull();
+  });
+
+  it("no count while running (Cancel ends the whole run), without a tab, or without a connection", () => {
+    scopeOf(3);
+    setTab({ activeExecutionId: "e1" });
+    view("running");
+    const { unmount } = render(<TopBar />);
+    expect(count()).toBeNull();
+    unmount();
+    useExecutions.setState({ views: {} });
+    setTab({ profileId: undefined });
+    const r2 = render(<TopBar />);
+    expect(count()).toBeNull();
+    expect(run()).toHaveAttribute("aria-label", "Run (choose a connection first)");
+    r2.unmount();
+    useTabs.setState({ tabs: {}, order: [], activeId: undefined });
+    render(<TopBar />);
+    expect(count()).toBeNull();
+    expect(run()).toHaveAttribute("aria-label", "Run (open a query first)");
+  });
+
+  it("Comment's face: muted at rest, accent with lines selected, warn and Uncomment when they are only comments", () => {
+    render(<TopBar />);
+    const face = () => screen.getByRole("toolbar", { name: "Query" }).querySelector<HTMLElement>("[data-q-comment-face]")!;
+    expect(face().dataset.qCommentFace).toBe("rest");
+    expect(face().className).toMatch(/\btext-muted\b/);
+    scopeOf(2);
+    expect(face().dataset.qCommentFace).toBe("selection");
+    expect(face().className).toMatch(/\btext-accent\b/);
+    expect(face()).toHaveAttribute("aria-label", "Toggle line comment (Ctrl+/)");
+    scopeOf(2, true);
+    expect(face().dataset.qCommentFace).toBe("uncomment");
+    expect(face().className).toMatch(/\btext-warn\b/);
+    expect(face()).toHaveAttribute("aria-label", "Uncomment the selected lines (Ctrl+/)");
+    expect(face()).toHaveAttribute("title", "Uncomment the selected lines (Ctrl+/) · Shift+click for block (Shift+Alt+A)");
+    expect(face().textContent).toBe("");
+    // Only comments to Run, but Ctrl+/ would comment them again (`-- a` and `GO` lines): no Uncomment.
+    scopeOf(2, true, false, false);
+    expect(face().dataset.qCommentFace).toBe("selection");
+    expect(face()).toHaveAttribute("aria-label", "Toggle line comment (Ctrl+/)");
+    // Blank lines are not comments: nothing to uncomment.
+    scopeOf(2, false, true);
+    expect(face().dataset.qCommentFace).toBe("selection");
+  });
+
+  it("another tab's selection changes nothing here", () => {
+    render(<TopBar />);
+    act(() => useSelectionScope.setState({ byTab: { t2: { lines: 4, commentsOnly: true, blank: false, uncomments: false } } }));
+    expect(count()).toBeNull();
+    expect(screen.getByRole("toolbar", { name: "Query" }).querySelector<HTMLElement>("[data-q-comment-face]")!.dataset.qCommentFace).toBe("rest");
+  });
+
+  it("the row limit sits beside Run and reads the app-wide setting", () => {
+    useSettings.setState({ maxRows: 10_000 });
+    render(<TopBar />);
+    const chip = btn(/^Row limit:/);
+    expect(chip).toHaveTextContent("10k");
+    expect(chip.previousElementSibling).toContainElement(run());
+    useSettings.setState({ maxRows: defaultMaxRows });
   });
 });
 
@@ -886,6 +1085,10 @@ describe("TopBar and status bar: busy feedback (ARCHITECTURE §16)", () => {
     const end = pending("session t1", "Connecting to Sales…", [busySource.tab("t1"), busySource.session("t1")], "Connecting…");
     const r = btn("Run: Connecting to Sales…");
     expect(r).toHaveAttribute("aria-busy", "true");
+    // No selection count while it connects: the name says Connecting…, the corner would say something else.
+    act(() => useSelectionScope.setState({ byTab: { t1: { lines: 2, commentsOnly: true, blank: false, uncomments: true } } }));
+    expect(r.querySelector("[data-q-run-count]")).toBeNull();
+    act(() => useSelectionScope.setState({ byTab: {} }));
     // Run joins the opening session (Tx, Explain) or says the run is still starting: the same as F5.
     fireEvent.click(r);
     expect(h.cmd["query.run"]).toHaveBeenCalledTimes(1);
@@ -904,8 +1107,8 @@ describe("TopBar and status bar: busy feedback (ARCHITECTURE §16)", () => {
     const end = pending(txBusyKey("t1"), TX_BUSY.commit, busySource.tab("t1"));
     expect(btn("Commit")).toHaveAttribute("aria-busy", "true");
     unavailable(btn("Commit"));
-    unavailable(btn("Rollback"));
-    expect(btn("Rollback")).not.toHaveAttribute("aria-busy");
+    unavailable(btn("Roll back"));
+    expect(btn("Roll back")).not.toHaveAttribute("aria-busy");
     fireEvent.click(btn("Commit"));
     expect(h.a.txAction).not.toHaveBeenCalled();
     await end();

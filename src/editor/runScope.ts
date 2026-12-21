@@ -10,6 +10,8 @@ import { monaco } from "./monaco";
 import { editorForTab, focusedEditor, getModel } from "./editors";
 import { statementBoundsAt } from "./completion";
 import { statementCommentScope } from "./smartComment";
+import { runnableKind, type RunnableKind } from "./runnable";
+import { refreshSelectionScope } from "./selectionScope";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { dialectForLanguage, dialectOf } from "../engines";
@@ -18,13 +20,21 @@ import type { Dialect } from "../ipc/contract";
 /** `auto`: what F5 runs (selection, else everything); `statement`: what Ctrl+Shift+Enter runs. */
 export type ScopeMode = "auto" | "statement";
 
-/** Offsets `mode` executes, as runQuery picks them (token-based statement bounds, never regex); null when nothing runs. */
+/**
+ * Offsets `mode` executes, as runQuery picks them (token-based statement bounds, never regex); null when nothing runs:
+ * a text of blank space or comments only, which Run does not send (runnable.ts), so it is not marked either.
+ */
 export function runScopeRange(
   text: string, selection: { start: number; end: number } | null, cursor: number, mode: ScopeMode, dialect: Dialect,
+  /** What the selection holds, when already read (selectionScope.ts): not lexed again. */
+  selectionKind?: RunnableKind,
 ): { start: number; end: number } | null {
-  if (selection && selection.end > selection.start) return selection;
-  const r = mode === "statement" ? statementBoundsAt(text, cursor, dialect) : { start: 0, end: text.length };
-  return text.slice(r.start, r.end).trim() ? r : null;
+  const selected = !!selection && selection.end > selection.start;
+  const r = selected ? selection : mode === "statement" ? statementBoundsAt(text, cursor, dialect) : { start: 0, end: text.length };
+  // The whole script is the editor's own text (cached); a selection or a statement is lexed apart from the cache.
+  const whole = r.start === 0 && r.end === text.length;
+  const kind = (selected && selectionKind) || runnableKind(whole ? text : text.slice(r.start, r.end), dialect, { cache: whole });
+  return kind === "code" ? r : null;
 }
 
 /**
@@ -77,6 +87,8 @@ function mark(editor: monaco.editor.ICodeEditor, model: monaco.editor.ITextModel
 
 export function showRunScope(tabId: string, mode: ScopeMode) {
   clearRunScope();
+  // Before Run: what the selection holds is read now, so Run's count says it (selectionScope.ts), and the mark uses it.
+  const kind = refreshSelectionScope(tabId);
   const editor = editorForTab(tabId);
   const model = getModel(tabId);
   if (!editor || !model || editor.getModel() !== model) return;
@@ -88,7 +100,7 @@ export function showRunScope(tabId: string, mode: ScopeMode) {
       : null;
   const pos = editor.getPosition();
   const text = model.getValue();
-  const r = runScopeRange(text, selection, pos ? model.getOffsetAt(pos) : 0, mode, dialectOf(profile?.engine));
+  const r = runScopeRange(text, selection, pos ? model.getOffsetAt(pos) : 0, mode, dialectOf(profile?.engine), kind);
   if (!r) return;
   const m = markedRange(text, r, !!selection);
   mark(editor, model, m.start, m.end, profile?.environment === "prod");

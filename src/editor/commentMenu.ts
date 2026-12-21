@@ -23,7 +23,7 @@ export function isApplyingCommentEdit(): boolean {
   return applyingCommentEdit;
 }
 
-function commentOptions(): CommentOptions {
+export function commentOptions(): CommentOptions {
   const s = useSettings.getState();
   return {
     advanceCursor: s.commentAdvanceCursor,

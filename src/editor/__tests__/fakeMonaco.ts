@@ -83,6 +83,8 @@ export class FakeEditor {
   getDomNode() { return this.dom; }
   selectionCbs = new Set<(e: unknown) => void>();
   onDidChangeCursorSelection(cb: (e: unknown) => void) { this.selectionCbs.add(cb); return { dispose: () => void this.selectionCbs.delete(cb) }; }
+  mouseUpCbs: Array<(e: unknown) => void> = [];
+  onMouseUp(cb: (e: unknown) => void) { this.mouseUpCbs.push(cb); return { dispose() {} }; }
   cursorPositionCbs: Array<(e: unknown) => void> = [];
   onDidChangeCursorPosition(cb: (e: unknown) => void) { this.cursorPositionCbs.push(cb); return { dispose() {} }; }
   constructor(public host: unknown, public opts: Record<string, unknown>) {}

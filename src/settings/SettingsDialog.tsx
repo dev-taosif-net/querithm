@@ -5,7 +5,8 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 
 import { Modal } from "../app/Modal";
 import { Icon, type IconName } from "../app/icons";
 import { retrySettingsSave, useSettingsStatus } from "../store/settings";
-import { pages, searchPages, searchSettings, type PageId, type SettingDef } from "./registry";
+import { pages, searchElsewhere, searchPages, searchSettings, type ElsewhereDef, type PageId, type SettingDef } from "./registry";
+import { openRowLimitMenu } from "../app/rowLimit";
 import { controlId, GroupedRows, SettingsPage } from "./SettingRow";
 import { KeyboardPage, searchCommands } from "./KeyboardPage";
 import { AboutPage, useAppInfo } from "./AboutPage";
@@ -26,6 +27,8 @@ let lastPage: PageId = "appearance";
 
 interface Results {
   rows: SettingDef[];
+  /** Settings set outside this dialog (the row limit, in the toolbar). */
+  elsewhere: ElsewhereDef[];
   commands: number;
   pageHits: PageId[];
   count: Partial<Record<PageId, number>>;
@@ -34,13 +37,14 @@ interface Results {
 
 function search(query: string): Results {
   const rows = searchSettings(query);
+  const elsewhere = searchElsewhere(query);
   const commands = searchCommands(query).length;
   const pageHits = searchPages(query).map((p) => p.id);
   const count: Partial<Record<PageId, number>> = {};
   for (const r of rows) count[r.page] = (count[r.page] ?? 0) + 1;
   if (commands) count.keyboard = (count.keyboard ?? 0) + commands;
   for (const p of pageHits) count[p] ??= 0;
-  return { rows, commands, pageHits, count, total: rows.length + commands };
+  return { rows, elsewhere, commands, pageHits, count, total: rows.length + elsewhere.length + commands };
 }
 
 function SaveStatus() {
@@ -105,11 +109,8 @@ export function SettingsDialog({ close, page: initialPage, focus }: { close: () 
     if (!results) return;
     const t = setTimeout(() => {
       const pagesHit = Object.keys(results.count).length;
-      setStatus(
-        results.total || pagesHit
-          ? `${results.total} ${results.total === 1 ? "result" : "results"} on ${pagesHit} ${pagesHit === 1 ? "page" : "pages"}.`
-          : `No settings match “${query.trim()}”.`,
-      );
+      const where = [pagesHit ? `on ${pagesHit} ${pagesHit === 1 ? "page" : "pages"}` : "", results.elsewhere.length ? "in the toolbar" : ""].filter(Boolean).join(" and ");
+      setStatus(results.total || pagesHit ? `${results.total} ${results.total === 1 ? "result" : "results"} ${where}.` : `No settings match “${query.trim()}”.`);
     }, 500);
     return () => clearTimeout(t);
   }, [results, query]);
@@ -225,7 +226,7 @@ export function SettingsDialog({ close, page: initialPage, focus }: { close: () 
       >
         {results ? (
           <div key="search" className="q-settings-page-in">
-            <SearchResults results={results} query={query.trim()} open={open} announce={announce} />
+            <SearchResults results={results} query={query.trim()} open={open} announce={announce} close={close} />
           </div>
         ) : page === "keyboard" ? (
           <div key="keyboard" className="q-settings-page-in">
@@ -248,9 +249,9 @@ export function SettingsDialog({ close, page: initialPage, focus }: { close: () 
   );
 }
 
-function SearchResults({ results, query, open, announce }: { results: Results; query: string; open: (p: PageId) => void; announce: (t: string) => void }) {
+function SearchResults({ results, query, open, announce, close }: { results: Results; query: string; open: (p: PageId) => void; announce: (t: string) => void; close: () => void }) {
   const hitPages = pages.filter((p) => results.count[p.id] !== undefined);
-  if (!hitPages.length)
+  if (!hitPages.length && !results.elsewhere.length)
     return (
       <div className="py-10 text-center text-[12px] text-muted">
         No settings match “{query}”.
@@ -258,6 +259,31 @@ function SearchResults({ results, query, open, announce }: { results: Results; q
     );
   return (
     <>
+      {results.elsewhere.length > 0 && (
+        <section className="mb-6" aria-label="In the toolbar">
+          <h2 className="text-[13px] font-semibold text-fg mb-1">In the toolbar</h2>
+          {results.elsewhere.map((d) => (
+            <div key={d.id} className="flex items-start gap-4 py-2.5 border-b border-line">
+              <div className="flex-1 min-w-0">
+                <div className="text-[12px] font-medium text-fg">{d.label}</div>
+                <p id={`elsewhere-${d.id}`} className="text-[11px] text-muted mt-0.5">{d.description}</p>
+              </div>
+              <button
+                type="button"
+                className="q-btn shrink-0"
+                aria-describedby={`elsewhere-${d.id}`}
+                onClick={() => {
+                  // Settings closes first, so focus lands in the menu and not back in a closing dialog.
+                  close();
+                  openRowLimitMenu();
+                }}
+              >
+                {d.action}
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
       {hitPages.map((p) => {
         const rows = results.rows.filter((r) => r.page === p.id);
         return (

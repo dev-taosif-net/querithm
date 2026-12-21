@@ -30,6 +30,7 @@ import { pinShown, setResultLayout, toggleResultMaximized } from "../results/res
 import { stepUiScale } from "./uiScale";
 import { GOTO_COLUMN, GOTO_COLUMN_KEYS, openGoToColumn } from "../results/goToColumn";
 import { applyReadability, openFontSettings, stepFontSize } from "../settings/fontSettings";
+import { openRowLimitMenu } from "./rowLimit";
 
 export interface Command {
   id: string;
@@ -40,6 +41,8 @@ export interface Command {
   enabled?: () => boolean;
   /** Only while focus is inside the matching area (its keys mean something else elsewhere). */
   scope?: "results" | "editor";
+  /** More words the palette finds it by ("max rows" finds Row limit…). */
+  keywords?: string[];
 }
 
 const withTab = (f: (id: string) => unknown) => () => {
@@ -63,6 +66,11 @@ export const commands: Command[] = [
     run: withTab((id) => useTabs.getState().update(id, { actualPlan: !useTabs.getState().tabs[id].actualPlan })),
   },
   { id: "query.actualPlan", title: "Run with actual plan", category: "Query", run: withTab((id) => showPlan(id, "actual")) },
+  // The row limit is set only from the top bar's button (two-row top bar plan S1); this opens its menu.
+  {
+    id: "query.rowLimit", title: "Row limit…", category: "Query", keywords: ["max rows", "maximum rows", "unlimited", "rows fetched", "rows read", "fetch", "result size"],
+    run: () => void openRowLimitMenu(),
+  },
   { id: "query.format", title: "Format document", keys: ["Ctrl+Shift+F"], category: "Editor", run: withTab(formatTab) },
   { id: "editor.toggleComment", title: "Toggle line comment", keys: ["Ctrl+/"], category: "Editor", run: withTab((id) => commentLines(id, "toggle")) },
   // The Ctrl+K chords (SSMS layout) are Monaco's own bindings and are listed here for display: the dispatcher matches

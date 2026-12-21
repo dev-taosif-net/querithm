@@ -90,7 +90,7 @@ function NoticeBody({ tab, notice: n }: { tab: TabState; notice: Notice }) {
         type="button"
         className={link}
         onClick={() => {
-          useTabs.getState().update(tab.id, { maxRows: 0 });
+          // This run only: the next F5 reads with the row limit again, as the toolbar's row-limit button shows it.
           void runQuery(tab.id, { options: { maxRows: 0 } });
         }}
       >

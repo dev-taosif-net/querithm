@@ -4,7 +4,7 @@ vi.mock("../../ipc/client", () => ({ rpc: vi.fn(async () => undefined) }));
 
 import { defaultSettings, type Settings } from "../../store/settings";
 import { ENGINE_LIST, ENGINES } from "../../engines";
-import { defaultsOf, defOf, isModified, notRows, pages, searchPages, searchSettings, settingDefs } from "../registry";
+import { defaultsOf, defOf, isModified, notRows, pages, searchElsewhere, searchPages, searchSettings, settingDefs } from "../registry";
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...defaultSettings, ...over });
 
@@ -13,6 +13,18 @@ describe("settings registry", () => {
     const shown = settingDefs.flatMap((d) => d.keys);
     expect(new Set(shown).size).toBe(shown.length);
     expect([...shown, ...notRows].sort()).toEqual(Object.keys(defaultSettings).sort());
+  });
+
+  // Two-row top bar plan S1 (owner 2026-12-21): the row limit is set only from the toolbar's row-limit button.
+  it("the row limit is no Settings row; a search for it finds where it lives instead of nothing", () => {
+    expect(settingDefs.some((d) => d.keys.includes("maxRows"))).toBe(false);
+    expect(notRows).toContain("maxRows");
+    for (const q of ["row limit", "max rows", "unlimited", "Rows fetched", "no limit"]) {
+      expect(searchSettings(q).some((d) => d.keys.includes("maxRows")), q).toBe(false);
+      expect(searchElsewhere(q).map((d) => d.id), q).toEqual(["rowLimit"]);
+    }
+    expect(searchElsewhere("font")).toEqual([]);
+    expect(searchElsewhere("  ")).toEqual([]);
   });
 
   it("rows have unique ids, known pages and their defaults inside their own range and choices", () => {
@@ -51,10 +63,6 @@ describe("settings registry", () => {
   });
 
   it("risky values carry a warning; safe ones don't", () => {
-    const w = defOf("maxRows").warning!;
-    expect(w(s({ maxRows: 0 }))).toMatch(/No limit/);
-    expect(w(s({ maxRows: 2_000_000 }))).toMatch(/1,000,000/);
-    expect(w(s({ maxRows: 1_000_000 }))).toBeNull();
     expect(defOf("autosave").warning!(s({ autosave: false }))).toMatch(/lost/);
     expect(defOf("autoUpdateCheck").warning!(s({ autoUpdateCheck: false }))).toMatch(/fixes/);
     expect(defOf("autoUpdateCheck").warning!(s())).toBeNull();

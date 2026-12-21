@@ -806,7 +806,8 @@ async function sendRun(
   if (wasLost) notes.push(NEW_MEMORY_DATABASE_NOTE);
   const s = useSettings.getState();
   const options: ExecuteOptions = {
-    maxRows: t.maxRows ?? s.maxRows,
+    // App-wide (the top bar's row-limit button); "Fetch all rows" lifts it for one run through `extra`.
+    maxRows: s.maxRows,
     statisticsIo: engine.statisticsIo && s.statisticsIo,
     statisticsTime: engine.statisticsTime && s.statisticsTime,
     actualPlan: actualPlanWithRun(profile.engine) && t.actualPlan,

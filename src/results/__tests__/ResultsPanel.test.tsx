@@ -268,7 +268,8 @@ describe("ResultsPanel with data", () => {
     await screen.findByTestId("grid");
     expect(screen.getByText(/row limit reached/)).toBeTruthy();
     fireEvent.click(screen.getByText("Fetch all rows"));
-    expect(useTabs.getState().tabs.tab1.maxRows).toBe(0);
+    // One run only: the tab keeps no override, so the next F5 has the row limit the toolbar shows (two-row top bar S1).
+    expect(useTabs.getState().tabs.tab1).not.toHaveProperty("maxRows");
     expect(actions.runQuery).toHaveBeenCalledWith("tab1", { options: { maxRows: 0 } });
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("warn", expect.stringContaining("the copy holds the fetched rows only")));

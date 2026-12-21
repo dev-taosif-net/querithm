@@ -48,6 +48,7 @@ vi.mock("../actions", () => ({ installExecutionListeners: () => h.calls.push("ex
 vi.mock("../commands", () => ({ installKeybindings: () => h.calls.push("keys") }));
 vi.mock("../middleClickPaste", () => ({ installMiddleClickPasteGuard: () => h.calls.push("paste") }));
 vi.mock("../navigation", () => ({ installNavigation: () => h.calls.push("navigation") }));
+vi.mock("../../editor/selectionScope", () => ({ installSelectionScope: () => () => {} }));
 vi.mock("../engineStatus", () => {
   class EngineDown extends Error {}
   return {
