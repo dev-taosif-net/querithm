@@ -30,6 +30,8 @@ vi.mock("../export", () => ({
 }));
 vi.mock("../../app/actions", () => ({ runQuery: vi.fn(), setBottomTab: vi.fn(), showRun: vi.fn() }));
 vi.mock("../reveal", () => ({ revealEditorLine: vi.fn() }));
+// F4 asks the editor where the cursor is (panelActions); no editor here.
+vi.mock("../../editor/editors", () => ({ editorForTab: () => undefined }));
 vi.mock("../gridEdit", async (orig) => ({ ...(await orig<typeof import("../gridEdit")>()), applyChanges: vi.fn(), reviewChanges: vi.fn(), scheduleTokens: vi.fn() }));
 vi.mock("../../store/ui", async (orig) => ({ ...(await orig<typeof import("../../store/ui")>()), toast }));
 
@@ -50,6 +52,21 @@ import { MAX_MOUNTED, SIDE_TOO_NARROW } from "../resultLayout";
 import { CompactSelection } from "@glideapps/glide-data-grid";
 import { gridView } from "../ResultGrid";
 import { exportResultSet } from "../export";
+import { stepError, stepOutput } from "../panelActions";
+import { stubLedgerLayout } from "../../app/__tests__/ledgerLayout";
+
+/** A typical "no such object" error of each engine, as its driver words it. */
+const ENGINE_ERROR: Record<Engine, string> = {
+  mssql: "Invalid object name 'dbo.Invoce'.",
+  pg: 'relation "invoce" does not exist',
+  mySql: "Table 'shop.invoce' doesn't exist",
+  oracle: "ORA-00942: table or view does not exist",
+  sqlite: "no such table: invoce",
+  duckDb: "Catalog Error: Table with name invoce does not exist!",
+  clickHouse: "Code: 60. DB::Exception: Unknown table expression identifier 'invoce'. (UNKNOWN_TABLE)",
+  cockroachDb: 'relation "invoce" does not exist',
+  tiDb: "Table 'shop.invoce' doesn't exist",
+};
 
 beforeAll(async () => {
   await import("../ResultGrid");
@@ -469,5 +486,53 @@ describe("every engine: the layouts never depend on the engine", () => {
     act(() => useTabs.getState().update("tab1", { resultLayout: "side" }));
     await waitFor(() => expect(layoutAttr()).toBe("side"));
     expect(screen.getAllByTestId("grid")).toHaveLength(2);
+  });
+});
+
+// Chips 100 px wide, 4 px apart, in a 300 px strip (ledgerLayout.ts): two chips are in view at a time.
+describe("the ledger strip with many result sets (chips overflow S1)", () => {
+  let lay: ReturnType<typeof stubLedgerLayout>;
+  beforeEach(() => void (lay = stubLedgerLayout()));
+  afterEach(() => lay.restore());
+  const errAt = (engine: Engine): ServerMessage => ({ executionId: "e1", severity: "error", message: ENGINE_ERROR[engine], batchIndex: 0, ts: 1, editorLine: 6 }) as ServerMessage;
+  /** Ten sets with an error after the fifth: s0…s4, e0, s5…s9. */
+  const tenWithError = (engine: Engine = "mssql", layout: "tabs" | "stacked" = "tabs") =>
+    setup(10, layout, { state: "failed", messages: [errAt(engine)], setAfter: Object.fromEntries(Array.from({ length: 10 }, (_, i) => [i, i < 5 ? 0 : 1])) });
+  const selectedChip = () => document.querySelector<HTMLElement>("[data-q-chip][aria-selected=true]")?.dataset.qChip;
+
+  it("Alt+PageDown / Alt+PageUp and F4 / Shift+F4 (keys and palette) keep the selected chip in view", async () => {
+    tenWithError();
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(lay.inView()).toEqual(["s0", "s1"]);
+    for (let i = 0; i < 8; i++) act(() => stepOutput("tab1", 1));
+    expect(selectedChip()).toBe("s7");
+    expect(lay.inView()).toContain("s7");
+    act(() => stepError("tab1", -1));
+    expect(selectedChip()).toBe("e0");
+    expect(lay.inView()).toContain("e0");
+    for (let i = 0; i < 5; i++) act(() => stepOutput("tab1", -1));
+    expect(selectedChip()).toBe("s0");
+    expect(lay.scroller().scrollLeft).toBe(0);
+  });
+
+  it("a click on a Stacked pane selects its set and brings its chip into view", async () => {
+    tenWithError("mssql", "stacked");
+    render(<LivePanel />);
+    await waitFor(() => expect(sections().length).toBeGreaterThan(8));
+    fireEvent.pointerDown(sections().find((s) => s.dataset.qPaneKey === "e1:8")!);
+    expect(useTabs.getState().tabs.tab1.resultIndex).toBe(8);
+    await waitFor(() => expect(lay.inView()).toContain("s8"));
+  });
+
+  it.each(Object.keys(ENGINES) as Engine[])("%s: F4 shows the error chip of a run of ten sets, wherever the strip was", async (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });
+    tenWithError(engine);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(lay.inView()).not.toContain("e0");
+    act(() => stepError("tab1", 1));
+    expect(selectedChip()).toBe("e0");
+    expect(lay.inView()).toContain("e0");
   });
 });

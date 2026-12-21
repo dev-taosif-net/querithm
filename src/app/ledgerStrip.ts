@@ -1,0 +1,228 @@
+// The ledger's chip strip (§12 bottom panel; chips overflow plan 2026-12-21, S1–S2): the chips scroll sideways, edge
+// fades show which side cuts a chip, the selected chip is kept in view, and the chips out of view are counted for the
+// "≡ N" list and the error pin. Modelled on the editor tab strip (hiddenTabs.ts `useStripLayout`): all of it is DOM
+// work in one observer per strip, at most one measure per frame, and a scroll, a resize or a chip whose row count grows
+// re-renders nothing until what is out of view changes.
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+
+/** What is out of view: drives the "≡ N" count and the error pin. */
+export interface LedgerFit {
+  /** Chips not entirely inside the strip. */
+  hidden: number;
+  /** Error chips among them. */
+  hiddenErrors: number;
+  /** The first of those error chips in ledger order (what the error pin selects). */
+  firstHiddenError?: number;
+  /** The compared chip (dashed) is among them. */
+  comparedHidden: boolean;
+}
+
+export const NO_FIT: LedgerFit = { hidden: 0, hiddenErrors: 0, comparedHidden: false };
+
+/** Fractional chip widths at 125 % / 150 % scale round differently from the strip's edge (as `hiddenIds`). */
+const SLACK = 1;
+/** Room left beside a revealed chip when there are more chips that way, so the next one shows cut, under the fade. */
+const REVEAL_MARGIN = 24;
+
+export interface ChipBox {
+  left: number;
+  width: number;
+}
+
+/** The range of chips entirely inside [scrollLeft, scrollLeft + width], by binary search (boxes in strip order). */
+export function visibleRange(count: number, box: (i: number) => ChipBox, scrollLeft: number, width: number): { first: number; last: number } {
+  const lo = scrollLeft - SLACK;
+  const hi = scrollLeft + width + SLACK;
+  // First chip that starts at or after the left edge.
+  let a = 0;
+  let b = count;
+  while (a < b) {
+    const m = (a + b) >> 1;
+    if (box(m).left < lo) a = m + 1;
+    else b = m;
+  }
+  const first = a;
+  // Last chip that ends at or before the right edge.
+  a = -1;
+  b = count - 1;
+  while (a < b) {
+    const m = (a + b + 1) >> 1;
+    const r = box(m);
+    if (r.left + r.width <= hi) a = m;
+    else b = m - 1;
+  }
+  return { first, last: a };
+}
+
+/** Out of view: outside [first, last] (every chip when the range is empty). */
+export function fitOf(count: number, range: { first: number; last: number }, errors: readonly number[], compared: number): LedgerFit {
+  const { first, last } = range;
+  const shown = last >= first ? last - first + 1 : 0;
+  const out = (i: number) => shown === 0 || i < first || i > last;
+  let hiddenErrors = 0;
+  let firstHiddenError: number | undefined;
+  for (const i of errors) {
+    if (!out(i)) continue;
+    hiddenErrors++;
+    firstHiddenError ??= i;
+  }
+  return { hidden: count - shown, hiddenErrors, firstHiddenError, comparedHidden: compared >= 0 && out(compared) };
+}
+
+const sameFit = (a: LedgerFit, b: LedgerFit) =>
+  a.hidden === b.hidden && a.hiddenErrors === b.hiddenErrors && a.firstHiddenError === b.firstHiddenError && a.comparedHidden === b.comparedHidden;
+
+/**
+ * The scrollLeft that shows the chip [left, left + width) entirely in a strip of `view` px, scrolled to `scrollLeft`,
+ * with `max` the furthest it scrolls; unchanged when it is already in view.
+ */
+export function revealLeft(left: number, width: number, scrollLeft: number, view: number, max: number): number {
+  const margin = Math.max(0, Math.min(REVEAL_MARGIN, (view - width) / 2));
+  let to = scrollLeft;
+  if (left < scrollLeft - SLACK) to = left - margin;
+  else if (left + width > scrollLeft + view + SLACK) to = left + width + margin - view;
+  return Math.max(0, Math.min(max, to));
+}
+
+export interface LedgerStripInput {
+  /** The strip is drawn (not narrow, not locked, chips to show). */
+  on: boolean;
+  /** The scrolling box, positioned, so a chip's offsetLeft is its place in the strip. */
+  scroller: RefObject<HTMLElement | null>;
+  /** The box the edge fades are drawn on (does not scroll). */
+  frame: RefObject<HTMLElement | null>;
+  /** The tablist: its children are the chips, in ledger order. */
+  tablist: RefObject<HTMLElement | null>;
+  count: number;
+  /** The first chip's key: a different one means a new run. */
+  firstKey?: string;
+  /** The selected chip's key and index (the chip drawn selected). */
+  selectedKey?: string;
+  selectedIndex: number;
+  /** Indices of the error chips, in ledger order. */
+  errors: readonly number[];
+  /** Index of the compared chip, -1 if none. */
+  compared: number;
+}
+
+/**
+ * Lays out one ledger strip and returns what is out of view, plus `reveal(i)`, which scrolls chip i entirely into view
+ * through the strip's own scrollLeft (never scrollIntoView or a bare focus(): the panel row clips too, and either would
+ * scroll it and push the tools off). The selected chip is revealed when the selection changes (a click, ←/→, the list,
+ * Alt+PageDown, F4, the palette, a pane click), when the strip is resized and when a new run starts (which also puts the
+ * strip back at its start); chips that arrive or grow while a run streams never scroll it.
+ */
+export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; reveal: (i: number) => void } {
+  const [fit, setFit] = useState<LedgerFit>(NO_FIT);
+  const latest = useRef(input);
+  latest.current = input;
+
+  const chipAt = (i: number) => latest.current.tablist.current?.children[i] as HTMLElement | undefined;
+  const reveal = useCallback((i: number) => {
+    const s = latest.current.scroller.current;
+    const el = i >= 0 ? chipAt(i) : undefined;
+    if (!s || !el || s.clientWidth <= 0) return;
+    const to = revealLeft(el.offsetLeft, el.offsetWidth, s.scrollLeft, s.clientWidth, s.scrollWidth - s.clientWidth);
+    if (Math.abs(to - s.scrollLeft) >= 1) s.scrollLeft = to;
+  }, []);
+
+  // Observers, listeners and the measure: set up while the strip is drawn.
+  useLayoutEffect(() => {
+    const { on, scroller, tablist, frame } = latest.current;
+    const s = scroller.current;
+    const list = tablist.current;
+    if (!on || !s || !list) {
+      setFit((cur) => (cur === NO_FIT || sameFit(cur, NO_FIT) ? cur : NO_FIT));
+      return;
+    }
+    let raf = 0;
+    let revealPending = false;
+    const measure = () => {
+      const { count, errors, compared } = latest.current;
+      const view = s.clientWidth;
+      // Hidden (a background tab, a collapsed panel): nothing to measure; the list still lists every chip.
+      if (view <= 0) return;
+      const n = Math.min(count, list.children.length);
+      const box = (i: number): ChipBox => {
+        const el = list.children[i] as HTMLElement;
+        return { left: el.offsetLeft, width: el.offsetWidth };
+      };
+      const sl = s.scrollLeft;
+      const range = visibleRange(n, box, sl, view);
+      // A fade only over a chip the edge cuts, never over one entirely in view (as the tab strip, D14).
+      const f = frame.current;
+      if (f) {
+        let fadeL = false;
+        let fadeR = false;
+        if (range.last < range.first) {
+          fadeL = sl > SLACK;
+          fadeR = sl + view < s.scrollWidth - SLACK;
+        } else {
+          if (range.first > 0) {
+            const b = box(range.first - 1);
+            fadeL = b.left + b.width > sl + SLACK;
+          }
+          if (range.last < n - 1) fadeR = box(range.last + 1).left < sl + view - SLACK;
+        }
+        f.toggleAttribute("data-q-fade-l", fadeL);
+        f.toggleAttribute("data-q-fade-r", fadeR);
+      }
+      const next = fitOf(n, range, errors, compared);
+      setFit((cur) => (sameFit(cur, next) ? cur : next));
+    };
+    const run = () => {
+      raf = 0;
+      if (revealPending) {
+        revealPending = false;
+        reveal(latest.current.selectedIndex);
+      }
+      measure();
+    };
+    const schedule = (withReveal: boolean) => {
+      revealPending ||= withReveal;
+      if (!raf) raf = requestAnimationFrame(run);
+    };
+    // The strip's own width changed (panel resize, dock, the tools' width): keep the selected chip in view. The
+    // tablist's width changed (chips arrived, a count grew): measure only, never scroll.
+    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver((entries) => schedule(entries.some((e) => e.target === s)));
+    ro?.observe(s);
+    ro?.observe(list);
+    const onScroll = () => schedule(false);
+    // The vertical wheel scrolls the strip sideways, and is taken from the page only while the strip can still move.
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaX !== 0 || e.deltaY === 0) return;
+      const max = s.scrollWidth - s.clientWidth;
+      if (max <= 0) return;
+      const step = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? s.clientWidth : 1);
+      if ((step < 0 && s.scrollLeft <= 0) || (step > 0 && s.scrollLeft >= max - SLACK)) return;
+      e.preventDefault();
+      s.scrollLeft = Math.max(0, Math.min(max, s.scrollLeft + step));
+    };
+    s.addEventListener("scroll", onScroll, { passive: true });
+    s.addEventListener("wheel", onWheel, { passive: false });
+    reveal(latest.current.selectedIndex);
+    measure();
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      ro?.disconnect();
+      s.removeEventListener("scroll", onScroll);
+      s.removeEventListener("wheel", onWheel);
+    };
+  }, [input.on, reveal]);
+
+  // A new run puts the strip back at its start; a new selection (or a new run) shows the selected chip. Compared with the
+  // last commit, so a render that changes neither (a batch, a count that grew) touches nothing.
+  const prev = useRef<{ first?: string; count: number; sel?: string }>({ count: 0 });
+  useLayoutEffect(() => {
+    const { on, firstKey, count, selectedKey, selectedIndex, scroller } = latest.current;
+    const p = prev.current;
+    prev.current = { first: firstKey, count, sel: selectedKey };
+    const s = scroller.current;
+    if (!on || !s) return;
+    const newRun = p.first !== undefined && (firstKey !== p.first || count < p.count);
+    if (newRun && s.scrollLeft !== 0) s.scrollLeft = 0;
+    if (newRun || selectedKey !== p.sel) reveal(selectedIndex);
+  });
+
+  return { fit, reveal };
+}

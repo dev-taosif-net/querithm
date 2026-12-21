@@ -4,6 +4,7 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { Icon, type IconName } from "./icons";
+import { useLedgerStrip } from "./ledgerStrip";
 
 /** wide ≥ 1100 px: ledger and tools share one row · mid ≥ 760 px: each gets a row · narrow: the ledger folds to one chip. */
 export type PanelWidth = "wide" | "mid" | "narrow";
@@ -34,7 +35,8 @@ export function useWidthBucket(ref: RefObject<HTMLElement | null>): PanelWidth {
   return bucket;
 }
 
-/** The ledger + tools row: one 28 px row when wide, two below 1100 px; never wraps (overflow goes into ⋯ menus).
+/** The ledger + tools row: one 28 px row when wide, two below 1100 px; never wraps (the tools' overflow goes into ⋯
+ *  menus, the chips scroll inside their own strip).
  *  It clips what overflows it, so a popup opened from inside must render outside it (DropMenu, or a portal to the body
  *  with fixed position): `openRowPopups` in the panel tests and the smoke's popup-clipped audit check that. */
 export function PanelRow({ ledger, tools, label, fill }: { ledger?: ReactNode; tools?: ReactNode; label: string; fill?: boolean }) {
@@ -52,8 +54,8 @@ export function PanelRow({ ledger, tools, label, fill }: { ledger?: ReactNode; t
     <div className={row} data-q-panel-row="both">
       {ledger}
       {tools && (
-        // The tools keep their width and the chips give way (the ledger clips them; ←/→ reach every chip): 500 result sets must not push
-        // Export or the layout switch off the row.
+        // The tools keep their width and the chips give way (they scroll in the ledger's strip, which keeps the selected
+        // chip in view): 500 result sets must not push Export or the layout switch off the row.
         <div className={`${fill ? "flex-1 min-w-0" : "ml-auto shrink-0"} flex items-center gap-1.5`} role="toolbar" aria-label={label}>
           {tools}
         </div>
@@ -202,8 +204,10 @@ export interface ChipModel {
 /**
  * The statement ledger (§12 bottom panel): a tablist of chips, one Tab stop, ←/→/Home/End move and select. Ctrl+click
  * (or the chip's menu: Shift+F10, the context-menu key or a right-click) offers the chip's extra actions such as
- * Compare. Below 760 px it folds into one chip that opens the list, with the first error chip pinned beside it so an
- * error never leaves the screen. While `locked` (staged edits) the chips say why and do nothing.
+ * Compare. The chips scroll sideways in a strip (no scrollbar; the wheel scrolls it, edge fades show a cut chip) that
+ * always keeps the selected chip in view, however it was selected (ledgerStrip.ts). Below 760 px it folds into one
+ * chip that opens the list, with the first error chip pinned beside it so an error never leaves the screen. While
+ * `locked` (staged edits) the chips say why and do nothing.
  */
 export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked }: {
   label: string;
@@ -220,8 +224,29 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const listBtn = useRef<HTMLButtonElement>(null);
   const [listOpen, setListOpen] = useState(false);
+  const scroller = useRef<HTMLDivElement>(null);
+  const frame = useRef<HTMLDivElement>(null);
+  const tablist = useRef<HTMLDivElement>(null);
+  let curIndex = chips.findIndex((c) => c.key === selected);
+  if (curIndex < 0) curIndex = 0;
+  const errors: number[] = [];
+  let comparedIndex = -1;
+  chips.forEach((c, i) => {
+    if (c.error) errors.push(i);
+    if (c.key === compared) comparedIndex = i;
+  });
+  const { reveal } = useLedgerStrip({
+    on: !!chips.length && !locked && width !== "narrow",
+    scroller, frame, tablist,
+    count: chips.length,
+    firstKey: chips[0]?.key,
+    selectedKey: chips[curIndex]?.key,
+    selectedIndex: curIndex,
+    errors,
+    compared: comparedIndex,
+  });
   if (!chips.length) return null;
-  const cur = chips.find((c) => c.key === selected) ?? chips[0];
+  const cur = chips[curIndex];
 
   if (locked) {
     return (
@@ -276,47 +301,58 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     }
     if (to == null) return;
     e.preventDefault();
-    const c = chips[Math.max(0, Math.min(chips.length - 1, to))];
-    refs.current[c.key]?.focus();
+    const at = Math.max(0, Math.min(chips.length - 1, to));
+    const c = chips[at];
+    // Without preventScroll the browser would scroll the panel row too (it clips) and push the tools off.
+    refs.current[c.key]?.focus({ preventScroll: true });
+    reveal(at);
     onSelect(c.key, { ctrl: false });
   };
   const click = (e: MouseEvent, key: string) => onSelect(key, { ctrl: e.ctrlKey || e.metaKey });
 
+  // The strip (S1): the chips scroll sideways inside `q-ledger-scroller` (no scrollbar; the wheel scrolls it), the frame
+  // draws the edge fades, and the selected chip is kept in view (ledgerStrip.ts).
   return (
-    <div role="tablist" aria-label={label} className="flex items-center gap-1 min-w-0 overflow-hidden" data-q-ledger>
-      {chips.map((c, i) => {
-        const on = c.key === cur.key;
-        const cmp = c.key === compared;
-        return (
-          <button
-            key={c.key}
-            ref={(el) => void (refs.current[c.key] = el)}
-            type="button"
-            role="tab"
-            aria-selected={on}
-            tabIndex={on ? 0 : -1}
-            aria-label={c.aria + (cmp ? ", compared" : "")}
-            title={c.title}
-            data-q-chip={c.key}
-            className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[12px] shrink-0 ${cmp ? "border-dashed" : ""} ${
-              c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
-            }`}
-            onClick={(e) => click(e, c.key)}
-            onKeyDown={(e) => move(e, i)}
-            onContextMenu={(e) => {
-              if (!menuFor) return;
-              e.preventDefault();
-              setMenu({ key: c.key, at: { x: e.clientX, y: e.clientY } });
-            }}
-          >
-            <ChipBadge chip={c} on={on} />
-            <Icon name={c.icon} size={12} strokeWidth={2} />
-            <span>{c.text}</span>
-            {c.meta && <span className="text-muted font-normal">{c.meta}</span>}
-            {c.delta && <span className="text-muted font-normal q-mono text-[11px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
-          </button>
-        );
-      })}
+    <div className="flex items-center gap-1 min-w-0" data-q-ledger>
+      <div ref={frame} className="q-ledger-frame">
+        <div ref={scroller} className="q-ledger-scroller">
+          <div ref={tablist} role="tablist" aria-label={label} className="flex items-center gap-1 w-max">
+            {chips.map((c, i) => {
+              const on = c.key === cur.key;
+              const cmp = c.key === compared;
+              return (
+                <button
+                  key={c.key}
+                  ref={(el) => void (refs.current[c.key] = el)}
+                  type="button"
+                  role="tab"
+                  aria-selected={on}
+                  tabIndex={on ? 0 : -1}
+                  aria-label={c.aria + (cmp ? ", compared" : "")}
+                  title={c.title}
+                  data-q-chip={c.key}
+                  className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[12px] shrink-0 ${cmp ? "border-dashed" : ""} ${
+                    c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
+                  }`}
+                  onClick={(e) => click(e, c.key)}
+                  onKeyDown={(e) => move(e, i)}
+                  onContextMenu={(e) => {
+                    if (!menuFor) return;
+                    e.preventDefault();
+                    setMenu({ key: c.key, at: { x: e.clientX, y: e.clientY } });
+                  }}
+                >
+                  <ChipBadge chip={c} on={on} />
+                  <Icon name={c.icon} size={12} strokeWidth={2} />
+                  <span>{c.text}</span>
+                  {c.meta && <span className="text-muted font-normal">{c.meta}</span>}
+                  {c.delta && <span className="text-muted font-normal q-mono text-[11px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
       {menu && menuFor && (
         <DropMenu
           anchor={{ current: refs.current[menu.key] ?? null }}

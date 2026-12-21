@@ -1,7 +1,8 @@
 # Results panel: result set chips that do not fit (audit and plan, 2026-12-21)
 
-**Status:** plan only, nothing implemented. The owner asked for the best option at each decision ("jeta best hoy");
-those choices are recorded in §4. Implement in the slices of §5, one reviewable change each.
+**Status:** S1 done 2026-12-22 (the scrolling strip, the selected chip kept in view); S2–S4 open. The owner asked for
+the best option at each decision ("jeta best hoy"); those choices are recorded in §4. Implement in the slices of §5, one
+reviewable change each.
 
 ## 1. What the owner reported
 

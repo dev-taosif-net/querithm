@@ -930,6 +930,49 @@ select {
   right: 0;
   background: linear-gradient(to left, var(--q-panel), transparent);
 }
+/* The result set chips' strip (§12 bottom panel, panelKit `Chips`, ledgerStrip.ts): it scrolls sideways with no
+   scrollbar (the wheel and the keyboard move it) and, as the tab strip, fades an edge that cuts a chip. The scroller is
+   positioned so a chip's offsetLeft is its place in the strip. */
+.q-ledger-frame {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.q-ledger-scroller {
+  position: relative;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.q-ledger-scroller::-webkit-scrollbar {
+  display: none;
+}
+.q-ledger-frame[data-q-fade-l]::before,
+.q-ledger-frame[data-q-fade-r]::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 24px;
+  pointer-events: none;
+  z-index: 1;
+}
+.q-ledger-frame[data-q-fade-l]::before {
+  left: 0;
+  background: linear-gradient(to right, var(--q-bg), transparent);
+}
+.q-ledger-frame[data-q-fade-r]::after {
+  right: 0;
+  background: linear-gradient(to left, var(--q-bg), transparent);
+}
+/* Forced colours drop the gradient: no fades (the "≡ N" count still says chips are out of view). */
+@media (forced-colors: active) {
+  .q-ledger-frame[data-q-fade-l]::before,
+  .q-ledger-frame[data-q-fade-r]::after {
+    display: none;
+  }
+}
 /* A tab's identity in Ctrl+P and Ctrl+Tab rows (D18): the name in text colour, whatever the strip state. */
 .q-list-identity .q-tab-name {
   color: var(--q-fg);

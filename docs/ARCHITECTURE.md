@@ -2087,7 +2087,11 @@ focusable `role="separator"`: arrows ±5 %, Home/End to the limits, Enter hides.
 The **ledger** (`src/results/ledger.ts`) is one chip per result set and per error, in the order they happened (each
 result set records how many messages had arrived when it began, `ExecutionView.setAfter`), shared by Results and
 Messages; a set chip shows its rows, a "limit"/"stopped" state and the change since the previous run of the same SQL
-(+4, only for complete, untruncated sets of identical text). Plan's chips are the plan's statements. Ctrl+click (or the
+(+4, only for complete, untruncated sets of identical text). Plan's chips are the plan's statements. The chips scroll
+sideways in a strip (`ledgerStrip.ts`, 2026-12-22; no scrollbar, the vertical wheel scrolls it, a fade marks an edge that
+cuts a chip) that keeps the selected chip in view however it was selected (a click, ←/→, Alt+PageDown, F4, the palette,
+a pane click), after the strip is resized and when a new run starts (which also puts the strip back at its start);
+chips that arrive or grow while rows stream never scroll it. Ctrl+click (or the
 chip menu, Shift+F10, or the palette's "Compare the shown result set with another") shows a second result set — of
 this run or any kept run — beside the first, read-only; differing cells are tinted and the footer counts them (first
 2,000 rows, by position). **Errors never take the view away**: earlier result sets stay, and the error reaches the user
