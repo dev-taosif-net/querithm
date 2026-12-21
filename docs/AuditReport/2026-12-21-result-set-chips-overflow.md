@@ -1,0 +1,191 @@
+# Results panel: result set chips that do not fit (audit and plan, 2026-12-21)
+
+**Status:** plan only, nothing implemented. The owner asked for the best option at each decision ("jeta best hoy");
+those choices are recorded in §4. Implement in the slices of §5, one reviewable change each.
+
+## 1. What the owner reported
+
+A run that returns about 10 result sets cannot be read in the **Tabs** layout: only a few result set chips show, and
+the rest cannot be reached.
+
+## 2. How it was checked
+
+Read in code by three agents in parallel (UX design, impact on tests/spec/bench, devil's advocate) and cross-checked by
+hand. Not yet reproduced in the running app; slice S4's smoke step is the reproduction (it fails before S1).
+
+## 3. Findings
+
+1. **The chip row clips and says nothing.** `Chips` draws a `role="tablist"` with `overflow-hidden`
+   ([panelKit.tsx:286](../../src/app/panelKit.tsx#L286)) and every chip is `shrink-0`
+   ([panelKit.tsx:301](../../src/app/panelKit.tsx#L301)). Chips past the edge are cut off: no scroll, no count, no list.
+   Only the `narrow` bucket (< 760 px) folds the ledger into one chip that lists every chip
+   ([panelKit.tsx:235-267](../../src/app/panelKit.tsx#L235-L267)). The comment at
+   [panelKit.tsx:55](../../src/app/panelKit.tsx#L55) ("the ledger clips them; ←/→ reach every chip") describes the
+   clipping as intended.
+2. **A wider panel shows fewer chips.** In the `wide` bucket (≥ 1100 px) the ledger and the tools share one 28 px row
+   ([panelKit.tsx:51-61](../../src/app/panelKit.tsx#L51-L61)) and the tools are `ml-auto shrink-0`: the layout switch,
+   Grid/Chart, the 260 px filter box, Go to column, Edit, Copy and Export take about 750–800 px. That leaves room for
+   about 3 chips. In the `mid` bucket (760–1100 px) the ledger gets its own row and about 8 chips fit. With the explorer
+   open, a 1440 px window is `wide` (few chips) and a 1280 px window is `mid` (more chips).
+3. **The keyboard reaches clipped chips, but the mouse cannot follow.** `move()` calls `focus()`
+   ([panelKit.tsx:280](../../src/app/panelKit.tsx#L280)), which scrolls the clipped box sideways. The chips on the left
+   are then hidden, there is no sign of it, and the mouse has no way back. Selection that does not focus a chip
+   (Alt+PageDown / Alt+PageUp, F4 / Shift+F4, the palette, a click on a Stacked or Side by side pane;
+   [commands.ts:83-97](../../src/app/commands.ts#L83-L97), [panelActions.ts](../../src/results/panelActions.ts))
+   leaves the selected chip out of view.
+4. **An error can leave the screen.** Error chips sit in ledger order among the sets. Only the `narrow` fold pins the
+   first error beside the list ([panelKit.tsx:236](../../src/app/panelKit.tsx#L236)). In `wide` and `mid` a clipped
+   error chip is gone, against §12 "Errors never take the view away … the error reaches the user through the red chip".
+   The compared chip (dashed border) can be clipped the same way.
+5. **The same component serves three views.** `Chips` is used by Results
+   ([ResultsPanel.tsx:388](../../src/results/ResultsPanel.tsx#L388), all props), Messages
+   ([MessagesPanel.tsx:74](../../src/results/MessagesPanel.tsx#L74)) and Plan
+   ([PlanView.tsx:153](../../src/plans/PlanView.tsx#L153)). All three have the bug, and one fix in `Chips` /
+   `PanelRow` fixes all three.
+6. **Stacked is hard to find.** Stacked shows every set one under another (the SSMS model, at most 8 grids mounted,
+   sets after the 20th collapsed), but its switch is icons only ([ResultsPanel.tsx:412](../../src/results/ResultsPanel.tsx#L412)),
+   its palette commands have no default shortcut, and the default layout is Tabs.
+7. **Nothing tests more than 3 chips.** The Chips suite ([panelKit.test.tsx:70-119](../../src/app/__tests__/panelKit.test.tsx#L70-L119)),
+   the ResultsPanel suites and the smoke ([smoke-ui.mjs:1415-1465](../../scripts/bench/smoke-ui.mjs#L1415-L1465))
+   use 2–3 sets. §14 metric 37 draws 500 chips but only times the layout switch.
+
+## 4. Decisions (best option chosen for the owner, 2026-12-21)
+
+| # | Question | Chosen | Why not the others |
+|---|---|---|---|
+| D1 | How the chips overflow | **A scrolling strip** (no scrollbar, edge fades, wheel scrolls it sideways) **+ an always-present "≡ N" list button + an error pin**, the pattern the editor tab strip already ships ([hiddenTabs.ts](../../src/app/hiddenTabs.ts) `useStripLayout`, [Workspace.tsx](../../src/app/Workspace.tsx) `StripEnd`) | "Show what fits + *+N more*" needs every chip's width, and set chips grow while rows stream ("12 rows…" → "12,400 rows"), so chips would jump in and out of the menu up to 4 times a second and ←/→ onto a chip not in the DOM needs a render first. Wrapping breaks "toolbars never wrap" and the fixed 28 px row. The narrow list at every width drops the at-a-glance ledger §12 is built around. Scroll arrows ‹ › cost 44 px and are useless at 500 chips. |
+| D2 | The wide row's space | **The ledger takes its own row in `wide` too, when its chips do not fit beside the tools** (measured, one way per run, §5 S3) | Moving the filter box or the layout switch into ⋯ hides controls used on every result; a fixed "two rows from N chips" ignores the width (4 chips fit fine at 2,400 px). |
+| D3 | Finding all sets at once | **The list's last entry is "Show all, stacked"** (Results only, Tabs layout, 2+ sets) | A toast or banner hint nags on every multi-set run; a jump-to-set-N shortcut is not planned: the list, Alt+PageDown and the palette cover it (add one only if users ask). |
+
+## 5. Plan
+
+UI only: no RPC, contract, sidecar or engine code changes, so there are no per-engine cases. The smoke runs on SQLite.
+All three callers keep their props; one optional prop is added (S2).
+
+### S1: the scrolling strip and "the selected chip is always in view"
+
+- `Chips` (wide and mid): `div[data-q-ledger]` becomes `flex min-w-0 flex-1` and holds
+  - `div.q-ledger-scroller`: `overflow-x: auto` with the scrollbar hidden (the smoke's clipped audit,
+    [layout-check.mjs:63-67](../../scripts/bench/layout-check.mjs#L63-L67), already counts an `auto` box as
+    scrollable), `data-q-fade-l` / `data-q-fade-r` for the edge fades (CSS beside the tab strip's in
+    [tokens.css:915-938](../../src/theme/tokens.css#L915-L938); hidden under forced colours);
+  - inside it the `role="tablist"` with `w-max` and the chips as today.
+- A new hook `useLedgerStrip(scroller, tablist, selectedKey)` (new file `src/app/ledgerStrip.ts`, modelled on
+  `useStripLayout`):
+  - one `ResizeObserver` on the scroller and the tablist (the tablist resizes when chip text grows), plus a passive
+    `scroll` listener, coalesced into one `requestAnimationFrame`: at most one measure per frame;
+  - the first and last fully visible chip by binary search over `offsetLeft` (about 9 reads for 500 chips, 1 px slack
+    for 125 % / 150 % scale, as `hiddenIds` does); the error chips and the compared chip are checked against that range
+    only;
+  - returns `{ hidden, hiddenErrors, firstHiddenError }` from one `useState`, set only when a value changes: scrolling
+    and streaming re-render nothing otherwise (§14 metric 35 keeps its counts); the fades are DOM attributes, no state.
+- `reveal(chip)`: sets `scroller.scrollLeft` from the chip's `offsetLeft` / `offsetWidth` (never `scrollIntoView` or a
+  bare `focus()`: `PanelRow` is `overflow-hidden` and either would also scroll the row and push the tools off).
+  - `move()` becomes `focus({ preventScroll: true })` + `reveal`;
+  - a `useLayoutEffect` on the selected key, and the resize path, reveal the selected chip: this covers Alt+PageDown,
+    F4, the palette, a pane click in Stacked or Side by side, and a re-run that keeps the same set index;
+  - chips that arrive while the run streams never scroll the strip by themselves;
+  - a new run (the first chip's key or the chip count dropping) puts `scrollLeft` back to 0.
+- A non-passive `wheel` listener on the scroller only, acting only when `deltaX === 0`: the vertical wheel scrolls the
+  strip sideways and calls `preventDefault` only when the strip can still move that way.
+- Locked (staged edits, [panelKit.tsx:226](../../src/app/panelKit.tsx#L226)) and narrow stay as they are.
+- Comments at [panelKit.tsx:37](../../src/app/panelKit.tsx#L37) and [:55](../../src/app/panelKit.tsx#L55) say what the row
+  does now.
+
+**Tests (Vitest, [panelKit.test.tsx](../../src/app/__tests__/panelKit.test.tsx)):** stub `offsetLeft` / `offsetWidth` /
+`clientWidth` and drive the existing `ResizeObserver` stub. End reveals the last of 10 chips (`scrollLeft`); ←
+from the first visible chip reveals the one before; a selection change from outside (re-render with a new `selected`)
+reveals it; a chip added while streaming does not move `scrollLeft`; focus uses `preventScroll`; one Tab stop and
+←/→/Home/End/Shift+F10 still pass the existing cases ([panelKit.test.tsx:71-92](../../src/app/__tests__/panelKit.test.tsx#L71-L92)).
+
+### S2: the "≡ N" list and the error pin
+
+- Two buttons after the scroller, **outside** the tablist (Tab order: tablist, list, error pin, tools), so
+  `getAllByRole("tab")` in the existing tests is unchanged:
+  - `button[data-q-ledger-list]` "≡ N", `aria-haspopup="menu"`: N is the number of chips not fully in view, the icon
+    alone when 0 (it stays, with a fixed min-width and `tabular-nums`, so the row does not jitter). Its label: "3 result
+    sets or errors out of view" / "All result sets and errors". It opens a `DropMenu` (rendered outside the row, as the
+    popup-clipped audit requires) of every chip: `n · text`, the meta as detail, "Error" on error chips, "compared" on
+    the compared one, a check on the selected one. A pick selects and reveals.
+  - `button[data-q-ledger-err]` "⊗ K", only while K error chips are out of view: selects the first hidden error and
+    reveals it. The same look as the narrow pin.
+- The list items come from one function `ledgerListItems(chips, selected, compared)`, used by the narrow fold too (it
+  replaces the inline map at [panelKit.tsx:262](../../src/app/panelKit.tsx#L262)).
+- New optional prop `listFooter?: MenuEntry[]`, appended after a separator. ResultsPanel passes "Show all, stacked"
+  (runs `setResultLayout(tab.id, "stacked")`) when the chosen layout is Tabs and there are 2+ sets (D3). Messages and
+  Plan pass nothing.
+- While locked, neither button is drawn (the locked chip stays the only thing, as today).
+
+**Tests:** [panelKit.test.tsx](../../src/app/__tests__/panelKit.test.tsx): the count shows the hidden chips; the list
+holds every chip in order with Error / compared details and selects on pick; the error pin shows only while an error
+chip is out of view and selects it; no buttons while locked; the narrow fold still reads "1 of 3 · …".
+[ResultsPanel.layouts.test.tsx](../../src/results/__tests__/ResultsPanel.layouts.test.tsx): a run of 10 sets in Tabs
+offers "Show all, stacked" and it switches the layout; not offered in Stacked or with 1 set.
+[MessagesPanel.test.tsx](../../src/results/__tests__/MessagesPanel.test.tsx) and
+[PlanView.test.tsx](../../src/plans/__tests__/PlanView.test.tsx): no footer entry.
+
+### S3: the wide row gives the chips their own row when they do not fit (D2)
+
+- `PanelRow` in `wide`: measure, with one `ResizeObserver`, the ledger tablist's natural width (`w-max`, so it reads the
+  same in one row or two), the tools' natural width and the row's width. Two rows when
+  `chips + tools + gaps > row`, one row when they fit with 24 px to spare (hysteresis, so a width at the border does
+  not flicker).
+- Within a run the chips only grow (more sets, longer counts), so the row goes from one to two at most once per run;
+  a new run, a panel resize or a dock change decide again. The split is `useState`, set only when it flips.
+- The two-row markup is the one `mid` uses today ([panelKit.tsx:43-49](../../src/app/panelKit.tsx#L43-L49)), so the
+  tools look the same. Messages and Plan get the same rule.
+- §12's "below 1100 px the ledger and the tools take a row each" becomes "below 1100 px, or wider when the chips do not
+  fit beside the tools".
+
+**Tests:** [panelKit.test.tsx](../../src/app/__tests__/panelKit.test.tsx): with stubbed widths, chips that fit stay on
+one row (`data-q-panel-row="both"`); chips that do not fit give two rows (`ledger` + `tools`); widths inside the 24 px
+band do not flip; the tools keep `shrink-0` ([panelKit.test.tsx:58-67](../../src/app/__tests__/panelKit.test.tsx#L58-L67)).
+A ResultsPanel case at `wide` with 10 sets draws two rows.
+
+### S4: end-to-end, performance, spec
+
+- **Smoke** ([smoke-ui.mjs](../../scripts/bench/smoke-ui.mjs), after the layout steps at ~1465): run 10 `SELECT`s on
+  SQLite, wait for `[data-q-chip="s9"]`, then at a 1440 × 900 and a 1280 × 800 window:
+  - focus the tablist, End: `s9` is `aria-selected` and inside the scroller's box;
+  - open "≡ N", pick set 1: selected and in view;
+  - the tools (Export, the layout switch) are still inside the row's box;
+  - a run with an error in the middle of 10 sets, strip scrolled to the start: the error pin shows;
+  - shot `03b-results-ten`, added to `NARROW` so the 960 × 560 audit (clipped / popup-clipped) covers it.
+- **Performance (§14):** the chip strip is on two critical paths (streaming chrome, metric 35; 500 sets, metric 37).
+  - Metric 35: the ledger / badge / footer render counts while rows stream must not rise.
+  - Metric 37: `37switch` stays ≤ 100 ms (87.5 ms today, little headroom).
+  - New row `37ledger` in the §14 table: with 500 chips in Tabs, one layout pass of `useLedgerStrip` (resize → state)
+    and End → strip revealed and painted. Target: the pass ≤ 2 ms, End → painted ≤ 1 frame (16.7 ms at 60 Hz), 0 long
+    tasks while 50 batches stream. Measured through `window.__bench.resultLayouts(500)`
+    ([bench.ts:656](../../src/app/bench.ts#L656)) in `scripts/bench/run.mjs`.
+  - Profile first if any number misses (browser Performance panel), and cite the profile in the change.
+- **Spec:** ARCHITECTURE §12 bottom panel ([lines 2057-2059](../ARCHITECTURE.md) and the ledger paragraph from 2071):
+  the scrolling strip, "≡ N", the error pin in every bucket, the selected chip kept in view, the wide-row split and
+  "Show all, stacked". §14: the `37ledger` row.
+- **Release note line** (next version, Results grid): "When a run returns more result sets than fit in a row, you can
+  now scroll the row, and a list button at its end shows all of them. An error is never hidden: a red button takes you
+  to it."
+
+### Not changing
+
+- Narrow (< 760 px) keeps its one-chip fold; only its list items now come from the shared function.
+- Stacked and Side by side layouts, pins, compare and the locked state behave as today.
+- No new shortcut (D3).
+
+## 6. Failure and edge cases
+
+- `ResizeObserver` missing or a 0 width (hidden tab, panel collapsed): no measure; the list button still lists every
+  chip, so nothing is unreachable. Measure again when the width comes back (as `useWidthBucket` ignores 0).
+- 500 chips: the list renders only when opened (the narrow fold does the same today); the strip measures by binary
+  search, never every chip.
+- A chip's text growing while rows stream may hide the next chip: the count updates within one frame; the strip does
+  not scroll by itself.
+- Ctrl+click Compare needs the chip on screen: the strip, the wheel, the chip menu (Shift+F10) and the palette's
+  "Compare the shown result set with another" reach it; list entries only select (a `DropMenu` pick has no Ctrl state).
+- 125 % / 150 % scale: 1 px slack in every fit test.
+
+## 7. Gate for each slice
+
+`pnpm test`; `node scripts/bench/smoke-ui.mjs out/` (S4, and after S1–S3 to keep the existing steps green);
+`pnpm bench` for metrics 35 and 37 (S1, S3, S4); `/review-fix`. No new dependency (no audit run needed), no §13 rule
+touched (Security suite unaffected), no sidecar change (`QUERITHM_IT` not needed).
