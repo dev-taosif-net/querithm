@@ -1,15 +1,18 @@
 // jsdom has no layout: this lays the ledger's chip strip out (panelKit `Chips`, ledgerStrip.ts) so its measure, reveal and
 // counts can be tested. Every chip is `chip` px wide (or its own width from `widths`), `gap` px apart, in a strip `view`
 // px wide; scrollLeft is jsdom's own stored value. Frames run when `flush()` is called; ResizeObservers are recorded so
-// a test can say which box resized.
+// a test can say which box resized. The panel row (`PanelRow`'s split in a wide panel) is `row` px wide (0: not laid out,
+// so it measures nothing) and its tools `tools` px; the ledger's tablist is as wide as its chips, "≡ N" 44 px.
 import { act } from "@testing-library/react";
 import { vi } from "vitest";
 
 type Getter = (this: HTMLElement) => number;
 
-export function stubLedgerLayout({ chip = 100, gap = 4, view = 300 } = {}) {
+export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, tools = 0 } = {}) {
   const widths = new Map<string, number>();
   let strip = view;
+  let rowWidth = row;
+  let toolsWidth = tools;
   const widthOf = (el: Element) => widths.get(el.getAttribute("data-q-chip") ?? "") ?? chip;
   const isChip = (el: Element) => el.hasAttribute("data-q-chip");
   const isScroller = (el: Element) => el.classList.contains("q-ledger-scroller");
@@ -18,11 +21,14 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300 } = {}) {
     for (let c = el.parentElement?.firstElementChild; c && c !== el; c = c.nextElementSibling) x += widthOf(c) + gap;
     return x;
   };
-  const contentOf = (scroller: Element) => {
-    const list = scroller.querySelector("[role=tablist]");
+  const listWidth = (list: Element | null) => {
     const last = list?.lastElementChild;
     return last ? leftOf(last) + widthOf(last) : 0;
   };
+  const contentOf = (scroller: Element) => listWidth(scroller.querySelector("[role=tablist]"));
+  const isTablist = (el: Element) => el.getAttribute("role") === "tablist" && !!el.parentElement?.classList.contains("q-ledger-scroller");
+  const isTools = (el: Element) => el.hasAttribute("data-q-panel-tools");
+  const isPanelBox = (el: Element) => el.hasAttribute("data-q-panel-box");
   const saved: [object, string, PropertyDescriptor | undefined][] = [];
   const patch = (proto: object, prop: string, get: (orig: Getter | undefined) => Getter) => {
     const d = Object.getOwnPropertyDescriptor(proto, prop);
@@ -30,9 +36,15 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300 } = {}) {
     Object.defineProperty(proto, prop, { configurable: true, get: get(d?.get as Getter | undefined) });
   };
   patch(HTMLElement.prototype, "offsetLeft", (orig) => function () { return isChip(this) ? leftOf(this) : (orig?.call(this) ?? 0); });
-  patch(HTMLElement.prototype, "offsetWidth", (orig) => function () { return isChip(this) ? widthOf(this) : (orig?.call(this) ?? 0); });
-  patch(Element.prototype, "clientWidth", (orig) => function () { return isScroller(this) ? strip : (orig?.call(this) ?? 0); });
-  patch(Element.prototype, "scrollWidth", (orig) => function () { return isScroller(this) ? Math.max(strip, contentOf(this)) : (orig?.call(this) ?? 0); });
+  patch(HTMLElement.prototype, "offsetWidth", (orig) => function () {
+    if (isChip(this)) return widthOf(this);
+    if (isTablist(this)) return listWidth(this);
+    if (isTools(this)) return toolsWidth;
+    if (this.hasAttribute("data-q-ledger-list")) return 44;
+    return orig?.call(this) ?? 0;
+  });
+  patch(Element.prototype, "clientWidth", (orig) => function () { return isScroller(this) ? strip : isPanelBox(this) ? rowWidth : (orig?.call(this) ?? 0); });
+  patch(Element.prototype, "scrollWidth", (orig) => function () { return isScroller(this) ? Math.max(strip, contentOf(this)) : isTools(this) ? toolsWidth : (orig?.call(this) ?? 0); });
 
   // Frames: queued, run by flush().
   let frames = new Map<number, FrameRequestCallback>();
@@ -76,6 +88,12 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300 } = {}) {
     scroller,
     frame: () => document.querySelector<HTMLElement>(".q-ledger-frame")!,
     tablist: () => scroller().querySelector<HTMLElement>("[role=tablist]")!,
+    /** PanelRow's box (the one row, or the box around its two rows) and its tools. */
+    panelBox: () => document.querySelector<HTMLElement>("[data-q-panel-box]")!,
+    panelTools: () => document.querySelector<HTMLElement>("[data-q-panel-tools]")!,
+    /** The panel row's width (the panel resized) and the tools' natural width; call `resized` on the box to tell. */
+    setRow: (px: number) => void (rowWidth = px),
+    setTools: (px: number) => void (toolsWidth = px),
     /** The strip's new width; as a browser does, a strip that grew past its content scrolls back to fit. */
     setView: (px: number) => {
       strip = px;

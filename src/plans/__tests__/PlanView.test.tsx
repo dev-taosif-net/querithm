@@ -5,6 +5,7 @@ import type { PlanNode, PlanStatement } from "../../ipc/contract";
 import { useExecutions } from "../../store/executions";
 import { useUi } from "../../store/ui";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
+import { stubLedgerLayout } from "../../app/__tests__/ledgerLayout";
 
 const m = vi.hoisted(() => ({ toast: vi.fn() }));
 vi.mock("@xyflow/react", async () => {
@@ -211,6 +212,23 @@ describe("PlanView", () => {
     expect(within(menu).queryByRole("separator")).toBeNull();
     fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "3 · select 3" }));
     expect(screen.getByText("Third")).toBeTruthy();
+  });
+
+  it("a wide panel gives 10 statement chips a row of their own, above the plan tools; 2 share the row (chips overflow S3)", () => {
+    const lay = stubLedgerLayout({ row: 1400, tools: 600 });
+    const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
+    try {
+      load(Array.from({ length: 10 }, (_, i) => stmt(node("0", { operator: `Op ${i}` }), { text: `select ${i}` })));
+      const { unmount } = render(<PlanView tab={tab} />);
+      expect(rows()).toEqual(["ledger", "tools"]);
+      expect(document.querySelector("[data-q-panel-row=tools]")?.getAttribute("aria-label")).toBe("Plan tools");
+      unmount();
+      load([stmt(node("0"), { text: "select 1" }), stmt(node("0"), { text: "select 2" })]);
+      render(<PlanView tab={tab} />);
+      expect(rows()).toEqual(["both"]);
+    } finally {
+      lay.restore();
+    }
   });
 
   it("Table shows the operators as a treegrid: depth, #1–#3 ranks, misestimates in words; Enter opens the inspector", () => {

@@ -1,9 +1,9 @@
 # Results panel: result set chips that do not fit (audit and plan, 2026-12-21)
 
-**Status:** S1 (the scrolling strip, the selected chip kept in view) and S2 (the "≡ N" list, the error pin, "Show all,
-stacked") done 2026-12-22; S3 (the wide row's split) and S4 (smoke, `37ledger`, the rest of the spec) open. The owner
+**Status:** S1 (the scrolling strip, the selected chip kept in view), S2 (the "≡ N" list, the error pin, "Show all,
+stacked") and S3 (the wide row's split) done 2026-12-22; S4 (smoke, `37ledger`, the rest of the spec) open. The owner
 asked for the best option at each decision ("jeta best hoy"); those choices are recorded in §4. Implement in the slices
-of §5, one reviewable change each. What S1–S2 did beyond the text of §5 is in §8.
+of §5, one reviewable change each. What S1–S3 did beyond the text of §5 is in §8 and §9.
 
 ## 1. What the owner reported
 
@@ -231,3 +231,27 @@ touched (Security suite unaffected), no sidecar change (`QUERITHM_IT` not needed
   before, +1.9 to +9.3 MB after. The runs vary by more than the difference, so this shows no regression, not a gain.
   Metric 35 (chrome renders while rows stream) is a Vitest measure and passed in `pnpm test`; the panelKit case
   "scrolling and streaming re-render the ledger only when what is out of view changes" adds the strip's own count.
+
+## 9. Implementation notes (S3, 2026-12-22)
+
+- **One set of elements in every layout.** §5 said the two rows reuse the `mid` markup; they keep its look, but the DOM
+  is now one box (`data-q-panel-box`) holding the ledger and the tools in every bucket: one 28 px row
+  (`data-q-panel-row="both"`), or a column of two rows (`ledger`, `tools`) without a row of its own. Moving the ledger
+  and the tools between two different parents (the `mid` fragment) remounts them, so a split while rows stream dropped
+  focus from a chip, put the strip back at its start and lost a half-typed filter. `mid` uses the same box, so a resize
+  across 1100 px no longer remounts them either.
+- **What is measured:** the tablist's width (`w-max`: every chip's, in one row or two), "≡" (its own width plus the
+  4 px gap) and the tools' natural width (`max(offsetWidth, scrollWidth)`), against the row's inner width. The error pin
+  is left out: it shows only while chips are out of view, which is what the split ends, so counting it would flip the
+  row back and forth by its width.
+- **"Free to go back"** is a new tablist element (a new run: Results and Messages key the ledger by run; also the ledger
+  coming back after edit mode locked it) or a new row width. Tools that shrink within a run (a chart shown, a set with one
+  column hides Go to column) keep the split: going back on them made the row jump each time the user picked another set.
+- **Edit mode does not measure** (its tools fill the row, so their natural width cannot be read): the row stays as the
+  run left it. This settles the S1–S2 open gap (7): chips that did not fit beside the normal tools had already split the
+  row, so the edit tools get a row of their own instead of being squeezed to 0 px.
+- **Plan** is not keyed by run (OPEN-ITEMS, gap (6)), so a new plan run decides again only on a resize.
+- **Tests:** panelKit (fit / no fit, growth splits once and never goes back in the run, no re-render for a measure that
+  changes nothing, a new run, a resize with the 24 px band and the 1 px slack, no element moved by a split, mid / narrow /
+  hidden / edit mode) and one case each in Results (10 sets: two rows; 2: one), Messages and Plan. Written first: the 9
+  new cases failed against S2's code (6 panelKit, 1 each in Results, Messages and Plan).

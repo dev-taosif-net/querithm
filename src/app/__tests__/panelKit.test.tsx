@@ -487,6 +487,122 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
   });
 });
 
+// The wide row's split (S3, D2): the panel row is 1,200 px (1,184 inside its padding), the tools 700 px. n chips of 100 px,
+// 4 apart, and "≡" (44 px, 4 after the strip) need 104 n + 750 px beside the tools: 4 chips fit (1,166), 5 do not (1,270).
+describe("PanelRow: the wide row's split (chips overflow S3)", () => {
+  let lay: ReturnType<typeof stubLedgerLayout>;
+  beforeEach(() => void (lay = stubLedgerLayout({ row: 1200, tools: 700 })));
+  afterEach(() => lay.restore());
+  const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
+  const Row = ({ items, run = "r1", width = "wide", fill, onRender }: { items: ChipModel[]; run?: string; width?: PanelWidth; fill?: boolean; onRender?: () => void }) => (
+    <Profiler id="row" onRender={() => onRender?.()}>
+      <PanelWidthContext.Provider value={width}>
+        <PanelRow
+          label="Result tools"
+          ledger={<Chips key={run} label="Result sets and errors" chips={items} selected="s0" onSelect={() => {}} />}
+          tools={<button type="button">Export</button>}
+          fill={fill}
+        />
+      </PanelWidthContext.Provider>
+    </Profiler>
+  );
+
+  it("wide: chips that fit beside the tools share their row; chips that do not get a row of their own, above the tools", () => {
+    const { unmount } = render(<Row items={many(4)} />);
+    expect(rows()).toEqual(["both"]);
+    unmount();
+    render(<Row items={many(10)} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    const tools = document.querySelector("[data-q-panel-row=tools]")!;
+    expect(tools.getAttribute("role")).toBe("toolbar");
+    expect(tools.getAttribute("aria-label")).toBe("Result tools");
+    expect(within(tools as HTMLElement).getByRole("button", { name: "Export" })).toBeTruthy();
+    expect(document.querySelector("[data-q-panel-row=ledger] [role=tablist]")).toBeTruthy();
+    for (const r of document.querySelectorAll("[data-q-panel-row]")) expect(r.className).not.toMatch(/flex-wrap/);
+  });
+
+  it("chips that arrive while rows stream split the row once; it never goes back within the run, and a measure that changes nothing renders nothing", () => {
+    let renders = 0;
+    const onRender = () => void renders++;
+    const { rerender } = render(<Row items={many(2)} onRender={onRender} />);
+    const seen: string[] = [];
+    for (let n = 3; n <= 12; n++) {
+      rerender(<Row items={many(n)} onRender={onRender} />);
+      lay.resized(lay.tablist());
+      seen.push(rows().join("+"));
+    }
+    expect(seen).toEqual([...Array(2).fill("both"), ...Array(8).fill("ledger+tools")]);
+    renders = 0;
+    // The tools shrink (a chart is shown, Copy and the filter go) and the chips shrink: still the same run, so the row stays.
+    lay.setTools(150);
+    lay.resized(lay.panelTools());
+    rerender(<Row items={many(3)} onRender={onRender} />);
+    lay.resized(lay.tablist());
+    expect(rows()).toEqual(["ledger", "tools"]);
+    expect(renders).toBe(1); // the panel's own render; the measures render nothing
+    for (let i = 0; i < 3; i++) lay.resized(lay.tablist());
+    expect(renders).toBe(1);
+  });
+
+  it("a new run decides again: it starts on one row and splits once its chips no longer fit", () => {
+    const { rerender } = render(<Row items={many(10)} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    rerender(<Row run="r2" items={many(2)} />);
+    expect(rows()).toEqual(["both"]);
+    rerender(<Row run="r2" items={many(6)} />);
+    lay.resized(lay.tablist());
+    expect(rows()).toEqual(["ledger", "tools"]);
+  });
+
+  it("a panel resize decides again, with 24 px to spare before two rows go back to one (no flicker at the border)", () => {
+    render(<Row items={many(5)} />); // needs 1,270 px
+    expect(rows()).toEqual(["ledger", "tools"]);
+    const resize = (px: number) => {
+      lay.setRow(px);
+      lay.resized(lay.panelBox());
+      return rows().join("+");
+    };
+    expect(resize(1296)).toBe("ledger+tools"); // 1,280 inside: fits by 10, not by 24
+    expect(resize(1310)).toBe("both"); // fits by 24
+    expect(resize(1286)).toBe("both"); // fits exactly
+    expect(resize(1285)).toBe("both"); // 1 px short: the 125 % / 150 % slack
+    expect(resize(1284)).toBe("ledger+tools");
+    expect(resize(1290)).toBe("ledger+tools");
+  });
+
+  it("the split moves no element: focus, the strip and the tools stay as they were", () => {
+    const { rerender } = render(<Row items={many(4)} />);
+    const tablist = lay.tablist();
+    const chip = within(tablist).getAllByRole("tab")[0];
+    const exportButton = screen.getByRole("button", { name: "Export" });
+    chip.focus();
+    rerender(<Row items={many(8)} />);
+    lay.resized(lay.tablist());
+    expect(rows()).toEqual(["ledger", "tools"]);
+    expect(lay.tablist()).toBe(tablist);
+    expect(document.activeElement).toBe(chip);
+    expect(screen.getByRole("button", { name: "Export" })).toBe(exportButton);
+  });
+
+  it("mid always gives two rows and narrow one; a hidden row (0 px) measures nothing; edit mode keeps the row it had", () => {
+    const { rerender } = render(<Row items={many(2)} width="mid" />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    rerender(<Row items={many(10)} width="narrow" />);
+    expect(rows()).toEqual(["both"]);
+    rerender(<Row items={many(10)} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    // Edit mode: its tools fill their row, so their natural width cannot be read; the row stays as the run left it.
+    rerender(<Row items={many(10)} fill />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    expect(lay.panelTools().className).toMatch(/\bflex-1\b.*\bmin-w-0\b/);
+    cleanup();
+    lay.restore();
+    lay = stubLedgerLayout({ row: 0, tools: 700 });
+    render(<Row run="r3" items={many(10)} />);
+    expect(rows()).toEqual(["both"]);
+  });
+});
+
 describe("ledgerListItems", () => {
   it("n · text, then the detail, Error (when the text does not say it) and compared; a check on the selected chip", () => {
     const pick = vi.fn();

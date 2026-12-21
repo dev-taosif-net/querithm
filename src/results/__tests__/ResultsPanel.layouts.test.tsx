@@ -595,6 +595,32 @@ describe("the chip list's Show all, stacked (chips overflow S2, D3)", () => {
   });
 });
 
+describe("the wide row's split with many result sets (chips overflow S3)", () => {
+  // A 1,400 px panel row with 700 px of tools: two sets fit beside them, ten (1,036 px of chips) do not.
+  let lay: ReturnType<typeof stubLedgerLayout>;
+  beforeEach(() => void (lay = stubLedgerLayout({ row: 1400, tools: 700 })));
+  afterEach(() => lay.restore());
+  const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
+
+  it("a run of 10 sets in a wide panel gives the chips a row of their own, above the tools; 2 sets share one row", async () => {
+    setup(10);
+    const { unmount } = render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(rows()).toEqual(["ledger", "tools"]);
+    const tools = document.querySelector<HTMLElement>("[data-q-panel-row=tools]")!;
+    expect(tools.getAttribute("aria-label")).toBe("Result tools");
+    expect(within(tools).getByRole("group", { name: "Lay out the result sets" })).toBeTruthy();
+    expect(within(tools).getByRole("button", { name: "Export" })).toBeTruthy();
+    expect(document.querySelectorAll("[data-q-panel-row=ledger] [data-q-chip]")).toHaveLength(10);
+    unmount();
+    executionData.clear();
+    setup(2);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(rows()).toEqual(["both"]);
+  });
+});
+
 describe("the error pin with many result sets (chips overflow S2)", () => {
   let lay: ReturnType<typeof stubLedgerLayout>;
   beforeEach(() => void (lay = stubLedgerLayout()));

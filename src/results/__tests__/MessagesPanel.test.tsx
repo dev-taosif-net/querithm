@@ -18,6 +18,7 @@ import { executionData } from "../model";
 import { fmtMs, MessagesPanel, WINDOW_AFTER } from "../MessagesPanel";
 import { ordersSet, registerExecution, view } from "./fixtures";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
+import { stubLedgerLayout } from "../../app/__tests__/ledgerLayout";
 
 const tab = (over = {}) => ({ id: "tab1", activeExecutionId: "e1", executions: ["e1"], ...over }) as never;
 /** Opens (or closes) the `<details>` whose summary shows `title`, as a click on its summary does. */
@@ -265,6 +266,21 @@ describe("MessagesPanel", () => {
     expect(within(screen.getByRole("menu")).queryByRole("separator")).toBeNull();
     fireEvent.click(items[5]);
     expect(useTabs.getState().tabs.tab1.ledgerError).toBe(0);
+  });
+
+  it("a wide panel gives 10 result set chips a row of their own, above the message tools (chips overflow S3)", () => {
+    const lay = stubLedgerLayout({ row: 1400, tools: 600 });
+    try {
+      const sets = Array.from({ length: 10 }, (_, i) => ordersSet(i));
+      useExecutions.setState({ views: { e1: view("e1", { resultSetCount: 10 }) } });
+      registerExecution("e1", ...sets);
+      useTabs.setState({ tabs: { tab1: tab() } });
+      render(<MessagesPanel tab={tab()} />);
+      expect([...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"))).toEqual(["ledger", "tools"]);
+      expect(document.querySelector("[data-q-panel-row=tools]")?.getAttribute("aria-label")).toBe("Message tools");
+    } finally {
+      lay.restore();
+    }
   });
 
   it("the log marks where each result set began, between the messages, and the ledger marks the picked entry", () => {

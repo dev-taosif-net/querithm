@@ -1,12 +1,13 @@
 // Building blocks every bottom-panel view shares (§12 bottom panel): one row height, one footer, one way to fold the
 // row at narrow widths, segmented controls, menu buttons and the statement chips. Sizes come from here only, so the
 // views cannot drift apart again (28/30/32 px rows before the redesign).
-import { createContext, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { Icon, type IconName } from "./icons";
 import { useLedgerStrip } from "./ledgerStrip";
 
-/** wide ≥ 1100 px: ledger and tools share one row · mid ≥ 760 px: each gets a row · narrow: the ledger folds to one chip. */
+/** wide ≥ 1100 px: ledger and tools share one row while the chips fit (PanelRow) · mid ≥ 760 px: each gets a row ·
+ *  narrow: the ledger folds to one chip. */
 export type PanelWidth = "wide" | "mid" | "narrow";
 export const PANEL_WIDE = 1100;
 export const PANEL_MID = 760;
@@ -35,29 +36,117 @@ export function useWidthBucket(ref: RefObject<HTMLElement | null>): PanelWidth {
   return bucket;
 }
 
-/** The ledger + tools row: one 28 px row when wide, two below 1100 px; never wraps (the tools' overflow goes into ⋯
- *  menus, the chips scroll inside their own strip).
+/** Room the chips must leave to spare before a split wide row goes back to one: a width at the border does not flicker. */
+export const SPLIT_SPARE = 24;
+/** The row's padding (px-2), the gap between the ledger and the tools (gap-1.5), and the one before "≡ N" (gap-1). */
+const ROW_PAD = 16;
+const TOOLS_GAP = 6;
+const LIST_GAP = 4;
+
+/**
+ * The wide row's split (chips overflow D2): two rows when the chips and "≡" need more than the row has beside the tools,
+ * one row again only when they fit with `SPLIT_SPARE` px to spare and the decision is free: a new run (a new tablist), a
+ * panel resize or dock change (a new width). Within a run the chips only grow, so the row splits at most once and never
+ * goes back while rows stream or the tools change with the selected set. 1 px of slack for 125 % / 150 % scale.
+ */
+export function decideSplit(split: boolean, need: number, room: number, free: boolean): boolean {
+  if (need > room + 1) return true;
+  if (split && free && need + SPLIT_SPARE <= room) return false;
+  return split;
+}
+
+/**
+ * Measures the wide row for `decideSplit` while `on`: one ResizeObserver on the row, the ledger's tablist (it grows as
+ * chips arrive and their counts grow) and the tools. A notification reads three widths the browser has just laid out
+ * (no forced layout, nothing per batch beyond that) and re-renders the row only when the split flips; the ledger and
+ * the tools themselves do not re-render.
+ */
+function useWideSplit(on: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>): boolean {
+  const [split, setSplitState] = useState(false);
+  const shown = useRef(false);
+  const seen = useRef<{ list: Element | null; room: number } | null>(null);
+  const watch = useRef<{ ro?: ResizeObserver; targets: (Element | null)[] } | null>(null);
+  const tablistOf = (b: HTMLElement | null) => b?.querySelector("[data-q-ledger] [role=tablist]") ?? null;
+  const measure = useCallback(() => {
+    const b = box.current;
+    const t = toolsBox.current;
+    if (!b || !t) return;
+    const room = b.clientWidth - ROW_PAD;
+    // Hidden (a background tab, a collapsed panel): nothing to decide; measured again when the width comes back.
+    if (room <= 0) return;
+    const list = tablistOf(b) as HTMLElement | null;
+    // "≡ N" sits beside the strip, after up to 500 chips: looked up among the ledger's own children, not the whole tree.
+    const more = list?.closest("[data-q-ledger]")?.querySelector<HTMLElement>(":scope > [data-q-ledger-list]");
+    // The tablist is `w-max`: its width is every chip's, in one row or two. The error pin is left out: it shows only
+    // while chips are out of view, which is what a split ends.
+    const need = (list ? list.offsetWidth : 0) + (more ? LIST_GAP + more.offsetWidth : 0) + TOOLS_GAP + Math.max(t.offsetWidth, t.scrollWidth);
+    const last = seen.current;
+    const free = !last || last.list !== list || Math.abs(last.room - room) >= 1;
+    seen.current = { list, room };
+    const next = decideSplit(shown.current, need, room, free);
+    if (next === shown.current) return;
+    shown.current = next;
+    setSplitState(next);
+  }, [box, toolsBox]);
+  // Observe the row, its tablist and its tools; true when one of them is a new element (a new run keys the ledger anew).
+  const track = useCallback(() => {
+    const w = watch.current;
+    if (!w) return false;
+    const targets = [box.current, toolsBox.current, tablistOf(box.current)];
+    if (targets.every((el, i) => el === w.targets[i])) return false;
+    for (const el of w.targets) if (el) w.ro?.unobserve(el);
+    for (const el of targets) if (el) w.ro?.observe(el);
+    w.targets = targets;
+    return true;
+  }, [box, toolsBox]);
+  useLayoutEffect(() => {
+    if (!on) return;
+    const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => measure());
+    watch.current = { ro, targets: [] };
+    track();
+    measure();
+    return () => {
+      ro?.disconnect();
+      watch.current = null;
+    };
+  }, [on, measure, track]);
+  // After every render of the row (a batch re-renders the panel): only a new tablist or tools box is measured here.
+  useLayoutEffect(() => {
+    if (on && track()) measure();
+  });
+  return split;
+}
+
+/** The ledger + tools row: one 28 px row when wide and the chips fit beside the tools, two (ledger, then tools) below
+ *  1100 px or when they do not (measured, `useWideSplit`); never wraps (the tools' overflow goes into ⋯ menus, the chips
+ *  scroll inside their own strip). The same elements in every layout, so a split never remounts the ledger or the tools
+ *  (focus, the strip's scroll and a half-typed filter stay).
  *  It clips what overflows it, so a popup opened from inside must render outside it (DropMenu, or a portal to the body
  *  with fixed position): `openRowPopups` in the panel tests and the smoke's popup-clipped audit check that. */
 export function PanelRow({ ledger, tools, label, fill }: { ledger?: ReactNode; tools?: ReactNode; label: string; fill?: boolean }) {
   const width = usePanelWidth();
+  const box = useRef<HTMLDivElement>(null);
+  const toolsBox = useRef<HTMLDivElement>(null);
+  const both = !!ledger && !!tools;
+  // Edit mode's tools fill the row, so their natural width cannot be read: the row stays as it was (S3).
+  const wideSplit = useWideSplit(width === "wide" && both && !fill, box, toolsBox);
+  const split = both && (width === "mid" || (width === "wide" && wideSplit));
   const row = "h-[28px] px-2 flex items-center gap-1.5 border-b border-line shrink-0 min-w-0 overflow-hidden whitespace-nowrap";
-  if (width === "mid" && ledger && tools) {
-    return (
-      <>
-        <div className={row} data-q-panel-row="ledger">{ledger}</div>
-        <div className={row} role="toolbar" aria-label={label} data-q-panel-row="tools">{fill ? tools : <div className="ml-auto flex items-center gap-1.5 min-w-0">{tools}</div>}</div>
-      </>
-    );
-  }
   return (
-    <div className={row} data-q-panel-row="both">
-      {ledger}
+    <div ref={box} className={split ? "flex flex-col shrink-0 min-w-0" : row} data-q-panel-box data-q-panel-row={split ? undefined : "both"}>
+      {ledger && <div className={split ? row : "flex items-center min-w-0"} data-q-panel-row={split ? "ledger" : undefined}>{ledger}</div>}
       {tools && (
-        // The tools keep their width and the chips give way (they scroll in the ledger's strip, which keeps the selected
-        // chip in view): 500 result sets must not push Export or the layout switch off the row.
-        <div className={`${fill ? "flex-1 min-w-0" : "ml-auto shrink-0"} flex items-center gap-1.5`} role="toolbar" aria-label={label}>
-          {tools}
+        // On one row the tools keep their width and the chips give way (they scroll in the ledger's strip, which keeps the
+        // selected chip in view): 500 result sets must not push Export or the layout switch off the row.
+        <div
+          className={split ? row : `${fill ? "flex-1 min-w-0" : "ml-auto shrink-0"} flex items-center`}
+          role="toolbar"
+          aria-label={label}
+          data-q-panel-row={split ? "tools" : undefined}
+        >
+          <div ref={toolsBox} className={`${fill ? "flex-1 min-w-0" : split ? "ml-auto min-w-0" : ""} flex items-center gap-1.5`} data-q-panel-tools>
+            {tools}
+          </div>
         </div>
       )}
     </div>

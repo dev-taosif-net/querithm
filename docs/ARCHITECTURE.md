@@ -2071,8 +2071,13 @@ entry, and reopened tabs go back to their strip and position.
 **Bottom panel** (`src/app/BottomPanel.tsx`, `panelKit.tsx`, `RuntimePanel.tsx`, `src/results/`; redesigned 2026-11-01
 by a seven-persona panel, merged winner: One Frame + Statement Ledger). Every view uses the same rows, set in `panelKit`:
 header 30 px · ledger and tools 28 px · notice 24 px (only when needed) · body · footer 22 px; toolbars never wrap
-(below 1100 px the ledger and the tools take a row each, below 760 px the ledger folds into one chip with the first
-error chip pinned beside it and secondary actions move into ⋯ menus). The header is a WAI-ARIA tablist of five fixed
+(below 1100 px, or wider when the chips and "≡" do not fit beside the tools, the ledger and the tools take a row each;
+below 760 px the ledger folds into one chip with the first error chip pinned beside it and secondary actions move into
+⋯ menus). The wide row's split (`PanelRow`, 2026-12-22) is measured by one ResizeObserver on the row, the ledger's
+tablist and the tools, and flips at most once per run: within a run the chips only grow, so a batch, a chip that grows
+or tools that change with the selected set never bring the row back; a new run, a panel resize or a dock change decide
+again, and two rows go back to one only with 24 px to spare. Edit mode keeps the row the run had. Every layout draws the
+same elements, so a split never remounts the ledger or the tools (focus, the strip's scroll and a half-typed filter stay). The header is a WAI-ARIA tablist of five fixed
 views — Results, Messages, Plan (about the shown run) ┃ Runtime, Usages (about the tab) — with SVG icons and text
 badges (result sets, "✕ 2" errors, plans, "● Live" trace, "Paused" debugger, usage hits); views never appear, move or
 switch on their own. Runtime holds Trace (SQL Server Extended Events) and Debug (PostgreSQL pldebugger) behind a
