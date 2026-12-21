@@ -25,6 +25,8 @@ import { createModel, disposeModel, editorForTab, executableText, getModel, lang
 import { setBaseline } from "../editor/quickDiff";
 import { statementBoundsAt, statementTitle, undeclaredParameters, unsetUserVariables } from "../editor/completion";
 import { monaco } from "../editor/monaco";
+import { runnableKind } from "../editor/runnable";
+import { displayKeys, splitBinding } from "./shortcuts";
 import { dropStagings, pendingIn } from "../results/staging";
 import { engineGone } from "../store/engine";
 import { resolvePendingEdits } from "../results/gridEdit";
@@ -621,6 +623,37 @@ async function guard(block: GuardBlock): Promise<boolean> {
   return ask<boolean>((resolve) => ({ kind: "guard", block, resolve }));
 }
 
+/** Which text a run or a plan would send: the selection, the statement at the cursor, the whole script, or a caller's. */
+type RunText = "selection" | "statement" | "script" | "given";
+
+/** Run's first shortcut now (saved bindings included); undefined when the user unbound it. */
+function runKey(): string | undefined {
+  const saved = useSettings.getState().keybindings["query.run"];
+  const k = saved ? splitBinding(saved)[0] : "F5";
+  return k ? displayKeys(k) : undefined;
+}
+
+/**
+ * S0 (docs/AuditReport/2026-12-21-two-row-top-bar.md): a text that holds no code — after Ctrl+/ the selection stays, so
+ * F5 used to send the commented lines — runs nothing, and a comments-only one says why. Never the whole script instead:
+ * on Production that would run what the user did not choose. Read from the engine's lexer tokens (src/editor/runnable).
+ * True when the text may be sent.
+ */
+function hasCodeToSend(sql: string, engine: Engine | null | undefined, what: RunText, verb: "run" | "plan"): boolean {
+  const kind = runnableKind(sql, dialectOf(engine));
+  if (kind === "code") return true;
+  if (kind === "commentsOnly") {
+    const key = runKey();
+    toast("info", {
+      selection: verb === "plan" ? "The selection is only comments. Press Esc to plan the whole script." : `The selection is only comments. Press Esc, then ${key ?? "Run"} to run the script.`,
+      statement: `The statement at the cursor is only comments. Put the cursor in a statement to ${verb} it.`,
+      script: `The script is only comments, so there is nothing to ${verb}.`,
+      given: `The text is only comments, so there is nothing to ${verb}.`,
+    }[what]);
+  }
+  return false;
+}
+
 /** Execute (F5 / Ctrl+Enter / Ctrl+Shift+Enter). Returns the execution id, or undefined if nothing ran. */
 export async function runQuery(tabId: string, o: RunOptions = {}): Promise<string | undefined> {
   const t = tab(tabId);
@@ -638,11 +671,14 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
   }
   let sql = o.sql;
   let lineOffset = o.lineOffset ?? 1;
+  let what: RunText = "given";
   if (sql == null) {
     const ex = executableText(tabId);
     sql = ex.sql;
     lineOffset = ex.lineOffset;
+    what = ex.isSelection ? "selection" : "script";
     if (o.mode === "statement" && !ex.isSelection) {
+      what = "statement";
       const model = getModel(tabId)!;
       const editor = editorForTab(tabId);
       const pos = editor?.getPosition();
@@ -652,7 +688,7 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
       lineOffset = model.getPositionAt(b.start).lineNumber;
     }
   }
-  if (!sql.trim()) return;
+  if (!hasCodeToSend(sql, profile.engine, what, "run")) return;
   if (t.busy) {
     toast("warn", "A query is already running in this tab.");
     return;
@@ -1869,6 +1905,9 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
   const t = tab(tabId);
   const profile = profileOf(t);
   if (!t || !profile) return;
+  // Before the actual plan's confirmation: a comments-only selection is said at once, not after "Run the query?".
+  const first = executableText(tabId);
+  if (!hasCodeToSend(first.sql, profile.engine, first.isSelection ? "selection" : "script", "plan")) return;
   if (mode === "actual") {
     const traits = engineTraits(profile.engine);
     const how = traits.actualPlan;
@@ -1894,8 +1933,9 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
         return assertNever(how);
     }
   }
-  const { sql, lineOffset } = executableText(tabId);
-  if (!sql.trim()) return;
+  // Read again: the selection may have changed while the confirmation was open.
+  const { sql, lineOffset, isSelection } = executableText(tabId);
+  if (!hasCodeToSend(sql, profile.engine, isSelection ? "selection" : "script", "plan")) return;
   if (tab(tabId)?.busy) {
     toast("warn", "A query is already running in this tab.");
     return;

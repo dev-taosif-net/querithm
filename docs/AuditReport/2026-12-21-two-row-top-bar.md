@@ -1,6 +1,6 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready, nothing implemented. The owner approved the design (§2, decision log §10) on 2026-12-21 and
+**Status:** plan ready; S0 done on 2026-12-22 (§4), the other slices not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
 will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
 so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
@@ -78,6 +78,11 @@ The rules behind the design (the build detail for each is in its slice, §4):
 The order puts the user-visible wins that need no frameless window first, so the risky part (S4) lands last and alone.
 
 ### S0: bug, F5 on a comments-only selection (first, independent)
+
+- **Done 2026-12-22.** [runnable.ts](../../src/editor/runnable.ts) reads the text with the engine's lexer tokens; Run,
+  Run current statement, Explain / actual plan and notebook cells send nothing for a comments-only text and say why
+  (ARCHITECTURE §7 "A text with no code is not sent"). The sidecar needed no refusal: every engine's classifier reads such
+  a text as no statement (`CommentsOnlyRunTests`). The UI smoke has the select, Ctrl+/, F5 step on SQLite.
 
 - **Read in code, not yet reproduced** (OPEN-ITEMS 2026-12-21, "Editor + Run"):
   - After Ctrl+/ the selection stays ([smartComment.ts:1056](../../src/editor/smartComment.ts#L1056)).

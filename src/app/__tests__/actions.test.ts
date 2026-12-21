@@ -3187,3 +3187,109 @@ describe("busy feedback (ARCHITECTURE §16)", () => {
     expect(toasts().join()).toMatch(/Apply is still running/);
   });
 });
+
+/**
+ * S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): after Ctrl+/ the selection stays, so
+ * F5 used to send text that is nothing but comments. The run path reads the engine's own lexer tokens (never a regex).
+ */
+describe("a text that is only comments runs nothing", () => {
+  const every: any[] = ENGINE_LIST.map((e) => ({ id: `c-${e}`, name: `On ${e}`, engine: e, environment: "dev", auth: "windows", databaseDefault: "db" }));
+  const selectionToast = "The selection is only comments. Press Esc, then F5 to run the script.";
+  function onEngine(engine: string) {
+    useProfiles.setState({ profiles: [...every], groups: [] });
+    h.rpc.mockResolvedValue({ executionId: "e1" });
+    const id = A.newQueryTab({ profileId: `c-${engine}`, text: "select 1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    return id;
+  }
+  const executed = () => h.rpc.mock.calls.filter((c) => c[0] === "query.execute" || c[0] === "plan.get");
+  /** Comments on every engine; the lines a user switched off with Ctrl+/ look like this. */
+  const common = ["-- select 1\n-- select 2", "/* select 1;\n   select 2; */", "  -- a\n\n  /* b */  \n", "-- select 1;\n;", "/* unterminated select 1"];
+  /** Comment syntax that only some engines read as a comment, and hint comments that run as code. */
+  const commentsOn: Record<string, string[]> = {
+    mssql: ["-- x\nGO", "/* a /* nested */ still a comment */"],
+    pg: ["/* a /* nested */ still a comment */"],
+    cockroachDb: ["/*+ no hint syntax on CockroachDB */"],
+    sqlite: ["/*+ no hint syntax on SQLite */"],
+    mySql: ["# select 1", "-- select 1\n# select 2"],
+    tiDb: ["# select 1"],
+    oracle: ["/* a */ -- b"],
+    duckDb: ["/* a /* nested */ still a comment */", "/*+ no hint syntax on DuckDB */"],
+    clickHouse: ["# select 1", "#! select 1", "--select 1", "/* a /* nested */ still a comment */", "/*+ no hint syntax on ClickHouse */"],
+  };
+  const codeOn: Record<string, string[]> = {
+    mssql: ["# select 1", "/*+ x */ select 1"],
+    pg: ["# select 1", "/*+ SeqScan(t) */"],
+    cockroachDb: ["# select 1"],
+    sqlite: ["# select 1", "/* a /* b */ c */"],
+    mySql: ["--select 1", "/*+ BKA(t) */", "/*!50000 select 1 */", "/*M! select 1 */"],
+    tiDb: ["--select 1", "/*+ HASH_JOIN(t) */", "/*T![clustered_index] select 1 */"],
+    oracle: ["# select 1", "/*+ FULL(t) */", "--+ FULL(t)"],
+    duckDb: ["# select 1"],
+    clickHouse: ["select 1 # a note", "#select 1\nselect 2"],
+  };
+
+  it.each(ENGINE_LIST)("%s: a comments-only selection runs nothing and says why", async (engine) => {
+    const id = onEngine(engine);
+    for (const sql of [...common, ...commentsOn[engine]]) {
+      useUi.setState({ toasts: [] });
+      h.exec = { sql, lineOffset: 3, isSelection: true };
+      expect(await A.runQuery(id), `${engine}: ${JSON.stringify(sql)}`).toBeUndefined();
+      expect(toasts(), `${engine}: ${JSON.stringify(sql)}`).toEqual([selectionToast]);
+    }
+    expect(executed()).toHaveLength(0);
+    expect(h.resolvePending).not.toHaveBeenCalled();
+    expect(tabOf(id).busy).toBeFalsy();
+  });
+  it.each(ENGINE_LIST)("%s: a selection holding one real statement still runs, and so do hint and executable comments", async (engine) => {
+    const id = onEngine(engine);
+    for (const sql of ["-- the total\nselect 1", "select 1 /* a */", ...codeOn[engine]]) {
+      useUi.setState({ toasts: [] });
+      h.resolvePending.mockClear();
+      useTabs.getState().update(id, { busy: false });
+      h.exec = { sql, lineOffset: 1, isSelection: true };
+      await A.runQuery(id);
+      expect(toasts(), `${engine}: ${JSON.stringify(sql)}`).not.toContain(selectionToast);
+      expect(h.resolvePending, `${engine}: ${JSON.stringify(sql)} did not go on to run`).toHaveBeenCalled();
+    }
+  });
+  it("the statement at the cursor and the whole script say which text was only comments", async () => {
+    const id = onEngine("mssql");
+    h.exec = { sql: "-- the whole script\n/* is notes */", lineOffset: 1, isSelection: false };
+    expect(await A.runQuery(id)).toBeUndefined();
+    expect(toasts()).toEqual(["The script is only comments, so there is nothing to run."]);
+    useUi.setState({ toasts: [] });
+    h.editor = { getPosition: () => ({ lineNumber: 1, column: 1 }) };
+    h.models.get(id).text = "-- note 1\nselect 2";
+    await A.runQuery(id, { mode: "statement" }); // the mocked statement bounds are 0..8: "-- note "
+    expect(toasts()).toEqual(["The statement at the cursor is only comments. Put the cursor in a statement to run it."]);
+    expect(executed()).toHaveLength(0);
+  });
+  it("the shortcut in the toast is the one Run has now", async () => {
+    const id = onEngine("pg");
+    useSettings.setState({ keybindings: { "query.run": "Ctrl+R, F5" } } as any);
+    h.exec = { sql: "-- x", lineOffset: 1, isSelection: true };
+    await A.runQuery(id);
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc, then Ctrl+R to run the script."]);
+    useUi.setState({ toasts: [] });
+    useSettings.setState({ keybindings: { "query.run": "," } } as any);
+    await A.runQuery(id);
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc, then Run to run the script."]);
+    useSettings.setState({ keybindings: {} } as any);
+  });
+  it("a blank text still runs nothing without a word", async () => {
+    const id = onEngine("mySql");
+    h.exec = { sql: " \n\t", lineOffset: 1, isSelection: true };
+    expect(await A.runQuery(id)).toBeUndefined();
+    expect(toasts()).toEqual([]);
+    expect(executed()).toHaveLength(0);
+  });
+  it.each(["estimated", "actual"] as const)("Explain (%s) on a comments-only selection plans nothing and says why", async (mode) => {
+    const id = onEngine("pg");
+    h.exec = { sql: "-- select 1\n-- select 2", lineOffset: 1, isSelection: true };
+    await A.showPlan(id, mode);
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc to plan the whole script."]);
+    expect(executed()).toHaveLength(0);
+    expect(useUi.getState().dialogs).toEqual([]);
+  });
+});

@@ -2708,6 +2708,55 @@ try {
     await sleep(300);
   };
 
+  /**
+   * S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): select two lines, Ctrl+/ (the
+   * selection stays), F5. Nothing runs and a toast says why; with the selection gone the whole script, now only
+   * comments, runs nothing either. "Nothing runs": the result's run picker keeps the run it showed before.
+   */
+  const commentsOnlyRunsNothing = async (key) => {
+    console.log(`[step] ${key}: F5 on a comments-only selection runs nothing`);
+    const fail = (what) => errors.push(`${key}: comments-only F5: ${what}`);
+    const runShown = () => page.evaluate(() => document.querySelector("[data-q-run-picker]")?.getAttribute("aria-label") ?? "");
+    const toastShown = (text) => page.waitForFunction((t) => document.body.innerText.includes(t), { timeout: 5_000 }, text).then(() => true, () => false);
+    await page.evaluate(() => window.__bench.setEditorText("SELECT 41 AS s0_probe;\nSELECT 42 AS s0_probe;"));
+    await page.evaluate(() => {
+      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("s0_probe"));
+      ed?.querySelector("textarea")?.focus();
+    });
+    // Both lines: Ctrl+Home, Shift+Down, Shift+End.
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.down("Shift"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("End"); await page.keyboard.up("Shift");
+    await page.keyboard.down("Control"); await page.keyboard.press("Slash"); await page.keyboard.up("Control");
+    await sleep(300);
+    const commented = await page.evaluate(() => window.__bench.editorText());
+    if (!/^-- SELECT 41 AS s0_probe;\r?\n-- SELECT 42 AS s0_probe;$/m.test(commented ?? "")) fail(`Ctrl+/ did not comment both lines: ${JSON.stringify(commented)}`);
+    const before = await runShown();
+    await page.keyboard.press("F5");
+    if (!(await toastShown("The selection is only comments. Press Esc, then F5 to run the script."))) fail("no toast after F5 on the commented selection");
+    await sleep(1500);
+    if ((await runShown()) !== before) fail(`a run started for the commented selection: ${await runShown()} (was ${before})`);
+    await shot(`25g-${key}-comments-only-selection`);
+    // Esc drops the selection: the whole script is the two commented lines, so it runs nothing either.
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("F5");
+    if (!(await toastShown("The script is only comments, so there is nothing to run."))) fail("no toast after Esc, F5 on a script of comments only");
+    await sleep(1500);
+    if ((await runShown()) !== before) fail(`a run started for the script of comments only: ${await runShown()} (was ${before})`);
+    // One real line in a selection still runs.
+    await page.evaluate(() => window.__bench.setEditorText("-- SELECT 41 AS s0_probe;\nSELECT 43 AS s0_ran;"));
+    await page.evaluate(() => {
+      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("s0_ran"));
+      ed?.querySelector("textarea")?.focus();
+    });
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.down("Shift"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("End"); await page.keyboard.up("Shift");
+    await page.keyboard.press("F5");
+    await page.waitForFunction((b) => (document.querySelector("[data-q-run-picker]")?.getAttribute("aria-label") ?? "") !== b, { timeout: 15_000 }, before)
+      .catch(() => fail("a selection holding one real statement and a commented line did not run"));
+    await sleep(500);
+    await page.keyboard.press("Escape");
+  };
+
   /** A file engine's critical workflow: profile on a picked empty file with writes allowed → execute → grid edit → import → a refusal. */
   const fileEngine = async (e) => {
     console.log(`[step] ${e.label} file database`);
@@ -2778,6 +2827,7 @@ try {
         await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
           .catch(async () => errors.push(`${e.key}: Edit did not appear for the table the script itself created: ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
         if (e.key === "sqlite") await runMarkLooksTheSame(e.key);
+        if (e.key === "sqlite") await commentsOnlyRunsNothing(e.key);
         if (e.key === "sqlite") await compareWithServerStep(e.key);
         // Grid edit on SQLite (dynamically typed column v): applied, then read from the file outside Querithm, on a result
         // of a run of its own.
