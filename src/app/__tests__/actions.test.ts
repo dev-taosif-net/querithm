@@ -2292,6 +2292,16 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     useClosedTabs.getState().clear();
   });
 
+  it("Run with actual plan on a SQL Server notebook still runs its focused cell (no comments check on the tab's own text)", async () => {
+    const nb = await hooks();
+    nb.run = vi.fn(async () => {});
+    useTabs.getState().add({ id: "n2", title: "b.sqlbook", notebook: true, profileId: "ms1" });
+    h.exec = { sql: "", lineOffset: 1, isSelection: false }; // a notebook keeps no model under its tab id
+    await A.showPlan("n2", "actual");
+    expect(nb.run).toHaveBeenCalledWith("n2");
+    expect(toasts()).toEqual([]);
+  });
+
   it("Run on a notebook runs its cells, not an editor's text; Cancel stops its queue too", async () => {
     const nb = await hooks();
     nb.run = vi.fn(async () => {});

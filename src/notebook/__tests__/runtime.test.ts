@@ -196,6 +196,19 @@ describe("running cells", () => {
     expect(notebookOf(id)!.cells[1]).toMatchObject({ status: "idle", note: "Not run: the cell is only comments." });
   });
 
+  it("a queued cell emptied while an earlier cell runs is not sent and says it is empty", async () => {
+    const id = notebook(["select 1", "select 2", "select 3"]);
+    const done = runAll(id);
+    await until(() => act.sql.length === 1);
+    cellModel(id, notebookOf(id)!.cells[1]).setValue("  ");
+    end(`e${n}`, "done");
+    await until(() => act.sql.length === 2);
+    end(`e${n}`, "done");
+    await done;
+    expect(act.sql).toEqual(["select 1", "select 3"]);
+    expect(notebookOf(id)!.cells[1]).toMatchObject({ status: "idle", note: "Not run: the cell is empty." });
+  });
+
   it("a single comments-only cell run alone sends nothing and says why on the cell", async () => {
     const id = notebook(["/* only a note */"]);
     await runCell(id, "c0");

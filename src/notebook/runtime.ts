@@ -249,8 +249,9 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
       if (!cell || !tab(tabId)) continue; // deleted while queued
       const sql = cellSource(tabId, cell);
       // Edited down to comments while the cells before it ran: still not sent (S0).
-      if (runnableKind(sql, dialect) !== "code") {
-        store.patchCell(tabId, id, { status: "idle", note: "Not run: the cell is only comments." });
+      const kind = runnableKind(sql, dialect);
+      if (kind !== "code") {
+        store.patchCell(tabId, id, { status: "idle", note: kind === "blank" ? "Not run: the cell is empty." : "Not run: the cell is only comments." });
         continue;
       }
       store.patch(tabId, { running: id, queue: todo.slice(i) });

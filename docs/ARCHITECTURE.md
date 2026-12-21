@@ -724,7 +724,7 @@ menu), Explain / actual plan and a notebook's cells first read the text with the
 (`src/editor/runnable.ts`; MySQL / TiDB `#` and `-- ` with whitespace, ClickHouse `#`, nesting or not, never a regex).
 Text that is only comments and terminators (`;`, `GO`, Oracle's `/` line) sends nothing: a selection says "The selection is only comments.
 Press Esc, then F5 to run the script." (the statement, the script and a notebook cell say which), never falling back to
-the whole script. Hint and executable comments count as code (Oracle `/*+` and `--+`, MySQL `/*+` and `/*!`, MariaDB
+the whole script; blank space or terminators alone (no comment) still send nothing without a word, as blank text did. Hint and executable comments count as code (Oracle `/*+` and `--+`, MySQL `/*+` and `/*!`, MariaDB
 `/*M!`, TiDB `/*T!`, PostgreSQL pg_hint_plan `/*+`), and so does a ClickHouse `#` not followed by a space or `!`,
 which the server does not read as a comment. The sidecar needs no refusal of its own: every engine's classifier
 reads such a text as no statement, so it has no guard finding and a run of it sends none of it to the server and
