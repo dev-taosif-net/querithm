@@ -178,6 +178,29 @@ describe("context menu (at a point, with a header and a submenu)", () => {
     expect(screen.getByRole("menu", { name: "Actions for dbo.Orders" })).toBeInTheDocument();
   });
 
+  it("a dropdown opens above a trigger low in the window when it does not fit below, capped to the room there", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return { top: window.innerHeight - 40, bottom: window.innerHeight - 18, left: 100, right: 160, width: 60, height: 22, x: 100, y: window.innerHeight - 40, toJSON: () => ({}) } as DOMRect;
+    });
+    const tall = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(370);
+    try {
+      render(<Harness items={make().items} />);
+      const menu = screen.getByRole("menu");
+      // Held by its bottom edge 4 px above the trigger, so items added while it is open grow it upward.
+      expect(menu.style.top).toBe("");
+      expect(parseFloat(menu.style.bottom)).toBe(40 + 4);
+      expect(parseFloat(menu.style.maxHeight)).toBe(window.innerHeight - 48);
+      cleanup();
+      // Room below: it opens below as before.
+      rect.mockImplementation(() => ({ top: 20, bottom: 42, left: 100, right: 160, width: 60, height: 22, x: 100, y: 20, toJSON: () => ({}) }) as DOMRect);
+      render(<Harness items={make().items} />);
+      expect(parseFloat(screen.getByRole("menu").style.top)).toBe(46);
+    } finally {
+      rect.mockRestore();
+      tall.mockRestore();
+    }
+  });
+
   it("is kept inside the window", () => {
     render(<ContextHarness items={make().items} at={{ x: 5000, y: 5000 }} />);
     const menu = screen.getByRole("menu");

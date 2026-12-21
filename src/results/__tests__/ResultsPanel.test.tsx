@@ -42,7 +42,7 @@ vi.mock("../../charts/ChartView", () => ({
   },
 }));
 vi.mock("../export", () => ({
-  exportFormats: [{ format: "csv", label: "CSV" }, { format: "json", label: "JSON" }],
+  exportFormats: [{ format: "xlsx", label: "Excel (.xlsx)" }, { format: "csv", label: "CSV" }, { format: "tsv", label: "TSV" }, { format: "json", label: "JSON" }],
   exportResultSet,
 }));
 vi.mock("../../app/actions", () => actions);
@@ -68,6 +68,9 @@ import { Profiler } from "react";
 import { PanelWidthContext } from "../../app/panelKit";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
 import { openGoToColumn, type VisibleColumnsStore } from "../goToColumn";
+import { CompactSelection } from "@glideapps/glide-data-grid";
+import { gridView } from "../ResultGrid";
+import type { ArrowResultSet } from "../model";
 
 // ResultsPanel lazy-loads ResultGrid; the mock pulls in the real module (Glide), which under full-suite load can take
 // longer than findByTestId's 1s default on the first render. Warm the module cache once so each lazy() resolves at once.
@@ -523,6 +526,107 @@ describe("ResultsPanel with data", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     fireEvent.click(menuItem("CSV"));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("error", "Error: disk full"));
+  });
+});
+
+describe("ResultsPanel: Export › Selected columns (2026-12-22)", () => {
+  /** What the grid remembers after Ctrl+click on these headers (the grid itself is a stub here). */
+  const selectColumns = (rs: ArrowResultSet, ...cols: number[]) => {
+    gridView(rs, "primary").selection = { columns: cols.reduce((s, c) => s.add(c), CompactSelection.empty()), rows: CompactSelection.empty() };
+  };
+  const exportMenu = (name = "Export") => {
+    fireEvent.click(screen.getByRole("button", { name }));
+    return screen.getAllByRole("menuitem").map((m) => m.getAttribute("aria-label"));
+  };
+  function setup(sets = [ordersSet()]) {
+    useExecutions.setState({ views: { e1: view("e1", { resultSetCount: sets.length }) } });
+    registerExecution("e1", ...sets);
+    return sets;
+  }
+
+  it("no columns selected: the menu is as before", async () => {
+    setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    expect(exportMenu()).toEqual(["Excel (.xlsx)", "CSV", "TSV", "JSON"]);
+  });
+
+  it("two columns selected: four Selected 2 columns entries after the full ones, writing those columns in grid order", async () => {
+    const [rs] = setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 2, 0);
+    expect(exportMenu()).toEqual([
+      "Excel (.xlsx)", "CSV", "TSV", "JSON",
+      "Selected 2 columns: Excel (.xlsx)", "Selected 2 columns: CSV", "Selected 2 columns: TSV", "Selected 2 columns: JSON",
+    ]);
+    expect(document.querySelectorAll('[role="menu"] [role="separator"]')).toHaveLength(1);
+    expect(menuItem("Selected 2 columns: CSV").getAttribute("title")).toBe("Only these columns, left to right: id, qty");
+    fireEvent.click(menuItem("Selected 2 columns: CSV"));
+    expect(exportResultSet).toHaveBeenCalledWith(rs, "csv", "orders-result1", [0, 2]);
+    // The full entries still write every column.
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(menuItem("CSV"));
+    expect(exportResultSet).toHaveBeenLastCalledWith(rs, "csv", "orders-result1");
+  });
+
+  it("one column: Selected column \"name\", a long name cut to 30 characters", async () => {
+    const rs = new (ordersSet().constructor as typeof import("../model").ArrowResultSet)(0);
+    const long = "a_very_long_column_name_that_goes_on_and_on";
+    rs.append(makeBatch([{ name: "id", type: new Int32(), values: [1] }, { name: long, type: new Utf8(), values: ["x"] }]));
+    rs.finish(false);
+    setup([rs]);
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 0);
+    expect(exportMenu()).toContain('Selected column "id": JSON');
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    cleanup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 1);
+    const items = exportMenu();
+    expect(items).toContain('Selected column "a_very_long_column_name_that_…": TSV');
+    expect(menuItem('Selected column "a_very_long_column_name_that_…": TSV').getAttribute("title")).toBe(`Only this column, left to right: ${long}`);
+  });
+
+  it("a cell range with no whole column selected: the menu is as before (owner's decision 3)", async () => {
+    const [rs] = setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    gridView(rs, "primary").selection = { columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [0, 0], range: { x: 0, y: 0, width: 3, height: 2 }, rangeStack: [] } };
+    expect(exportMenu()).toEqual(["Excel (.xlsx)", "CSV", "TSV", "JSON"]);
+  });
+
+  it("columns selected, then the rows sorted: the selection is gone, and so are the entries", async () => {
+    const [rs] = setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 1);
+    act(() => rs.setSort(0, "desc"));
+    expect(exportMenu()).toEqual(["Excel (.xlsx)", "CSV", "TSV", "JSON"]);
+  });
+
+  it("the chart view: no selected-columns entries, though the grid had columns selected", async () => {
+    const [rs] = setup();
+    useTabs.setState({ tabs: { tab1: tab({ charts: { 0: { view: "chart", spec: null } } }) } });
+    render(<LivePanel />);
+    await screen.findByTestId("chart");
+    selectColumns(rs, 0, 1);
+    expect(exportMenu("Export rows")).toEqual(["Excel (.xlsx)", "CSV", "TSV", "JSON"]);
+  });
+
+  it("a cut-off set exported by selected columns still warns that it holds the fetched rows only", async () => {
+    const rs = ordersSet(0, false);
+    rs.finish(true);
+    setup([rs]);
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 1);
+    exportMenu();
+    fireEvent.click(menuItem('Selected column "name": JSON'));
+    expect(exportResultSet).toHaveBeenCalledWith(rs, "json", "orders-result1", [1]);
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("warn", expect.stringContaining("Exported the first 3 rows")));
   });
 });
 

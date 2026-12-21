@@ -1,7 +1,22 @@
 # Results grid: export only the selected columns (audit and plan, 2026-12-21)
 
-**Status:** plan only, nothing implemented. The owner took the recommended answer to all four questions on 2026-12-22
-(see "Owner's decisions" at the end); the plan below already follows them. Ready to implement in one change.
+**Status:** implemented on 2026-12-22, as planned, in one change (`feat(results): export only the selected columns`).
+The owner took the recommended answer to all four questions on 2026-12-22 (see "Owner's decisions" at the end). Where
+the change differs from the plan's wording:
+
+- `selectedColumns` and the read-only lookup (`peekGridView`) live in `src/results/gridMemory.ts`, with the grid's
+  memory types and map, and `ResultGrid.tsx` re-exports `selectedColumns`. The Results panel loads the grid lazily;
+  importing a value from `ResultGrid.tsx` would have pulled the grid (and Glide) into the startup chunk.
+- The entries' tooltip needed a `title` field on menu entries (`src/app/ToolbarMenu.tsx`). It lists the column names,
+  at most 20, then "and N more".
+- Review round 1: the longer Export menu could run past the window bottom, since menus opened from a button always
+  opened downward with no height cap. Such a menu now opens above its button when it does not fit below and there is
+  more room above, and is capped to the room on its side (it scrolls).
+- The busy text in the status bar names the columns too (`Exporting 1,234 rows (3 of 12 columns) to CSV…`).
+- The pane cases ("a pane's download button uses that pane's selection") are in `ResultsPanel.layouts.test.tsx`, which
+  already lays out several sets; the other panel cases are in `ResultsPanel.test.tsx`.
+
+What was left open is in [OPEN-ITEMS](../OPEN-ITEMS.md) ("Left by exporting the selected columns").
 
 ## What the owner asked
 

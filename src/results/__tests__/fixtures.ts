@@ -1,6 +1,6 @@
 // Shared builders for component/action tests: Arrow result sets, edit info and execution views.
 import {
-  Binary, Bool, Decimal, Field, Float64, Int8, Int32, Int64, makeData, RecordBatch, Schema, Struct, TimestampMicrosecond, Uint8, Utf8, vectorFromArray, type Data, type DataType,
+  Binary, Bool, Decimal, Field, Float64, Int8, Int16, Int32, Int64, makeData, RecordBatch, Schema, Struct, TimestampMicrosecond, Uint8, Utf8, vectorFromArray, type Data, type DataType,
 } from "apache-arrow";
 import type { ResultEditInfo } from "../../ipc/contract";
 import type { ExecutionView } from "../../store/executions";
@@ -198,5 +198,65 @@ export function oracleShapes(): RecordBatch {
     { name: "R", type: new Binary(), values: [new Uint8Array([0xab, 0xcd]), null, new Uint8Array([0x01])], meta: field("RAW(2)", 9) },
     { name: "B", type: new Bool(), values: [true, false, null], meta: field("BOOLEAN", 10) },
     { name: "C3", type: new Utf8(), values: ["a  ", null, "abc"], meta: field("CHAR(3)", 11) },
+  ]);
+}
+
+/** A hidden `<col>__truncated` flag (a LOB cut at the sidecar's limit), as ArrowEncoder adds it after its column. */
+const flagOf = (name: string, values: (boolean | null)[]): BatchColumn => ({ name: `${name}__truncated`, type: new Bool(), values, meta: { "q:hidden": "flag", "q:of": name } });
+
+/**
+ * SQL Server: INT, NVARCHAR(MAX) and VARBINARY(MAX) with their hidden __truncated flags (the first row's text was cut),
+ * DECIMAL(19,4) as Decimal128, DATETIMEOFFSET as a UTC instant with its hidden Int16 __offset minutes (+05:30, -08:00),
+ * BIT as Bool, UNIQUEIDENTIFIER as text.
+ */
+export function sqlServerShapes(): RecordBatch {
+  return makeBatch([
+    { name: "id", type: new Int32(), values: [1, 2, 3], meta: field("int", 0) },
+    { name: "body", type: new Utf8(), values: ["a long text, cut", "short", null], meta: field("nvarchar(max)", 1) },
+    flagOf("body", [true, false, false]),
+    { name: "amount", type: new Decimal(4, 19, 128), values: [], data: decimalData([123450000n, -5n, null], 4, 19), meta: field("decimal(19,4)", 2) },
+    { name: "at", type: new TimestampMicrosecond("UTC"), values: [], data: timestampData([1_793_420_430_123_000n, 0n, null], "UTC"), meta: field("datetimeoffset", 3) },
+    { name: "at__offset", type: new Int16(), values: [330, -480, null], meta: { "q:hidden": "offset", "q:of": "at" } },
+    { name: "ok", type: new Bool(), values: [true, false, null], meta: field("bit", 4) },
+    { name: "bin", type: new Binary(), values: [new Uint8Array([0xde, 0xad]), null, new Uint8Array([])], meta: field("varbinary(max)", 5) },
+    flagOf("bin", [false, false, false]),
+    { name: "g", type: new Utf8(), values: ["6f9619ff-8b86-d011-b42d-00c04fc964ff", null, "00000000-0000-0000-0000-000000000000"], meta: field("uniqueidentifier", 6) },
+  ]);
+}
+
+/**
+ * PostgreSQL (CockroachDB reads through the same provider and encoder): INT4, TEXT with its hidden __truncated flag,
+ * unconstrained NUMERIC as exact numeric text, NUMERIC(10,2) as Decimal128, TIMESTAMPTZ as a UTC instant (no offset
+ * sibling), JSONB as text, BOOL, BYTEA with its flag.
+ */
+export function postgresShapes(): RecordBatch {
+  return makeBatch([
+    { name: "id", type: new Int32(), values: [1, 2, 3], meta: field("int4", 0) },
+    { name: "body", type: new Utf8(), values: ["cut text", "", null], meta: field("text", 1) },
+    flagOf("body", [true, false, false]),
+    { name: "n", type: new Utf8(), values: ["0.3333333333333333333333333333333333333333", "-12.5", null], meta: field("numeric", 2, NUMERIC) },
+    { name: "amt", type: new Decimal(2, 10, 128), values: [], data: decimalData([1999n, null, -1n], 2, 10), meta: field("numeric(10,2)", 3) },
+    { name: "at", type: new TimestampMicrosecond("UTC"), values: [], data: timestampData([1_793_420_430_123_456n, null, 0n], "UTC"), meta: field("timestamptz", 4) },
+    { name: "doc", type: new Utf8(), values: ['{"a": [1, 2], "b": "x,y"}', "null", null], meta: field("jsonb", 5) },
+    { name: "ok", type: new Bool(), values: [true, null, false], meta: field("bool", 6) },
+    { name: "raw", type: new Binary(), values: [new Uint8Array([0x01, 0xff]), null, new Uint8Array([])], meta: field("bytea", 7) },
+    flagOf("raw", [false, false, true]),
+  ]);
+}
+
+/**
+ * ClickHouse (Phase D5, ClickHouseValues): UInt64 as exact numeric text, String as a dynamic column (text, or a blob in
+ * hex when its bytes are not UTF-8) with its flag and class siblings, DateTime as a UTC instant with the column zone's
+ * offset in __offset (+06:00), Decimal(18,4) as Decimal128, Array as ClickHouse's literal text, Float64.
+ */
+export function clickHouseShapes(): RecordBatch {
+  return makeBatch([
+    { name: "id", type: new Utf8(), values: ["18446744073709551615", "0", "1"], meta: field("UInt64", 0, NUMERIC) },
+    ...dynamicColumn("s", [[3, "plain, text"], [4, "ff00"], [0, null]], 1, "String"),
+    { name: "at", type: new TimestampMicrosecond("UTC"), values: [], data: timestampData([1_793_420_430_000_000n, null, 0n], "UTC"), meta: field("DateTime('Asia/Dhaka')", 2) },
+    { name: "at__offset", type: new Int16(), values: [360, null, 360], meta: { "q:hidden": "offset", "q:of": "at" } },
+    { name: "d", type: new Decimal(4, 18, 128), values: [], data: decimalData([12345n, -1n, null], 4, 18), meta: field("Decimal(18, 4)", 3) },
+    { name: "arr", type: new Utf8(), values: ["[1, NULL, 3]", "[]", null], meta: field("Array(Nullable(Int32))", 4) },
+    { name: "f", type: new Float64(), values: [0.1, -2.5, null], meta: field("Float64", 5) },
   ]);
 }

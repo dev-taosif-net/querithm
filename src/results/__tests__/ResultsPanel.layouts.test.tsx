@@ -47,6 +47,9 @@ import { stagings } from "../staging";
 import { stagingFor } from "../gridEdit";
 import { editInfo, ordersBatch, ordersSet, registerExecution, view } from "./fixtures";
 import { MAX_MOUNTED, SIDE_TOO_NARROW } from "../resultLayout";
+import { CompactSelection } from "@glideapps/glide-data-grid";
+import { gridView } from "../ResultGrid";
+import { exportResultSet } from "../export";
 
 beforeAll(async () => {
   await import("../ResultGrid");
@@ -410,6 +413,48 @@ describe("pins, maximize and Export all", () => {
     await screen.findByTestId("grid");
     fireEvent.click(screen.getByRole("button", { name: /^Export/ }));
     expect(screen.queryByRole("menuitem", { name: /All \d+ result sets/ })).toBeNull();
+  });
+});
+
+describe("Export › Selected columns in a layout of several sets (2026-12-22)", () => {
+  const selectColumns = (rs: ArrowResultSet, ...cols: number[]) => {
+    gridView(rs, "primary").selection = { columns: cols.reduce((s, c) => s.add(c), CompactSelection.empty()), rows: CompactSelection.empty() };
+  };
+  const items = () => screen.getAllByRole("menuitem").map((m) => m.getAttribute("aria-label"));
+  const close = () => fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+  it("a pane's download button uses that pane's own selection, not the selected pane's; the tools' Export uses the selected set's", async () => {
+    setup(2, "side");
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(2));
+    const [first, second] = executionData.get("e1")!.resultSets;
+    expect(useTabs.getState().tabs.tab1.resultIndex ?? 0).toBe(0);
+    selectColumns(second, 2, 1);
+    // Result set 2's own button (its pane is not the selected one, so its grid has no handle).
+    fireEvent.click(screen.getByRole("button", { name: "Export result set 2" }));
+    expect(items()).toEqual(["CSV", "Selected 2 columns: CSV"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Selected 2 columns: CSV" }));
+    expect(exportResultSet).toHaveBeenCalledWith(second, "csv", "orders-result2", [1, 2]);
+    // Result set 1 has nothing selected: neither its pane's button nor the tools' Export (it is the selected set) offers more.
+    fireEvent.click(screen.getByRole("button", { name: "Export result set 1" }));
+    expect(items()).toEqual(["CSV"]);
+    close();
+    fireEvent.click(screen.getByRole("button", { name: /^Export$/ }));
+    expect(items()).not.toContain("Selected 2 columns: CSV");
+    close();
+    selectColumns(first, 0);
+    fireEvent.click(screen.getByRole("button", { name: /^Export$/ }));
+    expect(items()).toContain('Selected column "id": CSV');
+  });
+
+  it("a pane shown as a chart offers no selected-columns entries", async () => {
+    setup(2, "side");
+    useTabs.setState({ tabs: { tab1: tab({ resultLayout: "side", charts: { 1: { view: "chart", spec: null } } }) } });
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("chart").length).toBe(1));
+    selectColumns(executionData.get("e1")!.resultSets[1], 0);
+    fireEvent.click(screen.getByRole("button", { name: "Export result set 2" }));
+    expect(items()).toEqual(["CSV"]);
   });
 });
 

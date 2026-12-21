@@ -1427,6 +1427,98 @@ try {
   await sleep(600);
   await shot("03-results");
   await auditRowPopups("03-results");
+  // Export › Selected columns (docs/AuditReport/2026-12-21-export-selected-columns.md): Ctrl+click two headers of the
+  // shown grid (result set 2: name, object_id, type_desc), open Export: four "Selected 2 columns" entries sit below the
+  // full ones and are not clipped. Saving is not driven here (the browser build's save path is a download). The grid
+  // draws its headers on a canvas, so each header's place comes from Go to column's band (the column's left and the
+  // header height), as the fill handle step does.
+  {
+    console.log("[step] Export: Selected columns entries");
+    const headerOf = async (name) => {
+      await page.evaluate(() => document.querySelector("[data-q-goto-column]")?.click());
+      const opened = await page.waitForFunction(() => !!document.activeElement?.matches("[data-q-goto-column-box] [role=combobox]"), { timeout: 3_000 }).then(() => true, () => false);
+      if (!opened) return `Go to column did not open for ${name}`;
+      await page.keyboard.type(name);
+      await sleep(150);
+      const option = await page.evaluateHandle((n) => [...document.querySelectorAll("[data-q-goto-option]")].find((o) => o.getAttribute("aria-label")?.startsWith(`${n},`)) ?? null, name);
+      const el = option.asElement();
+      if (!el) {
+        await option.dispose();
+        await page.keyboard.press("Escape");
+        return `Go to column did not list ${name}`;
+      }
+      await el.click();
+      await option.dispose();
+      const at = await page.waitForFunction(() => {
+        const b = document.querySelector("[data-q-col-flash]");
+        if (!b || b.style.visibility === "hidden") return null;
+        const r = b.getBoundingClientRect();
+        const head = parseFloat(b.style.getPropertyValue("--q-flash-head"));
+        // Near the header's left end: the sort arrow and the menu slot sit at its right end.
+        return r.width > 0 && head > 0 ? { x: r.left + Math.min(12, r.width / 3), y: r.top + head / 2 } : null;
+      }, { timeout: 1_500 }).then((h) => h.jsonValue(), () => null);
+      // Let the band fade, so the next jump's band is not mistaken for this one.
+      await sleep(1_800);
+      return at ?? `Go to column ${name} showed no band over the column`;
+    };
+    const ctrlClick = async (at) => {
+      await page.keyboard.down("Control");
+      try {
+        await page.mouse.click(at.x, at.y);
+      } finally {
+        await page.keyboard.up("Control");
+      }
+      await sleep(150);
+    };
+    const exportButton = () => page.evaluate(() => {
+      const b = [...document.querySelectorAll("[data-q-panel-row] button[aria-haspopup=menu]")].find((x) => (x.getAttribute("aria-label") ?? x.textContent?.trim()) === "Export");
+      b?.click();
+      return !!b;
+    });
+    const menuLabels = () => page.evaluate(() => [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].map((m) => m.getAttribute("aria-label") ?? ""));
+    // Each header is Ctrl+clicked right after its own jump: a later jump may scroll the grid sideways.
+    const first = await headerOf("name");
+    if (typeof first !== "string") await ctrlClick(first);
+    const second = typeof first === "string" ? null : await headerOf("type_desc");
+    if (second && typeof second !== "string") await ctrlClick(second);
+    if (typeof first === "string") errors.push(`export selected columns: ${first}`);
+    else if (typeof second === "string") errors.push(`export selected columns: ${second}`);
+    else {
+      if (!(await exportButton())) errors.push("export selected columns: the Export button was not found");
+      else {
+        await page.waitForSelector('[role="menu"]', { timeout: 3_000 }).catch(() => errors.push("export selected columns: Export did not open its menu"));
+        await sleep(250);
+        const labels = await menuLabels();
+        const selected = labels.filter((l) => l.startsWith("Selected 2 columns: "));
+        const want = ["Excel (.xlsx)", "CSV", "TSV", "JSON"];
+        if (selected.join("|") !== want.map((f) => `Selected 2 columns: ${f}`).join("|")) errors.push(`export selected columns: the menu does not hold the four Selected 2 columns entries: ${labels.join(" | ")}`);
+        else if (labels.indexOf(selected[0]) < labels.indexOf("JSON")) errors.push(`export selected columns: the Selected entries are not below the full ones: ${labels.join(" | ")}`);
+        // Not clipped: each entry's text fits its row, and the row is inside its menu box (which scrolls when the window
+        // is short) and the box inside the window.
+        const cut = await page.evaluate(() => [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')]
+          .filter((m) => m.getAttribute("aria-label")?.startsWith("Selected "))
+          .filter((m) => {
+            m.scrollIntoView({ block: "nearest" }); // a capped menu scrolls: an entry is measured where it can be seen
+            const r = m.getBoundingClientRect();
+            const box = m.closest('[role="menu"]').getBoundingClientRect();
+            const outside = (a, b) => a.left < b.left - 1 || a.top < b.top - 1 || a.right > b.right + 1 || a.bottom > b.bottom + 1;
+            return m.scrollWidth > m.clientWidth + 1 || outside(r, box) || outside(box, { left: 0, top: 0, right: innerWidth, bottom: innerHeight });
+          }).map((m) => m.getAttribute("aria-label")));
+        if (cut.length) errors.push(`export selected columns: entries clipped: ${cut.join(" | ")}`);
+        await shot("03x-export-selected-columns");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector('[role="menu"]'), { timeout: 3_000 }).catch(() => errors.push("export selected columns: the menu did not close on Escape"));
+      }
+    }
+    // Leave the grid with no column selected, whatever failed above: with two selected, a plain click on the last one
+    // picks it alone and a second drops it; with one selected, one plain click drops it.
+    const both = !!second && typeof second !== "string";
+    const last = both ? second : typeof first !== "string" ? first : null;
+    for (let i = 0; last && i < (both ? 2 : 1); i++) {
+      await page.mouse.click(last.x, last.y);
+      await sleep(150);
+    }
+  }
   // Compare: Ctrl+click the first chip shows it beside the second, with its own grid.
   await page.keyboard.down("Control");
   await page.click('[data-q-chip="s0"]');

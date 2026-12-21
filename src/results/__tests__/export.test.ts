@@ -130,6 +130,52 @@ describe("exportResultSet", () => {
     expect(workers).toHaveLength(3);
   });
 
+  describe("only the selected columns (2026-12-22)", () => {
+    it("sends the columns to the worker, says how many in the busy text and the toast; a full export sends none", async () => {
+      const rs = ordersSet();
+      await exportResultSet(rs, "csv", "orders-result1", [2, 0]);
+      expect(workers[0].posted[0]).toMatchObject({ format: "csv", columns: [2, 0], sheetName: "orders-result1" });
+      expect(saved[0].name).toBe("orders-result1.csv");
+      expect(toast).toHaveBeenCalledWith("success", "Exported 3 rows (2 of 3 columns) to /tmp/out.csv");
+      await exportResultSet(rs, "csv", "orders-result1");
+      expect(workers[1].posted[0]).not.toHaveProperty("columns");
+      expect(toast).toHaveBeenLastCalledWith("success", "Exported 3 rows to /tmp/out.csv");
+      // An empty list is a full export; so is a list of nothing the set holds. Repeats and indices past it are dropped.
+      await exportResultSet(rs, "csv", "orders-result1", []);
+      expect(workers[2].posted[0]).not.toHaveProperty("columns");
+      await exportResultSet(rs, "csv", "orders-result1", [7, -1]);
+      expect(workers[3].posted[0]).not.toHaveProperty("columns");
+      await exportResultSet(rs, "csv", "orders-result1", [1, 1, 9]);
+      expect(workers[4].posted[0]).toMatchObject({ columns: [1] });
+      expect(toast).toHaveBeenLastCalledWith("success", "Exported 3 rows (1 of 3 columns) to /tmp/out.csv");
+    });
+
+    it("the toast names 3 of 12 columns", async () => {
+      const { makeBatch } = await import("./fixtures");
+      const { Int32 } = await import("apache-arrow");
+      const rs = new ArrowResultSet(0);
+      rs.append(makeBatch(Array.from({ length: 12 }, (_, i) => ({ name: `c${i}`, type: new Int32(), values: [i, i + 1] }))));
+      rs.finish(false);
+      await exportResultSet(rs, "json", "wide", [1, 5, 9]);
+      expect(toast).toHaveBeenCalledWith("success", "Exported 2 rows (3 of 12 columns) to /tmp/out.csv");
+    });
+
+    it("a full export and a selected-columns export of one set and format both start; the same selected export twice starts once", async () => {
+      const rs = ordersSet();
+      await Promise.all([exportResultSet(rs, "csv", "x"), exportResultSet(rs, "csv", "x", [0, 1])]);
+      expect(workers).toHaveLength(2);
+      expect(saveChunks).toHaveBeenCalledTimes(2);
+      workers.length = 0;
+      saveChunks.mockClear();
+      await Promise.all([exportResultSet(rs, "csv", "x", [0, 1]), exportResultSet(rs, "csv", "x", [0, 1])]);
+      expect(workers).toHaveLength(1);
+      expect(saveChunks).toHaveBeenCalledTimes(1);
+      // Other columns of the same set are another export.
+      await Promise.all([exportResultSet(rs, "csv", "x", [0, 1]), exportResultSet(rs, "csv", "x", [2])]);
+      expect(workers).toHaveLength(3);
+    });
+  });
+
   it("worker error replies, crashes, message errors and sync postMessage errors reject and terminate the worker", async () => {
     await expect(exportResultSet(ordersSet(), "xlsx", "boom")).rejects.toThrow("xlsx exploded");
     expect(workers[0].terminated).toBe(true);

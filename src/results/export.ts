@@ -102,22 +102,30 @@ const exporting = new Set<string>();
  * Exports a result set to Excel/CSV/TSV/JSON in a web worker, then saves it through the shell's dialog + fs plugins.
  * Building a large workbook takes seconds: the status bar says so while the worker runs, not while the save dialog is
  * open (the work is done by then). True when the file was saved.
+ *
+ * `columns`: only these grid columns (indices into `rs.columns`), in this order; absent or empty means every column. The
+ * worker picks them from its own column list, so each keeps its hidden sibling fields (export.worker.ts `pickColumns`).
  */
-export async function exportResultSet(rs: ArrowResultSet, format: ExportFormat, baseName: string): Promise<boolean> {
+export async function exportResultSet(rs: ArrowResultSet, format: ExportFormat, baseName: string, columns?: readonly number[]): Promise<boolean> {
   if (!rs.batches.length) return false;
-  const key = busyKey("export", setId(rs), format);
+  // The worker skips what is not a column of the set (export.worker.ts `pickColumns`): the count said below matches it.
+  const valid = [...new Set(columns ?? [])].filter((c) => Number.isInteger(c) && c >= 0 && c < rs.columns.length);
+  const picked = valid.length ? valid : undefined;
+  // A full export and a selected-columns export of one set are two exports; the same one clicked twice is one.
+  const key = busyKey("export", setId(rs), format, picked?.join("-") ?? "all");
   if (exporting.has(key)) return false;
   exporting.add(key);
   try {
     const info = exportFormats.find((f) => f.format === format)!;
     const chunks = workerChunks(() => {
       const batches = setBuffers(rs);
-      return { request: { format, batches, sheetName: baseName }, transfer: batches };
+      return { request: { format, batches, sheetName: baseName, ...(picked ? { columns: picked } : {}) }, transfer: batches };
     });
     try {
+      const of = picked ? ` (${picked.length.toLocaleString()} of ${rs.columns.length.toLocaleString()} columns)` : "";
       const path = await saveChunks(`${baseName}.${format}`, chunks.next, { name: info.filter, extension: format, mime: info.mime },
-        (f) => trackBusy(key, `Exporting ${rs.rowCount.toLocaleString()} rows to ${format.toUpperCase()}…`, f, { short: "Exporting…" }));
-      if (path && isTauri) toast("success", `Exported ${rs.rowCount.toLocaleString()} rows to ${path}`);
+        (f) => trackBusy(key, `Exporting ${rs.rowCount.toLocaleString()} rows${of} to ${format.toUpperCase()}…`, f, { short: "Exporting…" }));
+      if (path && isTauri) toast("success", `Exported ${rs.rowCount.toLocaleString()} rows${of} to ${path}`);
       return !!path;
     } finally {
       chunks.close();

@@ -34,6 +34,8 @@ import { EngineValues } from "../../ipc/contract";
 import { columnDetail, columnOffsets, createVisibleColumns, fullyVisibleColumns, matchColumns, readoutText } from "../goToColumn";
 import { ColumnReadout } from "../GoToColumnBox";
 import { MAX_FILL_CELLS } from "../fill";
+import { peekGridView } from "../gridMemory";
+import { selectedColumns } from "../ResultGrid";
 
 function build(): ArrowResultSet {
   const rs = new ArrowResultSet(0);
@@ -1337,6 +1339,52 @@ describe("read-only grid", () => {
     act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(2) }));
     expect(ref.current!.copySelection(false)).toContain("3\t");
     expect(ref.current!.selectedRefs()).toEqual([{ kind: "existing", row: 2 }]);
+  });
+
+  describe("selectedColumns (Export › Selected columns, 2026-12-22)", () => {
+    it("gives the whole columns picked with Ctrl+click / Shift+click on headers, in grid order", () => {
+      const rs = build();
+      render(<ResultGrid rs={rs} executionId="e1" />);
+      act(() => P().onHeaderClicked(3));
+      act(() => P().onHeaderClicked(0, { ctrlKey: true }));
+      act(() => P().onHeaderClicked(2, { ctrlKey: true }));
+      expect(selectedColumns(rs)).toEqual([0, 2, 3]);
+      act(() => P().onHeaderClicked(1, { shiftKey: true }));
+      expect(selectedColumns(rs)).toEqual([0, 1]);
+      // Another view of the same set (the compare pane) has its own selection.
+      expect(selectedColumns(rs, "compare")).toEqual([]);
+    });
+
+    it("a cell range or whole rows give none (owner's decision 3)", () => {
+      const rs = build();
+      render(<ResultGrid rs={rs} executionId="e1" />);
+      act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [0, 0], range: { x: 0, y: 0, width: 4, height: 3 }, rangeStack: [] } }));
+      expect(selectedColumns(rs)).toEqual([]);
+      act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection([0, 3]) }));
+      expect(selectedColumns(rs)).toEqual([]);
+    });
+
+    it("gives none once a sort or filter drops the selection, even before the grid draws again", () => {
+      const rs = build();
+      render(<ResultGrid rs={rs} executionId="e1" />);
+      act(() => P().onHeaderClicked(1));
+      expect(selectedColumns(rs)).toEqual([1]);
+      rs.setSort(0, "desc");
+      expect(selectedColumns(rs)).toEqual([]);
+    });
+
+    it("leaves out an index past the set's columns", () => {
+      const rs = build();
+      render(<ResultGrid rs={rs} executionId="e1" />);
+      act(() => P().onGridSelectionChange({ columns: CompactSelection.fromSingleSelection([2, 9]), rows: CompactSelection.empty() }));
+      expect(selectedColumns(rs)).toEqual([2, 3]);
+    });
+
+    it("gives none for a set whose grid was never shown, and makes no view memory for it", () => {
+      const rs = build();
+      expect(selectedColumns(rs)).toEqual([]);
+      expect(peekGridView(rs, "primary")).toBeUndefined();
+    });
   });
 
   it("drops the selection when sorting or filtering reorders rows", () => {

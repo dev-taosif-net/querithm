@@ -1012,6 +1012,12 @@ replaying them.
 `getCellContent` by `(row, col)` lookup on the Arrow vectors; no row objects are materialized.
 Sorting and filtering operate on an index array over the Arrow table (client side, up to 1M
 rows). Export to CSV/JSON runs in a web worker over the same Arrow data.
+The user can export only the whole columns selected in the grid (Ctrl+click / Shift+click on headers; a cell range adds
+none): the Export menu then adds `Selected N columns: …` entries below the full ones, which keep writing every column.
+The columns go to the worker as grid column indices (`ExportRequest.columns`, in grid order) and are picked from the
+worker's own column list (`pickColumns`), not by dropping Arrow fields, so a picked column still reads its hidden sibling
+fields (`__truncated`, `__offset`, `__class`). The panel reads the selection from the grid's memory
+(`src/results/gridMemory.ts`, no Glide code), so the lazy grid chunk is not loaded to build the menu.
 
 ## 8. Metadata cache and local store
 

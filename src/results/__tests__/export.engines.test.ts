@@ -3,7 +3,8 @@
 // decimals, DuckDB's literal text) must leave exactly as the grid shows them.
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Float32, Table, tableToIPC, type RecordBatch } from "apache-arrow";
-import { duckDbShapes, makeBatch, mySqlShapes, oracleShapes, sqliteShapes } from "./fixtures";
+import { clickHouseShapes, duckDbShapes, makeBatch, mySqlShapes, oracleShapes, postgresShapes, sqlServerShapes, sqliteShapes } from "./fixtures";
+import type { Engine } from "../../ipc/contract";
 import { unzip } from "./zip";
 
 type Handler = (e: { data: unknown }) => Promise<void>;
@@ -48,9 +49,9 @@ const ipc = (b: RecordBatch) => {
   const bytes = tableToIPC(new Table([b]), "stream");
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 };
-async function run(format: string, b: RecordBatch) {
+async function run(format: string, b: RecordBatch, columns?: number[]) {
   posted.length = 0;
-  await drive({ format, batches: [ipc(b)], sheetName: "Result" });
+  await drive({ format, batches: [ipc(b)], sheetName: "Result", ...(columns ? { columns } : {}) });
   return posted[0] as Uint8Array;
 }
 const text = async (format: string, b: RecordBatch) => new TextDecoder().decode(await run(format, b));
@@ -198,5 +199,82 @@ describe("Float32 (REAL / FLOAT4 on every engine, L12)", () => {
     expect(await text("csv", reals())).toBe("r\r\n0.1\r\n2.5\r\n\r\n");
     expect(await json(reals())).toEqual([{ r: "0.1" }, { r: "2.5" }, { r: null }]);
     expect(await sheet(reals())).toContain('<c r="A2"><v>0.1</v></c>');
+  });
+});
+
+/**
+ * Export only the selected columns (2026-12-22), on every engine: the worker picks grid columns from its own column list,
+ * so a picked column still reads its hidden siblings — a cut LOB's __truncated flag, SQL Server's and ClickHouse's
+ * __offset minutes, SQLite's and ClickHouse's __class. Each picked column must leave exactly as in the full export, in
+ * the order picked. CockroachDB and TiDB are encoded by the PostgreSQL and MySQL providers, so they run those shapes.
+ */
+describe("only the selected columns, per engine", () => {
+  const cases: { engine: Engine; shapes: () => RecordBatch; columns: number[]; names: string[] }[] = [
+    { engine: "mssql", shapes: sqlServerShapes, columns: [3, 1, 6], names: ["at", "body", "g"] },
+    { engine: "pg", shapes: postgresShapes, columns: [7, 1, 4, 2], names: ["raw", "body", "at", "n"] },
+    { engine: "cockroachDb", shapes: postgresShapes, columns: [1, 5], names: ["body", "doc"] },
+    { engine: "mySql", shapes: mySqlShapes, columns: [8, 2, 4], names: ["big", "amount", "dt"] },
+    { engine: "tiDb", shapes: mySqlShapes, columns: [6, 3], names: ["doc", "wide"] },
+    { engine: "oracle", shapes: oracleShapes, columns: [6, 4, 5], names: ["TZ", "BD", "D"] },
+    { engine: "sqlite", shapes: sqliteShapes, columns: [3, 2, 4], names: ["note", "price", "data"] },
+    { engine: "duckDb", shapes: duckDbShapes, columns: [9, 2, 11], names: ["tz", "d38", "b"] },
+    { engine: "clickHouse", shapes: clickHouseShapes, columns: [2, 1, 0], names: ["at", "s", "id"] },
+  ];
+  const letter = (i: number): string => (i >= 26 ? letter(Math.floor(i / 26) - 1) : "") + String.fromCharCode(65 + (i % 26));
+  /** A sheet's cells by column letter and row: the attributes after the reference and the content. */
+  const cells = (xml: string) => {
+    const out = new Map<string, string>();
+    for (const m of xml.matchAll(/<c r="([A-Z]+)(\d+)"([^>]*?)(?:\/>|>(.*?)<\/c>)/g)) out.set(`${m[1]}${m[2]}`, `${m[3]}|${m[4] ?? ""}`);
+    return out;
+  };
+
+  it("covers every engine", async () => {
+    const { EngineValues } = await import("../../ipc/contract");
+    expect(cases.map((c) => c.engine).sort()).toEqual([...EngineValues].sort());
+  });
+
+  it.each(cases)("$engine: TSV and CSV hold the picked columns, each value as in the full export", async ({ shapes, columns, names }) => {
+    const rows = (t: string) => t.split("\r\n").filter(Boolean).map((l) => l.split("\t"));
+    const full = rows(await text("tsv", shapes()));
+    const some = rows(new TextDecoder().decode(await run("tsv", shapes(), columns)));
+    expect(some[0]).toEqual(names);
+    expect(some).toEqual(full.map((r) => columns.map((c) => r[c])));
+    const csv = new TextDecoder().decode(await run("csv", shapes(), columns));
+    expect(csv.split("\r\n")[0]).toBe(names.join(","));
+    expect(csv).not.toContain("__");
+  });
+
+  it.each(cases)("$engine: JSON holds the picked keys in that order, each value as in the full export", async ({ shapes, columns, names }) => {
+    const full = await json(shapes());
+    const some = JSON.parse(new TextDecoder().decode(await run("json", shapes(), columns))) as Record<string, unknown>[];
+    expect(some.map((o) => Object.keys(o))).toEqual(full.map(() => names));
+    expect(some).toEqual(full.map((o) => Object.fromEntries(names.map((n) => [n, o[n]]))));
+  });
+
+  it.each(cases)("$engine: Excel holds the picked columns, each cell (type, style, value) as in the full export", async ({ shapes, columns, names }) => {
+    const full = cells(await sheet(shapes()));
+    const some = cells(unzip(await run("xlsx", shapes(), columns)).get("xl/worksheets/sheet1.xml")!);
+    const rowsN = shapes().numRows + 1;
+    // As many cells as the picked columns hold in the full sheet (a NULL writes none), more than the header alone.
+    const picked = new Set(columns.map(letter));
+    expect(some.size).toBe([...full.keys()].filter((k) => picked.has(k.replace(/\d+$/, ""))).length);
+    expect(some.size).toBeGreaterThan(names.length);
+    expect([...some.keys()].every((k) => /^[A-Z]+\d+$/.test(k) && k.charCodeAt(0) - 65 < names.length)).toBe(true);
+    for (let r = 1; r <= rowsN; r++) {
+      columns.forEach((c, k) => expect([r, names[k], some.get(`${letter(k)}${r}`)]).toEqual([r, names[k], full.get(`${letter(c)}${r}`)]));
+    }
+  });
+
+  it("the hidden siblings still apply to a picked column: SQL Server's offset, a cut LOB's text, SQLite's and ClickHouse's classes", async () => {
+    // SQL Server DATETIMEOFFSET picked without its neighbours: shown in its own offset, as the grid shows it.
+    const ms = new TextDecoder().decode(await run("csv", sqlServerShapes(), [3, 1])).split("\r\n");
+    expect(ms.slice(0, 3)).toEqual(["at,body", '2026-10-31 09:50:30.123 +05:30,"a long text, cut"', "1969-12-31 16:00:00 -08:00,short"]);
+    // SQLite: integers and reals by their class stay numbers in JSON; text and big integers stay strings.
+    const lite = JSON.parse(new TextDecoder().decode(await run("json", sqliteShapes(), [3, 2]))) as Record<string, unknown>[];
+    expect(lite).toEqual([{ note: 7, price: 3 }, { note: "n/a", price: 2.5 }, { note: "9223372036854775807", price: 0.30000000000000004 }]);
+    // ClickHouse: the String column's blob cell stays hex text; the DateTime keeps its zone's offset.
+    const ch = JSON.parse(new TextDecoder().decode(await run("json", clickHouseShapes(), [1, 2]))) as Record<string, unknown>[];
+    expect(ch.map((o) => o.s)).toEqual(["plain, text", "ff00", null]);
+    expect(ch[0].at).toBe("2026-10-31 10:20:30 +06:00");
   });
 });

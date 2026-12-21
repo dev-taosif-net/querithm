@@ -29,50 +29,11 @@ import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
 import { displayKeys } from "../app/shortcuts";
 import { plural } from "../app/plural";
+import { gridViews, type GridViewMemory } from "./gridMemory";
+export { selectedColumns } from "./gridMemory";
 
-/**
- * Starting widths fitted to the data (by column id): computed once from the first rows, then only a number column grows
- * when a later batch holds a wider value. User-resized widths (`widths`) always win and are never overwritten.
- */
-interface AutoWidths {
-  px: Record<string, number>;
-  /** Widest value, in advances (NULL counts as 4): text from the first rows, numbers from every row. */
-  chars: Record<string, number>;
-  /** Number columns (and dynamically typed ones whose non-NULL cells so far are all integer / real): never cut. */
-  num: Record<string, boolean>;
-  /** Columns with a NULL seen so far: their width keeps room for the whole NULL chip (`fitWidth`), in any font. */
-  nulls: Record<string, boolean>;
-  /** A dynamically typed column's number and other non-NULL cells so far. */
-  classes: Record<string, { numbers: number; others: number }>;
-  /** Float columns still being read in slices (`runNumberScans`): the next batch and row, the widest value so far. */
-  scans: Record<string, { b: number; row: number; chars: number; nulls?: boolean }>;
-  /** Batches already sampled. */
-  batches: number;
-  /** Bumped on every change, so the column list is rebuilt only then. */
-  stamp: number;
-  /** The grid font the widths were fitted at (GridFont key and metrics): a new font fits them again from `chars`. */
-  font: string;
-  m: GridMetrics;
-}
-
-// Result-owned state survives view switches and is released with the result set.
-interface GridViewMemory {
-  widths: Record<string, number>;
-  auto: AutoWidths | null;
-  selection: GridSelection;
-  order: number;
-  x: number;
-  y: number;
-  /** The row height `y` was scrolled at: a grid shown again after a font change starts on the same row. */
-  rowPx: number;
-  /**
-   * The column at the left edge when `x` was scrolled, and how far into it (0–1), at the grid font `font` (GridFont
-   * key): a new font refits the widths, and the same column comes back to the left edge (keepLeftColumn).
-   */
-  left: { col: number; frac: number; font: string } | null;
-}
-const gridViews = new WeakMap<ArrowResultSet, Map<string, GridViewMemory>>();
-function gridView(rs: ArrowResultSet, key: string): GridViewMemory {
+/** The grid's memory for `rs` in view `key`, made when there is none (a grid is being shown). */
+export function gridView(rs: ArrowResultSet, key: string): GridViewMemory {
   let views = gridViews.get(rs);
   if (!views) gridViews.set(rs, views = new Map());
   let view = views.get(key);

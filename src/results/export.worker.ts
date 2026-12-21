@@ -14,6 +14,30 @@ export interface ExportRequest {
    * Excel gets a sheet per set; CSV, TSV and JSON a file per set in one .zip. `batches` is then unused.
    */
   all?: { name: string; batches: (ArrayBuffer | null)[] }[];
+  /**
+   * Only these columns, in this order: indices into `buildColumns(schema)`, the grid's column indices. Absent or empty
+   * means every column. Not used with `all` (a selection belongs to one result set).
+   */
+  columns?: number[];
+}
+
+/**
+ * The columns to write: `cols` picked by `columns` (the grid's column indices), in the order given. The request is
+ * untrusted input to the worker: an index that is not a whole number in range, or one already picked, is skipped. When
+ * nothing is left, every column is written, so a stale selection never gives a file without columns. Hidden sibling
+ * fields (`__truncated`, `__offset`, `__class`) are not grid columns: a picked column still reads its own through the
+ * batch's whole `vectors`.
+ */
+export function pickColumns(cols: ColumnModel[], columns: readonly unknown[] | undefined): ColumnModel[] {
+  if (!Array.isArray(columns) || !columns.length) return cols;
+  const seen = new Set<number>();
+  const picked: ColumnModel[] = [];
+  for (const c of columns) {
+    if (typeof c !== "number" || !Number.isInteger(c) || c < 0 || c >= cols.length || seen.has(c)) continue;
+    seen.add(c);
+    picked.push(cols[c]);
+  }
+  return picked.length ? picked : cols;
 }
 
 function csvCell(v: string | null, sep: string): string {
@@ -40,11 +64,11 @@ export function* drain(batches: (ArrayBuffer | null)[]): Generator<ArrayBuffer> 
   }
 }
 
-async function xlsx({ batches, sheetName }: ExportRequest): Promise<Uint8Array[]> {
+async function xlsx({ batches, sheetName, columns }: ExportRequest): Promise<Uint8Array[]> {
   let writer: XlsxWriter | undefined;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
-    const cols = buildColumns(table.schema);
+    const cols = pickColumns(buildColumns(table.schema), columns);
     const dynamic = cols.some((c) => c.classField != null);
     writer ??= new XlsxWriter(cols, { sheetName });
     for (const batch of table.batches) {
@@ -109,7 +133,7 @@ export async function* exportChunks(request: ExportRequest): AsyncGenerator<Uint
       yield* await zipParts(all.map((a, i) => [names[i], [...textParts(format, a.batches)]]));
     }
   } else if (format === "xlsx") yield* await xlsx(request);
-  else yield* textParts(format, batches);
+  else yield* textParts(format, batches, request.columns);
 }
 
 /**
@@ -138,8 +162,8 @@ self.onmessage = async (e: MessageEvent<ExportRequest | "next">) => {
 };
 
 /** CSV, TSV or JSON of one result set. The header comes from the schema, so a set without rows still has one. */
-export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[]): Uint8Array {
-  const parts = [...textParts(format, batches)];
+export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[]): Uint8Array {
+  const parts = [...textParts(format, batches, columns)];
   const total = parts.reduce((n, p) => n + p.length, 0);
   const out = new Uint8Array(total);
   let off = 0;
@@ -150,8 +174,8 @@ export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayB
   return out;
 }
 
-/** {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. */
-export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[]): Generator<Uint8Array> {
+/** {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. `columns`: {@link pickColumns}. */
+export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[]): Generator<Uint8Array> {
   const encoder = new TextEncoder();
   let header = false;
   const sep = format === "tsv" ? "\t" : ",";
@@ -159,7 +183,7 @@ export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (Arra
   let firstRow = true;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
-    const cols = buildColumns(table.schema);
+    const cols = pickColumns(buildColumns(table.schema), columns);
     if (!header && format !== "json") {
       yield encoder.encode(cols.map((c) => csvCell(c.name, sep)).join(sep) + "\r\n");
       header = true;

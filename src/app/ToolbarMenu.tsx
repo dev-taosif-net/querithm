@@ -14,6 +14,8 @@ export type MenuEntry =
       detail?: string;
       /** Shortcut shown at the right. */
       hint?: string;
+      /** Tooltip on the item (more than the label holds, e.g. the column names an export writes). */
+      title?: string;
       /** Why the item is unavailable; set, the item is shown but does nothing. */
       unavailable?: string;
       /** A checkable item (menuitemcheckbox). */
@@ -61,6 +63,7 @@ function MenuItems({ items, onClose, subOpen, onSub, itemRefs }: {
         // The visible parts sit in separate spans, which a computed name would run together ("runCtrl+L").
         aria-label={[it.label, it.detail, it.unavailable].filter(Boolean).join(", ")}
         aria-keyshortcuts={it.hint || undefined}
+        title={it.title}
         className={`q-hl h-[28px] px-2.5 rounded flex items-center gap-2 text-left shrink-0 focus:outline-none ${it.bold ? "font-semibold" : ""} ${it.unavailable ? "text-muted" : "text-fg hover:bg-active focus:bg-active"} ${it.sub && subOpen === i ? "bg-active" : ""}`}
         onPointerEnter={() => {
           it.onHighlight?.(true);
@@ -130,7 +133,7 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
   const box = useRef<HTMLDivElement>(null);
   const subBox = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
-  const [pos, setPos] = useState<{ left: number; top: number; maxHeight?: number }>({ left: 0, top: 0 });
+  const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number; maxHeight?: number }>({ left: 0, top: 0 });
   const [sub, setSub] = useState<number | null>(null);
   const [subPos, setSubPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
   // A dismissal while focus is in the menu (Esc, a press outside) gives focus back to the trigger; the press that
@@ -163,7 +166,15 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
     } else {
       const r = anchor.current?.getBoundingClientRect();
       if (!r) return;
-      setPos({ left: Math.max(4, Math.min(r.left, window.innerWidth - width - 4)), top: r.bottom + 4 });
+      // Below the trigger; above it when it does not fit below and there is more room above (a trigger low in the window,
+      // like the results panel's Export); on the roomier side, capped to it, so every item can be scrolled to. Opened
+      // above, it is held by its bottom edge, so items added while it is open (a result set arriving) grow it upward.
+      const below = window.innerHeight - r.bottom - 8;
+      const above = r.top - 8;
+      const up = height > below && above > below;
+      const left = Math.max(4, Math.min(r.left, window.innerWidth - width - 4));
+      const room = Math.max(80, up ? above : below);
+      setPos(up ? { left, bottom: window.innerHeight - r.top + 4, maxHeight: room } : { left, top: r.bottom + 4, maxHeight: room });
     }
     box.current?.querySelector<HTMLElement>(ITEMS)?.focus();
     // The point's coordinates, not the object: a caller re-rendering with a new {x, y} must not refocus the first item.

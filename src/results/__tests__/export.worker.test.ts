@@ -46,8 +46,8 @@ const ipc = (b = ordersBatch()) => {
   const bytes = tableToIPC(new Table([b]), "stream");
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 };
-async function run(format: string, batches: ArrayBuffer[], sheetName = "S") {
-  await drive({ format, batches, sheetName });
+async function run(format: string, batches: ArrayBuffer[], sheetName = "S", columns?: unknown) {
+  await drive({ format, batches, sheetName, ...(columns !== undefined ? { columns } : {}) });
   return posted[0];
 }
 const text = (u: unknown) => new TextDecoder().decode(u as Uint8Array);
@@ -66,9 +66,13 @@ describe("export worker", () => {
   });
 
   // Memory audit 2026-11-27 (M3): a formatted input batch is let go of before the next one is read.
-  it.each(["csv", "tsv", "json", "xlsx"])("%s: each input batch is released once it is written", async (format) => {
+  it.each([
+    ["csv", undefined], ["tsv", undefined], ["json", undefined], ["xlsx", undefined],
+    // Selected columns (2026-12-22): picking columns changes nothing about how the batches are let go of.
+    ["csv", [2, 0]], ["tsv", [2, 0]], ["json", [2, 0]], ["xlsx", [2, 0]],
+  ])("%s (columns %j): each input batch is released once it is written", async (format, columns) => {
     const batches: (ArrayBuffer | null)[] = [ipc(), ipc(), ipc()];
-    const out = await run(format, batches as ArrayBuffer[]);
+    const out = await run(format, batches as ArrayBuffer[], "S", columns);
     expect(out).toBeInstanceOf(Uint8Array);
     expect(batches).toEqual([null, null, null]);
   });
@@ -191,6 +195,77 @@ describe("export worker", () => {
       const b = makeBatch([{ name: "f", type: new Float64(), values: [1.5, 2], meta: { "q:typeName": "float" } }]);
       expect((JSON.parse(text(await run("json", [ipc(b)]))) as Record<string, unknown>[]).map((r) => r.f)).toEqual(["1.5", 2]);
     });
+  });
+});
+
+describe("export worker: only the selected columns (2026-12-22)", () => {
+  // ordersBatch: id, name, qty. columns [2, 0] = qty then id, in that order.
+  const sheetOf = async (columns?: unknown) => unzip((await run("xlsx", [ipc()], "S", columns)) as Uint8Array).get("xl/worksheets/sheet1.xml")!;
+
+  it("csv and tsv: the header and the values of the picked columns only, in the order given", async () => {
+    expect(text(await run("csv", [ipc(), ipc()], "S", [2, 0]))).toBe("qty,id\r\n10,1\r\n,2\r\n30,3\r\n10,1\r\n,2\r\n30,3\r\n");
+    posted.length = 0;
+    expect(text(await run("tsv", [ipc()], "S", [2, 0]))).toBe("qty\tid\r\n10\t1\r\n\t2\r\n30\t3\r\n");
+  });
+
+  it("json: only the picked keys, in the order given", async () => {
+    const raw = text(await run("json", [ipc()], "S", [2, 0]));
+    const out = JSON.parse(raw) as Record<string, unknown>[];
+    expect(out).toEqual([{ qty: 10, id: 1 }, { qty: null, id: 2 }, { qty: 30, id: 3 }]);
+    expect(Object.keys(out[0])).toEqual(["qty", "id"]);
+    expect(raw).not.toContain("name");
+  });
+
+  it("xlsx: the header row, the values, the column widths and the filter hold the picked columns only", async () => {
+    const s = await sheetOf([2, 0]);
+    expect(s).toMatch(/<row r="1">.*>qty<.*>id<.*<\/row>/);
+    expect(s).not.toContain(">name<");
+    expect(s).not.toContain(">one<");
+    expect(s).toContain('<c r="A2"><v>10</v></c>');
+    expect(s).toContain('<c r="B2"><v>1</v></c>');
+    expect(s).not.toContain('r="C1"');
+    expect(s.match(/<col /g)).toHaveLength(2);
+    expect(s).toContain('<autoFilter ref="A1:B4"/>');
+  });
+
+  it.each([
+    ["absent", undefined],
+    ["empty", []],
+    ["only out of range", [3, -1, 99]],
+    ["not whole numbers or not numbers", [0.5, "1", null, Number.NaN]],
+    ["not an array", "0,1" as unknown],
+  ])("columns %s: every column, as before", async (_what, columns) => {
+    expect(text(await run("csv", [ipc()], "S", columns))).toBe("id,name,qty\r\n1,one,10\r\n2,two,\r\n3,three,30\r\n");
+  });
+
+  it("a repeated index is written once, an index out of range is skipped", async () => {
+    expect(text(await run("csv", [ipc()], "S", [1, 1, 7, 0, 1]))).toBe("name,id\r\none,1\r\ntwo,2\r\nthree,3\r\n");
+  });
+
+  it("a set with no rows: the header of the picked columns only (csv, tsv, xlsx); json an empty array", async () => {
+    const schemaOnly = () => {
+      const bytes = tableToIPC(new Table(ordersBatch().schema), "stream");
+      return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+    };
+    expect(text(await run("csv", [schemaOnly()], "S", [2, 0]))).toBe("qty,id\r\n");
+    posted.length = 0;
+    expect(text(await run("tsv", [schemaOnly()], "S", [1]))).toBe("name\r\n");
+    posted.length = 0;
+    expect(JSON.parse(text(await run("json", [schemaOnly()], "S", [2, 0])))).toEqual([]);
+    posted.length = 0;
+    const s = unzip((await run("xlsx", [schemaOnly()], "S", [2, 0])) as Uint8Array).get("xl/worksheets/sheet1.xml")!;
+    expect(s).toMatch(/<row r="1">.*>qty<.*>id<.*<\/row><\/sheetData>/);
+    expect(s).not.toContain(">name<");
+  });
+
+  it("pickColumns keeps each picked column's model, so its hidden sibling fields stay readable", async () => {
+    const { pickColumns } = await import("../export.worker");
+    const { buildColumns } = await import("../model");
+    const cols = buildColumns(makeBatch([...dynamicColumn("a", [[1, "1"]]), ...dynamicColumn("b", [[3, "x"]], 1)]).schema);
+    const picked = pickColumns(cols, [1]);
+    expect(picked).toEqual([cols[1]]);
+    expect(picked[0]).toMatchObject({ name: "b", field: 3, flagField: 4, classField: 5 });
+    expect(pickColumns(cols, undefined)).toBe(cols);
   });
 });
 

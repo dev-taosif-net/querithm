@@ -11,6 +11,7 @@ import { budgetText } from "./budget";
 import type { CopyFormat, ResultGridHandle, SelectionStats } from "./ResultGrid";
 import { formatStatNumber } from "./selectionStats";
 import { exportAllFormats, exportAllResultSets, exportFormats, exportResultSet } from "./export";
+import { selectedColumns } from "./gridMemory";
 import { setBottomTab } from "../app/actions";
 import { ask, toast } from "../store/ui";
 import { useDismiss } from "../app/dismiss";
@@ -61,6 +62,28 @@ export function useExecutionData(executionId?: string) {
 const NUMBER = new Intl.NumberFormat();
 const fmt = (n: number) => NUMBER.format(n);
 const rowsText = (n: number) => `${fmt(n)} ${n === 1 ? "row" : "rows"}`;
+
+/** A column name in a menu label: at most `max` characters (whole code points), "…" when cut. */
+function shortName(name: string, max = 30): string {
+  const chars = Array.from(name);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : name;
+}
+
+/** Names listed in a Selected columns entry's tooltip before "and N more". */
+const TITLE_NAMES = 20;
+
+/**
+ * What the Export menu's selected-columns entries say (owner's decision 2026-12-22: separate entries below the full ones):
+ * the label's lead — `Selected column "name"` or `Selected 3 columns` — and a tooltip naming the columns in the order
+ * the file holds them.
+ */
+export function selectedExportText(rs: ArrowResultSet, cols: readonly number[]): { lead: string; title: string } {
+  const names = cols.map((c) => rs.columns[c]?.name ?? `column ${c + 1}`);
+  const lead = names.length === 1 ? `Selected column "${shortName(names[0])}"` : `Selected ${fmt(names.length)} columns`;
+  const more = names.length - TITLE_NAMES;
+  const listed = names.slice(0, TITLE_NAMES).join(", ") + (more > 0 ? `, and ${fmt(more)} more` : "");
+  return { lead, title: `Only ${names.length === 1 ? "this column" : "these columns"}, left to right: ${listed}` };
+}
 
 /** A ledger item as a chip. */
 export function chipOf(item: LedgerItem): ChipModel {
@@ -248,14 +271,26 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     if (why) toast("info", `${why}.`);
   };
   const exportName = (i: number) => `${tab.title.replace(/\.sql$/, "")}-result${i + 1}`;
-  const exportItems = (s: ArrowResultSet): MenuEntry[] => exportFormats.map(({ format: f, label }) => ({
-    label,
-    run: () => {
-      void exportResultSet(s, f, exportName(s.index))
-        .then((saved) => saved && s.truncated && toast("warn", `Exported the first ${fmt(s.rowCount)} rows: the row limit cut this result set. Fetch all rows to export everything.`))
-        .catch((e) => toast("error", String(e)));
-    },
-  }));
+  const runExport = (s: ArrowResultSet, f: (typeof exportFormats)[number]["format"], columns?: number[]) => {
+    const name = exportName(s.index);
+    void (columns ? exportResultSet(s, f, name, columns) : exportResultSet(s, f, name))
+      .then((saved) => saved && s.truncated && toast("warn", `Exported the first ${fmt(s.rowCount)} rows: the row limit cut this result set. Fetch all rows to export everything.`))
+      .catch((e) => toast("error", String(e)));
+  };
+  /**
+   * A set's Export entries: every column, then — when whole columns are selected in its grid and the grid (not the chart)
+   * is shown — the same formats for the selected columns only, in grid order. Read when the menu opens, so selecting
+   * columns renders nothing here. A cell range adds no entries (owner's decision 3, 2026-12-22).
+   */
+  const exportItems = (s: ArrowResultSet, grid: boolean): MenuEntry[] => {
+    const full: MenuEntry[] = exportFormats.map(({ format: f, label }) => ({ label, run: () => runExport(s, f) }));
+    const cols = grid ? selectedColumns(s) : [];
+    if (!cols.length) return full;
+    const { lead, title } = selectedExportText(s, cols);
+    return [...full, "sep", ...exportFormats.map(({ format: f, label }) => ({ label: `${lead}: ${label}`, title, run: () => runExport(s, f, cols) }))];
+  };
+  /** Whether a pane shows its set as a chart (the selected pane follows the tools' Grid / Chart switch). */
+  const paneAsChart = (p: PaneModel, selected: boolean) => (selected ? chartOn : (p.current ? tab.charts?.[p.rs.index] : undefined)?.view === "chart");
   const exportAllItems = (): MenuEntry[] => sets.length < 2 ? [] : [
     "sep" as const,
     ...exportAllFormats.map(({ format: f, label }) => ({
@@ -311,7 +346,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   /** What a pane shows: the selected set gets the tools' grid handle, staging and statistics; the others are views. */
   const renderBody = (p: PaneModel, selected: boolean) => {
     const ch = p.current ? tab.charts?.[p.rs.index] : undefined;
-    const asChart = selected ? chartOn : ch?.view === "chart";
+    const asChart = paneAsChart(p, selected);
     const title = exportName(p.rs.index);
     if (asChart) {
       return (
@@ -348,7 +383,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         {p.current && (
           <PanelIconButton icon="maximize" label={`Show result set ${n} alone`} onClick={() => useTabs.getState().update(tab.id, { resultIndex: p.rs.index, ledgerError: undefined, resultMaximized: true })} />
         )}
-        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs)} />
+        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, !paneAsChart(p, p.key === key))} />
       </>
     );
   };
@@ -498,7 +533,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
           ...(width === "narrow" && !chartOn
             ? [{ label: "Copy", hint: "Ctrl+C", run: () => void copy(false) }, { label: "Copy with headers", run: () => void copy(true) }, "sep" as const]
             : []),
-          ...exportItems(rs),
+          ...exportItems(rs, !chartOn),
           ...exportAllItems(),
         ]}
       >
