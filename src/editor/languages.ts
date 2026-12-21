@@ -151,7 +151,7 @@ export function tsqlLanguage(): Monaco.languages.IMonarchLanguage {
         [/[;,.]/, "delimiter"],
         [/[()]/, "@brackets"],
         [/[\w$#]+/, wordCases("tsql")],
-        [/[<>=!%&+\-*/|~^]+/, "operator"],
+        [/(?:[<>=!%&+*|~^]|-(?!-)|\/(?!\*))+/, "operator"],
       ],
       whitespace: [[/\s+/, "white"]],
       comments: [
@@ -206,7 +206,7 @@ export function pgLanguage(): Monaco.languages.IMonarchLanguage {
         [/[;,.]/, "delimiter"],
         [/[()[\]]/, "@brackets"],
         [/[A-Za-z_][\w$]*/, wordCases("pg")],
-        [/[<>=!%&+\-*/|~^#@?]+/, "operator"],
+        [/(?:[<>=!%&+*|~^#@?]|-(?!-)|\/(?!\*))+/, "operator"],
       ],
       comments: [
         [/--+.*/, "comment"],
@@ -418,6 +418,13 @@ export function mysqlLanguage(): Monaco.languages.IMonarchLanguage {
   } as Monaco.languages.IMonarchLanguage;
 }
 
+/** A line that opens a block comment and does not close it: `/*`, `/** text`. */
+const COMMENT_OPEN_LINE = /^\s*\/\*(?!\/)([^*]|\*(?!\/))*$/;
+/** A ` * text` line that does not close the comment. */
+const COMMENT_STAR_LINE = /^[ \t]* \*(\ ([^*]|\*(?!\/))*)?$/;
+/** The line above a ` * ` line inside a comment: the opening line or another ` * ` line. */
+const COMMENT_BODY_ABOVE = new RegExp(`${COMMENT_OPEN_LINE.source}|${COMMENT_STAR_LINE.source}`);
+
 const sharedConfiguration: Monaco.languages.LanguageConfiguration = {
   comments: { lineComment: "--", blockComment: ["/*", "*/"] },
   autoClosingPairs: [
@@ -435,14 +442,24 @@ const sharedConfiguration: Monaco.languages.LanguageConfiguration = {
   ],
   // Smart block-comment continuation on Enter (`/*| */` expands to `/*\n * |\n */`, continuing `* ` lines cleanly).
   // Uses Monaco's IndentAction enum values (0 = None, 2 = IndentOutdent) to avoid a runtime monaco-editor import here.
+  // A ` * ` line continues only under a comment line: in SQL ` * FROM t` is `SELECT a,` + `*` on its own line, and
+  // continuing it put `* ` on every new line.
   onEnterRules: [
-    { beforeText: /^\s*\/\*(?!\/)([^*]|\*(?!\/))*$/, afterText: /^\s*\*\/$/, action: { indentAction: 2, appendText: " * " } },
-    { beforeText: /^\s*\/\*(?!\/)([^*]|\*(?!\/))*$/, action: { indentAction: 0, appendText: " * " } },
-    { beforeText: /^[ \t]* \*(\ ([^*]|\*(?!\/))*)?$/, action: { indentAction: 0, appendText: "* " } },
+    { beforeText: COMMENT_OPEN_LINE, afterText: /^\s*\*\/$/, action: { indentAction: 2, appendText: " * " } },
+    { beforeText: COMMENT_OPEN_LINE, action: { indentAction: 0, appendText: " * " } },
+    { beforeText: COMMENT_STAR_LINE, previousLineText: COMMENT_BODY_ABOVE, action: { indentAction: 0, appendText: "* " } },
     { beforeText: /^[ \t]* \*\/\s*$/, action: { indentAction: 0, removeText: 1 } },
   ],
   wordPattern: /(-?\d*\.\d\w*)|([^`~!%^&*()\-=+[{\]}\\|;:'",.<>/?\s]+)/g,
 };
+
+/**
+ * The auto-closing pairs of a dialect whose block comments do not nest (MySQL, SQLite, Oracle): `/*` typed inside a
+ * comment gets no ` *\/`, as that would end the comment there and turn the rest of it into code.
+ */
+const nonNestingAutoClosingPairs: Monaco.languages.IAutoClosingPairConditional[] = (sharedConfiguration.autoClosingPairs ?? []).map((p) =>
+  p.open === "/*" ? { ...p, notIn: ["string", "comment"] } : p,
+);
 
 /**
  * T-SQL: `[ ]` quote a name (`[Order]`, `[a]]b]`), they never nest, so they are not bracket pairs. As pairs, the `]]`
@@ -458,6 +475,7 @@ export const tsqlLanguageConfiguration: Monaco.languages.LanguageConfiguration =
 /** SQLite: `[ ]` and backticks quote names, like T-SQL's brackets; only `( )` pair. */
 export const sqliteLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
   ...sharedConfiguration,
+  autoClosingPairs: nonNestingAutoClosingPairs,
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
 };
@@ -466,7 +484,7 @@ export const sqliteLanguageConfiguration: Monaco.languages.LanguageConfiguration
 export const mysqlLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
   ...sharedConfiguration,
   comments: { lineComment: "-- ", blockComment: ["/*", "*/"] },
-  autoClosingPairs: [...(sharedConfiguration.autoClosingPairs ?? []), { open: "`", close: "`", notIn: ["string", "comment"] }],
+  autoClosingPairs: [...nonNestingAutoClosingPairs, { open: "`", close: "`", notIn: ["string", "comment"] }],
   surroundingPairs: [...(sharedConfiguration.surroundingPairs ?? []), { open: "`", close: "`" }],
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
@@ -544,7 +562,7 @@ export function duckdbLanguage(): Monaco.languages.IMonarchLanguage {
         [/[;,.:]/, "delimiter"],
         [/[()[\]{}]/, "@brackets"],
         [/[A-Za-z_][\w$]*/, wordCases("duckDb")],
-        [/[<>=!%&+\-*/|~^#@]+/, "operator"],
+        [/(?:[<>=!%&+*|~^#@]|-(?!-)|\/(?!\*))+/, "operator"],
       ],
       comments: [
         [/--+.*/, "comment"],
@@ -704,6 +722,7 @@ export function oracleLanguage(): Monaco.languages.IMonarchLanguage {
 /** Oracle: "" quote names (never nested, so not pairs); only ( ) pair. Folding is the sidecar splitter's, per statement and PL/SQL unit. */
 export const oracleLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
   ...sharedConfiguration,
+  autoClosingPairs: nonNestingAutoClosingPairs,
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
 };

@@ -204,6 +204,11 @@ function ansiOf(dialect: Dialect, opts?: LexOptions): boolean {
   return dialect === "mySql" && (opts ? !!opts.ansiQuotes : scopedAnsi);
 }
 
+/** Whether the dialect's block comments nest: an opener inside one starts another level that needs its own closer. */
+export function nestsBlockComments(dialect: Dialect): boolean {
+  return LEXING[dialect].nestedComments;
+}
+
 /** Whether `"` delimits a name in `dialect` under the current withLexOptions scope (MySQL ANSI_QUOTES). */
 export function ansiQuotesNow(dialect: Dialect): boolean {
   return ansiOf(dialect);

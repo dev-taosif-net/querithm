@@ -3,9 +3,9 @@
 // MySQL executable comments (`/*! */`), MySQL `#` / `-- ` rules, and nested vs non-nested block comments are respected.
 // Operates strictly on local line spans and O(log N) token binary searches — never splits or copies the whole document.
 import type { Dialect } from "../ipc/contract";
-import { getStream, type Token, type TokenStream } from "./completion/lexer";
+import { getStream, nestsBlockComments, type Token, type TokenStream } from "./completion/lexer";
 import { statementBoundsAt } from "./completion/sqlText";
-import { grammarDialect, knownDialect } from "../engines";
+import { knownDialect } from "../engines";
 
 export type CommentMode = "toggle" | "add" | "remove" | "block" | "statement" | "strip" | "section" | "docHeader" | "convert";
 
@@ -83,9 +83,9 @@ const DIALECT_LABEL: Record<Dialect, string> = {
   cockroachDb: "CockroachDB",
 };
 
+// The lexer's rule, so the toggle and the comments it reads agree (ClickHouse nests too).
 function supportsNestedBlockComments(d: Dialect): boolean {
-  const g = grammarDialect(d);
-  return g === "tsql" || g === "pg" || g === "duckDb";
+  return nestsBlockComments(d);
 }
 
 function linePrefixFor(d: Dialect, opts: CommentOptions): string {

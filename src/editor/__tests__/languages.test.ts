@@ -2,8 +2,10 @@
 // T1 (highlightGolden.test.ts) proves they look as before under the six syntax themes; these tests pin the kinds.
 import { describe, expect, it } from "vitest";
 import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";
+import { OnEnterSupport } from "monaco-editor/esm/vs/editor/common/languages/supports/onEnter.js";
+import { StandardAutoClosingPairConditional } from "monaco-editor/esm/vs/editor/common/languages/languageConfiguration.js";
 import type { Dialect } from "../../ipc/contract";
-import { DIALECT_LIST, DIALECTS } from "../../engines";
+import { DIALECT_LIST, DIALECTS, grammarDialect } from "../../engines";
 import { LANGUAGES, LEXICAL_KINDS } from "../languages";
 import { monarch, tokenLines } from "./monarch";
 
@@ -16,6 +18,8 @@ function highlight(d: Dialect, text: string): string[] {
     .filter(([t, type]) => t.trim() !== "" && !type.startsWith("white"))
     .map(([t, type]) => `${t}→${type.endsWith(postfix) ? type.slice(0, -postfix.length) : type}`);
 }
+/** Dialects whose block comments nest (smartComment.ts supportsNestedBlockComments, plus ClickHouse's lexer). */
+const NESTS_COMMENTS = new Set<Dialect>(["tsql", "pg", "duckDb", "clickHouse"]);
 type WordLists = Record<"keywords" | "typeKeywords" | "builtinFunctions" | "constantKeywords" | "wordOperators" | "constantIdents", string[]>;
 const lists = (d: Dialect) => LANGUAGES[d].tokens() as Monaco.languages.IMonarchLanguage & WordLists;
 
@@ -118,7 +122,59 @@ describe("lexical kinds: what the tokenizer emits", () => {
 
   it.each(DIALECT_LIST)("%s: language configuration includes block-comment auto-close and Enter continuation rules", (d) => {
     const cfg = LANGUAGES[d].configuration;
-    expect(cfg.autoClosingPairs).toContainEqual({ open: "/*", close: " */", notIn: ["string"] });
+    expect(cfg.autoClosingPairs?.filter((p) => p.open === "/*")).toEqual([
+      { open: "/*", close: " */", notIn: NESTS_COMMENTS.has(grammarDialect(d)) ? ["string"] : ["string", "comment"] },
+    ]);
     expect(cfg.onEnterRules?.length).toBeGreaterThanOrEqual(4);
+  });
+
+  // The tokenizers above: T-SQL, PostgreSQL, DuckDB and ClickHouse comments push a level on /*; MySQL, SQLite, Oracle do not.
+  it.each(DIALECT_LIST)("%s: /* closes itself in code, and in a comment only where comments nest (Monaco's own pair check)", (d) => {
+    const open = (cfg: Monaco.languages.IAutoClosingPairConditional) => new StandardAutoClosingPairConditional(cfg);
+    const pair = open(LANGUAGES[d].configuration.autoClosingPairs!.find((p) => p.open === "/*") as Monaco.languages.IAutoClosingPairConditional);
+    // Monaco's StandardTokenType: 0 = other (code), 1 = comment, 2 = string.
+    expect(pair.isOK(0)).toBe(true);
+    expect(pair.isOK(2)).toBe(false);
+    // In MySQL `/* a /* */ b */` ends at the first */: an added */ would make `b */` code.
+    expect(pair.isOK(1)).toBe(NESTS_COMMENTS.has(grammarDialect(d)));
+    // Monaco asks the token of the `/` before the `*`: in code it must not be a comment, or /* would never close itself.
+    expect(highlight(d, "SELECT a /").slice(-1)[0]).toBe("/→operator");
+    // The tokenizer agrees: `c` is still comment only where a /* inside a comment opens a level.
+    expect(highlight(d, "/* a /* b */ c */").includes("c→identifier")).toBe(!NESTS_COMMENTS.has(grammarDialect(d)));
+  });
+
+  // A run of operator characters ends where a comment starts, as in the servers' lexers (regression: T-SQL, PostgreSQL and
+  // DuckDB read `=/*` and `=--` as one operator, so the comment after it was painted as code).
+  it.each(DIALECT_LIST)("%s: a comment right after an operator is a comment", (d) => {
+    expect(highlight(d, "WHERE x=/* note */1")).toEqual([
+      "WHERE→keyword", "x→identifier", "=→operator", "/*→comment.quote", " note →comment", "*/→comment.quote", "1→number",
+    ]);
+    expect(highlight(d, "WHERE x<>-- note").slice(-2)).toEqual(["<>→operator", "-- note→comment"]);
+    // Other runs stay operators (Monaco merges adjacent tokens of one type, so `/-` reads as one in every dialect).
+    expect(highlight(d, "SELECT 4/-2, 3 - -1").filter((t) => t.endsWith("→operator"))).toEqual(["/-→operator", "-→operator", "-→operator"]);
+  });
+
+  describe.each(DIALECT_LIST)("%s: Enter through Monaco's own rule matcher", (d) => {
+    const support = new OnEnterSupport({ brackets: LANGUAGES[d].configuration.brackets, onEnterRules: LANGUAGES[d].configuration.onEnterRules });
+    // 4 = EditorAutoIndentStrategy.Full, the editor's default.
+    const enter = (previousLine: string, before: string, after = "") => support.onEnter(4, previousLine, before, after);
+
+    it("continues a block comment", () => {
+      expect(enter("", "/*", " */")).toEqual({ indentAction: 2, appendText: " * " });
+      expect(enter("", "/** note")).toEqual({ indentAction: 0, appendText: " * " });
+      expect(enter("/*", " * first")).toEqual({ indentAction: 0, appendText: "* " });
+      expect(enter(" * first", " * second")).toEqual({ indentAction: 0, appendText: "* " });
+      expect(enter("  /*", "   *")).toEqual({ indentAction: 0, appendText: "* " });
+      expect(enter(" * last", " */")).toEqual({ indentAction: 0, removeText: 1 });
+    });
+
+    it("does not put * on the next line after SELECT's * on a line of its own (regression)", () => {
+      const select = "SELECT sgh.intBankBranchId, sgh.strBankBranchName,";
+      expect(enter(select, " * FROM saas.pyrSalaryGenerateHeader sgh WHERE sgh.isActive = 1")).toBeNull();
+      expect(enter(select, " *")).toBeNull();
+      // A closed comment above is no comment to continue.
+      expect(enter("/* note */ SELECT a,", " * FROM t")).toBeNull();
+      expect(enter(" * text */", " * FROM t")).toBeNull();
+    });
   });
 });

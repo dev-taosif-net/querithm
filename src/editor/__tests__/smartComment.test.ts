@@ -3,7 +3,7 @@ import type { Dialect } from "../../ipc/contract";
 import { applyTextEdits, coalesceEditsForRange, computeCommentEdits, statementCommentScope, type CommentMode, type CommentOptions } from "../smartComment";
 
 const ALL_DIALECTS: Dialect[] = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb"];
-const NESTED_DIALECTS: Dialect[] = ["tsql", "pg", "duckDb"];
+const NESTED_DIALECTS: Dialect[] = ["tsql", "pg", "duckDb", "clickHouse", "cockroachDb"];
 const NON_NESTED_DIALECTS: Dialect[] = ["mySql", "sqlite", "oracle"];
 
 /** Parses `|` (cursor) or `[ ... ]` (one or more selections) from a template string. */
