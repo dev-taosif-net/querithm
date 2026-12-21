@@ -125,8 +125,9 @@ async function boot() {
   installKeybindings();
   installMiddleClickPasteGuard();
   installNavigation();
-  installAnnouncements();
   if (!(await restoreWorkspace())) newQueryTab();
+  // After the restore: the servers it brings back still disconnected were not disconnected just now (nothing to say).
+  installAnnouncements();
   installAutosave();
   splashStage(4);
   // Once, on the start that moved a saved Standard to Default: say so, with the way back (docs/app-themes §3.6).

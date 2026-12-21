@@ -106,23 +106,28 @@ export const useConnections = create<ConnStore>((set, get) => {
   const dial = async (profileId: string, opts?: Parameters<ConnStore["connect"]>[1]): Promise<boolean> => {
     let profile = useProfiles.getState().byId(profileId);
     if (!profile) return false;
+    // A connect is the user's (or a reconnect of a server they did not disconnect): the disconnect is over either way,
+    // so the server is never listed while still marked disconnected.
+    if (get().disconnected[profileId]) set((s) => ({ disconnected: omit(s.disconnected, profileId) }));
     // A profile this build cannot read (newer build, unavailable engine) is never dialed; the sidecar refuses it as well.
     if (profile.unsupported) {
       put(profileId, { status: "error", error: profile.unsupported });
       return false;
     }
     const quiet = !!opts?.quiet;
-    if (get().disconnected[profileId]) set((s) => ({ disconnected: omit(s.disconnected, profileId) }));
     // In memory, each tab session is its own database: the Explorer opens none (it would be another, empty one).
     if (locationOf(profile) === "memory") {
       put(profileId, { status: "connected", error: undefined, quiet, sessionId: undefined, databases: [], memory: true, repick: false });
       return true;
     }
     put(profileId, { status: "connecting", error: undefined, quiet, repick: false });
-    const needsInput = (why: string) => {
-      if (!get().disconnected[profileId] && get().servers[profileId]) put(profileId, { status: "error", error: `${why} Reconnect to continue.` });
+    // After an await (a dialog, a save) the user may have disconnected the server or deleted its profile: a failure then
+    // must not bring it back into the Explorer as "failed".
+    const fail = (message: string) => {
+      if (!get().disconnected[profileId] && get().servers[profileId]) put(profileId, { status: "error", error: message });
       return false;
     };
+    const needsInput = (why: string) => fail(`${why} Reconnect to continue.`);
     if (quiet && needsSecret(profile) && !(await shell.secretExists(profileId).catch(() => false))) return needsInput("The password is not saved.");
     let error: string | undefined;
     let sshSecret: string | undefined;
@@ -164,12 +169,14 @@ export const useConnections = create<ConnStore>((set, get) => {
         if (quiet && isAuthError(e) && needsSecret(profile)) return needsInput(msg);
         if (e instanceof RpcError && (e.appCode === "sshHostKeyUnknown" || e.appCode === "sshHostKeyChanged")) {
           const hostKey = e.data as SshHostKey;
-          if (await ask<boolean>((resolve) => ({ kind: "hostKey", hostKey, resolve }))) {
+          const trust = await ask<boolean>((resolve) => ({ kind: "hostKey", hostKey, resolve }));
+          // Disconnected (or deleted) while the dialog was open: no further prompt, no new session.
+          if (get().disconnected[profileId] || !get().servers[profileId]) return false;
+          if (trust) {
             await rpc("ssh.trustHostKey", hostKey);
             continue;
           }
-          put(profileId, { status: "error", error: msg });
-          return false;
+          return fail(msg);
         }
         if (e instanceof RpcError && e.appCode === "tlsCertificateUntrusted") {
           const cert = e.data as TlsCertError | undefined;
@@ -197,8 +204,7 @@ export const useConnections = create<ConnStore>((set, get) => {
                 // Keep sshSecret in memory for the retry below.
                 profile = await useProfiles.getState().save({ ...latest, ...patch }, null, null);
               } catch (saveErr) {
-                put(profileId, { status: "error", error: saveErr instanceof Error ? saveErr.message : String(saveErr) });
-                return false;
+                return fail(saveErr instanceof Error ? saveErr.message : String(saveErr));
               }
               if (get().disconnected[profileId] || !get().servers[profileId]) return false;
               error = undefined;
@@ -215,10 +221,8 @@ export const useConnections = create<ConnStore>((set, get) => {
         }
         if (e instanceof RpcError && e.appCode === "sshNeedsSecret") {
           const typed = await ask<string | null>((resolve) => ({ kind: "password", profileId, resolve, error: msg, ssh: true }));
-          if (typed === null) {
-            put(profileId, { status: "error", error: msg });
-            return false;
-          }
+          if (get().disconnected[profileId] || !get().servers[profileId]) return false;
+          if (typed === null) return fail(msg);
           sshSecret = typed || undefined; // undefined: stored in the keyring, Rust injects it
           continue;
         }
@@ -235,8 +239,7 @@ export const useConnections = create<ConnStore>((set, get) => {
       }
     }
     await dropRefused();
-    if (!get().disconnected[profileId] && get().servers[profileId]) put(profileId, { status: "error", error: error || "Could not connect after multiple attempts." });
-    return false;
+    return fail(error || "Could not connect after multiple attempts.");
   };
 
   // A connect in flight per profile: a session-bound action during a reconnect waits for it instead of dialing again
@@ -311,6 +314,9 @@ export const useConnections = create<ConnStore>((set, get) => {
       // The Explorer's own session on the old file (if still open) is closed rather than left behind.
       const old = get().servers[profileId]?.sessionId;
       if (old) void rpc("session.close", { sessionId: old, force: true }).catch(() => {});
+      // A server the user disconnected stays out of the Explorer (revoking its file's access must not list it again);
+      // its next connect meets the missing grant and offers "Re-pick file…" then.
+      if (get().disconnected[profileId]) return;
       put(profileId, { status: "error", error, repick: true, sessionId: undefined, databases: [], caps: undefined, memory: undefined });
     },
   };

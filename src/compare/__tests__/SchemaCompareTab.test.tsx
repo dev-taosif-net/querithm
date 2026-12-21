@@ -332,6 +332,23 @@ describe("SchemaCompareTab", () => {
       expect(within(screen.getByRole("group", { name: "Source" })).getByText("Connecting…")).toBeTruthy();
     });
 
+    it("never reconnects a server the user disconnected; picking it again connects it (owner report 2026-12-21)", () => {
+      setup({ source: { kind: "live", profileId: "z", database: "d" }, target: { kind: "live" } });
+      expect(useConnections.getState().connect).toHaveBeenCalledWith("z");
+      cleanup();
+      vi.mocked(useConnections.getState().connect).mockClear();
+      useConnections.setState({ disconnected: { z: true } });
+      render(<SchemaCompareTab tool={{ id: "tool1", kind: "schemaCompare", title: "Schema compare", profileId: "z", database: "d", params: { source: { kind: "live", profileId: "z", database: "d" }, target: { kind: "live" } } }} />);
+      expect(useConnections.getState().connect).not.toHaveBeenCalled();
+      const src = within(screen.getByRole("group", { name: "Source" }));
+      expect(src.getByText("Disconnected")).toBeTruthy();
+      act(() => useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { id: "z", name: "Old", engine: "mssql" } as never] }));
+      fireEvent.change(src.getByLabelText("Source connection"), { target: { value: "" } });
+      fireEvent.change(src.getByLabelText("Source connection"), { target: { value: "z" } });
+      expect(useConnections.getState().connect).toHaveBeenCalledWith("z");
+      useConnections.setState({ disconnected: {} });
+    });
+
     it("picks a database, then resets the schema", () => {
       setup({ source: { kind: "live", profileId: "p", schema: "dbo" }, target: { kind: "live" } });
       const src = within(screen.getByRole("group", { name: "Source" }));

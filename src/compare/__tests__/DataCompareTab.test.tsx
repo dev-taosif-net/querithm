@@ -347,6 +347,19 @@ describe("DataSidePicker", () => {
     expect(src().queryByText("sys")).toBeNull();
   });
 
+  it("never reconnects a server the user disconnected; picking it again connects it (owner report 2026-12-21)", () => {
+    useConnections.setState({ disconnected: { z: true } });
+    setup({ source: { mode: "table", profileId: "z", database: "d" } });
+    expect(useConnections.getState().connect).not.toHaveBeenCalled();
+    const src = within(screen.getByRole("group", { name: "Source" }));
+    expect(src.getByText("Disconnected")).toBeTruthy();
+    act(() => useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { id: "z", name: "Old", engine: "mssql" } as never] }));
+    fireEvent.change(src.getByLabelText("Source connection"), { target: { value: "" } });
+    fireEvent.change(src.getByLabelText("Source connection"), { target: { value: "z" } });
+    expect(useConnections.getState().connect).toHaveBeenCalledWith("z");
+    useConnections.setState({ disconnected: {} });
+  });
+
   it("types a table name and connects an unconnected profile", () => {
     setup({ source: { mode: "table", profileId: "z", database: "d" } });
     expect(useConnections.getState().connect).toHaveBeenCalledWith("z");

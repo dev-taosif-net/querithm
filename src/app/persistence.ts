@@ -62,6 +62,27 @@ interface WorkspaceFile {
   explorerExpanded?: string[];
   /** The connection of the query tab in front last (ids and a name only): a launch with no tabs opens its query there. */
   lastBinding?: { profileId: string; database?: string };
+  /**
+   * Profile ids of the servers the user disconnected (ids only). They stay disconnected at the next launch: their tabs
+   * say so and ask before reconnecting, and nothing connects them in the background.
+   */
+  disconnected?: string[];
+}
+
+const MAX_SAVED_DISCONNECTED = 5_000;
+
+/**
+ * The saved disconnected servers: well-formed ids of profiles that still exist, without the ones the Explorer
+ * reconnects (`servers`, which a connect would take out of this list anyway).
+ */
+export function cleanDisconnected(v: unknown, servers: unknown): string[] {
+  if (!Array.isArray(v)) return [];
+  const listed = new Set(Array.isArray(servers) ? servers : []);
+  // A damaged or hand-made file cannot slow the start: more ids than anyone keeps profiles are not read, and each id
+  // is looked up once.
+  const ids = new Set(v.slice(0, MAX_SAVED_DISCONNECTED).filter((id): id is string => typeof id === "string" && !listed.has(id)));
+  const profiles = useProfiles.getState();
+  return [...ids].filter((id) => !!profiles.byId(id));
 }
 
 /** The saved last connection, when it is well formed and its profile still exists; otherwise none. */
@@ -274,6 +295,7 @@ async function readWorkspace(): Promise<{ w: WorkspaceFile | null; damaged: bool
 
 function snapshotWorkspace(): WorkspaceFile {
   const s = useTabs.getState();
+  const disconnectedIds = Object.keys(useConnections.getState().disconnected);
   return {
     version: 1,
     activeId: s.activeId,
@@ -294,6 +316,7 @@ function snapshotWorkspace(): WorkspaceFile {
     servers: [...useConnections.getState().order],
     explorerExpanded: savedExpansion(),
     lastBinding: s.lastBinding?.profileId ? { profileId: s.lastBinding.profileId, database: s.lastBinding.database } : undefined,
+    disconnected: disconnectedIds.length ? disconnectedIds : undefined,
   };
 }
 
@@ -321,6 +344,10 @@ export async function restoreWorkspace(): Promise<boolean> {
   const tabs = Array.isArray(w?.tabs) ? w.tabs.filter((t): t is SavedTab => !!t && typeof t.id === "string") : [];
   // Off the startup path: scripts no saved tab names, and what a crash left of a write.
   void offerOrphans(new Set(tabs.map((t) => t.id))).catch((e) => console.error("[recovery]", e));
+  // Before the tabs come back and before anything connects: a server the user disconnected stays disconnected (its
+  // tabs ask before reconnecting, a new query does not inherit it, compare tabs leave it alone).
+  const off = cleanDisconnected(w?.disconnected, w?.servers);
+  if (off.length) useConnections.setState((c) => ({ disconnected: { ...c.disconnected, ...Object.fromEntries(off.map((id) => [id, true as const])) } }));
   reconnectServers(w?.servers);
   // After the servers are back in the Explorer (connecting), so their expansion is not pruned as of servers gone.
   restoreExpansion(w?.explorerExpanded);
@@ -517,9 +544,9 @@ export function installAutosave() {
     }
     saveWorkspaceSoon();
   });
-  // Connecting or disconnecting a server changes what the next launch reconnects.
+  // Connecting or disconnecting a server changes what the next launch reconnects, and what it keeps disconnected.
   const offServers = useConnections.subscribe((s, prev) => {
-    if (s.order !== prev.order) saveWorkspaceSoon();
+    if (s.order !== prev.order || s.disconnected !== prev.disconnected) saveWorkspaceSoon();
   });
   const offExplorer = useExplorer.subscribe((s, prev) => {
     if (s.expanded !== prev.expanded) saveWorkspaceSoon();

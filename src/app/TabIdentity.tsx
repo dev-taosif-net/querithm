@@ -28,6 +28,8 @@ export interface TabTarget {
   database?: string;
   /** A saved model file instead of a live database (schema compare). */
   file?: string;
+  /** A compare tab's target on a server the user disconnected (the tab's own `disconnected` is its source's). */
+  disconnected?: boolean;
 }
 
 /** Everything the identity shows; the strip, Ctrl+P and Ctrl+Tab build it from the same stores. */
@@ -97,7 +99,10 @@ export function spokenName(f: TabFacts): string {
     parts.push(f.profile.name + (f.disconnected ? ", server disconnected" : ""));
     if (f.database) parts.push(`database ${f.database}`);
     if (f.target?.database) parts.push(`to database ${f.target.database}`);
+    if (f.target?.disconnected) parts.push("target server disconnected");
   } else if (f.kind === "query") parts.push("no connection");
+  // A compare tab whose source is a saved file (or not picked yet) still says its target's server is disconnected.
+  else if (f.target?.disconnected) parts.push("target server disconnected");
   if (f.busy) parts.push("query running");
   else if (f.working) parts.push(f.working.replace(/…$/, "").toLowerCase());
   if (f.txOpen) parts.push("open transaction");
@@ -113,7 +118,7 @@ export function tooltipText(f: TabFacts, now = Date.now()): string {
   const where = (t: TabTarget) =>
     t.profile ? `${envLabel[t.profile.environment]?.toUpperCase() ?? ""} ${escapeForDisplay(t.profile.name ?? "")}${t.database ? ` › ${escapeForDisplay(t.database)}` : ""}`.trim() : t.file ?? "";
   if (f.profile) {
-    lines.push(where(f) + (f.target ? ` → ${where(f.target)}` : "") + (f.disconnected ? " (disconnected)" : ""));
+    lines.push(where(f) + (f.disconnected ? " (disconnected)" : "") + (f.target ? ` → ${where(f.target)}${f.target.disconnected ? " (disconnected)" : ""}` : ""));
     // The address the profile points at: its name can say "dev" while it points at production.
     if (!f.target) {
       const line = serverAddressLine(f.profile);
@@ -124,6 +129,8 @@ export function tooltipText(f: TabFacts, now = Date.now()): string {
       if (from || to) lines.push(`Server ${from ? escapeForDisplay(from) : "(none)"} → ${to ? escapeForDisplay(to) : "(none)"}`);
     }
   } else if (f.kind === "query") lines.push("No connection");
+  // A compare tab whose source is a saved file (or not picked yet) still names its disconnected target.
+  else if (f.target?.disconnected) lines.push(`→ ${where(f.target)} (disconnected)`);
   if (f.txOpen) lines.push([`Transaction open${f.txStartedAt ? ` ${txAgeLong(now - f.txStartedAt)}` : ""}`, f.spid ? `SPID ${f.spid}` : ""].filter(Boolean).join(" · "));
   else if (f.spid) lines.push(`SPID ${f.spid}`);
   if (f.busy) lines.push("Query running");

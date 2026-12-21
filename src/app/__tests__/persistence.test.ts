@@ -179,6 +179,36 @@ describe("restoreWorkspace", () => {
     expect(useTabs.getState().lastBinding).toEqual({ profileId: "ms1" });
   });
 
+  it("a server the user disconnected stays disconnected after a restart (owner report 2026-12-21)", async () => {
+    let atFirstTab: Record<string, true> | undefined;
+    newQueryTab.mockImplementationOnce(() => { atFirstTab = { ...useConnections.getState().disconnected }; return "a"; });
+    localStorage.setItem("querithm.workspace", JSON.stringify({
+      version: 1, tabs: [{ id: "a", title: "a.sql", profileId: "pg1" }], servers: ["ms1"],
+      // Deleted profiles, junk, duplicates and a server the Explorer reconnects anyway are dropped.
+      disconnected: ["pg1", "gone", 42, "pg1", "ms1", null],
+    }));
+    expect(await restoreWorkspace()).toBe(true);
+    expect(useConnections.getState().disconnected).toEqual({ pg1: true });
+    // Marked before the tabs came back: a restored tab's schema load and a new query see it disconnected.
+    expect(atFirstTab).toEqual({ pg1: true });
+    expect(connect.mock.calls).toEqual([["ms1", { quiet: true }]]);
+    // With no tab saved as well, and a malformed list restores nothing.
+    for (const disconnected of ["pg1", { pg1: true }, null]) {
+      useConnections.setState({ disconnected: {} });
+      localStorage.setItem("querithm.workspace", JSON.stringify({ version: 1, tabs: [], disconnected }));
+      expect(await restoreWorkspace()).toBe(false);
+      expect(useConnections.getState().disconnected).toEqual({});
+    }
+    localStorage.setItem("querithm.workspace", JSON.stringify({ version: 1, tabs: [], disconnected: ["ms1"] }));
+    await restoreWorkspace();
+    expect(useConnections.getState().disconnected).toEqual({ ms1: true });
+    // A huge list (a damaged file) is read only so far.
+    useConnections.setState({ disconnected: {} });
+    localStorage.setItem("querithm.workspace", JSON.stringify({ version: 1, tabs: [], disconnected: [...Array(6000).fill("x"), "pg1"] }));
+    await restoreWorkspace();
+    expect(useConnections.getState().disconnected).toEqual({});
+  });
+
   it("does not wait for the reconnect: startup goes on while a server is still dialing", async () => {
     connect.mockImplementationOnce(() => new Promise<boolean>(() => {}));
     localStorage.setItem("querithm.workspace", JSON.stringify({ version: 1, tabs: [{ id: "a", title: "a" }], servers: ["ms1"] }));
@@ -261,6 +291,22 @@ describe("installAutosave", () => {
     useConnections.setState({ order: [] });
     vi.advanceTimersByTime(1100);
     expect(JSON.parse(localStorage.getItem("querithm.workspace")!).servers).toEqual(["pg1"]);
+  });
+
+  it("saves which servers the user disconnected, and drops one once it connects again", () => {
+    vi.useFakeTimers();
+    const off = installAutosave();
+    try {
+      useConnections.setState({ order: ["pg1"], disconnected: { ms1: true } });
+      vi.advanceTimersByTime(1100);
+      expect(JSON.parse(localStorage.getItem("querithm.workspace")!)).toMatchObject({ servers: ["pg1"], disconnected: ["ms1"] });
+      // A reconnect only clears the mark (the server joins `order` a moment later): that alone is saved too.
+      useConnections.setState({ disconnected: {} });
+      vi.advanceTimersByTime(1100);
+      expect(JSON.parse(localStorage.getItem("querithm.workspace")!).disconnected).toBeUndefined();
+    } finally {
+      off();
+    }
   });
 
   it("saves the Explorer's expansion by name when it changes, and restores it after the servers rejoin (§10)", async () => {

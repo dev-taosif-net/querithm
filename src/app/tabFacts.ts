@@ -33,7 +33,13 @@ export function toolFacts(tool: ToolTab, byId: ById, isDisconnected: (profileId:
     title: tool.title,
     profile,
     database: compare ? sides.source?.database : tool.database,
-    target: compare && (sides.target?.profile || sides.target?.file) ? sides.target : undefined,
+    // A disconnected target is said in its own words (tooltip, accessible name): the tab's own mark is its source's, so
+    // a connected Production source keeps its chip.
+    target: compare && (sides.target?.profile || sides.target?.file) ? withDisconnected(sides.target!, isDisconnected) : undefined,
     disconnected: !!profile && isDisconnected(profile.id),
   };
+}
+
+function withDisconnected(t: TabTarget, isDisconnected: (profileId: string) => boolean): TabTarget {
+  return t.profile && isDisconnected(t.profile.id) ? { ...t, disconnected: true } : t;
 }

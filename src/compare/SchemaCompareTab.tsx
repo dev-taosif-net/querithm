@@ -6,7 +6,7 @@ import { rpc } from "../ipc/client";
 import type { ToolTab } from "../store/toolTabs";
 import { useToolTabs } from "../store/toolTabs";
 import { useProfiles } from "../store/profiles";
-import { capabilityRefusal, useConnections } from "../store/connections";
+import { capabilityRefusal, isDisconnected, useConnections } from "../store/connections";
 import { ownSessionFor, sessionParam, useToolSnapshot } from "../store/snapshots";
 import { toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
@@ -152,6 +152,7 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
   const profiles = useProfiles((s) => s.profiles);
   const live = side.kind === "live" ? side : null;
   const server = useConnections((s) => (live?.profileId ? s.servers[live.profileId] : undefined));
+  const off = useConnections((s) => !!live?.profileId && !!s.disconnected[live.profileId]);
   const saving = useBusyKey(exportModelKey(side));
   // A session-owned engine's side reads its tab session's view (Phase D0d); a server engine, the shared snapshot.
   const snap = useToolSnapshot(live ?? undefined).entry?.snapshot;
@@ -159,9 +160,11 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
   const databases = (server?.databases ?? []).filter((d) => !d.isSystem).map((d) => d.name);
   // An in-memory database is listed nowhere (each tab has its own): the one this side was opened on stays selectable.
   if (server?.memory && live?.database && !databases.includes(live.database)) databases.push(live.database);
+  // A server the user disconnected is never connected again behind their back (the disconnect empties `server`);
+  // picking it in this side is asking for it, so the pick connects it.
   useEffect(() => {
-    if (live?.profileId && !server) void useConnections.getState().connect(live.profileId);
-  }, [live?.profileId, server]);
+    if (live?.profileId && !server && !off) void useConnections.getState().connect(live.profileId);
+  }, [live?.profileId, server, off]);
 
   return (
     <div className="flex items-center gap-1" role="group" aria-label={label}>
@@ -177,13 +180,17 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
       {live && (
         <>
           <select className="q-input h-[22px] py-0 max-w-[160px]" value={live.profileId ?? ""} aria-label={`${label} connection`}
-            onChange={(e) => onChange({ kind: "live", profileId: e.target.value || undefined })}>
+            onChange={(e) => {
+              const id = e.target.value || undefined;
+              if (id && isDisconnected(id)) void useConnections.getState().connect(id);
+              onChange({ kind: "live", profileId: id });
+            }}>
             <option value="">Connection…</option>
             {profiles.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
           <select className="q-input h-[22px] py-0 max-w-[150px]" value={live.database ?? ""} disabled={!live.profileId} aria-label={`${label} database`}
             onChange={(e) => onChange({ kind: "live", profileId: live.profileId, database: e.target.value || undefined, schema: null, ...sessionParam(ownSessionFor(live.profileId, e.target.value)) })}>
-            <option value="">{server?.status === "connecting" ? "Connecting…" : "Database…"}</option>
+            <option value="">{server?.status === "connecting" ? "Connecting…" : off ? "Disconnected" : "Database…"}</option>
             {databases.map((d) => <option key={d} value={d}>{d}</option>)}
           </select>
           <select className="q-input h-[22px] py-0 max-w-[130px]" value={live.schema ?? ""} disabled={!live.database} aria-label={`${label} schema`}

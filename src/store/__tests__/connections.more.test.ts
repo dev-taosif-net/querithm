@@ -330,3 +330,68 @@ describe("connect quietly (startup reconnect): never asks, leaves the server to 
     expect(c().servers.p1).toBeUndefined();
   });
 });
+
+describe("a disconnect during a connect's dialog is not undone (owner report 2026-12-21)", () => {
+  beforeEach(() => setup(prof({ auth: "integrated" })));
+  const fail = (appCode: string) =>
+    rpc.mockImplementation(async (m: string) => {
+      if (m === "session.open") throw new RpcError("ssh", -1, appCode, { host: "h" });
+      return undefined;
+    });
+
+  it.each([
+    ["sshHostKeyUnknown", false],
+    ["sshNeedsSecret", null],
+  ])("%s: the user disconnects while the dialog is open, then declines it", async (appCode, answer) => {
+    fail(appCode);
+    let answerDialog!: (v: unknown) => void;
+    ask.mockImplementation((_d, resolve) => (answerDialog = resolve));
+    const p = c().connect("p1");
+    await vi.waitFor(() => expect(ask).toHaveBeenCalled());
+    await c().disconnect("p1");
+    answerDialog(answer);
+    expect(await p).toBe(false);
+    // Before the fix the declined dialog put the server back in the Explorer as "failed", still marked disconnected.
+    expect(c().servers.p1).toBeUndefined();
+    expect(c().order).toEqual([]);
+    expect(c().disconnected.p1).toBe(true);
+  });
+
+  it.each([
+    ["sshHostKeyUnknown", true],
+    ["sshNeedsSecret", "typed"],
+  ])("%s: the user disconnects while the dialog is open, then answers it: no further prompt or session", async (appCode, answer) => {
+    fail(appCode);
+    let answerDialog!: (v: unknown) => void;
+    ask.mockImplementation((_d, resolve) => (answerDialog = resolve));
+    const p = c().connect("p1");
+    await vi.waitFor(() => expect(ask).toHaveBeenCalled());
+    await c().disconnect("p1");
+    rpc.mockClear();
+    answerDialog(answer);
+    expect(await p).toBe(false);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(rpc).not.toHaveBeenCalledWith("session.open", expect.anything());
+    expect(rpc).not.toHaveBeenCalledWith("ssh.trustHostKey", expect.anything());
+    expect(c().servers.p1).toBeUndefined();
+    expect(c().disconnected.p1).toBe(true);
+  });
+
+  it("an unsupported profile connected again is no longer marked disconnected while listed", async () => {
+    setup(prof({ unsupported: "Unknown engine." }));
+    useConnections.setState({ disconnected: { p1: true } });
+    expect(await c().connect("p1")).toBe(false);
+    expect(c().servers.p1).toMatchObject({ status: "error", error: "Unknown engine." });
+    expect(c().disconnected.p1).toBeUndefined();
+  });
+
+  it("markNeedsFile leaves a disconnected server out of the Explorer", () => {
+    useConnections.setState({ disconnected: { p1: true } });
+    c().markNeedsFile("p1", "Access revoked.");
+    expect(c().servers.p1).toBeUndefined();
+    expect(c().order).toEqual([]);
+    expect(c().disconnected.p1).toBe(true);
+    c().markNeedsFile("p2", "Access revoked.");
+    expect(c().servers.p2).toMatchObject({ status: "error", repick: true });
+  });
+});
