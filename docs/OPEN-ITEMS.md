@@ -3,6 +3,10 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Grid edit: NULL on existing rows (2026-12-21)
+
+- **2026-12-21 · Results grid, all engines · an existing row's cell is hard to set to NULL, and typed `NULL` is saved as text.** Found by the owner and reproduced in the browser build (SQLite): Ctrl+0 works, but typing `NULL` stages the text `'NULL'` (no NULL chip), Delete / Backspace do nothing, and clearing a number or date cell stages `''`. Not fixed yet; the owner will schedule it. Findings, the owner's decisions and the plan: [2026-12-21-grid-edit-null.md](AuditReport/2026-12-21-grid-edit-null.md). Next: implement that plan; verify with its Vitest, file-engine and `QUERITHM_IT=1` cases and the smoke step (Review SQL shows `= NULL`).
+
 ## Left by keeping a disconnected server disconnected (2026-12-21)
 
 - **2026-12-21 · Schema / data compare, all engines · a side on a server that needs a password asks again after Cancel (pre-existing, review round 1).** The side's auto-connect effect ([SchemaCompareTab.tsx](../src/compare/SchemaCompareTab.tsx) `SidePicker`, [DataCompareTab.tsx](../src/compare/DataCompareTab.tsx) `DataSidePicker`) runs again when Cancel in the password prompt takes the server out of `servers` (`dial` in [connections.ts](../src/store/connections.ts)), so the prompt comes back until the user types a password or changes the side. Next: try the auto-connect once per side and profile (a ref), with a Vitest case that cancels the prompt and checks `connect` ran once.
