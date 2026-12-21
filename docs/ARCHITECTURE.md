@@ -722,10 +722,11 @@ it `Done`, or `Failed` with its first error.
 **A text with no code is not sent (2026-12-22).** Run (F5, Ctrl+Enter, Run current statement, the Run button and its
 menu), Explain / actual plan and a notebook's cells first read the text with the engine's tier-1 lexer tokens
 (`src/editor/runnable.ts`; MySQL / TiDB `#` and `-- ` with whitespace, ClickHouse `#`, nesting or not, never a regex).
-Text that is only comments and terminators (`;`, `GO`) sends nothing: a selection says "The selection is only comments.
+Text that is only comments and terminators (`;`, `GO`, Oracle's `/` line) sends nothing: a selection says "The selection is only comments.
 Press Esc, then F5 to run the script." (the statement, the script and a notebook cell say which), never falling back to
 the whole script. Hint and executable comments count as code (Oracle `/*+` and `--+`, MySQL `/*+` and `/*!`, MariaDB
-`/*M!`, TiDB `/*T!`, PostgreSQL pg_hint_plan `/*+`). The sidecar needs no refusal of its own: every engine's classifier
+`/*M!`, TiDB `/*T!`, PostgreSQL pg_hint_plan `/*+`), and so does a ClickHouse `#` not followed by a space or `!`,
+which the server does not read as a comment. The sidecar needs no refusal of its own: every engine's classifier
 reads such a text as no statement, so it has no guard finding and a run of it sends none of it to the server and
 ends `Done` (`CommentsOnlyRunTests`, `CommentsOnlyFileEngineTests`).
 

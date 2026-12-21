@@ -3265,6 +3265,13 @@ describe("a text that is only comments runs nothing", () => {
     expect(toasts()).toEqual(["The statement at the cursor is only comments. Put the cursor in a statement to run it."]);
     expect(executed()).toHaveLength(0);
   });
+  it("Run current statement on a comments-only selection points at the statement at the cursor", async () => {
+    const id = onEngine("oracle");
+    h.exec = { sql: "-- BEGIN\n-- NULL;\n-- END;\n/", lineOffset: 1, isSelection: true };
+    expect(await A.runQuery(id, { mode: "statement" })).toBeUndefined();
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc to run the statement at the cursor instead."]);
+    expect(executed()).toHaveLength(0);
+  });
   it("the shortcut in the toast is the one Run has now", async () => {
     const id = onEngine("pg");
     useSettings.setState({ keybindings: { "query.run": "Ctrl+R, F5" } } as any);

@@ -77,6 +77,8 @@ const byEngine: Record<Engine, Case[]> = {
     ["/* a /* b */ c */", "code"], // Oracle's comments do not nest
     ["/*+ FULL(t) */", "code"], // optimizer hint
     ["--+ FULL(t)", "code"], // line hint
+    ["-- BEGIN\n--   NULL;\n-- END;\n/", "commentsOnly"], // the / terminator line runs nothing on its own
+    ["/* a */\n/\n/", "commentsOnly"],
   ],
   duckDb: [
     ["# select 1", "code"], // #1 is a positional column on DuckDB
@@ -91,6 +93,8 @@ const byEngine: Record<Engine, Case[]> = {
     ["/* a /* nested */ still a comment */", "commentsOnly"],
     ["/*+ no hint comments on ClickHouse */", "commentsOnly"],
     ["select 1 # a note", "code"],
+    ["#select 1", "code"], // the server reads # as a comment only before a space or !
+    ["-- a\n#", "code"],
   ],
 };
 
@@ -102,12 +106,14 @@ describe("runnableKind", () => {
     const dialect = dialectOf(engine);
     for (const [text, kind] of [...shared, ...byEngine[engine]]) expect(runnableKind(text, dialect), `${engine}: ${JSON.stringify(text)}`).toBe(kind);
   });
-  it("reads a large script once, without caching the selection's tokens beside the editor's", async () => {
-    const { tokenCacheSize, clearTokenCache } = await import("../completion/lexer");
+  it("reads the shared token stream: the editor's text is lexed once, not again for the check", async () => {
+    const { getStream, clearTokenCache, tokenCacheSize } = await import("../completion/lexer");
     clearTokenCache();
     const text = "-- note\n".repeat(20_000) + "select 1";
+    const stream = getStream(text, "tsql");
     expect(runnableKind(text, "tsql")).toBe("code");
+    expect(tokenCacheSize()).toBe(1);
+    expect(getStream(text, "tsql")).toBe(stream);
     expect(runnableKind("-- note\n".repeat(20_000), "tsql")).toBe("commentsOnly");
-    expect(tokenCacheSize()).toBe(0);
   });
 });

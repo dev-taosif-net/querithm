@@ -248,6 +248,11 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
       const cell = notebookOf(tabId)?.cells.find((c) => c.id === id);
       if (!cell || !tab(tabId)) continue; // deleted while queued
       const sql = cellSource(tabId, cell);
+      // Edited down to comments while the cells before it ran: still not sent (S0).
+      if (runnableKind(sql, dialect) !== "code") {
+        store.patchCell(tabId, id, { status: "idle", note: "Not run: the cell is only comments." });
+        continue;
+      }
       store.patch(tabId, { running: id, queue: todo.slice(i) });
       store.patchCell(tabId, id, { status: "running", note: undefined });
       const model = getModel(cellKey(tabId, id));

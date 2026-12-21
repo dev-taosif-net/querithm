@@ -639,16 +639,18 @@ function runKey(): string | undefined {
  * on Production that would run what the user did not choose. Read from the engine's lexer tokens (src/editor/runnable).
  * True when the text may be sent.
  */
-function hasCodeToSend(sql: string, engine: Engine | null | undefined, what: RunText, verb: "run" | "plan"): boolean {
+function hasCodeToSend(sql: string, engine: Engine | null | undefined, what: RunText, verb: "run" | "plan" | "runStatement"): boolean {
   const kind = runnableKind(sql, dialectOf(engine));
   if (kind === "code") return true;
   if (kind === "commentsOnly") {
     const key = runKey();
     toast("info", {
-      selection: verb === "plan" ? "The selection is only comments. Press Esc to plan the whole script." : `The selection is only comments. Press Esc, then ${key ?? "Run"} to run the script.`,
-      statement: `The statement at the cursor is only comments. Put the cursor in a statement to ${verb} it.`,
-      script: `The script is only comments, so there is nothing to ${verb}.`,
-      given: `The text is only comments, so there is nothing to ${verb}.`,
+      selection: verb === "plan" ? "The selection is only comments. Press Esc to plan the whole script."
+        : verb === "runStatement" ? "The selection is only comments. Press Esc to run the statement at the cursor instead."
+        : `The selection is only comments. Press Esc, then ${key ?? "Run"} to run the script.`,
+      statement: `The statement at the cursor is only comments. Put the cursor in a statement to ${verb === "plan" ? "plan" : "run"} it.`,
+      script: `The script is only comments, so there is nothing to ${verb === "plan" ? "plan" : "run"}.`,
+      given: `The text is only comments, so there is nothing to ${verb === "plan" ? "plan" : "run"}.`,
     }[what]);
   }
   return false;
@@ -688,7 +690,7 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
       lineOffset = model.getPositionAt(b.start).lineNumber;
     }
   }
-  if (!hasCodeToSend(sql, profile.engine, what, "run")) return;
+  if (!hasCodeToSend(sql, profile.engine, what, o.mode === "statement" ? "runStatement" : "run")) return;
   if (t.busy) {
     toast("warn", "A query is already running in this tab.");
     return;
