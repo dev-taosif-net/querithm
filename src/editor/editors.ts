@@ -418,6 +418,12 @@ export function editorForTab(tabId: string): monaco.editor.IStandaloneCodeEditor
   return undefined;
 }
 
+/** The element an editor's overflow widgets (its suggest list) live in; undefined for an editor this module did not make. */
+export function overflowHostOf(editor: monaco.editor.ICodeEditor): HTMLElement | undefined {
+  for (const e of editors.values()) if (e.editor === editor) return e.overflow;
+  return spare?.entry.editor === editor ? spare.entry.overflow : undefined;
+}
+
 export function focusedEditor(): monaco.editor.IStandaloneCodeEditor | undefined {
   for (const e of editors.values()) if (e.editor.hasTextFocus()) return e.editor;
   return undefined;

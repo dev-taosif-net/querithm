@@ -3,10 +3,10 @@
 // items; the completion benchmark (scripts/bench/completion) replays the same functions, so it scores the list a user
 // sees. Pure: no store, no timers, no Monaco.
 import type { CompletionItem, CompletionKind, Dialect, Snippet } from "../../ipc/contract";
-import type { AddedTable, CompletionResult, RowInfo, SchemaIndex, Tier1Item } from "./types";
+import type { AddedTable, CompletionResult, RowCells, RowInfo, SchemaIndex, Tier1Item } from "./types";
 import { DIALECTS } from "../../engines";
 import { expressionStartsAt } from "./expressionStart";
-import { cannotStand, closeQuoteOf, IDLE, monacoFilterText, objectDescription, objectForItem, openQuoteToken } from "./complete";
+import { cannotStand, closeQuoteOf, IDLE, monacoFilterText, objectForItem, objectRow, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
 import { MATCH_HUMP, MATCH_NONE, MATCH_PREFIX, MATCH_TYPO, bestMatch, sortText } from "./rank";
 import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
@@ -202,7 +202,12 @@ export function wordRange(text: string, offset: number, dialect: Dialect, contex
 export interface ListRow {
   /** What the row shows: an object's bare name, its schema leading the description on the right (§9). */
   label: string;
+  /** Right after the name, in a column of its own (RowCells.mid): a column's type, an object's kind. */
+  labelDetail?: string;
+  /** At the row's right: RowCells.end where the item has cells, else its whole detail. */
   description?: string;
+  /** The row has cells (labelDetail, description): with the setting off it shows `detail` whole at the right instead. */
+  asTable?: boolean;
   kind: CompletionKind;
   detail?: string;
   documentation?: string;
@@ -230,10 +235,16 @@ export interface ListRow {
 /** The row for one tier's item. `keywordText`: a keyword in the user's keyword case. */
 export function listRow(item: Tier1Item | CompletionItem, tier: 1 | 2, keywordText: (label: string) => string): ListRow {
   const doc = "resolveDocumentation" in item && item.resolveDocumentation && !item.documentation ? item.resolveDocumentation : undefined;
+  // A column or table row reads as a table: its type or kind in a column of its own, the rest at the right. A tier-2
+  // column's text is split where that is sure (cellsOfColumnDetail).
+  const cells = "cells" in item && item.cells ? item.cells : tier === 2 && item.kind === "column" ? cellsOfColumnDetail(item.detail ?? undefined) : undefined;
   return {
     // An object shows its bare name, its schema leading the description on the right (§9); `label` stays its identity.
     label: ("display" in item && item.display) || item.label,
-    description: item.detail ?? undefined,
+    // As cellFields, written out: no object spread for each of up to 500 rows a key (§14 #4h).
+    labelDetail: cells ? cells.mid || undefined : undefined,
+    description: cells ? cells.end || undefined : item.detail ?? undefined,
+    asTable: cells ? true : undefined,
     kind: item.kind,
     detail: item.detail ?? undefined,
     documentation: item.documentation ?? undefined,
@@ -249,6 +260,88 @@ export function listRow(item: Tier1Item | CompletionItem, tier: 1 | 2, keywordTe
     pickColumns: "action" in item && item.action === "pickColumns",
     usageKey: "usageKey" in item && item.usageKey ? item.usageKey : item.label,
   };
+}
+
+/** A row's `labelDetail` and `description`: the cells where there are some, else the whole detail at the right. */
+function cellFields(cells: RowCells | undefined, detail: string | undefined): Pick<ListRow, "labelDetail" | "description" | "asTable"> {
+  return cells ? { labelDetail: cells.mid || undefined, description: cells.end || undefined, asTable: true } : { labelDetail: undefined, description: detail, asTable: undefined };
+}
+
+/**
+ * A tier-2 column's text (sidecar ColumnDetail: `type [NULL|NOT NULL][ PK] · source`, either part may be missing) as its
+ * row cells, the flags in tier 1's words (complete.ts columnFlags). With a ` · `, the part before the first one is the
+ * type and its flags (a CTE's column: `int · r: CTE x`, nulls not known); without one, only a text that ends in its NULL
+ * words is a type for sure (`bigint` alone might be a source). Undefined where it cannot be read for sure, so the row
+ * shows the text as one: no ` · ` and no NULL word, or an odd number of quotes before the first ` · ` (an enum value
+ * holding ` · `, MySQL `enum('a · b')`).
+ */
+export function cellsOfColumnDetail(detail: string | undefined): RowCells | undefined {
+  if (!detail) return undefined;
+  const at = detail.indexOf(" · ");
+  let own = at < 0 ? detail : detail.slice(0, at);
+  const source = at < 0 ? "" : detail.slice(at + 3);
+  if (own.split("'").length % 2 === 0) return undefined;
+  const pk = own.endsWith(" PK") || own === "PK";
+  if (pk) own = own.slice(0, -2).trimEnd();
+  let nulls = "";
+  if (own === "NOT NULL" || own.endsWith(" NOT NULL")) { nulls = "not null"; own = own.slice(0, -8); }
+  else if (own === "NULL" || own.endsWith(" NULL")) { nulls = "null"; own = own.slice(0, -4); }
+  else if (at < 0) return undefined;
+  const flags = pk ? (nulls === "null" ? "PK · null" : "PK") : nulls;
+  return { mid: own.trim(), end: flags && source ? `${flags} · ${source}` : flags || source };
+}
+
+/** The kinds whose rows the list lays out as a table (tokens.css picks them by their icon): every one is measured. */
+const TABLE_KINDS: ReadonlySet<CompletionKind> = new Set<CompletionKind>(["column", "table", "view", "synonym", "tableFunction", "tempTable", "cte"]);
+
+/**
+ * The widths of a list's name and type columns in characters (the editor font is monospaced): the longest name of every
+ * row the list lays out as a table (TABLE_KINDS, with cells or not: an alias, a table in scope, a temp table) and the
+ * longest type or kind, so every row's type and the rest start at the same place. Clamped; a name past the column ends
+ * in "…" (tokens.css). Undefined when no row has cells: the list then keeps the names' own widths.
+ */
+export function tableColumns(rows: Iterable<ListRow>): { name: number; type: number } | undefined {
+  let name = 0, type = 0, any = false;
+  for (const r of rows) {
+    if (!TABLE_KINDS.has(r.kind)) continue;
+    if (r.asTable) any = true;
+    const n = shownWidth(r.label);
+    if (n > name) name = n;
+    const t = r.labelDetail ? shownWidth(r.labelDetail) : 0;
+    if (t > type) type = t;
+  }
+  if (!any) return undefined;
+  return { name: Math.min(NAME_CH_MAX, Math.max(NAME_CH_MIN, name + 1)), type: Math.min(TYPE_CH_MAX, Math.max(TYPE_CH_MIN, type)) };
+}
+const NAME_CH_MIN = 8, NAME_CH_MAX = 40, TYPE_CH_MIN = 4, TYPE_CH_MAX = 22;
+
+/**
+ * How many monospace cells a text takes: two for an East Asian wide character (CJK, Hangul, full-width forms), one for
+ * anything else (a combining mark counted as one only makes the column a little wider). A name of ASCII and Latin
+ * letters, nearly all of them, is its length.
+ */
+export function shownWidth(text: string): number {
+  let w = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x1100) { w++; continue; }
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      const cp = ((c - 0xd800) << 10) + (text.charCodeAt(i + 1) - 0xdc00) + 0x10000;
+      i++;
+      w += cp >= 0x1f300 && cp <= 0x1faff ? 2 : cp >= 0x20000 && cp <= 0x3fffd ? 2 : 1; // emoji, CJK extension planes
+      continue;
+    }
+    w += (c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe30 && c <= 0xfe4f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) ? 2 : 1;
+  }
+  return w;
+}
+
+/** A row given the detail tier 2 read: its cells again from that text (a column), or the text as one. Unchanged: itself. */
+function withDetail(row: ListRow, detail: string | undefined, tier2: ListRow): ListRow {
+  if (detail === undefined || detail === row.detail) return row;
+  // Tier 2's own row split this text already (listRow): its cells, not a second split.
+  if (detail === tier2.detail && row.kind === tier2.kind) return { ...row, detail, labelDetail: tier2.labelDetail, description: tier2.description, asTable: tier2.asTable };
+  return { ...row, detail, ...cellFields(row.kind === "column" ? cellsOfColumnDetail(detail) : undefined, detail) };
 }
 
 /** Merge key: one entry per name and kind family, so a column `Count` and the function COUNT both stay (§9). */
@@ -407,9 +500,9 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
     // After a USE, tier 2's items are the other database's: described from its schema, never the tab's (review 2026-12-03).
     const o = !prev && schema && result.context.qualifier === undefined ? objectForItem(schema, i.kind, i.label) : undefined;
     if (o) {
-      const description = objectDescription(o, rowCounts);
+      const { detail: description, cells } = objectRow(o, rowCounts);
       next.label = o.name;
-      next.description = description;
+      Object.assign(next, cellFields(cells, description));
       next.detail = description;
       next.filterText ??= i.label; // Monaco still filters on `schema.name`, as before
     }
@@ -434,7 +527,7 @@ export function mergeTiers({ text, offset, result, range, tier2, schema, rowCoun
     }
     // Tier 1 says more of a column both know alike (its foreign key, IDENTITY): type, NULL and source as tier 2 read them.
     const detail = prev && i.kind === "column" && i.detail && saysAll(prev.detail, i.detail) ? prev.detail : i.detail;
-    merged.set(k, prev ? { ...prev, detail: detail ?? prev.detail, description: detail ?? prev.description } : next);
+    merged.set(k, prev ? withDetail(prev, detail ?? undefined, next) : next);
   }
   // A column of the query that only tier 2 knows: a guess at another table's is no first row above it (complete.ts).
   if (named) for (const [k, r] of merged) if (r.adds?.leads) merged.set(k, { ...r, adds: { ...r.adds, leads: false }, sortText: `:${r.sortText}` });

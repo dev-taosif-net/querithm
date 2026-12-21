@@ -183,6 +183,9 @@ function SettingsEffects() {
   // The tab layout sets the strip's height (--q-strip-h), which the Object Explorer's header follows.
   const tabLayout = useSettings((s) => s.tabLayout);
   useLayoutEffect(() => void (document.documentElement.dataset.tabLayout = tabLayout), [tabLayout]);
+  // Suggestion rows as a table (tokens.css): CSS only, so the list itself never re-renders for it.
+  const suggestTable = useSettings((s) => s.suggestTable);
+  useLayoutEffect(() => void (document.documentElement.dataset.suggestTable = suggestTable ? "on" : "off"), [suggestTable]);
   const display = useSettings((s) => `${s.minimap}|${s.wordWrap}|${s.reducedDecorations}`);
   useEffect(() => refreshEditorOptions(), [display]);
   // Editor and grid fonts (ARCHITECTURE §12 "Fonts"): applied once the chosen font has loaded (at most 3 s), the

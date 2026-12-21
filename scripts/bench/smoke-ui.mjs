@@ -1917,6 +1917,35 @@ try {
   // line. The primary key is its first row (owner request 2026-12-14).
   if (await page.evaluate(() => document.querySelectorAll(".suggest-widget.visible .monaco-list-row.focused").length > 0)) errors.push("a list that opened by itself has a focused row: Enter would accept it");
   if (!(suggestions[0] ?? "").includes("OrderId")) errors.push(`the primary key is not the first column of o.: ${suggestions.slice(0, 3).join(" | ")}`);
+  // Suggestion rows as a table (setting on by default): a column's type in a column of its own after the name, lined up
+  // from row to row, at full opacity, and its key or nulls at the right; the name in its own colour.
+  {
+    const cells = await page.evaluate(() => [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")].slice(0, 5)
+      .filter((r) => r.querySelector(".suggest-icon.codicon-symbol-field"))
+      .map((r) => {
+        const type = r.querySelector(".signature-label");
+        const name = r.querySelector(".monaco-icon-label");
+        return { type: type?.textContent ?? "", left: type?.getBoundingClientRect().left ?? 0, cut: !!type && (type.scrollWidth > type.clientWidth + 1 || type.getBoundingClientRect().right > (r.querySelector(".left")?.getBoundingClientRect().right ?? Infinity) + 1), opacity: type ? getComputedStyle(type).opacity : "", rest: r.querySelector(".details-label")?.textContent ?? "", restLeft: r.querySelector(".details-label")?.getBoundingClientRect().left ?? 0,
+          nameColor: name ? getComputedStyle(name).color : "", fg: getComputedStyle(document.querySelector(".suggest-widget")).color, odd: r.getAttribute("data-parity") === "odd", bg: getComputedStyle(r).backgroundColor };
+      }));
+    console.log("suggestion cells", JSON.stringify(cells));
+    if (cells.length < 2) errors.push(`the column list has fewer than two column rows: ${JSON.stringify(cells)}`);
+    else {
+      if (cells.some((c) => !c.type)) errors.push(`a column row has no type beside its name: ${JSON.stringify(cells)}`);
+      const lefts = cells.map((c) => c.left);
+      if (Math.max(...lefts) - Math.min(...lefts) > 1) errors.push(`the column types do not line up: ${lefts.join(", ")}`);
+      // The rest (key, nulls, source) starts at one place too: a third column, not text pushed to the right edge.
+      const rests = cells.map((c) => c.restLeft);
+      if (Math.max(...rests) - Math.min(...rests) > 1) errors.push(`the columns' flags do not line up: ${rests.join(", ")}`);
+      if (cells.some((c) => c.opacity !== "1")) errors.push(`a column type is faded: ${cells.map((c) => c.opacity).join(", ")}`);
+      // SalesDB's types are short (bigint, datetime2, nvarchar(20), decimal(18,2)): the long text at the right gives way, never the type.
+      if (cells.some((c) => c.cut)) errors.push(`a column type is cut short: ${cells.filter((c) => c.cut).map((c) => c.type).join(", ")}`);
+      if (!cells[0].rest.startsWith("PK")) errors.push(`the key column's row does not start its flags with PK: ${cells[0].rest}`);
+      if (cells.every((c) => c.nameColor === c.fg)) errors.push(`the column names have no colour of their own: ${cells[0].nameColor}`);
+      const even = cells.find((c) => !c.odd), odd = cells.find((c) => c.odd);
+      if (even && odd && even.bg === odd.bg) errors.push(`every second row has no stripe: ${odd.bg}`);
+    }
+  }
   // The details pane shows beside the list without Ctrl+Space (suggestDetails, on by default) for the focused row: an
   // arrow key focuses one. The highlighted column shows as a one-row table, like a table's hover.
   await page.keyboard.press("ArrowDown");
@@ -1929,6 +1958,26 @@ try {
   else if (!/Column\s*Type\s*Nullability/.test(details)) errors.push(`the completion details pane has no column table: ${details.slice(0, 200)}`);
   await shot("04b-completion-details");
   await page.keyboard.press("Escape");
+  // The letters typed light up in the names (Monaco's mark, kept over the names' own colour): `Ord` in `OrderId`.
+  {
+    await page.keyboard.type("Ord");
+    const marked = await page.waitForFunction(() => {
+      const row = [...document.querySelectorAll(".suggest-widget.visible .monaco-list-row")].find((r) => (r.getAttribute("aria-label") ?? "").includes("OrderId"));
+      const h = row?.querySelector(".monaco-icon-label .highlight");
+      if (!h) return false;
+      const name = row.querySelector(".monaco-icon-label");
+      return { text: h.textContent, weight: getComputedStyle(h).fontWeight, color: getComputedStyle(h).color, nameColor: getComputedStyle(name).color };
+    }, { timeout: 5_000 }).then((h) => h.jsonValue(), () => null);
+    console.log("typed letters", JSON.stringify(marked));
+    if (!marked) errors.push("typing Ord marked no letters in OrderId");
+    else {
+      if (marked.text !== "Ord") errors.push(`the typed letters are not the marked ones: ${marked.text}`);
+      if (Number(marked.weight) < 600) errors.push(`the typed letters are not bold: ${marked.weight}`);
+      if (marked.color === marked.nameColor) errors.push(`the typed letters have the name's colour: ${marked.color}`);
+    }
+    await shot("04b2-completion-typed");
+    await page.keyboard.press("Escape");
+  }
   // Owner report 2026-12-14: a space after WHERE opens the column list by itself, Enter there starts a new line, Tab
   // accepts the top row, and a Ctrl+Space list still takes Enter.
   {

@@ -565,6 +565,51 @@ describe("React Flow controls (tokens.css)", () => {
   });
 });
 
+// ---- Suggestion rows as a table: the list's column and object rows in the table hover's colours, on the list's own
+// surfaces: --q-raised, the stripe of every second row (--q-panel-2) and a hovered row (--q-hover). The focused row
+// (--q-active) keeps every part in --q-fg.
+describe("suggestion rows as a table (tokens.css)", () => {
+  const SUGGEST_SURFACES = ["--q-raised", "--q-panel-2", "--q-hover"] as const;
+  const start = css.indexOf("/* Suggestion rows as a table (setting");
+  const rowCss = css.slice(start, css.indexOf("/* Go to column's landing band", start));
+
+  it.each(Object.entries(themes))("%s: names, types, kinds, the rest and the typed letters reach 4.5:1 on every row surface", (theme, vars) => {
+    const failures: string[] = [];
+    for (const s of SUGGEST_SURFACES)
+      for (const t of ["--q-sug-name", "--q-sug-type", "--q-sug-view", "--q-sug-func", "--q-sug-meta", "--q-suggest-match"]) {
+        const r = ratio(color(`var(${t})`, vars), color(`var(${s})`, vars));
+        if (r < MIN) failures.push(`${t} on ${s}: ${r.toFixed(2)}`);
+      }
+    for (const t of ["--q-fg", "--q-suggest-match"]) {
+      const r = ratio(color(`var(${t})`, vars), color("var(--q-active)", vars));
+      if (r < MIN) failures.push(`${t} on --q-active: ${r.toFixed(2)}`);
+    }
+    expect(failures, theme).toEqual([]);
+  });
+
+  it.each(Object.entries(themes))("%s: the kind icons reach 3:1 on every row surface", (theme, vars) => {
+    const failures: string[] = [];
+    for (const s of SUGGEST_SURFACES)
+      for (const t of ["--q-sug-name", "--q-obj-table", "--q-obj-view", "--q-obj-synonym", "--q-obj-func"]) {
+        const r = ratio(color(`var(${t})`, vars), color(`var(${s})`, vars));
+        if (r < NON_TEXT) failures.push(`${t} on ${s}: ${r.toFixed(2)}`);
+      }
+    expect(failures, theme).toEqual([]);
+  });
+
+  it("the rules: only under the setting, Monaco's faded slots at full opacity, the focused row in --q-fg, a forced-colors block, no :has", () => {
+    expect(start).toBeGreaterThan(0);
+    const rules = rowCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    for (const selector of rules.split("{").slice(0, -1).map((s) => s.slice(s.lastIndexOf("}") + 1).trim()).filter((s) => !s.startsWith("@media")))
+      for (const one of selector.split(/,\s*\n/)) expect(one.trim(), one).toMatch(/^:root\[data-suggest-table="on"\] /);
+    expect(rules.match(/opacity: 1;/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(rules).toMatch(/\.monaco-list-row\.focused[^{]*\.signature-label,[^{]*\.details-label \{\s*color: var\(--q-fg\);/);
+    expect(rules).not.toContain(":has(");
+    const forced = [...css.matchAll(/@media \(forced-colors: active\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]).find((b) => b.includes("data-suggest-table"));
+    expect(forced, "a forced-colors block for the suggestion rows").toMatch(/\.signature-label,[^{]*\.details-label \{ opacity: 1; \}/);
+  });
+});
+
 // ---- Scrollbars: the thumb was --q-hover (~1.2:1), so a scrolling panel (the import dialog at 960×560) looked complete.
 describe("status edges (tokens.css)", () => {
   const edge = (rule: string) => /var\(--q-toast-border-alpha, ([\d.]+%)\)/.exec(block(rule))?.[1];

@@ -12,6 +12,7 @@ import { buildSchemaIndex } from "../completion/schemaIndex";
 import { dialectOf, DIALECTS, DIALECT_LIST, ENGINE_LIST } from "../../engines";
 import { scan } from "../completion/scanner";
 import { expressionStartsAt } from "../completion/expressionStart";
+import type { ListRow } from "../completion/list";
 
 /** An index of a snapshot without objects (a first read still running, a failed one). */
 const buildIndex = () => buildSchemaIndex({ profileId: "p1", database: "SalesDB", status: "fresh", objects: [], fks: [] }, "tsql", []);
@@ -27,6 +28,8 @@ const toast = vi.hoisted(() => vi.fn());
 vi.mock("../monaco", async () => ({ monaco: (await import("./fakeMonaco")).fake.monaco }));
 vi.mock("../editors", () => ({
   tabIdOfModel: (m: { tabId?: string } | null) => m?.tabId,
+  // No real editor here: a test hands setTableColumns an object carrying the host (the layout itself: smoke-ui.mjs).
+  overflowHostOf: (e?: { overflowHost?: HTMLElement }) => e?.overflowHost,
   // Notebook cells (Phase C3): "nb:<cell>" belongs to the notebook tab "nb".
   modelOwner: (k?: string) => (k?.startsWith("nb:") ? "nb" : k),
   onModelContent: (l: (tabId: string, model: unknown) => void) => { hooks.content.push(l); return () => {}; },
@@ -394,6 +397,34 @@ describe("completion provider", () => {
     expect(v.detail).toBe("numeric");
     expect(second.suggestions.some((s: any) => s.label.label === "p_id" && s.detail === "int")).toBe(true);
     fake.created.length = 0;
+  });
+
+  it("PostgreSQL: a $$ body's list sets its own column widths, not the last list's (review 2026-12-21)", async () => {
+    // Inside a string in the body (dynamic SQL) tier 1 has nothing, so tier 2 alone answers (dollarBodyCompletion).
+    vi.useFakeTimers();
+    const text = "DO $$ BEGIN EXECUTE 'SELECT customer_";
+    const m = doc("pg", text);
+    const editor = new FakeEditor(null, {});
+    editor.model = m;
+    editor.focus = true;
+    editor.position = m.getPositionAt(text.length);
+    const props = new Map<string, string>();
+    (editor as unknown as { overflowHost: unknown }).overflowHost = { style: { setProperty: (k: string, v: string) => props.set(k, v), removeProperty: (k: string) => props.delete(k), getPropertyValue: (k: string) => props.get(k) ?? "" } };
+    fake.created.push(editor);
+    try {
+      // A narrow list before (`o.id int`).
+      P.setTableColumns(editor as never, [{ label: "o.id", labelDetail: "int", asTable: true, kind: "column", insertText: "o.id", usageKey: "o.id" }]);
+      expect(props.get("--q-sug-name-w")).toBe("8ch");
+      rpc.mockResolvedValue([{ label: "customer_email_address", kind: "column", detail: "character varying(200) NOT NULL · c: public.customers", isSnippet: false }]);
+      completion("pgsql").provideCompletionItems(m, pos(m, text.length));
+      await vi.advanceTimersByTimeAsync(130);
+      const row = completion("pgsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((x: any) => x.label.label === "customer_email_address");
+      expect(row.label).toEqual({ label: "customer_email_address", detail: "character varying(200)", description: "not null · c: public.customers" });
+      expect(props.get("--q-sug-name-w")).toBe("23ch");
+      expect(props.get("--q-sug-type-w")).toBe("22ch");
+    } finally {
+      fake.created.length = 0;
+    }
   });
 
   it("PostgreSQL: in a DO $$ body tier 1 reads as a string, tier 2 still answers and opens the popup itself", async () => {
@@ -787,6 +818,122 @@ describe("hover provider", () => {
       expect(key).toContain(`| **🔑 ${N("order")}\\_${N("no")}** | \`int\` | not null |`);
       const other = md(hover(DIALECTS[dialect].language)(m, pos(m, text.indexOf("note") + 2)));
       expect(other).toContain(`| ${N("note")} | \`text\` | *null* |`);
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
+  });
+
+  // Suggestion rows as a table: a column's type, an object's kind in label.detail (lined up after the name); its flags
+  // and source, or its schema and size, in label.description; the whole text stays in `detail` (the details pane).
+  it.each(DIALECT_LIST)("%s: a column's row shows its type, then its key or nulls and source; a table's its kind, then its size", (dialect) => {
+    vi.useFakeTimers(); // some dialects schedule a tier-2 call
+    rpc.mockResolvedValue([]);
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `row-${dialect}-${++seq}`;
+    const N = (s: string) => (dialect === "oracle" ? s.toUpperCase() : s);
+    useProfiles.setState({ profiles: [{ id: "row", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "row", database: "d" } as never } });
+    const col = (name: string, type: string, pk: boolean, nullable: boolean, ordinal: number, identity = false) => ({ name: N(name), type, nullable, identity, computed: false, pk, ordinal });
+    const idx = buildSchemaIndex({ profileId: "row", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: N("s"), name: N("orders"), kind: "table", columns: [col("order_no", "bigint", true, false, 1, true), col("note", "varchar(30)", false, true, 2), col("total", "decimal(12,2)", false, false, 3)] },
+      { id: 2, schema: N("s"), name: N("order_view"), kind: "view", columns: [col("order_no", "bigint", false, false, 1)] }] }, dialect, ["d"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("row", "d")]: { key: snapKey("row", "d"), profileId: "row", database: "d", status: "fresh", index: idx, version: 1 } } });
+    const model = (text: string) => {
+      const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+      m.tabId = tabId;
+      return m;
+    };
+    try {
+      const text = "select o. from s.orders o";
+      const m = model(text);
+      const rows = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, text.indexOf("o.") + 2)).suggestions;
+      const row = (name: string) => rows.find((s: any) => s.label.label === N(name));
+      const source = `o: ${N("s")}.${N("orders")}`;
+      expect(row("order_no").label.detail, dialect).toBe("bigint");
+      expect(row("order_no").label.description, dialect).toBe(`PK · identity · ${source}`); // a key says no `not null`
+      expect(row("note").label.detail, dialect).toBe("varchar(30)");
+      expect(row("note").label.description, dialect).toBe(`null · ${source}`);
+      expect(row("total").label.description, dialect).toBe(`not null · ${source}`);
+      expect(row("note").detail, dialect).toBe(`varchar(30) NULL · ${source}`); // the whole text, as before
+      const t = "select * from s.ord";
+      const mt = model(t);
+      const objects = completion(DIALECTS[dialect].language).provideCompletionItems(mt, pos(mt, t.length)).suggestions;
+      const orders = objects.find((s: any) => s.label.label === N("orders"));
+      expect(orders.label.detail, dialect).toBe("table");
+      expect(orders.label.description, dialect).toBe("3 cols");
+      const view = objects.find((s: any) => s.label.label === N("order_view"));
+      expect(view.label.detail, dialect).toBe("view");
+      expect(view.label.description, dialect).toBe("1 col");
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
+  });
+
+  it("the list's name and type column widths go on the editor's overflow host, and an answer without cells takes them away", () => {
+    // The host's style alone (this suite runs without a DOM).
+    const props = new Map<string, string>();
+    let writes = 0;
+    const host = { style: { setProperty: (k: string, v: string) => { writes++; props.set(k, v); }, removeProperty: (k: string) => { writes++; props.delete(k); }, getPropertyValue: (k: string) => props.get(k) ?? "" } };
+    const editor = { overflowHost: host } as never;
+    const row = (label: string, labelDetail?: string): ListRow => ({ label, labelDetail, asTable: labelDetail ? true : undefined, kind: "column", insertText: label, usageKey: label });
+    const { setTableColumns } = P;
+    setTableColumns(editor, [row("o.customer_email", "varchar(200)"), row("o.id", "int")]);
+    expect(host.style.getPropertyValue("--q-sug-name-w")).toBe("17ch");
+    expect(host.style.getPropertyValue("--q-sug-type-w")).toBe("12ch");
+    // The same widths again (the next key's answer): nothing is written, so nothing is restyled.
+    const before = writes;
+    setTableColumns(editor, [row("o.customer_email", "varchar(200)"), row("o.qty", "int")]);
+    expect(writes).toBe(before);
+    // A CTE's untyped columns: no cells, so no widths of the last list to cut their names.
+    setTableColumns(editor, [row("r.customer_email"), row("r.n")]);
+    expect(host.style.getPropertyValue("--q-sug-name-w")).toBe("");
+    expect(host.style.getPropertyValue("--q-sug-type-w")).toBe("");
+    setTableColumns(editor, [row("o.id", "int")]);
+    expect(host.style.getPropertyValue("--q-sug-name-w")).toBe("8ch");
+    setTableColumns(undefined, [row("o.id", "int")]); // an editor that is not a tab's: nothing to write on
+  });
+
+  it("with \"Show suggestions as a table\" off, a row shows its whole text at the right, as before", () => {
+    vi.useFakeTimers();
+    rpc.mockResolvedValue([]);
+    useSettings.setState({ suggestTable: false });
+    try {
+      const text = "select * from Prod";
+      const m = doc("tsql", text);
+      const products = completion("tsql").provideCompletionItems(m, pos(m, text.length)).suggestions.find((s: any) => s.kind === 2 && s.label.label === "Products");
+      expect(products.label).toEqual({ label: "Products", description: "sales · 3 cols" });
+      expect(products.detail).toBe("sales · 3 cols");
+      const c = "select o. from dbo.Orders o";
+      const mc = doc("tsql", c);
+      const col = completion("tsql").provideCompletionItems(mc, pos(mc, c.indexOf("o.") + 2)).suggestions.find((s: any) => / · o: /.test(s.detail ?? ""));
+      expect(col.label.detail).toBeUndefined();
+      expect(col.label.description).toBe(col.detail);
+      expect(col.detail).toMatch(/ · o: /);
+    } finally {
+      useSettings.setState({ suggestTable: true });
+    }
+    const m = doc("tsql", "select * from Prod");
+    const on = completion("tsql").provideCompletionItems(m, pos(m, 18)).suggestions.find((s: any) => s.kind === 2 && s.label.label === "Products");
+    expect(on.label).toEqual({ label: "Products", detail: "table", description: "sales · 3 cols" });
+  });
+
+  it.each(["pg", "cockroachDb"] as const)("%s: a view's column row says nothing of nulls (the catalog keeps none)", (dialect) => {
+    vi.useFakeTimers();
+    rpc.mockResolvedValue([]);
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `vrow-${dialect}-${++seq}`;
+    useProfiles.setState({ profiles: [{ id: "vrow", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "vrow", database: "d" } as never } });
+    const idx = buildSchemaIndex({ profileId: "vrow", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: "s", name: "v", kind: "view", columns: [{ name: "total", type: "numeric(12,2)", nullable: true, identity: false, computed: false, pk: false, ordinal: 1 }] }] }, dialect, ["d"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("vrow", "d")]: { key: snapKey("vrow", "d"), profileId: "vrow", database: "d", status: "fresh", index: idx, version: 1 } } });
+    const text = "select x. from s.v x";
+    const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+    m.tabId = tabId;
+    try {
+      const total = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, text.indexOf("x.") + 2)).suggestions.find((s: any) => s.label.label === "total");
+      expect(total.label.detail).toBe("numeric(12,2)");
+      expect(total.label.description).toBe("x: s.v");
     } finally {
       useProfiles.setState({ profiles: [] });
     }

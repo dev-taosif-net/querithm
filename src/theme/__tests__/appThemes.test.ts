@@ -85,8 +85,8 @@ describe("generated theme blocks", () => {
     expect(out.match(/\{/g)).toHaveLength(7);
   });
 
-  it("every legacy token a block leaves out is a family token it inherits from its mode (environment marks, icons, charts)", () => {
-    const FAMILY = /^--q-(env-|obj-|chart-|edge-shadow)/;
+  it("every legacy token a block leaves out is a family token it inherits from its mode (environment marks, icons, charts, suggestion rows)", () => {
+    const FAMILY = /^--q-(env-|obj-|chart-|sug-|edge-shadow)/;
     for (const t of APP_THEMES.filter((x) => !x.legacy)) {
       const v = tokenVars(t);
       const missing = Object.keys(LEGACY_CSS[t.mode]).filter((k) => !(k in v) && !FAMILY.test(k));

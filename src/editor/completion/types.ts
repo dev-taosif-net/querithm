@@ -229,6 +229,19 @@ export interface SchemaIndex {
   ansiQuotes?: boolean;
 }
 
+/**
+ * A column or table row of the suggestion list as two cells beside its name, so the list reads as a table (Monaco's
+ * `label.detail` and `label.description`): a column's type and its key, nulls and source (`bigint` | `PK · identity`),
+ * an object's kind and its schema and size (`table` | `sales · 5 cols · ~12k rows`). Built where the text is made:
+ * a type may hold spaces (`double precision`), so the joined text is never split again.
+ */
+export interface RowCells {
+  /** Shown right after the name, in a column of its own: a column's type, an object's kind. Empty: none known. */
+  mid: string;
+  /** Shown at the row's right: flags and source, or schema and size. Empty: nothing more. */
+  end: string;
+}
+
 export interface Tier1Item {
   /** The item's identity: merged with tier 2, counted for usage and ranked by it (`sales.Orders`, `Orders` in dbo). */
   label: string;
@@ -248,6 +261,8 @@ export interface Tier1Item {
   loadDocumentation?: () => Promise<string>;
   kind: CompletionKind;
   detail?: string;
+  /** The list row's two text cells beside the name (RowCells); `detail` keeps the whole text. */
+  cells?: RowCells;
   /** Text inserted; defaults to label. Snippet syntax when isSnippet. */
   insertText?: string;
   isSnippet?: boolean;

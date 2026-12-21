@@ -80,6 +80,11 @@ export interface Settings {
    * Ctrl+Space first; Ctrl+Space in the list turns it off or on and changes this setting too (monacoInternals.ts).
    */
   suggestDetails: boolean;
+  /**
+   * Column and table rows of the suggestion list read as a table: the type or kind lined up after the name, coloured as
+   * the table hover (tokens.css "Suggestion rows as a table", data-suggest-table on the root).
+   */
+  suggestTable: boolean;
   autosave: boolean;
   /** Command id → shortcut ("Ctrl+Shift+Enter"). Overrides the defaults (§12 Keyboard model). */
   keybindings: Record<string, string>;
@@ -219,6 +224,7 @@ export const defaultSettings: Settings = {
   aliasMask: "",
   tier2: true,
   suggestDetails: true,
+  suggestTable: true,
   autosave: true,
   keybindings: {},
   reducedDecorations: false,

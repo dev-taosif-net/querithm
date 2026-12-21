@@ -74,6 +74,50 @@ for (const e of ENGINES) {
     });
   });
 
+  // Suggestion rows as a table: the same text in two cells, the type beside the name and the rest at the right.
+  describe(`${e.name}: a column's row as a table`, () => {
+    const cells = (marked: string, label: string) => run(marked).items.find((i) => i.label.toLowerCase() === label)?.cells;
+    const view = `v: ${N(`${e.schema === "APP" ? "app" : e.schema}.recent_orders`)}`;
+
+    it("puts the type in the first cell and the key, nulls, foreign key and source in the second", () => {
+      expect(cells("SELECT | FROM orders o", "o.id")).toEqual({ mid: "int", end: `PK · o: ${orders}` });
+      expect(cells("SELECT | FROM orders o", "o.status")).toEqual({ mid: "text", end: `null · o: ${orders}` });
+      expect(cells("SELECT | FROM orders o", "o.customer_id")).toEqual({ mid: "int", end: `not null · FK→${N("customers")} · o: ${orders}` });
+      expect(cells("SELECT | FROM recent_orders v", "v.id")).toEqual({ mid: "int", end: `${["pg", "cockroachDb"].includes(e.dialect) ? "PK" : "PK · null"} · ${view}` });
+      expect(cells("WITH recent AS (SELECT * FROM orders) SELECT | FROM recent", "status")).toEqual({ mid: "text", end: "CTE recent" });
+    });
+
+    it("a column whose type is not known has no cells: its row shows the source alone, as before", () => {
+      expect(cells("WITH recent AS (SELECT id, status FROM orders) SELECT | FROM recent r", "r.status")).toBeUndefined();
+    });
+
+    it("a table's row: its kind, then its schema and size", () => {
+      const at = "SELECT * FROM ord|";
+      const row = run(at).items.find((i) => i.label.toLowerCase().endsWith("orders") && i.kind === "table");
+      expect(row?.cells?.mid).toBe("table");
+      expect(row?.cells?.end).toMatch(/3 cols$/);
+    });
+
+    it("tier 2's text is split again into the type and the rest, as tier 1's", () => {
+      const merged = (marked: string, item: Partial<CompletionItem>) => {
+        const at = marked.indexOf("|"), text = marked.slice(0, at) + marked.slice(at + 1), result = run(marked);
+        const { rows } = mergeTiers({ text, offset: at, result, range: wordRange(text, at, e.dialect, result.context), schema, keywordText: (l) => l,
+          tier2: [{ label: "", kind: "column", isSnippet: false, ...item } as CompletionItem] });
+        const r = [...rows.values()].find((x) => x.label === item.label);
+        return r && { labelDetail: r.labelDetail, description: r.description, detail: r.detail };
+      };
+      const label = `o.${N("customer_id")}`;
+      // Tier 1 says more (its foreign key): its own cells stay.
+      expect(merged("SELECT | FROM orders o", { label, detail: `int NOT NULL · o: ${orders}` }))
+        .toEqual({ labelDetail: "int", description: `not null · FK→${N("customers")} · o: ${orders}`, detail: `int NOT NULL FK→${N("customers")} · o: ${orders}` });
+      // A type the script changed, nulls unknown (as a CTE's column): the type, then the source.
+      expect(merged("SELECT | FROM orders o", { label, detail: `bigint · o: ${orders}` })).toEqual({ labelDetail: "bigint", description: `o: ${orders}`, detail: `bigint · o: ${orders}` });
+      // A column only tier 2 knows, with its nulls and key: split.
+      expect(merged("SELECT | FROM orders o", { label: "o.extra", detail: `nvarchar(20) NOT NULL PK · o: ${orders}` }))
+        .toEqual({ labelDetail: "nvarchar(20)", description: `PK · o: ${orders}`, detail: `nvarchar(20) NOT NULL PK · o: ${orders}` });
+    });
+  });
+
   describe(`${e.name}: a subquery's own columns come first`, () => {
     const columns = (marked: string) => run(marked).items.filter((i) => i.kind === "column").map((i) => i.label.toLowerCase());
     const own = ["c.id", "c.email"], outer = ["o.id", "o.customer_id", "o.status"];

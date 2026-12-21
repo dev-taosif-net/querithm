@@ -208,6 +208,11 @@
   --q-edge-shadow: rgba(31, 35, 40, 0.15);
   --q-ident: #8a1f5c;
   --q-suggest-match: #1d3fa8;
+  /* The suggestion rows' type and kind colours one step darker than the Explorer's: on a hovered row of the lighter App
+     Themes (Floe, Vellum) the Explorer's fall to 3.9–4.3:1. */
+  --q-sug-type: #075985;
+  --q-sug-view: #6b21a8;
+  --q-sug-func: #065f46;
   --q-diff-insert: rgba(5, 150, 105, 0.038);
   --q-diff-remove: rgba(220, 38, 38, 0.027);
   --q-diff-insert-bar: #048149;
@@ -230,6 +235,14 @@
    block (more specific) sets its tuned values; Querithm Dark and Light keep these. Utilities read them as
    bg-err/(--q-err-row-alpha). Not part of the frozen dark/light blocks above. */
 html {
+  /* Colours of the suggestion rows drawn as a table (rules further down): the name, a column's type or an object's
+     kind, and the rest of the row, in the table hover's colours. 4.5:1 on --q-raised, the stripe (--q-panel-2) and
+     --q-hover in every App Theme (contrast.test.ts); a mode or theme where one falls short sets its own. */
+  --q-sug-name: var(--q-ident);
+  --q-sug-type: var(--q-obj-table);
+  --q-sug-view: var(--q-obj-view);
+  --q-sug-func: var(--q-obj-func);
+  --q-sug-meta: var(--q-muted);
   --q-toast-alpha: 15%;
   /* No --q-toast-border-alpha here: Querithm Dark and Light keep each edge's own fallback (toast 50 %, banner 40 %, as
      before App Themes); the new themes set it in their blocks. */
@@ -1374,6 +1387,13 @@ select {
 .dv-tab.dv-active-tab .q-tab .q-tab-dot {
   background: var(--q-fg);
 }
+/* Suggestion rows as a table under forced colours (the rules are with the hover's, below): no stripe, and Monaco's faded
+   type and description at full opacity (forced colours keep opacity). Before the tab strip's block, which stays last. */
+@media (forced-colors: active) {
+  :root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row[data-parity="odd"]:not(.focused):not(.selected):not(:hover) { background-color: Canvas; }
+  :root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon ~ .left > .signature-label,
+  :root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon ~ .right > .details-label { opacity: 1; }
+}
 /* Forced colours (Windows high contrast) drop fills and pseudo-element backgrounds, which left the shown tab with no
    mark at all: its bar and edges are drawn in system colours instead. */
 @media (forced-colors: active) {
@@ -1904,6 +1924,77 @@ select {
 }
 .monaco-editor :is(.monaco-hover .markdown-hover, .suggest-details .docs) td:last-child { color: var(--q-fg); font-size: 11px; }
 .monaco-editor :is(.monaco-hover .markdown-hover, .suggest-details .docs) td:last-child em { color: var(--q-muted); }
+
+/* Suggestion rows as a table (setting "Show suggestions as a table": data-suggest-table on the root, App.tsx). A
+   column's row and an object's row show the type or the kind in a column of its own after the name (label.detail,
+   .signature-label: providers.ts toMonaco), the rest at the right (.details-label), in the table hover's colours; every
+   row gets a stripe on every second row. Monaco gives a row no class of its own, so a column or object row is told by
+   its kind icon (.suggest-icon.codicon-symbol-*: column, table, view, synonym, table function, temp table), a sibling
+   of .left and .right; no :has (rows re-render on each key). The typed letters keep Monaco's mark (bold,
+   --q-suggest-match): its own rule colours them over the name's colour. The focused row keeps every part in --q-fg
+   (Monaco's selected foreground): the coloured tokens fall below 4.5:1 on --q-active. Rows that are not columns or
+   objects (keywords, functions, snippets, notices) keep Monaco's look. Forced colours: the block before the tab strip's. */
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row[data-parity="odd"]:not(.focused):not(.selected):not(:hover) {
+  background-color: var(--q-panel-2);
+}
+/* Three columns: the name and the type each as wide as this list's longest (--q-sug-name-w, --q-sug-type-w: providers.ts
+   setTableColumns, set on the editor's overflow host once per answer), so every row's type and the rest start at the
+   same place; the rest takes what is left and is what gets cut. A list too narrow for name and type cuts the names
+   ("…"), never the type. Without the widths (an editor that is not a tab's, an answer with no cells): each name its own
+   width. Column, table, view, synonym, table function, temp table and CTE rows, by their icon. */
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .left {
+  flex: 0 0 auto;
+  max-width: 75%;
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .right {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .left > .monaco-icon-label {
+  /* Fixed at the column's width, and the one part that gives way when the list is too narrow for name and type: every
+     row's name shrinks alike (same width, same cap), so the types still line up and stay whole. */
+  flex: 0 1 auto;
+  width: var(--q-sug-name-w, auto);
+  min-width: 0;
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .left > .signature-label {
+  flex: none;
+  /* The width is the text's: Tailwind's border-box would take the gap out of it and cut the longest type. */
+  box-sizing: content-box;
+  width: var(--q-sug-type-w, auto);
+  max-width: 22ch;
+  padding-left: 1.5ch;
+  opacity: 1;
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .right > .details-label {
+  opacity: 1;
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .left > .monaco-icon-label {
+  color: var(--q-sug-name);
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-value) ~ .left > .signature-label {
+  color: var(--q-sug-type);
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-interface ~ .left > .signature-label {
+  color: var(--q-sug-view);
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-constructor ~ .left > .signature-label {
+  color: var(--q-sug-func);
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-enum-member ~ .left > .signature-label,
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .right > .details-label {
+  color: var(--q-sug-meta);
+}
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row.focused > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .left > .signature-label,
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row.focused > .contents > .main > .suggest-icon:is(.codicon-symbol-field, .codicon-symbol-struct, .codicon-symbol-interface, .codicon-symbol-enum-member, .codicon-symbol-constructor, .codicon-symbol-value, .codicon-symbol-class) ~ .right > .details-label {
+  color: var(--q-fg);
+}
+/* The kind icons in the Explorer's colours (non-text: 3:1, tested with the Explorer's rows). */
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-field { color: var(--q-sug-name); }
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon:is(.codicon-symbol-struct, .codicon-symbol-value) { color: var(--q-obj-table); }
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-interface { color: var(--q-obj-view); }
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-enum-member { color: var(--q-obj-synonym); }
+:root[data-suggest-table="on"] .monaco-editor .suggest-widget .monaco-list .monaco-list-row:not(.focused) > .contents > .main > .suggest-icon.codicon-symbol-constructor { color: var(--q-obj-func); }
 
 /* Go to column's landing band (src/results/columnFlash.ts): over the column the grid scrolled to, stronger over its
    header, two pulses in the accent color, then gone. Reduced motion or the app's "Reduce visual effects": no pulse, one

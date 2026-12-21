@@ -1,6 +1,6 @@
 // Tier-1 completion (§9 context table). Synchronous, from the cached SchemaIndex; never throws.
 import type { CompletionKind, Dialect, Engine, ObjectKind, SnapColumn, SnapObject } from "../../ipc/contract";
-import type { AddedTable, CompletionRequest, CompletionResult, CursorContext, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
+import type { AddedTable, CompletionRequest, CompletionResult, CursorContext, RowCells, RowInfo, SchemaIndex, TableInScope, Tier1Item } from "./types";
 import { isPunct, lastStartingBefore, neverAlias, scan } from "./scanner";
 import { betweenRows, joinReach, joinRows, joinWords, onAnswer, onPlace, onReach, wantedNames, writtenPairs, type OnSource } from "./joins";
 import { joinGraph } from "./joinGraph";
@@ -62,6 +62,8 @@ interface Cand {
   schemaObject?: boolean;
   kind: CompletionKind;
   detail?: string;
+  /** Tier1Item.cells. */
+  cells?: RowCells;
   insertText?: string;
   isSnippet?: boolean;
   /**
@@ -393,21 +395,52 @@ export function monacoFilterText(typed: string, item: Pick<Tier1Item, "label" | 
  * `dbo · function → int`. `withSchema` false where the list holds one schema only (the user typed `sales.`).
  */
 export function objectDescription(o: SnapObject, rowCounts?: Map<number, RowInfo>, withSchema = true): string {
+  return describe(o, o.returnType ? "" : sizeText(o, rowCounts), withSchema);
+}
+
+/** objectDescription with the size worked out already. */
+function describe(o: SnapObject, size: string, withSchema: boolean): string {
   const k = o.kind === "table" ? "" : o.kind === "tvf" ? "table function" : o.kind === "func" ? "function" : o.kind === "proc" ? "procedure" : o.kind;
   let s = withSchema ? o.schema : "";
   if (k) s = s ? `${s} · ${k}` : k;
   if (o.returnType) return `${s} → ${o.returnType}`;
-  const n = o.kind === "table" || o.kind === "view" || o.kind === "synonym" ? columnCount(o) : 0;
-  if (n) {
-    const cols = n === 1 ? "1 col" : `${n} cols`;
-    s = s ? `${s} · ${cols}` : cols;
-  }
-  const rc = o.kind === "table" ? rowCounts?.get(o.id) : undefined;
-  if (rc) {
-    const rows = rc.rows == null ? "rows n/a" : `${rc.estimated ? "~" : ""}${formatRows(rc.rows)} ${rc.rows === 1 ? "row" : "rows"}`;
-    s = s ? `${s} · ${rows}` : rows;
-  }
+  if (size) s = s ? `${s} · ${size}` : size;
   return s || "table";
+}
+
+/**
+ * An object's description and its list row cells (cellsOf) at once: its columns counted once (a large schema's
+ * columns are read on demand, joins.test.ts counts each read).
+ */
+export function objectRow(o: SnapObject, rowCounts?: Map<number, RowInfo>, withSchema = true): { detail: string; cells?: RowCells } {
+  const size = o.returnType ? "" : sizeText(o, rowCounts);
+  return { detail: describe(o, size, withSchema), cells: cellsOf(o, size, withSchema) };
+}
+
+/** An object's size for its description: `42 cols · ~12k rows` (rows of a table whose rows were counted), or empty. */
+function sizeText(o: SnapObject, rowCounts?: Map<number, RowInfo>): string {
+  const n = o.kind === "table" || o.kind === "view" || o.kind === "synonym" ? columnCount(o) : 0;
+  const cols = n ? (n === 1 ? "1 col" : `${n} cols`) : "";
+  const rc = o.kind === "table" ? rowCounts?.get(o.id) : undefined;
+  if (!rc) return cols;
+  const rows = rc.rows == null ? "rows n/a" : `${rc.estimated ? "~" : ""}${formatRows(rc.rows)} ${rc.rows === 1 ? "row" : "rows"}`;
+  return cols ? `${cols} · ${rows}` : rows;
+}
+
+/** The kind word of an object the list shows as a table row (RowCells.mid); functions and procedures keep one description. */
+const ROW_KIND: Partial<Record<ObjectKind, string>> = { table: "table", view: "view", synonym: "synonym", tvf: "table function" };
+
+/**
+ * A table, view, synonym or table function as the list's table row: its kind beside the name, its schema and size (or
+ * what it returns) at the right — objectDescription's text in two cells, with the word `table` the icon alone said
+ * before (a screen reader does not hear the icon). Undefined for any other kind. `size`: sizeText's.
+ */
+function cellsOf(o: SnapObject, size: string, withSchema: boolean): RowCells | undefined {
+  const mid = ROW_KIND[o.kind];
+  if (!mid) return undefined;
+  const schema = withSchema ? o.schema : "";
+  if (o.returnType) return { mid, end: schema ? `${schema} → ${o.returnType}` : `→ ${o.returnType}` };
+  return { mid, end: schema && size ? `${schema} · ${size}` : schema || size };
 }
 
 /** The snapshot object kind each object completion kind stands for. */
@@ -469,6 +502,29 @@ export function columnDetail(c: SnapColumn, references?: string, nullKnown = tru
   if (c.identity) d += " IDENTITY";
   if (c.computed) d += " COMPUTED";
   return d;
+}
+
+/**
+ * A column's flags in its list row (RowCells.end), in the hover's words: `PK`, `not null` or `null`, `FK→Orders`,
+ * `identity`, `computed`. A key says no `not null` (it holds none), which keeps the row short; `null` still shows (a
+ * SQLite key may take one). Nothing about nulls where they are not known (knowsNull).
+ */
+export function columnFlags(c: SnapColumn, references?: string, nullKnown = true): string {
+  // Strings joined as they come, no array: this runs for every column in scope on each key.
+  let s = c.pk ? "PK" : "";
+  if (nullKnown && (c.nullable || !c.pk)) s = withFlag(s, c.nullable ? "null" : "not null");
+  if (references) s = withFlag(s, `FK→${references}`);
+  if (c.identity) s = withFlag(s, "identity");
+  if (c.computed) s = withFlag(s, "computed");
+  return s;
+}
+
+/** `s`, then ` · ` and `flag` (just `flag` when `s` is empty). */
+const withFlag = (s: string, flag: string): string => (s ? `${s} · ${flag}` : flag);
+
+/** A column's row cells: its type, then its flags and where it comes from (either may be empty). */
+export function columnCells(type: string | undefined, flags: string, source = ""): RowCells {
+  return { mid: type?.trim() ?? "", end: source ? withFlag(flags, source) : flags };
 }
 
 /**
@@ -1094,7 +1150,7 @@ class Builder {
     // Every object candidate gets the same fields, set or undefined: one object shape for the engine.
     return {
       label, display: label !== o.name ? o.name : undefined, kind: this.objectKind(o), group, schemaObject: true,
-      obj: o, bare: unqualified, m, detail: undefined, insertText: undefined, isSnippet: undefined, aliasFor: undefined, usageKeys: undefined,
+      obj: o, bare: unqualified, m, detail: undefined, cells: undefined, insertText: undefined, isSnippet: undefined, aliasFor: undefined, usageKeys: undefined,
     };
   }
 
@@ -1153,7 +1209,9 @@ class Builder {
       c.isSnippet = true;
     }
     if (insertText !== c.label) c.insertText = insertText;
-    c.detail = this.objectDetail(o, !unqualified);
+    const row = objectRow(o, this.rowCounts, !unqualified);
+    c.detail = row.detail;
+    c.cells = row.cells;
     const cols = o.columns;
     // Phase 1 item 7: the description, an enum's values, a domain's base type and a table's indexes join the columns.
     const doc = () => [objectHeader(o), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(o.columns ?? [], 15)].join("\n\n");
@@ -1560,7 +1618,7 @@ class Builder {
       const first = compared ? wanted <= COMPARED.fits : wanted <= group;
       return { group: wanted === COMPARED.partner ? 0 : group >= OUTER ? group : first ? 1 : this.below(group, wanted), order: wanted * 10 + group };
     };
-    const typed = this.ctx.prefix !== "", outnamed = this.outnamed(t);
+    const typed = this.ctx.prefix !== "", outnamed = this.outnamed(t), nullKnown = knowsNull(obj, this.dialect), plain = t.isCte || t.isDerived;
     for (const c of cols) {
       const name = c.name;
       // One the word does not match makes no item: of a wide table's that is nearly all of them.
@@ -1571,7 +1629,9 @@ class Builder {
       const cand: Cand = {
         label, kind: "column", ...place(c, fk !== undefined), match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
-        detail: !c.col ? source : `${t.isCte || t.isDerived ? c.col.type : columnDetail(c.col, refName(fk), knowsNull(obj, this.dialect))} · ${source}`,
+        detail: !c.col ? source : `${plain ? c.col.type : columnDetail(c.col, refName(fk), nullKnown)} · ${source}`,
+        // The same text as the list row's cells: the type, then the flags (none for a CTE's or derived table's) and source.
+        ...(c.col ? { cells: columnCells(c.col.type, plain ? "" : columnFlags(c.col, refName(fk), nullKnown), source) } : {}),
         // Markdown, rendered untrusted: server names escaped (L10). A column's one-row table is built in finalize, and
         // only for the rows the list shows first (EAGER_DOCS); the rest when Monaco shows their details, like an object's.
         ...(c.col ? { doc: columnDoc(`${display}.${name}`, c.col, fk) } : { documentation: `**${mdText(`${display}.${name}`)}**` }),
@@ -2130,6 +2190,7 @@ class Builder {
     for (const [order, col] of (obj.columns ?? []).entries()) {
       if (col.computed || used.has(this.colKey(col.name))) continue;
       const c: Cand = { label: col.name, kind: "column", detail: col.type ? columnDetail(col) : "column", group: col.identity ? 3 : 1, ...(this.ctx.prefix ? {} : { order }) };
+      if (col.type) c.cells = columnCells(col.type, columnFlags(col));
       const ins = this.q(col.name);
       if (ins !== col.name) c.insertText = ins;
       this.cands.push(c);
@@ -2390,6 +2451,7 @@ class Builder {
     if (c.display !== undefined && c.display !== c.label) item.display = c.display;
     if (c.schemaObject) item.schemaObject = true;
     if (c.detail !== undefined) item.detail = c.detail;
+    if (c.cells) item.cells = c.cells;
     if (c.insertText !== undefined) item.insertText = c.insertText;
     if (c.isSnippet) item.isSnippet = true;
     if (c.action) item.action = c.action;

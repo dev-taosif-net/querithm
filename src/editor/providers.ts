@@ -13,7 +13,7 @@ import { escapeSnippetText } from "./completion/surround";
 import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
-  GUESSES_ROW, guessesOnTop, offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, triggerCharacters, wordEndAt, wordRange, type ListRow,
+  GUESSES_ROW, guessesOnTop, offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, tableColumns, triggerCharacters, wordEndAt, wordRange, type ListRow,
 } from "./completion/list";
 import { prefixHash, tailHash } from "./prefixHash";
 import { lastStartingBefore } from "./completion/scanner";
@@ -25,7 +25,7 @@ import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggest
 import { installSemanticTokens } from "./semanticTokens";
 import { installNameChecks } from "./nameChecks";
 import { monaco } from "./monaco";
-import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, tabIdOfModel } from "./editors";
+import { focusedEditor, modelOwner, onEditorCreated, onModelContent, onModelDisposed, overflowHostOf, tabIdOfModel } from "./editors";
 import { editorShowing } from "./editorShowing";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
@@ -465,9 +465,36 @@ function screenReaderOn(): boolean {
   }
 }
 
+/** The widths last set on each overflow host, so a list whose columns are as wide as the last one's writes nothing. */
+const columnWidths = new WeakMap<HTMLElement, string>();
+
+/**
+ * Suggestion rows as a table: the name and type columns as wide as this answer's longest (list.ts tableColumns), as CSS
+ * variables on the editor's overflow host, where its suggest list lives (tokens.css). Once per answer, never per row or
+ * key; written only when the widths change, and the style change stays in that host.
+ */
+export function setTableColumns(editor: monaco.editor.ICodeEditor | null | undefined, rows: Iterable<ListRow>): void {
+  const host = editor ? overflowHostOf(editor) : undefined;
+  if (!host) return;
+  const cols = tableColumns(rows);
+  const key = cols ? `${cols.name}|${cols.type}` : "";
+  if ((columnWidths.get(host) ?? "") === key) return;
+  columnWidths.set(host, key);
+  // An answer without cells takes the last one's widths away: they would cut its names (a CTE's untyped columns).
+  if (!cols) {
+    host.style.removeProperty("--q-sug-name-w");
+    host.style.removeProperty("--q-sug-type-w");
+    return;
+  }
+  host.style.setProperty("--q-sug-name-w", `${cols.name}ch`);
+  host.style.setProperty("--q-sug-type-w", `${cols.type}ch`);
+}
+
 function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.CompletionItemRanges, usageScope?: [string, string]): monaco.languages.CompletionItem {
   const out: monaco.languages.CompletionItem = {
-    label: { label: row.label, description: row.description },
+    // labelDetail: a column's type or an object's kind, lined up after the name (tokens.css "Suggestion rows as a table").
+    // With the setting off, the whole text at the right as before: Monaco would put the type against the name.
+    label: row.asTable && !useSettings.getState().suggestTable ? { label: row.label, description: row.detail } : { label: row.label, detail: row.labelDetail, description: row.description },
     kind: kindMap[row.kind] ?? monaco.languages.CompletionItemKind.Text,
     detail: row.detail,
     documentation: row.documentation ? untrusted(row.documentation) : undefined,
@@ -576,6 +603,7 @@ function provideCompletionIn(model: monaco.editor.ITextModel, position: monaco.P
   const { exact, stale } = fromTier2 ? lookupTier2(baseKey, typed.toLowerCase()) : { exact: undefined, stale: undefined };
   const ask = !exact && fromTier2;
   const { rows, listed } = mergeTiers({ text, offset, result, range: word, tier2: exact ?? stale, schema: itemSchema, rowCounts, keywordText });
+  setTableColumns(findEditor(model), rows.values());
   const merged = new Map<string, monaco.languages.CompletionItem>();
   // With several cursors Monaco writes one item's edits at each: the text before the first is not the others'.
   const oneCursor = (findEditor(model)?.getSelections()?.length ?? 1) < 2;
@@ -746,7 +774,10 @@ function dollarBodyCompletion(model: monaco.editor.ITextModel, ctx: DocContext, 
   const listed = !!t2?.some((i) => holdsInOrder(i.label, typed));
   if (!exact) scheduleTier2(model, ctx, text, offset, key, new Set(), start, listed);
   else noteListed(ctx, key, typed.toLowerCase(), listed);
-  return { suggestions: t2 ? t2.map((i) => toMonaco(listRow(i, 2, keywordText), range)) : [], incomplete: true };
+  // Its own column widths, as every answer: the last list's would cut these names and types (setTableColumns).
+  const rows = (t2 ?? []).map((i) => listRow(i, 2, keywordText));
+  setTableColumns(findEditor(model), rows);
+  return { suggestions: rows.map((r) => toMonaco(r, range)), incomplete: true };
 }
 
 /** The library's snippets for the tab's dialect (list.ts snippetRows). The library loads on first use. */
