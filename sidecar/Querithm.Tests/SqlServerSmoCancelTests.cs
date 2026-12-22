@@ -16,20 +16,41 @@ public class SqlServerSmoCancelTests
         var work = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var cts = new CancellationTokenSource();
         var sent = 0;
+        var sw = new System.Diagnostics.Stopwatch();
+        var firstAfter = TimeSpan.Zero;
         var call = SqlServerScripter.StoppedByAsync(work.Task, () =>
         {
+            if (sent == 0) firstAfter = sw.Elapsed;
             // The first finds no command (SMO is between two), the second meets one that just ended; the third stops it.
             if (++sent == 2) throw new InvalidOperationException("the command ended");
             if (sent == 3) work.SetException(new IOException("cancelled by the user"));
-        }, cts.Token);
+        }, TimeSpan.FromMilliseconds(200), cts.Token);
         await Task.Delay(50);
         Assert.Equal(0, sent);
         Assert.False(call.IsCompleted);
 
+        sw.Start();
         cts.Cancel();
 
         await Assert.ThrowsAsync<IOException>(() => call.WaitAsync(Wait));
         Assert.Equal(3, sent);
+        Assert.True(firstAfter.TotalMilliseconds >= 180, $"first cancel after {firstAfter.TotalMilliseconds} ms, before the 200 ms grace was over");
+    }
+
+    [Fact]
+    public async Task Work_that_ends_within_the_grace_is_not_cancelled()
+    {
+        // A read stopped half way leaves SMO's reader open on the connection, so SMO is left to finish when it can.
+        var work = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+        var sent = 0;
+        var call = SqlServerScripter.StoppedByAsync(work.Task, () => sent++, TimeSpan.FromMinutes(5), cts.Token);
+        cts.Cancel();
+        await Task.Delay(50);
+        Assert.False(call.IsCompleted); // the connection is still in use
+        work.SetResult("done");
+        Assert.Equal("done", await call.WaitAsync(Wait));
+        Assert.Equal(0, sent);
     }
 
     [Fact]
@@ -37,9 +58,9 @@ public class SqlServerSmoCancelTests
     {
         using var cts = new CancellationTokenSource();
         var sent = 0;
-        Assert.Equal("done", await SqlServerScripter.StoppedByAsync(Task.FromResult("done"), () => sent++, cts.Token).WaitAsync(Wait));
+        Assert.Equal("done", await SqlServerScripter.StoppedByAsync(Task.FromResult("done"), () => sent++, TimeSpan.Zero, cts.Token).WaitAsync(Wait));
         cts.Cancel();
-        Assert.Equal("done", await SqlServerScripter.StoppedByAsync(Task.FromResult("done"), () => sent++, cts.Token).WaitAsync(Wait));
+        Assert.Equal("done", await SqlServerScripter.StoppedByAsync(Task.FromResult("done"), () => sent++, TimeSpan.Zero, cts.Token).WaitAsync(Wait));
         Assert.Equal(0, sent);
     }
 }

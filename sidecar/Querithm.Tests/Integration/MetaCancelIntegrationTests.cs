@@ -66,16 +66,80 @@ public class MetaCancelIntegrationTests
             Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(5)), $"took {sw.Elapsed}");
 
             // The lock is still held (by a connection of the other tab's own profile): only the cancel can have ended the read.
-            var deadline = DateTime.UtcNow.AddSeconds(15);
+            var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(15));
             while ((pool.Total != pool.IdleCount || h.Services.Sessions.Registry.HasReconnected()) && DateTime.UtcNow < deadline) await Task.Delay(100);
             Assert.False(h.Services.Sessions.Registry.HasReconnected());
-            Assert.Equal(pool.Total, pool.IdleCount); // idle again, or dropped when SMO left a reader open: never still in use
+            Assert.Equal(pool.Total, pool.IdleCount); // idle again, or dropped: never still in use
             Assert.NotNull(h.Services.Sessions.Get(holder).Pinned);
 
             await h.RunAsync(holder, "ROLLBACK;");
             var after = await h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = table, Kind = ScriptKind.Create });
             Assert.Contains("CREATE TABLE [dbo].[q_cancel_held]", after.Sql);
             Assert.DoesNotContain("held] [int] NULL", after.Sql);
+        }
+
+        /// <summary>
+        /// The same on a tab whose transaction is open, so the script runs on the tab's own connection: the transaction and the
+        /// tab's next statements must survive the cancel. SMO stopped in the middle of a read left its reader open there, and
+        /// the tab's COMMIT was refused ("already an open DataReader").
+        /// </summary>
+        [IntegrationFact]
+        public async Task A_script_cancelled_behind_a_schema_lock_leaves_the_tabs_open_transaction_usable()
+        {
+            await using var h = new TestHost();
+            var (_, sid) = await h.OpenMssqlAsync("tempdb");
+            var (_, holder) = await h.OpenMssqlAsync("tempdb");
+            await h.RunAsync(sid, "DROP TABLE IF EXISTS dbo.q_cancel_tx; CREATE TABLE dbo.q_cancel_tx (id int PRIMARY KEY); DROP TABLE IF EXISTS dbo.q_cancel_mine; CREATE TABLE dbo.q_cancel_mine (id int);");
+            var session = h.Services.Sessions.Get(sid);
+            var table = new ObjectRef { Schema = "dbo", Name = "q_cancel_tx", Kind = ObjectKind.Table };
+            var delays = new[] { 5, 50, 200, 1_000 }; // from "just sent" to "waits on the lock"
+            foreach (var delay in delays)
+            {
+                await h.RunAsync(holder, "BEGIN TRAN; ALTER TABLE dbo.q_cancel_tx ADD held int NULL;");
+                await h.RunAsync(sid, $"BEGIN TRAN; INSERT dbo.q_cancel_mine VALUES ({delay});");
+                var script = h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = table, Kind = ScriptKind.Create, CancelId = $"tx{delay}" });
+                await Task.Delay(delay);
+                await h.Rpc.MetaCancel(new CallCancelParams { CancelId = $"tx{delay}" });
+                Assert.Equal("cancelled", (await Assert.ThrowsAsync<QuerithmException>(() => script)).Code);
+
+                Assert.Equal(TxState.Open, session.TxState);
+                Assert.Equal(ExecState.Done, (await h.RunAsync(sid, "COMMIT;")).Done.State);
+                Assert.Equal(TxState.None, session.TxState);
+                await h.RunAsync(holder, "ROLLBACK;");
+            }
+            var (_, rows, _) = await h.RunAsync(sid, "SELECT COUNT(*) AS n FROM dbo.q_cancel_mine;");
+            Assert.Equal(delays.Length, ((Apache.Arrow.Int32Array)rows[0].Column(0)).GetValue(0));
+        }
+
+        /// <summary>
+        /// The same with the table in another database than the connection, and a query timeout in the profile that ends before
+        /// the cancel: the wait for the table must look where SMO reads and outlast that timeout, or SMO starts behind the lock.
+        /// </summary>
+        [IntegrationFact]
+        public async Task A_script_of_another_databases_table_waits_past_the_query_timeout_and_keeps_the_transaction()
+        {
+            const string other = "q_cancel_other";
+            await using var h = new TestHost();
+            await h.EnsureDatabaseAsync(Engine.Mssql, other);
+            var (_, holder) = await h.OpenMssqlAsync(other);
+            await h.RunAsync(holder, "DROP TABLE IF EXISTS dbo.q_cancel_tx; CREATE TABLE dbo.q_cancel_tx (id int PRIMARY KEY);");
+            var (profile, _) = await h.OpenMssqlAsync("tempdb");
+            var saved = await h.Rpc.ProfileSave(profile with { Id = "", Name = "Fixture MSSQL, 1 s", CommandTimeoutS = 1 });
+            var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = saved.Id, Secret = TestHost.MssqlPassword, Database = "tempdb" })).SessionId;
+
+            await h.RunAsync(holder, "BEGIN TRAN; ALTER TABLE dbo.q_cancel_tx ADD held int NULL;");
+            await h.RunAsync(sid, "BEGIN TRAN; SELECT 1 AS x INTO #q_cancel_mine;");
+            var table = new ObjectRef { Database = other, Schema = "dbo", Name = "q_cancel_tx", Kind = ObjectKind.Table };
+            var script = h.Rpc.MetaScript(new ScriptParams { SessionId = sid, Object = table, Kind = ScriptKind.Create, CancelId = "other" });
+            await Task.Delay(2_500);
+            await h.Rpc.MetaCancel(new CallCancelParams { CancelId = "other" });
+            Assert.Equal("cancelled", (await Assert.ThrowsAsync<QuerithmException>(() => script)).Code);
+
+            var session = h.Services.Sessions.Get(sid);
+            Assert.Equal(TxState.Open, session.TxState);
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sid, "COMMIT;")).Done.State);
+            Assert.Equal(TxState.None, session.TxState);
+            await h.RunAsync(holder, "ROLLBACK;");
         }
     }
 

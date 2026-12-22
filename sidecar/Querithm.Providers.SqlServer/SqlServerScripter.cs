@@ -178,13 +178,15 @@ public sealed class SqlServerScripter : IObjectScripter
     /// <summary>SMO table scripting; the single swap point if SMO is dropped (§2).</summary>
     static async Task<string> ScriptTableWithSmo(DbConnection c, ObjectRef o, CancellationToken ct)
     {
-        ct.ThrowIfCancellationRequested();
+        // Another session's schema lock on the table is waited for here, where a cancel ends the wait and leaves the
+        // connection as it was: SMO, stopped in the middle of a read, leaves its reader open on the connection.
+        await WaitForTableAsync(c, o, ct).ConfigureAwait(false);
         try
         {
             Microsoft.SqlServer.Management.Common.ServerConnection? smo = null; // made on the worker: the first use loads SMO
             var script = await StoppedByAsync(
                 Task.Run(() => SmoScript(smo = new Microsoft.SqlServer.Management.Common.ServerConnection((SqlConnection)c), (SqlConnection)c, o)),
-                () => smo?.Cancel(), ct).ConfigureAwait(false);
+                () => smo?.Cancel(), SmoGrace, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested(); // never a script SMO finished around a read that was stopped
             return script;
         }
@@ -196,18 +198,43 @@ public sealed class SqlServerScripter : IObjectScripter
     }
 
     /// <summary>
-    /// SMO reads synchronously and takes no token, so a script waiting behind another session's schema lock went on after a
-    /// cancel, and closing the connection under it did not end it either: SqlClient's Close waits for the same answer. So a
-    /// cancel is sent to the command SMO runs, and again until SMO stops: it runs several, and may go on with the next one.
-    /// Returns only when <paramref name="work"/> ended — the connection is in use until then (SMO may leave a reader open, and
-    /// the pool then drops the connection on return). A server that stopped answering altogether still holds it
-    /// (docs/OPEN-ITEMS.md); the RPC answers in time either way.
+    /// Returns once the table's catalog rows can be read, in the database SMO reads them from (a tab's own connection may be in
+    /// another one). Waits as long as the token lets it, not the profile's query timeout: SMO would start behind the same lock.
+    /// A refusal is left to the reads that follow, but a deadlock (1205) or a lost connection ended the transaction and is told.
     /// </summary>
-    internal static async Task<T> StoppedByAsync<T>(Task<T> work, Action cancel, CancellationToken ct)
+    static async Task WaitForTableAsync(DbConnection c, ObjectRef o, CancellationToken ct)
+    {
+        await using var cmd = c.CreateCommand();
+        cmd.CommandTimeout = 0;
+        var database = Q(string.IsNullOrEmpty(o.Database) ? c.Database : o.Database);
+        cmd.CommandText = $"SELECT COUNT(*) FROM {database}.sys.columns WHERE object_id = OBJECT_ID(@name)";
+        cmd.Parameters.Add(new SqlParameter("@name", $"{database}.{Q(o.Schema)}.{Q(o.Name)}"));
+        try { await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false); }
+        catch (SqlException e) when (!ct.IsCancellationRequested && e.Number != 1205 && c.State == System.Data.ConnectionState.Open) { /* SMO, or the catalog script after it, decides */ }
+        ct.ThrowIfCancellationRequested();
+    }
+
+    /// <summary>
+    /// How long SMO may go on after a cancel before its command is cancelled. The table itself was not locked as it started, so
+    /// it mostly ends by itself (another table it reads, one a foreign key names, may still be locked); below
+    /// ObjectService.StopGrace, which closes the connection.
+    /// </summary>
+    static readonly TimeSpan SmoGrace = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// SMO reads synchronously and takes no token, and closing the connection under it does not end a read that waits:
+    /// SqlClient's Close waits for the same answer. So once <paramref name="grace"/> is over a cancel is sent to the command
+    /// SMO runs, and again until SMO stops: it runs several, and may go on with the next one. Returns only when
+    /// <paramref name="work"/> ended — the connection is in use until then. A read stopped this way leaves SMO's reader open:
+    /// the pool drops such a connection on return, a tab's own (an open transaction) refuses statements until the reader is
+    /// collected. That, and a server that stopped answering altogether: docs/OPEN-ITEMS.md. The RPC answers in time either way.
+    /// </summary>
+    internal static async Task<T> StoppedByAsync<T>(Task<T> work, Action cancel, TimeSpan grace, CancellationToken ct)
     {
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using (ct.Register(() => cancelled.TrySetResult()).ConfigureAwait(false))
             await Task.WhenAny(work, cancelled.Task).ConfigureAwait(false);
+        if (!work.IsCompleted) await Task.WhenAny(work, Task.Delay(grace)).ConfigureAwait(false);
         while (!work.IsCompleted)
         {
             try { cancel(); }
