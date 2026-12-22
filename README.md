@@ -19,8 +19,8 @@ Find project audit reports under [docs/AuditReport/](docs/AuditReport/).
 It runs fully offline: fonts, editor, grid and plan renderer are bundled; the only network traffic is to your
 databases (and Microsoft Entra ID when you choose that sign-in) and the update check, which you can turn off in Settings.
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by
-[SignPath Foundation](https://signpath.org). See the [code signing policy](docs/code-signing.md).
+The Windows installers are not signed yet. Signing through [SignPath Foundation](https://signpath.org) is planned; see the
+[code signing policy](docs/code-signing.md).
 
 ## What it does
 
