@@ -1,7 +1,7 @@
 // The database tools at the right end of row 2 (two-row top bar plan S5): ER diagram, Import, Compare ▾ (schema / data)
 // and Monitor, acting on the connection the strip shows (the active query tab's, else the last tab's, as the palette's
 // commands do: they are what the buttons run). Labelled from 1600 px, icons only from 1280 px, one `Tools ▾` below. The
-// one-row layout (Title bar › System, Linux, the browser) also holds row 1's search, History, Settings and Update, so
+// one-row layout (Title bar › System, Linux by default, the browser) also holds row 1's search, History, Settings and Update, so
 // there the steps come later: labels from 1920 px, icons from 1600 px, `Tools ▾` below and its icon alone below 1280 px.
 // A tool the target cannot use is greyed in place with the reason in its tooltip (toolRefusal.ts, shared with the Object
 // Explorer's menus); nothing hides. Its own subscriptions: a keystroke, a cursor move or a selection re-renders none of it.

@@ -4,6 +4,7 @@ vi.mock("../../ipc/client", () => ({ rpc: vi.fn(async () => undefined) }));
 
 import { defaultSettings, type Settings } from "../../store/settings";
 import { platformOf } from "../../app/platform";
+import { titleBarDescription } from "../../app/windowChrome";
 import { ENGINE_LIST, ENGINES } from "../../engines";
 import { defaultsOf, defOf, isModified, notRows, pages, searchElsewhere, searchPages, searchSettings, settingDefs } from "../registry";
 
@@ -39,7 +40,7 @@ describe("settings registry", () => {
   });
 
   // Two-row top bar plan S3/S4 (§3.2): Querithm (two rows) / System, two rows by default on Windows and macOS (System on
-  // Linux, which keeps its frame), applied at the next start.
+  // Linux, which keeps its frame by default but may choose either), applied at the next start.
   it("Title bar offers Querithm (two rows) and System, two rows by default except on Linux, and says why it does nothing in the browser", () => {
     const d = defOf("titleBar");
     expect(d.page).toBe("appearance");
@@ -47,6 +48,8 @@ describe("settings registry", () => {
     expect(defaultSettings.titleBar).toBe(platformOf() === "linux" ? "system" : "app");
     expect(d.description).toMatch(/next start/);
     expect(d.description).toMatch(/window buttons/);
+    // The platform's own description (the Linux note there: windowChrome.test.ts titleBarDescription).
+    expect(d.description).toBe(titleBarDescription());
     // The tests run outside the desktop app, as the browser dev mode does.
     expect(d.disabledWhy?.(s())).toMatch(/desktop app/);
     // Unavailable here, so no "Restart" note whatever the value.

@@ -329,7 +329,7 @@ S3 and S4".
 
 | Aspect | Option A |
 |---|---|
-| Window | `decorations:false` on Windows; macOS overlay traffic lights; Linux native |
+| Window | `decorations:false` on Windows; macOS overlay traffic lights; Linux native by default (`decorations:false` when chosen) |
 | Window buttons | Our own |
 | Search | Centred in the free space |
 | Editor | Gains 30 px |

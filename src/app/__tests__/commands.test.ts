@@ -43,7 +43,7 @@ const { regions } = vi.hoisted(() => ({ regions: { cycleFocus: vi.fn() } }));
 vi.mock("../focusRegions", () => regions);
 const { gotoColumn } = vi.hoisted(() => ({ gotoColumn: vi.fn() }));
 vi.mock("../../results/goToColumn", async (orig) => ({ ...(await orig<typeof import("../../results/goToColumn")>()), openGoToColumn: gotoColumn }));
-const { rowLimit } = vi.hoisted(() => ({ rowLimit: { openRowLimitMenu: vi.fn(() => true) } }));
+const { rowLimit } = vi.hoisted(() => ({ rowLimit: { openRowLimitMenu: vi.fn(() => true), ROW_LIMIT_NOT_SHOWING: "no row-limit button" } }));
 vi.mock("../rowLimit", () => rowLimit);
 
 type KeyInit = Partial<Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "isComposing">> & { target?: unknown };
@@ -100,8 +100,18 @@ describe("commands: Row limit…", () => {
     expect(c.title).toBe("Row limit…");
     expect(c.keys).toBeUndefined();
     for (const w of ["max rows", "unlimited", "rows fetched"]) expect(c.keywords).toContain(w);
+    useUi.setState({ toasts: [] });
     void c.run();
     expect(rowLimit.openRowLimitMenu).toHaveBeenCalledTimes(1);
+    expect(useUi.getState().toasts).toEqual([]);
+  });
+
+  // Review 2026-12-22: with no row-limit button mounted the command did nothing and said nothing.
+  it("says why when there is no row-limit button to open", () => {
+    useUi.setState({ toasts: [] });
+    rowLimit.openRowLimitMenu.mockReturnValueOnce(false);
+    void cmd("query.rowLimit").run();
+    expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["no row-limit button"]);
   });
 });
 

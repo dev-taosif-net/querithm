@@ -46,6 +46,9 @@ export function parseRowLimit(text: string): number | null {
 
 const openers = new Set<() => void>();
 
+/** Said when "Row limit…" finds no row-limit button to open. */
+export const ROW_LIMIT_NOT_SHOWING = "The row limit is set from its button on the toolbar, which is not showing now. Try again once the toolbar is back.";
+
 /** The top bar's row-limit button registers how to open its menu (one button; a set so a remount never loses it). */
 export function onRowLimitMenuRequest(open: () => void): () => void {
   openers.add(open);

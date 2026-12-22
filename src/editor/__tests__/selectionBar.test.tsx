@@ -21,7 +21,7 @@ vi.mock("../editors", () => ({
 }));
 vi.mock("../selectionScope", () => ({ readSelection: () => h.read }));
 
-import { BAR_ICONS, CLICK_GUARD_MS, installSelectionBar, placeBar, SHOW_DELAY_MS, type SelectionBarHost } from "../selectionBar";
+import { BAR_ICONS, CLICK_GUARD_MS, hideSelectionBars, installSelectionBar, placeBar, SHOW_DELAY_MS, type SelectionBarHost } from "../selectionBar";
 import { useSettings } from "../../store/settings";
 import { useTabs } from "../../store/tabs";
 
@@ -263,6 +263,28 @@ describe("the selection bar", () => {
     expect(esc.stopPropagation).toHaveBeenCalled();
     // No bar now: the next Esc is Monaco's (it clears the selection).
     expect(t.editor.keyDownCbs.size).toBe(0);
+  });
+
+  // Review 2026-12-22: F5 on a comments-only selection is the app's key (caught before the editor) and starts no run, so
+  // the bar stayed; the toast's "Press Esc, then F5" then took two Escs. The refusal hides it (actions.ts hasCodeToSend).
+  it("a refused run hides it and keeps the selection, so the toast's one Esc is Monaco's; a bar still to come is cancelled", () => {
+    const t = setup();
+    h.read = { kind: "commentsOnly", uncomments: true };
+    t.dragSelect();
+    expect(t.btn("run").getAttribute("aria-disabled")).toBe("true");
+    const sel = t.editor.selection;
+    hideSelectionBars();
+    expect(t.bar()).toBeUndefined();
+    expect(t.editor.selection).toBe(sel);
+    expect(t.editor.keyDownCbs.size).toBe(0);
+    t.mouseDown();
+    t.select(selection(2, 1, 3, 4));
+    t.mouseUp();
+    hideSelectionBars();
+    t.advance(1000);
+    expect(t.bar()).toBeUndefined();
+    t.editor.dispose();
+    expect(() => hideSelectionBars()).not.toThrow();
   });
 
   it("ignores clicks for 300 ms after it appears, then runs the action and hides", () => {

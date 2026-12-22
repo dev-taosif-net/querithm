@@ -30,7 +30,7 @@ import { pinShown, setResultLayout, toggleResultMaximized } from "../results/res
 import { stepUiScale } from "./uiScale";
 import { GOTO_COLUMN, GOTO_COLUMN_KEYS, openGoToColumn } from "../results/goToColumn";
 import { applyReadability, openFontSettings, stepFontSize } from "../settings/fontSettings";
-import { openRowLimitMenu } from "./rowLimit";
+import { openRowLimitMenu, ROW_LIMIT_NOT_SHOWING } from "./rowLimit";
 
 export interface Command {
   id: string;
@@ -69,7 +69,8 @@ export const commands: Command[] = [
   // The row limit is set only from the top bar's button (two-row top bar plan S1); this opens its menu.
   {
     id: "query.rowLimit", title: "Row limit…", category: "Query", keywords: ["max rows", "maximum rows", "unlimited", "rows fetched", "rows read", "fetch", "result size"],
-    run: () => void openRowLimitMenu(),
+    // The menu is the toolbar's: with no toolbar showing, say so rather than do nothing.
+    run: () => void (openRowLimitMenu() || toast("info", ROW_LIMIT_NOT_SHOWING)),
   },
   { id: "query.format", title: "Format document", keys: ["Ctrl+Shift+F"], category: "Editor", run: withTab(formatTab) },
   { id: "editor.toggleComment", title: "Toggle line comment", keys: ["Ctrl+/"], category: "Editor", run: withTab((id) => commentLines(id, "toggle")) },

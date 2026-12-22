@@ -7,7 +7,9 @@
 //   other end; never over the selection (with no room either side it does not show).
 // - It hides on Esc (the first Esc: the selection stays), typing or any other key the editor sees (app shortcuts are
 //   handled before it: F5 ends it through the run starting, Ctrl+/ through the edit), a selection change, a scroll, a
-//   resize, blur, a new mouse press, a model change, the tab's run starting, and the editor's disposal.
+//   resize, blur, a new mouse press, a model change, the tab's run starting, a run or plan that refused the selection
+//   (hideSelectionBars: F5 on lines that are only comments starts nothing, and the toast's "Press Esc" must reach
+//   Monaco, not this bar), and the editor's disposal.
 // - Clicks in its first 300 ms are ignored: the bar appears under a pointer that is still moving.
 // - Nothing listens per keystroke while it is hidden: only the editor's mouse events and dispose. The listeners that
 //   hide it exist only between a mouse-up and the hide (CLAUDE.md "Zero frame drops on hot paths").
@@ -139,6 +141,18 @@ function makeDom(doc: Document): BarDom {
 const defaultTimers = { set: (f: () => void, ms: number) => setTimeout(f, ms), clear: (id: unknown) => clearTimeout(id as ReturnType<typeof setTimeout>), now: () => Date.now() };
 
 type Disposable = { dispose(): void };
+
+/** Every bar's hide, while its editor lives. */
+const hiders = new Set<() => void>();
+
+/**
+ * Hides every bar (the selection stays). A run or plan that refused the selection calls it: F5 is the app's key, caught
+ * before the editor, so the bar never sees it, and without a run starting nothing else hides it; the toast then says
+ * "Press Esc", and that Esc must clear the selection, not only hide the bar.
+ */
+export function hideSelectionBars(): void {
+  for (const hide of [...hiders]) hide();
+}
 
 /** The bar of one editor. Returns its disposer. */
 function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone: () => void): Disposable {
@@ -307,8 +321,10 @@ function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone:
       timer = timers.set(show, SHOW_DELAY_MS);
     }),
   ];
+  hiders.add(hide);
   const dispose = () => {
     hide();
+    hiders.delete(hide);
     for (const d of always) d.dispose();
     always.length = 0;
     dom?.host.remove();

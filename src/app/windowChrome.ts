@@ -1,4 +1,4 @@
-// Which top-bar layout the window uses (two-row top bar plan S3/S4, §3 window decisions): `custom` (Windows) and `mac`
+// Which top-bar layout the window uses (two-row top bar plan S3/S4, §3 window decisions): `custom` (Windows, Linux) and `mac`
 // draw row 1, the title bar, in the webview above the top bar; `none` keeps one row, with row 1's items at the right end
 // of the top bar as before.
 //
@@ -24,13 +24,12 @@ declare global {
 }
 
 /**
- * The rule: not the desktop app (browser dev mode) → none; the window has the system's title bar → none (Linux always:
- * without it there is no shadow and resize edges are unreliable on Wayland); otherwise mac or custom.
+ * The rule: not the desktop app (browser dev mode) → none; the window has the system's title bar → none (Linux's
+ * default, plan §3.3); otherwise mac, or custom on Windows and Linux (the app's window buttons).
  */
 export function chromeFor(o: { tauri: boolean; titleBar: TitleBarStyle; platform: Platform }): WindowChrome {
   if (!o.tauri) return "none";
   if (o.titleBar === "system") return "none";
-  if (o.platform === "linux") return "none";
   return o.platform === "macos" ? "mac" : "custom";
 }
 
@@ -50,31 +49,40 @@ export function browserChrome(search: string): WindowChrome {
 }
 
 /** Why the Title bar setting changes nothing here (Settings greys it with this reason), or null. */
-export function titleBarUnavailable(tauri = isTauri, platform = platformOf()): string | null {
-  if (!tauri) return "Only in the desktop app: the browser keeps one row of tools.";
-  if (platform === "linux") return "On Linux Querithm keeps the system's title bar and one row of tools.";
-  return null;
+export function titleBarUnavailable(tauri = isTauri): string | null {
+  return tauri ? null : "Only in the desktop app: the browser keeps one row of tools.";
 }
 
-/** The shell's default with no file kept (chrome.rs `started`): the app's title bar, except on Linux. */
-const defaultTitleBar = (): TitleBarStyle => (platformOf() === "linux" ? "system" : "app");
+/** The Title bar setting's description; on Linux, where System is the default, what the app's title bar may lack. */
+export function titleBarDescription(platform: Platform = platformOf()): string {
+  const both =
+    "Querithm (two rows): Querithm draws the title bar. The search, History, Settings and the window buttons get a row of their own at the top, and the toolbar below keeps the query's tools. System: the system's title bar and one row of tools; pick it if moving, resizing or snapping the window misbehaves. Used from the next start.";
+  return platform === "linux"
+    ? `${both} On Linux, Querithm's title bar may have no window shadow, and on some Wayland desktops the window edges may not resize. System brings the system's title bar back after a restart.`
+    : both;
+}
+
+/**
+ * The frame this run started with: the shell's word, else (it always sends one) the app's title bar on every platform,
+ * Linux too, which can be frameless when the user chose it. Wrong that way, a window with the system's title bar shows
+ * row 1 too (cosmetic); the other way, a window without one would have no buttons.
+ */
+const startedTitleBar = (): TitleBarStyle => shellTitleBar() ?? "app";
 
 let started: WindowChrome | undefined;
 
 /** The layout of this run, fixed at start: the shell's frame in the desktop app, `?chrome=` in the browser. */
 export function windowChrome(): WindowChrome {
   if (started) return started;
-  // Desktop with no word from the shell (it always sends one): the platform's default frame. Wrong that way, a window
-  // with the system's title bar shows row 1 too (cosmetic); the other way, a window without one would have no buttons.
   started = isTauri
-    ? chromeFor({ tauri: true, titleBar: shellTitleBar() ?? defaultTitleBar(), platform: platformOf() })
+    ? chromeFor({ tauri: true, titleBar: startedTitleBar(), platform: platformOf() })
     : browserChrome(typeof location === "undefined" ? "" : location.search);
   return started;
 }
 
 /** The Title bar value this run started with (Settings says a different one shows from the next start). */
 export function titleBarAtStart(): TitleBarStyle | undefined {
-  return isTauri ? (shellTitleBar() ?? defaultTitleBar()) : undefined;
+  return isTauri ? startedTitleBar() : undefined;
 }
 
 /** The Title bar setting the shell builds the next start's window with (src-tauri/src/chrome.rs). */

@@ -656,7 +656,7 @@ function CommentButton({ tab }: { tab: TabState | undefined }) {
 }
 
 /**
- * `oneRow`: the one-row layout (the Title bar setting System, Linux, the browser): row 1's items (logo, Back / Forward,
+ * `oneRow`: the one-row layout (the Title bar setting System, Linux by default, the browser): row 1's items (logo, Back / Forward,
  * search, History, Settings, Update) sit in this bar as before. `row2`: the two-row layout's row 2, below the title bar
  * (TitleBar.tsx), which holds them instead (two-row top bar plan S3).
  */

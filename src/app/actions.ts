@@ -5,7 +5,7 @@ import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, Q
 import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
-import { ExecutionData, executionData } from "../results/model";
+import { ExecutionData, executionData, type RunSource } from "../results/model";
 import { useExecutions } from "../store/executions";
 import { useTabs, newTabId, sameDefinition, type BottomTab, type TabBinding, type TabState } from "../store/tabs";
 import { useToolTabs } from "../store/toolTabs";
@@ -26,6 +26,7 @@ import { setBaseline } from "../editor/quickDiff";
 import { statementBoundsAt, statementTitle, undeclaredParameters, unsetUserVariables } from "../editor/completion";
 import { monaco } from "../editor/monaco";
 import { runnableKind } from "../editor/runnable";
+import { hideSelectionBars } from "../editor/selectionBar";
 import { displayKeys, splitBinding } from "./shortcuts";
 import { dropStagings, pendingIn } from "../results/staging";
 import { engineGone } from "../store/engine";
@@ -642,6 +643,9 @@ function runKey(): string | undefined {
 function hasCodeToSend(sql: string, engine: Engine | null | undefined, what: RunText, verb: "run" | "plan" | "runStatement"): boolean {
   const kind = runnableKind(sql, dialectOf(engine));
   if (kind === "code") return true;
+  // F5 never reached the selection bar (the app takes it first) and no run starts to hide it: hidden here, so the
+  // toast's "Press Esc" clears the selection at once instead of only hiding the bar.
+  if (what === "selection") hideSelectionBars();
   if (kind === "commentsOnly") {
     const key = runKey();
     toast("info", {
@@ -709,11 +713,40 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
     const model = getModel(tabId);
     const run = await executeOnTab(tabId, sql, lineOffset, o.options, () => model && monaco.editor.setModelMarkers(model, "execution", []));
     if (!run) return;
-    startExecutionView(tabId, run.sessionId, run.executionId, sql, lineOffset, o.bottomTab ?? (run.options.actualPlan ? "plan" : "results"), run.notes);
+    // A run without a row limit is never cut, so there is nothing to fetch again. Where it went is the session's place
+    // when it was sent, not the tab's now (a USE in the run may already have moved the tab).
+    const source = (run.options.maxRows ?? 0) > 0 ? { sql, lineOffset, ...run.target } : undefined;
+    startExecutionView(tabId, run.sessionId, run.executionId, sql, lineOffset, o.bottomTab ?? (run.options.actualPlan ? "plan" : "results"), run.notes, source);
     return run.executionId;
   } finally {
     startingRuns.delete(tabId);
   }
+}
+
+/**
+ * The row-limit notice's "Fetch all rows": runs the cut-off run's own text again, once, with no row limit (the next F5
+ * reads with the limit again). Never the editor's text now, which may be another selection or an edited script. The
+ * one guarded path, as any run: Production and destructive confirmations are asked again. Only where that run started:
+ * a tab now on another connection or database is told which to go back to and runs nothing. That includes a tab the
+ * run's own USE moved: the statements before the USE would act on the new database.
+ */
+export async function fetchAllRows(tabId: string, executionId: string): Promise<string | undefined> {
+  const t = tab(tabId);
+  if (!t) return;
+  const src = executionData.get(executionId)?.source;
+  if (!src) {
+    toast("info", "Querithm no longer keeps this run's text (its results were cleared, or the row limit did not cut it). Set the row limit to No limit and run the query again.");
+    return;
+  }
+  if (t.profileId !== src.profileId) {
+    toast("info", "This tab is now on another connection than the run that was cut off, so Fetch all rows did not run it. Run the query again from the editor.");
+    return;
+  }
+  if (t.database !== src.database) {
+    toast("info", `This tab is now on another database than the run that was cut off${src.database ? ` (${src.database})` : ""}, so Fetch all rows did not run it there. Switch back to run it again.`);
+    return;
+  }
+  return runQuery(tabId, { sql: src.sql, lineOffset: src.lineOffset, options: { maxRows: 0 } });
 }
 
 /** Tabs whose run is between F5 and the execution the sidecar accepted. */
@@ -737,6 +770,8 @@ export interface Executed {
   options: ExecuteOptions;
   /** Lines the webview adds to the run's Messages (info): why MySQL did not prompt, a new in-memory database. */
   notes: string[];
+  /** Where it was sent: the tab's connection and database when its session was settled, before any USE in it ran. */
+  target: { profileId: string | undefined; database: string | undefined };
 }
 
 /**
@@ -877,7 +912,7 @@ async function sendRun(
   }
   const executionId = result?.executionId;
   if (!executionId) return;
-  return { sessionId, executionId, options, notes };
+  return { sessionId, executionId, options, notes, target };
 }
 
 /**
@@ -1155,9 +1190,12 @@ function lingerRecheck(executionId: string) {
   }, RECHECK_LINGER_MS);
 }
 
-function startExecutionView(tabId: string, sessionId: string, executionId: string, sql: string, lineOffset: number, bottomTab: BottomTab, notes: string[] = []) {
+function startExecutionView(tabId: string, sessionId: string, executionId: string, sql: string, lineOffset: number, bottomTab: BottomTab, notes: string[] = [], source?: RunSource) {
   const t = tab(tabId)!;
   trackExecution(tabId, sessionId, executionId, sql, lineOffset, () => {
+    // Before the notifications that arrived early: a query.done among them names the database of a run sent with none.
+    const data = executionData.get(executionId);
+    if (data && source) data.source = source;
     useTabs.getState().update(tabId, {
       ...keepRun(tabId, executionId, t), activeExecutionId: executionId, bottomOpen: true, busy: true, resultIndex: 0, ledgerError: undefined,
       bottomTab: bottomTab === "results" && t.bottomTab === "messages" ? "results" : bottomTab, errorLines: [],
@@ -1317,6 +1355,10 @@ export function installExecutionListeners() {
         const hasError = e.state === "failed" || !!e.error || (v?.messages.some((m) => m.severity === "error") ?? false);
         const data = executionData.get(e.executionId);
         const effectiveResultSets = data?.streamEnded ? data.resultSets.length : e.resultSetCount;
+        // A run sent with no database picked (the session took the server's default) learns its name here, so "Fetch all
+        // rows" can match the tab, which takes the same name below. Not the start database if the run itself switched
+        // (query.done names only the end one): OPEN-ITEMS.
+        if (data?.source && data.source.database === undefined && e.database) data.source.database = e.database;
         ex().patch(e.executionId, {
           state: e.state, elapsedMs: e.elapsedMs, serverElapsedMs: e.serverElapsedMs, serverCpuMs: e.serverCpuMs, affectedRows: e.affectedRows,
           truncated: e.truncated, error: e.error, statistics: e.statistics ?? [], statisticsOmitted: e.statisticsOmitted,

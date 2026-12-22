@@ -11,7 +11,7 @@ const rpc = vi.hoisted(() => vi.fn(async (..._a: unknown[]) => undefined as unkn
 vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => rpc(...a), shell: {}, onNotify: () => () => {} }));
 
 import { RowLimitChip } from "../RowLimitChip";
-import { openRowLimitMenu, parseRowLimit, ROW_LIMIT_MEMORY_WARNING, rowLimitFace, rowLimitLabel } from "../rowLimit";
+import { openRowLimitMenu, parseRowLimit, ROW_LIMIT_NOT_SHOWING, ROW_LIMIT_MEMORY_WARNING, rowLimitFace, rowLimitLabel } from "../rowLimit";
 import { defaultSettings, useSettings } from "../../store/settings";
 import { fakeSettingsDb } from "../../store/__tests__/fakeSettingsDb";
 
@@ -198,7 +198,8 @@ describe("RowLimitChip", () => {
     fireEvent.keyDown(chip(), { key: "ArrowDown" });
     expect(menu()).toBeInTheDocument();
     cleanup();
-    expect(openRowLimitMenu()).toBe(false); // no top bar: nothing to open
+    expect(openRowLimitMenu()).toBe(false); // no top bar: nothing to open (the command then says so)
+    expect(ROW_LIMIT_NOT_SHOWING).toMatch(/toolbar/);
   });
 
   it("the value is the app-wide setting: saved through the settings store and back after a restart", async () => {

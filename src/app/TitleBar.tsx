@@ -5,7 +5,7 @@
 // side of the search); a double-click there maximizes or restores. The window has no system title bar (S4, chrome.rs):
 // on Windows the window buttons close the row (WindowControls.tsx); on macOS the traffic lights sit over its left 78 px.
 //
-// Shown only with the two-row layout (windowChrome() custom or mac); with `none` (the Title bar setting System, Linux,
+// Shown only with the two-row layout (windowChrome() custom or mac); with `none` (the Title bar setting System, Linux by default,
 // the browser) its items sit at the right end of the one top bar instead.
 import { useRef } from "react";
 import { Logo } from "./Logo";

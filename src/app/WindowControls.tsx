@@ -1,6 +1,6 @@
 // The window buttons of the two-row title bar (plan S4, docs/AuditReport/2026-12-21-two-row-top-bar.md §4): Minimize,
 // Maximize / Restore down and Close, drawn by the app because the window has no system title bar (chrome.rs). Windows
-// only: macOS keeps its traffic lights over row 1, and the system's title bar has its own buttons.
+// and Linux: macOS keeps its traffic lights over row 1, and the system's title bar has its own buttons.
 //
 // - 46 × 32 px like the system's; Close turns #c42b1c with a white glyph on hover. The colours are the caption tokens in
 //   tokens.css's `html {}` block, so every App Theme has them (contrast.test.ts).

@@ -11,7 +11,7 @@ vi.mock("../../ipc/transport", () => ({
 vi.mock("../../ipc/client", () => ({ rpc: vi.fn(async () => undefined), shell: { chromeKeep: (s: string) => h.chromeKeep(s) } }));
 vi.mock("../../store/ui", () => ({ toast: (...a: unknown[]) => h.toast(...a) }));
 
-import { browserChrome, chromeFor, keepTitleBar, platformOf, resetWindowChrome, shellTitleBar, titleBarAtStart, titleBarUnavailable, windowChrome } from "../windowChrome";
+import { browserChrome, chromeFor, keepTitleBar, platformOf, resetWindowChrome, shellTitleBar, titleBarAtStart, titleBarDescription, titleBarUnavailable, windowChrome } from "../windowChrome";
 import { SHELL_KEEP_LIMIT_MS } from "../shellKeep";
 
 const win = globalThis as unknown as { window?: { __QUERITHM_TITLE_BAR__?: unknown } };
@@ -30,12 +30,13 @@ afterEach(() => {
 });
 
 describe("chromeFor", () => {
-  it("not the desktop app, the System frame and Linux give the one-row layout; otherwise custom, or mac on macOS", () => {
+  it("not the desktop app and the System frame give the one-row layout; otherwise custom (Linux too), or mac on macOS", () => {
     for (const platform of ["windows", "macos", "linux"] as const) {
       expect(chromeFor({ tauri: false, titleBar: "app", platform }), `browser ${platform}`).toBe("none");
       expect(chromeFor({ tauri: true, titleBar: "system", platform }), `system ${platform}`).toBe("none");
     }
-    expect(chromeFor({ tauri: true, titleBar: "app", platform: "linux" })).toBe("none");
+    // Linux keeps the native frame by default only (plan §3.3): a user who chose the app's title bar gets it.
+    expect(chromeFor({ tauri: true, titleBar: "app", platform: "linux" })).toBe("custom");
     expect(chromeFor({ tauri: true, titleBar: "app", platform: "windows" })).toBe("custom");
     expect(chromeFor({ tauri: true, titleBar: "app", platform: "macos" })).toBe("mac");
   });
@@ -78,7 +79,7 @@ describe("windowChrome", () => {
 
   it("follows the frame the shell built, not the setting, and keeps it for the run", () => {
     h.tauri = true;
-    const desktop = platformOf() === "linux" ? "none" : platformOf() === "macos" ? "mac" : "custom";
+    const desktop = platformOf() === "macos" ? "mac" : "custom";
     win.window!.__QUERITHM_TITLE_BAR__ = "app";
     expect(windowChrome()).toBe(desktop);
     expect(titleBarAtStart()).toBe("app");
@@ -89,11 +90,11 @@ describe("windowChrome", () => {
     expect(titleBarAtStart()).toBe("system");
   });
 
-  it("takes the platform's default frame when the shell named none (row 1 shown twice rather than no buttons)", () => {
+  it("draws row 1 when the shell named no frame (row 1 shown twice rather than no buttons), Linux too", () => {
     h.tauri = true;
-    const linux = platformOf() === "linux";
-    expect(windowChrome()).toBe(linux ? "none" : platformOf() === "macos" ? "mac" : "custom");
-    expect(titleBarAtStart()).toBe(linux ? "system" : "app");
+    expect(windowChrome()).toBe(platformOf() === "macos" ? "mac" : "custom");
+    // The value Settings compares with agrees with the layout.
+    expect(titleBarAtStart()).toBe("app");
   });
 });
 
@@ -135,10 +136,21 @@ describe("keepTitleBar (the setting → the shell)", () => {
 });
 
 describe("titleBarUnavailable", () => {
-  it("says why the setting changes nothing in the browser and on Linux", () => {
-    expect(titleBarUnavailable(false, "windows")).toMatch(/desktop app/);
-    expect(titleBarUnavailable(true, "linux")).toMatch(/Linux/);
-    expect(titleBarUnavailable(true, "windows")).toBeNull();
-    expect(titleBarUnavailable(true, "macos")).toBeNull();
+  it("says why the setting changes nothing in the browser; in the desktop app it is a choice on every platform", () => {
+    expect(titleBarUnavailable(false)).toMatch(/desktop app/);
+    expect(titleBarUnavailable(true)).toBeNull();
+  });
+});
+
+describe("titleBarDescription", () => {
+  it("on Linux says what the app's title bar may lack there and that System brings the frame back after a restart", () => {
+    const linux = titleBarDescription("linux");
+    expect(linux).toMatch(/On Linux, Querithm's title bar may have no window shadow/);
+    expect(linux).toMatch(/Wayland/);
+    expect(linux).toMatch(/System brings the system's title bar back after a restart/);
+    for (const p of ["windows", "macos"] as const) {
+      expect(titleBarDescription(p)).not.toMatch(/Linux|Wayland/);
+      expect(titleBarDescription(p)).toMatch(/next start/);
+    }
   });
 });

@@ -7,7 +7,7 @@ import { engineNames, ENGINES, ENGINES_BY_PLACE } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { FONT_WEIGHT_LABELS, FONT_WEIGHTS, GRID_DENSITIES, GRID_DENSITY_LABELS } from "../theme/fonts";
 import { FALLBACK_FONT_LABEL, fontKeyInUse, missingFontWarning, SMALL_TEXT_NOTE, SMALL_TEXT_PX } from "./fontSettings";
-import { titleBarAtStart, titleBarUnavailable } from "../app/windowChrome";
+import { titleBarAtStart, titleBarDescription, titleBarUnavailable } from "../app/windowChrome";
 
 export type PageId = "appearance" | "editor" | "formatting" | "execution" | "tabs" | "explorer" | "keyboard" | "about";
 
@@ -127,7 +127,7 @@ export const settingDefs: SettingDef[] = [
   {
     // Two-row top bar plan S3/S4 (§3.2): the window is built with it at the next start (windowChrome.ts, chrome.rs).
     id: "titleBar", keys: ["titleBar"], page: "appearance", group: "Window", label: "Title bar",
-    description: "Querithm (two rows): Querithm draws the title bar. The search, History, Settings and the window buttons get a row of their own at the top, and the toolbar below keeps the query's tools. System: the system's title bar and one row of tools; pick it if moving, resizing or snapping the window misbehaves. Used from the next start.",
+    description: titleBarDescription(),
     control: { kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] },
     keywords: ["title bar", "titlebar", "window", "frame", "decorations", "two rows", "toolbar", "native", "system", "layout", "minimize", "maximize", "snap", "window buttons"],
     disabledWhy: () => titleBarUnavailable(),

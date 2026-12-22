@@ -148,7 +148,7 @@ export interface Settings {
    * The Title bar setting (two-row top bar plan S3/S4, §3.2): "app" has no system title bar on Windows and macOS, and the
    * app draws row 1 (search, History, Settings, the window buttons) above the top bar; "system" keeps the system's title
    * bar and one row of tools. The shell builds the window with it at the next start (src/app/windowChrome.ts,
-   * src-tauri/src/chrome.rs). Linux always keeps the system's: its default is "system".
+   * src-tauri/src/chrome.rs). On Linux its default is "system" (the native frame, plan §3.3).
    */
   titleBar: TitleBarStyle;
   /**

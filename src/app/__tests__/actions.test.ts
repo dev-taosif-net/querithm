@@ -19,8 +19,11 @@ const h = vi.hoisted(() => {
     exec: { sql: "select 1", lineOffset: 1, isSelection: false },
     /** The quick-diff baselines set (setBaseline in editor/quickDiff): [tabId, text]. */
     baselines: [] as [string, string][],
+    /** The selection bar's hide (editor/selectionBar hideSelectionBars). */
+    hideBars: vi.fn(),
   };
 });
+vi.mock("../../editor/selectionBar", () => ({ hideSelectionBars: () => h.hideBars() }));
 vi.mock("../../editor/quickDiff", () => ({ setBaseline: (tabId: string, text: string) => void h.baselines.push([tabId, text]) }));
 
 vi.mock("../../ipc/client", async (orig) => {
@@ -3243,9 +3246,12 @@ describe("a text that is only comments runs nothing", () => {
     const id = onEngine(engine);
     for (const sql of [...common, ...commentsOn[engine]]) {
       useUi.setState({ toasts: [] });
+      h.hideBars.mockClear();
       h.exec = { sql, lineOffset: 3, isSelection: true };
       expect(await A.runQuery(id), `${engine}: ${JSON.stringify(sql)}`).toBeUndefined();
       expect(toasts(), `${engine}: ${JSON.stringify(sql)}`).toEqual([selectionToast]);
+      // The toast's "Press Esc" must clear the selection: the selection bar, which F5 never reached, is hidden first.
+      expect(h.hideBars, `${engine}: ${JSON.stringify(sql)}`).toHaveBeenCalledTimes(1);
     }
     expect(executed()).toHaveLength(0);
     expect(h.resolvePending).not.toHaveBeenCalled();
@@ -3266,7 +3272,9 @@ describe("a text that is only comments runs nothing", () => {
   it("the statement at the cursor and the whole script say which text was only comments", async () => {
     const id = onEngine("mssql");
     h.exec = { sql: "-- the whole script\n/* is notes */", lineOffset: 1, isSelection: false };
+    h.hideBars.mockClear();
     expect(await A.runQuery(id)).toBeUndefined();
+    expect(h.hideBars).not.toHaveBeenCalled(); // no selection: no bar to hide
     expect(toasts()).toEqual(["The script is only comments, so there is nothing to run."]);
     useUi.setState({ toasts: [] });
     h.editor = { getPosition: () => ({ lineNumber: 1, column: 1 }) };
@@ -3304,9 +3312,132 @@ describe("a text that is only comments runs nothing", () => {
   it.each(["estimated", "actual"] as const)("Explain (%s) on a comments-only selection plans nothing and says why", async (mode) => {
     const id = onEngine("pg");
     h.exec = { sql: "-- select 1\n-- select 2", lineOffset: 1, isSelection: true };
+    h.hideBars.mockClear();
     await A.showPlan(id, mode);
     expect(toasts()).toEqual(["The selection is only comments. Press Esc to plan the whole script."]);
+    expect(h.hideBars).toHaveBeenCalledTimes(1);
     expect(executed()).toHaveLength(0);
     expect(useUi.getState().dialogs).toEqual([]);
+  });
+});
+
+/**
+ * Review 2026-12-22: the row-limit notice's "Fetch all rows" ran whatever the editor held when it was clicked (another
+ * selection, an edited script), not the run the row limit cut. It runs that run's own text again, where it ran, through
+ * the same guards as any run.
+ */
+describe("Fetch all rows", () => {
+  let off: () => void;
+  const fire = (m: string, p: any) => (h.notify.get(m) ?? []).forEach((f) => f(p));
+  const executed = () => h.rpc.mock.calls.filter((c) => c[0] === "query.execute");
+  let next: any[] = [];
+  beforeEach(() => {
+    off = A.installExecutionListeners();
+    useSettings.setState({ maxRows: 500 } as any);
+    next = [];
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m !== "query.execute") return undefined;
+      const r = next.shift();
+      return typeof r === "function" ? r() : r;
+    });
+  });
+  afterEach(() => off());
+  /** A tab whose selection `select * from big` (lines 4 on) ran as e1, its first set cut by the row limit or not. */
+  async function cutRun(truncated = true, database?: string) {
+    const id = A.newQueryTab({ profileId: "ms1", database: "Sales", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    h.exec = { sql: "select * from big", lineOffset: 4, isSelection: true };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    // The per-set mark is what the notice reads: query.done's own flag says false when a later statement failed.
+    executionData.get("e1")!.get(0).finish(truncated);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: false, database });
+    executionData.get("e1")!.finishStream();
+    // The user moves on: another selection now.
+    h.exec = { sql: "delete from orders", lineOffset: 9, isSelection: true };
+    return id;
+  }
+
+  it("runs the cut-off run's own text and line offset once with no row limit, never the editor's text now", async () => {
+    const id = await cutRun();
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+    const [, sent] = executed()[1];
+    expect(sent.sql).toBe("select * from big");
+    expect(sent.options).toMatchObject({ maxRows: 0, lineOffset: 4 });
+    // This run only: the setting keeps its row limit.
+    expect(useSettings.getState().maxRows).toBe(500);
+    // A run with no row limit is never cut: nothing is kept for it.
+    expect(executionData.get("e2")?.source).toBeUndefined();
+  });
+
+  it("asks the Production and destructive confirmations as any run does", async () => {
+    const id = await cutRun();
+    next.push({ blocked: { reason: "prodFirstRun", profileName: "Sales", server: "prod", findings: [] } }, { executionId: "e2" });
+    const p = A.fetchAllRows(id, "e1");
+    await tick();
+    answer("guard", true);
+    expect(await p).toBe("e2");
+    expect(executed()[2][1]).toMatchObject({ sql: "select * from big", options: { maxRows: 0, confirmedProd: true } });
+  });
+
+  it("keeps where the run was sent, not where the tab is when the sidecar answers (a fast USE already moved it)", async () => {
+    const id = A.newQueryTab({ profileId: "ms1", database: "Sales", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    h.exec = { sql: "select * from big; use Archive", lineOffset: 1, isSelection: false };
+    // session.stateChanged is applied at once, before the execute call's answer reaches runQuery.
+    next.push(() => (useTabs.getState().update(id, { database: "Archive" }), { executionId: "e1" }));
+    expect(await A.runQuery(id)).toBe("e1");
+    expect(executionData.get("e1")?.source).toMatchObject({ profileId: "ms1", database: "Sales" });
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, database: "Archive" });
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/\(Sales\)/);
+    expect(executed()).toHaveLength(1);
+  });
+
+  it("a run sent with no database picked matches the database the server named for it", async () => {
+    const id = A.newQueryTab({ profileId: "ms1", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1", database: undefined });
+    h.exec = { sql: "select * from big", lineOffset: 1, isSelection: false };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    expect(executionData.get("e1")?.source?.database).toBeUndefined();
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, database: "master" });
+    expect(tabOf(id).database).toBe("master");
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+  });
+
+  it("a cut set keeps the text when a later statement failed (query.done then says not truncated)", async () => {
+    const id = await cutRun(true);
+    expect(executionData.get("e1")?.source?.sql).toBe("select * from big");
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+  });
+
+  it("a run the row limit did not cut keeps no text; asked anyway, it says so and runs nothing", async () => {
+    const id = await cutRun(false);
+    expect(executionData.get("e1")?.source).toBeUndefined();
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/no longer keeps this run's text/);
+    expect(executed()).toHaveLength(1);
+  });
+
+  it("runs only on the connection and database the run started on, even after the run's own USE moved the tab", async () => {
+    const id = await cutRun(true, "Archive");
+    // `select …; USE Archive`: run again on Archive, the select would read Archive's table, not the cut-off one.
+    expect(tabOf(id).database).toBe("Archive");
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/another database than the run that was cut off \(Sales\)/);
+    useTabs.getState().update(id, { database: "Sales", profileId: "pg1" });
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/another connection/);
+    expect(executed()).toHaveLength(1);
+    useTabs.getState().update(id, { profileId: "ms1" });
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+    expect(executed()[1][1].sql).toBe("select * from big");
   });
 });
