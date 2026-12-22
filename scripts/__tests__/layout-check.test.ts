@@ -81,6 +81,25 @@ describe("findLayoutIssues", () => {
     expect(kinds(snap({ controls: [control(0, rect(10, 10, 200, 32)), control(1, rect(196, 14, 28, 24), { adornment: true })] }))).toEqual(["overlap"]);
   });
 
+  it("a marked corner badge (data-layout-badge) holds its own text and stays on its control", () => {
+    const btn = (t: Record<string, unknown>) => snap({ controls: [control(0, rect(10, 10, 60, 24), { texts: [run(t)] })] });
+    const badge = rect(48, 4, 28, 16); // 6 px past the button's top and right edges
+    const text = rect(53, 6, 18, 12);
+    expect(kinds(btn({ rects: [text], badge }))).toEqual([]);
+    // Unmarked, the same text spills out of the button; marked, a text wider than its badge still does.
+    expect(kinds(btn({ rects: [text] }))).toEqual(["text-spill"]);
+    expect(kinds(btn({ rects: [rect(53, 6, 30, 12)], badge }))).toEqual(["text-spill"]);
+    // Over the next button's label it hides that label.
+    const next = (x: number, over = {}) => control(1, rect(72, 10, 60, 24), { texts: [run({ rects: [rect(x, 12, 40, 12)], vis: [rect(x, 12, 40, 12)], inControls: [1], ...over })] });
+    const pair = (x: number, over = {}) => snap({ controls: [control(0, rect(10, 10, 60, 24), { texts: [run({ rects: [text], badge })] }), next(x, over)] });
+    expect(kinds(pair(80))).toEqual([]);
+    expect(kinds(pair(73))).toEqual(["text-overlap"]);
+    // The cut-off part of a shortened label is not on screen, so nothing covers it.
+    expect(kinds(pair(73, { vis: [rect(90, 12, 20, 12)], ellipsis: true }))).toEqual([]);
+    // Mostly off the button it is no corner badge.
+    expect(kinds(btn({ rects: [rect(71, 6, 18, 12)], badge: rect(66, 4, 28, 16) }))).toEqual(["text-spill"]);
+  });
+
   it("flags text under a control, not text beside it or inside it", () => {
     const text = (r: Rect, over = {}) => run({ rects: [r], vis: [r], inControls: [], desc: "span.title", ...over });
     expect(kinds(snap({ controls: [control(0, rect(10, 10, 60, 24))], texts: [text(rect(40, 14, 80, 12))] }))).toEqual(["text-overlap"]);

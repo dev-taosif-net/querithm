@@ -347,6 +347,7 @@ function RunFace({ tabId, running, connecting, debugging, plan, target, tone, on
         // Over the corner, so the button never changes width; the name says it in words.
         <span
           aria-hidden
+          data-layout-badge
           data-q-run-count={sel.commentsOnly ? "comments" : sel.blank ? "blank" : "lines"}
           className={`pointer-events-none absolute -top-1.5 -right-1.5 z-10 h-4 min-w-4 px-1 rounded-full border bg-panel text-[10px] font-bold leading-[14px] tabular-nums whitespace-nowrap ${nothing ? "border-warn text-warn" : "border-line-strong text-fg"}`}
         >

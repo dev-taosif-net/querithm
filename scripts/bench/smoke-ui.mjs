@@ -77,6 +77,8 @@ async function cursorToColumn(page, grid, name) {
   await page.mouse.click(grid.x + 52, grid.y + 28 + 12);
   const gridFocused = () => page.waitForFunction(() => !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 }).then(() => true, () => false);
   if (!(await gridFocused())) return "the grid did not take focus after the click on its first row";
+  // Glide focuses the clicked cell again in the next frame; Ctrl+G a few ms after the click would lose the box to it.
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   await page.keyboard.down("Control"); await page.keyboard.press("g"); await page.keyboard.up("Control");
   // Typed before the box has focus, the letters would start a cell edit in the grid.
   const opened = await page.waitForFunction(() => !!document.activeElement?.matches("[data-q-goto-column-box] [role=combobox]"), { timeout: 3_000 }).then(() => true, () => false);
@@ -305,7 +307,7 @@ try {
     await page.evaluate(() => {
       const c = document.createElement("div");
       c.id = "layout-canary";
-      Object.assign(c.style, { position: "fixed", left: "16px", top: "120px", width: "320px", height: "180px", background: "#fff", color: "#000", font: "12px sans-serif", zIndex: "2147483000" });
+      Object.assign(c.style, { position: "fixed", left: "16px", top: "120px", width: "320px", height: "220px", background: "#fff", color: "#000", font: "12px sans-serif", zIndex: "2147483000" });
       const btn = "position:absolute;padding:2px 6px;background:#eee;color:#000;border:0";
       c.innerHTML = `
         <span style="position:absolute;left:8px;top:10px">canary text under a button</span>
@@ -320,6 +322,8 @@ try {
         <div style="position:absolute;left:8px;top:130px;width:60px;height:26px;overflow:hidden"><button style="width:140px;background:#eee;color:#000;border:0">canary clipped</button></div>
         <button style="${btn};left:180px;top:130px;width:30px;padding:0;white-space:nowrap">canary spilling label</button>
         <button style="${btn};left:240px;top:120px;width:60px;white-space:normal">canary wrapping label</button>
+        <button aria-label="canary badge that fits" style="${btn};left:20px;top:190px;width:50px;height:20px"><span data-layout-badge style="position:absolute;top:-6px;right:-6px;padding:0 5px;background:#fff;white-space:nowrap">2 --</span></button>
+        <button aria-label="canary badge too small" style="${btn};left:120px;top:190px;width:50px;height:20px"><span data-layout-badge style="position:absolute;top:-6px;right:-6px;width:12px;background:#fff;white-space:nowrap">2 --</span></button>
         <span style="position:absolute;left:8px;top:160px;color:#bbb">canary pale text</span>
         <div style="position:absolute;left:220px;top:150px;width:90px;height:20px;overflow:hidden"><div role="listbox" style="position:absolute;left:0;top:18px;width:90px;height:60px;background:#eee;color:#000">canary popup</div></div>`;
       document.body.append(c);
@@ -328,6 +332,10 @@ try {
     const kinds = new Set(found.map((i) => i.kind));
     for (const k of ["covered", "overlap", "text-overlap", "line-through", "clipped", "text-spill", "label-wrap", "contrast", "popup-clipped"]) if (!kinds.has(k)) errors.push(`layout audit missed its ${k} canary`);
     if (!found.some((i) => i.kind === "contrast" && i.control.includes("canary pale text"))) errors.push("layout audit missed its contrast canary outside a control");
+    // Each spill canary by name: the badge's would otherwise stand in for the plain label's.
+    if (!found.some((i) => i.kind === "text-spill" && i.control.includes("canary spilling label"))) errors.push("layout audit missed its spilling label canary");
+    if (!found.some((i) => i.kind === "text-spill" && i.control.includes("canary badge too small"))) errors.push("layout audit missed its badge canary");
+    if (found.some((i) => i.kind === "text-spill" && i.control.includes("canary badge that fits"))) errors.push("layout audit flagged a badge that holds its text");
     await page.evaluate(() => document.getElementById("layout-canary")?.remove());
   }
   // Welcome screen (no tab open): close the start tab, audit, then open a query tab from its primary button.

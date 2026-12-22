@@ -96,7 +96,10 @@ export function collectLayout() {
       const p = n.parentElement, s = cs(p);
       let ellipsis = false;
       for (let e = p; e && (own === undefined || e !== controls[own].parentElement); e = e.parentElement) if (cs(e).textOverflow === "ellipsis") { ellipsis = true; break; }
-      out.push({ rects, vis: rects.map((x) => clipOf(n, x).vis).filter((x) => area(x) > 0), layer: layerOf(p), inControls: around, ellipsis,
+      // `data-layout-badge`: a pill drawn over a control's corner by design (Run's scope count). Its text belongs in the
+      // pill, which has a border and a fill of its own, not in the control under it.
+      const badge = own === undefined ? null : p.closest("[data-layout-badge]");
+      out.push({ ...(badge && controls[own].contains(badge) ? { badge: r(badge.getBoundingClientRect()) } : {}), rects, vis: rects.map((x) => clipOf(n, x).vis).filter((x) => area(x) > 0), layer: layerOf(p), inControls: around, ellipsis,
         desc: `${desc(p)}`, text: n.textContent.trim().slice(0, 40), color: s.color, fontSize: Number.parseFloat(s.fontSize), fontWeight: Number(s.fontWeight) || 400, bgs: bgStack(p) });
     }
     return out;
@@ -289,8 +292,16 @@ export function findLayoutIssues(snap) {
     if (hit) add("covered", c, hit.desc);
     if (c.clippedBy && !c.clippedBy.scrollable && area(c.vis) < area(c.rect) * 0.98) add("clipped", c, c.clippedBy.desc, `${Math.round((100 * area(c.vis)) / area(c.rect))}% visible`);
     for (const t of c.texts) {
-      const out = t.rects.some((x) => x.l < c.rect.l - 1 || x.r > c.rect.r + 1 || x.t < c.rect.t - 1 || x.b > c.rect.b + 1);
-      if (out && !t.ellipsis) add("text-spill", c, null, `"${t.desc}" runs past the control edge`);
+      const edge = t.badge ?? c.rect;
+      const out = t.rects.some((x) => x.l < edge.l - 1 || x.r > edge.r + 1 || x.t < edge.t - 1 || x.b > edge.b + 1);
+      if (out && !t.ellipsis) add("text-spill", c, null, `"${t.desc}" runs past ${t.badge ? "its badge" : "the control edge"}`);
+      // A badge sits on its control's corner: with less than a third of it there, it has come off the control.
+      else if (t.badge && area(meet(t.badge, c.rect)) < area(t.badge) / 3) add("text-spill", c, null, `"${t.desc}" is off its control`);
+      // Nor may it lie over a neighbour's label (the part of it that shows).
+      if (t.badge) for (const o of shown) {
+        const under = o !== c && o.layer === c.layer ? o.texts.find((x) => !x.badge && x.vis.some((y) => w(meet(t.badge, y)) > 1 && h(meet(t.badge, y)) > 1)) : undefined;
+        if (under) add("text-overlap", c, o.desc, `the badge "${t.desc}" covers "${under.desc}"`);
+      }
       // A label broken onto a second line inside its control ("Dismiss (5 min)" squeezed by its row).
       const lines = t.rects.map((x) => x.t).sort((a, b) => a - b).filter((y, k, all) => k === 0 || y - all[k - 1] > 2).length;
       if (lines > 1 && !t.ellipsis) add("label-wrap", c, null, `"${t.desc}" wraps onto ${lines} lines`);
