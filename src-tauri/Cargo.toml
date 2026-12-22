@@ -1,6 +1,6 @@
 [package]
 name = "querithm"
-version = "0.1.9"
+version = "0.1.10"
 description = "Querithm — a cross-platform SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, SQLite and DuckDB"
 edition = "2021"
 rust-version = "1.89"
