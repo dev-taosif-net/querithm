@@ -116,3 +116,13 @@ sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, Postgr
 scripts/     build, contract generation, dev bridge, bench, notices
 docs/        Architecture spec, release notes, audits and plans/ (the open backlog)
 ```
+
+## Contributing
+
+Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and report security problems as
+[SECURITY.md](SECURITY.md) describes.
+
+## License
+
+Querithm is open source under the [GNU General Public License v3.0](LICENSE) (GPL-3.0-only). Third-party components keep
+their own licenses, listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

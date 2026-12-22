@@ -9,7 +9,7 @@ supported.
 
 Please **do not open a public issue** for security problems. Report them privately through GitHub's
 [private vulnerability reporting](../../security/advisories/new) on this repository (Security tab → "Report a
-vulnerability"). The repository is public only for limited periods, and reporting is open only while it is public.
+vulnerability").
 
 Include what you can: affected version or commit, platform, steps to reproduce, and the impact you expect. You
 should get an acknowledgement within a week; we will keep you updated while a fix is prepared and credit you in the
