@@ -24,13 +24,15 @@ The Windows installers are not signed yet. Signing through [SignPath Foundation]
 
 ## Screenshots
 
-![Querithm with a query in the editor, its results in the grid and the tables in the object explorer](docs/images/query.png)
+<p align="center"><img src="docs/images/demo.gif" width="640" alt="A query typed with autocomplete, its results in the grid, the same results as a chart, and an ER diagram"></p>
+
+<p align="center"><img src="docs/images/query.png" width="640" alt="Querithm with a query in the editor, its results in the grid and the tables in the object explorer"></p>
 
 | Autocomplete from your schema | Results as a chart |
 | --- | --- |
 | ![Autocomplete listing the columns of the orders table with their types and keys](docs/images/autocomplete.png) | ![A bar chart of revenue by month, drawn from a query result](docs/images/chart.png) |
 
-![An ER diagram of six tables with their keys and relations](docs/images/diagram.png)
+<p align="center"><img src="docs/images/diagram.png" width="640" alt="An ER diagram of six tables with their keys and relations"></p>
 
 The data in these pictures is made up.
 
