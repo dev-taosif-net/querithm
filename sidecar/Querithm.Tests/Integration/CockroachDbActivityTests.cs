@@ -217,14 +217,21 @@ public sealed class CockroachDbActivityTests
         {
             var (mon, session) = await MonitorAsync();
             await using var _ = mon;
+            // The other suites' statements are dropped first (the fixture's statistics, no test's data). CockroachDB keeps 7,500
+            // statements in memory until its next flush and discards every new one past that, so a run here may never be
+            // counted; and with 6,000-15,000 kept a read took 2.3-3.2 s idle and never ended within the monitor's 5 s under
+            // load, which failed this test (CI 2026-12-22). Each statement keeps the monitor's 5 s here; a refused one is tried again.
+            await ExecAsync(c, "SET allow_unsafe_internals = true; SELECT crdb_internal.reset_sql_stats(); RESET allow_unsafe_internals");
+            // The driver has no limit of its own on this connection.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(150));
             for (var i = 0; i < 5; i++) await ScalarAsync(c, $"SELECT count(*) FROM {s}.tq WHERE id > $1", (long)i);
             // Measured: a run reaches statement_statistics about half a second after it ends (CockroachDB ingests them in batches).
             async Task<(PaneResult<TopQueryRead> Read, List<TopQueryCounter> Mine)> MineAsync(long atLeast)
             {
-                var deadline = DateTime.UtcNow.AddSeconds(15);
+                var deadline = DateTime.UtcNow.AddSeconds(60);
                 while (true)
                 {
-                    var read = await session.TopQueriesAsync(mon, CancellationToken.None);
+                    var read = await session.TopQueriesAsync(mon, limit.Token);
                     if (read.Value == null)
                     {
                         // A pane without rows (an error or a degraded read) says why; the test reports it rather than failing on null.
@@ -232,7 +239,9 @@ public sealed class CockroachDbActivityTests
                         await Task.Delay(250);
                         continue;
                     }
-                    var texts = await session.TopQueryTextsAsync(mon, [.. read.Value.Entries.Select(e => e.TextKey).Distinct()], CancellationToken.None);
+                    IReadOnlyDictionary<string, TopQueryText> texts;
+                    try { texts = await session.TopQueryTextsAsync(mon, [.. read.Value.Entries.Select(e => e.TextKey).Distinct()], limit.Token); }
+                    catch (PostgresException e) when (e.SqlState == "57014" && DateTime.UtcNow <= deadline) { continue; } // the same 5 s
                     var mine = read.Value.Entries.Where(e => texts.GetValueOrDefault(e.TextKey)?.Text?.StartsWith($"SELECT count(*) FROM {s}.tq", StringComparison.Ordinal) == true).ToList();
                     if (mine.Sum(e => e.Execs) >= atLeast || DateTime.UtcNow > deadline) return (read, mine);
                     await Task.Delay(250);

@@ -171,7 +171,25 @@ public class MonitorHealthTests
                 await ExecAsync(admin, $"USE master; IF DB_ID(N'{name.Replace("'", "''")}') IS NULL CREATE DATABASE {Q(name)};");
             await ExecAsync(admin, $"ALTER DATABASE {Q(OddName)} SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL, INTERVAL_LENGTH_MINUTES = 1, DATA_FLUSH_INTERVAL_SECONDS = 60); ALTER DATABASE {Q(OddName)} SET QUERY_STORE CLEAR;");
             await ExecAsync(admin, "ALTER DATABASE MonitorQsOff SET QUERY_STORE = OFF; ALTER DATABASE MonitorQsReadOnly SET QUERY_STORE = ON (OPERATION_MODE = READ_ONLY);");
+            // A store just cleared may lose the next query (CI 2026-12-22, QS5: the queries after it had ids 1 to 5, it had none).
+            await UntilRecordedAsync(admin, Q(OddName), "marker_ready", "SELECT COUNT(*) AS marker_ready FROM sys.objects;");
             return Q(OddName);
+        }
+
+        /// <summary>Runs <paramref name="run"/> until the database's store has recorded it with its run (gives up after 60 s); leaves the connection in that database.</summary>
+        static async Task UntilRecordedAsync(SqlConnection admin, string db, string marker, string run)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(60);
+            await ExecAsync(admin, $"USE {db};");
+            while (true)
+            {
+                await ExecAsync(admin, run);
+                await ExecAsync(admin, "EXEC sp_query_store_flush_db;");
+                var seen = await ScalarAsync(admin, $"SELECT COUNT(*) FROM sys.query_store_query_text t JOIN sys.query_store_query q ON q.query_text_id = t.query_text_id JOIN sys.query_store_plan p ON p.query_id = q.query_id JOIN sys.query_store_runtime_stats s ON s.plan_id = p.plan_id WHERE t.query_sql_text LIKE 'SELECT COUNT(*) AS {marker} %'");
+                if (Convert.ToInt32(seen) > 0) return;
+                Assert.True(DateTime.UtcNow <= deadline, $"Query Store did not record {marker} within 60 s");
+                await Task.Delay(250);
+            }
         }
 
         [IntegrationFact]
@@ -289,14 +307,12 @@ public class MonitorHealthTests
         {
             var admin = (SqlConnection)await OpenForeignAsync("qs5-admin");
             var db = await QueryStoreDatabasesAsync(admin);
-            await ExecAsync(admin, $"USE {db};");
-            await ExecAsync(admin, "SELECT COUNT(*) AS marker_azure FROM sys.objects WHERE type = 'U';");
-            await ExecAsync(admin, "EXEC sp_query_store_flush_db;");
+            await UntilRecordedAsync(admin, db, "marker_azure", "SELECT COUNT(*) AS marker_azure FROM sys.objects WHERE type = 'U';");
             var store = new SqlServerQueryStore(new SqlServerProvider().Plans!, new SqlServerProvider().DataEdit!, azure: true, (_, _, _) => throw new InvalidOperationException("no cross-database names"));
             var list = await store.DatabasesAsync(admin, null, 50, 8_000, CancellationToken.None);
             Assert.Equal(OddName, Assert.Single(list.Databases).Name);
             var r = await store.ReadAsync(admin, new QueryStoreRequest(OddName, QueryStoreView.Top, "cpu", 60, null, 50), CancellationToken.None);
-            Assert.Contains(r.Rows, x => x.Text!.Contains("marker_azure"));
+            Assert.Contains(r.Rows, x => x.Text!.StartsWith("SELECT COUNT(*) AS marker_azure ", StringComparison.Ordinal)); // not the wait's own query, which names it too
             Assert.Contains("only the connected database", (await store.ReadAsync(admin, new QueryStoreRequest("MonitorIT", QueryStoreView.Top, "cpu", 60, null, 50), CancellationToken.None)).Store.Reason);
         }
     }

@@ -198,6 +198,11 @@ public sealed class SignInMatrixFileEnginesTests
         var path = r.NewDatabase();
         var (p, sid) = await r.OpenFileAsync(path, FileAccessMode.ReadWrite);
         Assert.Equal(1, await CountAsync(r, sid));
+        // The run says it is done just before it lets the session go. A revoke waits 500 ms for that, which a full suite on a
+        // busy machine can outlast (failed twice, 2026-12-22): it then refuses, as for a running query. Waited for here first.
+        var run = r.Services.Sessions.Get(sid).ExecLock;
+        Assert.True(await run.WaitAsync(TimeSpan.FromSeconds(60)), "the finished run still holds the session after 60 s");
+        run.Release();
         var revoked = await r.Rpc.GrantRevoke(new GrantRevokeParams { ProfileId = p.Id });
         Assert.Equal(1, revoked.ClosedSessions);
         Assert.Null(r.Services.Sessions.FileGrantFor(p.Id));

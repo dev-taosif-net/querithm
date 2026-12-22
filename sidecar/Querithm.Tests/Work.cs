@@ -24,4 +24,13 @@ static class Work
         work();
         return GC.GetAllocatedBytesForCurrentThread() - before;
     });
+
+    /// <summary>
+    /// The least <see cref="Bytes"/> of three calls, for work that can be asked again. A table the whole process shares is
+    /// copied by the call that fills it, whichever test that is: <c>DeferredDocs</c>' table (one entry per SQL Server
+    /// completion item whose documentation is built later) costs that one call 5 MiB once a large schema has grown it to
+    /// 131,072 entries, seven times what the call needs itself (CI 2026-12-22, LargeSchemaTests; measured: a copy about every
+    /// 16th ask at 8,192 entries). Work that every call does is in all three.
+    /// </summary>
+    public static long Least(Action work) => Math.Min(Bytes(work), Math.Min(Bytes(work), Bytes(work)));
 }

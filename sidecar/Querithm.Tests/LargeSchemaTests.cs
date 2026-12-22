@@ -189,9 +189,9 @@ public class LargeSchemaTests(ITestOutputHelper output)
             worst = Math.Max(worst, times[18]);
             output.WriteLine($"{engine}: {text}|: first {first.Elapsed.TotalMilliseconds:F0} ms, median {times[10]:F1} ms, p95 {times[18]:F1} ms");
             if (text.EndsWith("cuh")) continue; // the one word that looks at every name: its humps are in no sorted list
-            var large = Work.Bytes(() => Ask(service, engine, schema, text, "large-" + engine));
+            var large = Work.Least(() => Ask(service, engine, schema, text, "large-" + engine));
             Ask(service, engine, quarter, text, "quarter-" + engine);
-            var small = Work.Bytes(() => Ask(service, engine, quarter, text, "quarter-" + engine));
+            var small = Work.Least(() => Ask(service, engine, quarter, text, "quarter-" + engine));
             output.WriteLine($"{large:N0} bytes with 100,000 objects, {small:N0} with 25,000: {(double)large / small:F2}");
             Assert.True(large < 2 * small, $"{engine}: {text}|: {large:N0} bytes with 100,000 objects, {small:N0} with 25,000");
         }

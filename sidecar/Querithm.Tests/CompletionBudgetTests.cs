@@ -81,7 +81,7 @@ public class CompletionBudgetTests(Xunit.Abstractions.ITestOutputHelper output)
         long Cost(int levels)
         {
             Complete(engine, nested(levels), CancellationToken.None); // what the first call builds once
-            return Work.Bytes(() => items = Complete(engine, nested(levels), CancellationToken.None));
+            return Work.Least(() => items = Complete(engine, nested(levels), CancellationToken.None));
         }
         var (three, six) = (Cost(3), Cost(6));
         var labels = items.Where(i => i.Kind == CompletionKind.Column).Select(i => i.Label).ToList();
@@ -108,7 +108,7 @@ public class CompletionBudgetTests(Xunit.Abstractions.ITestOutputHelper output)
         long Cost(int levels)
         {
             Complete("tsql", Twice(levels), CancellationToken.None);
-            return Work.Bytes(() => Assert.Contains(Complete("tsql", Twice(levels), CancellationToken.None), i => i.Label.EndsWith("a9", StringComparison.OrdinalIgnoreCase)));
+            return Work.Least(() => Assert.Contains(Complete("tsql", Twice(levels), CancellationToken.None), i => i.Label.EndsWith("a9", StringComparison.OrdinalIgnoreCase)));
         }
         var (five, ten) = (Cost(5), Cost(10));
         Assert.True(ten < 4 * five, $"{five:N0} bytes for 5 CTEs, {ten:N0} for 10");
@@ -335,8 +335,8 @@ public class CompletionBudgetTimingTests(Xunit.Abstractions.ITestOutputHelper ou
             output.WriteLine($"{engine}: 8 CTEs x 30 columns, median {p50:F2} ms, p95 {p95:F2} ms, max {times[^1]:F2} ms");
             if (Work.Strict) Assert.True(p95 < TestTime.Budget(50), $"{engine}: p95 {p95:F1} ms (median {p50:F1} ms, max {times[^1]:F1} ms)");
             Complete(engine, CteChain(engine, 4, 30), CancellationToken.None);
-            var four = Work.Bytes(() => Complete(engine, CteChain(engine, 4, 30), CancellationToken.None));
-            var eight = Work.Bytes(() => Complete(engine, sql, CancellationToken.None));
+            var four = Work.Least(() => Complete(engine, CteChain(engine, 4, 30), CancellationToken.None));
+            var eight = Work.Least(() => Complete(engine, sql, CancellationToken.None));
             Assert.True(eight < 3 * four, $"{engine}: {four:N0} bytes for 4 CTEs, {eight:N0} for 8");
         }
     }

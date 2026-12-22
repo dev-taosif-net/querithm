@@ -512,7 +512,9 @@ public class MonitorScenarioTests
         public async Task X11_a_real_postgresql_deadlock_shows_in_the_deadlocks_counter()
         {
             await EnsureTable2Async();
-            var m = await StartAsync(MonitorPane.Metrics, MonitorPane.Sessions);
+            // This database only: the counters are summed over the databases shown, so another suite dropping one makes the sum
+            // fall, which reads as a counter reset, and the deadlock in that tick is never counted (failed in CI 2026-12-22).
+            var m = await Host.Rpc.MonitorStart(new MonitorStartParams { ProfileId = Profile.Id, IntervalMs = 1_000, Panes = [MonitorPane.Metrics, MonitorPane.Sessions], DatabaseFilter = "postgres" });
             await WaitSnapshot(m.MonitorId, x => x.Metrics?.Values.Any(v => v.Key == "deadlocks" && v.Value != null) == true);
             var a = await OpenForeignAsync("dl-a");
             var b = await OpenForeignAsync("dl-b");
