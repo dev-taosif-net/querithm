@@ -13,7 +13,7 @@ export function percent(downloaded: number, total: number | null) {
 }
 
 /**
- * `compact`: the one-row layout, whose bar also holds the query's tools: below 1280 px the button shows its dot and icon,
+ * `compact`: the one-row layout, whose bar also holds the query's tools: below 1280 px the button shows its icon only,
  * the word in its tooltip and name (plan S6, measured with Production, a transaction and an update).
  */
 export function UpdateButton({ compact = false }: { compact?: boolean }) {
