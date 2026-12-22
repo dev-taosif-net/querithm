@@ -1,4 +1,4 @@
-// The selection bar (slice S2 of docs/AuditReport/2026-12-21-two-row-top-bar.md, ARCHITECTURE §12): after a mouse
+// The selection bar (slice S2 of the two-row top bar, ARCHITECTURE §12): after a mouse
 // selection, a small bar beside it offers Comment and Run selection with their shortcuts, for the select → comment → run
 // loop users repeat all day. Plain DOM in a Monaco content widget, one per editor, no React.
 //

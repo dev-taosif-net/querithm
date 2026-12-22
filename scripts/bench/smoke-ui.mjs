@@ -1216,7 +1216,7 @@ try {
   await shot("01b-update-failed");
   await clickButton("Later");
   if (await page.evaluate(() => !document.querySelector('button[aria-label="Update to Querithm 9.9.9"]'))) errors.push("Update button vanished after a failed install");
-  // Many result sets (chips overflow S4, docs/AuditReport/2026-12-21-result-set-chips-overflow.md): with the run shown
+  // Many result sets (chips overflow S4, ARCHITECTURE §12): with the run shown
   // in Tabs, at 1440 × 900 and 1280 × 800: End on the chips selects the last set and shows its chip inside the strip; a
   // pick from "≡ N" selects set 1 and shows it; Export and the layout switch stay inside their row; a row shared by the
   // chips and the tools has every chip in view (else the chips take a row of their own); the error pin shows exactly
@@ -1760,7 +1760,7 @@ try {
   await sleep(600);
   await shot("03-results");
   await auditRowPopups("03-results");
-  // Export › Selected columns (docs/AuditReport/2026-12-21-export-selected-columns.md): Ctrl+click two headers of the
+  // Export › Selected columns (ARCHITECTURE §7): Ctrl+click two headers of the
   // shown grid (result set 2: name, object_id, type_desc), open Export: four "Selected 2 columns" entries sit below the
   // full ones and are not clipped. Saving is not driven here (the browser build's save path is a download). The grid
   // draws its headers on a canvas, so each header's place comes from Go to column's band (the column's left and the
@@ -2055,7 +2055,7 @@ try {
     await page.waitForFunction(() => !!document.querySelector("[data-q-selection-stats]"), { timeout: 5_000 })
       .catch(() => errors.push("header selection statistics did not appear"));
   }
-  // NULL on existing rows (docs/AuditReport/2026-12-21-grid-edit-null.md): typing NULL into a number cell and Delete on
+  // NULL on existing rows (2026-12-22): typing NULL into a number cell and Delete on
   // a date cell both stage SQL NULL, so Review SQL shows "= NULL" for each (before, typed NULL was the text 'NULL' and
   // Delete did nothing). dbo.Big's first rows have a value in both columns.
   {
@@ -3221,7 +3221,7 @@ try {
   };
 
   /**
-   * S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): select two lines, Ctrl+/ (the
+   * S0 of the two-row top bar plan (ARCHITECTURE §7): select two lines, Ctrl+/ (the
    * selection stays), F5. Nothing runs and a toast says why; with the selection gone the whole script, now only
    * comments, runs nothing either. "Nothing runs": the result's run picker keeps the run it showed before.
    */

@@ -1,4 +1,4 @@
-// Whether a text to run holds code, or nothing but comments (S0 of docs/AuditReport/2026-12-21-two-row-top-bar.md):
+// Whether a text to run holds code, or nothing but comments (S0 of the two-row top bar, ARCHITECTURE §7):
 // after Ctrl+/ the selection stays, and F5 used to send the now commented lines. Read from the tier-1 lexer's tokens with
 // each engine's rules (MySQL / TiDB `#` and `-- ` with whitespace, ClickHouse `#`, nesting or not), the scanner
 // smartComment reads comments with: never a regex over SQL (CLAUDE.md §2).

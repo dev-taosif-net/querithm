@@ -1,4 +1,4 @@
-// The window buttons of the two-row title bar (plan S4, docs/AuditReport/2026-12-21-two-row-top-bar.md §4): Minimize,
+// The window buttons of the two-row title bar (plan S4, ARCHITECTURE §16): Minimize,
 // Maximize / Restore down and Close, drawn by the app because the window has no system title bar (chrome.rs). Windows
 // and Linux: macOS keeps its traffic lights over row 1, and the system's title bar has its own buttons.
 //

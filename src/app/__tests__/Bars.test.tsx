@@ -666,7 +666,7 @@ describe("TopBar: transaction", () => {
   });
 });
 
-// Slice S1 of docs/AuditReport/2026-12-21-two-row-top-bar.md: row 2's order and the run-scope feedback, in today's bar.
+// Slice S1 of the two-row top bar (ARCHITECTURE §16): row 2's order and the run-scope feedback, in today's bar.
 describe("TopBar: row 2 order, Format and Comment, Run's scope count", () => {
   const names = (toolbar: string) => within(screen.getByRole("toolbar", { name: toolbar })).getAllByRole("button").map((b) => b.getAttribute("aria-label"));
   const scopeOf = (lines: number, commentsOnly = false, blank = false, uncomments = commentsOnly) => act(() => useSelectionScope.setState({ byTab: { t1: { lines, commentsOnly, blank, uncomments } } }));

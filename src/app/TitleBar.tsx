@@ -1,4 +1,4 @@
-// Row 1 of the two-row top bar (plan S3, docs/AuditReport/2026-12-21-two-row-top-bar.md §2): 32 px in --q-panel-2, drawn
+// Row 1 of the two-row top bar (plan S3, ARCHITECTURE §12, §16): 32 px in --q-panel-2, drawn
 // by the app. The logo on the left; Back / Forward at the right end of the left column, just left of the search; the
 // search centred on the window (a `1fr auto 1fr` grid); History, Settings and Update on the right. Its empty space is the
 // window's drag area (Tauri's data-tauri-drag-region on the bar and its spacers, never on a button; at least 30 px each

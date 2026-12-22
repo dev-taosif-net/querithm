@@ -1,4 +1,4 @@
-// The row-limit button beside Run (slice S1 of docs/AuditReport/2026-12-21-two-row-top-bar.md): an icon and a number,
+// The row-limit button beside Run (slice S1 of the two-row top bar, ARCHITECTURE §16): an icon and a number,
 // no words, always in quiet colours (owner 2026-12-21: the same look at the default, at a changed value and at No limit).
 // Its menu sets the app-wide `settings.maxRows`; Custom… opens a small field, No limit says what it costs. The words are
 // in the tooltip and the accessible name.

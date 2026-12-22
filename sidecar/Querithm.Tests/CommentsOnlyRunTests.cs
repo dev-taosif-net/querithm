@@ -11,7 +11,7 @@ using Querithm.Intelligence.TSql;
 namespace Querithm.Tests;
 
 /// <summary>
-/// S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): the webview sends nothing for a text
+/// S0 of the two-row top bar plan (ARCHITECTURE §7): the webview sends nothing for a text
 /// that is only comments. The sidecar is the backstop for any other caller: a comments-only text classifies as no
 /// statement on every engine (so no guard finding and nothing sent to the server), and a run of it ends cleanly
 /// (FileEngines/CommentsOnlyFileEngineTests.cs).

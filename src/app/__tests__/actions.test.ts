@@ -3203,7 +3203,7 @@ describe("busy feedback (ARCHITECTURE §16)", () => {
 });
 
 /**
- * S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): after Ctrl+/ the selection stays, so
+ * S0 of the two-row top bar plan (ARCHITECTURE §7): after Ctrl+/ the selection stays, so
  * F5 used to send text that is nothing but comments. The run path reads the engine's own lexer tokens (never a regex).
  */
 describe("a text that is only comments runs nothing", () => {

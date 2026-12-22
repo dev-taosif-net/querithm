@@ -1,4 +1,4 @@
-// What F5 would run, as the top bar shows it before the press (slice S1 of docs/AuditReport/2026-12-21-two-row-top-bar.md):
+// What F5 would run, as the top bar shows it before the press (slice S1 of the two-row top bar, ARCHITECTURE §16):
 // the number of selected lines on Run's corner, and whether the selection holds nothing that runs (`2 --`, warn colour;
 // the Comment button then says it uncomments). One listener per query editor, at most once a frame, writes the tab's
 // value to a small store only when it changes, so a keystroke or a cursor move re-renders nothing: only Run's face and

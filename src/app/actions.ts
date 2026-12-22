@@ -635,7 +635,7 @@ function runKey(): string | undefined {
 }
 
 /**
- * S0 (docs/AuditReport/2026-12-21-two-row-top-bar.md): a text that holds no code — after Ctrl+/ the selection stays, so
+ * S0 of the two-row top bar (ARCHITECTURE §7): a text that holds no code — after Ctrl+/ the selection stays, so
  * F5 used to send the commented lines — runs nothing, and a comments-only one says why. Never the whole script instead:
  * on Production that would run what the user did not choose. Read from the engine's lexer tokens (src/editor/runnable).
  * True when the text may be sent.
