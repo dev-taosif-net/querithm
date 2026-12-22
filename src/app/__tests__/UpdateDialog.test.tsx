@@ -77,6 +77,20 @@ describe("Update button", () => {
     expect(screen.getByRole("button")).toHaveTextContent("Restarting…");
   });
 
+  it("compact (the one-row bar): below 1280 px an icon instead of the word; the progress stays in the tooltip and the name in the label", () => {
+    setUpdate({ phase: "downloading", info, downloaded: 42, total: 100 });
+    render(<UpdateButton compact />);
+    const button = screen.getByRole("button", { name: "Update to Querithm 0.2.0" });
+    expect(button).toHaveAttribute("title", "Updating 42% (Querithm 0.2.0)");
+    expect(screen.getByText("Updating 42%")).toHaveClass("max-[1280px]:hidden");
+    expect(button.querySelector("svg")!.parentElement).toHaveClass("hidden", "max-[1280px]:flex");
+    cleanup();
+    render(<UpdateButton />);
+    // The title bar's button keeps its word at every width.
+    expect(screen.getByRole("button").querySelector("svg")).toBeNull();
+    expect(screen.getByText("Updating 42%").className).toBe("");
+  });
+
   it("stays visible after a failure and points to the details", () => {
     setUpdate({ phase: "failed", info, error: { kind: "network", message: "offline" } });
     render(<UpdateButton />);

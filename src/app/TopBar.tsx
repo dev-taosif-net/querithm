@@ -1,8 +1,9 @@
 // Top bar (§12). Left, in the order of the two-row top bar plan's row 2 (slice S1): New ▾ · Format and Comment ▾ (icon
 // only, never beside Run: a mis-click there would run the lines being switched off) · the launch strip (environment ·
 // connection › database joined to Run ▾) and the row limit · Plan ▾ and the transaction, last so that opening one
-// moves no button under the pointer; right, in the one-row layout only: search, history, settings, update (with the
-// two-row layout they are in row 1, TitleBar.tsx; plan S3). Each state is loud in one place and
+// moves no button under the pointer; right: the database tools (ER diagram, Import, Compare ▾, Monitor, DbTools.tsx;
+// plan S5), then, in the one-row layout only, search, history, settings, update (with the two-row layout they are in
+// row 1, TitleBar.tsx; plan S3). Each state is loud in one place and
 // that place is here: where a query will run, what Run will do (its scope count, actual plan, debugger), and how long a
 // transaction has been open. The status bar keeps the quiet detail. Below 1440 px labels drop, never functions; state
 // (environment, Run/Cancel, transaction) never collapses.
@@ -25,6 +26,7 @@ import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from "../editor/runScope";
 import { selectionScopeOf, useSelectionScope } from "../editor/selectionScopeStore";
 import { RowLimitChip } from "./RowLimitChip";
+import { DbTools } from "./DbTools";
 import { useSettings } from "../store/settings";
 import { actualPlanWithRun, assertNever, dialectOf, engineTraits, ENGINE_LIST, ENGINES, markEngine } from "../engines";
 import type { Engine } from "../ipc/contract";
@@ -122,7 +124,7 @@ function useStripBinding(tab: TabState | undefined): TabBinding | undefined {
 }
 
 /** Environment · engine · connection › database, joined to Run ▾: the eye crosses the target before it reaches Run. */
-function LaunchStrip({ tab }: { tab: TabState | undefined }) {
+function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boolean }) {
   useThemeKey(); // the badge and label colors are computed from the theme's colors
   const shown = useStripBinding(tab);
   const profile = useProfiles((s) => s.profiles.find((p) => p.id === shown?.profileId));
@@ -175,8 +177,9 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
 
   return (
     <div className={`flex items-stretch h-[28px] rounded-md border bg-bg ${!profile ? "border-dashed border-line-strong" : lost ? "border-err" : "border-line-strong"}`}>
-      {/* Widened by the width Run's F5 text gave up (owner 2026-12-21: 24 px at each breakpoint): 325 / 285 / 223 / 202 px. */}
-      <div className="w-[223px] min-[1280px]:w-[285px] min-[1440px]:w-[325px] max-[1100px]:w-[202px] flex items-center gap-1 pl-1 pr-1 min-w-0">
+      {/* Widened by the width Run's F5 text gave up (owner 2026-12-21: 24 px at each breakpoint): 325 / 285 / 223 / 202 px.
+          Below 1100 px the one-row layout keeps its old 178 px: its bar also holds row 1's items (plan S6, measured). */}
+      <div className={`w-[223px] min-[1280px]:w-[285px] min-[1440px]:w-[325px] ${oneRow ? "max-[1100px]:w-[178px]" : "max-[1100px]:w-[202px]"} flex items-center gap-1 pl-1 pr-1 min-w-0`}>
         {!profile ? (
           // Without a query tab the palette opens a new query on the connection picked.
           <button
@@ -463,12 +466,12 @@ function fmtClock(ms: number) {
 }
 
 /** Tx (begin a transaction) while none is open; while one is (or may be) open: its age and Commit / Roll back, which never collapse. */
-function TxSlot({ tab }: { tab: TabState | undefined }) {
+function TxSlot({ tab, oneRow }: { tab: TabState | undefined; oneRow: boolean }) {
   const running = useRunning(tab);
   const offline = useConnections((s) => !!tab?.profileId && (!!s.disconnected[tab.profileId] || s.servers[tab.profileId]?.status === "error"));
   // Begin, Commit or Roll back waiting on the server: its button shows a spinner and a second click does nothing.
   const pending = useTxPending(tab?.id);
-  if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} pending={pending} />;
+  if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} pending={pending} oneRow={oneRow} />;
   const off = !tab?.profileId || running || offline || !!pending;
   return (
     <button
@@ -494,7 +497,7 @@ function useTxPending(tabId: string | undefined) {
 const TX_BUTTON = "q-tb !h-[22px] !min-w-[22px] !px-1.5 max-[1100px]:!px-1 !gap-1 rounded border border-warn/45";
 
 /** Its own 1 Hz clock, so the rest of the bar never re-renders for it. */
-function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; pending?: string }) {
+function TxGroup({ tab, running, pending, oneRow }: { tab: TabState; running: boolean; pending?: string; oneRow: boolean }) {
   const open = tab.txState === "open";
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -506,9 +509,12 @@ function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; p
   const long = open && age >= LONG_TX_MS;
   const why = pending ?? (running ? "Wait for the running query" : undefined);
   const off = running || !!pending;
+  // Below 1100 px their icons only (the name stays); in the one-row layout below 1760 px, where the bar also holds row
+  // 1's items (plan S6, measured with Production, a transaction and an update).
+  const word = oneRow ? "max-[1760px]:hidden" : "max-[1100px]:hidden";
   return (
     // Commit and Roll back are two 22 px buttons 4 px apart (two-row top bar plan S1), so a press meant for one never
-    // lands on the other; below 1100 px they show their icons only (the name stays).
+    // lands on the other.
     <div role="group" aria-label={open ? "Open transaction" : "Transaction state unknown"} className={`flex items-center gap-1 h-[28px] pr-[3px] rounded-md border bg-warn/(--q-warn-row-alpha) ${long ? "border-warn" : "border-warn/45"}`}>
       <span
         className={`flex items-center gap-1.5 px-2 max-[1100px]:px-1.5 text-warn text-[11px] tracking-wide ${long ? "font-bold" : "font-semibold"}`}
@@ -520,11 +526,11 @@ function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; p
       </span>
       <button type="button" className={TX_BUTTON} aria-label="Commit" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.commit || undefined} title={why ?? "Commit"} onClick={guarded(off, () => void txAction(tab.id, "commit"))}>
         <BusyIconSwap busy={pending === TX_BUSY.commit} size={14}><Icon name="check" size={14} strokeWidth={2.25} className="text-ok" /></BusyIconSwap>
-        <span className="max-[1100px]:hidden">Commit</span>
+        <span className={word}>Commit</span>
       </button>
       <button type="button" className={TX_BUTTON} aria-label="Roll back" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.rollback || undefined} title={why ?? "Roll back"} onClick={guarded(off, () => void txAction(tab.id, "rollback"))}>
         <BusyIconSwap busy={pending === TX_BUSY.rollback} size={14}><Icon name="undo" size={14} strokeWidth={2.25} className="text-err" /></BusyIconSwap>
-        <span className="max-[1100px]:hidden">Roll back</span>
+        <span className={word}>Roll back</span>
       </button>
     </div>
   );
@@ -660,18 +666,22 @@ export function TopBar({ layout = "oneRow" }: { layout?: "oneRow" | "row2" }) {
   const app = useRef<HTMLDivElement>(null);
   const queryNav = useRovingToolbar(query);
   const appNav = useRovingToolbar(app);
+  const tools = useRef<HTMLDivElement>(null);
+  const toolsNav = useRovingToolbar(tools);
   const oneRow = layout === "oneRow";
   return (
-    // The left toolbar never shrinks; the search box gives up its width down to icon + key, and below 1024 px to its
-    // icon. Below 1100 px the gaps, the launch strip and the transaction group tighten so the bar fits the 960 px
-    // minimum window with a transaction open and the Update button showing.
+    // The left toolbar never shrinks; in the one-row layout the search box gives up its width down to icon + key, and
+    // below 1280 px to its icon. Below 1100 px the gaps, the launch strip and the transaction group tighten so the bar
+    // fits the 960 px minimum window with Production, a transaction open and the Update button showing (plan S6,
+    // measured in the smoke's widths step).
     <div data-focus-region="toolbar" data-top-bar={layout} className="q-topbar h-[40px] bg-panel border-b border-line flex items-center justify-between px-3 max-[1100px]:px-2 shrink-0 gap-3 max-[1100px]:gap-1.5">
       <div ref={query} role="toolbar" aria-label="Query" className="flex items-center gap-3 max-[1100px]:gap-1.5 shrink-0 whitespace-nowrap" {...queryNav}>
         {oneRow && (
           <>
-            <div className="flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight mr-1 max-[1100px]:mr-0">
+            {/* The logo is not a control: below 1280 px it gives its room to them; the name shows from 1760 px (plan S6). */}
+            <div className="flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight mr-1 max-[1280px]:hidden">
               <Logo className="w-[18px] h-[18px]" />
-              <span className="hidden xl:inline">Querithm</span>
+              <span className="hidden min-[1760px]:inline">Querithm</span>
             </div>
             <NavButtons />
           </>
@@ -683,24 +693,31 @@ export function TopBar({ layout = "oneRow" }: { layout?: "oneRow" | "row2" }) {
           <CommentButton tab={tab} />
         </div>
         <div className="flex items-center gap-1.5">
-          <LaunchStrip tab={tab} />
+          <LaunchStrip tab={tab} oneRow={oneRow} />
           <RowLimitChip />
         </div>
         {/* Plan ▾ and Tx sit 4 px apart, not the toolbar's 12 px: with the caret's slack and Tx's own padding the full gap
             read as an empty hole between two neighbours. The transaction is last: opening one moves nothing else. */}
         <div className="flex items-center gap-1">
           <PlanButton tab={tab} />
-          <TxSlot tab={tab} />
+          <TxSlot tab={tab} oneRow={oneRow} />
         </div>
       </div>
-      {oneRow && (
-        <div ref={app} role="toolbar" aria-label="App" className="flex items-center justify-end gap-1 min-w-0" {...appNav}>
-          <SearchButton place="bar" />
-          <HistoryButton />
-          <SettingsButton />
-          <UpdateButton />
+      {/* The right end: the database tools (plan S5), and in the one-row layout row 1's search, history, settings and
+          update after them. Only the search gives up width. */}
+      <div className="flex items-center justify-end gap-3 max-[1100px]:gap-1.5 min-w-0">
+        <div ref={tools} role="toolbar" aria-label="Database tools" className="flex items-center gap-1 shrink-0 whitespace-nowrap" {...toolsNav}>
+          <DbTools oneRow={oneRow} />
         </div>
-      )}
+        {oneRow && (
+          <div ref={app} role="toolbar" aria-label="App" className="flex items-center justify-end gap-1 min-w-0" {...appNav}>
+            <SearchButton place="bar" />
+            <HistoryButton />
+            <SettingsButton />
+            <UpdateButton compact={oneRow} />
+          </div>
+        )}
+      </div>
       <LiveStatus tab={tab} />
     </div>
   );

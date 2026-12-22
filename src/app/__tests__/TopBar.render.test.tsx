@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // CLAUDE.md "Zero frame drops on hot paths": a keystroke or a cursor move re-renders nothing in the top bar, and a
-// selection change re-renders only Run's face and Comment's face, never TopBar (two-row top bar plan S1). Driven
+// selection change re-renders only Run's face and Comment's face, never TopBar (two-row top bar plan S1), the launch
+// strip or the database tools (S5). Driven
 // through the real selection listener (selectionScope.ts) with a stand-in editor.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Profiler } from "react";
@@ -13,6 +14,7 @@ const h = vi.hoisted(() => ({
   tabOf: new Map<unknown, string>(),
   editors: new Map<string, unknown>(),
   topBarRenders: 0,
+  bindingReads: 0,
 }));
 vi.mock("../actions", () => ({ cancelQuery: vi.fn(), isRunStarting: () => false, newQueryTab: vi.fn(), showPlan: vi.fn(), txAction: vi.fn() }));
 vi.mock("../commands", () => ({ commands: [{ id: "query.run", keys: ["F5"], run: vi.fn() }], displayKeys: (k: string) => k, keysFor: (c: { keys?: string[] }) => c.keys ?? [] }));
@@ -43,6 +45,18 @@ vi.mock("../../store/tabs", async (orig) => {
   };
 });
 
+// The launch strip and the database tools (DbTools.tsx, plan S5) read the target through useLastBinding on each render.
+vi.mock("../lastBinding", async (orig) => {
+  const real = await orig<typeof import("../lastBinding")>();
+  return {
+    ...real,
+    useLastBinding: (tabInFront: boolean) => {
+      h.bindingReads++;
+      return real.useLastBinding(tabInFront);
+    },
+  };
+});
+
 import { TopBar } from "../TopBar";
 import { installSelectionScope } from "../../editor/selectionScope";
 import { useSelectionScope } from "../../editor/selectionScopeStore";
@@ -59,6 +73,7 @@ let uninstall: () => void;
 beforeEach(() => {
   h.created.length = 0;
   h.topBarRenders = 0;
+  h.bindingReads = 0;
   useSelectionScope.setState({ byTab: {} });
   useProfiles.setState({ profiles: [{ id: "ms1", name: "Sales", engine: "mssql", environment: "dev", auth: "windows" } as never], groups: [] });
   useConnections.setState({ disconnected: {}, servers: {} } as never);
@@ -109,6 +124,7 @@ describe("TopBar and the editor's cursor", () => {
     render(<Profiler id="topbar" onRender={commits}><TopBar /></Profiler>);
     commits.mockClear();
     const renders = h.topBarRenders;
+    const reads = h.bindingReads;
     // A selection growing over three lines, frame by frame: three values (1, 2, 3 lines).
     moveTo(1, 1, [2, 1]); // ends at line 2's start: 1 line
     flush();
@@ -128,5 +144,7 @@ describe("TopBar and the editor's cursor", () => {
     expect(screen.getByRole("button", { name: "Run selection: 2 lines, only comments: nothing runs" })).toBeInTheDocument();
     expect(commits).toHaveBeenCalledTimes(4);
     expect(h.topBarRenders).toBe(renders);
+    // Neither the strip nor the database tools re-rendered.
+    expect(h.bindingReads).toBe(reads);
   });
 });

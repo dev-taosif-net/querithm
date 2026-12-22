@@ -174,6 +174,8 @@ const paths = {
       <path d="M3.5 19h17" strokeWidth="3" />
     </>
   ),
+  /** Import data (top bar, two-row plan S5): an arrow going into a box, unlike Export's `download`. */
+  import: <path d="M3 12h11M10 8l4 4-4 4M14 4h6v16h-6" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof paths;

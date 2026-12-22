@@ -448,7 +448,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     linkedServersLabel: "External servers",
     triggerFunctions: false,
     procedures: true,
-    monitor: false,
+    monitor: true,
     serverOutput: false,
     locations: ["server"],
     hidden: false,

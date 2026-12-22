@@ -294,10 +294,13 @@ describe("TopBar: launch strip", () => {
     expect(dbBtn).toHaveAttribute("title", `Change database: ${longDb} (Ctrl+U)`);
   });
 
-  it("the strip has the width Run's F5 text gave up: 325 / 285 / 223 / 202 px", () => {
+  it("the strip has the width Run's F5 text gave up: 325 / 285 / 223 / 202 px; the one-row layout keeps 178 px below 1100", () => {
+    render(<TopBar layout="row2" />);
+    const names = () => screen.getByTestId("strip-server").closest("button")!.parentElement!.className.split(" ");
+    for (const w of ["w-[223px]", "min-[1280px]:w-[285px]", "min-[1440px]:w-[325px]", "max-[1100px]:w-[202px]"]) expect(names()).toContain(w);
+    cleanup();
     render(<TopBar />);
-    const names = screen.getByTestId("strip-server").closest("button")!.parentElement!;
-    for (const w of ["w-[223px]", "min-[1280px]:w-[285px]", "min-[1440px]:w-[325px]", "max-[1100px]:w-[202px]"]) expect(names.className.split(" ")).toContain(w);
+    for (const w of ["w-[223px]", "min-[1280px]:w-[285px]", "min-[1440px]:w-[325px]", "max-[1100px]:w-[178px]"]) expect(names()).toContain(w);
   });
 
   it("a lost connection's Reconnect takes the engine logo's place, so both names keep their room", () => {
@@ -633,7 +636,7 @@ describe("TopBar: transaction", () => {
 
   it("Commit and Roll back are two 22 px buttons 4 px apart, last in the group, named even when only their icons show", () => {
     setTab({ txState: "open", txStartedAt: Date.now() });
-    render(<TopBar />);
+    render(<TopBar layout="row2" />);
     const group = screen.getByRole("group", { name: "Open transaction" });
     const [commit, rollback] = [btn("Commit"), btn("Roll back")];
     expect(group.className).toMatch(/\bgap-1\b/);
@@ -645,6 +648,10 @@ describe("TopBar: transaction", () => {
       // Below 1100 px the word goes, the name stays.
       expect([...b.querySelectorAll("span")].some((x) => x.className.includes("max-[1100px]:hidden"))).toBe(true);
     }
+    // The one-row layout's bar also holds row 1's items: there the words go below 1760 px (plan S6, measured).
+    cleanup();
+    render(<TopBar />);
+    for (const name of ["Commit", "Roll back"]) expect([...btn(name).querySelectorAll("span")].some((x) => x.className.includes("max-[1760px]:hidden"))).toBe(true);
   });
 
   it("Commit / Roll back are unavailable while a query runs on the pinned connection", async () => {

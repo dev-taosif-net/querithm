@@ -81,7 +81,7 @@ describe("engine table", () => {
       label: "MySQL / MariaDB", shortLabel: "MySQL", listLabel: "MySQL / MariaDB", badge: "MY", dialect: "mySql", language: "mysql", defaultSchema: null, defaultPort: 3306,
       defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
-      triggerFunctions: false, procedures: true, monitor: false, serverOutput: false, locations: ["server"], hidden: false,
+      triggerFunctions: false, procedures: true, monitor: true, serverOutput: false, locations: ["server"], hidden: false,
     });
   });
 });

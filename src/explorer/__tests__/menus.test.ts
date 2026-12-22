@@ -47,7 +47,8 @@ import { useTabs } from "../../store/tabs";
 import { catMenu, dbMenu, leafMenu, menuFor, objectMenu, PACKAGE_REFACTOR, serverMenu } from "../menus";
 import { rpc } from "../../ipc/client";
 import { cancelBusy, resetBusy, useBusy } from "../../app/busy";
-import { ENGINE_LIST } from "../../engines";
+import { ENGINE_LIST, ENGINES } from "../../engines";
+import { ENGINE_TOOL_CAPS } from "../../testing/engineToolCaps";
 import type { RowOf } from "../tree";
 
 type Item = Exclude<MenuEntry, "sep">;
@@ -215,8 +216,8 @@ describe.each<[Engine, string]>([["sqlite", "SQLite"], ["mySql", "MySQL"]])("obj
     }
   });
 
-  it("the server has no Activity monitor, said with the reason", () => {
-    expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(`${name} has no activity monitor`);
+  it("the Activity monitor: SQLite has none, said with the reason; MySQL / MariaDB has one (its sidecar provider reads sessions)", () => {
+    expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(engine === "sqlite" ? `${name} has no activity monitor` : undefined);
   });
 });
 
@@ -480,6 +481,37 @@ describe("linked servers, foreign servers and database link menus", () => {
     const defCatMenu = menuFor({ ...base, t: "linkedCatalog", key: "lc:p:ERP:", profileId: "p", serverName: "ERP", catalog: { name: "", description: "Default catalog" } })!;
     expect(find(defCatMenu, "Copy name").unavailable).toBe("Virtual default catalog");
     expect(find(defCatMenu, "Refresh tables").unavailable).toBeUndefined();
+  });
+});
+
+// Two-row top bar plan S5: the explorer's database tools and the top bar's (app/__tests__/DbTools.test.tsx) read the
+// same per-engine capabilities and say the same reason (app/toolRefusal.ts).
+describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the engine's reason", (engine) => {
+  const caps = ENGINE_TOOL_CAPS[engine];
+  const reason = (c: { available: boolean; reason?: string | null }) => (c.available ? undefined : c.reason);
+  const dbRow = { ...base, t: "db" as const, key: "d:p:AppDb", profileId: "p", db: "AppDb", active: false, state: "ok" as const };
+  beforeEach(() => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [], caps: caps as never } } } as never);
+  });
+
+  it("database, table and server menus", () => {
+    expect(find(dbMenu(dbRow as never), "View ER diagram").unavailable).toBeUndefined();
+    expect(find(dbMenu(dbRow as never), "Import data…").unavailable).toBe(reason(caps.import));
+    expect(find(dbMenu(dbRow as never), "Schema compare…").unavailable).toBe(reason(caps.schemaCompare));
+    expect(find(dbMenu(dbRow as never), "Data compare…").unavailable).toBe(reason(caps.dataCompare));
+    const table = objectMenu(objRow(obj("table")));
+    expect(find(table, "Import data into this table…").unavailable).toBe(reason(caps.import));
+    expect(find(table, "Compare data…").unavailable).toBe(reason(caps.dataCompare));
+    expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(reason(caps.monitor));
+  });
+
+  it("before the server reports its capabilities the monitor follows the engine's traits; the others open", () => {
+    useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [] } } } as never);
+    const traits = ENGINES[engine];
+    expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(traits.monitor ? undefined : `${traits.shortLabel} has no activity monitor`);
+    expect(!!traits.monitor).toBe(caps.monitor.available);
+    expect(find(dbMenu(dbRow as never), "Import data…").unavailable).toBeUndefined();
   });
 });
 

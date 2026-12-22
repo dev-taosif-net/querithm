@@ -84,14 +84,15 @@ export function NavButtons() {
 }
 
 /**
- * The search (the palette's objects mode). In the one bar it gives up its width down to icon + key, and below 1024 px to
- * its icon; in the title bar it is 480 / 400 / 300 px at ≥ 1440 / ≥ 1280 / ≥ 1100 px, then icon + key (plan S3).
+ * The search (the palette's objects mode). In the one bar it gives up its width down to icon + key, and below 1280 px to
+ * its icon (that bar also holds the query's and the database tools, plan S6, measured with Production, a transaction and
+ * an update); in the title bar it is 480 / 400 / 300 px at ≥ 1440 / ≥ 1280 / ≥ 1100 px, then icon + key (plan S3).
  */
 export function SearchButton({ place }: { place: "bar" | "title" }) {
   const size =
     place === "title"
       ? "h-[24px] w-[300px] min-[1280px]:w-[400px] min-[1440px]:w-[480px] max-[1100px]:w-auto"
-      : "mr-2 max-[1100px]:mr-0 h-[28px] w-[200px] min-[1440px]:w-80 max-[1100px]:w-auto min-w-0 shrink";
+      : "mr-2 max-[1280px]:mr-0 h-[28px] w-[200px] min-[1440px]:w-80 max-[1280px]:w-auto min-w-0 shrink max-[1280px]:shrink-0";
   return (
     <button
       type="button"
@@ -104,9 +105,9 @@ export function SearchButton({ place }: { place: "bar" | "title" }) {
     >
       <span className="flex items-center gap-1.5 min-w-0">
         <Icon name="search" size={14} strokeWidth={2} />
-        <span className="truncate max-[1100px]:hidden">Go to table, proc… (&gt; for commands)</span>
+        <span className={`truncate ${place === "bar" ? "max-[1280px]:hidden" : "max-[1100px]:hidden"}`}>Go to table, proc… (&gt; for commands)</span>
       </span>
-      <kbd className={`px-1 bg-panel border border-line rounded text-[10px] text-fg q-mono shrink-0 ${place === "bar" ? "max-[1024px]:hidden" : ""}`}>{keyOf("palette.objects")}</kbd>
+      <kbd className={`px-1 bg-panel border border-line rounded text-[10px] text-fg q-mono shrink-0 ${place === "bar" ? "max-[1280px]:hidden" : ""}`}>{keyOf("palette.objects")}</kbd>
     </button>
   );
 }
