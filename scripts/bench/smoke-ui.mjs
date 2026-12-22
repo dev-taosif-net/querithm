@@ -2109,7 +2109,7 @@ try {
         const text = d?.textContent.replace(/\u00a0/g, " ") ?? "";
         return (text.match(/UPDATE \[dbo\]\.\[Big\]/g) ?? []).length >= 2 ? text : null;
       }, { timeout: 10_000 }).then((h) => h.jsonValue(), () => null);
-      if (!sql) errors.push("grid NULL: Review SQL did not open with two UPDATE statements");
+      if (!sql) errors.push(`grid NULL: Review SQL did not open with two UPDATE statements (dialogs: "${await openDialogText()}")`);
       else {
         if (!sql.includes("2 updated")) errors.push(`grid NULL: Review SQL does not list 2 updated rows: ${sql.slice(0, 200)}`);
         if (!sql.includes("[a] = NULL")) errors.push("grid NULL: Review SQL does not set [a] = NULL (typed NULL)");
@@ -2989,7 +2989,8 @@ try {
       id: "", name: "Via bastion", engine: "pg", host: "postgres", port: 5432, auth: "password", username: "postgres", environment: "dev", tlsMode: "prefer", trustCert: false,
       databaseDefault: "postgres", ssh: { host: "127.0.0.1", port: 22220, username: "querithm", auth: "privateKey", keyPath: key },
     });
-    void window.__bench.useProd(p.id, pw, true);
+    // Not awaited: it waits for the host key answer below. Its new tab is there once this is set.
+    void window.__bench.useProd(p.id, pw, true).then(() => { window.__sshTabOpen = true; });
     return p.id;
   }, keyPath, PG_PW);
   await page.waitForFunction(() => document.body.innerText.includes("Trust this SSH server?") || document.body.innerText.includes("TRUST THIS SSH SERVER?"), { timeout: 20_000 })
@@ -2997,7 +2998,9 @@ try {
   await sleep(300);
   await shot("11-ssh-hostkey");
   await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Trust and connect")?.click());
-  await sleep(2500);
+  // The tunnel took 3.5 s in one run and 7.3 s in another: typing after a fixed time went half into the tab before it.
+  await page.waitForFunction(() => window.__sshTabOpen === true, { timeout: 30_000 }).catch(() => errors.push("the tab through the SSH tunnel did not open"));
+  await sleep(500);
   await page.keyboard.down("Control"); await page.keyboard.press("A"); await page.keyboard.up("Control");
   await page.keyboard.type("SELECT inet_server_addr() IS NOT NULL AS through_tunnel, current_database();");
   await page.keyboard.press("F5");
