@@ -87,6 +87,7 @@ import { useExecutions } from "../../store/executions";
 import { executionData, ExecutionData } from "../../results/model";
 import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
+import { displayKeys } from "../shortcuts";
 import * as A from "../actions";
 import { ENGINE_LIST } from "../../engines";
 import { tabSnapKey, useSnapshots } from "../../store/snapshots";
@@ -3295,7 +3296,8 @@ describe("a text that is only comments runs nothing", () => {
     useSettings.setState({ keybindings: { "query.run": "Ctrl+R, F5" } } as any);
     h.exec = { sql: "-- x", lineOffset: 1, isSelection: true };
     await A.runQuery(id);
-    expect(toasts()).toEqual(["The selection is only comments. Press Esc, then Ctrl+R to run the script."]);
+    // As this system writes it: ⌘R on macOS, where the tests also run.
+    expect(toasts()).toEqual([`The selection is only comments. Press Esc, then ${displayKeys("Ctrl+R")} to run the script.`]);
     useUi.setState({ toasts: [] });
     useSettings.setState({ keybindings: { "query.run": "," } } as any);
     await A.runQuery(id);
