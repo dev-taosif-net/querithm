@@ -1,15 +1,15 @@
 # Contributing to Querithm
 
-Querithm is open source under the [GNU GPL v3.0](LICENSE) (GPL-3.0-only). Contributions come in as pull requests;
-GitHub Issues are turned off for now.
+Querithm is open source under the [GNU GPL v3.0](LICENSE) (GPL-3.0-only). Report a bug or suggest a
+feature in [GitHub Issues](https://github.com/dev-taosif-net/querithm/issues); send changes as pull requests.
 
-**Security problems:** do not open a pull request for them. Follow [SECURITY.md](SECURITY.md).
+**Security problems:** do not open an issue or a pull request for them. Follow [SECURITY.md](SECURITY.md).
 
 ## Before you start
 
 - Read the parts of [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) your change touches. It holds the design and every decision.
 - Look in [docs/OPEN-ITEMS.md](docs/OPEN-ITEMS.md) and the [development backlog](docs/plans/README.md) for known open work.
-- For a large change, open a draft pull request with the idea first, before you write all of the code.
+- For a large change, open an issue with the idea first, before you write the code.
 
 ## Set up
 
@@ -28,10 +28,12 @@ The full rules are in [CLAUDE.md](CLAUDE.md); they apply to people and AI agents
 
 ## Pull requests
 
-1. Branch from `dev` and open the pull request against `dev`.
+1. Fork the repository with all its branches (untick "Copy the `main` branch only"), branch from `dev`, and open the
+   pull request against `dev` (GitHub offers `main` first).
 2. Keep it to one topic. Say what changed and why.
 3. Add tests. A bug fix needs a test that fails without the fix.
-4. Run `pnpm typecheck` and `pnpm test`, and say in the pull request which checks you ran.
+4. Run `pnpm typecheck` and `pnpm test`, and say in the pull request which checks you ran. CI starts after the maintainer approves
+   the run.
 
 ## License of contributions
 
