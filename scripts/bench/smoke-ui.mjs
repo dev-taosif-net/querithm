@@ -1296,6 +1296,57 @@ try {
       if (kept != null) await page.evaluate((t) => window.__bench.setEditorText(t), kept);
     }
   }
+  // Two-row top bar plan S6: the bars at 960 / 1100 / 1440 / 1920 px with Production, an open transaction and an update
+  // waiting. At each width: every toolbar inside the window, its buttons inside it and none over another, row 2's
+  // database tools in their form for that width (S5: Tools ▾ below 1280, icons below 1600, labels from 1600; the one-row
+  // layout, whose bar also holds row 1's items: Tools ▾'s icon alone below 1280, Tools ▾ below 1600, icons below 1920),
+  // with the two-row layout at least 30 px of drag area on each side of row 1's search, and the layout audit in both themes.
+  const BAR_WIDTHS = [960, 1100, 1440, 1920];
+  const checkBarWidths = async (p, layout, fail) => {
+    // The one-row layout's icons-only band (1600–1919 px) lies between the four widths: 1700 px checks it too.
+    for (const w of layout === "one-row" ? [...BAR_WIDTHS.slice(0, 3), 1700, BAR_WIDTHS[3]] : BAR_WIDTHS) {
+      await p.setViewport({ width: w, height: w === 960 ? 560 : 900 });
+      await sleep(400);
+      const r = await p.evaluate(() => {
+        const box = (e) => { const b = e?.getBoundingClientRect(); return b && b.width ? { l: Math.round(b.left), r: Math.round(b.right), t: Math.round(b.top), b: Math.round(b.bottom), w: Math.round(b.width) } : null; };
+        const bars = [...document.querySelectorAll('[role="toolbar"]')].filter((t) => t.closest("[data-top-bar], [data-focus-region='titlebar']"));
+        const tools = document.querySelector('[role="toolbar"][aria-label="Database tools"]');
+        return {
+          vw: innerWidth,
+          // A flex row that runs out of room spills its buttons past either edge (to the left when it is end-justified, which
+          // scrollWidth does not see), so each shown button is checked against its toolbar's box.
+          bars: bars.map((t) => {
+            const b = box(t);
+            const out = b && [...t.querySelectorAll("button")].filter((x) => !x.closest("[data-q-window-controls]") && x.getClientRects().length).some((x) => { const c = x.getBoundingClientRect(); return c.left < b.l - 1 || c.right > b.r + 1; });
+            return { name: t.getAttribute("aria-label"), ...b, overflow: out || t.scrollWidth > t.clientWidth + 1 };
+          }),
+          tools: [...(tools?.querySelectorAll("button") ?? [])].filter((b) => b.getClientRects().length).map((b) => ({ name: b.getAttribute("aria-label"), text: b.textContent.trim() })),
+          drags: ["left", "right"].map((s) => box(document.querySelector(`[data-q-drag="${s}"]`))),
+        };
+      });
+      for (const b of r.bars) {
+        if (!b.w) fail(`${w}: the ${b.name} toolbar has no width`);
+        else if (b.l < 0 || b.r > r.vw) fail(`${w}: the ${b.name} toolbar runs out of the window: ${JSON.stringify(b)} in ${r.vw}`);
+        if (b.overflow) fail(`${w}: the ${b.name} toolbar's buttons overflow it`);
+      }
+      for (let i = 0; i < r.bars.length; i++)
+        for (let j = i + 1; j < r.bars.length; j++) {
+          const a = r.bars[i], c = r.bars[j];
+          if (a.w && c.w && a.l < c.r && c.l < a.r && a.t < c.b && c.t < a.b) fail(`${w}: the ${a.name} and ${c.name} toolbars overlap: ${JSON.stringify([a, c])}`);
+        }
+      const names = r.tools.map((t) => t.name).join(", ");
+      const [fold, label] = layout === "two-row" ? [1280, 1600] : [1600, 1920];
+      const want = w < fold ? "Database tools" : "ER diagram (Ctrl+Shift+E), Import (Ctrl+Alt+I), Compare, Activity monitor";
+      if (names !== want) fail(`${w}: the database tools are ${JSON.stringify(names)}, not ${JSON.stringify(want)}`);
+      const labelled = r.tools.map((t) => t.text).join("|");
+      const wantText = w < fold ? (layout === "one-row" && w < 1280 ? "" : "Tools") : w < label ? "|||" : "ER diagram|Import|Compare|Monitor";
+      if (labelled !== wantText) fail(`${w}: the database tools read ${JSON.stringify(labelled)}, not ${JSON.stringify(wantText)}`);
+      if (layout === "two-row") for (const [i, d] of r.drags.entries()) if (!d || d.w < 30) fail(`${w}: ${i ? "right" : "left"} drag area under 30 px: ${JSON.stringify(d)}`);
+      console.log(`[bar] ${layout} ${w}px: toolbars ${r.bars.map((b) => `${b.name} ${b.l}-${b.r}`).join(", ")}${layout === "two-row" ? `; drag ${r.drags.map((d) => d?.w).join(" / ")} px` : ""}`);
+      await p.screenshot({ path: path.join(out, `01w-${layout}-${w}.png`) });
+      await auditLayout(`01w-${layout}`, p);
+    }
+  };
   // Two-row top bar plan S4: row 1 as the desktop app draws it when the window has no system title bar (`?chrome=win`;
   // the window buttons are drawn and do nothing in the browser), audited at the narrowest window (960×560) with
   // Production, an open transaction and an update waiting (the stores only: nothing connects). No connection needed.
@@ -1342,12 +1393,32 @@ try {
       await win.click('[data-q-window-controls] button[aria-label="Close"]');
       await sleep(200);
       if (!(await win.$('[data-q-window-controls]'))) fail("Close did something in the browser");
-      await win.screenshot({ path: path.join(out, "01w-title-bar-960.png") });
-      await auditLayout("01w-title-bar", win);
+      await checkBarWidths(win, "two-row", fail);
     } catch (e) {
       fail(`step failed: ${e.message}`);
     } finally {
       await winContext.close();
+    }
+    // Plan S6: the one-row layout (Title bar › System, Linux, the browser) at the same widths and with the same state.
+    console.log("[step] title bar: the one-row layout at 960 / 1100 / 1440 / 1920 px with Production, a transaction and an update");
+    const oneContext = await browser.createBrowserContext();
+    const one = await oneContext.newPage();
+    const failOne = (what) => errors.push(`one-row bar: ${what}`);
+    one.on("pageerror", (e) => failOne(`pageerror: ${e.message}`));
+    one.on("console", (m) => { if (m.type() === "error") failOne(`console: ${m.text()}`); });
+    try {
+      await one.setViewport({ width: 960, height: 560 });
+      await one.goto(`http://127.0.0.1:${uiPort}/?bench`, { waitUntil: "domcontentloaded" });
+      await one.waitForFunction(() => window.__bench?.ready === true, { timeout: 30_000 });
+      await one.waitForSelector(".monaco-editor", { timeout: 30_000 });
+      if (!(await one.evaluate(() => window.__bench.showProdTxUpdate()))) failOne("no tab to show on Production");
+      await one.waitForFunction(() => !!document.querySelector('button[aria-label="Update to Querithm 9.9.9"]') && document.body.innerText.includes("PROD"), { timeout: 5_000 }).catch(() => failOne("Update or PROD not shown"));
+      if (await one.$('[data-focus-region="titlebar"]')) failOne("row 1 shown in the one-row layout");
+      await checkBarWidths(one, "one-row", failOne);
+    } catch (e) {
+      failOne(`step failed: ${e.message}`);
+    } finally {
+      await oneContext.close();
     }
   }
   const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);

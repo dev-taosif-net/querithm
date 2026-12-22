@@ -1,0 +1,51 @@
+{
+  "date": "2026-12-22T00:26:24.151Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "3qd.off": {
+      "metric": "Typing latency in the same 5,000-line procedure, no bars (p95, reference)",
+      "unit": "ms",
+      "target": 16,
+      "value": 5.8,
+      "pass": true,
+      "samples": 200,
+      "toPaintP95IncludingVsync": 18.8
+    },
+    "3qd": {
+      "metric": "Typing latency in a 5,000-line bound procedure with quick-diff bars on (p95)",
+      "unit": "ms",
+      "target": 16,
+      "value": 6,
+      "pass": true,
+      "samples": 200,
+      "toPaintP95IncludingVsync": 19.4,
+      "diffs": 20,
+      "dropped": 0
+    },
+    "3qdDiff": {
+      "metric": "Quick-diff bars: 300 ms after the last key → bars set on the editor, 5,000 lines, after the tab's first diff (p95)",
+      "unit": "ms",
+      "target": 400,
+      "value": 108.4,
+      "pass": true,
+      "samples": 20,
+      "medianMs": 65,
+      "firstMs": [
+        14
+      ],
+      "dropped": 0
+    },
+    "45compare": {
+      "metric": "Compare with server dialog: open → first change shown, 5,000 lines (p95)",
+      "unit": "ms",
+      "target": 400,
+      "value": 68.5,
+      "pass": true,
+      "samples": 20,
+      "medianMs": 61.8
+    }
+  }
+}

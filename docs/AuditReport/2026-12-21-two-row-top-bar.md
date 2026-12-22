@@ -1,7 +1,8 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready; S0 to S4 done on 2026-12-22 (§4), S5 and S6 not started. The owner approved the design (§2, decision log §10) on 2026-12-21 and
-will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option).
+**Status:** done. S0 to S6 were built on 2026-12-22 (§4); what is left is in [OPEN-ITEMS](../OPEN-ITEMS.md) (§11). The
+owner approved the design (§2, decision log §10) on 2026-12-21. On 2026-12-22 the owner answered the four window
+questions in §3 (each recommended option).
 The §3.2 resize check did not need CI: the shell builds the window without its frame instead of switching it at run
 time, and resize from the edges was checked on Windows 11 (§4 S4). This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
@@ -49,7 +50,7 @@ The rules behind the design (the build detail for each is in its slice, §4):
 | History, Settings and Update in row 1; Update accent blue, only while waiting. Back and Forward sit just left of the search (owner, 2026-12-21) | History is app-wide (see §3.4). Amber stays for TX and warnings. The arrows belong with navigation, next to the search. |
 | Settings opens from the gear in row 1, from Ctrl+, and from the palette (`> Settings`); it stays a dialog, as today | Only the button's place changes. |
 | Controls never hide: greyed in place with the reason in the tooltip | A stable layout and an honest reason. |
-| Labels drop below 1440 px; the database tools fold into `Tools ▾` below 1280 px; below 1100 px Commit, Roll back and Update show icons only | It fits 960 px with Production, an open transaction and an update waiting (checked on paper; slice S6 measures it). |
+| Labels drop below 1440 px; the database tools fold into `Tools ▾` below 1280 px; below 1100 px Commit, Roll back and Update show icons only | It fits 960 px with Production, an open transaction and an update waiting (checked on paper; measured in S6 for both layouts: the two-row layout fits as planned, with Update keeping its word; the one-row layout needed later steps, ARCHITECTURE §16 "The one-row layout's widths"). |
 
 ## 3. Window decisions (owner, 2026-12-22: the recommended option on all four)
 
@@ -225,6 +226,12 @@ The order puts the user-visible wins that need no frameless window first, so the
 
 ### S5: the database tools in row 2
 
+- **Done 2026-12-22.** [DbTools.tsx](../../src/app/DbTools.tsx) runs the palette's commands on the strip's connection;
+  [toolRefusal.ts](../../src/app/toolRefusal.ts) gives each tool's reason, and the Object Explorer's menus now use it
+  too. Beyond the plan, and why: ARCHITECTURE §16 "Database tools in row 2" (the Explorer's MySQL / MariaDB monitor and
+  ClickHouse import fixed rather than copied, one new icon `import`, the compares open without a connection). Open
+  items it left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S5 and S6".
+
 - **Buttons:** ER diagram, Import, Compare ▾ (schema / data) and Monitor, acting on the active tab's connection.
 - **Labels and folding:** labelled from 1600 px, icons from 1280 px, `Tools ▾` below 1280 px.
 - **Engine gaps:** each engine's existing capability checks decide disabled-with-reason. For example, Monitor where an
@@ -233,6 +240,14 @@ The order puts the user-visible wins that need no frameless window first, so the
   capability tests); the fold at 1280 px.
 
 ### S6: docs, measurements, release
+
+- **Done 2026-12-22.** ARCHITECTURE §12 (the region table, "The two-row layout and the keyboard", "The database tools"),
+  §13 rule 6 and §16 ("Closing the window", "Two-row title bar", "Database tools in row 2", "The one-row layout's
+  widths"); the smoke's widths step in both layouts. The step found the one-row layout overfull with Production, a
+  transaction and an update (most of it since S1); it now steps later there (§16 "The one-row layout's widths"). The
+  measurements and what could not run on this machine: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S5
+  and S6". The release-note lines are in OPEN-ITEMS "Release notes for the next version" (the release's file is written
+  with the release).
 
 - **`docs/ARCHITECTURE.md`:**
   - §12: the region table, the top-bar paragraph and the F6 keyboard model.
@@ -370,15 +385,12 @@ The owner then refined the design over several rounds; §10 lists every decision
 | 12 | (2026-12-22) Linux keeps the native frame by default; under `System` (and in the browser dev mode) the app uses the one-row layout. |
 | 13 | (2026-12-22) History stays in row 1. |
 
-## 11. Picking this up later
+## 11. What is left
 
-1. Read §2 and §10, then open the design canvas to see the screens.
-2. Check [docs/OPEN-ITEMS.md](../OPEN-ITEMS.md): the comments-only F5 entry and the three deferred top-bar findings
-   (status bar repetition, tool-tab connection, 150 % scale) belong to this work.
-3. Start with **S0**: reproduce the comments-only F5 bug on SQLite in the app; write the per-engine regression tests
-   (they must fail first); then fix it with lexer tokens. It is independent of the bars and ships alone.
-4. Then S1 and S2 (no window changes), then S3, then S4 (all done 2026-12-22). The §3 questions are answered (§10 rows
-   10–13); the §3.2 check is settled (§3.2 "As built").
-5. Each slice: tests beside the code, the §7 gate, `/review-fix`, and remove or update its OPEN-ITEMS entries in the
-   same change.
+Every slice is built (2026-12-22). This document stays as the design record: §2 and §10 say why the bars look as they
+do, §9 why option B. The work left is in [docs/OPEN-ITEMS.md](../OPEN-ITEMS.md), in the sections "Found while designing
+the two-row top bar" (three deferred findings: status bar repetition, the tool tab's connection, 150 % Interface scale)
+and "Left by the two-row top bar" S1, S2, S3 and S4, S5 and S6 (manual checks on Windows 10 and macOS, the Windows 11
+snap layouts, the notebook gaps, the bench with the SQL Server fixture, and the CI runs of the smoke and integration
+tests). Each entry names its next step; remove it there when it is done.
 
