@@ -71,6 +71,8 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
     /// the command (SQL Server, whose driver waits for the server to acknowledge a cancel for good) the borrowed connection
     /// is closed, so the read fails and the pool discards it instead of the slot staying taken. Never a pinned or
     /// session-owned connection: the user's transaction or database lives there (the RPC still answers at its deadline).
+    /// It ends only an asynchronous read: under a synchronous one SqlClient's Close waits for the same answer, so SMO's
+    /// reads are cancelled by the scripter itself (SqlServerScripter.StoppedByAsync).
     /// </summary>
     IDisposable? CloseIfStuck(PhysicalConnection c, IDbProvider provider, CancellationToken ct)
     {

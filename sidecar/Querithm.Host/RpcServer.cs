@@ -177,7 +177,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     /// Runs <paramref name="work"/> with a token that fires at <paramref name="deadline"/> (or when <paramref name="call"/>
     /// is cancelled). The driver then cancels its command (Npgsql and MySqlConnector break the connection after their
     /// cancellation timeout; on SQL Server the metadata path closes a connection whose cancel is not acknowledged,
-    /// ObjectService); the RPC answers with <c>timeout</c> (or <c>cancelled</c>) at most <see cref="StopGrace"/> later even
+    /// ObjectService, which does not end SMO's synchronous reads: SqlServerScripter cancels those); the RPC answers with <c>timeout</c> (or <c>cancelled</c>) at most <see cref="StopGrace"/> later even
     /// if the call has not stopped.
     /// </summary>
     static async Task<T> Bounded<T>(string what, TimeSpan deadline, Func<CancellationToken, Task<T>> work, CallCancellation.Call? call = null)

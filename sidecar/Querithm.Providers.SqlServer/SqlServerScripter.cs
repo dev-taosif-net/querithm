@@ -178,19 +178,48 @@ public sealed class SqlServerScripter : IObjectScripter
     /// <summary>SMO table scripting; the single swap point if SMO is dropped (§2).</summary>
     static async Task<string> ScriptTableWithSmo(DbConnection c, ObjectRef o, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         try
         {
-            return await Task.Run(() => SmoScript((SqlConnection)c, o), ct).ConfigureAwait(false);
+            Microsoft.SqlServer.Management.Common.ServerConnection? smo = null; // made on the worker: the first use loads SMO
+            var script = await StoppedByAsync(
+                Task.Run(() => SmoScript(smo = new Microsoft.SqlServer.Management.Common.ServerConnection((SqlConnection)c), (SqlConnection)c, o)),
+                () => smo?.Cancel(), ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested(); // never a script SMO finished around a read that was stopped
+            return script;
         }
         catch (Exception)
         {
+            ct.ThrowIfCancellationRequested(); // stopped, not refused: no second read
             return await CatalogTableScriptAsync(c, o, ct).ConfigureAwait(false);
         }
     }
 
-    static string SmoScript(SqlConnection conn, ObjectRef o)
+    /// <summary>
+    /// SMO reads synchronously and takes no token, so a script waiting behind another session's schema lock went on after a
+    /// cancel, and closing the connection under it did not end it either: SqlClient's Close waits for the same answer. So a
+    /// cancel is sent to the command SMO runs, and again until SMO stops: it runs several, and may go on with the next one.
+    /// Returns only when <paramref name="work"/> ended — the connection is in use until then (SMO may leave a reader open, and
+    /// the pool then drops the connection on return). A server that stopped answering altogether still holds it
+    /// (docs/OPEN-ITEMS.md); the RPC answers in time either way.
+    /// </summary>
+    internal static async Task<T> StoppedByAsync<T>(Task<T> work, Action cancel, CancellationToken ct)
     {
-        var server = new Microsoft.SqlServer.Management.Smo.Server(new Microsoft.SqlServer.Management.Common.ServerConnection(conn));
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (ct.Register(() => cancelled.TrySetResult()).ConfigureAwait(false))
+            await Task.WhenAny(work, cancelled.Task).ConfigureAwait(false);
+        while (!work.IsCompleted)
+        {
+            try { cancel(); }
+            catch (Exception) { /* the command ended meanwhile, or the connection broke: the work ends either way */ }
+            await Task.WhenAny(work, Task.Delay(100)).ConfigureAwait(false);
+        }
+        return await work.ConfigureAwait(false);
+    }
+
+    static string SmoScript(Microsoft.SqlServer.Management.Common.ServerConnection smo, SqlConnection conn, ObjectRef o)
+    {
+        var server = new Microsoft.SqlServer.Management.Smo.Server(smo);
         var db = server.Databases[string.IsNullOrEmpty(o.Database) ? conn.Database : o.Database];
         var table = db.Tables[o.Name, o.Schema] ?? throw new InvalidOperationException("Table not found");
         var opts = new Microsoft.SqlServer.Management.Smo.ScriptingOptions
