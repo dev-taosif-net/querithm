@@ -1,0 +1,30 @@
+diff --git a/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js b/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
+index 0e698e3de90fb95954d8c3018a00811a7d612893..0acf2ba77cb5f4b525a1116ee0e7bd09614e4b74 100644
+--- a/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
++++ b/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
+@@ -91,6 +91,10 @@ const DataGridOverlayEditor = p => {
+             customMotion.current = [event.shiftKey ? -1 : 1, 0];
+             save = true;
+         }
++        else {
++            // Only a key that ends the edit arms the timer: a letter's, still waiting when Enter came, ended it with no value.
++            return;
++        }
+         window.setTimeout(() => {
+             if (!finished.current && customMotion.current !== undefined) {
+                 onFinishEditing(save ? tempValue : undefined, customMotion.current);
+diff --git a/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js b/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
+index 259b5fb8c7bf12a1a7e6d551429fce051fac2591..28123fdbfed05dc1ed0f1d6efeef2104705922d9 100644
+--- a/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
++++ b/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
+@@ -63,6 +63,10 @@ const DataGridOverlayEditor = p => {
+             customMotion.current = [event.shiftKey ? -1 : 1, 0];
+             save = true;
+         }
++        else {
++            // Only a key that ends the edit arms the timer: a letter's, still waiting when Enter came, ended it with no value.
++            return;
++        }
+         window.setTimeout(() => {
+             if (!finished.current && customMotion.current !== undefined) {
+                 onFinishEditing(save ? tempValue : undefined, customMotion.current);

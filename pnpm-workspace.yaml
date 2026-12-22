@@ -11,4 +11,5 @@ allowBuilds:
 overrides:
   minimatch: ^11.0.7
 patchedDependencies:
+  '@glideapps/glide-data-grid@6.0.3': patches/@glideapps__glide-data-grid@6.0.3.patch
   monaco-editor@0.52.2: patches/monaco-editor@0.52.2.patch

@@ -166,6 +166,7 @@ overrides:
   minimatch: ^11.0.7
 
 patchedDependencies:
+  '@glideapps/glide-data-grid@6.0.3': 928d18cd18d70db4476741e0abfd437e3be5e4e4aa17ad0049701f937255c4e4
   monaco-editor@0.52.2: 8b2b359c309a4f9d7ca96eff5094aa00ff25c321f8f1cc759644dba39659f952
 
 importers:
@@ -183,7 +184,7 @@ importers:
         version: 5.3.0
       '@glideapps/glide-data-grid':
         specifier: 6.0.3
-        version: 6.0.3(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)(supports-color@7.2.0)
+        version: 6.0.3(patch_hash=928d18cd18d70db4476741e0abfd437e3be5e4e4aa17ad0049701f937255c4e4)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)(supports-color@7.2.0)
       '@tauri-apps/api':
         specifier: 2.12.4
         version: 2.12.4
@@ -2443,7 +2444,7 @@ snapshots:
 
   '@fontsource-variable/jetbrains-mono@5.3.0': {}
 
-  '@glideapps/glide-data-grid@6.0.3(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)(supports-color@7.2.0)':
+  '@glideapps/glide-data-grid@6.0.3(patch_hash=928d18cd18d70db4476741e0abfd437e3be5e4e4aa17ad0049701f937255c4e4)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)(supports-color@7.2.0)':
     dependencies:
       '@linaria/react': 4.5.4(react@19.3.1)(supports-color@7.2.0)
       canvas-hypertxt: 1.0.3
