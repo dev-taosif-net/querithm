@@ -22,6 +22,18 @@ databases (and Microsoft Entra ID when you choose that sign-in) and the update c
 The Windows installers are not signed yet. Signing through [SignPath Foundation](https://signpath.org) is planned; see the
 [code signing policy](docs/code-signing.md).
 
+## Screenshots
+
+![Querithm with a query in the editor, its results in the grid and the tables in the object explorer](docs/images/query.png)
+
+| Autocomplete from your schema | Results as a chart |
+| --- | --- |
+| ![Autocomplete listing the columns of the orders table with their types and keys](docs/images/autocomplete.png) | ![A bar chart of revenue by month, drawn from a query result](docs/images/chart.png) |
+
+![An ER diagram of six tables with their keys and relations](docs/images/diagram.png)
+
+The data in these pictures is made up.
+
 ## What it does
 
 - Engines: SQL Server, PostgreSQL, MySQL / MariaDB and Oracle Database servers; SQLite and DuckDB files (read-only until
