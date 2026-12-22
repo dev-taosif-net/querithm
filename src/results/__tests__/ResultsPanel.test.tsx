@@ -7,7 +7,7 @@ const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoiste
   chart: { props: null as Record<string, unknown> | null },
   // True: the file was saved (exportResultSet says so; a cancelled save dialog gives false and no row-limit warning).
   exportResultSet: vi.fn(async (..._a: unknown[]) => true),
-  actions: { runQuery: vi.fn(), setBottomTab: vi.fn(), showRun: vi.fn() },
+  actions: { fetchAllRows: vi.fn(), runQuery: vi.fn(), setBottomTab: vi.fn(), showRun: vi.fn() },
   edit: { applyChanges: vi.fn(async (..._a: unknown[]) => true), reviewChanges: vi.fn(async (..._a: unknown[]) => true), scheduleTokens: vi.fn() },
   toast: vi.fn(),
   reveal: vi.fn(),
@@ -271,8 +271,11 @@ describe("ResultsPanel with data", () => {
     await screen.findByTestId("grid");
     expect(screen.getByText(/row limit reached/)).toBeTruthy();
     fireEvent.click(screen.getByText("Fetch all rows"));
-    expect(useTabs.getState().tabs.tab1.maxRows).toBe(0);
-    expect(actions.runQuery).toHaveBeenCalledWith("tab1", { options: { maxRows: 0 } });
+    // One run only: the tab keeps no override, so the next F5 has the row limit the toolbar shows (two-row top bar S1).
+    expect(useTabs.getState().tabs.tab1).not.toHaveProperty("maxRows");
+    // The cut-off run itself (its own text, kept with its data), never whatever the editor holds now.
+    expect(actions.fetchAllRows).toHaveBeenCalledWith("tab1", "e1");
+    expect(actions.runQuery).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("warn", expect.stringContaining("the copy holds the fetched rows only")));
     fireEvent.click(screen.getByRole("button", { name: "Export" }));

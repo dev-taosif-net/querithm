@@ -194,6 +194,39 @@ describe("button contrast (tokens.css)", () => {
 // ---- Editor tab strip (owner revision 4 of D1/D2/D27, ARCHITECTURE §16 "Active tab surface"): tabs side
 // by side must be told apart in every App Theme. Fills alone cannot do it (every theme's surfaces are within 1.4:1 of
 // each other), so edges and text carry the difference.
+// ---- The window buttons of the two-row title bar (plan S4, WindowControls.tsx): row 1 is --q-panel-2; the caption
+// tokens live in the `html` block, so every App Theme inherits them.
+describe("window buttons (tokens.css)", () => {
+  it("finds the caption tokens in the html block, so every App Theme has them", () => {
+    for (const t of ["--q-caption-hover", "--q-caption-pressed", "--q-caption-close-hover", "--q-caption-close-pressed", "--q-caption-close-fg"]) expect(stateDefaults[t], t).toBeDefined();
+  });
+
+  it.each(Object.entries(themes))("%s: the glyphs stay readable at rest, unfocused, on hover and pressed; white on the close fills", (theme, vars) => {
+    const failures: string[] = [];
+    const row1 = color("var(--q-panel-2)", vars);
+    for (const [glyph, fill] of [
+      ["--q-fg", null],
+      ["--q-muted", null],
+      ["--q-fg", "--q-caption-hover"],
+      ["--q-fg", "--q-caption-pressed"],
+      ["--q-caption-close-fg", "--q-caption-close-hover"],
+      ["--q-caption-close-fg", "--q-caption-close-pressed"],
+    ] as const) {
+      const bg = fill ? over(color(`var(${fill})`, vars), row1) : row1;
+      const r = ratio(color(`var(${glyph})`, vars), bg);
+      if (r < MIN) failures.push(`${glyph} on ${fill ?? "--q-panel-2"}: ${r.toFixed(2)}`);
+    }
+    expect(failures, theme).toEqual([]);
+  });
+
+  it("white on Close is 5.66:1 on hover and 7.13:1 pressed", () => {
+    const vars = Object.values(themes)[0];
+    const white = color("var(--q-caption-close-fg)", vars);
+    expect(ratio(white, color("var(--q-caption-close-hover)", vars)).toFixed(2)).toBe("5.66");
+    expect(ratio(white, color("var(--q-caption-close-pressed)", vars)).toFixed(2)).toBe("7.13");
+  });
+});
+
 describe("editor tab strip (tokens.css)", () => {
   it.each(Object.entries(themes))("%s: the shown tab, the separators and the names stay apart", (theme, vars) => {
     const c = (v: string) => color(`var(${v})`, vars);

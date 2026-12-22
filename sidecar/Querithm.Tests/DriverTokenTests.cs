@@ -172,7 +172,8 @@ public sealed class DriverTokenTests
         // second KILL a handshake later, which could reach the undo that follows (review 2026-12-09).
         var p = Provider(true);
         using var cts = new CancellationTokenSource();
-        await using var t = DriverToken.For(p, Conn(), cts.Token, TimeSpan.FromMilliseconds(100), stopThroughProvider: false);
+        // 1 s, not 100 ms: under the full suite's load the check below came more than 100 ms after the cancel (2026-12-22).
+        await using var t = DriverToken.For(p, Conn(), cts.Token, TimeSpan.FromSeconds(1), stopThroughProvider: false);
         await cts.CancelAsync();
         Assert.Equal(0, p.CancelCount);
         Assert.False(t.Token.IsCancellationRequested);

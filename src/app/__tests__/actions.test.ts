@@ -19,8 +19,11 @@ const h = vi.hoisted(() => {
     exec: { sql: "select 1", lineOffset: 1, isSelection: false },
     /** The quick-diff baselines set (setBaseline in editor/quickDiff): [tabId, text]. */
     baselines: [] as [string, string][],
+    /** The selection bar's hide (editor/selectionBar hideSelectionBars). */
+    hideBars: vi.fn(),
   };
 });
+vi.mock("../../editor/selectionBar", () => ({ hideSelectionBars: () => h.hideBars() }));
 vi.mock("../../editor/quickDiff", () => ({ setBaseline: (tabId: string, text: string) => void h.baselines.push([tabId, text]) }));
 
 vi.mock("../../ipc/client", async (orig) => {
@@ -2292,6 +2295,16 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     useClosedTabs.getState().clear();
   });
 
+  it("Run with actual plan on a SQL Server notebook still runs its focused cell (no comments check on the tab's own text)", async () => {
+    const nb = await hooks();
+    nb.run = vi.fn(async () => {});
+    useTabs.getState().add({ id: "n2", title: "b.sqlbook", notebook: true, profileId: "ms1" });
+    h.exec = { sql: "", lineOffset: 1, isSelection: false }; // a notebook keeps no model under its tab id
+    await A.showPlan("n2", "actual");
+    expect(nb.run).toHaveBeenCalledWith("n2");
+    expect(toasts()).toEqual([]);
+  });
+
   it("Run on a notebook runs its cells, not an editor's text; Cancel stops its queue too", async () => {
     const nb = await hooks();
     nb.run = vi.fn(async () => {});
@@ -3185,5 +3198,246 @@ describe("busy feedback (ARCHITECTURE §16)", () => {
     await Promise.all([a, b]);
     expect(q.count("query.execute")).toBe(1);
     expect(toasts().join()).toMatch(/Apply is still running/);
+  });
+});
+
+/**
+ * S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): after Ctrl+/ the selection stays, so
+ * F5 used to send text that is nothing but comments. The run path reads the engine's own lexer tokens (never a regex).
+ */
+describe("a text that is only comments runs nothing", () => {
+  const every: any[] = ENGINE_LIST.map((e) => ({ id: `c-${e}`, name: `On ${e}`, engine: e, environment: "dev", auth: "windows", databaseDefault: "db" }));
+  const selectionToast = "The selection is only comments. Press Esc, then F5 to run the script.";
+  function onEngine(engine: string) {
+    useProfiles.setState({ profiles: [...every], groups: [] });
+    h.rpc.mockResolvedValue({ executionId: "e1" });
+    const id = A.newQueryTab({ profileId: `c-${engine}`, text: "select 1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    return id;
+  }
+  const executed = () => h.rpc.mock.calls.filter((c) => c[0] === "query.execute" || c[0] === "plan.get");
+  /** Comments on every engine; the lines a user switched off with Ctrl+/ look like this. */
+  const common = ["-- select 1\n-- select 2", "/* select 1;\n   select 2; */", "  -- a\n\n  /* b */  \n", "-- select 1;\n;", "/* unterminated select 1"];
+  /** Comment syntax that only some engines read as a comment, and hint comments that run as code. */
+  const commentsOn: Record<string, string[]> = {
+    mssql: ["-- x\nGO", "/* a /* nested */ still a comment */"],
+    pg: ["/* a /* nested */ still a comment */"],
+    cockroachDb: ["/*+ no hint syntax on CockroachDB */"],
+    sqlite: ["/*+ no hint syntax on SQLite */"],
+    mySql: ["# select 1", "-- select 1\n# select 2"],
+    tiDb: ["# select 1"],
+    oracle: ["/* a */ -- b"],
+    duckDb: ["/* a /* nested */ still a comment */", "/*+ no hint syntax on DuckDB */"],
+    clickHouse: ["# select 1", "#! select 1", "--select 1", "/* a /* nested */ still a comment */", "/*+ no hint syntax on ClickHouse */"],
+  };
+  const codeOn: Record<string, string[]> = {
+    mssql: ["# select 1", "/*+ x */ select 1"],
+    pg: ["# select 1", "/*+ SeqScan(t) */"],
+    cockroachDb: ["# select 1"],
+    sqlite: ["# select 1", "/* a /* b */ c */"],
+    mySql: ["--select 1", "/*+ BKA(t) */", "/*!50000 select 1 */", "/*M! select 1 */"],
+    tiDb: ["--select 1", "/*+ HASH_JOIN(t) */", "/*T![clustered_index] select 1 */"],
+    oracle: ["# select 1", "/*+ FULL(t) */", "--+ FULL(t)"],
+    duckDb: ["# select 1"],
+    clickHouse: ["select 1 # a note", "#select 1\nselect 2"],
+  };
+
+  it.each(ENGINE_LIST)("%s: a comments-only selection runs nothing and says why", async (engine) => {
+    const id = onEngine(engine);
+    for (const sql of [...common, ...commentsOn[engine]]) {
+      useUi.setState({ toasts: [] });
+      h.hideBars.mockClear();
+      h.exec = { sql, lineOffset: 3, isSelection: true };
+      expect(await A.runQuery(id), `${engine}: ${JSON.stringify(sql)}`).toBeUndefined();
+      expect(toasts(), `${engine}: ${JSON.stringify(sql)}`).toEqual([selectionToast]);
+      // The toast's "Press Esc" must clear the selection: the selection bar, which F5 never reached, is hidden first.
+      expect(h.hideBars, `${engine}: ${JSON.stringify(sql)}`).toHaveBeenCalledTimes(1);
+    }
+    expect(executed()).toHaveLength(0);
+    expect(h.resolvePending).not.toHaveBeenCalled();
+    expect(tabOf(id).busy).toBeFalsy();
+  });
+  it.each(ENGINE_LIST)("%s: a selection holding one real statement still runs, and so do hint and executable comments", async (engine) => {
+    const id = onEngine(engine);
+    for (const sql of ["-- the total\nselect 1", "select 1 /* a */", ...codeOn[engine]]) {
+      useUi.setState({ toasts: [] });
+      h.resolvePending.mockClear();
+      useTabs.getState().update(id, { busy: false });
+      h.exec = { sql, lineOffset: 1, isSelection: true };
+      await A.runQuery(id);
+      expect(toasts(), `${engine}: ${JSON.stringify(sql)}`).not.toContain(selectionToast);
+      expect(h.resolvePending, `${engine}: ${JSON.stringify(sql)} did not go on to run`).toHaveBeenCalled();
+    }
+  });
+  it("the statement at the cursor and the whole script say which text was only comments", async () => {
+    const id = onEngine("mssql");
+    h.exec = { sql: "-- the whole script\n/* is notes */", lineOffset: 1, isSelection: false };
+    h.hideBars.mockClear();
+    expect(await A.runQuery(id)).toBeUndefined();
+    expect(h.hideBars).not.toHaveBeenCalled(); // no selection: no bar to hide
+    expect(toasts()).toEqual(["The script is only comments, so there is nothing to run."]);
+    useUi.setState({ toasts: [] });
+    h.editor = { getPosition: () => ({ lineNumber: 1, column: 1 }) };
+    h.models.get(id).text = "-- note 1\nselect 2";
+    await A.runQuery(id, { mode: "statement" }); // the mocked statement bounds are 0..8: "-- note "
+    expect(toasts()).toEqual(["The statement at the cursor is only comments. Put the cursor in a statement to run it."]);
+    expect(executed()).toHaveLength(0);
+  });
+  it("Run current statement on a comments-only selection points at the statement at the cursor", async () => {
+    const id = onEngine("oracle");
+    h.exec = { sql: "-- BEGIN\n-- NULL;\n-- END;\n/", lineOffset: 1, isSelection: true };
+    expect(await A.runQuery(id, { mode: "statement" })).toBeUndefined();
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc to run the statement at the cursor instead."]);
+    expect(executed()).toHaveLength(0);
+  });
+  it("the shortcut in the toast is the one Run has now", async () => {
+    const id = onEngine("pg");
+    useSettings.setState({ keybindings: { "query.run": "Ctrl+R, F5" } } as any);
+    h.exec = { sql: "-- x", lineOffset: 1, isSelection: true };
+    await A.runQuery(id);
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc, then Ctrl+R to run the script."]);
+    useUi.setState({ toasts: [] });
+    useSettings.setState({ keybindings: { "query.run": "," } } as any);
+    await A.runQuery(id);
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc, then Run to run the script."]);
+    useSettings.setState({ keybindings: {} } as any);
+  });
+  it("a blank text still runs nothing without a word", async () => {
+    const id = onEngine("mySql");
+    h.exec = { sql: " \n\t", lineOffset: 1, isSelection: true };
+    expect(await A.runQuery(id)).toBeUndefined();
+    expect(toasts()).toEqual([]);
+    expect(executed()).toHaveLength(0);
+  });
+  it.each(["estimated", "actual"] as const)("Explain (%s) on a comments-only selection plans nothing and says why", async (mode) => {
+    const id = onEngine("pg");
+    h.exec = { sql: "-- select 1\n-- select 2", lineOffset: 1, isSelection: true };
+    h.hideBars.mockClear();
+    await A.showPlan(id, mode);
+    expect(toasts()).toEqual(["The selection is only comments. Press Esc to plan the whole script."]);
+    expect(h.hideBars).toHaveBeenCalledTimes(1);
+    expect(executed()).toHaveLength(0);
+    expect(useUi.getState().dialogs).toEqual([]);
+  });
+});
+
+/**
+ * Review 2026-12-22: the row-limit notice's "Fetch all rows" ran whatever the editor held when it was clicked (another
+ * selection, an edited script), not the run the row limit cut. It runs that run's own text again, where it ran, through
+ * the same guards as any run.
+ */
+describe("Fetch all rows", () => {
+  let off: () => void;
+  const fire = (m: string, p: any) => (h.notify.get(m) ?? []).forEach((f) => f(p));
+  const executed = () => h.rpc.mock.calls.filter((c) => c[0] === "query.execute");
+  let next: any[] = [];
+  beforeEach(() => {
+    off = A.installExecutionListeners();
+    useSettings.setState({ maxRows: 500 } as any);
+    next = [];
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m !== "query.execute") return undefined;
+      const r = next.shift();
+      return typeof r === "function" ? r() : r;
+    });
+  });
+  afterEach(() => off());
+  /** A tab whose selection `select * from big` (lines 4 on) ran as e1, its first set cut by the row limit or not. */
+  async function cutRun(truncated = true, database?: string) {
+    const id = A.newQueryTab({ profileId: "ms1", database: "Sales", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    h.exec = { sql: "select * from big", lineOffset: 4, isSelection: true };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    // The per-set mark is what the notice reads: query.done's own flag says false when a later statement failed.
+    executionData.get("e1")!.get(0).finish(truncated);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: false, database });
+    executionData.get("e1")!.finishStream();
+    // The user moves on: another selection now.
+    h.exec = { sql: "delete from orders", lineOffset: 9, isSelection: true };
+    return id;
+  }
+
+  it("runs the cut-off run's own text and line offset once with no row limit, never the editor's text now", async () => {
+    const id = await cutRun();
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+    const [, sent] = executed()[1];
+    expect(sent.sql).toBe("select * from big");
+    expect(sent.options).toMatchObject({ maxRows: 0, lineOffset: 4 });
+    // This run only: the setting keeps its row limit.
+    expect(useSettings.getState().maxRows).toBe(500);
+    // A run with no row limit is never cut: nothing is kept for it.
+    expect(executionData.get("e2")?.source).toBeUndefined();
+  });
+
+  it("asks the Production and destructive confirmations as any run does", async () => {
+    const id = await cutRun();
+    next.push({ blocked: { reason: "prodFirstRun", profileName: "Sales", server: "prod", findings: [] } }, { executionId: "e2" });
+    const p = A.fetchAllRows(id, "e1");
+    await tick();
+    answer("guard", true);
+    expect(await p).toBe("e2");
+    expect(executed()[2][1]).toMatchObject({ sql: "select * from big", options: { maxRows: 0, confirmedProd: true } });
+  });
+
+  it("keeps where the run was sent, not where the tab is when the sidecar answers (a fast USE already moved it)", async () => {
+    const id = A.newQueryTab({ profileId: "ms1", database: "Sales", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    h.exec = { sql: "select * from big; use Archive", lineOffset: 1, isSelection: false };
+    // session.stateChanged is applied at once, before the execute call's answer reaches runQuery.
+    next.push(() => (useTabs.getState().update(id, { database: "Archive" }), { executionId: "e1" }));
+    expect(await A.runQuery(id)).toBe("e1");
+    expect(executionData.get("e1")?.source).toMatchObject({ profileId: "ms1", database: "Sales" });
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, database: "Archive" });
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/\(Sales\)/);
+    expect(executed()).toHaveLength(1);
+  });
+
+  it("a run sent with no database picked matches the database the server named for it", async () => {
+    const id = A.newQueryTab({ profileId: "ms1", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1", database: undefined });
+    h.exec = { sql: "select * from big", lineOffset: 1, isSelection: false };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    expect(executionData.get("e1")?.source?.database).toBeUndefined();
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, database: "master" });
+    expect(tabOf(id).database).toBe("master");
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+  });
+
+  it("a cut set keeps the text when a later statement failed (query.done then says not truncated)", async () => {
+    const id = await cutRun(true);
+    expect(executionData.get("e1")?.source?.sql).toBe("select * from big");
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+  });
+
+  it("a run the row limit did not cut keeps no text; asked anyway, it says so and runs nothing", async () => {
+    const id = await cutRun(false);
+    expect(executionData.get("e1")?.source).toBeUndefined();
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/no longer keeps this run's text/);
+    expect(executed()).toHaveLength(1);
+  });
+
+  it("runs only on the connection and database the run started on, even after the run's own USE moved the tab", async () => {
+    const id = await cutRun(true, "Archive");
+    // `select …; USE Archive`: run again on Archive, the select would read Archive's table, not the cut-off one.
+    expect(tabOf(id).database).toBe("Archive");
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/another database than the run that was cut off \(Sales\)/);
+    useTabs.getState().update(id, { database: "Sales", profileId: "pg1" });
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/another connection/);
+    expect(executed()).toHaveLength(1);
+    useTabs.getState().update(id, { profileId: "ms1" });
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+    expect(executed()[1][1].sql).toBe("select * from big");
   });
 });

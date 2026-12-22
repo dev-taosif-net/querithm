@@ -61,12 +61,21 @@ public sealed class WebviewBoundarySecurityTests
         return list;
     }
 
-    /// <summary>Beyond core:default the webview may only set its own page zoom (the Interface scale setting, L26 / §16).</summary>
+    /// <summary>
+    /// Beyond core:default the webview may only set its own page zoom (the Interface scale setting, L26 / §16) and move,
+    /// minimize, maximize or ask to close its own window (the two-row title bar draws the window buttons, §16). Never
+    /// destroy: a close request goes through the shell's held close (H4), which a destroy would skip.
+    /// </summary>
     [Fact]
-    public void Webview_core_permissions_add_only_its_own_page_zoom()
+    public void Webview_core_permissions_add_only_its_own_page_zoom_and_the_window_buttons()
     {
         var core = Permissions().Select(p => p.Id).Where(id => id.StartsWith("core:", StringComparison.Ordinal)).ToArray();
-        Assert.Equal(["core:default", "core:webview:allow-set-webview-zoom"], core);
+        Assert.Equal(
+        [
+            "core:default", "core:webview:allow-set-webview-zoom", "core:window:allow-start-dragging", "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize", "core:window:allow-close",
+        ], core);
+        Assert.DoesNotContain(core, id => id.Contains("destroy", StringComparison.Ordinal) || id.EndsWith(":default", StringComparison.Ordinal) && id != "core:default");
     }
 
     [Fact]

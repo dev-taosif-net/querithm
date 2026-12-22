@@ -7,7 +7,7 @@
 //   colour of the window before the webview has painted anything.
 import { isTauri } from "../ipc/transport";
 import { shell } from "../ipc/client";
-import { withTimeLimit } from "../ipc/timeLimit";
+import { shellKeeper } from "./shellKeep";
 import type { Settings } from "../store/settings";
 import { appThemeById, type AppTheme } from "../theme/appThemes";
 import { SYNTAX_CHOICES, type SyntaxChoice } from "../editor/syntaxTheme";
@@ -42,35 +42,9 @@ export function shellThemeText(theme: Theme, dark: AppTheme, light: AppTheme): s
   return `${theme} ${dark.ui.bg.toLowerCase()} ${light.ui.bg.toLowerCase()}`;
 }
 
-/** The longest the shell waits on one write before the next change may be sent (CLAUDE §4: no unbounded waits). */
-export const SHELL_KEEP_LIMIT_MS = 2000;
-/** What the shell was last told in this run: it is told once per start (its file may be older than ours) and per change. */
-let told: string | null = null;
-/**
- * The latest line to tell; only the latest is sent, one call at a time. A call given up on (SHELL_KEEP_LIMIT_MS) may
- * still be writing: the shell writes one line at a time, in the order the calls reach it (theme.rs `keep`), so the newer
- * line still lands last.
- */
-let wanted: string | null = null;
-let telling = false;
-
-async function tellShell() {
-  telling = true;
-  try {
-    while (wanted !== null && wanted !== told) {
-      const text = wanted;
-      try {
-        await withTimeLimit(shell.themeKeep(text), SHELL_KEEP_LIMIT_MS, "no answer from the shell");
-        told = text;
-      } catch {
-        told = null;
-        if (wanted === text) break; // told again at the next change or start
-      }
-    }
-  } finally {
-    telling = false;
-  }
-}
+export { SHELL_KEEP_LIMIT_MS } from "./shellKeep";
+/** The theme line the shell keeps (shellKeep.ts: the latest only, one call at a time, time-limited). */
+const themeKeeper = shellKeeper((text) => shell.themeKeep(text));
 
 /**
  * Keeps the loaded setting and both picks' window colours for the next start. Never fails the caller: a copy not kept
@@ -83,14 +57,12 @@ export function keepTheme(theme: Theme, dark: AppTheme, light: AppTheme) {
     // Not kept: the next start opens in the default until the settings have loaded, as before.
   }
   if (!isTauri) return;
-  wanted = shellThemeText(theme, dark, light);
-  if (!telling) void tellShell();
+  themeKeeper.keep(shellThemeText(theme, dark, light));
 }
 
 /** Tests: forget what the shell was told. */
 export function resetKeptTheme() {
-  told = null;
-  wanted = null;
+  themeKeeper.reset();
 }
 
 /** The App Themes' start colours for public/boot-theme.js (docs/app-themes §6.2): same key, same shape. */

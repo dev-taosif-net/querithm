@@ -4,6 +4,8 @@
 import { errorStartColumn, executeOnTab, disposeExecution, newQueryTabBinding, trackExecution, workspaceHooks } from "../app/actions";
 import { createModel, disposeModel, getModel, languageFor, setModelLanguage } from "../editor/editors";
 import { monaco } from "../editor/monaco";
+import { runnableKind } from "../editor/runnable";
+import { dialectOf } from "../engines";
 import { executionData } from "../results/model";
 import { useExecutions, type ExecutionView } from "../store/executions";
 import { useProfiles } from "../store/profiles";
@@ -212,19 +214,25 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
     toast("info", "Cells are already running; Cancel stops them.");
     return;
   }
-  if (!useProfiles.getState().byId(t.profileId)) {
+  const profile = useProfiles.getState().byId(t.profileId);
+  if (!profile) {
     useUi.getState().setPalette({ mode: "connections" });
     toast("info", "Pick a connection for this notebook first.");
     return;
   }
   const byId = new Map(doc.cells.map((c) => [c.id, c]));
+  const dialect = dialectOf(profile.engine);
+  const store = useNotebooks.getState();
+  // S0: a cell of notes only (comments, from the engine's lexer tokens) is not sent; it says why and the queue goes on.
   const todo = ids.filter((id) => {
     const c = byId.get(id);
-    return c?.kind === "sql" && cellSource(tabId, c).trim();
+    if (c?.kind !== "sql") return false;
+    const kind = runnableKind(cellSource(tabId, c), dialect);
+    if (kind === "commentsOnly") store.patchCell(tabId, id, { status: "idle", note: "Not run: the cell is only comments." });
+    return kind === "code";
   });
   if (!todo.length) return;
   cancelled.delete(tabId);
-  const store = useNotebooks.getState();
   store.patch(tabId, (d) => ({ queue: todo, cells: d.cells.map((c) => (todo.includes(c.id) ? { ...c, status: "queued", note: undefined } : c)) }));
   const notRun = (from: number, note: string) => {
     for (const id of todo.slice(from)) store.patchCell(tabId, id, { status: "idle", note });
@@ -240,6 +248,12 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
       const cell = notebookOf(tabId)?.cells.find((c) => c.id === id);
       if (!cell || !tab(tabId)) continue; // deleted while queued
       const sql = cellSource(tabId, cell);
+      // Edited down to comments while the cells before it ran: still not sent (S0).
+      const kind = runnableKind(sql, dialect);
+      if (kind !== "code") {
+        store.patchCell(tabId, id, { status: "idle", note: kind === "blank" ? "Not run: the cell is empty." : "Not run: the cell is only comments." });
+        continue;
+      }
       store.patch(tabId, { running: id, queue: todo.slice(i) });
       store.patchCell(tabId, id, { status: "running", note: undefined });
       const model = getModel(cellKey(tabId, id));

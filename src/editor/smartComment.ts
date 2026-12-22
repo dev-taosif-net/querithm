@@ -161,7 +161,8 @@ function isBlankLine(text: string, line: LineSpan): boolean {
   return firstNonSpaceOffset(text, line) === line.end;
 }
 
-function isHintOrVersionedComment(text: string, tok: Token, dialect: Dialect): boolean {
+/** An Oracle hint (`/*+`, `--+`) or a MySQL hint or executable comment (`/*+`, `/*!`): code, never toggled off. */
+export function isHintOrVersionedComment(text: string, tok: Token, dialect: Dialect): boolean {
   if (dialect === "oracle") {
     if (tok.line && text.startsWith("--+", tok.start)) return true;
     if (!tok.line && text.startsWith("/*+", tok.start)) return true;

@@ -38,6 +38,7 @@ import { defaultSettings, useSettings, useSettingsStatus } from "../../store/set
 import { useUpdates } from "../../store/updates";
 import { useUi } from "../../store/ui";
 import { resetAppInfo } from "../../app/appInfo";
+import { onRowLimitMenuRequest } from "../../app/rowLimit";
 
 const close = vi.fn();
 const open = (props: Partial<Parameters<typeof SettingsDialog>[0]> = {}) => render(<SettingsDialog close={close} {...props} />);
@@ -223,21 +224,26 @@ describe("Settings: rows", () => {
     expect(box).toHaveValue(16);
   });
 
-  it("row limit: No limit stores 0 with a memory warning; unticking brings the number back", async () => {
+  // Two-row top bar plan S1 (owner 2026-12-21): the row limit moved to the toolbar; search still finds it.
+  it("the row limit has no row here; searching for it says it is in the toolbar and its button opens the row limit menu", async () => {
+    const openMenu = vi.fn();
+    const off = onRowLimitMenuRequest(openMenu);
     open({ page: "execution" });
+    expect(screen.queryByText("Rows fetched per result set")).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "No limit" })).toBeNull();
     const user = userEvent.setup();
-    const box = screen.getByRole("spinbutton", { name: "Rows fetched per result set" });
-    fireEvent.focus(box);
-    fireEvent.change(box, { target: { value: "2000" } });
-    fireEvent.blur(box);
-    expect(useSettings.getState().maxRows).toBe(2000);
-    await user.click(screen.getByRole("checkbox", { name: "No limit" }));
-    expect(useSettings.getState().maxRows).toBe(0);
-    expect(box).toBeDisabled();
-    expect(screen.getByText(/No limit keeps every fetched row in memory/)).toBeInTheDocument();
-    await user.click(screen.getByRole("checkbox", { name: "No limit" }));
-    expect(useSettings.getState().maxRows).toBe(2000);
-    expect(screen.getByText(/It is not TOP or LIMIT/)).toBeInTheDocument();
+    for (const q of ["row limit", "max rows", "unlimited"]) {
+      const box = screen.getByRole("searchbox", { name: "Search settings" });
+      // One change per query (not a key at a time): the search re-draws its results on each change.
+      fireEvent.change(box, { target: { value: q } });
+      const found = screen.getByRole("region", { name: "In the toolbar" });
+      expect(within(found).getByText("Row limit")).toBeInTheDocument();
+      expect(screen.queryByText(/No settings match/)).toBeNull();
+    }
+    await user.click(screen.getByRole("button", { name: "Open the row limit menu" }));
+    expect(close).toHaveBeenCalled();
+    expect(openMenu).toHaveBeenCalledTimes(1);
+    off();
   });
 
   it("SQL Server-only settings carry the chip and say what to use on the engines that have an alternative", () => {

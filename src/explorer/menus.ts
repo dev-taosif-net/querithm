@@ -20,6 +20,7 @@ import { startDebug } from "../debug/startDebug";
 import { openErdForDatabase, openErdForTable } from "../erd/erdActions";
 import { openDataCompare, openSchemaCompare } from "../compare/compareActions";
 import { openActivityMonitor } from "../monitor/monitorActions";
+import { engineToolRefusal } from "../app/toolRefusal";
 import { findUsagesOf, renameOf } from "../refactor/refactorActions";
 import { isFileProfile, repickFile, revokeFileAccess } from "../connections/fileAccess";
 import { confirmDeleteGroup } from "../connections/groupActions";
@@ -172,6 +173,9 @@ function scriptItems(profileId: string, db: string, o: SnapObject, ctx: MenuCont
 
 /** The sidecar's reason a feature is off on this server's engine (SQLite and DuckDB have no schema or data compare). */
 const refused = (profileId: string, feature: CapabilityFeature) => capabilityRefusal(useConnections.getState().servers, profileId, feature);
+/** Why a database tool is off on this server's engine: the same reason the top bar's tools give (app/toolRefusal.ts). */
+const toolRefused = (profileId: string, tool: "import" | "monitor") =>
+  engineToolRefusal(useConnections.getState().servers, profileId, useProfiles.getState().byId(profileId)?.engine, tool);
 
 /** The import wizard on a database; a session-owned engine's goes through a query tab session on it (Phase D0d). */
 const importInto = (profileId: string, database: string, target: { schema?: string; table?: string } = {}) =>
@@ -228,7 +232,7 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
     if (o.kind === "table") out.push(item("View ER diagram", () => openErdForTable(profileId, db, o.id, o.name), { unavailable: waiting }));
     out.push(item("Remembered joins…", () => useUi.getState().openDialog({ kind: "userJoins", profileId, database: db, table: { schema: o.schema, name: o.name } })));
     out.push(item("Compare data…", () => openDataCompare({ profileId, database: db, table: `${o.schema}.${o.name}` }), { unavailable: waiting ?? refused(profileId, "dataCompare") }));
-    if (o.kind === "table") out.push(item("Import data into this table…", () => importInto(profileId, db, { schema: o.schema, table: o.name }), { unavailable: waiting }));
+    if (o.kind === "table") out.push(item("Import data into this table…", () => importInto(profileId, db, { schema: o.schema, table: o.name }), { unavailable: waiting ?? toolRefused(profileId, "import") }));
   }
   out.push("sep");
   if (ctx.reveal) out.push(item("Reveal in tree", ctx.reveal));
@@ -271,7 +275,6 @@ export function serverMenu(row: RowOf<"server">): MenuEntry[] {
   const move = item("Move to group…", () => useUi.getState().openDialog({ kind: "moveToGroup", profileIds: [id] }), { detail: profile?.groupName ? `in ${profile.groupName}` : undefined });
   const duplicate = item("Duplicate profile…", () => useUi.getState().openDialog({ kind: "profile", copyOf: id }));
   const off = row.status !== "connected" ? "Not connected" : undefined;
-  const traits = engineTraits(profile?.engine);
   // A database file (Phase D0c): pick it again, or take Querithm's access to it away.
   const file: MenuEntry[] = isFileProfile(profile)
     ? [
@@ -281,7 +284,7 @@ export function serverMenu(row: RowOf<"server">): MenuEntry[] {
     : [];
   const tools: MenuEntry[] = [
     item("Refresh databases", () => void refreshServer(id).catch((e) => toast("error", `Could not refresh databases: ${e instanceof Error ? e.message : String(e)}. Choose Refresh databases to retry.`)), { hint: "F5", unavailable: off ?? (row.memory ? MEMORY_NOTE : undefined) }),
-    item("Activity monitor", () => openActivityMonitor(id), { unavailable: off ?? (traits.monitor ? undefined : `${traits.shortLabel} has no activity monitor`) }),
+    item("Activity monitor", () => openActivityMonitor(id), { unavailable: off ?? toolRefused(id, "monitor") }),
   ];
   const sessions = Object.values(useTabs.getState().tabs).filter((t) => t.profileId === id && t.sessionId).length;
   const disconnect = item("Disconnect", () => void disconnectServer(id), { detail: row.status === "error" ? "stops retrying" : row.status === "connecting" ? "stops connecting" : sessions ? `closes ${sessions} tab session${sessions === 1 ? "" : "s"}` : undefined });
@@ -309,7 +312,7 @@ export function dbMenu(row: RowOf<"db">): MenuEntry[] {
     item("View ER diagram", () => openErdForDatabase(id, db), { unavailable: off }),
     item("Schema compare…", () => openSchemaCompare({ profileId: id, database: db }), { unavailable: off ?? refused(id, "schemaCompare") }),
     item("Data compare…", () => openDataCompare({ profileId: id, database: db }), { unavailable: off ?? refused(id, "dataCompare") }),
-    item("Import data…", () => importInto(id, db), { unavailable: off }),
+    item("Import data…", () => importInto(id, db), { unavailable: off ?? toolRefused(id, "import") }),
     "sep",
     item("Copy name", () => void copyText(db), { hint: "Ctrl+C" }),
     "sep",

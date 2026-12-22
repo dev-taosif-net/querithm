@@ -159,6 +159,63 @@ describe("running cells", () => {
     expect(notebookOf(id)!.running).toBeUndefined();
   });
 
+  it.each(["mssql", "pg", "cockroachDb", "sqlite", "mySql", "tiDb", "oracle", "duckDb", "clickHouse"])(
+    "%s: a cell of comments only is not sent; it says why and the queue goes on (S0)",
+    async (engine) => {
+      useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });
+      // `#` is a comment on MySQL, TiDB and ClickHouse only; elsewhere that cell is code and runs.
+      const hash = engine === "mySql" || engine === "tiDb" || engine === "clickHouse";
+      const id = notebook(["-- select 1\n/* select 2 */", "# select 3", "select 4 -- note"]);
+      const done = runAll(id);
+      await until(() => act.sql.length === 1);
+      end(`e${n}`, "done");
+      if (!hash) {
+        await until(() => act.sql.length === 2);
+        end(`e${n}`, "done");
+      }
+      await done;
+      expect(act.sql).toEqual(hash ? ["select 4 -- note"] : ["# select 3", "select 4 -- note"]);
+      const cells = notebookOf(id)!.cells;
+      expect(cells[0]).toMatchObject({ status: "idle", note: "Not run: the cell is only comments." });
+      expect(cells[1].status).toBe(hash ? "idle" : "done");
+      if (hash) expect(cells[1].note).toBe("Not run: the cell is only comments.");
+      expect(cells[2].status).toBe("done");
+    },
+  );
+
+  it("a queued cell edited down to comments while an earlier cell runs is not sent either", async () => {
+    const id = notebook(["select 1", "select 2", "select 3"]);
+    const done = runAll(id);
+    await until(() => act.sql.length === 1);
+    cellModel(id, notebookOf(id)!.cells[1]).setValue("-- select 2");
+    end(`e${n}`, "done");
+    await until(() => act.sql.length === 2);
+    end(`e${n}`, "done");
+    await done;
+    expect(act.sql).toEqual(["select 1", "select 3"]);
+    expect(notebookOf(id)!.cells[1]).toMatchObject({ status: "idle", note: "Not run: the cell is only comments." });
+  });
+
+  it("a queued cell emptied while an earlier cell runs is not sent and says it is empty", async () => {
+    const id = notebook(["select 1", "select 2", "select 3"]);
+    const done = runAll(id);
+    await until(() => act.sql.length === 1);
+    cellModel(id, notebookOf(id)!.cells[1]).setValue("  ");
+    end(`e${n}`, "done");
+    await until(() => act.sql.length === 2);
+    end(`e${n}`, "done");
+    await done;
+    expect(act.sql).toEqual(["select 1", "select 3"]);
+    expect(notebookOf(id)!.cells[1]).toMatchObject({ status: "idle", note: "Not run: the cell is empty." });
+  });
+
+  it("a single comments-only cell run alone sends nothing and says why on the cell", async () => {
+    const id = notebook(["/* only a note */"]);
+    await runCell(id, "c0");
+    expect(act.executeOnTab).not.toHaveBeenCalled();
+    expect(notebookOf(id)!.cells[0]).toMatchObject({ status: "idle", note: "Not run: the cell is only comments." });
+  });
+
   it("a failing middle cell stops the queue; the cells after it say why", async () => {
     const id = notebook();
     const done = runAll(id);

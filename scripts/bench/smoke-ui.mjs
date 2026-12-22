@@ -227,15 +227,15 @@ try {
   await page.waitForSelector(".monaco-editor", { timeout: 30_000 });
   // Layout audit at every screenshot, in both themes (the second one toggled and restored), plus the minimum window
   // (960×560, tauri.conf.json) for the screens in NARROW. Screens with findings are saved again as layout-<screen>-<theme>-<width>.png, findings marked.
-  const auditLayout = async (name) => {
-    const vp = page.viewport();
-    const start = await page.evaluate(() => document.documentElement.dataset.theme || "dark");
+  const auditLayout = async (name, p = page) => {
+    const vp = p.viewport();
+    const start = await p.evaluate(() => document.documentElement.dataset.theme || "dark");
     for (const theme of [start, start === "light" ? "dark" : "light"]) {
       if (theme !== start) {
-        await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+        await p.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
         await sleep(200);
       }
-      const found = findLayoutIssues(await page.evaluate(collectLayout));
+      const found = findLayoutIssues(await p.evaluate(collectLayout));
       for (const i of found) {
         const key = `${i.kind}|${i.control}|${i.other ?? ""}`;
         const entry = layoutIssues.get(key) ?? { ...i, where: [] };
@@ -243,7 +243,7 @@ try {
         layoutIssues.set(key, entry);
       }
       if (found.length) {
-        await page.evaluate((rects) => {
+        await p.evaluate((rects) => {
           for (const r of rects) {
             const d = document.createElement("div");
             d.dataset.layoutMark = "";
@@ -251,11 +251,11 @@ try {
             document.body.append(d);
           }
         }, found.map((i) => i.at));
-        await page.screenshot({ path: path.join(out, `layout-${name}-${theme}-${vp.width}.png`) });
-        await page.evaluate(() => document.querySelectorAll("[data-layout-mark]").forEach((d) => d.remove()));
+        await p.screenshot({ path: path.join(out, `layout-${name}-${theme}-${vp.width}.png`) });
+        await p.evaluate(() => document.querySelectorAll("[data-layout-mark]").forEach((d) => d.remove()));
       }
     }
-    await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, start);
+    await p.evaluate((t) => { document.documentElement.dataset.theme = t; }, start);
     await sleep(200);
   };
   const NARROW = new Set(["00-welcome", "02-connected", "02b-explorer-search", "02c-explorer-200", "02d-explorer-600", "03-results", "01a-update-dialog", "03d-import-file", "03g-schema-compare", "08-prod-first", "10-postgres", "11-ssh-hostkey", "13-monitor-sessions", "18-monitor-banner"]);
@@ -1318,6 +1318,219 @@ try {
       // The tab as it was, so the fixture steps that follow start from an empty query tab.
       await page.evaluate(() => window.__bench.manyResultSetsDone()).catch(() => {});
       await sleep(300);
+    }
+  }
+  // Two-row top bar plan S1: row 2's order in today's single bar (Format and Comment left of the connection, never beside
+  // Run; the row limit beside Run; the transaction last), and the row limit set from its toolbar button: the Settings row
+  // is gone, Settings search and the palette's "Row limit…" lead to the button's menu.
+  {
+    console.log("[step] top bar: row 2 order and the row limit button");
+    const want = ["New query", "Format document", "Toggle line comment", "Run", "Row limit:", "Plan:", "Begin transaction"];
+    const order = await page.evaluate((want) => {
+      const names = [...(document.querySelector('[role="toolbar"][aria-label="Query"]')?.querySelectorAll("button") ?? [])].map((b) => b.getAttribute("aria-label") ?? "");
+      return { at: want.map((p) => names.findIndex((n) => n.startsWith(p))), names, inApp: !!document.querySelector('[role="toolbar"][aria-label="App"] [aria-label^="Toggle line comment"]') };
+    }, want);
+    if (order.at.some((i, k) => i < 0 || (k > 0 && i <= order.at[k - 1]))) errors.push(`top bar: row 2 order is not ${want.join(" · ")}: ${JSON.stringify(order.names)}`);
+    if (order.inApp) errors.push("top bar: Comment is still in the App toolbar");
+    const face = () => page.evaluate(() => document.querySelector("[data-q-row-limit]")?.textContent?.trim() ?? null);
+    const menuOpen = () => page.waitForSelector('[role="menu"][aria-label="Rows read per result set"]', { timeout: 5_000 }).then(() => true, () => false);
+    const pick = (prefix) => page.evaluate((p) => [...document.querySelectorAll('[role="menu"] [role^="menuitem"]')].find((i) => i.getAttribute("aria-label")?.startsWith(p))?.click(), prefix);
+    if ((await face()) !== "50k") errors.push(`row limit: the button reads ${await face()}, expected 50k`);
+    await clickButton("Settings");
+    await page.waitForSelector('input[aria-label="Search settings"]', { timeout: 5_000 }).catch(() => errors.push("row limit: Settings did not open"));
+    await page.focus('input[aria-label="Search settings"]');
+    await page.keyboard.type("max rows");
+    await sleep(300);
+    if (!(await page.evaluate(() => !!document.querySelector('section[aria-label="In the toolbar"]')))) errors.push("row limit: Settings search for max rows found nothing");
+    await clickButton("Open the row limit menu");
+    if (!(await menuOpen())) errors.push("row limit: Settings search did not open the row limit menu");
+    await shot("01r-row-limit-menu");
+    await pick("10,000 rows");
+    await sleep(200);
+    if ((await face()) !== "10k") errors.push(`row limit: 10,000 rows left the button at ${await face()}`);
+    await clickButton("Go to table, proc, or command");
+    await page.waitForSelector('[role="combobox"]', { timeout: 5_000 }).catch(() => errors.push("row limit: the palette did not open"));
+    await page.keyboard.type(">row limit");
+    await sleep(200);
+    await page.keyboard.press("Enter");
+    if (!(await menuOpen())) errors.push("row limit: the palette's Row limit… did not open the menu");
+    await pick("50,000 rows");
+    await sleep(200);
+    if ((await face()) !== "50k") errors.push(`row limit: 50,000 rows left the button at ${await face()}`);
+  }
+  // Two-row top bar plan S2: drag-select two lines with the mouse, the selection bar appears beside them; its Comment
+  // (after the 300 ms guard) comments both lines and the bar goes. No connection needed.
+  {
+    console.log("[step] selection bar: drag-select two lines, Comment");
+    const fail = (what) => errors.push(`selection bar: ${what}`);
+    const kept = await page.evaluate(() => window.__bench.editorText());
+    if (!(await page.evaluate(() => window.__bench.setEditorText("SELECT 1 AS s2_probe;\nSELECT 2 AS s2_probe;")))) fail("no query tab to type in");
+    else {
+      await sleep(300);
+      // The two probe lines as drawn (Monaco orders its line elements by its own rules, not by top).
+      const lines = await page.evaluate(() => {
+        const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("s2_probe"));
+        return [...(ed?.querySelectorAll(".view-line") ?? [])].filter((l) => l.textContent?.includes("s2_probe")).map((l) => {
+          const text = l.querySelector("span")?.getBoundingClientRect();
+          const r = l.getBoundingClientRect();
+          return { top: r.top, left: text?.left ?? r.left, right: text?.right ?? r.right, mid: r.top + r.height / 2 };
+        }).sort((a, b) => a.top - b.top);
+      });
+      if (lines.length !== 2) fail(`expected the two probe lines on screen, found ${lines.length}`);
+      else {
+        await page.mouse.move(lines[0].left + 1, lines[0].mid);
+        await page.mouse.down();
+        await page.mouse.move(lines[1].right - 1, lines[1].mid, { steps: 8 });
+        await page.mouse.up();
+        const shown = await page.waitForSelector("[data-q-selection-bar]", { visible: true, timeout: 3_000 }).then(() => true, () => false);
+        if (!shown) fail("the bar did not appear after a mouse selection");
+        else {
+          const labels = await page.evaluate(() => [...document.querySelectorAll("[data-q-selection-bar] button")].map((b) => b.getAttribute("aria-label")));
+          if (!labels[0]?.startsWith("Comment the selected lines") || !labels[1]?.startsWith("Run selection")) fail(`unexpected items: ${JSON.stringify(labels)}`);
+          // One row, 26 px, below the second line (the selection was made downwards), not over the selection.
+          const box = await page.evaluate(() => {
+            const r = document.querySelector("[data-q-selection-bar]").getBoundingClientRect();
+            const tops = [...document.querySelectorAll("[data-q-selection-bar] button")].map((b) => Math.round(b.getBoundingClientRect().top));
+            return { top: r.top, height: r.height, rows: new Set(tops).size };
+          });
+          if (box.rows !== 1 || box.height > 28) fail(`the bar is not one row: ${JSON.stringify(box)}`);
+          if (box.top < lines[1].top + 10) fail(`the bar covers the selection: bar top ${box.top}, last selected line top ${lines[1].top}`);
+          await shot("01t-selection-bar");
+          await sleep(350); // past the click guard
+          await page.click('[data-q-selection-bar] [data-q-sb="comment"]');
+          await sleep(300);
+          const text = await page.evaluate(() => window.__bench.editorText());
+          if (!/^-- SELECT 1 AS s2_probe;\r?\n-- SELECT 2 AS s2_probe;$/.test(text ?? "")) fail(`Comment did not comment both lines: ${JSON.stringify(text)}`);
+          if (await page.evaluate(() => !!document.querySelector("[data-q-selection-bar]"))) fail("the bar stayed after Comment");
+        }
+      }
+      await page.keyboard.press("Escape");
+      if (kept != null) await page.evaluate((t) => window.__bench.setEditorText(t), kept);
+    }
+  }
+  // Two-row top bar plan S6: the bars at 960 / 1100 / 1440 / 1920 px with Production, an open transaction and an update
+  // waiting. At each width: every toolbar inside the window, its buttons inside it and none over another, row 2's
+  // database tools in their form for that width (S5: Tools ▾ below 1280, icons below 1600, labels from 1600; the one-row
+  // layout, whose bar also holds row 1's items: Tools ▾'s icon alone below 1280, Tools ▾ below 1600, icons below 1920),
+  // with the two-row layout at least 30 px of drag area on each side of row 1's search, and the layout audit in both themes.
+  const BAR_WIDTHS = [960, 1100, 1440, 1920];
+  const checkBarWidths = async (p, layout, fail) => {
+    // The one-row layout's icons-only band (1600–1919 px) lies between the four widths: 1700 px checks it too.
+    for (const w of layout === "one-row" ? [...BAR_WIDTHS.slice(0, 3), 1700, BAR_WIDTHS[3]] : BAR_WIDTHS) {
+      await p.setViewport({ width: w, height: w === 960 ? 560 : 900 });
+      await sleep(400);
+      const r = await p.evaluate(() => {
+        const box = (e) => { const b = e?.getBoundingClientRect(); return b && b.width ? { l: Math.round(b.left), r: Math.round(b.right), t: Math.round(b.top), b: Math.round(b.bottom), w: Math.round(b.width) } : null; };
+        const bars = [...document.querySelectorAll('[role="toolbar"]')].filter((t) => t.closest("[data-top-bar], [data-focus-region='titlebar']"));
+        const tools = document.querySelector('[role="toolbar"][aria-label="Database tools"]');
+        return {
+          vw: innerWidth,
+          // A flex row that runs out of room spills its buttons past either edge (to the left when it is end-justified, which
+          // scrollWidth does not see), so each shown button is checked against its toolbar's box.
+          bars: bars.map((t) => {
+            const b = box(t);
+            const out = b && [...t.querySelectorAll("button")].filter((x) => !x.closest("[data-q-window-controls]") && x.getClientRects().length).some((x) => { const c = x.getBoundingClientRect(); return c.left < b.l - 1 || c.right > b.r + 1; });
+            return { name: t.getAttribute("aria-label"), ...b, overflow: out || t.scrollWidth > t.clientWidth + 1 };
+          }),
+          tools: [...(tools?.querySelectorAll("button") ?? [])].filter((b) => b.getClientRects().length).map((b) => ({ name: b.getAttribute("aria-label"), text: b.textContent.trim() })),
+          drags: ["left", "right"].map((s) => box(document.querySelector(`[data-q-drag="${s}"]`))),
+        };
+      });
+      for (const b of r.bars) {
+        if (!b.w) fail(`${w}: the ${b.name} toolbar has no width`);
+        else if (b.l < 0 || b.r > r.vw) fail(`${w}: the ${b.name} toolbar runs out of the window: ${JSON.stringify(b)} in ${r.vw}`);
+        if (b.overflow) fail(`${w}: the ${b.name} toolbar's buttons overflow it`);
+      }
+      for (let i = 0; i < r.bars.length; i++)
+        for (let j = i + 1; j < r.bars.length; j++) {
+          const a = r.bars[i], c = r.bars[j];
+          if (a.w && c.w && a.l < c.r && c.l < a.r && a.t < c.b && c.t < a.b) fail(`${w}: the ${a.name} and ${c.name} toolbars overlap: ${JSON.stringify([a, c])}`);
+        }
+      const names = r.tools.map((t) => t.name).join(", ");
+      const [fold, label] = layout === "two-row" ? [1280, 1600] : [1600, 1920];
+      const want = w < fold ? "Database tools" : "ER diagram (Ctrl+Shift+E), Import (Ctrl+Alt+I), Compare, Activity monitor";
+      if (names !== want) fail(`${w}: the database tools are ${JSON.stringify(names)}, not ${JSON.stringify(want)}`);
+      const labelled = r.tools.map((t) => t.text).join("|");
+      const wantText = w < fold ? (layout === "one-row" && w < 1280 ? "" : "Tools") : w < label ? "|||" : "ER diagram|Import|Compare|Monitor";
+      if (labelled !== wantText) fail(`${w}: the database tools read ${JSON.stringify(labelled)}, not ${JSON.stringify(wantText)}`);
+      if (layout === "two-row") for (const [i, d] of r.drags.entries()) if (!d || d.w < 30) fail(`${w}: ${i ? "right" : "left"} drag area under 30 px: ${JSON.stringify(d)}`);
+      console.log(`[bar] ${layout} ${w}px: toolbars ${r.bars.map((b) => `${b.name} ${b.l}-${b.r}`).join(", ")}${layout === "two-row" ? `; drag ${r.drags.map((d) => d?.w).join(" / ")} px` : ""}`);
+      await p.screenshot({ path: path.join(out, `01w-${layout}-${w}.png`) });
+      await auditLayout(`01w-${layout}`, p);
+    }
+  };
+  // Two-row top bar plan S4: row 1 as the desktop app draws it when the window has no system title bar (`?chrome=win`;
+  // the window buttons are drawn and do nothing in the browser), audited at the narrowest window (960×560) with
+  // Production, an open transaction and an update waiting (the stores only: nothing connects). No connection needed.
+  {
+    console.log("[step] title bar: ?chrome=win at 960 px with Production, a transaction and an update");
+    const fail = (what) => errors.push(`title bar: ${what}`);
+    // A context of its own: its fake Production tab never reaches the main page's saved workspace (localStorage).
+    const winContext = await browser.createBrowserContext();
+    const win = await winContext.newPage();
+    win.on("pageerror", (e) => fail(`pageerror: ${e.message}`));
+    win.on("console", (m) => { if (m.type() === "error") fail(`console: ${m.text()}`); });
+    try {
+      await win.setViewport({ width: 960, height: 560 });
+      await win.goto(`http://127.0.0.1:${uiPort}/?bench&chrome=win`, { waitUntil: "domcontentloaded" });
+      await win.waitForFunction(() => window.__bench?.ready === true, { timeout: 30_000 });
+      await win.waitForSelector(".monaco-editor", { timeout: 30_000 });
+      if (!(await win.evaluate(() => window.__bench.showProdTxUpdate()))) fail("no tab to show on Production");
+      await win.waitForSelector('[data-q-window-controls] button[aria-label="Close"]', { timeout: 5_000 }).catch(() => fail("no window buttons in row 1"));
+      await win.waitForFunction(() => !!document.querySelector('button[aria-label="Update to Querithm 9.9.9"]') && document.body.innerText.includes("PROD"), { timeout: 5_000 }).catch(() => fail("Update or PROD not shown"));
+      await sleep(500);
+      const r = await win.evaluate(() => {
+        const box = (e) => { const b = e?.getBoundingClientRect(); return b ? { l: Math.round(b.left), r: Math.round(b.right), t: Math.round(b.top), w: Math.round(b.width), h: Math.round(b.height) } : null; };
+        const row1 = document.querySelector('[data-focus-region="titlebar"]');
+        const ctl = [...document.querySelectorAll("[data-q-window-controls] button")];
+        const label = (b) => b.getAttribute("aria-label");
+        return {
+          vw: innerWidth,
+          row1: box(row1),
+          buttons: ctl.map((b) => ({ name: label(b), tab: b.tabIndex, ...box(b) })),
+          update: box(document.querySelector('button[aria-label="Update to Querithm 9.9.9"]')),
+          drags: ["left", "right"].map((s) => box(document.querySelector(`[data-q-drag="${s}"]`))),
+          tx: [...document.querySelectorAll('[role="toolbar"][aria-label="Query"] button')].map(label).filter((n) => /^(Commit|Roll back)/.test(n ?? "")),
+        };
+      });
+      const names = r.buttons.map((b) => b.name);
+      if (names.join() !== "Minimize,Maximize,Close") fail(`window buttons are ${JSON.stringify(names)}`);
+      for (const b of r.buttons) if (b.w !== 46 || b.h !== 32 || b.t !== 0 || b.tab !== -1) fail(`${b.name} is not a 46 × 32 button at the top, out of the Tab order: ${JSON.stringify(b)}`);
+      if (r.buttons.at(-1)?.r !== r.vw) fail(`Close does not reach the window's right edge: ${JSON.stringify(r.buttons.at(-1))} in ${r.vw}`);
+      if (!r.update || !r.buttons[0] || r.update.r > r.buttons[0].l) fail(`Update is not left of the window buttons: ${JSON.stringify(r.update)}`);
+      for (const [i, d] of r.drags.entries()) if (!d || d.w < 30) fail(`${i ? "right" : "left"} drag area under 30 px at 960: ${JSON.stringify(d)}`);
+      if (r.tx.length !== 2) fail(`Commit and Roll back not both in row 2: ${JSON.stringify(r.tx)}`);
+      if (r.row1?.h !== 32) fail(`row 1 is not 32 px: ${JSON.stringify(r.row1)}`);
+      // Inert in the browser: Close leaves the page as it was.
+      await win.click('[data-q-window-controls] button[aria-label="Close"]');
+      await sleep(200);
+      if (!(await win.$('[data-q-window-controls]'))) fail("Close did something in the browser");
+      await checkBarWidths(win, "two-row", fail);
+    } catch (e) {
+      fail(`step failed: ${e.message}`);
+    } finally {
+      await winContext.close();
+    }
+    // Plan S6: the one-row layout (Title bar › System, Linux, the browser) at the same widths and with the same state.
+    console.log("[step] title bar: the one-row layout at 960 / 1100 / 1440 / 1920 px with Production, a transaction and an update");
+    const oneContext = await browser.createBrowserContext();
+    const one = await oneContext.newPage();
+    const failOne = (what) => errors.push(`one-row bar: ${what}`);
+    one.on("pageerror", (e) => failOne(`pageerror: ${e.message}`));
+    one.on("console", (m) => { if (m.type() === "error") failOne(`console: ${m.text()}`); });
+    try {
+      await one.setViewport({ width: 960, height: 560 });
+      await one.goto(`http://127.0.0.1:${uiPort}/?bench`, { waitUntil: "domcontentloaded" });
+      await one.waitForFunction(() => window.__bench?.ready === true, { timeout: 30_000 });
+      await one.waitForSelector(".monaco-editor", { timeout: 30_000 });
+      if (!(await one.evaluate(() => window.__bench.showProdTxUpdate()))) failOne("no tab to show on Production");
+      await one.waitForFunction(() => !!document.querySelector('button[aria-label="Update to Querithm 9.9.9"]') && document.body.innerText.includes("PROD"), { timeout: 5_000 }).catch(() => failOne("Update or PROD not shown"));
+      if (await one.$('[data-focus-region="titlebar"]')) failOne("row 1 shown in the one-row layout");
+      await checkBarWidths(one, "one-row", failOne);
+    } catch (e) {
+      failOne(`step failed: ${e.message}`);
+    } finally {
+      await oneContext.close();
     }
   }
   const fx = await page.evaluate((host, password, port) => window.__bench.setupFixture({ host, port, user: "sa", password, db: "SalesDB" }), mssqlHost, MSSQL_PW, mssqlPort);
@@ -2993,6 +3206,56 @@ try {
     if (!arrived) errors.push(`${key}: many result sets: 10 SELECTs did not give 10 result set chips: ${await page.evaluate(() => [...document.querySelectorAll("[data-q-chip]")].map((c) => c.getAttribute("data-q-chip")).join(" "))}`);
     else await checkManyChips(`${key}: many result sets`);
   };
+
+  /**
+   * S0 of the two-row top bar plan (docs/AuditReport/2026-12-21-two-row-top-bar.md): select two lines, Ctrl+/ (the
+   * selection stays), F5. Nothing runs and a toast says why; with the selection gone the whole script, now only
+   * comments, runs nothing either. "Nothing runs": the result's run picker keeps the run it showed before.
+   */
+  const commentsOnlyRunsNothing = async (key) => {
+    console.log(`[step] ${key}: F5 on a comments-only selection runs nothing`);
+    const fail = (what) => errors.push(`${key}: comments-only F5: ${what}`);
+    const runShown = () => page.evaluate(() => document.querySelector("[data-q-run-picker]")?.getAttribute("aria-label") ?? "");
+    const toastShown = (text) => page.waitForFunction((t) => document.body.innerText.includes(t), { timeout: 5_000 }, text).then(() => true, () => false);
+    await page.evaluate(() => window.__bench.setEditorText("SELECT 41 AS s0_probe;\nSELECT 42 AS s0_probe;"));
+    await page.evaluate(() => {
+      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("s0_probe"));
+      ed?.querySelector("textarea")?.focus();
+    });
+    // Both lines: Ctrl+Home, Shift+Down, Shift+End.
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.down("Shift"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("End"); await page.keyboard.up("Shift");
+    await page.keyboard.down("Control"); await page.keyboard.press("Slash"); await page.keyboard.up("Control");
+    await sleep(300);
+    const commented = await page.evaluate(() => window.__bench.editorText());
+    if (!/^-- SELECT 41 AS s0_probe;\r?\n-- SELECT 42 AS s0_probe;$/m.test(commented ?? "")) fail(`Ctrl+/ did not comment both lines: ${JSON.stringify(commented)}`);
+    const before = await runShown();
+    await page.keyboard.press("F5");
+    if (!(await toastShown("The selection is only comments. Press Esc, then F5 to run the script."))) fail("no toast after F5 on the commented selection");
+    await sleep(1500);
+    if ((await runShown()) !== before) fail(`a run started for the commented selection: ${await runShown()} (was ${before})`);
+    await shot(`25g-${key}-comments-only-selection`);
+    // Esc drops the selection: the whole script is the two commented lines, so it runs nothing either.
+    await page.keyboard.press("Escape");
+    await page.keyboard.press("F5");
+    if (!(await toastShown("The script is only comments, so there is nothing to run."))) fail("no toast after Esc, F5 on a script of comments only");
+    await sleep(1500);
+    if ((await runShown()) !== before) fail(`a run started for the script of comments only: ${await runShown()} (was ${before})`);
+    // One real line in a selection still runs.
+    await page.evaluate(() => window.__bench.setEditorText("-- SELECT 41 AS s0_probe;\nSELECT 43 AS s0_ran;"));
+    await page.evaluate(() => {
+      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("s0_ran"));
+      ed?.querySelector("textarea")?.focus();
+    });
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.down("Shift"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("End"); await page.keyboard.up("Shift");
+    await page.keyboard.press("F5");
+    await page.waitForFunction((b) => (document.querySelector("[data-q-run-picker]")?.getAttribute("aria-label") ?? "") !== b, { timeout: 15_000 }, before)
+      .catch(() => fail("a selection holding one real statement and a commented line did not run"));
+    await sleep(500);
+    await page.keyboard.press("Escape");
+  };
+
   /** A file engine's critical workflow: profile on a picked empty file with writes allowed → execute → grid edit → import → a refusal. */
   const fileEngine = async (e) => {
     console.log(`[step] ${e.label} file database`);
@@ -3063,6 +3326,7 @@ try {
         await page.waitForFunction(() => !!document.querySelector("[data-q-edit-toggle]:not([aria-disabled])"), { timeout: 15_000 })
           .catch(async () => errors.push(`${e.key}: Edit did not appear for the table the script itself created: ${await page.evaluate(() => document.querySelector("[data-q-edit-toggle]")?.getAttribute("title") ?? "no toggle")}`));
         if (e.key === "sqlite") await runMarkLooksTheSame(e.key);
+        if (e.key === "sqlite") await commentsOnlyRunsNothing(e.key);
         if (e.key === "sqlite") await compareWithServerStep(e.key);
         if (e.key === "sqlite") await manyResultSetsOn(e.key);
         // Grid edit on SQLite (dynamically typed column v): applied, then read from the file outside Querithm, on a result

@@ -267,6 +267,14 @@ html {
      neighbour (--q-hover) in seven App Themes. */
   --q-tab-edge: color-mix(in srgb, var(--q-line-strong) 85%, var(--q-fg));
   --q-tab-sep: color-mix(in srgb, var(--q-line-strong) 65%, var(--q-line));
+  /* The window buttons of the two-row title bar (WindowControls.tsx, plan S4): a ghost fill of the text colour on hover
+     and pressed, and Close in Windows' own red with a white glyph (5.66:1 and 7.13:1). Derived or fixed, so every App
+     Theme inherits them (contrast.test.ts checks them over --q-panel-2, row 1's surface, in all of them). */
+  --q-caption-hover: color-mix(in srgb, var(--q-fg) 10%, transparent);
+  --q-caption-pressed: color-mix(in srgb, var(--q-fg) 18%, transparent);
+  --q-caption-close-hover: #c42b1c;
+  --q-caption-close-pressed: #a8251a;
+  --q-caption-close-fg: #fff;
 }
 
 html,
@@ -318,9 +326,32 @@ select {
    1 px inset default (checked in Chrome on the built CSS). */
 /* The bar's focus ring sits outside the control, 2 px: the 1 px inset default disappears on a bordered control.
    :where() keeps it at the default's specificity (it wins by coming later), so a solid button's own ring wins in the bar. */
-:where(.q-topbar) :focus-visible {
+:where(.q-topbar, .q-titlebar) :focus-visible {
   outline: 2px solid var(--q-focus-ring, var(--q-accent));
   outline-offset: 1px;
+}
+/* The window buttons (WindowControls.tsx): unlayered like the rings above. In a window that is not focused the glyphs
+   take the muted colour, as the system's do (<html data-window-focused>, set without React state). */
+.q-caption-btn {
+  color: var(--q-fg);
+  background: transparent;
+}
+.q-caption-btn:hover {
+  background: var(--q-caption-hover);
+}
+.q-caption-btn:active {
+  background: var(--q-caption-pressed);
+}
+.q-caption-close:hover {
+  background: var(--q-caption-close-hover);
+  color: var(--q-caption-close-fg);
+}
+.q-caption-close:active {
+  background: var(--q-caption-close-pressed);
+  color: var(--q-caption-close-fg);
+}
+html[data-window-focused="false"] .q-caption-btn:not(:hover) {
+  color: var(--q-muted);
 }
 /* The ring sits 2 px off a solid fill: on several themes the ring and the fill are the same hue (State Critic V6). */
 .q-btn-primary:focus-visible,
@@ -1574,6 +1605,50 @@ select {
   background-color: transparent !important;
   border-color: transparent !important;
 }
+/* The selection bar (src/editor/selectionBar.ts, two-row top bar S2): Comment │ Run selection beside a mouse selection.
+   26 px tall with 2 px of margin (BAR_ROOM_PX = 30). */
+.monaco-editor .q-selection-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 26px;
+  margin: 2px 0;
+  padding: 0 2px;
+  background: var(--q-raised);
+  border: 1px solid var(--q-line-strong);
+  border-radius: 6px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  font: 12px var(--font-sans);
+  color: var(--q-fg);
+  white-space: nowrap;
+  user-select: none;
+}
+.monaco-editor .q-selection-bar .q-sb-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.monaco-editor .q-selection-bar .q-sb-btn:hover:not([aria-disabled="true"]) { background: var(--q-hover); }
+.monaco-editor .q-selection-bar .q-sb-btn[aria-disabled="true"] { opacity: 0.5; cursor: default; }
+.monaco-editor .q-selection-bar .q-sb-run:not([data-q-prod="true"]) { color: var(--q-ok); font-weight: 600; }
+.monaco-editor .q-selection-bar .q-sb-run[data-q-prod="true"] { font-weight: 700; }
+.monaco-editor .q-selection-bar kbd {
+  padding: 0 4px;
+  border: 1px solid var(--q-line);
+  border-radius: 3px;
+  font: 10px var(--font-mono);
+  color: var(--q-muted);
+}
+.monaco-editor .q-selection-bar .q-sb-sep { width: 1px; height: 14px; background: var(--q-line-strong); }
+.monaco-editor .q-selection-bar .q-sb-off { padding: 0 4px; color: var(--q-muted); }
 .q-pair-match {
   background: color-mix(in srgb, var(--q-accent) 12%, transparent);
   border-bottom: 2px solid var(--q-accent);

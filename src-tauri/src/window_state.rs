@@ -24,7 +24,7 @@ use crate::{close, shell_log};
 /// Beside grants.json in the app config directory.
 pub const FILE: &str = "window-state.json";
 
-/// What is kept. Not visibility (the window always opens shown) and not decorations (fixed in tauri.conf.json).
+/// What is kept. Not visibility (the window always opens shown) and not decorations (the Title bar setting's, chrome.rs).
 pub fn flags() -> StateFlags {
     StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED | StateFlags::FULLSCREEN
 }

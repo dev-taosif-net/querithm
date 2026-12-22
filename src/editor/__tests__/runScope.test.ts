@@ -6,9 +6,11 @@ import { useProfiles } from "../../store/profiles";
 const h = vi.hoisted(() => ({ editor: undefined as unknown, model: undefined as unknown }));
 vi.mock("../monaco", async () => ({ monaco: (await import("./fakeMonaco")).fake.monaco }));
 vi.mock("../editors", () => ({ editorForTab: () => h.editor, getModel: () => h.model, focusedEditor: () => undefined }));
+const refresh = vi.hoisted(() => vi.fn());
+vi.mock("../selectionScope", () => ({ refreshSelectionScope: refresh }));
 
 import { clearRunScope, markedRange, runScopeRange, scopeClasses, showCommentScope, showRunScope } from "../runScope";
-import { ENGINES } from "../../engines";
+import { dialectOf, ENGINE_LIST, ENGINES } from "../../engines";
 import type { Engine } from "../../ipc/contract";
 
 const SCRIPT = "SELECT 1;\n\nDELETE FROM t\nWHERE id < 5;\n";
@@ -38,6 +40,19 @@ describe("runScopeRange: what a Run control executes", () => {
   it("nothing to run is null (empty or blank script)", () => {
     expect(runScopeRange("", null, 0, "auto", "tsql")).toBeNull();
     expect(runScopeRange("  \n ", null, 1, "statement", "pg")).toBeNull();
+  });
+
+  // S0 of the two-row top bar plan: Run sends nothing for comments or blank space, so its mark shows nothing either.
+  it.each(ENGINE_LIST)("%s: a selection or script of comments only, or of blank space, is not marked", (engine) => {
+    const d = dialectOf(engine);
+    const text = "-- SELECT 1;\n/* SELECT 2; */\n\n  \nSELECT 3;";
+    const gap = text.indexOf("\n\n");
+    expect(runScopeRange(text, { start: 0, end: gap }, 0, "auto", d)).toBeNull();
+    expect(runScopeRange(text, { start: gap, end: gap + 4 }, 0, "auto", d)).toBeNull();
+    expect(runScopeRange(text, { start: 0, end: text.length }, 0, "statement", d)).toEqual({ start: 0, end: text.length });
+    expect(runScopeRange("-- a\n/* b */", null, 0, "auto", d)).toBeNull();
+    expect(runScopeRange("-- a\n/* b */", null, 2, "statement", d)).toBeNull();
+    expect(runScopeRange(text, null, 0, "auto", d)).toEqual({ start: 0, end: text.length });
   });
 });
 
@@ -93,6 +108,21 @@ describe("showRunScope / clearRunScope", () => {
     expect(d.options).toEqual({ className: "q-run-scope", isWholeLine: false });
     expect(bar.options).toEqual({ linesDecorationsClassName: "q-run-scope-bar", isWholeLine: false });
     expect(barLines()).toEqual([1, 4]);
+  });
+
+  it("reads whether the selection is only comments as it shows, so Run's count says it before the press (two-row top bar S1)", () => {
+    refresh.mockClear();
+    showRunScope("t1", "auto");
+    expect(refresh).toHaveBeenCalledWith("t1");
+  });
+
+  it("a comments-only selection is not marked: Run sends nothing for it (S0)", () => {
+    model.text = "-- SELECT 1;\n-- SELECT 2;\nSELECT 3;";
+    ed.selection = new FakeRange(1, 1, 2, 13);
+    ed.createDecorationsCollection.mockClear();
+    showRunScope("t1", "auto");
+    expect(ed.createDecorationsCollection).not.toHaveBeenCalled();
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(false);
   });
 
   it("marks a selection exactly, in the same look as a statement", () => {

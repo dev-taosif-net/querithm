@@ -44,6 +44,12 @@ export class FakeModel {
   setValue(text: string) { this.text = text; this.version++; this.listeners.forEach((l) => l()); }
 }
 
+/** Adds a listener whose dispose really removes it. */
+function listen<T>(set: Set<T>, cb: T) {
+  set.add(cb);
+  return { dispose: () => void set.delete(cb) };
+}
+
 export class FakeEditor {
   model: FakeModel | null = null;
   position: Pos | null = { lineNumber: 1, column: 1 };
@@ -55,10 +61,10 @@ export class FakeEditor {
   disposed = false;
   edits: Array<{ source: string; edits: Array<{ range: unknown; text: string }> }> = [];
   options: Record<string, unknown> = {};
-  contentCbs: Array<(e: unknown) => void> = [];
-  modelCbs: Array<() => void> = [];
-  disposeCbs: Array<() => void> = [];
-  onDidDispose(cb: () => void) { this.disposeCbs.push(cb); return { dispose() {} }; }
+  contentCbs = new Set<(e: unknown) => void>();
+  modelCbs = new Set<() => void>();
+  disposeCbs = new Set<() => void>();
+  onDidDispose(cb: () => void) { return listen(this.disposeCbs, cb); }
   triggered: string[] = [];
   actions: Array<{ id: string; label: string; precondition?: string; contextMenuGroupId?: string; run: (ed: FakeEditor) => void }> = [];
   addAction(a: FakeEditor["actions"][number]) { this.actions.push(a); return { dispose() {} }; }
@@ -83,6 +89,30 @@ export class FakeEditor {
   getDomNode() { return this.dom; }
   selectionCbs = new Set<(e: unknown) => void>();
   onDidChangeCursorSelection(cb: (e: unknown) => void) { this.selectionCbs.add(cb); return { dispose: () => void this.selectionCbs.delete(cb) }; }
+  mouseUpCbs = new Set<(e: unknown) => void>();
+  onMouseUp(cb: (e: unknown) => void) { return listen(this.mouseUpCbs, cb); }
+  mouseDownCbs = new Set<(e: unknown) => void>();
+  onMouseDown(cb: (e: unknown) => void) { return listen(this.mouseDownCbs, cb); }
+  scrollCbs = new Set<(e: unknown) => void>();
+  onDidScrollChange(cb: (e: unknown) => void) { return listen(this.scrollCbs, cb); }
+  layoutCbs = new Set<(e: unknown) => void>();
+  onDidLayoutChange(cb: (e: unknown) => void) { return listen(this.layoutCbs, cb); }
+  blurCbs = new Set<() => void>();
+  onDidBlurEditorWidget(cb: () => void) { return listen(this.blurCbs, cb); }
+  /** Content widgets shown (addContentWidget), by id. */
+  widgets = new Map<string, { getId(): string; getDomNode(): unknown; getPosition(): unknown }>();
+  addContentWidget(w: { getId(): string; getDomNode(): unknown; getPosition(): unknown }) { this.widgets.set(w.getId(), w); }
+  removeContentWidget(w: { getId(): string }) { this.widgets.delete(w.getId()); }
+  layoutContentWidget = vi.fn();
+  /** The view: 20 px lines from the top of the editor, `viewHeight` tall, scrolled by `scrollTop`. */
+  viewHeight = 400;
+  scrollTop = 0;
+  getScrolledVisiblePosition(p: Pos) { return { top: (p.lineNumber - 1) * 20 - this.scrollTop, left: (p.column - 1) * 8, height: 20 }; }
+  getLayoutInfo() { return { height: this.viewHeight, horizontalScrollbarHeight: 0 }; }
+  /** Listeners still registered, of every kind (a disposed editor or feature leaves none of its own). */
+  liveListeners() {
+    return [this.contentCbs, this.modelCbs, this.mouseUpCbs, this.mouseDownCbs, this.scrollCbs, this.layoutCbs, this.blurCbs, this.keyDownCbs, this.selectionCbs, this.languageCbs].reduce((n, s) => n + s.size, 0);
+  }
   cursorPositionCbs: Array<(e: unknown) => void> = [];
   onDidChangeCursorPosition(cb: (e: unknown) => void) { this.cursorPositionCbs.push(cb); return { dispose() {} }; }
   constructor(public host: unknown, public opts: Record<string, unknown>) {}
@@ -97,7 +127,7 @@ export class FakeEditor {
   getPosition() { return this.position; }
   getSelection() { return this.selection; }
   hasTextFocus() { return this.focus; }
-  dispose() { this.disposed = true; this.disposeCbs.forEach((cb) => cb()); }
+  dispose() { this.disposed = true; [...this.disposeCbs].forEach((cb) => cb()); }
   executeEdits(source: string, edits: Array<{ range: unknown; text: string }>) { this.edits.push({ source, edits }); return true; }
   pushUndoStop() { this.undoStops++; }
   triggerArgs: unknown[] = [];
@@ -108,14 +138,14 @@ export class FakeEditor {
     if (id === "editor.action.triggerSuggest" && this.suggestVisible) { this.refused.push(`${source}:${id}`); return; }
     this.triggered.push(`${source}:${id}`); this.triggerArgs.push(args);
   }
-  keyDownCbs: Array<(e: { keyCode: number }) => void> = [];
-  onKeyDown(cb: (e: { keyCode: number }) => void) { this.keyDownCbs.push(cb); return { dispose() {} }; }
+  keyDownCbs = new Set<(e: any) => void>();
+  onKeyDown(cb: (e: any) => void) { return listen(this.keyDownCbs, cb); }
   /** Simulates a key typed in the editor (Monaco's KeyCode numbers). */
   pressKey(keyCode: number) { this.keyDownCbs.forEach((cb) => cb({ keyCode })); }
-  onDidChangeModelContent(cb: (e: unknown) => void) { this.contentCbs.push(cb); return { dispose() {} }; }
-  onDidChangeModel(cb: () => void) { this.modelCbs.push(cb); return { dispose() {} }; }
-  languageCbs: Array<() => void> = [];
-  onDidChangeModelLanguage(cb: () => void) { this.languageCbs.push(cb); return { dispose() {} }; }
+  onDidChangeModelContent(cb: (e: unknown) => void) { return listen(this.contentCbs, cb); }
+  onDidChangeModel(cb: () => void) { return listen(this.modelCbs, cb); }
+  languageCbs = new Set<() => void>();
+  onDidChangeModelLanguage(cb: () => void) { return listen(this.languageCbs, cb); }
 }
 
 /** A diff editor: only what the font update touches. */

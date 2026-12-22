@@ -2,7 +2,7 @@
 // its trigger (or at a point), ↑/↓/Home/End move between items, Enter/Space activates, → opens a submenu and ← or Esc
 // closes it, Esc or Tab closes the menu and Esc returns focus to the trigger. An unavailable item stays focusable and
 // says why instead of only greying out.
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { useDismiss } from "./dismiss";
 
@@ -12,6 +12,8 @@ export type MenuEntry =
       run: () => void;
       /** Secondary text after the label ("runs the query"). */
       detail?: string;
+      /** A sentence under the item, wrapped (the row limit's No limit warning); part of the item's name. */
+      note?: string;
       /** Shortcut shown at the right. */
       hint?: string;
       /** Tooltip on the item (more than the label holds, e.g. the column names an export writes). */
@@ -48,8 +50,8 @@ function MenuItems({ items, onClose, subOpen, onSub, itemRefs }: {
     it === "sep" ? (
       <div key={i} role="separator" className="my-1 mx-1.5 border-t border-line" />
     ) : (
+      <Fragment key={i}>
       <button
-        key={i}
         ref={(el) => {
           if (itemRefs) itemRefs[i] = el;
         }}
@@ -61,7 +63,7 @@ function MenuItems({ items, onClose, subOpen, onSub, itemRefs }: {
         aria-haspopup={it.sub ? "menu" : undefined}
         aria-expanded={it.sub ? subOpen === i : undefined}
         // The visible parts sit in separate spans, which a computed name would run together ("runCtrl+L").
-        aria-label={[it.label, it.detail, it.unavailable].filter(Boolean).join(", ")}
+        aria-label={[it.label, it.detail, it.unavailable, it.note].filter(Boolean).join(", ")}
         aria-keyshortcuts={it.hint || undefined}
         title={it.title}
         className={`q-hl h-[28px] px-2.5 rounded flex items-center gap-2 text-left shrink-0 focus:outline-none ${it.bold ? "font-semibold" : ""} ${it.unavailable ? "text-muted" : "text-fg hover:bg-active focus:bg-active"} ${it.sub && subOpen === i ? "bg-active" : ""}`}
@@ -99,6 +101,9 @@ function MenuItems({ items, onClose, subOpen, onSub, itemRefs }: {
           </svg>
         )}
       </button>
+      {/* Under the item, not in it: a control's label never wraps (the layout audit), the note may. The item's name says it. */}
+      {it.note && <div aria-hidden className="px-2.5 pb-1 max-w-[260px] text-muted text-[11px] leading-snug">{it.note}</div>}
+      </Fragment>
     ),
   );
 }

@@ -24,6 +24,7 @@ vi.mock("../toolActions", () => ({ closeTool: (id: string) => h.closeTool(id) })
 vi.mock("../actions", () => ({ ...h.actions, workspaceHooks: {} }));
 vi.mock("../commands", () => ({
   commands: [
+    { id: "c", title: "Row limit…", category: "Query", keys: [], keywords: ["max rows", "unlimited", "rows fetched"], run: () => h.cmdRun("c") },
     { id: "a", title: "Format document", category: "Edit", keys: ["Ctrl+K"], run: () => h.cmdRun("a") },
     { id: "b", title: "Run query", category: "Query", keys: ["F5"], run: () => { throw new Error("kaboom"); } },
   ],
@@ -121,6 +122,18 @@ describe("Palette", () => {
     fireEvent.mouseEnter(screen.getByText("Run query"));
     fireEvent.mouseDown(screen.getByText("Format document"));
     expect(h.cmdRun).toHaveBeenCalled();
+  });
+
+  // Two-row top bar plan S1: the row limit left Settings; its old words still find the command that opens its menu.
+  it.each([">row limit", ">max rows", ">unlimited", ">rows fetched"])("a command is also found by its keywords: %s finds Row limit…", async (q) => {
+    const user = userEvent.setup();
+    render(<Palette />);
+    open({ mode: "commands", initial: "" });
+    await user.type(screen.getByRole("combobox"), q);
+    expect(screen.getByText("Row limit…")).toBeInTheDocument();
+    expect(screen.queryByText("Format document")).toBeNull();
+    await user.keyboard("{Enter}");
+    expect(h.cmdRun).toHaveBeenCalledWith("c");
   });
 
   it("shows 'No matches.' for an unmatched query", async () => {

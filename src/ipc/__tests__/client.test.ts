@@ -138,6 +138,7 @@ describe("shell", () => {
     await shell.appInfo();
     await shell.resultsDiscard("e1");
     await shell.themeKeep("light #0f1117 #ffffff");
+    await shell.chromeKeep("system");
     expect(invoke.mock.calls).toEqual([
       ["secret_set", { profileId: "p", secret: "s" }],
       ["secret_delete", { profileId: "p" }],
@@ -147,6 +148,7 @@ describe("shell", () => {
       ["app_info"],
       ["results_discard", { executionId: "e1" }],
       ["app_theme_keep", { theme: "light #0f1117 #ffffff" }],
+      ["app_chrome_keep", { style: "system" }],
     ]);
   });
 });

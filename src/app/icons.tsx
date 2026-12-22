@@ -169,6 +169,15 @@ const paths = {
   step: <path d="M5 5v14M9 12h10M15 8l4 4-4 4" />,
   // A list of everything (the result set chips' "≡ N", as the tab strip's end button draws it).
   list: <path d="M4 6h16M4 12h16M4 18h10" />,
+  /** The row limit (top bar): three rows stopping at a heavier bar. */
+  rowLimit: (
+    <>
+      <path d="M6 4.5h12M6 9h12M6 13.5h12" />
+      <path d="M3.5 19h17" strokeWidth="3" />
+    </>
+  ),
+  /** Import data (top bar, two-row plan S5): an arrow going into a box, unlike Export's `download`. */
+  import: <path d="M3 12h11M10 8l4 4-4 4M14 4h6v16h-6" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof paths;

@@ -1,10 +1,10 @@
-// F6 / Shift+F6 (§12 Keyboard model): move focus between the top bar, the Object Explorer, the tab strip, the active
-// tab's editor and its results panel, as SSMS and VS Code do. Tab indents in Monaco, so this is the keyboard way out of
-// the editor.
+// F6 / Shift+F6 (§12 Keyboard model): move focus between the title bar (row 1 of the two-row layout, when shown), the
+// top bar, the Object Explorer, the tab strip, the active tab's editor and its results panel, as SSMS and VS Code do.
+// Tab indents in Monaco, so this is the keyboard way out of the editor.
 import { useTabs } from "../store/tabs";
 import { editorForTab } from "../editor/editors";
 
-const ORDER = ["toolbar", "explorer", "tabs", "editor", "results"] as const;
+const ORDER = ["titlebar", "toolbar", "explorer", "tabs", "editor", "results"] as const;
 type Region = (typeof ORDER)[number];
 
 /** On screen: laid out, and not inside a part hidden from the user (a closed or slid-in auto-hide Explorer). */

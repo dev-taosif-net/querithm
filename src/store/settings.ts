@@ -3,6 +3,7 @@ import type { KeywordCase } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { withTimeLimit } from "../ipc/timeLimit";
 import { joinBinding, splitBinding, UNBOUND, usableShortcut } from "../app/shortcuts";
+import { platformOf } from "../app/platform";
 import { toast } from "./ui";
 import { DEFAULT_SYNTAX_CHOICE, SYNTAX_CHOICES, SYNTAX_THEME_IDS, type SyntaxChoice, type SyntaxThemeId } from "../editor/syntaxTheme";
 import { DARK_APP_THEME_IDS, LIGHT_APP_THEME_IDS } from "../theme/appThemes";
@@ -52,6 +53,8 @@ export interface Settings {
   gridRowDensity: string;
   minimap: boolean;
   wordWrap: boolean;
+  /** After a mouse selection, a small bar in the editor offers Comment and Run selection (two-row top bar plan S2). */
+  selectionActions: boolean;
   /** Default row limit per result set; 0 = unlimited (§7 Row fetch limits). */
   maxRows: number;
   statisticsIo: boolean;
@@ -142,6 +145,13 @@ export interface Settings {
   /** Interface scale in percent (L26): the webview's page zoom, so text, the grid and the editor grow together (src/app/uiScale.ts). */
   uiScale: number;
   /**
+   * The Title bar setting (two-row top bar plan S3/S4, §3.2): "app" has no system title bar on Windows and macOS, and the
+   * app draws row 1 (search, History, Settings, the window buttons) above the top bar; "system" keeps the system's title
+   * bar and one row of tools. The shell builds the window with it at the next start (src/app/windowChrome.ts,
+   * src-tauri/src/chrome.rs). On Linux its default is "system" (the native frame, plan §3.3).
+   */
+  titleBar: TitleBarStyle;
+  /**
    * Production confirmations (§13 rule 7, §16 2026-11-18 / 2026-11-27): "strict" (first run + destructive + writes),
    * "risky" (default: destructive + writes, SELECT runs without asking), or "off". The sidecar enforces it and owns
    * the value (store.db key `guard.prodConfirmations`, PROD_GUARD_KEY), so it is not part of ui.settings.
@@ -169,6 +179,10 @@ export function parseProdGuardSetting(valueJson: string | null | undefined): Pro
 
 export const TAB_LAYOUTS = ["singleLine", "numbered", "twoLine", "guard"] as const;
 export type TabLayout = (typeof TAB_LAYOUTS)[number];
+
+/** The Title bar setting's values: `Querithm (two rows)` and `System`. */
+export const TITLE_BAR_STYLES = ["app", "system"] as const;
+export type TitleBarStyle = (typeof TITLE_BAR_STYLES)[number];
 /** One line, 32 px high; the two-line layouts are 40 px (the strip and the Object Explorer's header follow it). */
 export const isSingleLineLayout = (l: TabLayout) => l === "singleLine" || l === "numbered";
 
@@ -208,6 +222,7 @@ export const defaultSettings: Settings = {
   gridRowDensity: "comfortable",
   minimap: true,
   wordWrap: false,
+  selectionActions: true,
   maxRows: 50_000,
   statisticsIo: false,
   statisticsTime: true,
@@ -249,6 +264,8 @@ export const defaultSettings: Settings = {
   resultLayout: "tabs",
   diffLayout: "sideBySide",
   uiScale: 100,
+  // The shell's default too (chrome.rs): no file kept starts Windows and macOS with the app's title bar.
+  titleBar: platformOf() === "linux" ? "system" : "app",
   prodConfirmations: "risky",
 };
 
@@ -273,6 +290,7 @@ const choices: Partial<Record<keyof Settings, readonly string[]>> = {
   syntaxColors: SYNTAX_CHOICES,
   keywordCase: ["upper", "lower", "preserve"],
   tabLayout: TAB_LAYOUTS,
+  titleBar: TITLE_BAR_STYLES,
   commentPlacement: ["indent", "column1"],
   mysqlLineCommentStyle: ["-- ", "# "],
   prodConfirmations: PROD_CONFIRM_MODES,

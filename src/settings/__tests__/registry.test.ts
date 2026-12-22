@@ -3,8 +3,10 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../../ipc/client", () => ({ rpc: vi.fn(async () => undefined) }));
 
 import { defaultSettings, type Settings } from "../../store/settings";
+import { platformOf } from "../../app/platform";
+import { titleBarDescription } from "../../app/windowChrome";
 import { ENGINE_LIST, ENGINES } from "../../engines";
-import { defaultsOf, defOf, isModified, notRows, pages, searchPages, searchSettings, settingDefs } from "../registry";
+import { defaultsOf, defOf, isModified, notRows, pages, searchElsewhere, searchPages, searchSettings, settingDefs } from "../registry";
 
 const s = (over: Partial<Settings> = {}): Settings => ({ ...defaultSettings, ...over });
 
@@ -13,6 +15,46 @@ describe("settings registry", () => {
     const shown = settingDefs.flatMap((d) => d.keys);
     expect(new Set(shown).size).toBe(shown.length);
     expect([...shown, ...notRows].sort()).toEqual(Object.keys(defaultSettings).sort());
+  });
+
+  // Two-row top bar plan S1 (owner 2026-12-21): the row limit is set only from the toolbar's row-limit button.
+  it("the row limit is no Settings row; a search for it finds where it lives instead of nothing", () => {
+    expect(settingDefs.some((d) => d.keys.includes("maxRows"))).toBe(false);
+    expect(notRows).toContain("maxRows");
+    for (const q of ["row limit", "max rows", "unlimited", "Rows fetched", "no limit"]) {
+      expect(searchSettings(q).some((d) => d.keys.includes("maxRows")), q).toBe(false);
+      expect(searchElsewhere(q).map((d) => d.id), q).toEqual(["rowLimit"]);
+    }
+    expect(searchElsewhere("font")).toEqual([]);
+    expect(searchElsewhere("  ")).toEqual([]);
+  });
+
+  // Two-row top bar plan S2: the selection bar's switch, on by default, found by the words people use for it.
+  it("Show selection actions is an Editor switch, on by default", () => {
+    const d = defOf("selectionActions");
+    expect(d.page).toBe("editor");
+    expect(d.label).toBe("Show selection actions");
+    expect(d.control.kind).toBe("switch");
+    expect(defaultSettings.selectionActions).toBe(true);
+    for (const q of ["selection bar", "run selection", "don't show again"]) expect(searchSettings(q).map((x) => x.id), q).toContain("selectionActions");
+  });
+
+  // Two-row top bar plan S3/S4 (§3.2): Querithm (two rows) / System, two rows by default on Windows and macOS (System on
+  // Linux, which keeps its frame by default but may choose either), applied at the next start.
+  it("Title bar offers Querithm (two rows) and System, two rows by default except on Linux, and says why it does nothing in the browser", () => {
+    const d = defOf("titleBar");
+    expect(d.page).toBe("appearance");
+    expect(d.control).toEqual({ kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] });
+    expect(defaultSettings.titleBar).toBe(platformOf() === "linux" ? "system" : "app");
+    expect(d.description).toMatch(/next start/);
+    expect(d.description).toMatch(/window buttons/);
+    // The platform's own description (the Linux note there: windowChrome.test.ts titleBarDescription).
+    expect(d.description).toBe(titleBarDescription());
+    // The tests run outside the desktop app, as the browser dev mode does.
+    expect(d.disabledWhy?.(s())).toMatch(/desktop app/);
+    // Unavailable here, so no "Restart" note whatever the value.
+    expect(d.note?.({ ...s(), titleBar: "system" })).toBeNull();
+    for (const q of ["title bar", "two rows", "window frame", "maximize", "snap"]) expect(searchSettings(q).map((x) => x.id), q).toContain("titleBar");
   });
 
   it("rows have unique ids, known pages and their defaults inside their own range and choices", () => {
@@ -51,10 +93,6 @@ describe("settings registry", () => {
   });
 
   it("risky values carry a warning; safe ones don't", () => {
-    const w = defOf("maxRows").warning!;
-    expect(w(s({ maxRows: 0 }))).toMatch(/No limit/);
-    expect(w(s({ maxRows: 2_000_000 }))).toMatch(/1,000,000/);
-    expect(w(s({ maxRows: 1_000_000 }))).toBeNull();
     expect(defOf("autosave").warning!(s({ autosave: false }))).toMatch(/lost/);
     expect(defOf("autoUpdateCheck").warning!(s({ autoUpdateCheck: false }))).toMatch(/fixes/);
     expect(defOf("autoUpdateCheck").warning!(s())).toBeNull();

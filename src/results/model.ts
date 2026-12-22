@@ -789,11 +789,26 @@ export function exactNumber(cls: StorageClass | null, text: string): number | nu
   return null;
 }
 
+/** What a query tab's run sent, and where: "Fetch all rows" runs that again (actions.ts fetchAllRows). */
+export interface RunSource {
+  sql: string;
+  lineOffset: number;
+  profileId: string | undefined;
+  /** The tab's database when the run was sent: the text runs again only there (a USE in it moves on from there). */
+  database: string | undefined;
+}
+
 /** Per-execution data outside React: result sets in order of arrival. */
 export class ExecutionData {
   resultSets: ArrowResultSet[] = [];
   streamEnded = false;
   version = 0;
+  /**
+   * A query tab's run: its text, kept only while the row limit may have cut it (dropped when the stream ends with no
+   * set cut, the same per-set mark the row-limit notice reads), so the views a tab keeps do not each hold a copy of a
+   * long script. Never set for a notebook cell or a plan.
+   */
+  source?: RunSource;
   private listeners = new Set<() => void>();
 
   constructor(readonly executionId: string) {}
@@ -835,6 +850,7 @@ export class ExecutionData {
     // empty sets and any partial rows; never prune while frames can still arrive.
     this.resultSets = this.resultSets.filter((r) => r.complete || r.rowCount > 0);
     for (const result of this.resultSets) if (!result.complete) result.interrupted = true;
+    if (this.source && !this.resultSets.some((r) => r.truncated)) this.source = undefined;
     this.notify();
   }
 

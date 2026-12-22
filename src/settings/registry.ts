@@ -1,12 +1,13 @@
 // Every user preference shown in Settings, declared once (settings redesign 2026-10-30): the page draws its rows from
 // here, search reads the labels, descriptions and keywords, and "modified" / reset compare with defaultSettings. No
-// React and no app imports beyond the settings store and the pure Explorer layout rules.
+// React and no app imports beyond the settings store, the pure Explorer layout rules and the window chrome rule.
 import { defaultSettings, settingLimits, type Settings } from "../store/settings";
 import { modeOf } from "../explorer/layoutState";
 import { engineNames, ENGINES, ENGINES_BY_PLACE } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { FONT_WEIGHT_LABELS, FONT_WEIGHTS, GRID_DENSITIES, GRID_DENSITY_LABELS } from "../theme/fonts";
 import { FALLBACK_FONT_LABEL, fontKeyInUse, missingFontWarning, SMALL_TEXT_NOTE, SMALL_TEXT_PX } from "./fontSettings";
+import { titleBarAtStart, titleBarDescription, titleBarUnavailable } from "../app/windowChrome";
 
 export type PageId = "appearance" | "editor" | "formatting" | "execution" | "tabs" | "explorer" | "keyboard" | "about";
 
@@ -29,8 +30,8 @@ export const pages: Page[] = [
 ];
 
 /**
- * A row's control. `rowLimit`, `explorerMode`, `appTheme`, `syntaxTheme`, `readability`, `fontFamily` and `lineSpacing`
- * are custom rows drawn by the page itself.
+ * A row's control. `explorerMode`, `appTheme`, `syntaxTheme`, `readability`, `fontFamily` and `lineSpacing` are custom
+ * rows drawn by the page itself.
  */
 export type Control =
   | { kind: "appTheme" }
@@ -40,7 +41,6 @@ export type Control =
   | { kind: "switch" }
   | { kind: "segmented"; options: { value: string; label: string }[] }
   | { kind: "number"; min: number; max: number; unit: string; width?: number }
-  | { kind: "rowLimit" }
   | { kind: "explorerMode" }
   | { kind: "syntaxTheme" }
   | { kind: "text"; placeholder: string; maxLength: number; width?: number };
@@ -84,8 +84,6 @@ const PROD_CHECKLIST_RISKY = [
   { checked: false, text: "First query on a Prod database — SELECT runs without asking" },
 ] as const;
 
-const ROW_LIMIT_WARN = 1_000_000;
-
 const FONT_KEYWORDS = ["font", "typeface", "readable", "hard to read", "small text", "blurry", "dyslexia", "monospace", "consolas", "cascadia", "jetbrains"];
 const WEIGHT_OPTIONS = FONT_WEIGHTS.map((w) => ({ value: w, label: FONT_WEIGHT_LABELS[w] }));
 
@@ -125,6 +123,20 @@ export const settingDefs: SettingDef[] = [
     control: { kind: "number", ...settingLimits.uiScale, unit: "%" }, keywords: ["zoom", "scale", "text size", "font", "bigger", "smaller", "magnify", "accessibility", "low vision"],
     // The layout is laid out for windows of at least 960 × 560; scaled up, the window needs as much more room.
     note: (s) => (s.uiScale > 100 ? `At ${s.uiScale} % the layout has the room of the smallest window (960 × 560) only in a window of at least ${Math.round(9.6 * s.uiScale)} × ${Math.round(5.6 * s.uiScale)}.` : null),
+  },
+  {
+    // Two-row top bar plan S3/S4 (§3.2): the window is built with it at the next start (windowChrome.ts, chrome.rs).
+    id: "titleBar", keys: ["titleBar"], page: "appearance", group: "Window", label: "Title bar",
+    description: titleBarDescription(),
+    control: { kind: "segmented", options: [{ value: "app", label: "Querithm (two rows)" }, { value: "system", label: "System" }] },
+    keywords: ["title bar", "titlebar", "window", "frame", "decorations", "two rows", "toolbar", "native", "system", "layout", "minimize", "maximize", "snap", "window buttons"],
+    disabledWhy: () => titleBarUnavailable(),
+    // Applied at start only: the window and the layout agree for the whole run.
+    note: (s) => {
+      if (titleBarUnavailable()) return null;
+      const at = titleBarAtStart();
+      return at && s.titleBar !== at ? "Restart Querithm to see this change." : null;
+    },
   },
   // Appearance › Readability, Editor font, Results grid font (ARCHITECTURE §12 "Fonts").
   {
@@ -200,6 +212,11 @@ export const settingDefs: SettingDef[] = [
     description: "A zoomed-out overview of the script at the right edge of the editor.",
     control: { kind: "switch" },
     disabledWhy: (s) => (s.reducedDecorations ? "Off while Reduce visual effects is on (Appearance)." : null),
+  },
+  {
+    id: "selectionActions", keys: ["selectionActions"], page: "editor", group: "Text", label: "Show selection actions",
+    description: "After you select text with the mouse, a small bar beside it offers Comment and Run selection with their shortcuts. Esc hides it.",
+    control: { kind: "switch" }, keywords: ["selection", "bar", "toolbar", "comment", "run selection", "popup", "floating", "hint", "don't show again"],
   },
   {
     id: "tier2", keys: ["tier2"], page: "editor", group: "IntelliSense", label: "Deep completions",
@@ -299,18 +316,7 @@ export const settingDefs: SettingDef[] = [
     description: "Format document starts every JOIN on a new line.",
     control: { kind: "switch" }, engine: { only: "mssql", other: "On the other engines, Format document decides JOIN line breaks itself." },
   },
-  // Query execution
-  {
-    id: "maxRows", keys: ["maxRows"], page: "execution", group: "Results", label: "Rows fetched per result set",
-    description: "Querithm stops reading after this many rows. It is not TOP or LIMIT: the server still runs the whole query.",
-    control: { kind: "rowLimit" }, keywords: ["row limit", "max rows", "unlimited", "fetch", "50000"],
-    warning: (s) =>
-      s.maxRows === 0
-        ? "No limit keeps every fetched row in memory; a very large result can run Querithm out of memory."
-        : s.maxRows > ROW_LIMIT_WARN
-          ? `More than ${ROW_LIMIT_WARN.toLocaleString("en-US")} rows are kept in memory; a very large result can run Querithm out of memory.`
-          : null,
-  },
+  // Query execution (the row limit is set from the top bar: see `elsewhere` below)
   {
     id: "resultLayout", keys: ["resultLayout"], page: "execution", group: "Results", label: "Several result sets",
     description: "How a run that returns more than one result set is laid out, unless a tab chose its own in the Results tools.",
@@ -418,11 +424,42 @@ export const settingDefs: SettingDef[] = [
 ];
 
 /**
- * Settings keys deliberately not shown as rows: keybindings has its own page; the others are saved state rather than
+ * Settings keys deliberately not shown as rows: keybindings has its own page; maxRows is set from the top bar's row-limit
+ * button only (two-row top bar plan S1, owner 2026-12-21; `elsewhere` points there); the others are saved state rather than
  * preferences (custom group/profile order, per-database grouping, the Explorer window flags behind explorerMode, where the results panel is
  * docked, the diff dialogs' layout (their own toggle), the Connect dialog's recent profiles and its muted "name says prod" hints), or have no reader yet.
  */
-export const notRows: (keyof Settings)[] = ["keybindings", "explorerSchemaGroups", "groupOrder", "profileOrder", "recentProfiles", "prodHintMuted", "formatOnSave", "panelDock", "diffLayout"];
+export const notRows: (keyof Settings)[] = ["keybindings", "maxRows", "explorerSchemaGroups", "groupOrder", "profileOrder", "recentProfiles", "prodHintMuted", "formatOnSave", "panelDock", "diffLayout"];
+
+/** A setting that lives outside Settings, found by Settings search so a search for it never comes back empty. */
+export interface ElsewhereDef {
+  id: string;
+  label: string;
+  description: string;
+  keywords: string[];
+  /** The button that takes the user there. */
+  action: string;
+}
+
+export const elsewhere: ElsewhereDef[] = [
+  {
+    id: "rowLimit", label: "Row limit",
+    description: "How many rows Querithm reads of each result set. It is set from the row-limit button in the toolbar, beside Run.",
+    keywords: ["row limit", "rows fetched", "rows read", "max rows", "maximum rows", "unlimited", "no limit", "fetch", "50000", "result size"],
+    action: "Open the row limit menu",
+  },
+];
+
+/** The `elsewhere` entries whose label or keywords contain every word of the query (not the description: its everyday
+ *  words, "run" or "toolbar", would list it for unrelated searches). */
+export function searchElsewhere(query: string): ElsewhereDef[] {
+  const words = norm(query).split(" ").filter(Boolean);
+  if (!words.length) return [];
+  return elsewhere.filter((d) => {
+    const hay = norm([d.label, ...d.keywords].join(" "));
+    return words.every((w) => hay.includes(w));
+  });
+}
 
 export const defOf = (id: SettingDef["id"]) => settingDefs.find((d) => d.id === id)!;
 

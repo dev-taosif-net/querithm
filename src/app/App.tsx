@@ -14,7 +14,9 @@ import { useProfiles } from "../store/profiles";
 import { installSnapshotListeners } from "../store/snapshots";
 import { installDiagListeners } from "../store/diag";
 import { ExplorerHost } from "../explorer/ExplorerHost";
-import { TopBar } from "./TopBar";
+import { TopBars } from "./TitleBar";
+import { keepTitleBar, windowChrome } from "./windowChrome";
+import { BootFrame, bootFramePad } from "./BootFrame";
 import { StatusBar } from "./StatusBar";
 import { Workspace } from "./Workspace";
 import { Dialogs } from "./Dialogs";
@@ -26,6 +28,9 @@ import { compareWithServer, installExecutionListeners, installResultSeen, newQue
 import { installKeybindings } from "./commands";
 import { installMiddleClickPasteGuard } from "./middleClickPaste";
 import { installNavigation } from "./navigation";
+import { installSelectionScope } from "../editor/selectionScope";
+import { installSelectionBar } from "../editor/selectionBar";
+import { selectionBarHost } from "./selectionBarHost";
 import { EngineDown, installEngineStatus, showStartupNotices, whyEngineDown } from "./engineStatus";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { shell } from "../ipc/client";
@@ -125,6 +130,8 @@ async function boot() {
   installKeybindings();
   installMiddleClickPasteGuard();
   installNavigation();
+  installSelectionScope();
+  installSelectionBar(selectionBarHost);
   if (!(await restoreWorkspace())) newQueryTab();
   // After the restore: the servers it brings back still disconnected were not disconnected just now (nothing to say).
   installAnnouncements();
@@ -174,6 +181,9 @@ function SettingsEffects() {
     keepTheme(theme, dark, light);
     keepThemeBoot(dark, light, syntax);
   }, [loaded, unread, theme, darkTheme, lightTheme, syntax]);
+  // The Title bar setting, for the frame the shell builds the next start's window with (windowChrome.ts, chrome.rs).
+  const titleBar = useSettings((s) => s.titleBar);
+  useEffect(() => void (loaded && !unread && keepTitleBar(titleBar)), [loaded, unread, titleBar]);
   useLayoutEffect(() => {
     const apply = () => syncDocumentTheme();
     apply();
@@ -230,8 +240,9 @@ export function App() {
 
   if (state === "error") {
     return (
-      <div className="h-full flex items-center justify-center bg-bg">
+      <div className={`h-full flex items-center justify-center bg-bg ${bootFramePad()}`}>
         <SettingsEffects />
+        <BootFrame error />
         <div role="alert" className="max-w-lg p-6 rounded-xl border border-err/50 bg-panel space-y-3">
           <div className="text-sm font-bold text-err">Querithm could not start its engine</div>
           <div className="text-xs text-fg whitespace-pre-wrap select-text">{error}</div>
@@ -248,13 +259,15 @@ export function App() {
     return (
       <div className="h-full bg-bg">
         <SettingsEffects />
+        <BootFrame />
       </div>
     );
 
   return (
     <div className="h-full flex flex-col bg-bg text-fg">
       <SettingsEffects />
-      <TopBar />
+      {/* Row 1 and row 2, or the one bar (the Title bar setting, read at start: windowChrome.ts). */}
+      <TopBars chrome={windowChrome()} />
       <Banner />
       <div className="flex-1 flex min-h-0 relative">
         <ErrorBoundary name="Explorer">

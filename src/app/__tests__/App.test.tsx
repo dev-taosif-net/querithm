@@ -24,10 +24,11 @@ const h = vi.hoisted(() => ({
   whyEngineDown: vi.fn(async (e: unknown) => e),
   setZoom: vi.fn(async (_z: number) => {}),
   themeKeep: vi.fn(async (_t: string) => {}),
+  chromeKeep: vi.fn(async (_s: string) => {}),
 }));
 
 vi.mock("../../ipc/contract", () => ({ CONTRACT_VERSION: "1" }));
-vi.mock("../../ipc/client", () => ({ rpc: (...a: any[]) => h.rpc(...a), shell: { appInfo: () => h.appInfo(), restart: () => h.restart(), themeKeep: (t: string) => h.themeKeep(t) } }));
+vi.mock("../../ipc/client", () => ({ rpc: (...a: any[]) => h.rpc(...a), shell: { appInfo: () => h.appInfo(), restart: () => h.restart(), themeKeep: (t: string) => h.themeKeep(t), chromeKeep: (s: string) => h.chromeKeep(s) } }));
 vi.mock("../../ipc/transport", () => ({ get isTauri() { return h.tauri; } }));
 vi.mock("../../editor/monaco", () => ({ initMonaco: () => h.calls.push("initMonaco"), applyMonacoTheme: () => h.applyTheme() }));
 vi.mock("../../editor/providers", () => ({ installProviders: () => h.calls.push("providers") }));
@@ -48,6 +49,9 @@ vi.mock("../actions", () => ({ installExecutionListeners: () => h.calls.push("ex
 vi.mock("../commands", () => ({ installKeybindings: () => h.calls.push("keys") }));
 vi.mock("../middleClickPaste", () => ({ installMiddleClickPasteGuard: () => h.calls.push("paste") }));
 vi.mock("../navigation", () => ({ installNavigation: () => h.calls.push("navigation") }));
+vi.mock("../../editor/selectionScope", () => ({ installSelectionScope: () => () => {} }));
+vi.mock("../../editor/selectionBar", () => ({ installSelectionBar: () => () => {} }));
+vi.mock("../selectionBarHost", () => ({ selectionBarHost: {} }));
 vi.mock("../engineStatus", () => {
   class EngineDown extends Error {}
   return {
@@ -100,6 +104,8 @@ beforeEach(() => {
   h.appInfo.mockResolvedValue({ version: "1", platform: "linux", bench: false });
   matchMedia(false);
   history.replaceState(null, "", "/");
+  // The shell names the frame it built (chrome.rs); these tests mock the one top bar, so the system's.
+  (window as { __QUERITHM_TITLE_BAR__?: unknown }).__QUERITHM_TITLE_BAR__ = "system";
 });
 let restoreLocation = () => {};
 afterEach(async () => {
@@ -197,6 +203,57 @@ describe("App", () => {
     await screen.findByText("workspace");
     await waitFor(() => expect(splash.hidden).toBe(true));
     h.whyEngineDown.mockImplementation(async (e: unknown) => e);
+  });
+
+  // Two-row top bar S4: a window without the system's title bar still moves and closes before the app is ready.
+  it("without the system's title bar, the start screen moves the window and shows the window buttons above it", async () => {
+    history.replaceState(null, "", "/?chrome=win");
+    const splash = startScreen();
+    expect(splash.getAttribute("data-tauri-drag-region")).toBe("deep");
+    const App = await loadApp();
+    h.rpc.mockImplementation(async (m: string) => (m === "system.ping" ? new Promise(() => {}) : undefined));
+    render(<App />);
+    const close = await screen.findByRole("button", { name: "Close" });
+    expect(close.closest("[data-q-window-controls]")!.parentElement!.className).toContain("z-[10001]");
+    expect(document.querySelector("[data-q-boot-drag]")).toBeNull(); // the start screen itself is the drag area
+  });
+
+  it("the error screen gets a drag strip and the window buttons; with the system's title bar, neither", async () => {
+    for (const [search, framed] of [["/?chrome=win", true], ["/", false]] as const) {
+      history.replaceState(null, "", search);
+      const App = await loadApp();
+      h.rpc.mockImplementation(async (m: string) => (m === "system.ping" ? { version: "2" } : undefined));
+      render(<App />);
+      await screen.findByText("Querithm could not start its engine");
+      const strip = document.querySelector("[data-q-boot-drag]");
+      expect(!!strip, search).toBe(framed);
+      if (strip) expect(strip.getAttribute("data-tauri-drag-region")).toBe("");
+      expect(!!screen.queryByRole("button", { name: "Close" }), search).toBe(framed);
+      cleanup();
+    }
+  });
+
+  it("keeps the loaded Title bar setting for the next start's window, and never the default of settings not read", async () => {
+    h.tauri = true;
+    h.rpc.mockImplementation(async (m: string) =>
+      m === "system.ping" ? { version: "1" } : m === "settings.get" ? [{ key: "ui.settings", valueJson: JSON.stringify({ titleBar: "system" }) }] : m === "profile.list" || m === "group.list" ? [] : undefined,
+    );
+    let App = await loadApp();
+    render(<App />);
+    await screen.findByText("workspace");
+    await waitFor(() => expect(h.chromeKeep.mock.calls).toEqual([["system"]]));
+    act(() => useSettings.getState().set({ titleBar: "app" }));
+    await waitFor(() => expect(h.chromeKeep.mock.calls).toEqual([["system"], ["app"]]));
+    cleanup();
+    h.chromeKeep.mockClear();
+    h.rpc.mockImplementation(async (m: string) => {
+      if (m === "settings.get") throw new Error("store busy");
+      return m === "system.ping" ? { version: "1" } : m === "profile.list" || m === "group.list" ? [] : undefined;
+    });
+    App = await loadApp();
+    render(<App />);
+    await screen.findByText("workspace");
+    expect(h.chromeKeep).not.toHaveBeenCalled();
   });
 
   it("boots in order: Monaco, providers, ping, stores, listeners; opens a new tab when nothing is restored", async () => {

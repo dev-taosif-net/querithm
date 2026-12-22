@@ -1,9 +1,13 @@
-// Top bar (§12). Left: the launch strip (environment · connection › database joined to Run ▾), Plan ▾ and the
-// transaction; right: search, history, settings, update. Each state is loud in one place and that place is here:
-// where a query will run, what Run will do (actual plan, debugger), and how long a transaction has been open. The
-// status bar keeps the quiet detail. Below 1440 px labels drop, never functions; state (environment, Run/Cancel,
-// transaction) never collapses.
-import { useEffect, useRef, useState, type FocusEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
+// Top bar (§12). Left, in the order of the two-row top bar plan's row 2 (slice S1): New ▾ · Format and Comment ▾ (icon
+// only, never beside Run: a mis-click there would run the lines being switched off) · the launch strip (environment ·
+// connection › database joined to Run ▾) and the row limit · Plan ▾ and the transaction, last so that opening one
+// moves no button under the pointer; right: the database tools (ER diagram, Import, Compare ▾, Monitor, DbTools.tsx;
+// plan S5), then, in the one-row layout only, search, history, settings, update (with the two-row layout they are in
+// row 1, TitleBar.tsx; plan S3). Each state is loud in one place and
+// that place is here: where a query will run, what Run will do (its scope count, actual plan, debugger), and how long a
+// transaction has been open. The status bar keeps the quiet detail. Below 1440 px labels drop, never functions; state
+// (environment, Run/Cancel, transaction) never collapses.
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useActiveTab, useTabs, type TabBinding, type TabState } from "../store/tabs";
 import { useUi } from "../store/ui";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
@@ -11,8 +15,7 @@ import { useExecutions } from "../store/executions";
 import { useConnections } from "../store/connections";
 import { useDiag } from "../store/diag";
 import { cancelQuery, isRunStarting, newQueryTab, showPlan, txAction } from "./actions";
-import { commands, displayKeys, keysFor } from "./commands";
-import { goBack, goForward, useNav } from "./navigation";
+import { guarded, HistoryButton, keyOf, NavButtons, runCommand, SearchButton, SettingsButton, tip, useRovingToolbar } from "./appControls";
 import { Logo } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
 import { EngineLogo } from "../connections/EngineLogo";
@@ -21,6 +24,9 @@ import { Icon } from "./icons";
 import { useLastBinding } from "./lastBinding";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from "../editor/runScope";
+import { selectionScopeOf, useSelectionScope } from "../editor/selectionScopeStore";
+import { RowLimitChip } from "./RowLimitChip";
+import { DbTools } from "./DbTools";
 import { useSettings } from "../store/settings";
 import { actualPlanWithRun, assertNever, dialectOf, engineTraits, ENGINE_LIST, ENGINES, markEngine } from "../engines";
 import type { Engine } from "../ipc/contract";
@@ -32,67 +38,9 @@ export const LONG_TX_MS = 5 * 60_000;
 /** Clicks on Run / Cancel are ignored this long after the slot swapped, so a double-click cannot run then cancel. */
 export const SWAP_GUARD_MS = 400;
 
-function keyOf(id: string) {
-  const c = commands.find((x) => x.id === id);
-  const k = c ? keysFor(c)[0] : undefined;
-  return k ? displayKeys(k) : "";
-}
-
-const tip = (label: string, id: string) => (keyOf(id) ? `${label} (${keyOf(id)})` : label);
-
-function runCommand(id: string) {
-  void commands.find((x) => x.id === id)?.run();
-}
-
-/** Click handler for a control that keeps focus when unavailable (aria-disabled): it says why, it does nothing. */
-const guarded = (unavailable: boolean, run: (e: MouseEvent) => void) => (e: MouseEvent) => {
-  if (unavailable) e.preventDefault();
-  else run(e);
-};
-
 function useRunning(tab: TabState | undefined) {
   const view = useExecutions((s) => (tab?.activeExecutionId ? s.views[tab.activeExecutionId] : undefined));
   return !!tab?.busy || (!!view && ["queued", "running", "streaming"].includes(view.state));
-}
-
-/**
- * WAI-ARIA toolbar: one Tab stop, ←/→/Home/End move between its controls, and it returns to the control used last.
- * Tab stops live in the DOM (no React state), so focus moves never re-render the bar; a control that a child
- * component adds later (Reconnect, Update) is folded in by a MutationObserver.
- */
-function useRovingToolbar(ref: RefObject<HTMLDivElement | null>) {
-  const last = useRef<HTMLElement | null>(null);
-  const controls = () => [...(ref.current?.querySelectorAll<HTMLElement>("button") ?? [])];
-  useEffect(() => {
-    const root = ref.current;
-    if (!root) return;
-    const normalize = () => {
-      const all = controls();
-      const stop = last.current && all.includes(last.current) ? last.current : all[0];
-      for (const el of all) el.tabIndex = el === stop ? 0 : -1;
-    };
-    normalize();
-    const observer = new MutationObserver(normalize);
-    observer.observe(root, { childList: true, subtree: true });
-    return () => observer.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  const onFocus = (e: FocusEvent) => {
-    const all = controls();
-    if (!all.includes(e.target as HTMLElement)) return;
-    last.current = e.target as HTMLElement;
-    for (const el of all) el.tabIndex = el === e.target ? 0 : -1;
-  };
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
-    const all = controls();
-    const i = all.indexOf(document.activeElement as HTMLElement);
-    if (i < 0) return;
-    e.preventDefault();
-    const n = e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : (i + (e.key === "ArrowRight" ? 1 : -1) + all.length) % all.length;
-    all[n].focus();
-  };
-  return { onFocus, onKeyDown };
 }
 
 /** A face button and its ▾ menu, as two real buttons (each with its own name, focus ring and target). */
@@ -132,21 +80,6 @@ function SplitButton({ face, caretLabel, menuLabel, items, caretClass = "", disa
         <Icon name="chevron" size={12} strokeWidth={2.25} />
       </button>
       {open && <DropMenu anchor={caret} label={menuLabel} items={items()} onClose={close} />}
-    </div>
-  );
-}
-
-function NavButtons() {
-  const { canBack, canForward } = useNav();
-  const cls = "q-tb w-7 !px-0 text-muted hover:text-fg";
-  return (
-    <div className="flex items-center gap-0.5">
-      <button type="button" className={cls} aria-disabled={!canBack || undefined} onClick={guarded(!canBack, goBack)} title={tip("Go back", "nav.back")} aria-label="Go back">
-        <Icon name="back" />
-      </button>
-      <button type="button" className={cls} aria-disabled={!canForward || undefined} onClick={guarded(!canForward, goForward)} title={tip("Go forward", "nav.forward")} aria-label="Go forward">
-        <Icon name="forward" />
-      </button>
     </div>
   );
 }
@@ -191,7 +124,7 @@ function useStripBinding(tab: TabState | undefined): TabBinding | undefined {
 }
 
 /** Environment · engine · connection › database, joined to Run ▾: the eye crosses the target before it reaches Run. */
-function LaunchStrip({ tab }: { tab: TabState | undefined }) {
+function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boolean }) {
   useThemeKey(); // the badge and label colors are computed from the theme's colors
   const shown = useStripBinding(tab);
   const profile = useProfiles((s) => s.profiles.find((p) => p.id === shown?.profileId));
@@ -240,24 +173,13 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
     else runCommand("query.run");
   };
 
-  const runLabel = running
-    ? "Cancel the running query"
-    : connecting
-      ? `Run: ${connecting}`
-      : debugging
-      ? "Continue debugging"
-      : !tab
-        ? "Run (open a query first)"
-        : profile
-          ? `Run on ${target}${plan ? ", with actual plan" : ""}`
-          : "Run (choose a connection first)";
-  const runKeys = running ? keyOf("query.cancel") : keyOf("query.run");
   const tone = running ? "text-err hover:bg-err/(--q-stop-tint-hover)" : "text-ok hover:bg-ok/(--q-run-tint-hover)";
 
   return (
     <div className={`flex items-stretch h-[28px] rounded-md border bg-bg ${!profile ? "border-dashed border-line-strong" : lost ? "border-err" : "border-line-strong"}`}>
-      {/* Widened by what the Run slot gave up (19 / 21 / 21 / 18 px), so the strip as a whole keeps its width. */}
-      <div className="w-[199px] min-[1280px]:w-[261px] min-[1440px]:w-[301px] max-[1100px]:w-[178px] flex items-center gap-1 pl-1 pr-1 min-w-0">
+      {/* Widened by the width Run's F5 text gave up (owner 2026-12-21: 24 px at each breakpoint): 325 / 285 / 223 / 202 px.
+          Below 1100 px the one-row layout keeps its old 178 px: its bar also holds row 1's items (plan S6, measured). */}
+      <div className={`w-[223px] min-[1280px]:w-[285px] min-[1440px]:w-[325px] ${oneRow ? "max-[1100px]:w-[178px]" : "max-[1100px]:w-[202px]"} flex items-center gap-1 pl-1 pr-1 min-w-0`}>
         {!profile ? (
           // Without a query tab the palette opens a new query on the connection picked.
           <button
@@ -274,17 +196,16 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
           </button>
         ) : (
           <>
-            {/* Server and database are always both on screen. Their NAMES split the strip 1 : 1.6 (the database changes more
-                often and is the one people misread), but neither takes more than its own text (flex-grow + max-content), so a
-                short name shows in full and hands what it doesn't use to the long one; when both are long each ends in an
-                ellipsis. The names are 11 px (the rest of the bar is 12 px) so more of a long name fits. The server button's
-                basis is what it holds beside its name (the 44 px environment badge, logo, gaps): 48 px, 66 px with the logo. The database
+            {/* Server and database are always both on screen, each at its own text's width. The profile name is what people
+                read to know where they are: 12 px in the full text colour (owner 2026-12-21). When both do not fit, the
+                profile name gives way first (its shrink weight is 1000 to the database's 1), down to its floor: the 44 px
+                environment badge, the logo, the gaps and 3ch of name (94 px; 76 px below 1100 px, where the engine logo steps
+                aside). Only past that floor does the database name end in an ellipsis, at 52 px at the least. The database
                 button has no chevron: that space goes to the name (the whole button opens the databases palette, Ctrl+U).
-                Floors: 3ch of server name, 52 px for the database button; the tooltips carry the full names. Below 1100 px the
-                engine logo steps aside so both fit the strip with a PROD badge. */}
+                The tooltips carry the full names. */}
             <button
               type="button"
-              className="q-tb !h-[22px] !px-1 !gap-1 !min-w-0 flex-[1_1_48px] min-[1100px]:flex-[1_1_66px] max-w-max text-muted"
+              className="q-tb !h-[22px] !px-1 !gap-1 !min-w-[94px] max-[1100px]:!min-w-[76px] flex-[0_1000_auto]"
               onClick={() => useUi.getState().setPalette({ mode: "connections" })}
               title={tip(tab ? `Change connection: ${profile.name}` : `New queries open on ${profile.name}. Choose another connection`, "palette.connections")}
               aria-label={`Change connection, now ${env} ${profile.name}${disconnected ? ", disconnected" : lost ? ", connection lost" : ""}`}
@@ -300,12 +221,12 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
               <span className={`flex shrink-0 max-[1100px]:hidden ${lost ? "hidden" : ""}`}>
                 <EngineLogo engine={markEngine(profile)} size={14} />
               </span>
-              <span data-testid="strip-server" className="truncate min-w-[3ch] text-[11px]">{profile.name}</span>
+              <span data-testid="strip-server" className="truncate min-w-[3ch] text-[12px] font-medium text-fg">{profile.name}</span>
             </button>
             <span aria-hidden className="text-muted shrink-0 text-[11px]">›</span>
             <button
               type="button"
-              className="q-tb !h-[22px] !px-1 !min-w-[52px] flex-[1.6_1_0%] max-w-max justify-start font-semibold"
+              className="q-tb !h-[22px] !px-1 !min-w-[52px] flex-[0_1_auto] justify-start font-semibold"
               onClick={() => useUi.getState().setPalette({ mode: "databases" })}
               title={tip(tab ? `Change database: ${database}${disconnected ? ". Disconnected: running asks before reconnecting" : ""}` : `New queries open in ${database}. Choose another database`, "palette.databases")}
               aria-label={`Change database, now ${database}${switching ? `. ${switching}` : ""}`}
@@ -341,51 +262,99 @@ function LaunchStrip({ tab }: { tab: TabState | undefined }) {
         onClose={clearRunScope}
         items={() => runMenu(tab, profile?.engine, scope)}
         face={
-          <button
-            type="button"
-            // 20 % narrower than before (96/104/88 px), the width given to the database name. A minimum, not a width: Run,
-            // Run F5 and Cancel fit it (56/74/62 px measured), so Run ⇄ Cancel never changes the slot; the rarer
-            // Continue (debugger) and Run +plan widen it instead of clipping.
-            className={`q-tb !h-auto rounded-none !min-w-[77px] xl:!min-w-[83px] max-[1100px]:!min-w-[70px] font-semibold ${running ? "!gap-1 !px-1" : ""} ${tone}`}
-            aria-disabled={!tab || undefined}
-            aria-busy={(!!connecting && !running) || undefined}
-            aria-label={runLabel}
-            aria-keyshortcuts={runKeys}
-            title={`${runLabel} (${runKeys})`}
+          <RunFace
+            tabId={tab?.id}
+            running={running}
+            connecting={connecting}
+            debugging={debugging}
+            plan={plan}
+            target={profile ? target : undefined}
+            tone={tone}
             onClick={onRun}
-            onPointerEnter={() => scope("auto")(true)}
-            onPointerLeave={() => scope("auto")(false)}
-            onFocus={() => scope("auto")(true)}
-            onBlur={() => scope("auto")(false)}
-          >
-            {running ? (
-              <>
-                {/* No spinner: the stop icon and the word say it, the tab's own spinner says it is running, and the pair
-                    fits the slot so Run and Cancel swap at one width. */}
-                <Icon name="stop" size={14} strokeWidth={2.5} />
-                Cancel
-              </>
-            ) : debugging ? (
-              <>
-                <Icon name="continue" size={12} strokeWidth={2.5} />
-                Continue
-                <span className="q-kbd !text-ok hidden min-[1440px]:inline">{keyOf("query.run")}</span>
-              </>
-            ) : (
-              <>
-                <BusyIconSwap busy={!!connecting}><Icon name="play" size={12} /></BusyIconSwap>
-                Run
-                {plan ? (
-                  <span className="px-1 py-px rounded-[3px] bg-accent/15 text-accent text-[10px] font-bold">+plan</span>
-                ) : (
-                  <span className="q-kbd !text-ok hidden min-[1440px]:inline">{keyOf("query.run")}</span>
-                )}
-              </>
-            )}
-          </button>
+            preview={scope("auto")}
+          />
         }
       />
     </div>
+  );
+}
+
+/**
+ * Run's face: `▶ Run` (no F5 text, owner 2026-12-21: the shortcut is in the tooltip and the name) and, with a selection,
+ * the number of lines it runs on its top-right corner (`2`; `2 --` in the warn colour when the selection is only
+ * comments, `2` in the warn colour when it is blank space: F5 runs nothing). Its own component: only it re-renders when the selection changes (selectionScope.ts).
+ */
+function RunFace({ tabId, running, connecting, debugging, plan, target, tone, onClick, preview }: {
+  tabId: string | undefined; running: boolean; connecting: string | undefined; debugging: boolean; plan: boolean; target: string | undefined;
+  tone: string; onClick: (e: MouseEvent) => void; preview: (on: boolean) => void;
+}) {
+  const sel = useSelectionScope(selectionScopeOf(tabId));
+  // Not while the session opens either: the name then says "Run: Connecting…", and the count would say otherwise.
+  const counted = !!tabId && !!target && !running && !debugging && !connecting && sel.lines > 0;
+  const nothing = sel.commentsOnly || sel.blank;
+  const lines = `${sel.lines.toLocaleString("en-US")} ${sel.lines === 1 ? "line" : "lines"}`;
+  const label = running
+    ? "Cancel the running query"
+    : connecting
+      ? `Run: ${connecting}`
+      : debugging
+        ? "Continue debugging"
+        : !tabId
+          ? "Run (open a query first)"
+          : !target
+            ? "Run (choose a connection first)"
+            : counted && nothing
+              ? `Run selection: ${lines}, only ${sel.blank ? "blank space" : "comments"}: nothing runs`
+              : `${counted ? `Run selection: ${lines}, on` : "Run on"} ${target}${plan ? ", with actual plan" : ""}`;
+  const keys = running ? keyOf("query.cancel") : keyOf("query.run");
+  return (
+    <button
+      type="button"
+      // A minimum, not a width: the width of ■ Cancel (owner 2026-12-21), which Run fits too, so Run ⇄ Cancel never
+      // changes the slot; the rarer Continue (debugger) and Run +plan widen it instead of clipping.
+      className={`q-tb relative !h-auto rounded-none !min-w-[72px] font-semibold ${running ? "!gap-1 !px-1" : ""} ${tone}`}
+      aria-disabled={!tabId || undefined}
+      aria-busy={(!!connecting && !running) || undefined}
+      aria-label={label}
+      aria-keyshortcuts={keys}
+      title={`${label} (${keys})`}
+      onClick={onClick}
+      onPointerEnter={() => preview(true)}
+      onPointerLeave={() => preview(false)}
+      onFocus={() => preview(true)}
+      onBlur={() => preview(false)}
+    >
+      {running ? (
+        <>
+          {/* No spinner: the stop icon and the word say it, the tab's own spinner says it is running, and the pair
+              fits the slot so Run and Cancel swap at one width. */}
+          <Icon name="stop" size={14} strokeWidth={2.5} />
+          Cancel
+        </>
+      ) : debugging ? (
+        <>
+          <Icon name="continue" size={12} strokeWidth={2.5} />
+          Continue
+        </>
+      ) : (
+        <>
+          <BusyIconSwap busy={!!connecting}><Icon name="play" size={12} /></BusyIconSwap>
+          Run
+          {plan && <span className="px-1 py-px rounded-[3px] bg-accent/15 text-accent text-[10px] font-bold">+plan</span>}
+        </>
+      )}
+      {counted && (
+        // Over the corner, so the button never changes width; the name says it in words.
+        <span
+          aria-hidden
+          data-q-run-count={sel.commentsOnly ? "comments" : sel.blank ? "blank" : "lines"}
+          className={`pointer-events-none absolute -top-1.5 -right-1.5 z-10 h-4 min-w-4 px-1 rounded-full border bg-panel text-[10px] font-bold leading-[14px] tabular-nums whitespace-nowrap ${nothing ? "border-warn text-warn" : "border-line-strong text-fg"}`}
+        >
+          {sel.lines > 999 ? "999+" : sel.lines}
+          {sel.commentsOnly ? " --" : ""}
+        </span>
+      )}
+    </button>
   );
 }
 
@@ -496,13 +465,13 @@ function fmtClock(ms: number) {
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
 }
 
-/** Tx (begin a transaction) while none is open; while one is (or may be) open: its age and Commit / Rollback, which never collapse. */
-function TxSlot({ tab }: { tab: TabState | undefined }) {
+/** Tx (begin a transaction) while none is open; while one is (or may be) open: its age and Commit / Roll back, which never collapse. */
+function TxSlot({ tab, oneRow }: { tab: TabState | undefined; oneRow: boolean }) {
   const running = useRunning(tab);
   const offline = useConnections((s) => !!tab?.profileId && (!!s.disconnected[tab.profileId] || s.servers[tab.profileId]?.status === "error"));
-  // Begin, Commit or Rollback waiting on the server: its button shows a spinner and a second click does nothing.
+  // Begin, Commit or Roll back waiting on the server: its button shows a spinner and a second click does nothing.
   const pending = useTxPending(tab?.id);
-  if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} pending={pending} />;
+  if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} pending={pending} oneRow={oneRow} />;
   const off = !tab?.profileId || running || offline || !!pending;
   return (
     <button
@@ -525,8 +494,10 @@ function useTxPending(tabId: string | undefined) {
   return useBusy((s) => (tabId ? s.entries.find((e) => e.key === txBusyKey(tabId))?.label : undefined));
 }
 
+const TX_BUTTON = "q-tb !h-[22px] !min-w-[22px] !px-1.5 max-[1100px]:!px-1 !gap-1 rounded border border-warn/45";
+
 /** Its own 1 Hz clock, so the rest of the bar never re-renders for it. */
-function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; pending?: string }) {
+function TxGroup({ tab, running, pending, oneRow }: { tab: TabState; running: boolean; pending?: string; oneRow: boolean }) {
   const open = tab.txState === "open";
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -538,8 +509,13 @@ function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; p
   const long = open && age >= LONG_TX_MS;
   const why = pending ?? (running ? "Wait for the running query" : undefined);
   const off = running || !!pending;
+  // Below 1100 px their icons only (the name stays); in the one-row layout below 1760 px, where the bar also holds row
+  // 1's items (plan S6, measured with Production, a transaction and an update).
+  const word = oneRow ? "max-[1760px]:hidden" : "max-[1100px]:hidden";
   return (
-    <div role="group" aria-label={open ? "Open transaction" : "Transaction state unknown"} className={`flex items-stretch h-[28px] rounded-md border bg-warn/(--q-warn-row-alpha) ${long ? "border-warn" : "border-warn/45"}`}>
+    // Commit and Roll back are two 22 px buttons 4 px apart (two-row top bar plan S1), so a press meant for one never
+    // lands on the other.
+    <div role="group" aria-label={open ? "Open transaction" : "Transaction state unknown"} className={`flex items-center gap-1 h-[28px] pr-[3px] rounded-md border bg-warn/(--q-warn-row-alpha) ${long ? "border-warn" : "border-warn/45"}`}>
       <span
         className={`flex items-center gap-1.5 px-2 max-[1100px]:px-1.5 text-warn text-[11px] tracking-wide ${long ? "font-bold" : "font-semibold"}`}
         title={open ? "Transaction open: a connection is pinned to this tab" : "Transaction state unknown: commit or roll back to be sure"}
@@ -548,15 +524,13 @@ function TxGroup({ tab, running, pending }: { tab: TabState; running: boolean; p
         TX
         <span role="timer" className="q-mono tabular-nums">{open ? fmtClock(age) : "?"}</span>
       </span>
-      <span aria-hidden className="w-px bg-warn/40" />
-      <button type="button" className="q-tb !h-auto rounded-none max-[1100px]:!px-1.5" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.commit || undefined} title={why ?? "Commit"} onClick={guarded(off, () => void txAction(tab.id, "commit"))}>
+      <button type="button" className={TX_BUTTON} aria-label="Commit" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.commit || undefined} title={why ?? "Commit"} onClick={guarded(off, () => void txAction(tab.id, "commit"))}>
         <BusyIconSwap busy={pending === TX_BUSY.commit} size={14}><Icon name="check" size={14} strokeWidth={2.25} className="text-ok" /></BusyIconSwap>
-        Commit
+        <span className={word}>Commit</span>
       </button>
-      <span aria-hidden className="w-px bg-warn/40" />
-      <button type="button" className="q-tb !h-auto rounded-l-none max-[1100px]:!px-1.5" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.rollback || undefined} title={why ?? "Roll back"} onClick={guarded(off, () => void txAction(tab.id, "rollback"))}>
+      <button type="button" className={TX_BUTTON} aria-label="Roll back" aria-disabled={off || undefined} aria-busy={pending === TX_BUSY.rollback || undefined} title={why ?? "Roll back"} onClick={guarded(off, () => void txAction(tab.id, "rollback"))}>
         <BusyIconSwap busy={pending === TX_BUSY.rollback} size={14}><Icon name="undo" size={14} strokeWidth={2.25} className="text-err" /></BusyIconSwap>
-        Rollback
+        <span className={word}>Roll back</span>
       </button>
     </div>
   );
@@ -575,18 +549,68 @@ function LiveStatus({ tab }: { tab: TabState | undefined }) {
   );
 }
 
+/** Why Format and Comment can't act on the tab, or undefined. */
+const editBlocked = (tab: TabState | undefined) => (!tab ? "Open a query first" : tab.readOnly ? "This tab is read-only" : undefined);
+
+/** Format works on a query tab's editor; a notebook has one per cell, which the toolbar's Format does not reach yet. */
+const formatBlocked = (tab: TabState | undefined) => editBlocked(tab) ?? (tab?.notebook ? "Format works in a query tab, not yet in a notebook" : undefined);
+
+/** Format document (Ctrl+Shift+F): an icon-only 30 px button (owner 2026-12-21); its name and shortcut are in the tooltip. */
+function FormatButton({ tab }: { tab: TabState | undefined }) {
+  const why = formatBlocked(tab);
+  const name = tip("Format document", "query.format");
+  return (
+    <button
+      type="button"
+      className="q-tb !w-[30px] !min-w-[30px] !px-0 text-muted hover:text-fg"
+      aria-disabled={!!why || undefined}
+      aria-keyshortcuts={keyOf("query.format") || undefined}
+      onClick={guarded(!!why, () => runCommand("query.format"))}
+      title={why ?? name}
+      aria-label={name}
+    >
+      <Icon name="format" />
+    </button>
+  );
+}
+
+/**
+ * Comment's face, an icon-only 30 px button: muted at rest, accent while lines are selected, warn when a click would
+ * uncomment them (smartComment's toggle rule, read with the selection; it says so). Its own component: only it re-renders when the selection changes.
+ */
+function CommentFace({ tab }: { tab: TabState | undefined }) {
+  const sel = useSelectionScope(selectionScopeOf(tab?.id));
+  const why = editBlocked(tab);
+  const uncomment = !why && sel.lines > 0 && sel.uncomments;
+  const name = tip(uncomment ? "Uncomment the selected lines" : "Toggle line comment", "editor.toggleComment");
+  const tone = why || !sel.lines ? "text-muted hover:text-fg" : uncomment ? "text-warn" : "text-accent";
+  return (
+    <button
+      type="button"
+      data-q-comment-face={why ? "off" : uncomment ? "uncomment" : sel.lines ? "selection" : "rest"}
+      className={`q-tb !w-[30px] !min-w-[30px] !px-0 rounded-r-none ${tone}`}
+      aria-disabled={!!why || undefined}
+      aria-keyshortcuts={keyOf("editor.toggleComment") || undefined}
+      onMouseDown={(e) => {
+        if (e.shiftKey) e.preventDefault();
+      }}
+      onClick={guarded(!!why, (e) => runCommand(e.shiftKey ? "editor.blockComment" : "editor.toggleComment"))}
+      title={why ?? `${name} · ${tip("Shift+click for block", "editor.blockComment")}`}
+      aria-label={name}
+    >
+      <Icon name="comment" />
+    </button>
+  );
+}
+
 /** Comment ▾: click toggles line comments (or inline block comments), Shift+click toggles block comments; the menu holds statement, strip and quick toggles. */
 function CommentButton({ tab }: { tab: TabState | undefined }) {
   const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab?.profileId)?.engine);
   const advanceCursor = useSettings((s) => s.commentAdvanceCursor);
   const inlineBlock = useSettings((s) => s.commentInlineBlock);
   const mysqlStyle = useSettings((s) => s.mysqlLineCommentStyle);
-  const off = !tab || !!tab.readOnly;
-  const why = !tab ? "Open a query first" : "This tab is read-only";
+  const off = !!editBlocked(tab);
   const toggleKeys = keyOf("editor.toggleComment");
-  const faceTitle = off
-    ? why
-    : `${tip("Toggle line comment", "editor.toggleComment")} · ${tip("Shift+click for block", "editor.blockComment")}`;
   const previewStatement = (on: boolean) => {
     if (on && tab && !tab.readOnly) showCommentScope(tab.id);
     else clearRunScope();
@@ -626,75 +650,73 @@ function CommentButton({ tab }: { tab: TabState | undefined }) {
         }
         return items;
       }}
-      face={
-        <button
-          type="button"
-          className="q-tb w-7 !px-0 rounded-r-none text-muted hover:text-fg"
-          aria-disabled={off || undefined}
-          aria-keyshortcuts={toggleKeys || undefined}
-          onMouseDown={(e) => {
-            if (e.shiftKey) e.preventDefault();
-          }}
-          onClick={guarded(off, (e) => runCommand(e.shiftKey ? "editor.blockComment" : "editor.toggleComment"))}
-          title={faceTitle}
-          aria-label="Toggle line comment"
-        >
-          <Icon name="comment" />
-        </button>
-      }
+      face={<CommentFace tab={tab} />}
     />
   );
 }
 
-export function TopBar() {
+/**
+ * `oneRow`: the one-row layout (the Title bar setting System, Linux by default, the browser): row 1's items (logo, Back / Forward,
+ * search, History, Settings, Update) sit in this bar as before. `row2`: the two-row layout's row 2, below the title bar
+ * (TitleBar.tsx), which holds them instead (two-row top bar plan S3).
+ */
+export function TopBar({ layout = "oneRow" }: { layout?: "oneRow" | "row2" }) {
   const tab = useActiveTab();
   const query = useRef<HTMLDivElement>(null);
   const app = useRef<HTMLDivElement>(null);
   const queryNav = useRovingToolbar(query);
   const appNav = useRovingToolbar(app);
+  const tools = useRef<HTMLDivElement>(null);
+  const toolsNav = useRovingToolbar(tools);
+  const oneRow = layout === "oneRow";
   return (
-    // The left toolbar never shrinks; the search box gives up its width down to icon + key, and below 1024 px to its
-    // icon. Below 1100 px the gaps, the launch strip and the transaction group tighten so the bar fits the 960 px
-    // minimum window with a transaction open and the Update button showing.
-    <div data-focus-region="toolbar" className="q-topbar h-[40px] bg-panel border-b border-line flex items-center justify-between px-3 max-[1100px]:px-2 shrink-0 gap-3 max-[1100px]:gap-1.5">
+    // The left toolbar never shrinks; in the one-row layout the search box gives up its width down to icon + key, and
+    // below 1280 px to its icon. Below 1100 px the gaps, the launch strip and the transaction group tighten so the bar
+    // fits the 960 px minimum window with Production, a transaction open and the Update button showing (plan S6,
+    // measured in the smoke's widths step).
+    <div data-focus-region="toolbar" data-top-bar={layout} className="q-topbar h-[40px] bg-panel border-b border-line flex items-center justify-between px-3 max-[1100px]:px-2 shrink-0 gap-3 max-[1100px]:gap-1.5">
       <div ref={query} role="toolbar" aria-label="Query" className="flex items-center gap-3 max-[1100px]:gap-1.5 shrink-0 whitespace-nowrap" {...queryNav}>
-        <div className="flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight mr-1 max-[1100px]:mr-0">
-          <Logo className="w-[18px] h-[18px]" />
-          <span className="hidden xl:inline">Querithm</span>
-        </div>
-        <NavButtons />
+        {oneRow && (
+          <>
+            {/* The logo is not a control: below 1280 px it gives its room to them; the name shows from 1760 px (plan S6). */}
+            <div className="flex items-center gap-1.5 font-bold text-fg text-xs tracking-tight mr-1 max-[1280px]:hidden">
+              <Logo className="w-[18px] h-[18px]" />
+              <span className="hidden min-[1760px]:inline">Querithm</span>
+            </div>
+            <NavButtons />
+          </>
+        )}
         <NewButton />
-        <LaunchStrip tab={tab} />
+        {/* Format and Comment sit left of the connection, never beside Run (owner 2026-12-21). */}
+        <div className="flex items-center gap-1">
+          <FormatButton tab={tab} />
+          <CommentButton tab={tab} />
+        </div>
+        <div className="flex items-center gap-1.5">
+          <LaunchStrip tab={tab} oneRow={oneRow} />
+          <RowLimitChip />
+        </div>
         {/* Plan ▾ and Tx sit 4 px apart, not the toolbar's 12 px: with the caret's slack and Tx's own padding the full gap
-            read as an empty hole between two neighbours. */}
+            read as an empty hole between two neighbours. The transaction is last: opening one moves nothing else. */}
         <div className="flex items-center gap-1">
           <PlanButton tab={tab} />
-          <TxSlot tab={tab} />
+          <TxSlot tab={tab} oneRow={oneRow} />
         </div>
       </div>
-      <div ref={app} role="toolbar" aria-label="App" className="flex items-center justify-end gap-1 min-w-0" {...appNav}>
-        <CommentButton tab={tab} />
-        <button
-          type="button"
-          className="mr-2 max-[1100px]:mr-0 w-[200px] min-[1440px]:w-80 max-[1100px]:w-auto min-w-0 shrink bg-bg border border-line-strong rounded-md pl-2 pr-1 h-[28px] text-[12px] text-muted flex items-center justify-between gap-2 hover:border-accent"
-          onClick={() => useUi.getState().setPalette({ mode: "objects" })}
-          title={tip("Go to table, proc, or command", "palette.objects")}
-          aria-label="Go to table, proc, or command"
-          aria-haspopup="dialog"
-        >
-          <span className="flex items-center gap-1.5 min-w-0">
-            <Icon name="search" size={14} strokeWidth={2} />
-            <span className="truncate max-[1100px]:hidden">Go to table, proc… (&gt; for commands)</span>
-          </span>
-          <kbd className="px-1 bg-panel border border-line rounded text-[10px] text-fg q-mono shrink-0 max-[1024px]:hidden">{keyOf("palette.objects")}</kbd>
-        </button>
-        <button type="button" className="q-tb w-7 !px-0 text-muted hover:text-fg" title={tip("Query history", "view.history")} aria-label="Query history" onClick={() => useUi.getState().openDialog({ kind: "history" })}>
-          <Icon name="history" />
-        </button>
-        <button type="button" className="q-tb w-7 !px-0 text-muted hover:text-fg" title={tip("Settings", "view.settings")} aria-label="Settings" onClick={() => useUi.getState().openDialog({ kind: "settings" })}>
-          <Icon name="settings" />
-        </button>
-        <UpdateButton />
+      {/* The right end: the database tools (plan S5), and in the one-row layout row 1's search, history, settings and
+          update after them. Only the search gives up width. */}
+      <div className="flex items-center justify-end gap-3 max-[1100px]:gap-1.5 min-w-0">
+        <div ref={tools} role="toolbar" aria-label="Database tools" className="flex items-center gap-1 shrink-0 whitespace-nowrap" {...toolsNav}>
+          <DbTools oneRow={oneRow} />
+        </div>
+        {oneRow && (
+          <div ref={app} role="toolbar" aria-label="App" className="flex items-center justify-end gap-1 min-w-0" {...appNav}>
+            <SearchButton place="bar" />
+            <HistoryButton />
+            <SettingsButton />
+            <UpdateButton compact={oneRow} />
+          </div>
+        )}
       </div>
       <LiveStatus tab={tab} />
     </div>

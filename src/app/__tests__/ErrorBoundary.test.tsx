@@ -8,6 +8,7 @@ import "./domPolyfills";
 const h = vi.hoisted(() => ({ rpc: vi.fn(async (..._a: any[]) => undefined as any) }));
 vi.mock("../../ipc/client", () => ({ rpc: (...a: any[]) => h.rpc(...a) }));
 
+import { resetWindowChrome } from "../windowChrome";
 import { ErrorBoundary, errorReport, MAX_REPORTS, maskMessage, REPORT_WINDOW_MS, reportRenderError, resetErrorReports, withBoundary } from "../ErrorBoundary";
 
 /** Throws while `boom.on`, counting its mounts. */
@@ -35,6 +36,28 @@ afterEach(() => {
 });
 
 describe("ErrorBoundary (M17)", () => {
+  // Two-row top bar S4: the root screen replaces the top bars, so a window without the system's title bar keeps a drag
+  // strip and its buttons there (the browser's `?chrome=win` stands in for that window).
+  it("the root error screen keeps the window's drag strip and buttons when the window has no system title bar", () => {
+    for (const [search, framed] of [["/?chrome=win", true], ["/", false]] as const) {
+      history.replaceState(null, "", search);
+      resetWindowChrome();
+      render(
+        <ErrorBoundary name="root" variant="root">
+          <Fragile />
+        </ErrorBoundary>,
+      );
+      expect(screen.getByText("Querithm hit an error")).toBeTruthy();
+      expect(!!document.querySelector("[data-q-boot-drag][data-tauri-drag-region]"), search).toBe(framed);
+      expect(!!screen.queryByRole("button", { name: "Close" }), search).toBe(framed);
+      // Room for the strip only when there is one.
+      expect(screen.getByRole("alert").parentElement!.className.includes("pt-[32px]"), search).toBe(framed);
+      cleanup();
+    }
+    history.replaceState(null, "", "/");
+    resetWindowChrome();
+  });
+
   it("a panel that throws shows 'This panel failed' in its place; the shell and the other panels stay rendered", async () => {
     render(
       <div>

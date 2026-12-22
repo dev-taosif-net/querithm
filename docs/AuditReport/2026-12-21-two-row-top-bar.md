@@ -1,8 +1,10 @@
 # Two-row top bar (option B, final): audit and implementation plan (2026-12-21)
 
-**Status:** plan ready, nothing implemented. The owner approved the design (§2, decision log §10) on 2026-12-21 and
-will start the work later. On 2026-12-22 the owner answered the four window questions in §3 (each recommended option),
-so every slice can start; S4 still waits for the CI check in §3.2. This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
+**Status:** done. S0 to S6 were built on 2026-12-22 (§4); what is left is in [OPEN-ITEMS](../OPEN-ITEMS.md) (§11). The
+owner approved the design (§2, decision log §10) on 2026-12-21. On 2026-12-22 the owner answered the four window
+questions in §3 (each recommended option).
+The §3.2 resize check did not need CI: the shell builds the window without its frame instead of switching it at run
+time, and resize from the edges was checked on Windows 11 (§4 S4). This is the one document for this work: the design history (options A, B, C and the reviews) is in §9, and
 §11 says how to pick it up. The mockup is the owner's "Querithm title bar merge" design canvas (claude.ai artifacts):
 full windows at 1920×1080 dark and 1440×900 light, every state of the two bars, and the row-limit menu.
 
@@ -48,7 +50,7 @@ The rules behind the design (the build detail for each is in its slice, §4):
 | History, Settings and Update in row 1; Update accent blue, only while waiting. Back and Forward sit just left of the search (owner, 2026-12-21) | History is app-wide (see §3.4). Amber stays for TX and warnings. The arrows belong with navigation, next to the search. |
 | Settings opens from the gear in row 1, from Ctrl+, and from the palette (`> Settings`); it stays a dialog, as today | Only the button's place changes. |
 | Controls never hide: greyed in place with the reason in the tooltip | A stable layout and an honest reason. |
-| Labels drop below 1440 px; the database tools fold into `Tools ▾` below 1280 px; below 1100 px Commit, Roll back and Update show icons only | It fits 960 px with Production, an open transaction and an update waiting (checked on paper; slice S6 measures it). |
+| Labels drop below 1440 px; the database tools fold into `Tools ▾` below 1280 px; below 1100 px Commit, Roll back and Update show icons only | It fits 960 px with Production, an open transaction and an update waiting (checked on paper; measured in S6 for both layouts: the two-row layout fits as planned, with Update keeping its word; the one-row layout needed later steps, ARCHITECTURE §16 "The one-row layout's widths"). |
 
 ## 3. Window decisions (owner, 2026-12-22: the recommended option on all four)
 
@@ -65,6 +67,9 @@ The rules behind the design (the build detail for each is in its slice, §4):
      it applies `set_decorations` before the window is shown. About 30 Rust lines.
    - **Verify in CI** that resize borders work when decorations are switched off at runtime before the window is
      shown. If they do not, fall back to two config files plus a restart that picks the file.
+   - **As built (S4):** neither. The shell builds the main window itself, from its `tauri.conf.json` entry, with the kept
+     frame (ARCHITECTURE §16 "Two-row title bar"), so nothing is switched at run time; resize from the edges was checked on
+     Windows 11 with a local build.
 3. **Linux and the "System" style: the native frame stays on Linux by default**, because without it there is no shadow
    and resize edges are unreliable on Wayland.
    - With the native frame, row 1 would only add height. So under "System" the app uses a **one-row layout**: row 1's
@@ -78,6 +83,11 @@ The rules behind the design (the build detail for each is in its slice, §4):
 The order puts the user-visible wins that need no frameless window first, so the risky part (S4) lands last and alone.
 
 ### S0: bug, F5 on a comments-only selection (first, independent)
+
+- **Done 2026-12-22.** [runnable.ts](../../src/editor/runnable.ts) reads the text with the engine's lexer tokens; Run,
+  Run current statement, Explain / actual plan and notebook cells send nothing for a comments-only text and say why
+  (ARCHITECTURE §7 "A text with no code is not sent"). The sidecar needed no refusal: every engine's classifier reads such
+  a text as no statement (`CommentsOnlyRunTests`). The UI smoke has the select, Ctrl+/, F5 step on SQLite.
 
 - **Read in code, not yet reproduced** (OPEN-ITEMS 2026-12-21, "Editor + Run"):
   - After Ctrl+/ the selection stays ([smartComment.ts:1056](../../src/editor/smartComment.ts#L1056)).
@@ -98,6 +108,14 @@ The order puts the user-visible wins that need no frameless window first, so the
   - Also the toast path, and that a selection holding one real statement still runs.
 
 ### S1: row 2's order and the run-scope feedback (in today's single bar)
+
+- **Done 2026-12-22.** The Query toolbar has row 2's order; Run's face, the strip, the scope count
+  ([selectionScope.ts](../../src/editor/selectionScope.ts)), the Comment and Format faces, the TX buttons and the
+  row-limit button ([RowLimitChip.tsx](../../src/app/RowLimitChip.tsx)) are as below; the Settings row is gone and the
+  palette's "Row limit…" opens the button's menu. Run's mark shows nothing for a selection of comments or blank space
+  only (S0's rule). `TabState.maxRows` is gone: "Fetch all rows" lifts the limit for its own run only (it used to stay
+  on the tab, so every later run there read without a limit while the button showed the app-wide value). Beyond the plan, and why: ARCHITECTURE §16 "Row 2 of the two-row top bar in today's bar".
+  Open items it left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S1".
 
 - **Comment:** move `CommentButton` from the App toolbar into the Query toolbar, between New ▾ and the connection
   strip. Format joins it as a button (`query.format`, Ctrl+Shift+F). The roving-focus order follows.
@@ -129,6 +147,11 @@ The order puts the user-visible wins that need no frameless window first, so the
 
 ### S2: the selection bar in the editor
 
+- **Done 2026-12-22.** [selectionBar.ts](../../src/editor/selectionBar.ts) (the app's side in
+  [selectionBarHost.ts](../../src/app/selectionBarHost.ts)), as below; the setting is Editor › Text › "Show selection
+  actions". Beyond the plan, and why: ARCHITECTURE §16 "Selection bar". Open items it left:
+  [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S2".
+
 - **Built as:** a Monaco content widget of plain DOM, one per editor, no React.
 - **When it shows:** 200 ms after a mouse-up that leaves a selection. Never for keyboard selections.
 - **Placement:** at the active end of the selection, flipped to stay in view, never over the selection.
@@ -141,6 +164,13 @@ The order puts the user-visible wins that need no frameless window first, so the
   a smoke step (drag-select two lines, see the bar, click Comment, see the lines commented and the bar gone).
 
 ### S3: row 1 in the webview (behind the "Title bar" setting, default `System` until S4)
+
+- **Done 2026-12-22.** [TitleBar.tsx](../../src/app/TitleBar.tsx), [windowChrome.ts](../../src/app/windowChrome.ts) and the
+  setting Appearance › Window › Title bar (default `System`), as below. Until S4 the system frame stays, so
+  "Querithm (two rows)" shows row 1 under it, and a press on its drag areas does not move the window (no `start-dragging`
+  permission yet; a double-click there already maximizes, `core:default` grants that). Beyond the plan,
+  and why: ARCHITECTURE §16 "Title bar row in the webview". Open items it left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by
+  the two-row top bar S3".
 
 - **New `src/app/TitleBar.tsx`:**
   - Logo on the left; Back/Forward at the right end of the left column, so they sit just left of the search (owner, 2026-12-21) while the search stays centred on the window (a `1fr auto 1fr` grid); History, Settings, `UpdateButton` on the right.
@@ -156,6 +186,13 @@ The order puts the user-visible wins that need no frameless window first, so the
 - **Tests:** TitleBar unit tests; the F6 order; the one-row layout under `none`; no button carries the drag attribute.
 
 ### S4: the frameless window (Windows + macOS), the window buttons, the setting goes live
+
+- **Done 2026-12-22.** [chrome.rs](../../src-tauri/src/chrome.rs) (the `<config>/chrome` file; the window built with its
+  frame and the frame named to the page), [WindowControls.tsx](../../src/app/WindowControls.tsx), the four permissions,
+  the start and error screens, the default `Querithm (two rows)` (System on Linux), and the smoke's `?chrome=win` step at
+  960 px. Beyond the plan, and why: ARCHITECTURE §16 "Two-row title bar" (the window is built with its frame instead of
+  a runtime `set_decorations`; the layout follows the frame the shell built, not the store). Checked on Windows 11 with a
+  local build; what was not: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S3 and S4".
 
 - **Rust / config:**
   - The `<config>/chrome` file and `set_decorations` before show (§3.2), or the platform config files.
@@ -189,6 +226,12 @@ The order puts the user-visible wins that need no frameless window first, so the
 
 ### S5: the database tools in row 2
 
+- **Done 2026-12-22.** [DbTools.tsx](../../src/app/DbTools.tsx) runs the palette's commands on the strip's connection;
+  [toolRefusal.ts](../../src/app/toolRefusal.ts) gives each tool's reason, and the Object Explorer's menus now use it
+  too. Beyond the plan, and why: ARCHITECTURE §16 "Database tools in row 2" (the Explorer's MySQL / MariaDB monitor and
+  ClickHouse import fixed rather than copied, one new icon `import`, the compares open without a connection). Open
+  items it left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S5 and S6".
+
 - **Buttons:** ER diagram, Import, Compare ▾ (schema / data) and Monitor, acting on the active tab's connection.
 - **Labels and folding:** labelled from 1600 px, icons from 1280 px, `Tools ▾` below 1280 px.
 - **Engine gaps:** each engine's existing capability checks decide disabled-with-reason. For example, Monitor where an
@@ -197,6 +240,14 @@ The order puts the user-visible wins that need no frameless window first, so the
   capability tests); the fold at 1280 px.
 
 ### S6: docs, measurements, release
+
+- **Done 2026-12-22.** ARCHITECTURE §12 (the region table, "The two-row layout and the keyboard", "The database tools"),
+  §13 rule 6 and §16 ("Closing the window", "Two-row title bar", "Database tools in row 2", "The one-row layout's
+  widths"); the smoke's widths step in both layouts. The step found the one-row layout overfull with Production, a
+  transaction and an update (most of it since S1); it now steps later there (§16 "The one-row layout's widths"). The
+  measurements and what could not run on this machine: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar S5
+  and S6". The release-note lines are in OPEN-ITEMS "Release notes for the next version" (the release's file is written
+  with the release).
 
 - **`docs/ARCHITECTURE.md`:**
   - §12: the region table, the top-bar paragraph and the F6 keyboard model.
@@ -222,7 +273,11 @@ The order puts the user-visible wins that need no frameless window first, so the
 | A dialog is open | The window buttons stay clickable (`z-50`); dragging under a backdrop is not possible | OPEN-ITEMS entry |
 | Restored maximized or full-screen state | Restored as today; full screen hides the window buttons and drag areas | Manual matrix |
 
-## 6. Manual check matrix (CI-built installer; no local Rust toolchain)
+## 6. Manual check matrix (a local build or a CI-built installer)
+
+A local Rust toolchain exists since 2026-12-22, so Windows 11 rows can be checked with a local build; Windows 10 and macOS
+still need their machines. What S4 checked and what is left: [OPEN-ITEMS](../OPEN-ITEMS.md) "Left by the two-row top bar
+S3 and S4".
 
 | Check | Win 11 | Win 10 | macOS |
 |---|---|---|---|
@@ -243,8 +298,9 @@ The order puts the user-visible wins that need no frameless window first, so the
 - `QUERITHM_IT=1 dotnet test sidecar` if the Docker fixture is up. S0 and S5 touch per-engine behaviour; otherwise
   name it as skipped.
 - `/review-fix`.
-- Rust is checked in CI only: `cargo check --locked` on Windows, macOS and Linux for S4. No new crate, so `cargo audit`
-  is unchanged.
+- Rust: `cargo check --locked --all-targets`, `cargo clippy --locked --all-targets` (no new warning) and `cargo test
+  --locked` locally (a toolchain exists since 2026-12-22), and `cargo check --locked` again in CI on Windows, macOS and
+  Linux. No new crate, so `cargo audit` is unchanged.
 
 ## 8. Open items this plan adds or keeps (`docs/OPEN-ITEMS.md`)
 
@@ -273,7 +329,7 @@ The order puts the user-visible wins that need no frameless window first, so the
 
 | Aspect | Option A |
 |---|---|
-| Window | `decorations:false` on Windows; macOS overlay traffic lights; Linux native |
+| Window | `decorations:false` on Windows; macOS overlay traffic lights; Linux native by default (`decorations:false` when chosen) |
 | Window buttons | Our own |
 | Search | Centred in the free space |
 | Editor | Gains 30 px |
@@ -329,15 +385,12 @@ The owner then refined the design over several rounds; §10 lists every decision
 | 12 | (2026-12-22) Linux keeps the native frame by default; under `System` (and in the browser dev mode) the app uses the one-row layout. |
 | 13 | (2026-12-22) History stays in row 1. |
 
-## 11. Picking this up later
+## 11. What is left
 
-1. Read §2 and §10, then open the design canvas to see the screens.
-2. Check [docs/OPEN-ITEMS.md](../OPEN-ITEMS.md): the comments-only F5 entry and the three deferred top-bar findings
-   (status bar repetition, tool-tab connection, 150 % scale) belong to this work.
-3. Start with **S0**: reproduce the comments-only F5 bug on SQLite in the app; write the per-engine regression tests
-   (they must fail first); then fix it with lexer tokens. It is independent of the bars and ships alone.
-4. Then S1 and S2 (no window changes), then S3, then S4. The §3 questions are answered (§10 rows 10–13); before S4
-   ships, run the CI check in §3.2 (resize borders after a runtime `set_decorations`).
-5. Each slice: tests beside the code, the §7 gate, `/review-fix`, and remove or update its OPEN-ITEMS entries in the
-   same change.
+Every slice is built (2026-12-22). This document stays as the design record: §2 and §10 say why the bars look as they
+do, §9 why option B. The work left is in [docs/OPEN-ITEMS.md](../OPEN-ITEMS.md), in the sections "Found while designing
+the two-row top bar" (three deferred findings: status bar repetition, the tool tab's connection, 150 % Interface scale)
+and "Left by the two-row top bar" S1, S2, S3 and S4, S5 and S6 (manual checks on Windows 10 and macOS, the Windows 11
+snap layouts, the notebook gaps, the bench with the SQL Server fixture, and the CI runs of the smoke and integration
+tests). Each entry names its next step; remove it there when it is done.
 

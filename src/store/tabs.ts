@@ -74,7 +74,6 @@ export interface TabState {
   compare?: { executionId: string; resultIndex: number };
   /** The execution whose notice line was dismissed (it returns on the next run). */
   noticeDismissed?: string;
-  maxRows?: number;
   actualPlan: boolean;
   /**
    * Phase D4: the tab's server-output toggle (Oracle DBMS_OUTPUT), sent with every run on an engine that has one

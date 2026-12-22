@@ -1,6 +1,7 @@
 // Querithm shell (§4): owns the window, the secrets and the sidecar's life. No SQL, no parsing, no drivers.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod chrome;
 mod close;
 mod credential_guard;
 mod files;
@@ -43,15 +44,16 @@ fn main() {
             if let Ok(data) = &data {
                 shell_log::init(data.join("logs"));
             }
-            // The window was created hidden: it takes the kept theme's background, then shows where it was closed,
-            // before the slower steps below (§16).
-            if let Some(window) = app.get_webview_window(close::MAIN) {
-                theme::apply(&window, app.path().app_config_dir().ok().as_deref());
-                // M11: WebKitGTK's document-viewer cache model (memory.rs).
-                #[cfg(target_os = "linux")]
-                memory::document_viewer_cache(&window);
-                window_state::restore(&window);
-            }
+            // The window is built here, hidden, with the kept frame (chrome.rs; a window that cannot be built fails the
+            // start, as tauri.conf.json's own window would); it takes the kept theme's background, then shows where it
+            // was closed, before the slower steps below (§16).
+            let config_dir = app.path().app_config_dir().ok();
+            let window = chrome::create_main(app, config_dir.as_deref())?;
+            theme::apply(&window, config_dir.as_deref());
+            // M11: WebKitGTK's document-viewer cache model (memory.rs).
+            #[cfg(target_os = "linux")]
+            memory::document_viewer_cache(&window);
+            window_state::restore(&window);
             // M23: the first instance owns the saved tabs; a second window starts with a new tab.
             let workspace = data.as_deref().map(instance::claim).unwrap_or(instance::Workspace::UNCLAIMED);
             if workspace.owner {
@@ -85,6 +87,7 @@ fn main() {
             close::app_close_ack,
             close::app_close_answer,
             theme::app_theme_keep,
+            chrome::app_chrome_keep,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build the Querithm shell");

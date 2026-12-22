@@ -129,7 +129,10 @@ export function Palette() {
     const effective = q.startsWith(">") ? "commands" : mode === "commands" ? "objects" : mode;
     let list: Item[] = [];
     if (effective === "commands") {
-      list = commands.map((c) => ({ id: c.id, label: c.title, detail: c.category, hint: keysFor(c).map(displayKeys).join("  "), run: () => void c.run() }));
+      list = commands.map((c) => ({
+        id: c.id, label: c.title, detail: c.category, hint: keysFor(c).map(displayKeys).join("  "), run: () => void c.run(),
+        alsoMatches: c.keywords ? `${c.title} ${c.keywords.join(" ")}`.toLowerCase() : undefined,
+      }));
     } else if (effective === "objects") {
       const objs = disconnected ? [] : (snap?.snapshot?.objects ?? []);
       list = objs.map((o) => ({

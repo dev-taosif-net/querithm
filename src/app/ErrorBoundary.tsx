@@ -7,6 +7,7 @@
 import { Component, Fragment, type ComponentType, type ErrorInfo, type FunctionComponent, type ReactNode } from "react";
 import type { ErrorReport } from "../ipc/contract";
 import { rpc } from "../ipc/client";
+import { BootFrame, bootFramePad } from "./BootFrame";
 
 /** Quoted runs in an error message ('x', "x", `x`) may be data (JSON.parse echoes its input): masked. */
 export function maskMessage(message: string): string {
@@ -96,8 +97,11 @@ export class ErrorBoundary extends Component<Props, State> {
       );
     if (variant === "root")
       return (
-        <div role="alert" className="h-full flex items-center justify-center bg-bg">
-          <div className="max-w-lg p-6 rounded-xl border border-err/50 bg-panel space-y-3">
+        <div className={`h-full flex items-center justify-center bg-bg ${bootFramePad()}`}>
+          {/* The top bars are gone with the tree: a window without the system's title bar keeps a drag strip and its
+              buttons (outside the alert, so they are not read out as part of the error). */}
+          <BootFrame error />
+          <div role="alert" className="max-w-lg p-6 rounded-xl border border-err/50 bg-panel space-y-3">
             <div className="text-sm font-bold text-err">Querithm hit an error</div>
             <div className="text-xs text-fg whitespace-pre-wrap select-text">
               {r.name}: {r.message}

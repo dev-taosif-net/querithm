@@ -1,0 +1,119 @@
+// What a run would send: code, nothing but comments, or nothing at all (S0 of the two-row top bar plan). Read from each
+// engine's lexer tokens, as smartComment reads comments, never a regex over SQL.
+import { describe, expect, it } from "vitest";
+import { runnableKind } from "../runnable";
+import { dialectOf, ENGINE_LIST } from "../../engines";
+import type { Engine } from "../../ipc/contract";
+
+type Case = [text: string, kind: "code" | "commentsOnly" | "blank"];
+
+/** Every engine: line and block comments, blank text, and a real statement beside comments. */
+const shared: Case[] = [
+  ["-- select 1\n-- select 2", "commentsOnly"],
+  ["/* select 1;\n   select 2; */", "commentsOnly"],
+  ["\t-- a\r\n\r\n  /* b */  \r\n", "commentsOnly"],
+  ["/* never closed select 1", "commentsOnly"],
+  ["-- select 1;\n;", "commentsOnly"], // a statement terminator alone runs nothing
+  ["", "blank"],
+  [" \n\t ", "blank"],
+  [";", "blank"],
+  ["-- the total\nselect 1", "code"],
+  ["select 1 /* a */", "code"],
+  ["/* a */ select 1 -- b", "code"],
+  ["'-- in a string'", "code"],
+];
+
+/** Per engine: `#`, `--` without a space, nested block comments, and the hint / executable comments that run as code. */
+const byEngine: Record<Engine, Case[]> = {
+  mssql: [
+    ["# select 1", "code"], // #temp names: never a comment
+    ["--select 1", "commentsOnly"],
+    ["/* a /* nested */ still a comment */", "commentsOnly"],
+    ["-- x\nGO", "commentsOnly"], // a batch separator alone runs nothing
+    ["/*+ no hint comments on SQL Server */", "commentsOnly"],
+    ["/*+ x */ select 1", "code"],
+  ],
+  pg: [
+    ["# select 1", "code"], // an operator on PostgreSQL
+    ["--select 1", "commentsOnly"],
+    ["/* a /* nested */ still a comment */", "commentsOnly"],
+    ["/*+ SeqScan(t) */", "code"], // pg_hint_plan
+  ],
+  cockroachDb: [
+    ["# select 1", "code"],
+    ["--select 1", "commentsOnly"],
+    ["/* a /* nested */ still a comment */", "commentsOnly"],
+    ["/*+ no hint comments on CockroachDB */", "commentsOnly"],
+  ],
+  sqlite: [
+    ["# select 1", "code"],
+    ["--select 1", "commentsOnly"],
+    ["/* a /* b */ c */", "code"], // SQLite's comments do not nest: " c */" is left over
+    ["/*+ no hint comments on SQLite */", "commentsOnly"],
+  ],
+  mySql: [
+    ["# select 1", "commentsOnly"],
+    ["-- select 1\n# select 2", "commentsOnly"],
+    ["--select 1", "code"], // MySQL needs whitespace after --
+    ["-- select 1", "commentsOnly"],
+    ["--\tselect 1", "commentsOnly"],
+    ["--", "commentsOnly"],
+    ["/* a /* b */ c */", "code"], // MySQL's comments do not nest
+    ["/*+ BKA(t) */", "code"], // optimizer hint
+    ["/*!50000 select 1 */", "code"], // version-gated: runs
+    ["/*M! select 1 */", "code"], // MariaDB's executable comment
+  ],
+  tiDb: [
+    ["# select 1", "commentsOnly"],
+    ["--select 1", "code"],
+    ["-- select 1", "commentsOnly"],
+    ["/*+ HASH_JOIN(t) */", "code"],
+    ["/*T![clustered_index] select 1 */", "code"], // TiDB's executable comment
+    ["/*!50000 select 1 */", "code"],
+  ],
+  oracle: [
+    ["# select 1", "code"],
+    ["--select 1", "commentsOnly"],
+    ["/* a /* b */ c */", "code"], // Oracle's comments do not nest
+    ["/*+ FULL(t) */", "code"], // optimizer hint
+    ["--+ FULL(t)", "code"], // line hint
+    ["-- BEGIN\n--   NULL;\n-- END;\n/", "commentsOnly"], // the / terminator line runs nothing on its own
+    ["/* a */\n/\n/", "commentsOnly"],
+  ],
+  duckDb: [
+    ["# select 1", "code"], // #1 is a positional column on DuckDB
+    ["--select 1", "commentsOnly"],
+    ["/* a /* nested */ still a comment */", "commentsOnly"],
+    ["/*+ no hint comments on DuckDB */", "commentsOnly"],
+  ],
+  clickHouse: [
+    ["# select 1", "commentsOnly"],
+    ["#! select 1", "commentsOnly"],
+    ["--select 1", "commentsOnly"], // ClickHouse needs no space after --
+    ["/* a /* nested */ still a comment */", "commentsOnly"],
+    ["/*+ no hint comments on ClickHouse */", "commentsOnly"],
+    ["select 1 # a note", "code"],
+    ["#select 1", "code"], // the server reads # as a comment only before a space or !
+    ["-- a\n#", "code"],
+  ],
+};
+
+describe("runnableKind", () => {
+  it("covers every active engine", () => {
+    expect(Object.keys(byEngine).sort()).toEqual([...ENGINE_LIST].sort());
+  });
+  it.each(ENGINE_LIST)("%s", (engine) => {
+    const dialect = dialectOf(engine);
+    for (const [text, kind] of [...shared, ...byEngine[engine]]) expect(runnableKind(text, dialect), `${engine}: ${JSON.stringify(text)}`).toBe(kind);
+  });
+  it("reads the shared token stream: the editor's text is lexed once, not again for the check", async () => {
+    const { getStream, clearTokenCache, tokenCacheSize } = await import("../completion/lexer");
+    clearTokenCache();
+    const text = "-- note\n".repeat(20_000) + "select 1";
+    const stream = getStream(text, "tsql");
+    expect(runnableKind(text, "tsql")).toBe("code");
+    expect(tokenCacheSize()).toBe(1);
+    expect(getStream(text, "tsql")).toBe(stream);
+    expect(runnableKind("-- note\n".repeat(20_000), "tsql")).toBe("commentsOnly");
+  });
+});
