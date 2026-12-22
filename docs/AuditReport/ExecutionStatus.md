@@ -55,7 +55,7 @@ Status: `todo` · `in progress` · `done` (with evidence) · `not actionable` (w
 | NULL-2 | grid-edit-null F2 | Medium | `onDelete={() => false}` swallows Glide's Delete in edit mode | `ResultGrid.tsx` | results | done | Vitest cases (seen failing first), SQLite/DuckDB apply tests; IT cases for 7 server engines compile, run in CI | `c1a40df` |
 | NULL-3 | grid-edit-null F3 | Low (discoverability) | Ctrl+0 only named in the hint line; no "Set NULL" in the edit menu | `ResultsPanel.tsx` | results | done | Vitest cases (seen failing first), SQLite/DuckDB apply tests; IT cases for 7 server engines compile, run in CI | `c1a40df` |
 | NULL-4 | grid-edit-null F4 | Medium | Clearing a cell stages `''` even for types with no empty value | `cellInput.ts`, `staging.ts` | results | done | Vitest cases (seen failing first), SQLite/DuckDB apply tests; IT cases for 7 server engines compile, run in CI | `c1a40df` |
-| NULL-5 | grid-edit-null F5 | Low | Ctrl+0 inside Glide's open editor never reaches the app | `commands.ts` | results | done | Left unfixed as the plan decides; OPEN-ITEMS entry 2026-12-22 | `c1a40df` |
+| NULL-5 | grid-edit-null F5 | Low | Ctrl+0 inside Glide's open editor never reaches the app | `commands.ts` | results | not actionable | The plan (item 6) leaves it as it is by design; OPEN-ITEMS entry 2026-12-22 | — |
 | NULL-6 | grid-edit-null F6 | Low (visual) | `stagedCell` right-aligns by column kind only | `ResultGrid.tsx` | results | done | Vitest cases (seen failing first), SQLite/DuckDB apply tests; IT cases for 7 server engines compile, run in CI | `c1a40df` |
 | EXP-1 | export-selected-columns | Feature | Export takes the result set only, never the selection | `export.ts`, `export.worker.ts`, `ResultsPanel.tsx`, `ResultGrid.tsx` | results | done | Worker + per-engine Vitest cases for 9 engines (34 failed against the old worker), panel/menu cases; smoke step runs in CI | `a934beb` |
 | EXP-2 | export-selected-columns "Related finding" | Pre-existing | Export ignores sort / filter | `export.ts` | — | not actionable | Owner has not decided whether export follows the view; kept in OPEN-ITEMS | — |
@@ -80,15 +80,15 @@ Status: `todo` · `in progress` · `done` (with evidence) · `not actionable` (w
 ## Progress
 
 - **Phase:** 10–11, push and CI (2026-12-22).
-- **Findings:** 25 tracked · 21 done · 4 not actionable (documented) · 0 to do. Top bar review fixes done (`d6b449c`).
+- **Findings:** 25 tracked · 20 done · 5 not actionable (documented; NULL-5 was first counted as done) · 0 to do. Top bar review fixes done (`d6b449c`).
 - **Active agents:** results stream — finished and independently reviewed (no important findings; one nit fixed in `628e4f4`); none; all streams finished and reviewed.
 - **Baseline** (`dev` @ `14514c3`, 2026-12-22, run while two agents were installing): `pnpm test` exit 0 —
   Vitest 336 files / 11,399 tests passed (245 s); `dotnet test sidecar` 10,130 passed, 0 failed, 692 skipped
   (integration tests without `QUERITHM_IT`), 7 m 28 s.
 - **Local toolchain:** Rust stable 1.100.1 + MSVC Build Tools installed 2026-12-22; `cargo check --locked --all-targets`
   on `src-tauri` passed (2 m 03 s).
-- **Commits (local branches, not pushed yet):** `audit/results`: `c1a40df` fix(results): set NULL on existing rows; `a934beb` feat(results): export only the selected columns; `7591343`, `b88967b`, `74b33ff`, `d56e1ec` (chips S1–S4); `628e4f4` (review nit). `audit/topbar`: `8b03d96`, `3574de3`, `69b118a`, `7f903f9` (S0); `4416b48` (S1); `f6750f8` (S2), `f436e84` (S3), `b030b25` (review fixes); `a9e62b4` (S4); `1c358ec` (S5), `a151e72` (S6), `d6b449c` (review fixes). `dev`: fast-forwarded to `628e4f4`, then merge `673cf51` (conflicts in `smoke-ui.mjs` and `icons.tsx`, both sides kept).
-- **CI:** not run yet.
+- **Commits (all on `dev`):** `audit/results`: `c1a40df` fix(results): set NULL on existing rows; `a934beb` feat(results): export only the selected columns; `7591343`, `b88967b`, `74b33ff`, `d56e1ec` (chips S1–S4); `628e4f4` (review nit). `audit/topbar`: `8b03d96`, `3574de3`, `69b118a`, `7f903f9` (S0); `4416b48` (S1); `f6750f8` (S2), `f436e84` (S3), `b030b25` (review fixes); `a9e62b4` (S4); `1c358ec` (S5), `a151e72` (S6), `d6b449c` (review fixes). `dev`: fast-forwarded to `628e4f4`, then merge `673cf51` (conflicts in `smoke-ui.mjs` and `icons.tsx`, both sides kept).
+- **CI:** run [50946461931](https://github.com/dev-taosif-net/querithm/actions/runs/50946461931) on `a47b3ce` failed in three jobs (see the log); fixed, next run pending.
 - **Blockers:** none. Docker fixture not up (integration tests run in CI).
 
 ## Log
@@ -111,3 +111,4 @@ Status: `todo` · `in progress` · `done` (with evidence) · `not actionable` (w
 - 2026-12-22 · Gate on merged `dev` (`673cf51`): `pnpm test` exit 0 — Vitest 346 files / 11,818 passed; dotnet 10,152 passed, 0 failed, 697 skipped (integration tests without `QUERITHM_IT`), 6 m 18 s. `cargo check --locked --all-targets` ok; `cargo test --locked` 149 passed, 1 ignored; `cargo clippy` 3 warnings, all pre-existing on `origin/dev`. `c5f9906` changes only docs and one comment after this run.
 - 2026-12-22 · Before push: all 21 unpushed commits authored and committed by `dev-taosif-net`; no Co-Authored-By / "Generated with" / AI names in any message.
 - 2026-12-22 · Release prep: `docs/release-notes/v0.1.10.md` completed from every OPEN-ITEMS release line and the user-visible commits since `v0.1.9` (15 headed sections, "Please read first" lists the title bar, the Windows 11 snap-layout loss, the Title bar › System escape hatch, the row limit move and every newly refused edit); the 13 OPEN-ITEMS release-note entries removed. Version 0.1.10 in `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock` (`cargo metadata --locked` ok).
+- 2026-12-22 · CI run 50946461931 on `a47b3ce`: 8 jobs passed (Windows and Ubuntu tests, 4 release-smoke, audit, secrets; `QUERITHM_IT=1` 11,039 passed, 0 failed, 35 skipped inside `integration-and-bench`; bench 0 regressions), 3 failed. Causes: (1) macOS ×2 — one test wrote `Ctrl+R` where the app rightly shows `⌘R`; (2) UI smoke "grid NULL" — a real, pre-existing bug in Glide Data Grid: a letter's waiting timer ended the edit without its value when Enter followed while the page was busy; reproduced on SQLite in the browser, patched, regression test seen failing first; (3) the smoke pressed Ctrl+G within a frame of a click; (4) the layout audit measured Run's corner count against the button it overhangs by design; the audit now checks it against its own pill, with canaries.
