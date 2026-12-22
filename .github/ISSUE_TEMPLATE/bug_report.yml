@@ -1,0 +1,81 @@
+name: Bug report
+description: Something in Querithm does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This page is public.** Leave out passwords, connection strings, server names and real data from your database.
+        For a security problem, do not use this form: [report it privately](https://github.com/dev-taosif-net/querithm/security/advisories/new).
+  - type: input
+    id: version
+    attributes:
+      label: Querithm version
+      description: "In Querithm: Settings → About → Copy version info, then paste it here."
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Database
+      description: Choose every database where you see the problem.
+      multiple: true
+      options:
+        - SQL Server
+        - PostgreSQL
+        - MySQL / MariaDB
+        - Oracle Database
+        - CockroachDB
+        - TiDB
+        - ClickHouse
+        - SQLite
+        - DuckDB
+        - Not about a database
+    validations:
+      required: true
+  - type: input
+    id: server-version
+    attributes:
+      label: Database version
+      placeholder: "PostgreSQL 16.4"
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Say what you expected and what you got instead. Include the exact error message if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see the problem
+      description: A small SQL example with made-up names helps a lot.
+      placeholder: |
+        1. Connect to …
+        2. Run …
+        3. Click …
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: "Optional. Settings → About → Copy diagnostics copies the newest log lines. Read them before you paste: they can hold names from your system."
+      render: text
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Screenshots, or since which version it happens. Hide private data in screenshots.
