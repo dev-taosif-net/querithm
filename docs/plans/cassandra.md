@@ -1,0 +1,472 @@
+# Apache Cassandra support (Phase D8)
+
+Status: **planned, nothing built.** Written 2026-12-22 from six specialist reviews (driver and protocol, sidecar, CQL
+language, UI/UX, security and recovery, tests and release) and a read of the code at `4c029d1`.
+
+Goal: Apache Cassandra as the tenth engine. A user connects over TLS, browses keyspaces, writes CQL with completion and
+runs it with paging and Cancel. Everything Cassandra cannot do safely is refused with a reason.
+
+**No Cassandra server or driver was run for this plan.** Repo facts were read in the code. Driver and server facts come
+from their source and docs (§18). A line marked **[S0]** is unproven: the spike decides it. File lines are from
+`4c029d1`; search by name if they moved.
+
+## 1. How to pick this up
+
+1. Read [CLAUDE.md](../../CLAUDE.md), this file, and the ClickHouse rows of [ARCHITECTURE.md §16](../ARCHITECTURE.md#16-deviations-from-the-original-spec). ClickHouse is the closest precedent: own provider, no transactions, several refused features.
+2. Get the owner's answers to §3. Each has a recommended default, so work can start on P and S0 without them.
+3. Re-check the versions in §18, since they will have moved.
+4. Build the slices of §12 in order. Each can merge alone while the engine stays hidden behind `dev.engines`.
+5. When a slice ends, update its row in §12 and write anything left open to [OPEN-ITEMS](../OPEN-ITEMS.md).
+
+## 2. What the first version does
+
+| Area | First version | What the user reads where it is refused |
+|---|---|---|
+| Connect | One node, password or no sign-in, TLS (Verify full by default), SSH tunnel (S8) | See §8 for each refusal |
+| Run CQL | Yes: paging, row limit, Cancel, `BEGIN BATCH … APPLY BATCH`, `USE`, parameters | – |
+| Results | Every CQL type, lossless | – |
+| Explorer, Script as | Keyspaces, tables, views, types, functions, aggregates, indexes, virtual tables | – |
+| Completion, live checks | Yes, with partition and clustering keys | – |
+| Consistency level, tracing | Profile option in S4; per tab in S7 | – |
+| Transactions | Refused | "Cassandra has no transactions that can be rolled back: each statement takes effect when it runs. Use BEGIN BATCH … APPLY BATCH to send writes together." |
+| Query plan | Refused | "Cassandra has no EXPLAIN, so there is no query plan to show." (S7 adds: "Turn on Tracing in Messages to see what a query did.") |
+| Grid edit | Refused | "Grid edits are not available for Cassandra yet: UPDATE and INSERT create a row when none exists, the server does not say how many rows changed, and a failed set of edits cannot be undone." |
+| Import | Refused | "Import into Cassandra is not available yet: rows with an existing key are overwritten without a warning, and a failed import cannot be undone." |
+| Schema compare | Refused | "Schema compare is not available for Cassandra yet." |
+| Data compare | Refused | "Data compare is not available for Cassandra yet: rows are stored in token order, so two tables cannot be read side by side in key order." |
+| Find usages, rename | Refused | "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type." |
+| Activity monitor | Refused | "The activity monitor is not available for Cassandra yet: each node reports only its own activity." |
+
+Not claimed at all, because no fixture proves them: ScyllaDB, DataStax Enterprise / HCD, Astra DB, Amazon Keyspaces,
+Azure Cosmos DB for Cassandra. If one is detected, the connection opens with a notice that Querithm is not tested with it.
+
+## 3. Decisions the owner must take
+
+| # | Question | Recommended | Why | Needed before |
+|---|---|---|---|---|
+| O1 | Own protocol client, or the DataStax driver? | Own client, if S0 passes its gate (§4 D1) | The driver's model fights Core's pool, Cancel and SSH, and its source shows wrong-value paths | S3 |
+| O2 | Lowest server version | Cassandra 4.0 to connect; 4.1 and 5.0 in CI | 4.0 brought server-side `DESCRIBE` and virtual tables. Its support ends when 6.0 ships, so check again at S1 | S1 |
+| O3 | Is every `DELETE` confirmed as destructive? | Only a `DELETE` whose text shows a range (`IN`, `<`, `>`, `token()`) | The guard sees text, not the schema, so `WHERE pk = 1` may be one row or a whole partition. Asking on each one teaches people to click through. The strict choice is to ask always | S2 |
+| O4 | Default consistency level | `LOCAL_ONE` | The DataStax driver's default. `LOCAL_QUORUM` is safer to read from but fails on more clusters | S4 |
+| O5 | How much may the Linux AppImage grow? | Ask again above 3 MiB | v0.1.9's was 142.5 MiB of a 150 MiB limit | S4 |
+| O6 | Expose the engine | After S10, as with the last three | Same process as ClickHouse, CockroachDB and TiDB | S11 |
+
+## 4. Design decisions
+
+**D1. Querithm speaks the CQL native protocol v4 itself.** One `CassandraConnection : DbConnection` is one TCP socket with
+one request in flight. Fallback: an adapter over `CassandraCSharpDriver`.
+
+| | Own v4 client (recommended) | Adapter over `CassandraCSharpDriver` 3.23.0 (fallback) |
+|---|---|---|
+| Fit with Core | One pooled connection = one socket, as every other engine | Needs one small `Cluster` + `Session` per `DbConnection`, at least two sockets each |
+| Dials other nodes | Never: it has no discovery | Must be prevented with a load-balancing policy, an address translator and an auth provider |
+| `USE` | Belongs to the connection | Belongs to the whole `ISession`; safe only with one session per connection |
+| Cancel | We own the socket | `ISession` takes no `CancellationToken` |
+| SSH on macOS | One connection per open, as PostgreSQL | Refused: the driver reconnects later |
+| Values | Our decoder: a bad cell is one bad cell | Whole page decoded at once; read in its source: a tuple over 7 elements should throw, a null int in a tuple should show as 0, an empty int as an earlier value |
+| Limits on hostile replies | Ours to set | No frame-size check found; type nesting recurses without a limit |
+| New dependencies | None | The driver plus LZ4, Newtonsoft.Json, System.Management, Dataflow and more; rooted whole for trimming |
+| Cost | We own protocol code: a guess of 1,200–1,800 lines, not measured | Less code, more workarounds |
+
+The case against our own client is real: it is a parser of untrusted bytes that we must maintain, and new sign-in
+methods or types are ours to add. That is why S0 has a time box and a gate, and why S3 has a fuzz test.
+Protocol v4 is enough: `ProtocolVersion.java` lists it on the 4.0, 4.1, 5.0 and 6.0 branches.
+
+*Gate:* choose our client only if, in S0, every value on the type sheet matches `cqlsh`, 1M rows page through, TLS and
+password sign-in work, and Cancel ends a stuck read. Otherwise build the fallback; §4 D2–D9 and every later slice stay the same.
+
+Rejected outright:
+- The driver's own ADO.NET classes (`Cassandra.Data`): a static cluster cache keyed by cluster name can hand one profile another profile's login, `Cancel()` is empty, and `NextResult()` moves by one row.
+- One shared session per profile: one tab's `USE` could redirect another tab's `TRUNCATE t`.
+- Protocol v5 (more framing, nothing the first version needs) and compression.
+
+**D2. Querithm connects and signs in only to the endpoint the profile names.** Addresses that a server sends
+(`system.peers`, events) are data and are never dialled. This becomes a §13 rule with a test. The cost is no failover to
+another node, and the UI says so.
+
+**D3. A keyspace is both the database and the schema**, as MySQL's and ClickHouse's databases are (`NamespaceModel.Databases`,
+`defaultSchema: null`).
+
+**D4. A tab without a keyspace must never inherit one.** Cassandra has no way to leave a keyspace once a connection is in
+one. Today `Pool.BorrowAsync(null)` returns any idle connection, and `SessionManager.MarkConnected` then adopts that
+connection's database. For Cassandra an unqualified `TRUNCATE t` could then reach another tab's keyspace. Fix in slice P,
+before the engine exists:
+- Record what each connection was opened for. A **session** borrow that names no database takes only a connection that was opened with none and is still where it was right after opening.
+- When the pool is full, replace an unsuitable idle connection inside its own slot, closing the old one outside the lock. `DiscardAsync` frees the slot, so another borrower could take it.
+- A queued borrower can be handed any connection by `Return`. It must check it on waking and replace it the same way.
+- TiDB does not report its current database (`DatabaseNotReported`), so there a used connection never qualifies.
+- Leave helper borrows alone (`BlockingBannerService` passes null too): they would only cause needless sign-ins.
+- Not affected: PostgreSQL and CockroachDB (a pool per database), file engines (one connection per tab), profiles with a default database.
+
+**D5. `USE` works.** The server confirms it with a `Set_keyspace` result, so `CurrentDatabase` is always right, and
+`ExecutionService` already reads it after each run. `CurrentDatabase` must keep its last answer after the socket closes:
+otherwise `USE b; <long read>` plus Cancel puts the tab back in the old keyspace, and the next `TRUNCATE` goes there. The
+webview needs two changes (§6). Two reviews proposed refusing `USE`; that was only needed for a
+session shared by tabs, which D1 and the fallback both avoid.
+
+**D6. The dialect is named `Cql`, the engine `Cassandra`.** A later CQL product can then share the dialect, as TiDB shares MySQL's.
+
+**D7. Never retry.** No automatic retry or speculative run: a counter update or list append could apply twice.
+
+**D8. Write timestamps come from the server.** A client clock that runs behind makes a write lose without an error.
+
+**D9. No sign-in is an empty user name** under `AuthKind.Password`, as PostgreSQL does for trust. `AuthKind.None` stays for file
+engines. A server that then asks for a password gets the normal sign-in error.
+
+## 5. Sidecar
+
+### 5.1 New project `sidecar/Querithm.Providers.Cassandra/`
+
+| File | Holds |
+|---|---|
+| `CassandraFrames.cs` | Frame header, reader and writer, size limits |
+| `CassandraTypes.cs` | Type descriptions, including the custom class names v4 uses for newer types; a depth limit |
+| `CassandraValues.cs` | Value decoding, CQL literal text for nested values, parameter encoding |
+| `CassandraConnection.cs`, `CassandraCommand.cs`, `CassandraDataReader.cs` | The ADO.NET classes |
+| `CassandraTls.cs`, `CassandraErrors.cs`, `CassandraProduct.cs` | Certificate checks, error mapping, product detection |
+| `CassandraProvider.cs` | `IDbProvider` |
+| `CassandraMetadata.cs`, `CassandraScripter.cs` | S5 |
+| `CassandraUnavailable.cs`, `CassandraSelfTest.cs` | Refusals (one place, as ClickHouse); `cassandra ok` in the trimmed build |
+
+Requests needed: OPTIONS, STARTUP, AUTH_RESPONSE, QUERY, PREPARE, EXECUTE. A user's batch travels as text in QUERY.
+
+### 5.2 `IDbProvider` answers
+
+Members not listed here keep their default, where they have one. These have none and need a plain implementation:
+`Language`, `Metadata`, `Scripter`, `Product`, `ServerVersion`, `RouteThrough`, `TunnelTarget`, `BuildConnectionString`,
+`TranslateException`, `SessionOptionsSql`, `GetColumnHint`, `ReadAsString`, `IsPlanResultSet`, `GetCapabilitiesAsync`.
+
+| Member | Answer |
+|---|---|
+| `Traits` | Name "Cassandra"; port 9042; `DefaultDatabase` and `DefaultSchema` null; auth Password only; location Server; `NameMatch` ordinal; `ReadsRemainingRows` false |
+| `DatabaseScopedConnections`, `LifetimeFor` | false; `Pooled` |
+| `StopOnBatchError` | true |
+| `CloseAbortsCommand` | true: closing our socket ends the read |
+| `FeatureRefusal` | null only for `ChangeDatabase` |
+| `Plans` | Refuses both modes |
+| `DataEdit`, `Import`, `Transactions` | `CassandraUnavailable`. `Transactions.StateAsync` answers `None`; anything else makes the pool discard the connection |
+| `ParseConnectionString`, affinity | The DataStax driver's keys: `Contact Points`, `Port`, `Default Keyspace`, `Username`, `Password`. The first contact point is used and the rest are named in a note. Affinity only when `Contact Points` is present, so no MySQL or PostgreSQL string is taken |
+| `Trace`, `Debugger`, `Activity`, `SchemaCompare`, `DataCompare`, `RenameScripts`, `References`, `LinkedServers` | null |
+| `ValidateProfile` | Server location, one host, password sign-in, the TLS modes of §8 |
+| `OpenAsync` | Connect, TLS, sign in, read `system.local` once, then `USE` if a keyspace is named. All under the caller's token and the profile's timeout |
+| `ChangeDatabaseAsync` / `CurrentDatabase` | `USE "ks"` / the last `Set_keyspace` the server sent |
+| `GetSpidAsync` | null |
+| `ValidateAsync` | `SELECT release_version FROM system.local` |
+| `ColumnSchema`, `DescribeColumns` | From the result's metadata (§5.4) |
+| `ResultOrigins` | None until grid edit |
+| `AddParameter` | Keeps the text. It is synchronous, so the command prepares and converts to each marker's type inside `ExecuteReaderAsync` |
+| `SubscribeMessages` | Server warnings, and the notices of §5.3 |
+| `Cancel` / `IsCancelError` | §5.3 |
+| `OutcomeUnknown` | True for a write timeout, a write failure, and a connection lost after a write was sent |
+| `ListDatabasesAsync` | `system_schema.keyspaces` and `system_virtual_schema.keyspaces`, system ones marked |
+
+### 5.3 Running a statement
+
+- **One statement per request.** The splitter (§6) gives `BEGIN BATCH … APPLY BATCH` as one.
+- **Paging.** Ask for `min(page size, rows still allowed + 1)`, so the row limit costs at most one extra row. The provider is not told the limit today; the new method in §5.6 hands it over. Follow only the "more pages" flag: a short or empty page is not the end. The starting page size is 5,000, measured in S0.
+- **Affected rows** are -1. The UI already says "The statement returned no result set."
+- **Cancel.** The protocol has no cancel message. Between pages Cancel simply stops asking. In the middle of a page it closes the socket and the pool drops the connection. The run says: "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request." For a write it adds: "The write may or may not have been applied. Check before running it again."
+- **Timeout.** The profile's command timeout, by our own timer, with the same ending as Cancel.
+- **After DDL**, compare `schema_version` across nodes for up to 10 s and warn if they do not agree yet. This reads `system.peers`; it does not dial them.
+- **Lightweight transactions** (`IF …`): the `[applied]` row is a normal result. When it is false, add the warning "Not applied: the condition was not met. The row shows the current values."
+
+### 5.4 Types to Arrow
+
+| CQL | Sent as |
+|---|---|
+| boolean, tinyint, smallint, int, bigint, counter, float, double | Native numbers |
+| text, varchar, ascii | Text, `LargeText` |
+| blob | Binary |
+| uuid, timeuuid | Guid |
+| inet | Text |
+| timestamp | `DateTimeOffset` in UTC (`ColumnShape.ReadOffset`); see below |
+| date | Date; see below. Years run to ±5.8 million |
+| time | Text: CQL has nanoseconds, Arrow's time here has microseconds |
+| duration | Text such as `1mo2d3h` |
+| decimal, varint | Exact text marked numeric. A huge scale stays in scientific form: never expand zeros a server asked for |
+| list, set, map, tuple, UDT, vector | `LargeText` holding a CQL literal |
+| unknown custom type | Hex, with its type name |
+
+An Arrow column has one type, sent before its rows, so a single cell cannot turn into text. A timestamp or date outside
+.NET's years 1–9999 therefore ends the result with an error that names the column and says to select it as text
+(`CAST(c AS text)` **[S0]**). Never show a wrong or empty value instead.
+
+`null` and an empty value differ for non-text types; the decoder keeps them apart.
+
+### 5.5 Metadata
+
+- Source: `system_schema.*` and `system_virtual_schema.*`. A hash of each object's rows is its change stamp. The table's `id` is not one, since an `ALTER` keeps it.
+- Kinds: materialized view → View with a note; UDT → Type; function and aggregate → Func (aggregate with a note); virtual table → Table with "this node only". **No new `ObjectKind`.**
+- The primary key is a real unique key (`Primary`, `Unique`, `Pk`). Secondary and SAI indexes are `NotAKey`.
+- New, additive: `SnapColumn` gets a key role (partition, clustering, static), its position and the clustering direction. Completion, checks and the explorer need it, so the store needs one migration.
+- Never send `COUNT(*)`. Row counts are left empty.
+- Script as CREATE: the server's `DESCRIBE`.
+
+### 5.6 Changes in shared code
+
+| Where | Change | Slice |
+|---|---|---|
+| `Core/Sessions/Pool.cs`, `SessionManager.cs` | D4 | P |
+| `Core/Execution/ExecutionService.cs` | A typed write whose outcome is unknown says so. Today only import asks `OutcomeUnknown` | P |
+| `Contract/Core.cs` | `Engine.Cassandra`, `Dialect.Cql`, both appended; then `pnpm gen:contract` | S4 |
+| `Core/Sessions/ProfileRules.cs` | `EngineName`; option `cassandraConsistency` with a fixed list of values | S4 |
+| `Contract/Providers/` | The certificate check in `ClickHouseConnections` moves here and is shared | S3 |
+| `Contract/Metadata.cs`, `Core/Store/` | Key role and its migration | S5 |
+| `Contract/Providers/IDbProvider.cs` | A default method that hands a command its `ExecuteOptions`, called next to `PrepareCommand`; S4 uses only `MaxRows` | S4 |
+| `Contract/Queries.cs` | `ExecuteOptions.Consistency`, `SerialConsistency`, `Tracing` | S7 |
+| `Host/`: `EngineSetup`, `Program` (self-test), `LanguageWarmup`, csproj roots | Register the engine, in `BehindFlag` | S4 |
+
+## 6. CQL language
+
+**A new tokenizer.** Reusing the PostgreSQL or ClickHouse one is a guard bypass: both nest comments and CQL does not, so
+`/* /* */ DROP TABLE t` would hide the `DROP`.
+
+| Rule | CQL |
+|---|---|
+| Comments | `--`, `//`, `/* */`, not nested |
+| Strings | `''` doubled, no backslash; `$$ … $$` with no tag |
+| Names | ASCII letter first, then letters, digits, `_`; folded to lower case; `"x"` keeps case |
+| Constants | uuid, `0x…`, durations (`1h30m`, ISO `P…`), `NaN`, `Infinity` |
+| Bind markers | `?` and `:name`. A `:` inside `{ … }` separates a map entry, so `{'k':now()}` is not a parameter |
+
+- **Projects.** `Querithm.Intelligence.Cassandra/`: `CqlTokenizer` (emits the shared `PgToken`), `CqlStatement` (one flat reader: verb, table, clauses, columns), `CqlKeywords`, `CassandraLanguageService`, `CqlCompletion`, `CqlChecks`, `CqlBuiltins`. CQL has one table per statement, so the join-and-scope model in `Querithm.Intelligence.PgSql` is not used.
+- **Splitting.** On `;`, except that `BEGIN [UNLOGGED|COUNTER] BATCH` runs to `APPLY BATCH`. An unclosed batch is refused: "This BEGIN BATCH has no APPLY BATCH, so nothing was sent."
+- **Guard.**
+
+| Statement | Result |
+|---|---|
+| `DROP`, `TRUNCATE`, `ALTER`, `CREATE OR REPLACE` | Destructive |
+| `DELETE` with a range | Destructive (O3), new rule `deleteRange` |
+| Statements inside a batch | Each one classified |
+| `INSERT`, `UPDATE` with `WHERE` | A write: first-run confirm on Production only |
+| Unknown first word | Not parsed, so Production asks |
+
+- **cqlsh commands are not CQL.**
+
+| Command | Answer |
+|---|---|
+| `DESCRIBE` | Sent to the server |
+| `CONSISTENCY`, `SERIAL CONSISTENCY`, `TRACING`, `PAGING` | Refused, naming the Querithm setting |
+| `COPY` | "COPY is a cqlsh command, not CQL. Run it in cqlsh, or export the results from the grid." |
+| `SOURCE`, `CAPTURE` | "SOURCE is a cqlsh command. Open the file in a tab instead." |
+| `LOGIN` | "LOGIN is a cqlsh command. Use another connection profile to sign in as a different role." |
+| `EXPAND`, `SHOW`, `HELP`, `EXIT`, `CLEAR` | Refused as cqlsh commands |
+
+- **Completion.** One new trait, `singleTableQueries`, turns off aliases, joins, subqueries, `UNION`, `HAVING` and `WITH`; no scattered `dialect === "cql"` tests. Cassandra help: partition key columns first in `WHERE`, then clustering columns in order; only clustering columns in `ORDER BY`; no key columns in `SET`; `USING TTL/TIMESTAMP`, `IF [NOT] EXISTS`, `PER PARTITION LIMIT` where they belong. `ALLOW FILTERING` is never the first suggestion.
+- **Live checks**, silent when unsure: unknown table or column; `WHERE` without the full partition key on a table with no index, no `token()` and no `ALLOW FILTERING`; `ORDER BY` on a column that is not a clustering column; `SET` on a key column.
+- **Built-ins.** The server lists only user functions, so ship `Catalog/Data/cassandra.json` with a first version per function, checked by an integration test.
+- **`USE` in the webview.** Two gaps to close: `useSchemaAt` (`providers.ts`) answers nothing when the tab has no database, which is normal here, so a not yet run `USE ks;` gives no completion; and the `USE` banner in `QueryTab.tsx` compares names without case, so `USE "Shop"` on `shop` shows nothing.
+- **Formatter.** `sql-formatter` has no CQL, but its `formatDialect` takes a custom one. Compare tokens before and after; on any difference return the text unchanged.
+- **Cassandra 6 transactions** (`BEGIN TRANSACTION`): refused. "Cassandra 6 transactions (BEGIN TRANSACTION) are not supported in Querithm yet. Use BEGIN BATCH, or IF conditions on a single statement."
+
+## 7. UI
+
+**Traits** (`src/engines.ts`):
+
+| `DIALECTS.cql` | | `ENGINES.cassandra` | |
+|---|---|---|---|
+| label, language | `CQL`, `cql` | label / short / list | `Apache Cassandra` / `Cassandra` / `Cassandra` |
+| `defaultSchema` | null | badge | `CA` |
+| `quote` | double quote | port, auth, user | 9042, `password`, `cassandra` |
+| `regularIdentifier` | `/^[a-z][a-z0-9_]*$/` | `defaultDatabase` | null |
+| `identifierFold` | `lower` | `actualPlan` | `none` |
+| `stringLiteral` | single quoted | `locations` | `["server"]` |
+| `useStatement` | true | `hidden` | true until S11 |
+| `dollarQuotedBodies` | false: a `$$` body is Java, not CQL | every other flag | false or null |
+
+New traits for every engine: `databaseNoun` ("database" or "keyspace"), `consistency`, `queryTracing`. Plan is greyed by the
+existing capability `Capabilities.EstimatedPlan`, not by a trait.
+
+- **Connection dialog.** "Host" takes one node; a list is refused with "Querithm connects to one node. Enter one address." Hint: "Querithm uses only this node. If it goes down, choose another." "Database" becomes "Keyspace", optional. No datacenter field: with one node there is nothing to choose.
+- **Explorer.** Key columns read `uuid · partition key 1`, `timestamp · clustering ↓`, `text · static`: words, not colour alone. "Select top" writes `SELECT * FROM ks.t LIMIT 100;`. "Count rows" is refused: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it." The INSERT template says "INSERT replaces an existing row with the same primary key". Counter tables get only an UPDATE template.
+- **Toolbar.** Tx and Plan are greyed with the sidecar's reason. Today `TxSlot` never reads `caps.transactions`, so ClickHouse shows a Tx button that fails; slice P fixes both. S7 adds a consistency chip beside the row limit and a Tracing toggle in Messages (off by default: it costs work on the cluster).
+- **Results.** Collections, UDTs and vectors open in the cell viewer as CQL literals. "Fetch all rows" says "Runs the query again and reads every page." "Copy as IN" quotes every value that is not a number, which is wrong CQL for uuid, duration and blob: write those bare, and refuse collections.
+- **ER diagram.** Shows the tables, and says "Cassandra has no foreign keys, so no links are drawn."
+- **Production dialogs.** TRUNCATE: "Removes every row of {table} on all replicas. There is no transaction to roll back." Never promise a snapshot; that is a server setting. Write confirmations add "Each write takes effect at once and cannot be rolled back."
+- **Mark.** Our own shape (a ring of nodes, colour `#4d8b31`), not the Apache logo, whose use needs approval. `engineMarkColors.test.ts` has the final word on the colour.
+
+Tables that will **not** fail to compile and must be checked by hand: every `Partial<Record<Engine|Dialect, …>>` (`git grep "Partial<Record<"`; among them `menus.ts`, `TabIdentity.tsx`, `follow.ts`, `levelNames.ts`, `expressionStart.ts`, `typeFamily.ts`, `breadth.ts`, `scanner.ts`), and every `dialect ===` chain.
+
+## 8. Security (§13)
+
+- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle) and Disable. Never fall back to plain text. Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no 'prefer TLS' for Cassandra: choose Verify full, Verify CA, Require or Disable."
+- **Password.** Sent only after TLS is settled, only to the profile's endpoint, and only for sign-in methods we know. Otherwise: "This server asks for a sign-in method Querithm does not support. Only user name and password work."
+- **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked. Paging state is opaque, never stored or logged.
+- **Redaction.** `PASSWORD = '…'` and `HASHED PASSWORD = '…'` should already be covered; test it. Add `OPTIONS = {'password': '…'}`, `LOGIN user 'pw'`, `$$…$$` values and `//` comments.
+- **Logs.** No query text and no row values.
+- **SSH (S8).** One socket per open, so the forward should admit it on macOS too, as for PostgreSQL. Prove it there; otherwise refuse macOS as ClickHouse does.
+- **Not in the first version:** client certificates ("Signing in with a client certificate is not available for Cassandra yet."), Astra bundles ("Querithm cannot open an Astra secure connect bundle yet."), Kerberos, AWS SigV4.
+
+## 9. When things fail
+
+| Failure | The user reads | Connection |
+|---|---|---|
+| Node down at open | Host and port could not be reached | – |
+| Node lost mid-page | The rows so far, and that the rest was not read | Dropped |
+| Write timeout, write failure, or connection lost after a write was sent | "The write may or may not have been applied. Check before running it again." For a batch: some of it may be applied | Kept on a server reply, dropped on a lost socket |
+| Not enough replicas | Refused by the server, with replicas needed and alive. Not retried | Kept |
+| Read timeout | Timed out; no data changed | Kept |
+| Cancel or command timeout | §5.3 | Kept between pages, else dropped |
+| Nodes disagree after DDL | Done, but not every node has it yet | Kept |
+| Password changed or expired | Sign-in failed | Dropped |
+| SSH tunnel lost | The tunnel closed; the next run opens it again | Dropped |
+| Malformed or oversized reply | The server sent a reply Querithm cannot read | Dropped |
+| Sidecar stops or restarts | §4 of the architecture, as for every engine | – |
+
+Every row gets a test with the fake server, and each write must be seen **exactly once** by it.
+Every wait carries the caller's token or a limit; no new `CancellationToken.None`.
+
+## 10. Spike S0 (never merged)
+
+Uses a throwaway `docker run` container, not the S1 fixture. Time box: decide D1 as soon as the first five rows are answered. Write the answers here, with numbers.
+
+| # | Question | Proof | Decides |
+|---|---|---|---|
+| 1 | Do our decoded values match the server's? | Type sheet (§11) against `cqlsh` output, on 4.1 and 5.0 | D1 |
+| 2 | Do TLS, password sign-in and 1M-row paging work? | Fixture | D1 |
+| 3 | Does Cancel end a stuck read, and how long does the server go on? | `ALLOW FILTERING` and `COUNT(*)` on a large table; server metrics | D1, the Cancel text |
+| 4 | Are the driver's tuple, empty-value and null faults real? | Small test on 3.23.0 | Confirms or weakens D1 |
+| 5 | How does v4 describe nested types? Duration and vector arrive as custom class names (`…DurationType`, `…VectorType(…)`) | Metadata dump from 4.1 and 5.0 | `CassandraTypes` |
+| 6 | Best page size | 1,000 / 5,000 / 10,000 on narrow rows and on 1 MB rows: time and memory | §13 targets |
+| 7 | Can a cancelled write land after the next statement? | Delayed write, then an overwrite | Cancel text |
+| 8 | Is a `--` comment at the very end of a request an error? | Send `SELECT … -- x` | Whether to trim or add a newline |
+| 9 | Tokenizer parity | About 60 probe texts on both versions | §6 |
+| 10 | Is the missing-partition-key check ever wrong? | Virtual tables, SAI, old indexes, static columns | Ship or drop the check |
+| 11 | What can a read-only role read of `system_schema`? | Sign in as one | Metadata refusals |
+| 12 | Memory and start time of the fixture; time to create 600 tables | `docker stats`, five cold starts | CI placement, bench size |
+
+If row 1, 2 or 3 fails, also spike the fallback: sockets and time per open, whether an unknown peer is ever dialled, and
+the trimmed size on every RID.
+
+## 11. Tests
+
+**New**
+
+| File | Proves |
+|---|---|
+| `Fakes/FakeCassandraServer.cs` | A v4 server without Docker that can stall, drop, lie and count writes |
+| `CassandraFrameTests` | Split reads, wrong lengths, unknown opcodes, random bytes never hang or crash |
+| `CassandraValueTests` | The type sheet: every type, null against empty, decimal scale 40, 8-element tuple, null in a tuple, nested UDT, vector, extreme dates |
+| `CassandraFailureTests` | One case per row of §9 |
+| `CassandraKeyspaceTests` | `USE` in one tab never moves another; a tab without a keyspace never inherits one |
+| `CassandraRefusalTests` | Every refusal and its text |
+| `CqlTokenizerTests`, `CqlClassifierTests`, `CqlCompletionTests`, `CqlCheckTests` | §6 |
+| `Security/CassandraSecurityTests` | A peer the server advertises gets **zero** connections; TLS defaults and no downgrade; comment, `$$` and batch bypasses; redaction; hostile sizes and type depth |
+| `Integration/Cassandra*Tests` | Runs, metadata, built-ins, tokenizer parity, tunnel, timings, on 5.0 and 4.1 |
+| Vitest `cqlStatements`, `cqlParams`, `cqlFormat`, `cassandraProfile`, `cassandraTree`, `ConsistencyChip` | §6, §7 |
+
+**Existing suites.** Add a case to `CancelRecoveryTests`, `EngineRegistryTests`, `ConnectionStringPasteMatrixTests`,
+`SecretRedactionTests`, `SecretAtRestMatrixTests`, `ProviderTlsHardeningTests`, `LexicalParityTests`, `IdentifierIdentityTests`,
+`LiveCheckTests`, `ObjectIdSafetyTests` and the `Tier2*` suites. `git grep -l ClickHouse -- sidecar/Querithm.Tests src scripts` is the full list.
+
+**Two suites pick up a new engine by themselves and test it as TiDB:** `Tier2ColumnRowTests` and `Tier2ScopeTests` loop over
+every engine, and their switches end in a default. Slice P makes them throw. S4 then leaves CQL out by name, with the
+reason: they test joins and CTEs, which CQL lacks. When adding a case to any other suite, check its switch's default first.
+
+**These assertions must change in S4:** `EngineRegistryTests` (`Assert.Empty(BehindFlag)`, "all exposed", the counts),
+`CockroachDbTests` (last enum member), `engines.test.ts` (`hidden` is empty).
+
+**UI smoke** (`smoke-ui.mjs --cassandra`): connect; a query with list, map, UDT, timeuuid and duration values; `USE`; Tx
+and Plan greyed; a failed `IF`; Cancel a long read, then run again; the explorer's key labels; TRUNCATE on Production
+shows the dialog and Cancel keeps the rows.
+
+## 12. Slices
+
+| Slice | Needs | Work | Done when |
+|---|---|---|---|
+| **P** prep, useful without Cassandra | – | D4 in the pool; unknown outcome for typed writes; Tx and Plan greyed by capability; the two default switches throw | Tests per engine, ClickHouse's Tx greyed, full gate |
+| **S0** spike | – | §10 | Answers and numbers written into §10; O1 decided |
+| **S1** fixture | S0 | `scripts/bench/docker/cassandra/`, compose, users, TLS, seed | Healthy; TLS and read-only sign-in shown by `cqlsh` |
+| **S2** CQL core | S0 | Tokenizer, statement reader, splitter, classifier, redaction, `cassandra.json`, basic completion (no key roles) | Unit and bypass tests; parity list ready for S4 |
+| **S3** protocol client | S0 | Frames, types, values, connection, command, reader, TLS, fake server | Frame, value, failure tests; fuzz run |
+| **S4** engine lands hidden | P, S1, S2, S3 | Enums, `gen:contract`, language service, provider with basic metadata (keyspaces, tables, columns, primary key) and `DESCRIBE`, traits and every exhaustive table, consistency option, self-test, CI markers | Full gate; `cassandra ok` on all four RIDs; not in the picker |
+| **S5** metadata | S4 | The other object kinds, change stamps, key role and store migration, explorer labels, Script as | `CassandraMetadataTests` on 4.1 and 5.0 |
+| **S6** editor | S5 | Webview lexer, highlighting, tier 1, key-aware tier 2, checks, `USE` gaps, formatter, completion corpus | Vitest; metrics #4b, #5, #43, #44 |
+| **S7** consistency and tracing | S4 | `ExecuteOptions`, chip, toggle, messages | UI and integration tests |
+| **S8** SSH and cluster | S4 | Tunnel, three-node opt-in fixture, node loss, consistency errors | Tunnel tests on Windows, Linux, macOS; cluster suite |
+| **S9** bench and smoke | S5, S6 | `run.mjs --cassandra`, `smoke-ui.mjs --cassandra`, CI steps | First measured §14 rows |
+| **S10** release gate | all | `/qrm-security`, `/qrm-stress`, gate table in ARCHITECTURE | Every area Supported or Refused, with evidence |
+| **S11** exposure | S10, O6 | Flag off, docs of §15 | CI release-smoke green on every RID |
+
+
+**Do not add the enum values before S4.** `EngineRegistryTests` requires a provider for each, and CLAUDE.md §2 forbids stub engines. The
+projects of S2 and S3 join `Querithm.Sidecar.slnx` and the test project; the Host references them from S4.
+
+**Working with several agents.**
+- Can run together: P with S0; then S1, S2 and S3; after S4, S5 with S7 and S8.
+- S4 runs alone, since it touches every exhaustive table. S5 and S6 run in order: completion needs the key role.
+- One integrator owns `CassandraProvider.cs`, `Core.cs`, `contract.ts`, `ARCHITECTURE.md` and `OPEN-ITEMS.md`; other agents hand over text for these.
+- Give each agent its slice row, the sections it names, and §9. Each slice ends with the gate of CLAUDE.md §5 and `/review-fix`.
+
+## 13. Performance targets
+
+Targets copied from the existing metrics. **Nothing is measured.**
+
+| Id | Measured as | Target |
+|---|---|---|
+| 3.cassandra | `query.execute` → first batch on a stored 1M-row table; also record the whole read | ≤ 1 s |
+| 15.cassandra | `query.cancel` 200 ms into a full read → `query.done`; also record when the server stops | ≤ 500 ms |
+| 9.cassandra | Full refresh of 600 tables × 15 columns | ≤ 3 s |
+| 9b.cassandra | Refresh after one `ALTER TABLE` | ≤ 2 s |
+| 11cold.cassandra | A new session's first statement on a cold connection | ≤ 300 ms |
+| 5.cassandra | Tier-2 completion on the 600-table schema | p95 ≤ 150 ms |
+| #4b, #4f, #4h, #5h, #43, #44 | Add Cassandra to the existing loops | Unchanged |
+| 17, 17.appimage | Installer sizes | ≤ 120 MiB, ≤ 150 MiB |
+
+## 14. Fixture, CI and packaging
+
+- **Image.** `cassandra:5.0.9` and `cassandra:4.1.12`, pinned by digest, since tags are rebuilt. Not `latest`.
+- **Ports.** 19042 (5.0, TLS only), 19043 (4.1, plain), 19044–19046 (cluster). None is used in `compose.yml` today.
+- **Setup.** The official image has no init folder and no sign-in variable, so the fixture needs its own `start.sh` (as `tidb/start.sh`): make a certificate, patch `cassandra.yaml` (password sign-in, authorizer, TLS, materialized views and functions on, `auto_snapshot: false`), start, create an admin and a read-only role, drop the default superuser, write a ready marker.
+- **Memory.** Start with a 1 GB heap and a 2 GB limit per node; measure in S0.
+- **Seed.** Cassandra has no `numbers()`: load a 1M-row table once, guarded by a marker.
+- **CI.** Add the profile to `integration-and-bench` if both nodes fit in 4 GB and 6 extra minutes (the job took 46.5 of its 120 minutes in CI run 50983776051). Otherwise a job of its own. The cluster runs only on request, like `tidb-cluster`. Add `cassandra ok` to the marker loops in **both** `ci.yml` and `release.yml`.
+- **Secrets.** The fixture password goes through `fixture-secrets.mjs`, `FixtureSecrets` and `.gitleaks.toml`.
+- **Fallback only.** Package pins, a §2 row, notices, trim roots, `trim-warnings-baseline.json`, and the NuGet, licence and vulnerability checks.
+
+## 15. Docs to change
+
+| Slice | Docs |
+|---|---|
+| P | ARCHITECTURE §6 (pool), §7 (unknown outcome); OPEN-ITEMS entries it closes |
+| S4 | ARCHITECTURE §2, §3, §5 (types), §6, §7, §13 (D2 as a rule), §16 (own client, refusals, no cancel) |
+| S5–S8 | ARCHITECTURE §8, §9, §10, §12, §13.4 |
+| S9 | ARCHITECTURE §14 rows |
+| S10 | ARCHITECTURE "Cassandra release gate", in the shape of TiDB's |
+| S11 | CLAUDE.md §2 engine list, README, the descriptions in `package.json`, `Cargo.toml` and `tauri.conf.json`, the engine lists in `.claude/skills`, OPEN-ITEMS (one entry per refused feature), the release note, and this plan's row removed from [README](README.md) |
+
+Release note, first draft: "**Cassandra:** connect over TLS, browse your keyspaces and run CQL. Editing rows and importing
+files are not available yet; Querithm tells you why."
+
+## 16. After the first version, in this order
+
+1. **Find usages:** views, aggregate functions and types; one-line renames of key columns and type fields.
+2. **Import:** warn that existing keys are overwritten, leave out counter tables, leave empty cells unset (a null writes a tombstone), report what was written when it stops part-way.
+3. **Activity monitor:** one node's clients, thread pools and running queries from `system_views`, labelled as one node, with no kill.
+4. **Grid edit:** `IF` conditions on the old values, one partition per Apply, in a path of its own. `DataEditorService` relies on BEGIN, affected-row counts and ROLLBACK, and Cassandra has none of them.
+5. **Schema compare**, view only.
+6. **Data compare**, last: the merge expects key order and Cassandra returns token order.
+7. **Other products and failover:** each needs a fixture or a test account first.
+
+## 17. Risks
+
+| Risk | Answer |
+|---|---|
+| Our protocol client has a decoding bug and shows a wrong value | Type sheet against `cqlsh` on two versions; fuzz test; a value we cannot read is an error in its cell, never a guess |
+| The client costs more than expected | S0's time box and gate; the fallback keeps every other slice |
+| Users expect joins, transactions and plans | Every refusal says why and what to do instead |
+| Cassandra 6 ships first | Re-check protocol v4, `BEGIN TRANSACTION` and the 4.0 floor at S1 |
+| One-node connections surprise cluster users | Said in the dialog and in the lost-connection error |
+| CI time and memory | Measured in S0; own job if over the limit |
+
+## 18. Sources
+
+Read 2026-12-22; check again before use.
+
+- Versions: [cassandra.apache.org download page](https://cassandra.apache.org/_/download.html) (5.0.9, 4.1.12, 4.0.21; 6.0 is an alpha)
+- Protocol: [native_protocol_v4.spec](https://github.com/apache/cassandra/blob/cassandra-5.0.9/doc/native_protocol_v4.spec)
+- Grammar: `src/antlr/Lexer.g` and `Parser.g` in [apache/cassandra](https://github.com/apache/cassandra/tree/cassandra-5.0.9/src/antlr)
+- Server defaults: [cassandra.yaml](https://github.com/apache/cassandra/blob/cassandra-5.0.9/conf/cassandra.yaml)
+- Driver: [CassandraCSharpDriver 3.23.0](https://www.nuget.org/packages/CassandraCSharpDriver/3.23.0) and its [source](https://github.com/datastax/csharp-driver/tree/3.23.0/src/Cassandra). It is moving to the Apache project ([board minutes](https://www.apache.org/foundation/board/minutes/Cassandra.html)), so the package name may change
+- Virtual tables: [Cassandra docs](https://cassandra.apache.org/doc/latest/cassandra/managing/operating/virtualtables.html)
+- Trademark: [Apache marks policy](https://www.apache.org/foundation/marks/)
