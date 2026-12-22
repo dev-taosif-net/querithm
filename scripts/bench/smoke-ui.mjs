@@ -2104,10 +2104,12 @@ try {
       await page.evaluate(() => [...document.querySelectorAll('[role="menuitem"]')].find((b) => b.textContent?.trim().startsWith("Review SQL"))?.click());
       const sql = await page.waitForFunction(() => {
         const d = [...document.querySelectorAll('[role="dialog"]')].find((x) => x.textContent?.includes("Changes to dbo.Big"));
-        // Monaco draws spaces as no-break spaces.
-        return d ? d.textContent.replace(/\u00a0/g, " ") : null;
+        // The title is there before Monaco draws the script: read once its last statement is on screen. Monaco draws spaces
+        // as no-break spaces.
+        const text = d?.textContent.replace(/\u00a0/g, " ") ?? "";
+        return (text.match(/UPDATE \[dbo\]\.\[Big\]/g) ?? []).length >= 2 ? text : null;
       }, { timeout: 10_000 }).then((h) => h.jsonValue(), () => null);
-      if (!sql) errors.push("grid NULL: Review SQL did not open");
+      if (!sql) errors.push("grid NULL: Review SQL did not open with two UPDATE statements");
       else {
         if (!sql.includes("2 updated")) errors.push(`grid NULL: Review SQL does not list 2 updated rows: ${sql.slice(0, 200)}`);
         if (!sql.includes("[a] = NULL")) errors.push("grid NULL: Review SQL does not set [a] = NULL (typed NULL)");
