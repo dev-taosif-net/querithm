@@ -40,7 +40,7 @@ public class FixtureSecretTests
     [Fact]
     public void The_fixture_credentials_are_found_in_the_fixture_files()
     {
-        foreach (var engine in new[] { "mssql", "pg", "mysql", "ssh", "clickhouse", "clickhouse-ro", "cockroach", "cockroach-ro" })
+        foreach (var engine in new[] { "mssql", "pg", "mysql", "ssh", "clickhouse", "clickhouse-ro", "cockroach", "cockroach-ro", "cassandra", "cassandra-ro" })
             Assert.True(FixtureSecrets.Password(engine).Length >= 6, $"no {engine} password in compose.yml");
         Assert.True(FixtureSecrets.SshKeyPassphrase.Length >= 6, "no passphrase in ssh/test_rsa_pass.passphrase");
     }
@@ -62,6 +62,10 @@ public class FixtureSecretTests
             ["QUERITHM_RO_PASSWORD (clickhouse)"] = FixtureSecrets.ComposeValue(compose, "clickhouse", "QUERITHM_RO_PASSWORD"),
             ["COCKROACH_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "cockroach", "COCKROACH_PASSWORD"),
             ["QUERITHM_RO_PASSWORD (cockroach)"] = FixtureSecrets.ComposeValue(compose, "cockroach", "QUERITHM_RO_PASSWORD"),
+            ["CASSANDRA_PASSWORD"] = FixtureSecrets.ComposeValue(compose, "cassandra50", "CASSANDRA_PASSWORD"),
+            ["QUERITHM_RO_PASSWORD (cassandra)"] = FixtureSecrets.ComposeValue(compose, "cassandra50", "QUERITHM_RO_PASSWORD"),
+            ["CASSANDRA_PASSWORD (4.1)"] = FixtureSecrets.ComposeValue(compose, "cassandra41", "CASSANDRA_PASSWORD"),
+            ["QUERITHM_RO_PASSWORD (cassandra 4.1)"] = FixtureSecrets.ComposeValue(compose, "cassandra41", "QUERITHM_RO_PASSWORD"),
             // Oracle and TiDB too (the Oracle monitor password sat in .gitleaks.toml unseen until 2026-12-09).
             ["QUERITHM_APP_PASSWORD (oracle)"] = FixtureSecrets.ComposeValue(compose, "oracle", "QUERITHM_APP_PASSWORD"),
             ["QUERITHM_MON_PASSWORD (oracle)"] = FixtureSecrets.ComposeValue(compose, "oracle", "QUERITHM_MON_PASSWORD"),

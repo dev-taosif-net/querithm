@@ -1,7 +1,7 @@
 # Benchmark/test fixture (§14): SQL Server 2022 + PostgreSQL 16 + an SSH bastion (+ MySQL 8.4 / MariaDB 11.8, Phase D2;
 # + Oracle Free 26ai behind the `oracle` profile, Phase D4; + CockroachDB behind `cockroach` / `cockroach-multi`, Phase D6;
-# + TiDB 8.5 behind `tidb` / `tidb-cluster`, Phase D7; + ClickHouse 26.8 behind `clickhouse`, Phase D5). Development
-# credentials only.
+# + TiDB 8.5 behind `tidb` / `tidb-cluster`, Phase D7; + ClickHouse 26.8 behind `clickhouse`, Phase D5; + Cassandra 5.0 and
+# 4.1 behind `cassandra`, Phase D8). Development credentials only.
 name: querithm-fixture
 services:
   mssql:
@@ -330,6 +330,54 @@ services:
       timeout: 5s
       start_period: 60s
       retries: 24
+  # Phase D8: Apache Cassandra 5.0 (TLS only) and 4.1 (no TLS), one node each, pinned by tag and multi-arch index digest;
+  # Apache License 2.0. They run only when asked for, one or both:
+  #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra up -d --wait cassandra50 cassandra41
+  # cassandra/start.sh turns sign-in on and makes cassandra50's certificate, cassandra/setup.sh creates the users and loads
+  # the seed once per data volume. Users: querithm (superuser) and the read-only querithm_ro; the default one is dropped.
+  # The CA for cassandra50 (SAN localhost, cassandra50, 127.0.0.1) is read with `docker exec`:
+  #   /var/lib/cassandra/querithm-tls/ca.crt
+  # The three -D options leave out waits for other nodes (a start takes about 10 s instead of 75 s): for one node only.
+  # `cassandra/check.sh` tests all of this inside the container.
+  cassandra50:
+    image: cassandra:5.0.9@sha256:f65a731d1f9cb554205ef5af05ee62b7607076b4b63e4606f52319e84b53db6f
+    profiles: ["cassandra"]
+    entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      CASSANDRA_PASSWORD: "Querithm_Dev_2026!"
+      QUERITHM_RO_PASSWORD: "Querithm_Ro_2026"
+      QUERITHM_TLS_SAN: "dns:localhost,dns:cassandra50,ip:127.0.0.1"
+      CASSANDRA_CLUSTER_NAME: "querithm"
+      MAX_HEAP_SIZE: "1G"
+      JVM_EXTRA_OPTS: "-Dcassandra.superuser_setup_delay_ms=0 -Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.ring_delay_ms=1000"
+    mem_limit: 2g
+    volumes: ["./cassandra:/opt/querithm:ro", "cassandra50-data:/var/lib/cassandra"]
+    ports: ["127.0.0.1:19042:9042"]
+    # Healthy once setup.sh has finished (its marker) and the admin user can sign in.
+    healthcheck: &cassandra-health
+      test: ["CMD", "bash", "-c", "test -f /tmp/querithm-ready && cqlsh --cqlshrc=/tmp/querithm/cqlshrc --credentials=/tmp/querithm/admin.credentials -e 'SELECT key FROM system.local' > /dev/null"]
+      interval: 30s
+      timeout: 20s
+      start_period: 10m
+      start_interval: 2s
+      retries: 5
+    stop_grace_period: 30s
+  cassandra41:
+    image: cassandra:4.1.12@sha256:14f47a2ca3accdf9732342c5da22b53ca083830fcb56b6f5a5ceaec49453b789
+    profiles: ["cassandra"]
+    entrypoint: ["bash", "/opt/querithm/start.sh"]
+    environment:
+      CASSANDRA_PASSWORD: "Querithm_Dev_2026!"
+      QUERITHM_RO_PASSWORD: "Querithm_Ro_2026"
+      CASSANDRA_CLUSTER_NAME: "querithm"
+      MAX_HEAP_SIZE: "1G"
+      HEAP_NEWSIZE: "256M" # 4.1 starts only when both are set
+      JVM_EXTRA_OPTS: "-Dcassandra.superuser_setup_delay_ms=0 -Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.ring_delay_ms=1000"
+    mem_limit: 2g
+    volumes: ["./cassandra:/opt/querithm:ro", "cassandra41-data:/var/lib/cassandra"]
+    ports: ["127.0.0.1:19043:9042"]
+    healthcheck: *cassandra-health
+    stop_grace_period: 30s
   ssh:
     build:
       context: .
@@ -338,3 +386,6 @@ services:
         # The bastion user's password (the key passphrase is in ssh/test_rsa_pass.passphrase); tests read both from here.
         SSH_PASSWORD: querithm_ssh
     ports: ["127.0.0.1:22220:22"]
+volumes:
+  cassandra50-data:
+  cassandra41-data:

@@ -48,6 +48,8 @@ export function fixturePassword(engine, text) {
     case "clickhouse": return composeValue("clickhouse", "CLICKHOUSE_PASSWORD", text);
     // Phase D6: CockroachDB's admin test user (the hidden engine's UI smoke signs in as it).
     case "cockroach": return composeValue("cockroach", "COCKROACH_PASSWORD", text);
+    // Phase D8: Cassandra's superuser querithm (cassandra/setup.sh creates it; cassandra50 and cassandra41 share the value).
+    case "cassandra": return composeValue("cassandra50", "CASSANDRA_PASSWORD", text);
     default: throw new Error(`no fixture password for ${engine}`);
   }
 }
