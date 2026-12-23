@@ -35,3 +35,28 @@ export const ENGINE_TOOL_CAPS: Record<Engine, ToolCaps> = {
   cockroachDb: all,
   tiDb: all,
 };
+
+export type RunCaps = Pick<Capabilities, "transactions" | "estimatedPlan" | "actualPlan">;
+
+const runs: RunCaps = { transactions: yes, estimatedPlan: yes, actualPlan: yes };
+
+/** The same for what runs in a tab: Begin transaction, the estimated and the actual plan (a login that may do all of it). */
+export const ENGINE_RUN_CAPS: Record<Engine, RunCaps> = {
+  mssql: runs,
+  pg: runs,
+  mySql: runs,
+  oracle: runs,
+  sqlite: { ...runs, actualPlan: no("SQLite has no actual plans: EXPLAIN QUERY PLAN shows the planner's choice only.") },
+  duckDb: runs,
+  clickHouse: {
+    transactions: no(
+      "Transactions are not available for ClickHouse in Querithm: the HTTP interface keeps no session to hold one, and the server's transactions are experimental. Each statement takes effect when it runs.",
+    ),
+    estimatedPlan: yes,
+    actualPlan: no(
+      "ClickHouse has no actual plan: EXPLAIN never runs the query, and the server does not report a plan with real row counts. The estimated plan shows each step and how many parts and granules the indexes select.",
+    ),
+  },
+  cockroachDb: runs,
+  tiDb: runs,
+};
