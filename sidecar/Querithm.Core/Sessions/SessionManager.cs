@@ -795,7 +795,7 @@ public sealed class SessionManager : IAsyncDisposable
         if (Stored(s.Profile.Id) is { } stored && !SameConnectionSettings(s.Profile, stored)) throw ProfileChanged();
         if (!HasCredentials(s.Profile.Id) && NeedsSecret(s.Profile))
             throw new QuerithmException("needsSecret", "The connection's credentials are not loaded. Reconnect the profile.");
-        var conn = await PoolFor(s).BorrowAsync(s.Database, onQueued, ct).ConfigureAwait(false);
+        var conn = await PoolFor(s).BorrowForTabAsync(s.Database, onQueued, ct).ConfigureAwait(false);
         conn.LeasedBy = s.Id;
         MarkConnected(s, conn);
         return (conn, true);

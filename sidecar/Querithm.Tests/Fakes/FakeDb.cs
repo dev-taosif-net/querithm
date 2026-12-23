@@ -89,13 +89,17 @@ public sealed class FakeDbConnection : DbConnection
     [AllowNull] public override string ConnectionString { get; set; } = "";
     public override string Database => DatabaseName;
     public string DatabaseName { get; set; } = "db";
+    /// <summary>The database the server has this connection in after a USE its driver never heard of (TiDB); null = the driver's word holds.</summary>
+    public string? MovedTo { get; set; }
+    /// <summary>Where a statement run on this connection now lands.</summary>
+    public string RunsIn => MovedTo ?? DatabaseName;
     public override string DataSource => "fake";
     public override string ServerVersion => "1.0";
     public bool ClosingBetweenStates { get; set; }
     public override ConnectionState State => ClosingBetweenStates
         ? throw new InvalidOperationException("Connection open, connector closed")
         : _state;
-    public override void ChangeDatabase(string databaseName) => DatabaseName = databaseName;
+    public override void ChangeDatabase(string databaseName) { DatabaseName = databaseName; MovedTo = null; }
     public override void Close() => _state = ConnectionState.Closed;
     public override void Open() => _state = ConnectionState.Open;
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException();
@@ -242,6 +246,8 @@ public sealed class FakeDbProvider : IDbProvider
     public Func<CancellationToken, Task>? OnOpen { get; set; }
     public Func<FakeDbConnection, CancellationToken, Task>? OnValidate { get; set; }
     public ConcurrentQueue<FakeDbConnection> Opened { get; } = new();
+    /// <summary>The database a connection opened with none starts in: a login's own ("master"), or "" where the server has it in none (MySQL).</summary>
+    public string OpensIn { get; set; } = "db";
     /// <summary>The file grant each open was given (Phase D0c).</summary>
     public ConcurrentQueue<FileGrant?> OpenedFiles { get; } = new();
     /// <summary>The profile each open was made with (e.g. the monitor's own options).</summary>
@@ -339,7 +345,7 @@ public sealed class FakeDbProvider : IDbProvider
         OpenedFiles.Enqueue(file);
         if (OnOpen != null) await OnOpen(ct).ConfigureAwait(false);
         OpenedProfiles.Enqueue(profile);
-        var c = new FakeDbConnection((cmd, t) => Track(cmd, t));
+        var c = new FakeDbConnection((cmd, t) => Track(cmd, t)) { DatabaseName = OpensIn };
         if (database != null) c.DatabaseName = CanonicalDatabase(database); // the server's spelling after login
         Opened.Enqueue(c);
         return c;
@@ -400,7 +406,7 @@ public sealed class FakeDbProvider : IDbProvider
     public Func<DbDataReader, IReadOnlyList<ColumnShape?>?>? Shapes { get; set; }
     public IReadOnlyList<ColumnShape?>? DescribeColumns(DbDataReader reader) => Shapes?.Invoke(reader);
 
-    public string? CurrentDatabase(DbConnection connection) => connection.Database;
+    public string? CurrentDatabase(DbConnection connection) => string.IsNullOrEmpty(connection.Database) ? null : connection.Database;
     public string ServerVersion(DbConnection connection) => "Fake 1";
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(((FakeDbConnection)connection).Spid);
 
