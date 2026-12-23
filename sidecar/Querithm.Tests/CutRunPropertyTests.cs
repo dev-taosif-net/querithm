@@ -486,6 +486,18 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     {
         int _id;
         bool _label;
+        /// <summary>
+        /// How many things but plain BEGIN, COMMIT, ROLLBACK, reads and writes the script may still have. Many scripts get none
+        /// or one: the reading is certain up to there, so what that one thing changes is what is checked.
+        /// </summary>
+        int _odd = random.Next(4) switch { 0 => 0, 1 or 2 => 1, _ => int.MaxValue };
+
+        bool Odd(bool wanted)
+        {
+            if (!wanted || _odd == 0) return false;
+            _odd--;
+            return true;
+        }
 
         T Pick<T>(params T[] of) => of[random.Next(of.Length)];
         string Name() => Pick("a", "b");
@@ -498,10 +510,10 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             for (var n = random.Next(1, family == Family.TSql ? 5 : 8); n > 0; n--)
                 if (family == Family.TSql)
                 {
-                    _label = random.Next(6) == 0;
+                    _label = Odd(random.Next(6) == 0);
                     var nodes = Many(random.Next(1, 5), 0, loop: false);
                     if (_label) nodes.Insert(random.Next(nodes.Count + 1), new Label());
-                    batches.Add(new Batch([.. nodes], random.Next(8) == 0 ? 3 : 1, random.Next(8) == 0));
+                    batches.Add(new Batch([.. nodes], Odd(random.Next(8) == 0) ? 3 : 1, Odd(random.Next(8) == 0)));
                 }
                 else if (family == Family.Cockroach && random.Next(6) == 0)
                 {
@@ -525,6 +537,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             for (; count > 0; count--)
             {
                 var kind = random.Next(depth < 2 ? 16 : 11);
+                if (kind >= 10 && !Odd(true)) kind = 0;
                 nodes.Add(kind switch
                 {
                     < 9 => Plain(),
@@ -559,6 +572,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                     _ => false,
                 };
                 if (refused && random.Next(20) > 0) continue;
+                if (node is not (Write or Read or Ddl or Begin { Name: null } or Commit { Chain: false } or Rollback { Chain: false }) && !Odd(true)) continue;
                 switch (node)
                 {
                     case Begin: _open = family == Family.TSql ? _open + 1 : 1; break;
@@ -712,7 +726,9 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             if ((commits || implied) && !Says(how == How.Doubt ? "CA" : "CAU")) return "the cut batch may have committed earlier work and nothing says so";
         }
         if (how == How.Doubt) return Says("RU") ? "told of a lost transaction on a connection that stays" : null;
-        foreach (var row in seen.Lost.Where(w => w.Run < run && (seen.Stands.Contains(w) || !seen.RolledBackByText.Contains(w))))
+        // What the cut batch rolls back in every outcome is gone as its text asks, also when an error came before the ROLLBACK.
+        var asked = how != How.After && batches[cut].Nodes.Any(n => n is Rollback);
+        foreach (var row in seen.Lost.Where(w => w.Run < run && (seen.Stands.Contains(w) || !(asked || seen.RolledBackByText.Contains(w)))))
             if (!Says("CARU")) return $"the earlier write {row.Id} may have gone with the connection and nothing says so";
         foreach (var row in seen.Stands.Where(w => w.Run < run && seen.Gone.Contains(w)))
             if (!Says("CAU")) return $"the earlier write {row.Id} stands or not, and nothing says so";
