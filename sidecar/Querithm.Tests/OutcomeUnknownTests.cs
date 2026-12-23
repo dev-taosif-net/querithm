@@ -835,7 +835,7 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         Assert.Empty(parsed.Errors);
         var effect = new BatchEffect(inTransaction: true);
         var time = System.Diagnostics.Stopwatch.StartNew();
-        var reading = new Thread(() => TSqlBatchEffect.Read(parsed, effect), maxStackSize: 256 * 1024);
+        var reading = new Thread(() => TSqlBatchEffect.Read(parsed, effect), maxStackSize: 256 * 1024) { IsBackground = true };
         reading.Start();
         Assert.True(reading.Join(TestTime.Of(TimeSpan.FromSeconds(5))), "not one pass");
         time.Stop();
