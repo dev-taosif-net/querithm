@@ -5,92 +5,65 @@ namespace Querithm.Intelligence.TSql;
 
 /// <summary>
 /// What a T-SQL batch does to data (<see cref="IDialectService.ReadEffect"/>), on the ScriptDom AST. A batch holds many
-/// statements, each its own transaction outside BEGIN TRANSACTION, so they are walked in order, into IF, WHILE and TRY.
-/// After a branch that may not have run (IF, WHILE, CATCH) both states count: <c>IF @@TRANCOUNT = 0 BEGIN TRAN</c>, <c>IF
-/// @@ERROR &lt;&gt; 0 ROLLBACK</c>.
+/// statements, each its own transaction outside BEGIN TRANSACTION, so they are read in order, into IF, WHILE and TRY. A
+/// BEGIN, COMMIT or ROLLBACK the text does not show to run exactly once, there and in that order (in a branch, a loop or a
+/// TRY … CATCH, after a label, or after a GOTO, RETURN or THROW that may skip it) leaves the reading uncertain for the rest
+/// of the run; reads and plain writes in a branch do not.
 /// </summary>
 static class TSqlBatchEffect
 {
     public static void Read(ParsedScript parsed, BatchEffect effect)
     {
-        var savepoints = new HashSet<string>(StringComparer.Ordinal); // the server compares these names case-sensitively
         effect.AutocommitMayBeOff(); // IMPLICIT_TRANSACTIONS
-        foreach (var batch in parsed.Script?.Batches ?? [])
-        {
-            var reading = new Reading(savepoints);
-            All(batch.Statements, effect, reading);
-            if (reading.GoesBack) Branch(batch.Statements, effect, reading);
-        }
+        foreach (var batch in parsed.Script?.Batches ?? []) Statements(batch.Statements, effect);
         // A syntax this parser does not know: the server may.
         if (parsed.Errors.Count > 0) effect.Call();
     }
 
-    /// <summary>What reading one batch keeps beside the transaction.</summary>
-    sealed class Reading(HashSet<string> savepoints)
+    /// <summary>One pass with its own stack: a script may nest deeper than a recursion can go.</summary>
+    static void Statements(IList<TSqlStatement> batch, BatchEffect effect)
     {
-        public readonly HashSet<string> Savepoints = savepoints;
-        /// <summary>The state at each GOTO, for its label.</summary>
-        public readonly List<(string Label, BatchEffect.Before State)> Jumps = [];
-        public readonly HashSet<string> Labels = new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>A GOTO to a label before it: a loop.</summary>
-        public bool GoesBack;
-        public bool InLoop;
+        var left = new Stack<(TSqlStatement Statement, bool Settled)>();
+        var jumps = false;
+        void Push(IList<TSqlStatement>? statements, bool settled)
+        {
+            for (var i = (statements?.Count ?? 0) - 1; i >= 0; i--) PushOne(statements![i], settled);
+        }
+        void PushOne(TSqlStatement? statement, bool settled)
+        {
+            if (statement != null) left.Push((statement, settled));
+        }
+        Push(batch, settled: true);
+        while (left.TryPop(out var next))
+            switch (next.Statement)
+            {
+                case BeginEndBlockStatement block: Push(block.StatementList?.Statements, next.Settled); break;
+                case IfStatement choice:
+                    PushOne(choice.ElseStatement, false);
+                    PushOne(choice.ThenStatement, false);
+                    break;
+                case WhileStatement loop: PushOne(loop.Statement, false); break;
+                case TryCatchStatement attempt:
+                    Push(attempt.CatchStatements?.Statements, false);
+                    Push(attempt.TryStatements?.Statements, false);
+                    break;
+                case LabelStatement or GoToStatement or ReturnStatement or ThrowStatement: jumps = true; break; // BREAK and CONTINUE stay in their loop
+                default: One(next.Statement, next.Settled && !jumps, effect); break;
+            }
     }
 
-    static void All(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, Reading reading)
+    static void One(TSqlStatement statement, bool settled, BatchEffect effect)
     {
-        foreach (var s in statements ?? []) One(s, effect, reading);
-    }
-
-    static void Branch(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, Reading reading)
-    {
-        var before = effect.StartBranch();
-        All(statements, effect, reading);
-        effect.EndBranch(before);
-    }
-
-    static void One(TSqlStatement? statement, BatchEffect effect, Reading reading)
-    {
+        if (!settled && statement is BeginTransactionStatement or CommitTransactionStatement or RollbackTransactionStatement) effect.NotCertain();
         switch (statement)
         {
-            case null: break;
-            case BeginEndBlockStatement block: All(block.StatementList?.Statements, effect, reading); break;
-            case WhileStatement loop:
-                Branch([loop.Statement], effect, reading);
-                // Again, for a COMMIT at the top and what the turn before it wrote; a loop inside is repeated by this one's turns.
-                if (reading.InLoop) break;
-                reading.InLoop = true;
-                Branch([loop.Statement], effect, reading);
-                reading.InLoop = false;
-                break;
-            case GoToStatement { LabelName.Value: { } jump }:
-                if (reading.Labels.Contains(jump)) reading.GoesBack = true;
-                else reading.Jumps.Add((jump, effect.StartBranch()));
-                break;
-            case LabelStatement { Value: { } label }:
-                label = label.TrimEnd(':').TrimEnd();
-                reading.Labels.Add(label);
-                foreach (var (target, state) in reading.Jumps)
-                    if (string.Equals(target, label, StringComparison.OrdinalIgnoreCase)) effect.EndBranch(state);
-                break;
-            case IfStatement choice:
-                Branch([choice.ThenStatement], effect, reading);
-                Branch([choice.ElseStatement], effect, reading);
-                break;
-            case TryCatchStatement attempt:
-                All(attempt.TryStatements?.Statements, effect, reading);
-                Branch(attempt.CatchStatements?.Statements, effect, reading);
-                break;
-            case BeginTransactionStatement: effect.Begin(nests: true); break;
-            case CommitTransactionStatement: effect.Commit(); break;
-            case SaveTransactionStatement { Name.Value: { } name }: reading.Savepoints.Add(name); break;
+            case BeginTransactionStatement: effect.Begin(counts: true); break;
+            case CommitTransactionStatement: effect.Commit(counts: true); break;
             case RollbackTransactionStatement { Name: null }: effect.Rollback(); break;
-            // Back to a savepoint of this text, or by a name that may be the transaction's own.
-            case RollbackTransactionStatement named:
-                if (named.Name.Value is not { } to || !reading.Savepoints.Contains(to)) effect.RollbackOrNot();
-                break;
-            case PredicateSetStatement set when (set.Options & (SetOptions.ImplicitTransactions | SetOptions.AnsiDefaults)) != 0: effect.Autocommit(!set.IsOn); break;
+            case RollbackTransactionStatement: effect.MayEnd(); break; // the name of a savepoint, or of the transaction itself
+            case PredicateSetStatement { IsOn: true } set when (set.Options & (SetOptions.ImplicitTransactions | SetOptions.AnsiDefaults)) != 0: effect.NotCertain(mayBegin: true); break;
             case ExecuteStatement: effect.Call(); break;
+            case InsertStatement { InsertSpecification.InsertSource: ExecuteInsertSource }: effect.Call(Of(statement)); break;
             default: effect.Statement(Of(statement)); break;
         }
     }

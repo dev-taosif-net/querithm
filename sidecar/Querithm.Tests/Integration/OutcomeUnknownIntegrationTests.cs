@@ -115,7 +115,7 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
                 "FLUSH TABLES", "FLUSH STATUS", "LOCK TABLES q_commit READ", "UNLOCK TABLES", "BEGIN", "START TRANSACTION", "SET @x = 1", "SET autocommit = 0; SET autocommit = 1",
                 "GRANT SELECT ON *.* TO 'q_nobody'@'%'", "SELECT 1", "SAVEPOINT a", "PREPARE s FROM 'SELECT 1'", "EXPLAIN ANALYZE SELECT * FROM q_commit", "SHOW TABLES", "KILL QUERY 4294967290",
                 // Commits on MySQL and not on MariaDB. The reader does not know which it is on and says that the commit is unknown.
-                .. engine == "mysql" ? ["LOAD INDEX INTO CACHE q_commit", "CACHE INDEX q_commit IN default"] : Array.Empty<string>(),
+                .. engine == "mysql" ? ["LOAD INDEX INTO CACHE q_commit", "CACHE INDEX q_commit IN default", "LOCK INSTANCE FOR BACKUP", "UNLOCK INSTANCE", "SET ROLE NONE", "SET DEFAULT ROLE NONE TO 'q_nobody'@'%'", "SET completion_type = 0"] : Array.Empty<string>(),
                 .. engine == "mariadb" ? ["SET STATEMENT max_statement_time = 0 FOR CREATE TABLE q_for (id int)", "SET STATEMENT max_statement_time = 0 FOR SELECT 1", "BEGIN NOT ATOMIC SELECT 1; END", "BEGIN NOT ATOMIC COMMIT; END"] : Array.Empty<string>(),
                 .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "BEGIN PESSIMISTIC", "BEGIN OPTIMISTIC", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2"] : Array.Empty<string>(),
             ],

@@ -974,9 +974,9 @@ public sealed class SessionManager : IAsyncDisposable
 
     internal const string TransactionGone = "The connection was lost; any open transaction was rolled back by the server.";
 
-    /// <summary>The same after a procedure or block whose text does not show whether it commits.</summary>
+    /// <summary>The same where the run's text does not settle whether one was open or was committed: true in either case.</summary>
     internal const string TransactionGoneUnlessCommitted =
-        "The connection was lost. The server rolled back the open transaction, unless the statement that was running had committed it: check the data before running the work again.";
+        "The connection was lost. The server rolled back any open transaction, unless a statement of this run had committed it: check the data before running the work again.";
 
     /// <summary>A COMMIT without an answer, whether a button or a typed statement sent it.</summary>
     internal static string CommitOutcomeUnknownText(string what) =>

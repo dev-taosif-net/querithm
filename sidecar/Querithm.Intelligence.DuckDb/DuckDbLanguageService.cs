@@ -209,6 +209,7 @@ public sealed class DuckDbLanguageService : IDialectService
                 var made = first.Is("CREATE") ? code.Count > 3 && code[1].Is("OR") && code[2].Is("REPLACE") ? 3 : 1 : 0;
                 var temporary = made > 0 && made < code.Count && (code[made].Is("TEMP") || code[made].Is("TEMPORARY"));
                 effect.Statement(plansOnly || temporary || Reads.Contains(verb) ? WriteEffect.None : Writes.Contains(verb) ? WriteEffect.Write : WriteEffect.Possible);
+                if (first.Is("EXECUTE")) effect.MayEnd(); // a prepared COMMIT
             }
         }
     }

@@ -5,6 +5,7 @@ namespace Querithm.Intelligence.PgSql;
 /// <summary>
 /// What a PostgreSQL or CockroachDB batch does to data (<see cref="IDialectService.ReadEffect"/>), on tokens: the statement's
 /// verb, the data-modifying statements of its CTEs (and CockroachDB's <c>[ … ]</c> sources), and what EXPLAIN ANALYZE runs.
+/// A procedure or DO block cannot end the transaction it is called in, and leaves none open, so it settles nothing away.
 /// </summary>
 static class PgBatchEffect
 {
@@ -44,10 +45,19 @@ static class PgBatchEffect
             var to = Is(words, 1, "WORK") || Is(words, 1, "TRANSACTION") ? 2 : 1;
             if (!Is(words, to, "TO")) effect.Rollback(chain); // back to a savepoint: the transaction stays open
         }
-        // autocommit_before_ddl, on by default: CockroachDB commits the open transaction before DDL (measured on 26.2).
-        else if (cockroach && CommitsFirst.Contains(words[0].Text) && words[0].Kind == PgTokenKind.Word) effect.CommittingWrite();
-        else if (cockroach && Is(words, 0, "RELEASE") && words[^1].Is("COCKROACH_RESTART")) effect.CommitAhead();
-        else if (cockroach && Is(words, 0, "ANALYZE")) effect.ImpliedCommit(); // it makes statistics, as CREATE STATISTICS does
+        // CockroachDB commits the open transaction before DDL (measured on 26.2), unless autocommit_before_ddl is off: a setting of
+        // the session, the role or the cluster. ANALYZE makes statistics, as CREATE STATISTICS does.
+        else if (cockroach && ((CommitsFirst.Contains(words[0].Text) && words[0].Kind == PgTokenKind.Word) || Is(words, 0, "ANALYZE")))
+        {
+            effect.MayEnd();
+            if (Is(words, 0, "ANALYZE")) effect.ImpliedCommit();
+            else effect.CommittingWrite();
+        }
+        else if (cockroach && Is(words, 0, "RELEASE") && words[^1].Is("COCKROACH_RESTART"))
+        {
+            effect.ImpliedCommit();
+            effect.Begin(); // the server still waits for the COMMIT, which has nothing left to keep
+        }
         else effect.Statement(Of(words, cockroach, 0));
     }
 
