@@ -13,6 +13,8 @@ import { fmtMs } from "../results/MessagesPanel";
 import { useEngineStatus } from "./engineStatus";
 import { useLastBinding } from "./lastBinding";
 import { BusyStatus } from "./BusyStatus";
+import { Icon } from "./icons";
+import { useSettings } from "../store/settings";
 
 function useNow(active: boolean) {
   const [, set] = useState(0);
@@ -27,8 +29,32 @@ function useNow(active: boolean) {
 const EMPTY = { subscribe: () => () => {}, getVersion: () => 0 };
 
 /**
- * server · database · TX state · execution timer · row count · sidecar health (§12). The quiet half of "loud in one
- * place": the top bar carries the environment badge, the database picker and the transaction clock; here the
+ * Turns the editor's selection bar (src/editor/selectionBar.ts) on and off: the setting "Show selection actions", so
+ * the bar's ×, Settings and this button always agree. It stays here when off, to turn the bar back on; the crossed-out
+ * icon and aria-pressed say the state, not the color alone. Its own component: a change re-renders only it.
+ */
+function SelectionBarToggle() {
+  const on = useSettings((s) => s.selectionActions);
+  return (
+    <button
+      type="button"
+      data-q-selection-bar-toggle
+      className={`q-icon-btn !h-[18px] ${on ? "bg-accent/10 text-accent hover:bg-accent/15" : ""}`}
+      aria-label="Selection bar"
+      aria-pressed={on}
+      title={on
+        ? "Selection bar is on: Comment and Run selection appear beside text you select with the mouse. Click to turn it off"
+        : "Selection bar is off. Click to show Comment and Run selection beside text you select with the mouse"}
+      onClick={() => useSettings.getState().set({ selectionActions: !on })}
+    >
+      <Icon name={on ? "selectionBar" : "selectionBarOff"} strokeWidth={1.9} />
+    </button>
+  );
+}
+
+/**
+ * server · database · TX state · execution timer · row count · selection bar on / off · sidecar health (§12). The quiet
+ * half of "loud in one place": the top bar carries the environment badge, the database picker and the transaction clock; here the
  * environment is the 4 px edge and plain text.
  */
 export function StatusBar() {
@@ -57,7 +83,7 @@ export function StatusBar() {
       <div className="flex items-center gap-3 min-w-0">
         {profile ? (
           // The name truncates (the environment word before it never does), so a long name cannot push the indicators off.
-          <span className="font-semibold flex items-center gap-1 text-fg whitespace-nowrap min-w-0 max-w-[45%] truncate" title={addressLine}>
+          <span className="font-semibold flex items-center gap-1 text-fg whitespace-nowrap min-w-0 max-w-[45%] shrink-[10000] truncate" title={addressLine}>
             <EngineLogo engine={markEngine(profile)} size={12} /> {envLabel[profile.environment].toUpperCase()} - {escapeForDisplay(profile.name ?? "")}
             {tab?.spid ? ` (SPID ${tab.spid})` : ""}
           </span>
@@ -65,10 +91,15 @@ export function StatusBar() {
           <span className="text-muted">No connection</span>
         )}
         {shown?.profileId && (
-          <span className="text-fg whitespace-nowrap">
-            DB: {shown.database != null ? escapeForDisplay(shown.database) : "(default)"}{disconnected ? " (disconnected)" : ""}
+          // A long name ends in an ellipsis instead of running over the right group (a session error, then the
+          // connection's name, give way before it: weights this far apart, or it would lose a fraction of a pixel with
+          // them and draw the ellipsis); the tooltip has it whole.
+          <span className="text-fg truncate min-w-[48px]" title={shown.database != null ? escapeForDisplay(shown.database) : undefined}>
+            DB: {shown.database != null ? escapeForDisplay(shown.database) : "(default)"}
           </span>
         )}
+        {/* Beside the name, not in it: a long name's ellipsis never hides it. */}
+        {shown?.profileId && disconnected && <span className="text-fg whitespace-nowrap shrink-0 -ml-2">(disconnected)</span>}
         {address && (
           // Prod and Staging keep it down to 1280 px (a wrong server costs most there); the rest drop it below 1440 px.
           // Narrower, it stays in the connection's tooltip.
@@ -88,13 +119,15 @@ export function StatusBar() {
             In-memory database lost
           </span>
         )}
-        {tab?.sessionError && <span className="text-err truncate">{tab.sessionError}</span>}
+        {tab?.sessionError && <span className="text-err truncate min-w-[120px] shrink-[1000000]" title={escapeForDisplay(tab.sessionError)}>{escapeForDisplay(tab.sessionError)}</span>}
         {tab?.sessionError && needsFile && (
           <button type="button" className="q-btn h-[18px] px-1.5 text-[11px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
         )}
       </div>
-      <div className="flex items-center gap-4 text-muted whitespace-nowrap min-w-0">
-        <BusyStatus />
+      {/* A long error on the left or a long busy label gives way; the right group never does, or its end (the Selection bar
+          button, the engine's state) would leave the window. */}
+      <div className="flex items-center text-muted whitespace-nowrap min-w-0 ml-auto"><BusyStatus /></div>
+      <div className="flex items-center gap-4 text-muted whitespace-nowrap shrink-0">
         {view && (
           <>
             {/* data-q-run-state: the UI smoke waits on it (a run that has not started yet shows no "Executing"). */}
@@ -113,6 +146,7 @@ export function StatusBar() {
             </span>
           </>
         )}
+        <SelectionBarToggle />
         <span className={`font-medium flex items-center gap-1 ${engine.state === "running" || engine.state === "restarted" ? "text-ok" : engine.state === "dead" ? "text-warn" : "text-err"}`}>
           ● {engine.state === "running" || engine.state === "restarted" ? "Engine ready" : engine.state === "dead" ? "Engine restarting…" : "Engine stopped"}
         </span>

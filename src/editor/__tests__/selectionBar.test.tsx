@@ -203,6 +203,23 @@ describe("the selection bar", () => {
     expect(t.timers).toHaveLength(0);
   });
 
+  // Review 2026-12-23: a shortcut bound to "Toggle selection bar" left the bar on screen (no key, no blur reaches it).
+  it("goes at once when the setting is turned off while it shows, or before its delay ends", () => {
+    const t = setup();
+    t.dragSelect();
+    expect(t.bar()).toBeDefined();
+    useSettings.setState({ selectionActions: false });
+    expect(t.bar()).toBeUndefined();
+    expect(t.editor.liveListeners()).toBe(t.listenersAtRest);
+    useSettings.setState({ selectionActions: true });
+    t.mouseDown();
+    t.select();
+    t.mouseUp();
+    useSettings.setState({ selectionActions: false });
+    t.advance(SHOW_DELAY_MS);
+    expect(t.bar()).toBeUndefined();
+  });
+
   it("shows only on a query tab: not on a notebook cell, a model of no tab, or a tab whose run is going", () => {
     for (const tab of [{ notebook: true }, { busy: true }]) {
       const t = setup({ tab });

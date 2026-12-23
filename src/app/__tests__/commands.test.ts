@@ -115,6 +115,20 @@ describe("commands: Row limit…", () => {
   });
 });
 
+describe("commands: Toggle selection bar", () => {
+  it("turns the setting over, without a default shortcut, and is found by what the bar does", () => {
+    const c = cmd("view.selectionBar");
+    expect(c.title).toBe("Toggle selection bar");
+    expect(c.keys).toBeUndefined();
+    for (const w of ["selection actions", "run selection"]) expect(c.keywords).toContain(w);
+    useSettings.setState({ selectionActions: true });
+    void c.run();
+    expect(useSettings.getState().selectionActions).toBe(false);
+    void c.run();
+    expect(useSettings.getState().selectionActions).toBe(true);
+  });
+});
+
 describe("commands: keysFor", () => {
   afterEach(() => useSettings.setState({ keybindings: {} }));
 

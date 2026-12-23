@@ -1006,12 +1006,12 @@ function editorPosition(): { lineNumber: number; column: number } | null {
  * UI smoke (two-row top bar S4): the active tab shown on a Production connection with a transaction open, and an update
  * waiting, from the stores alone (nothing connects, nothing runs), for a layout audit of both rows at the narrowest window.
  */
-function showProdTxUpdate(): boolean {
+function showProdTxUpdate(sessionError?: string): boolean {
   const id = useTabs.getState().activeId;
   if (!id) return false;
   const profile = { id: "smoke-prod-layout", name: "Primary Billing", engine: "mssql", environment: "prod", host: "db-prod-01", port: 1433, auth: "sql", username: "app", databaseDefault: "SalesDB" } as unknown as Profile;
   useProfiles.setState((s) => ({ profiles: [...s.profiles.filter((p) => p.id !== profile.id), profile] }));
-  useTabs.setState((s) => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], profileId: profile.id, database: "SalesDB", txState: "open", txStartedAt: Date.now() } } }));
+  useTabs.setState((s) => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], profileId: profile.id, database: "SalesDB", txState: "open", txStartedAt: Date.now(), sessionError } } }));
   useUpdates.setState({ phase: "available", info: { version: "9.9.9", currentVersion: "0.1.9" } });
   return true;
 }

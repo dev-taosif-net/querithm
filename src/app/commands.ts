@@ -225,6 +225,12 @@ export const commands: Command[] = [
   { id: "view.readabilityComfortable", title: "Readability: Comfortable", category: "View", run: () => applyReadability("comfortable") },
   { id: "view.readabilityLarge", title: "Readability: Large", category: "View", run: () => applyReadability("large") },
   { id: "view.fontSettings", title: "Open font settings", category: "View", run: openFontSettings },
+  // The status bar's button (StatusBar.tsx), for the keyboard; the selection bar's × turns the same setting off.
+  {
+    id: "view.selectionBar", title: "Toggle selection bar", category: "View",
+    keywords: ["selection actions", "comment", "run selection", "floating", "popup"],
+    run: () => useSettings.getState().set({ selectionActions: !useSettings.getState().selectionActions }),
+  },
   {
     id: "view.theme", title: "Toggle dark/light theme", category: "View",
     run: () => useSettings.getState().set({ theme: document.documentElement.dataset.theme === "light" ? "dark" : "light" }),

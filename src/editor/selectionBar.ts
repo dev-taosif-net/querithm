@@ -7,9 +7,9 @@
 //   other end; never over the selection (with no room either side it does not show).
 // - It hides on Esc (the first Esc: the selection stays), typing or any other key the editor sees (app shortcuts are
 //   handled before it: F5 ends it through the run starting, Ctrl+/ through the edit), a selection change, a scroll, a
-//   resize, blur, a new mouse press, a model change, the tab's run starting, a run or plan that refused the selection
-//   (hideSelectionBars: F5 on lines that are only comments starts nothing, and the toast's "Press Esc" must reach
-//   Monaco, not this bar), and the editor's disposal.
+//   resize, blur, a new mouse press, a model change, the setting turned off, the tab's run starting, a run or plan that
+//   refused the selection (hideSelectionBars: F5 on lines that are only comments starts nothing, and the toast's "Press
+//   Esc" must reach Monaco, not this bar), and the editor's disposal.
 // - Clicks in its first 300 ms are ignored: the bar appears under a pointer that is still moving.
 // - Nothing listens per keystroke while it is hidden: only the editor's mouse events and dispose. The listeners that
 //   hide it exist only between a mouse-up and the hide (CLAUDE.md "Zero frame drops on hot paths").
@@ -130,7 +130,7 @@ function makeDom(doc: Document): BarDom {
   off.tabIndex = -1;
   off.innerHTML = SVG(BAR_ICONS.close);
   off.setAttribute("aria-label", "Don't show again");
-  off.title = "Don't show again (Settings › Editor › Show selection actions turns it back on)";
+  off.title = "Don't show again (the status bar's Selection bar button turns it back on)";
   root.append(c.b, sep, r.b, off);
   const host = doc.createElement("div");
   host.className = "q-selection-bar-host";
@@ -254,6 +254,8 @@ function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone:
     shownAt = timers.now();
     // The tab's run starting (F5 caught before the editor, the palette, another window's Run): the bar goes.
     armed.push({ dispose: useTabs.subscribe((s) => void (s.tabs[id]?.busy && hide())) });
+    // Turned off while it shows: a shortcut bound to Toggle selection bar is caught before the editor and moves no focus.
+    armed.push({ dispose: useSettings.subscribe((s) => void (!s.selectionActions && hide())) });
   }
 
   /** Between the mouse-up and the hide: what ends the bar. */

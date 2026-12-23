@@ -1410,6 +1410,35 @@ try {
           const text = await page.evaluate(() => window.__bench.editorText());
           if (!/^-- SELECT 1 AS s2_probe;\r?\n-- SELECT 2 AS s2_probe;$/.test(text ?? "")) fail(`Comment did not comment both lines: ${JSON.stringify(text)}`);
           if (await page.evaluate(() => !!document.querySelector("[data-q-selection-bar]"))) fail("the bar stayed after Comment");
+          // The status bar's button: off hides a bar that shows and brings none after a selection; on brings it back.
+          const TOGGLE = "[data-q-selection-bar-toggle]";
+          const pressed = () => page.$eval(TOGGLE, (b) => b.getAttribute("aria-pressed"));
+          const barShows = () => page.evaluate(() => !!document.querySelector("[data-q-selection-bar]"));
+          const selected = () => page.evaluate(() => document.querySelectorAll(".monaco-editor .selected-text").length > 0);
+          const drag = async () => {
+            // Without a selection first: a press inside one starts Monaco's text drag, which leaves none to show a bar for.
+            await page.mouse.click(lines[1].right + 120, lines[1].mid);
+            await sleep(600); // past the double-click time
+            if (await selected()) fail("a click past the text left a selection");
+            await page.mouse.move(lines[0].left + 1, lines[0].mid);
+            await page.mouse.down();
+            await page.mouse.move(lines[1].right - 1, lines[1].mid, { steps: 8 });
+            await page.mouse.up();
+            await sleep(600); // it shows 200 ms after the release
+            if (!(await selected())) fail("the drag selected nothing");
+            return barShows();
+          };
+          if (!(await drag())) fail("no bar before turning it off");
+          await page.click(TOGGLE);
+          await sleep(200);
+          if ((await pressed()) !== "false") fail("the status bar button did not turn off");
+          if (await barShows()) fail("the bar stayed after the status bar button turned it off");
+          if (await drag()) fail("the bar appeared while turned off");
+          await shot("01u-selection-bar-off");
+          await page.click(TOGGLE);
+          await sleep(200);
+          if ((await pressed()) !== "true") fail("the status bar button did not turn back on");
+          if (!(await drag())) fail("no bar after turning it back on");
         }
       }
       await page.keyboard.press("Escape");
@@ -1422,7 +1451,7 @@ try {
   // layout, whose bar also holds row 1's items: Tools ▾'s icon alone below 1280, Tools ▾ below 1600, icons below 1920),
   // with the two-row layout at least 30 px of drag area on each side of row 1's search, and the layout audit in both themes.
   const BAR_WIDTHS = [960, 1100, 1440, 1920];
-  const checkBarWidths = async (p, layout, fail) => {
+  const checkBarWidths = async (p, layout, fail, name = layout) => {
     // The one-row layout's icons-only band (1600–1919 px) lies between the four widths: 1700 px checks it too.
     for (const w of layout === "one-row" ? [...BAR_WIDTHS.slice(0, 3), 1700, BAR_WIDTHS[3]] : BAR_WIDTHS) {
       await p.setViewport({ width: w, height: w === 960 ? 560 : 900 });
@@ -1442,6 +1471,16 @@ try {
           }),
           tools: [...(tools?.querySelectorAll("button") ?? [])].filter((b) => b.getClientRects().length).map((b) => ({ name: b.getAttribute("aria-label"), text: b.textContent.trim() })),
           drags: ["left", "right"].map((s) => box(document.querySelector(`[data-q-drag="${s}"]`))),
+          // The status bar's Selection bar button: whole, in the window, and the thing under its own middle.
+          selToggle: (() => {
+            const b = document.querySelector("[data-q-selection-bar-toggle]");
+            const r = box(b);
+            if (!r) return null;
+            const right = b.parentElement, left = [...right.parentElement.firstElementChild.children].map(box).filter(Boolean);
+            return { ...r, onTop: b.contains(document.elementFromPoint((r.l + r.r) / 2, (r.t + r.b) / 2)), engineRight: box(b.nextElementSibling)?.r, clear: box(right).l - Math.max(0, ...left.map((x) => x.r)),
+              // The database name, cut short (a session error gives way before it).
+              cut: [...right.parentElement.firstElementChild.children].filter((x) => x.textContent.startsWith("DB: ")).filter((x) => x.scrollWidth > x.clientWidth + 1).map((x) => x.textContent) };
+          })(),
         };
       });
       for (const b of r.bars) {
@@ -1454,6 +1493,7 @@ try {
           const a = r.bars[i], c = r.bars[j];
           if (a.w && c.w && a.l < c.r && c.l < a.r && a.t < c.b && c.t < a.b) fail(`${w}: the ${a.name} and ${c.name} toolbars overlap: ${JSON.stringify([a, c])}`);
         }
+      if (!r.selToggle || r.selToggle.w < 24 || !r.selToggle.onTop || r.selToggle.engineRight > r.vw || r.selToggle.clear < 0 || r.selToggle.cut.length) fail(`${w}: the status bar's Selection bar button or the database name does not fit: ${JSON.stringify(r.selToggle)}`);
       const names = r.tools.map((t) => t.name).join(", ");
       const [fold, label] = layout === "two-row" ? [1280, 1600] : [1600, 1920];
       const want = w < fold ? "Database tools" : "ER diagram (Ctrl+Shift+E), Import (Ctrl+Alt+I), Compare, Activity monitor";
@@ -1462,9 +1502,9 @@ try {
       const wantText = w < fold ? (layout === "one-row" && w < 1280 ? "" : "Tools") : w < label ? "|||" : "ER diagram|Import|Compare|Monitor";
       if (labelled !== wantText) fail(`${w}: the database tools read ${JSON.stringify(labelled)}, not ${JSON.stringify(wantText)}`);
       if (layout === "two-row") for (const [i, d] of r.drags.entries()) if (!d || d.w < 30) fail(`${w}: ${i ? "right" : "left"} drag area under 30 px: ${JSON.stringify(d)}`);
-      console.log(`[bar] ${layout} ${w}px: toolbars ${r.bars.map((b) => `${b.name} ${b.l}-${b.r}`).join(", ")}${layout === "two-row" ? `; drag ${r.drags.map((d) => d?.w).join(" / ")} px` : ""}`);
-      await p.screenshot({ path: path.join(out, `01w-${layout}-${w}.png`) });
-      await auditLayout(`01w-${layout}`, p);
+      console.log(`[bar] ${name} ${w}px: toolbars ${r.bars.map((b) => `${b.name} ${b.l}-${b.r}`).join(", ")}${layout === "two-row" ? `; drag ${r.drags.map((d) => d?.w).join(" / ")} px` : ""}; status bar: ${r.selToggle?.clear} px free left of the right group`);
+      await p.screenshot({ path: path.join(out, `01w-${name}-${w}.png`) });
+      await auditLayout(`01w-${name}`, p);
     }
   };
   // Two-row top bar plan S4: row 1 as the desktop app draws it when the window has no system title bar (`?chrome=win`;
@@ -1514,6 +1554,9 @@ try {
       await sleep(200);
       if (!(await win.$('[data-q-window-controls]'))) fail("Close did something in the browser");
       await checkBarWidths(win, "two-row", fail);
+      // Review 2026-12-23: a long session error squeezed the status bar's right group out of the window.
+      await win.evaluate((e) => window.__bench.showProdTxUpdate(e), "The server closed the connection while it was opening. ".repeat(8));
+      await checkBarWidths(win, "two-row", (what) => fail(`with a long session error: ${what}`), "two-row-error");
     } catch (e) {
       fail(`step failed: ${e.message}`);
     } finally {

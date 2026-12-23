@@ -11,6 +11,7 @@ import { selectionBarHost } from "../selectionBarHost";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
 import { useDiag } from "../../store/diag";
+import { useUi } from "../../store/ui";
 
 const tab = (extra: Record<string, unknown> = {}) => useTabs.setState({ tabs: { t1: { id: "t1", busy: false, profileId: "p1", ...extra } as never } });
 const profile = (environment: string, color?: string) => useProfiles.setState({ profiles: [{ id: "p1", name: "Sales", engine: "mssql", environment, color } as never] });
@@ -50,5 +51,13 @@ describe("selectionBarHost.target", () => {
     expect(selectionBarHost.keys()).toEqual({ comment: "Ctrl+/", run: "F5" });
     selectionBarHost.run("t1");
     expect(h.runQuery).toHaveBeenCalledWith("t1");
+  });
+
+  it("its × says both places that turn the bar back on", () => {
+    useUi.setState({ toasts: [] });
+    selectionBarHost.turnedOff();
+    const [t] = useUi.getState().toasts;
+    expect(t.text).toContain("status bar");
+    expect(t.text).toContain("Show selection actions");
   });
 });

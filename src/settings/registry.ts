@@ -215,7 +215,7 @@ export const settingDefs: SettingDef[] = [
   },
   {
     id: "selectionActions", keys: ["selectionActions"], page: "editor", group: "Text", label: "Show selection actions",
-    description: "After you select text with the mouse, a small bar beside it offers Comment and Run selection with their shortcuts. Esc hides it.",
+    description: "After you select text with the mouse, a small bar beside it offers Comment and Run selection with their shortcuts. Esc hides it. The Selection bar button in the status bar turns this on or off too.",
     control: { kind: "switch" }, keywords: ["selection", "bar", "toolbar", "comment", "run selection", "popup", "floating", "hint", "don't show again"],
   },
   {

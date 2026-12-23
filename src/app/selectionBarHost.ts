@@ -33,5 +33,5 @@ export const selectionBarHost: SelectionBarHost = {
   },
   comment: (editor) => runCommentInEditor(editor as monaco.editor.IStandaloneCodeEditor, "toggle"),
   run: (tabId) => void runQuery(tabId),
-  turnedOff: () => toast("info", "Selection actions are off. Turn them back on in Settings › Editor › Show selection actions."),
+  turnedOff: () => toast("info", "Selection bar is off. Its button in the status bar turns it back on, as does Settings › Editor › Show selection actions."),
 };

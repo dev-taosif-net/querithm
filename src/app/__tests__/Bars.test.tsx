@@ -927,7 +927,7 @@ describe("StatusBar", () => {
     const conn = screen.getByText(new RegExp(`${label} \\(SPID 55\\)`));
     expect(conn.style.background).toBe("");
     expect(screen.getByText("DB: Sales")).toBeInTheDocument();
-    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Selection bar"]);
   });
 
   it.each([
@@ -970,17 +970,53 @@ describe("StatusBar", () => {
     expect(screen.getByText(/ - Box/)).not.toHaveAttribute("title");
   });
 
+  it.each([["a query tab", true], ["no tab", false]])("the Selection bar button shows on or off and turns the setting over, with %s", async (_what, withTab) => {
+    if (!withTab) useTabs.setState({ tabs: {}, order: [], activeId: undefined });
+    useSettings.setState({ selectionActions: true });
+    render(<StatusBar />);
+    const b = btn("Selection bar");
+    const drawn = () => b.querySelector("path")!.getAttribute("d");
+    const onIcon = drawn();
+    expect(b).toHaveAttribute("aria-pressed", "true");
+    expect(b.title).toMatch(/^Selection bar is on/);
+    await userEvent.click(b);
+    expect(useSettings.getState().selectionActions).toBe(false);
+    // Off: the button stays, to turn the bar back on, and says so by more than its color.
+    expect(btn("Selection bar")).toBe(b);
+    expect(b).toHaveAttribute("aria-pressed", "false");
+    expect(b.title).toMatch(/^Selection bar is off/);
+    expect(drawn()).not.toBe(onIcon);
+    await userEvent.click(b);
+    expect(useSettings.getState().selectionActions).toBe(true);
+    // The bar's own × and Settings write the same setting: the button follows.
+    act(() => useSettings.getState().set({ selectionActions: false }));
+    expect(b).toHaveAttribute("aria-pressed", "false");
+    act(() => useSettings.getState().set({ selectionActions: true }));
+  });
+
   it("a tab without a connection has no coloured border", () => {
     setTab({ profileId: undefined });
     const { container } = render(<StatusBar />);
     expect((container.firstChild as HTMLElement).style.borderTop).toBe("");
   });
 
+  it("a long database name is cut in the bar and whole in its tooltip", () => {
+    const name = "warehouse_".repeat(9);
+    setTab({ database: name });
+    useConnections.setState({ disconnected: { ms1: true } });
+    render(<StatusBar />);
+    const db = screen.getByText(`DB: ${name}`);
+    expect(db.className).toContain("truncate");
+    expect(db).toHaveAttribute("title", name);
+    expect(screen.getByText("(disconnected)").className).toContain("shrink-0"); // never cut with the name
+  });
+
   it("shows (default) and (disconnected) database markers", () => {
     setTab({ database: undefined });
     useConnections.setState({ disconnected: { ms1: true } });
     render(<StatusBar />);
-    expect(screen.getByText("DB: (default) (disconnected)")).toBeInTheDocument();
+    expect(screen.getByText("DB: (default)")).toBeInTheDocument();
+    expect(screen.getByText("(disconnected)")).toBeInTheDocument();
   });
 
   it("transaction: open is a quiet note (the clock is in the top bar); unknown is warned; trace and session errors appear", () => {
@@ -994,6 +1030,15 @@ describe("StatusBar", () => {
     setTab({ txState: "unknown" });
     render(<StatusBar />);
     expect(screen.getByText("TX state unknown")).toBeInTheDocument();
+  });
+
+  it("a session error keeps a least width, is whole in its tooltip, and shows hidden characters as text", () => {
+    setTab({ sessionError: "dial \u202Efailed" });
+    render(<StatusBar />);
+    const e = screen.getByText(/^dial .*failed$/);
+    expect(e.className).toContain("min-w-[120px]");
+    expect(e.title).toBe(e.textContent);
+    expect(e.textContent).not.toContain("\u202E");
   });
 
   it("a tab whose in-memory database was lost says so until its next session opens", () => {
