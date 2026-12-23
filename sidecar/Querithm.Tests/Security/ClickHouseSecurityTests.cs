@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Logging;
 using Querithm.Core.Sessions;

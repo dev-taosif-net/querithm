@@ -377,9 +377,6 @@ internal sealed record Endpoint(string Scheme, string Host, int Port, (string Ho
     }
 }
 
-/// <summary>What the TLS handshake checks: nothing (Require, a warned downgrade), the chain (Verify CA), or chain and name.</summary>
-internal enum CertificateRule { None, Chain, ChainAndName }
-
 /// <summary>The TCP connect to the server failed (refused, unreachable, or no answer within the connect timeout).</summary>
 public sealed class ClickHouseConnectException(string message, Exception inner) : IOException(message, inner);
 
