@@ -82,9 +82,14 @@ rows_state() {
   done
 } > "$work/rows_summary.cql"
 rows_summary() {
-  local out
-  out=$(cql admin -f "$work/rows_summary.cql") || return 1
-  grep -E '^ +[0-9]+ \|' <<< "$out"
+  local out try
+  for try in 1 2 3; do # one range that runs out of time must not cost a good seed
+    if out=$(cql admin -f "$work/rows_summary.cql"); then
+      grep -E '^ +[0-9]+ \|' <<< "$out"
+      return
+    fi
+  done
+  return 1
 }
 
 # due <part> <its files>: true when the part must be loaded: not yet on this volume, its files changed, its last load was cut
@@ -95,7 +100,11 @@ due() {
   rm -rf "${work:?}/$part"
   mkdir "$work/$part"
   cp "${@:2}" "$work/$part/" || fail "cannot copy the seed files of $part" # `set -e` is off here: due runs in an `if`
-  if [ -f "$marks/$part" ] && "${part}_state" > "$work/$part.state" 2> /dev/null && [ "$(mark "$part")" = "$(cat "$marks/$part")" ]; then return 1; fi
+  if [ -f "$marks/$part" ] && "${part}_state" > "$work/$part.state" 2> "$work/$part.error" && [ "$(mark "$part")" = "$(cat "$marks/$part")" ]; then return 1; fi
+  if [ -f "$marks/$part" ]; then
+    say "$part are not as they were loaded: loading them again"
+    head -n 5 "$work/$part.error"
+  fi
   rm -f "$marks/$part" || fail "cannot remove the mark of $part"
 }
 mark() { cat "$work/$1"/* "$work/$1.state" | sha256sum; }

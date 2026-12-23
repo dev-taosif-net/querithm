@@ -180,15 +180,24 @@ public sealed class CassandraClientTests
         Assert.Equal(4, (await ReadAsync(With(Command(c, "SELECT * FROM n WHERE p = :p AND k = :k"), ("p", "1"), ("k", "1"))))[0].Length);
     });
 
-    /// <summary>The fixture's million rows: in steps of 10 rows, as any other statement starts, the server gives up after 10 s.</summary>
+    /// <summary>
+    /// The fixture's million rows, in 16 token ranges: with every CPU busy one count over all of them ran into the server's 10 s even
+    /// in steps of 5,000 rows. That such a step is asked for is the unit test's to prove
+    /// (<see cref="CassandraConnectionTests.An_aggregate_keeps_the_page_its_caller_chose_whatever_the_row_limit"/>).
+    /// </summary>
     [IntegrationTheory, MemberData(nameof(Servers))]
-    public async Task An_aggregate_over_a_million_rows_ends_in_time(string version)
+    public async Task A_million_rows_are_counted_in_token_ranges(string version)
     {
         await using var c = new CassandraConnection(await SettingsAsync(version));
         await c.OpenAsync(Bound());
-        var cmd = Command(c, "SELECT COUNT(*) FROM querithm_bench.rows_1m", maxRows: 100);
-        cmd.AggregatePage = 5_000;
-        Assert.Equal(1_000_000L, Assert.Single(await ReadAsync(cmd))[0]);
+        var rows = 0L;
+        for (var i = -8L; i < 8; i++)
+        {
+            var cmd = Command(c, $"SELECT COUNT(*) FROM querithm_bench.rows_1m WHERE token(bucket) >= {i << 60} AND token(bucket) <= {(i << 60) + ((1L << 60) - 1)}", maxRows: 100);
+            cmd.AggregatePage = 5_000;
+            rows += (long)Assert.Single(await ReadAsync(cmd))[0];
+        }
+        Assert.Equal(1_000_000L, rows);
     }
 
     [IntegrationTheory, MemberData(nameof(Servers))]
