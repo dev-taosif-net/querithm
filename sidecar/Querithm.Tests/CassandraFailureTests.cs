@@ -595,6 +595,7 @@ public sealed class CassandraFailureTests
     [Theory]
     [InlineData("drop")]
     [InlineData("error")]
+    [InlineData("garbage")]
     [InlineData("cancel")]
     public async Task A_check_that_fails_does_not_fail_the_schema_change(string how)
     {
@@ -607,6 +608,7 @@ public sealed class CassandraFailureTests
             if (!q.Text.StartsWith("SELECT schema_version FROM system.peers", StringComparison.Ordinal)) return false;
             if (how == "drop") peer.Drop();
             else if (how == "error") await peer.ErrorAsync(CqlError.ReadTimeout, "x");
+            else if (how == "garbage") await peer.RawAsync(Peer.Frame(Result, q.Stream, RowsBody([("schema_version", "000c")], [[new byte[16]]]).ToArray()[..^8]));
             else { await cancel.CancelAsync(); await peer.StallAsync(); }
             return true;
         };
