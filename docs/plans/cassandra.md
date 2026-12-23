@@ -6,8 +6,8 @@ language, UI/UX, security and recovery, tests and release) and a read of the cod
 Goal: Apache Cassandra as the tenth engine. A user connects over TLS, browses keyspaces, writes CQL with completion and
 runs it with paging and Cancel. Everything Cassandra cannot do safely is refused with a reason.
 
-**No Cassandra server or driver was run for this plan.** Repo facts were read in the code. Driver and server facts come
-from their source and docs (§18). A line marked **[S0]** is unproven: the spike decides it. File lines are from
+**No Cassandra server or driver was run for the first draft;** the spike (§10, 2026-12-23) then ran both and corrected it. Repo facts were read in the code. Driver and server facts come
+from their source and docs (§18). A line marked **[S0]** was decided by the spike. File lines are from
 `4c029d1`; search by name if they moved.
 
 ## 1. How to pick this up
@@ -85,7 +85,15 @@ The case against our own client is real: it is a parser of untrusted bytes that 
 methods or types are ours to add. That is why S0 has a time box and a gate, and why S3 has a fuzz test.
 Protocol v4 is enough: `ProtocolVersion.java` lists it on the 4.0, 4.1, 5.0 and 6.0 branches.
 
-*Gate:* choose our client only if, in S0, every value on the type sheet matches `cqlsh`, 1M rows page through, TLS and
+**D1 decided 2026-12-23: our own CQL v4 client.** The gate held on 4.1.12 and 5.0.9. All 84 types decode; of the values
+cqlsh can print (208 on 5.0, 196 on 4.1) every one is the same, or differs for a reason found in cqlsh (Python's year range,
+float rounding, blank for an empty int, a misread `vector<smallint>`). The 19 vector values cqlsh cannot read match the server's own
+`to_json`. One million rows page through in 3.3 to 6.5 s, TLS 1.3 with full checks and password sign-in work, and Cancel returns
+in 0.3 to 5 ms with the server busy or frozen. The driver's faults are real on 3.23.0: a null int in a tuple shows 0, an empty int shows a
+value left over from another cell, a tuple of 8 throws, and one timestamp in year 10000 loses the whole page. The spike's
+protocol, type and value code is about 1,000 lines, without the ADO.NET classes. The fallback was not spiked: rows 1–3 passed.
+
+*The gate it had to pass:* choose our client only if, in S0, every value on the type sheet matches `cqlsh`, 1M rows page through, TLS and
 password sign-in work, and Cancel ends a stuck read. Otherwise build the fallback; §4 D2–D9 and every later slice stay the same.
 
 Rejected outright:
@@ -168,20 +176,20 @@ Members not listed here keep their default, where they have one. These have none
 | `ColumnSchema`, `DescribeColumns` | From the result's metadata (§5.4) |
 | `ResultOrigins` | None until grid edit |
 | `AddParameter` | Keeps the text. It is synchronous, so the command prepares and converts to each marker's type inside `ExecuteReaderAsync` |
-| `SubscribeMessages` | Server warnings, and the notices of §5.3 |
+| `SubscribeMessages` | Server warnings, and the notices of §5.3. Drop the warning that `USE` with prepared statements is an anti-pattern: Querithm prepares, not the user |
 | `Cancel` / `IsCancelError` | §5.3 |
 | `OutcomeUnknown` | True for a write timeout, a write failure, and a connection lost after a write was sent |
 | `ListDatabasesAsync` | `system_schema.keyspaces` and `system_virtual_schema.keyspaces`, system ones marked |
 
 ### 5.3 Running a statement
 
-- **One statement per request.** The splitter (§6) gives `BEGIN BATCH … APPLY BATCH` as one.
-- **Paging.** Ask for `min(page size, rows still allowed + 1)`, so the row limit costs at most one extra row. The provider is not told the limit today; the new method in §5.6 hands it over. Follow only the "more pages" flag: a short or empty page is not the end. The starting page size is 5,000, measured in S0.
+- **One statement per request.** The splitter (§6) gives `BEGIN BATCH … APPLY BATCH` as one. Every request ends with a newline (a `--` or `//` comment at the very end is a syntax error), and a text without a token is never sent.
+- **Paging.** Ask for `min(page size, rows still allowed + 1)`, so the row limit costs at most one extra row. The provider is not told the limit today; the new method in §5.6 hands it over. Follow only the "more pages" flag: a short or empty page is not the end. The page size is not fixed: the first page asks for 10 rows, then `next = clamp(min(4 MiB / bytes per row of the last page, ask × 10), 1, 5000)`. A page of 1,000 rows of 1 MB took a node with a 1 GB heap out of memory (§10). The page buffer is given back between pages.
 - **Affected rows** are -1. The UI already says "The statement returned no result set."
-- **Cancel.** The protocol has no cancel message. Between pages Cancel simply stops asking. In the middle of a page it closes the socket and the pool drops the connection. The run says: "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request." For a write it adds: "The write may or may not have been applied. Check before running it again."
+- **Cancel.** The protocol has no cancel message. Between pages Cancel simply stops asking. In the middle of a page it closes the socket and the pool drops the connection. The run says: "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request." For a write it adds: "The write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again." (S0: a cancelled batch landed up to 310 ms after the socket closed and replaced a newer write in 20 of 20 runs.)
 - **Timeout.** The profile's command timeout, by our own timer, with the same ending as Cancel.
 - **After DDL**, compare `schema_version` across nodes for up to 10 s and warn if they do not agree yet. This reads `system.peers`; it does not dial them.
-- **Lightweight transactions** (`IF …`): the `[applied]` row is a normal result. When it is false, add the warning "Not applied: the condition was not met. The row shows the current values."
+- **Lightweight transactions** (`IF …`): the `[applied]` row is a normal result. When it is false, add the warning "Not applied: the condition was not met.", and "The row shows the current values." only when the result has more columns than `[applied]` (it comes alone when the row does not exist). A failed conditional batch gives one row per statement.
 
 ### 5.4 Types to Arrow
 
@@ -202,9 +210,9 @@ Members not listed here keep their default, where they have one. These have none
 
 An Arrow column has one type, sent before its rows, so a single cell cannot turn into text. A timestamp or date outside
 .NET's years 1–9999 therefore ends the result with an error that names the column and says to select it as text
-(`CAST(c AS text)` **[S0]**). Never show a wrong or empty value instead.
+(date: `CAST(c AS text)`; timestamp: `toUnixTimestamp(c)`, because the server's own text drops the sign before year 1). Never show a wrong or empty value instead.
 
-`null` and an empty value differ for non-text types; the decoder keeps them apart.
+`null` and an empty value differ for non-text types; the decoder keeps them apart. An empty non-text value has one literal, `blobAsInt(0x)` and so on (the snake_case names exist only on 5.0). A decimal outside double's range has no literal: bind it.
 
 ### 5.5 Metadata
 
@@ -213,7 +221,8 @@ An Arrow column has one type, sent before its rows, so a single cell cannot turn
 - The primary key is a real unique key (`Primary`, `Unique`, `Pk`). Secondary and SAI indexes are `NotAKey`.
 - New, additive: `SnapColumn` gets a key role (partition, clustering, static), its position and the clustering direction. Completion, checks and the explorer need it, so the store needs one migration.
 - Never send `COUNT(*)`. Row counts are left empty.
-- Script as CREATE: the server's `DESCRIBE`.
+- Script as CREATE: the server's `DESCRIBE`, a plain statement for any role on 4.1 and 5.0. A table's answer is followed by its indexes: take the row by type and name. Names come CQL-quoted; a virtual table's text is inside `/* Warning … */`.
+- A role without grants reads all of `system_schema` (every keyspace), but not `system_views` (§10.5).
 
 ### 5.6 Changes in shared code
 
@@ -240,7 +249,7 @@ An Arrow column has one type, sent before its rows, so a single cell cannot turn
 | Strings | `''` doubled, no backslash; `$$ … $$` with no tag |
 | Names | ASCII letter first, then letters, digits, `_`; folded to lower case; `"x"` keeps case |
 | Constants | uuid, `0x…`, durations (`1h30m`, ISO `P…`), `NaN`, `Infinity` |
-| Bind markers | `?` and `:name`. A `:` inside `{ … }` separates a map entry, so `{'k':now()}` is not a parameter |
+| Bind markers | `?` and `:name`. A `:` inside `{ … }` separates a map entry, so `{'k':now()}` is not a parameter; a second `:` in a row starts one (`{'k'::v}`) |
 
 - **Projects.** `Querithm.Intelligence.Cassandra/`: `CqlTokenizer` (emits the shared `PgToken`), `CqlStatement` (one flat reader: verb, table, clauses, columns), `CqlKeywords`, `CassandraLanguageService`, `CqlCompletion`, `CqlChecks`, `CqlBuiltins`. CQL has one table per statement, so the join-and-scope model in `Querithm.Intelligence.PgSql` is not used.
 - **Splitting.** On `;`, except that `BEGIN [UNLOGGED|COUNTER] BATCH` runs to `APPLY BATCH`. An unclosed batch is refused: "This BEGIN BATCH has no APPLY BATCH, so nothing was sent."
@@ -266,7 +275,7 @@ An Arrow column has one type, sent before its rows, so a single cell cannot turn
 | `EXPAND`, `SHOW`, `HELP`, `EXIT`, `CLEAR` | Refused as cqlsh commands |
 
 - **Completion.** One new trait, `singleTableQueries`, turns off aliases, joins, subqueries, `UNION`, `HAVING` and `WITH`; no scattered `dialect === "cql"` tests. Cassandra help: partition key columns first in `WHERE`, then clustering columns in order; only clustering columns in `ORDER BY`; no key columns in `SET`; `USING TTL/TIMESTAMP`, `IF [NOT] EXISTS`, `PER PARTITION LIMIT` where they belong. `ALLOW FILTERING` is never the first suggestion.
-- **Live checks**, silent when unsure: unknown table or column; `WHERE` without the full partition key on a table with no index, no `token()` and no `ALLOW FILTERING`; `ORDER BY` on a column that is not a clustering column; `SET` on a key column.
+- **Live checks**, silent when unsure: unknown table or column; `WHERE` without the full partition key on a table with no index, no `token()` and no `ALLOW FILTERING` (silent on `system_views`, `system_virtual_schema` and every keyspace of `system_virtual_schema.keyspaces`: 5.0 filters virtual tables without it); `ORDER BY` on a column that is not a clustering column; `SET` on a key column.
 - **Built-ins.** The server lists only user functions, so ship `Catalog/Data/cassandra.json` with a first version per function, checked by an integration test.
 - **`USE` in the webview.** Two gaps to close: `useSchemaAt` (`providers.ts`) answers nothing when the tab has no database, which is normal here, so a not yet run `USE ks;` gives no completion; and the `USE` banner in `QueryTab.tsx` compares names without case, so `USE "Shop"` on `shop` shows nothing.
 - **Formatter.** `sql-formatter` has no CQL, but its `formatDialect` takes a custom one. Compare tokens before and after; on any difference return the text unchanged.
@@ -303,8 +312,9 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 ## 8. Security (§13)
 
 - **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle) and Disable. Never fall back to plain text. Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no 'prefer TLS' for Cassandra: choose Verify full, Verify CA, Require or Disable."
+- **Disable against a TLS-only server.** The server closes the socket without a reply: "The server closed the connection without an answer. It may accept only TLS: choose Verify full."
 - **Password.** Sent only after TLS is settled, only to the profile's endpoint, and only for sign-in methods we know. Otherwise: "This server asks for a sign-in method Querithm does not support. Only user name and password work."
-- **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked. Paging state is opaque, never stored or logged.
+- **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked: the buffer grows as bytes arrive (a page of 10 rows can rightly reach 160 MB). An error may come on stream 0 instead of the request's. Paging state is opaque, never stored or logged.
 - **Redaction.** `PASSWORD = '…'` and `HASHED PASSWORD = '…'` should already be covered; test it. Add `OPTIONS = {'password': '…'}`, `LOGIN user 'pw'`, `$$…$$` values and `//` comments.
 - **Logs.** No query text and no row values.
 - **SSH (S8).** One socket per open, so the forward should admit it on macOS too, as for PostgreSQL. Prove it there; otherwise refuse macOS as ClickHouse does.
@@ -316,7 +326,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 |---|---|---|
 | Node down at open | Host and port could not be reached | – |
 | Node lost mid-page | The rows so far, and that the rest was not read | Dropped |
-| Write timeout, write failure, or connection lost after a write was sent | "The write may or may not have been applied. Check before running it again." For a batch: some of it may be applied | Kept on a server reply, dropped on a lost socket |
+| Write timeout, write failure, or connection lost after a write was sent | "The write may or may not have been applied. Check before running it again." For a batch: some of it may be applied. After Cancel or a command timeout: §5.3's text | Kept on a server reply, dropped on a lost socket |
 | Not enough replicas | Refused by the server, with replicas needed and alive. Not retried | Kept |
 | Read timeout | Timed out; no data changed | Kept |
 | Cancel or command timeout | §5.3 | Kept between pages, else dropped |
@@ -329,27 +339,157 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 Every row gets a test with the fake server, and each write must be seen **exactly once** by it.
 Every wait carries the caller's token or a limit; no new `CancellationToken.None`.
 
-## 10. Spike S0 (never merged)
+## 10. Spike S0 (done 2026-12-23, never merged)
 
-Uses a throwaway `docker run` container, not the S1 fixture. Time box: decide D1 as soon as the first five rows are answered. Write the answers here, with numbers.
+Run on throwaway `cassandra:5.0.9` and `cassandra:4.1.12` containers (1 GB heap, 2 GB limit) on a machine shared with
+other test runs: the times are noisy (up to about 2×), the yes/no answers are not. §13 is measured again in S9. **O1: our own client**
+(§4 D1); rows 1–3 passed, so the fallback was not spiked.
 
-| # | Question | Proof | Decides |
+### 10.1 Answers
+
+| # | Question | Answer (2026-12-23, 5.0.9 and 4.1.12) |
+|---|---|---|
+| 1 | Do our decoded values match the server's? | **Yes, on both.** 5.0: 227 values compared with cqlsh: 166 same text, 28 same value in other notation, 14 explained faults of cqlsh, 19 vectors cqlsh cannot read (all 19 equal the server's `to_json`), 0 wrong. 4.1: 196 compared: 157 / 26 / 13 / 0 / 0 wrong. Raw bytes are the same on both versions for every shared case |
+| 2 | TLS, password, 1M-row paging | **Yes, on both.** TLS 1.3. Verify full with our CA connects by 127.0.0.1 and localhost; unknown CA and wrong host name are refused; Verify CA accepts a wrong name; wrong password is 0x0100. 1M rows: 5.0 plain 3.3–6.5 s, TLS 4.65 s; 4.1 plain 4.2–4.6 s, at 5,000 a page. A sign-in costs 70–120 ms on 5.0, 120–290 ms on 4.1 (password hashing on the server) |
+| 3 | Does Cancel end a stuck read? | **Yes: our call ends 0.3–5 ms after the socket closes**, also with the server process frozen (4.5 ms, tried on 5.0). **The server does not notice.** It works on to the statement's own end or its own timeout: `COUNT(*)` over 1M rows 1.2–3.0 s more (4.1: 2.0–2.2 s), a filter scan 0.35–0.75 s more, an aggregate that would run past the limit 8.9 s more (`range_request_timeout` 10 s). A cancelled `COUNT` can thus hold a read thread for about 10 s |
+| 4 | Are the driver's faults real? | **Yes, all three, on both versions.** Null int in a tuple → 0; tuple of 8 → `MissingMethodException`; empty int → stale bytes (4, 7 or 1234); empty bigint, uuid and timestamp the same; empty decimal, decimal scale 40 and timestamp year 10000 throw and lose the page. Also: 143–153 ms per extra Cluster + Session, 8 extra DLLs |
+| 5 | How does v4 describe nested types? | §10.2. Only duration, vector, composite and other custom classes come as class names, at any depth; list, set, map, tuple and UDT come as native codes with field names. `frozen` is never sent. Same bytes on 4.1 and 5.0 |
+| 6 | Best page size | **Not a fixed one: start at 10, grow ×10 up to 5,000, and aim at 4 MiB per page.** §10.3. A large fixed size can bring a node down: one page of 1,000 rows of 1 MB ran the 5.0 node (1 GB heap) out of memory and the read failed, and a page of 100 such rows took 49 s on 4.1 |
+| 7 | Can a cancelled write land after the next statement? | **Yes, and it wins.** A cancelled 300-row batch replaced a later overwrite in 20 of 20 runs when the overwrite came within 20 ms, 2–6 of 20 at 100 ms, and 20 of 20 on a newly opened connection. Its write time is 59–310 ms after our socket closed. Single-row inserts: 0 of 100. A logged batch over 400 partitions never arrived in 0–2 of 20 runs, and was seen half applied in 2 of 200 runs, both on 4.1. §5.3 has the text |
+| 8 | Is a comment at the end of a request an error? | **Yes.** `-- x`, `// x` and `--` with no line end give 0x2000 "mismatched character '<EOF>' expecting set null". With `\n` or `\r` after them they are fine, and `/* x */` at the end is fine. An unclosed `/*`, an empty text and a text of comments only are errors. **Add `\n` to every request; never send a statement without a token** |
+| 9 | Tokenizer parity | 177 probes, **the same answer on both versions for all of them** (104 parse, 73 do not). §10.4 |
+| 10 | Is the missing-partition-key check ever wrong? | **Only on virtual tables of 5.0**, where filtering needs no `ALLOW FILTERING`: 12 false alarms in 113 statements. 4.1: 0 in 103, virtual tables included. Static columns, `IN`, `token()`, multi-column relations, views, old indexes, SASI and SAI: never wrong. **Ship it, silent on `system_views`, `system_virtual_schema` and any keyspace listed in `system_virtual_schema.keyspaces`** |
+| 11 | What can a read-only role read? | §10.5. All of `system_schema`, `system.local`, `system.peers`, `system_virtual_schema`, `system_traces` and every `DESCRIBE`, also for keyspaces it has no rights on. Not `system_views.*` |
+| 12 | Memory, start, 600 tables | **Memory:** 1.41–1.43 GiB (4.1) and 1.56–1.66 GiB (5.0) right after start; 1.76 and 1.94 of 2 GiB after the load tests. Both nodes fit in 4 GB. **Start:** 5.0 five cold starts: port open after 63–72 s, sign-in after 73–80 s; 4.1 two: 64–68 s and 75–80 s. **With three start options: 8–11 s until sign-in** (§10.6). **600 tables of 15 columns:** 314 s on 5.0, 250 s on 4.1 (about 0.5 s each; 8 connections do not help: 334 and 237 s). **With schema flushing off: 200 tables in 3.7 s and 3.9 s**, over 8 connections 2.5 s and 2.8 s. The metadata of 600 tables reads in 54–84 ms (9,000 columns, 532 KiB, one query) |
+
+### 10.2 How v4 describes types, and value bytes the spec does not say
+
+Native codes: 0001 ascii, 0002 bigint, 0003 blob, 0004 boolean, 0005 counter, 0006 decimal, 0007 double, 0008 float, 0009 int, 000B timestamp,
+000C uuid, 000D text (varchar), 000E varint, 000F timeuuid, 0010 inet, 0011 date, 0012 time, 0013 smallint, 0014 tinyint, 0020 list, 0021 map, 0022 set,
+0030 UDT (keyspace, name, count, then name + type per field), 0031 tuple (count, types). 0000 is custom: a [string] with the class name, exactly:
+
+```
+org.apache.cassandra.db.marshal.DurationType
+org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FloatType , 3)          <- blank before the comma
+org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FloatType , 2) , 2)
+org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FrozenType(org.apache.cassandra.db.marshal.ListType(org.apache.cassandra.db.marshal.Int32Type)) , 2)
+org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.TupleType(org.apache.cassandra.db.marshal.Int32Type,org.apache.cassandra.db.marshal.UTF8Type) , 2)
+org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FrozenType(org.apache.cassandra.db.marshal.UserType(s0ts,61646472,737472656574:org.apache.cassandra.db.marshal.UTF8Type,7a6970:org.apache.cassandra.db.marshal.Int32Type,74616773:org.apache.cassandra.db.marshal.SetType(org.apache.cassandra.db.marshal.UTF8Type))) , 2)
+org.apache.cassandra.db.marshal.LexicalUUIDType
+org.apache.cassandra.db.marshal.CompositeType(org.apache.cassandra.db.marshal.Int32Type,org.apache.cassandra.db.marshal.UTF8Type)
+org.apache.cassandra.db.marshal.DynamicCompositeType(a=>org.apache.cassandra.db.marshal.BytesType)
+```
+
+Element classes seen inside a vector: AsciiType, UTF8Type, ByteType (tinyint), ShortType (smallint), Int32Type, LongType, IntegerType (varint), FloatType,
+DoubleType, DecimalType, BooleanType, UUIDType, TimeUUIDType, TimestampType, SimpleDateType, TimeType, InetAddressType, DurationType, BytesType, ListType, SetType, MapType,
+TupleType, UserType, FrozenType. A UDT inside a class name has its type name and field names in hex (`61646472` = `addr`), its keyspace in plain text.
+Inside a list, map, tuple or UDT a vector or duration is again a 0000 option at that place.
+
+Value encoding that the spec does not say:
+- **Vector elements have no length when the element is fixed-size**: boolean 1, int and float 4, bigint, double and timestamp 8, uuid and timeuuid 16, and a vector of those. **All others have an unsigned vint length first, tinyint, smallint, date and time included** (`vector<tinyint,2>` [1,-1] = `01 01 01 ff`).
+- An empty value (0 bytes, not null) exists for int, bigint, varint, float, double, decimal, boolean, uuid, timeuuid, inet, timestamp, text, ascii and blob. The server refuses it for tinyint, smallint, date, time and duration. A plain empty collection is stored as null; a frozen one stays empty.
+- A tuple may hold fewer parts than its type, and a UDT value written before `ALTER TYPE … ADD` has fewer fields. Missing parts are null.
+- IPv4 written as `::ffff:1.2.3.4` is stored as 4 bytes.
+- Binding a list with an empty int inside, though such a value can be stored, answers 0x0000 NullPointerException.
+
+### 10.3 Page size
+
+| 1M narrow rows, 89 MiB | First page | All rows | Biggest page |
 |---|---|---|---|
-| 1 | Do our decoded values match the server's? | Type sheet (§11) against `cqlsh` output, on 4.1 and 5.0 | D1 |
-| 2 | Do TLS, password sign-in and 1M-row paging work? | Fixture | D1 |
-| 3 | Does Cancel end a stuck read, and how long does the server go on? | `ALLOW FILTERING` and `COUNT(*)` on a large table; server metrics | D1, the Cancel text |
-| 4 | Are the driver's tuple, empty-value and null faults real? | Small test on 3.23.0 | Confirms or weakens D1 |
-| 5 | How does v4 describe nested types? Duration and vector arrive as custom class names (`…DurationType`, `…VectorType(…)`) | Metadata dump from 4.1 and 5.0 | `CassandraTypes` |
-| 6 | Best page size | 1,000 / 5,000 / 10,000 on narrow rows and on 1 MB rows: time and memory | §13 targets |
-| 7 | Can a cancelled write land after the next statement? | Delayed write, then an overwrite | Cancel text |
-| 8 | Is a `--` comment at the very end of a request an error? | Send `SELECT … -- x` | Whether to trim or add a newline |
-| 9 | Tokenizer parity | About 60 probe texts on both versions | §6 |
-| 10 | Is the missing-partition-key check ever wrong? | Virtual tables, SAI, old indexes, static columns | Ship or drop the check |
-| 11 | What can a read-only role read of `system_schema`? | Sign in as one | Metadata refusals |
-| 12 | Memory and start time of the fixture; time to create 600 tables | `docker stats`, five cold starts | CI placement, bench size |
+| 1,000 | 6–47 ms | 7.4–8.4 s (23 s once, busy machine) | 91 KiB |
+| 5,000 | 12–29 ms | 3.3–6.5 s | 454 KiB |
+| 10,000 | 25–42 ms | 3.4–4.4 s | 908 KiB |
+| **start 10, ×10, at most 5,000** | **2.5–4 ms** (23 ms cold) | 3.5–4.4 s | 454 KiB |
 
-If row 1, 2 or 3 fails, also spike the fallback: sockets and time per open, whether an unknown peer is ever dialled, and
-the trimmed size on every RID.
+| Rows of 1 MB (400 on 5.0, 300 on 4.1) | First page | All rows | Client memory |
+|---|---|---|---|
+| 1 | 30–38 ms | 7.5 s / 5.2 s | +21 MiB |
+| 10 | 134–243 ms | 5.4 s / 4.0 s | +159 / +120 MiB |
+| 100 | 1.4 s / **49 s** (4.1: garbage collection without end) | 6.0 s / 55 s | +650 / +613 MiB |
+| 200 | 3.4 s | 7.4 s | +787 MiB |
+| 1,000 | **5.0 out of heap: 0x1300, heap dump written, `kill -9` tried on the server process** | – | – |
+| start 10, aim 1 MiB a page | 110–140 ms | 6.9–7.2 s | +37–44 MiB |
+| **start 10, aim 4 MiB a page** | 143–171 ms | 5.1–6.1 s | +26–62 MiB |
+
+Rule to build (S4): `ask = min(next, rows still allowed + 1)`, `next = clamp(min(4 MiB / bytes per row of the last page, ask × 10), 1, 5000)`, first `next` = 10.
+The first page is the one risk that cannot be measured beforehand, so it must be small. The page buffer must be given back between pages (the spike rents it).
+A 100-row "Select top" costs two requests this way: 10, then 90.
+
+### 10.4 Lexer facts, the same on 4.1 and 5.0
+
+Same on 4.1 and 5.0. Evidence per line in `s0-tokenizer-probes.json`.
+- Comments do not nest; a lone `\r` ends a line comment, U+2028 and U+0085 do not; `#` is no comment.
+- Strings: no backslash escape; NUL is allowed in a string and nowhere else. `$$a$$$` is an error; `$$$a$$` is the text `$a`.
+- Blanks are space, tab, `\n`, `\r`. Form feed, vertical tab, NBSP and a BOM are errors: **strip a BOM from an opened file**.
+- Numbers: `1.` is valid; `.5`, `+1`, `1_000` are not. A minus sticks to the digits after it, so `2-1` and `id-1` are errors and `2 - 1` is fine. `-NaN` and `- Infinity` are fine.
+- A uuid wins over a number, an exponent and a duration. `0xabc` is one token (odd length: refused later).
+- Durations take any case, units y mo w d h m s ms us µs ns; `µ` is U+00B5 only, not U+03BC. `P1Y` is a duration, `p1y` a name.
+- Bind markers: `?`, `:id`, `: id`, `:/**/id`, `:"Id"`, `:key`. Not markers: `:1`, `:select`, `$1`, `@id`. `{'k':now()}` has none. `{'k'::v}` and `{:k::v}` do parse as markers, but the server refuses them for a plain collection: "bind variables are not supported inside collection literals". UDT fields take them.
+- `;` at the start is an error; `;;` at the end is fine; `;` right after `BEGIN BATCH` and `;;` inside a batch are errors. Two statements in one request are an error. `<>` is an error, `!=` parses. There is no `EXPLAIN`.
+- 59 words cannot be bare names (same list for column, table, alias and keyspace, same on both versions): add allow alter and apply asc authorize batch begin by columnfamily create delete desc describe drop entries execute false from full grant if in index infinity insert into is keyspace limit materialized modify nan norecursive not null of on or order primary rename revoke schema select set table to token true truncate unlogged update use using view where with. **`false` and `true` are missing in the server's own reserved_keywords.txt.** Type names are stricter: 87 words (86 on 4.1, which allows `maxwritetime`).
+
+### 10.5 Rights of a read-only role
+
+A role with `SELECT` on one keyspace, and one with no grant at all, read the same system tables:
+
+| Can read | Cannot read (0x2100) |
+|---|---|
+| `system.local`, `system.peers`, `system.peers_v2`, `system.size_estimates` | `system.built_views`, `system.compaction_history`, `system.prepared_statements` |
+| all of `system_schema.*`, for **every** keyspace | `system_auth.roles` |
+| `system_virtual_schema.*`, `system_traces.*` | `system_views.*` (4 tables tried), `system_distributed.view_build_status` |
+| every `DESCRIBE`, `DESCRIBE CLUSTER` too; its own role in `LIST ROLES` | `LIST ALL PERMISSIONS` |
+
+- So metadata needs no refusal; only `system_views` does. The explorer will show keyspaces the role cannot read. `USE` of one succeeds too.
+- Unauthorized read: 0x2100 "User s0_ro has no SELECT permission on <table s0r1.t> or any of its parents". A table that does not exist is told as 0x2200 even without rights.
+- With zero permission caches a `REVOKE` acts on the next statement of an open connection. A changed password does not end an open connection; a dropped role gives 0x2100 on its next statement. The default is 2,000 ms for all three caches.
+- 5.0 and 4.1 refuse a second password change within 5 s of the first (0x1001 "Password for role … can only be changed every 5000ms."): **S1's start script must not CREATE ROLE and then ALTER its password.**
+
+### 10.6 Fixture facts
+
+- **yaml, the same keys on 4.1 and 5.0** (all off by default): `authenticator: PasswordAuthenticator`, `authorizer: CassandraAuthorizer`, `auto_snapshot: false`, `materialized_views_enabled: true`, `user_defined_functions_enabled: true`, `sasi_indexes_enabled: true`. 4.1 also has `scripted_user_defined_functions_enabled`; leave it false. `credentials_validity`, `permissions_validity`, `roles_validity` `0ms` make grants act at once.
+- **TLS:** `client_encryption_options: enabled: true, optional: false, keystore: <absolute path>, keystore_password, store_type: PKCS12, require_client_auth: false`. Replace that block only; `server_encryption_options` has keys of the same names. The image has keytool and python3 but **no openssl**; the spike's `docker/start.sh` makes a CA and a host certificate (SAN localhost, 127.0.0.1) with keytool and works on both images.
+- **Default superuser** `cassandra` is created about 10 s after the port opens, so an open port does not mean sign-in works. Wait for "Created default superuser role" in the log, or better, for a sign-in. Drop it from the new admin's session (its own gives 0x2200 "Cannot DROP primary role for current login"); it does not come back after a restart (tried on 5.0).
+- **Start in 8–11 s instead of 73–80 s**, through the environment variable `JVM_EXTRA_OPTS` (tried on both images):
+  `-Dcassandra.superuser_setup_delay_ms=0 -Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.ring_delay_ms=1000`. Only the three together were measured. Roles, schema and rows survive `docker restart` (back after 7 s, 5.0).
+  One node only: do not use them for S8's cluster without a test, they shorten the waits nodes use to find each other.
+- **Tables 25 times quicker** with `-Dcassandra.test.flush_local_schema_changes=false`: 0.02 s a table instead of 0.4–0.5 s.
+  **Trap: after a `docker restart` everything was gone** (roles, keyspace, rows, and the default superuser with its known password was back). `nodetool flush` before the stop cures it (tried on 5.0).
+  Recommended: leave it out of the fixture's normal start. If the 600-table bench needs it, seed with it, run `nodetool flush`, and only then write the ready marker.
+- The heap is touched at start (`AlwaysPreTouch`), so memory is taken at once.
+- On out-of-memory the server runs `kill -9` on itself, which does nothing for process 1 of a container: the node stayed up and still answered, with a heap dump of 625 MiB on its disk. Making the start script process 1 and letting it end with Java should cure that (not tried).
+- SAI exists only on 5.0 (4.1: 0x2300 "Unable to find custom indexer class 'StorageAttachedIndex'"), vector too. SASI, old indexes and materialized views work on both. SASI gives a warning: "SASI indexes are experimental and are not recommended for production use."
+- Seed: 1M narrow rows over 8 connections in unlogged batches of 100: 60 s on 4.1, 123 s on 5.0 (busy machine). Batches over 50 KiB are refused, over 5 KiB give a warning.
+
+### 10.7 Error texts
+
+| Case | Code and text |
+|---|---|
+| Wrong password or unknown user | 0x0100 "Provided username X and/or password are incorrect" |
+| Role without LOGIN | 0x0100 "X is not permitted to log in" |
+| Syntax | 0x2000 "line 1:0 no viable alternative at input 'SELEC' ([SELEC]...)" |
+| Unknown keyspace, `USE` / `SELECT` | 0x2200 "Keyspace 'nope' does not exist" / "keyspace nope does not exist" |
+| Unknown table | 0x2200 "table nope does not exist" |
+| Already exists | 0x2400 |
+| No rights | 0x2100 (§10.5) |
+| Too few replicas | 0x1000 "Cannot achieve consistency level TWO", with required and alive |
+| Read time limit | 0x1200 "Operation timed out - received only 0 responses." after 10 s; on 4.1 the same query ended with 0x1300 after 5 s |
+| Read failure | 0x1300 "Operation failed - received 0 responses and 1 failures: UNKNOWN from …" |
+| Function throws | 0x1400 "java.lang.ArithmeticException: / by zero", with keyspace, name and argument types |
+| Statement id unknown | 0x2500 "Prepared query with ID … not found (…)". Nothing was run, so preparing again is no retry in the sense of D7 |
+| Unreadable request | 0x000A "Unknown opcode 79", and the server then closes the connection |
+| Server bug | 0x0000 with a Java exception name (missing SFUNC, empty int in a bound list) |
+| Batch with conditions over several partitions | 0x2200 "Batch with conditions cannot span multiple partitions" |
+| Unclosed batch | 0x2000 "… expecting K_APPLY" |
+
+`USE` answers `Set_keyspace` with the exact-case name; dropping the current keyspace leaves the connection in it.
+Nodes agree check: `SELECT schema_version FROM system.local` against `SELECT peer, schema_version FROM system.peers`.
+A batch works as one QUERY text, with or without `;` between its statements, and may be empty.
+
+### 10.8 Not answered
+
+- Three nodes: agreement after DDL, down replicas, `LOCAL_QUORUM` (S8's cluster). `required`/`alive` was read from a one-node refusal only.
+- 4.0: not started. O2 lets it connect, CI does not cover it.
+- All times come from a shared, busy machine. Measure §13's targets again on the S1 fixture.
 
 ## 11. Tests
 
@@ -418,10 +558,13 @@ Updated after every merge into `dev`. A new session continues from here alone.
 | Slice | State | Branch | Evidence |
 |---|---|---|---|
 | P | In progress since 2026-12-23 | `cassandra/p` | – |
-| S0 | In progress since 2026-12-23 | `cassandra/s0-spike` (never merged) | – |
-| S1–S11 | Not started | – | – |
+| S0 | **Done 2026-12-23** | `cassandra/s0-spike` (never merged, never pushed) | §10: 84 types and 227 values against `cqlsh` on 5.0, 196 on 4.1, none wrong; 1M rows page; Cancel returns in 0.3–5 ms |
+| S1 | In progress since 2026-12-23 | `cassandra/s1-fixture` | – |
+| S2 | In progress since 2026-12-23 | `cassandra/s2-cql` | – |
+| S3 | In progress since 2026-12-23 | `cassandra/s3-protocol` | – |
+| S4–S11 | Not started | – | – |
 
-**Next:** P and S0 end, then S1, S2 and S3 together.
+**Next:** merge P; S1, S2 and S3 run together; then S4 alone.
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
