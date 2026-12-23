@@ -535,4 +535,20 @@ public class MemoryAuditLanguageTests
         Assert.Equal(new[] { Engine.Sqlite }, warmup.Started);
         Assert.Equal(new[] { LanguageWarmup.DocId }, language.Forgotten);
     }
+
+    /// <summary>
+    /// Phase D8: each dialect is warmed with a text that it can read, or the warm-up would warm only the error path. CQL has
+    /// neither CTEs nor joins, so the shared text is not CQL.
+    /// </summary>
+    [Fact]
+    public void The_warmup_text_of_CQL_is_CQL()
+    {
+        var language = new Querithm.Intelligence.Cassandra.CassandraLanguageService();
+        var (text, offset) = LanguageWarmup.TextFor(Dialect.Cql);
+        var read = language.Classify(text);
+        Assert.Null(read.Refusal);
+        Assert.Single(read.Batches);
+        Assert.Contains(language.Complete(new CompleteParams { DocId = "d", Text = text, Offset = offset }, new FakeSchema(null), default), i => i.Kind == CompletionKind.Func);
+        foreach (var other in Enum.GetValues<Dialect>().Where(d => d != Dialect.Cql)) Assert.StartsWith("WITH c AS", LanguageWarmup.TextFor(other).Text);
+    }
 }

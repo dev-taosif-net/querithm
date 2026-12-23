@@ -66,13 +66,13 @@ public sealed class CassandraRunTests
     }
 
     [Fact]
-    public async Task The_query_timeout_ends_the_same_way_with_its_own_error()
+    public async Task The_query_timeout_ends_the_same_way_with_Cores_error()
     {
         await using var server = Answering(Insert, (_, peer) => peer.StallAsync());
         var (h, sid) = await OpenAsync(server, timeoutS: 1);
         await using var _ = h;
         var ran = await h.RunAsync(sid, Insert);
-        Assert.Equal((ExecState.Failed, "The statement ran longer than the query timeout (1 s) and was stopped."), (ran.Done.State, ran.Done.Error?.Message));
+        Assert.Equal((ExecState.Failed, "The statement ran longer than the query timeout (1 s) and was stopped. Raise the timeout in the connection's settings, or set it to 0 for none."), (ran.Done.State, ran.Done.Error?.Message));
         Assert.Equal([CassandraErrors.StoppedWrite], ran.Warnings);
     }
 

@@ -213,6 +213,10 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         Assert.Contains(pg.Notes, n => n.Contains("2 servers") && n.Contains("decoy.invalid") && n.Contains("10.0.4.12:5433"));
         var my = new MySqlProvider().ParseConnectionString("Server=decoy.invalid, 10.0.4.12", P(Engine.MySql));
         Assert.Contains(my.Notes, n => n.Contains("2 servers") && n.Contains("decoy.invalid") && n.Contains("10.0.4.12"));
+        // Cassandra uses one of them, and says which are left out.
+        var cassandra = new Querithm.Providers.Cassandra.CassandraProvider().ParseConnectionString("Contact Points=decoy.invalid, 10.0.4.12;Username=u", P(Engine.Cassandra));
+        Assert.Equal("decoy.invalid", cassandra.Profile.Host);
+        Assert.Equal(["Querithm connects to one node: decoy.invalid is used, and not 10.0.4.12."], cassandra.Notes);
         // SqlClient reads one Data Source (a list is a single, unresolvable name), so there is nothing to list.
         Assert.DoesNotContain(new SqlServerProvider().ParseConnectionString("Server=db.example.test,1433", P(Engine.Mssql)).Notes, n => n.Contains("servers"));
     }

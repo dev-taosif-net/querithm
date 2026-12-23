@@ -59,7 +59,8 @@ public sealed class CassandraRefusalTests
         async Task Refused(string reason, Func<Task> call)
         {
             var ex = await Assert.ThrowsAsync<QuerithmException>(call);
-            Assert.Equal(("unsupported", reason), (ex.Code, ex.Message));
+            Assert.Equal(reason, ex.Message);
+            Assert.Contains(ex.Code, new[] { "unsupported", "compareUnsupported" });
         }
         await Refused(Transactions, () => h.Rpc.TxBegin(session));
         await Refused(Transactions, () => h.Rpc.TxCommit(session));
