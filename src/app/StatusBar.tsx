@@ -91,9 +91,9 @@ export function StatusBar() {
           <span className="text-muted">No connection</span>
         )}
         {shown?.profileId && (
-          // A long name ends in an ellipsis instead of running over the right group (a session error, then the
-          // connection's name, give way before it: weights this far apart, or it would lose a fraction of a pixel with
-          // them and draw the ellipsis); the tooltip has it whole.
+          // A long name ends in an ellipsis instead of running over the right group; the tooltip has it whole. First a session
+          // error, then the server's address, then the connection's name give way: shrink weights 10,000 times apart, since
+          // weights share the loss and a fraction of a pixel already draws an ellipsis.
           <span className="text-fg truncate min-w-[48px]" title={shown.database != null ? escapeForDisplay(shown.database) : undefined}>
             DB: {shown.database != null ? escapeForDisplay(shown.database) : "(default)"}
           </span>
@@ -104,7 +104,7 @@ export function StatusBar() {
           // Prod and Staging keep it down to 1280 px (a wrong server costs most there); the rest drop it below 1440 px.
           // Narrower, it stays in the connection's tooltip.
           <span
-            className={`text-muted q-mono text-[11px] whitespace-nowrap truncate max-w-[240px] min-w-0 ${risky ? "max-[1279px]:hidden" : "max-[1439px]:hidden"}`}
+            className={`text-muted q-mono text-[11px] whitespace-nowrap truncate max-w-[240px] min-w-0 shrink-[100000000] ${risky ? "max-[1279px]:hidden" : "max-[1439px]:hidden"}`}
             title={addressLine}
             data-q-server-address
           >
@@ -119,7 +119,7 @@ export function StatusBar() {
             In-memory database lost
           </span>
         )}
-        {tab?.sessionError && <span className="text-err truncate min-w-[120px] shrink-[1000000]" title={escapeForDisplay(tab.sessionError)}>{escapeForDisplay(tab.sessionError)}</span>}
+        {tab?.sessionError && <span className="text-err truncate min-w-[120px] shrink-[1000000000000]" title={escapeForDisplay(tab.sessionError)}>{escapeForDisplay(tab.sessionError)}</span>}
         {tab?.sessionError && needsFile && (
           <button type="button" className="q-btn h-[18px] px-1.5 text-[11px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
         )}
