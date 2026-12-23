@@ -251,6 +251,9 @@ public static class FixtureSecrets
             // Phase D6: CockroachDB's admin test user (COCKROACH_USER) and its least-privileged user (cockroach/01-users.sh).
             "cockroach" => ComposeValue(Compose.Value, "cockroach", "COCKROACH_PASSWORD"),
             "cockroach-ro" => ComposeValue(Compose.Value, "cockroach", "QUERITHM_RO_PASSWORD"),
+            // Phase D8: Cassandra's superuser querithm and the read-only querithm_ro (cassandra/setup.sh), the same on 5.0 and 4.1.
+            "cassandra" => ComposeValue(Compose.Value, "cassandra50", "CASSANDRA_PASSWORD"),
+            "cassandra-ro" => ComposeValue(Compose.Value, "cassandra50", "QUERITHM_RO_PASSWORD"),
             _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "no fixture password"),
         };
     }

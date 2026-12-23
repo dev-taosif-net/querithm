@@ -38,6 +38,10 @@ describe("fixture secrets (L33)", () => {
 
   it("finds every engine's password and the bastion's in the real compose file", () => {
     const text = readFileSync(COMPOSE_FILE, "utf8");
-    for (const engine of ["mssql", "pg", "mysql", "mariadb", "ssh", "oracle", "clickhouse", "cockroach"]) expect(fixturePassword(engine, text).length).toBeGreaterThanOrEqual(6);
+    for (const engine of ["mssql", "pg", "mysql", "mariadb", "ssh", "oracle", "clickhouse", "cockroach", "cassandra"]) expect(fixturePassword(engine, text).length).toBeGreaterThanOrEqual(6);
+  });
+
+  it("gives both Cassandra nodes the same two sign-ins, so one lookup serves 5.0 and 4.1", () => {
+    for (const key of ["CASSANDRA_PASSWORD", "QUERITHM_RO_PASSWORD"]) expect(composeValue("cassandra41", key)).toBe(composeValue("cassandra50", key));
   });
 });
