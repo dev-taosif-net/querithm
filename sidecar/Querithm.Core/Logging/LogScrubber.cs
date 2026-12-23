@@ -45,8 +45,9 @@ public static partial class LogScrubber
     [GeneratedRegex(@"(?i)(""(?:" + JsonKeys + @")""\s*:\s*)""(?:[^""\\]|\\.)*""")]
     private static partial Regex JsonSecretField();
 
-    // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in quotes (doubled inside), between $$, a number or a uuid.
-    [GeneratedRegex(@"(?i)('(?:[a-z0-9_\-]*?(?:password|passphrase|pwd|secret|token|credentials?|(?:api|access|private)[_\-]?key)|(?:[a-z0-9_\-]*[_\-])?pass)'\s*:\s*)(?:'((?:[^']|'')*)'?|\$\$((?:(?!\$\$).)*)(?:\$\$)?|""((?:[^""]|"""")*)""?|([0-9][^\s,}]*|[0-9a-f]{8}-[^\s,}]*))", RegexOptions.Singleline)]
+    // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in quotes (doubled inside), between $$, a number or a
+    // uuid; and the map's element: m['password'] = 'x'.
+    [GeneratedRegex(@"(?i)('(?:[a-z0-9_\-]*?(?:password|passphrase|pwd|secret|token|credentials?|(?:api|access|private)[_\-]?key)|(?:[a-z0-9_\-]*[_\-])?pass)'\s*(?::|\]\s*=)\s*)(?:'((?:[^']|'')*)'?|\$\$((?:(?!\$\$).)*)(?:\$\$)?|""((?:[^""]|"""")*)""?|([0-9][^\s,}]*|[0-9a-f]{8}-[^\s,}]*))", RegexOptions.Singleline)]
     private static partial Regex QuotedMapField();
 
     // A secret field holding an array (PT6-5): {"password":["x"]}.

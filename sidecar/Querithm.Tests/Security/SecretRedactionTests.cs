@@ -139,6 +139,10 @@ public class SecretRedactionTests
         { "ALTER ROLE r WITH PASSWORD = Hunter2! AND LOGIN = true", "ALTER ROLE r WITH PASSWORD = <redacted> AND LOGIN = true" },
         { "CREATE USER u WITH PASSWORD ab--cd", "CREATE USER u WITH PASSWORD <redacted>" },
         { "SELECT 1\nCREATE ROLE r WITH LOGIN = true AND PASSWORD = 12345678;", "SELECT 1\nCREATE ROLE r WITH LOGIN = true AND PASSWORD = <redacted>;" },
+        // One element of a map.
+        { "UPDATE t SET settings['password'] = 'Hunter2!', settings['realm'] = 'x' WHERE id = 1", "UPDATE t SET settings['password'] = <redacted>, settings['realm'] = 'x' WHERE id = 1" },
+        { "UPDATE t SET settings['api_token']=12345678 WHERE id = 1 IF settings['password'] = $$old$$", "UPDATE t SET settings['api_token']= <redacted> WHERE id = 1 IF settings['password'] = <redacted>" },
+        { "UPDATE t SET m['api_token'] = ?, m['id_token'] = uuid(), m['sort_key'] = 'eu' WHERE id = 1", "UPDATE t SET m['api_token'] = ?, m['id_token'] = uuid(), m['sort_key'] = 'eu' WHERE id = 1" },
         // LOGIN however it was typed, to the end of its line.
         { "LOGIN 1app 'pw1'", "LOGIN 1app <redacted>" },
         { "LOGIN -u app -p pw1", "LOGIN -u <redacted>" },
@@ -158,6 +162,9 @@ public class SecretRedactionTests
         // What only looks like one stays as typed.
         { "SELECT * FROM users WHERE login LIKE 'bob%' AND id = 1", "SELECT * FROM users WHERE login LIKE 'bob%' AND id = 1" },
         { "SELECT * FROM users WHERE login CONTAINS 'x'", "SELECT * FROM users WHERE login CONTAINS 'x'" },
+        { "INSERT INTO login JSON '{\"id\": 1}'", "INSERT INTO login JSON '{\"id\": 1}'" },
+        { "CREATE TRIGGER a ON shop.login USING 'org.Audit'", "CREATE TRIGGER a ON shop.login USING 'org.Audit'" },
+        { "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'", "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'" },
         { "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1", "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1" },
         { "CREATE TABLE u (id int PRIMARY KEY, password \"HashType\", secret_count int)", "CREATE TABLE u (id int PRIMARY KEY, password \"HashType\", secret_count int)" },
         { "SELECT * FROM t WHERE secret_count = 5", "SELECT * FROM t WHERE secret_count = 5" },
@@ -195,6 +202,15 @@ public class SecretRedactionTests
         Assert.DoesNotContain("Hunter2!", text, StringComparison.Ordinal);
         Assert.Equal(masked.Replace("$$***$$", "***"), text.Replace("$$***$$", "***"));
     }
+
+    /// <summary>A password without quotes is several tokens to the server; its error names the one it stopped at.</summary>
+    [Theory]
+    [InlineData("ALTER ROLE r WITH PASSWORD = Summer2026-prod", "line 1:29 mismatched input 'Summer2026' (ALTER ROLE r WITH PASSWORD = [Summer2026]-prod)", "line 1:29 mismatched input '***' (ALTER ROLE r WITH PASSWORD = [***]-***)")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = -12345678", "mismatched input '-12345678' (... = [-12345678])", "mismatched input '***' (... = [***])")]
+    [InlineData("CREATE ROLE r WITH OPTIONS = {'password': Hunter2-x9y8}", "(...{'password': Hunter2[-]x9y8})", "(...{'password': ***[-]***})")]
+    [InlineData("SELECT * FROM t\nLOGIN app Hunter2-x9y8 SELECT", "mismatched input 'LOGIN' expecting SELECT (SELECT * FROM t [LOGIN] app Hunter2-x9y8...)", "mismatched input 'LOGIN' expecting SELECT (SELECT * FROM t [LOGIN] app ***-***...)")]
+    public void An_error_that_quotes_a_part_of_an_unquoted_password_is_masked(string cql, string error, string masked) =>
+        Assert.Equal(masked, new CassandraLanguageService().RedactSecrets(cql).Mask(error));
 
     /// <summary>The reading of '$' literals is shared: PostgreSQL's tags have the same body.</summary>
     [Theory]

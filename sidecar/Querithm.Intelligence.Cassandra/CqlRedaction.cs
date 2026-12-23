@@ -6,7 +6,8 @@ namespace Querithm.Intelligence.Cassandra;
 /// <summary>
 /// L4 for CQL (plan §8): what a script's secrets look like. The shared rules cover <c>PASSWORD = 'x'</c>,
 /// <c>HASHED PASSWORD = 'x'</c> and <c>CREATE USER u WITH PASSWORD 'x'</c>; here come the map form
-/// (<c>OPTIONS = {'password': 'x'}</c>, where a number or a uuid is a value too), a role's password typed without single
+/// (<c>OPTIONS = {'password': 'x'}</c>, where a number or a uuid is a value too) and its element
+/// (<c>SET settings['password'] = 'x'</c>), a role's password typed without single
 /// quotes (the server refuses it, and the text is still kept in the history), and cqlsh's <c>LOGIN user 'x'</c>. LOGIN at
 /// the start of a statement is refused before anything is sent or kept; behind a statement that has no ';' it goes along
 /// with it, into the history too.
@@ -18,18 +19,27 @@ internal static class CqlRedaction
     /// <summary>What <see cref="RedactToken.Name"/> of a string holds when it is a LOGIN command's password.</summary>
     const string LoginPassword = "LOGIN";
 
-    public static Redaction Apply(string text) =>
-        SecretRedaction.MayContainSecrets(text, Rules) ? SecretRedaction.Apply(text, Tokens(CqlTokenizer.Tokenize(text)), Rules) : new Redaction(text, []);
+    public static Redaction Apply(string text)
+    {
+        if (!SecretRedaction.MayContainSecrets(text, Rules)) return new Redaction(text, []);
+        var typed = new List<string>();
+        var redaction = SecretRedaction.Apply(text, Tokens(CqlTokenizer.Tokenize(text), typed), Rules);
+        return typed.Count == 0 ? redaction
+            : redaction with { Secrets = redaction.Secrets.Concat(typed.Where(s => s.Length >= 3)).Distinct().OrderByDescending(s => s.Length).ToArray() };
+    }
+
+    /// <summary>The words that can stand between a table, column or role called login and a string.</summary>
+    static readonly HashSet<string> AfterName = new(["LIKE", "CONTAINS", "BETWEEN", "AS", "JSON", "USING", "TO", "FROM", "OF"], StringComparer.OrdinalIgnoreCase);
 
     static int ExtraSecret(IReadOnlyList<RedactToken> t, int i)
     {
         if (t[i].Kind != RedactTokenKind.String) return -1;
         if (t[i].Name == LoginPassword) return i;
         if (i < 2) return -1;
-        if (t[i - 1].IsP(":") && IsSecretKey(t[i - 2])) return i;
+        if (IsMapValue(t, i)) return i;
         // LOGIN user 'x' in the middle of a line: no command to cqlsh, and still a password. Not a column's login LIKE 'x%'.
         return t[i - 2].Is("LOGIN") && (t[i - 1].Named || t[i - 1].Kind == RedactTokenKind.String)
-            && !(t[i - 1].Is("LIKE") || t[i - 1].Is("CONTAINS") || t[i - 1].Is("BETWEEN") || t[i - 1].Is("AS")) ? i : -1;
+            && !(t[i - 1].Kind == RedactTokenKind.Word && AfterName.Contains(t[i - 1].Name)) ? i : -1;
     }
 
     /// <summary>
@@ -51,7 +61,8 @@ internal static class CqlRedaction
     static readonly string[] SecretEndings = ["TOKEN", "CREDENTIAL", "CREDENTIALS", "APIKEY", "ACCESSKEY", "PRIVATEKEY"];
 
     /// <summary>The significant tokens as the redactor reads them.</summary>
-    static List<RedactToken> Tokens(List<PgToken> tokens)
+    /// <param name="typed">Takes what a server error may quote of a secret that is no string (<see cref="Secret"/>).</param>
+    static List<RedactToken> Tokens(List<PgToken> tokens, List<string> typed)
     {
         var list = new List<RedactToken>(tokens.Count);
         var statement = 0; // the place of the statement's first token in the list
@@ -61,16 +72,16 @@ internal static class CqlRedaction
         {
             var t = tokens[i];
             if (t.IsTrivia) continue;
-            if ((IsMapValue(list) ? MapValueEnd(tokens, i) : role && IsRolePassword(list) ? RolePasswordEnd(tokens, i) : -1) is var end and > 0)
+            if ((IsMapValue(list, list.Count) ? MapValueEnd(tokens, i) : role && IsRolePassword(list) ? RolePasswordEnd(tokens, i) : -1) is var end and > 0)
             {
-                Secret(tokens, i, end, "", list);
+                Secret(tokens, i, end, "", list, typed);
                 i = end - 1;
                 continue;
             }
             var command = t.Is("LOGIN") && (list.Count == statement || (depth == 0 && StartsLine(tokens, i) && IsCommand(list, statement, tokens, i)));
             role |= (t.Is("ROLE") || t.Is("USER")) && list.Count > 0 && (list[^1].Is("CREATE") || list[^1].Is("ALTER"));
             list.Add(Token(t));
-            if (command) i = Login(tokens, i, list);
+            if (command) i = Login(tokens, i, list, typed);
             if (t.Kind != PgTokenKind.Punct) continue;
             if (t.Text is "(" or "[" or "{") depth++;
             else if (t.Text is ")" or "]" or "}") depth = Math.Max(0, depth - 1);
@@ -93,16 +104,27 @@ internal static class CqlRedaction
         return new RedactToken(kind, t.Offset, t.Length, t.Text, kind switch { RedactTokenKind.Word => t.Text, RedactTokenKind.QuotedName => CqlTokenizer.NameOf(t), _ => "" });
     }
 
-    /// <summary>Adds the tokens from <paramref name="from"/> up to <paramref name="to"/> as one string, which is all the redactor masks.</summary>
-    static void Secret(List<PgToken> tokens, int from, int to, string name, List<RedactToken> list)
+    /// <summary>
+    /// Adds the tokens from <paramref name="from"/> up to <paramref name="to"/> as one string, which is all the redactor
+    /// masks. To the server they are several tokens (Summer2026-prod is three), and its error puts brackets around the one it
+    /// stopped at: each goes to <paramref name="typed"/>, except CQL's reserved words, which say nothing about the password.
+    /// </summary>
+    static void Secret(List<PgToken> tokens, int from, int to, string name, List<RedactToken> list, List<string> typed)
     {
-        var text = string.Concat(tokens.GetRange(from, to - from).Select(t => t.Text));
+        var run = tokens.GetRange(from, to - from);
+        var text = string.Concat(run.Select(t => t.Text));
         list.Add(new RedactToken(RedactTokenKind.String, tokens[from].Offset, text.Length, text, name));
+        typed.Add(text);
+        foreach (var t in run)
+            if (!t.IsTrivia && !(t.Kind == PgTokenKind.Word && CqlKeywords.IsReserved(t.Text))) typed.Add(t.Text.Trim('\'', '"', '$'));
     }
 
     // ---- values that are no string: {'password': 123}, PASSWORD = "x" ----
 
-    static bool IsMapValue(List<RedactToken> before) => before.Count > 1 && before[^1].IsP(":") && IsSecretKey(before[^2]);
+    /// <summary>What stands at <paramref name="i"/> is the value of a secret key: {'password': _} or m['password'] = _.</summary>
+    static bool IsMapValue(IReadOnlyList<RedactToken> t, int i) =>
+        (i > 1 && t[i - 1].IsP(":") && IsSecretKey(t[i - 2]))
+        || (i > 3 && t[i - 1].IsP("=") && t[i - 2].IsP("]") && t[i - 4].IsP("[") && IsSecretKey(t[i - 3]));
 
     /// <summary>The end of a number, a uuid, a quoted name or a bare word that is a whole map value; -1 for anything else (a string, a marker, a call, true and false).</summary>
     static int MapValueEnd(List<PgToken> tokens, int i)
@@ -183,7 +205,7 @@ internal static class CqlRedaction
     /// as one secret, comment marks and all (<c>LOGIN app ab--cd</c>: cqlsh wants quotes, but what was typed is a password with
     /// or without them). Returns the last token taken.
     /// </summary>
-    static int Login(List<PgToken> tokens, int i, List<RedactToken> list)
+    static int Login(List<PgToken> tokens, int i, List<RedactToken> list, List<string> typed)
     {
         bool More(int k) => k < tokens.Count && !(tokens[k].Kind == PgTokenKind.Whitespace && EndsLine(tokens[k])) && tokens[k] is not { Kind: PgTokenKind.Punct, Text: ";" };
         var at = i + 1;
@@ -197,7 +219,7 @@ internal static class CqlRedaction
         while (tokens[end - 1].Kind == PgTokenKind.Whitespace) end--;
         // LOGIN app 'x' -- a comment: the string is the password, the comment stays.
         if (tokens[at].Kind is PgTokenKind.String or PgTokenKind.DollarString && tokens.GetRange(at + 1, end - at - 1).TrueForAll(t => t.IsTrivia)) end = at + 1;
-        Secret(tokens, at, end, LoginPassword, list);
+        Secret(tokens, at, end, LoginPassword, list, typed);
         return end - 1;
     }
 }
