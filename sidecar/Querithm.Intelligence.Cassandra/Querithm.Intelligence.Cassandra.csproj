@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\Querithm.Contract\Querithm.Contract.csproj" />
+    <!-- The bundled list of CQL's native functions (Data/cassandra.json). -->
+    <ProjectReference Include="..\Querithm.Intelligence.Catalog\Querithm.Intelligence.Catalog.csproj" />
+    <!-- PgToken, the token type every engine shares, and the tier-2 cancellation helper. The PostgreSQL scope model is not used: CQL has one table per statement. -->
+    <ProjectReference Include="..\Querithm.Intelligence.PgSql\Querithm.Intelligence.PgSql.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Querithm.Tests" />
+  </ItemGroup>
+</Project>
