@@ -179,6 +179,40 @@ public sealed class DuckDbLanguageService : IDialectService
         else if (first.Is("COMMIT") || first.Is("END") || first.Is("ABORT") || first.Is("ROLLBACK")) ends = true;
     }
 
+    static readonly HashSet<string> Writes = Set("INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "CREATE", "ALTER", "DROP", "COMMENT");
+    static readonly HashSet<string> Reads = Set("SELECT", "FROM", "VALUES", "WITH", "TABLE", "DESCRIBE", "DESC", "SHOW", "SUMMARIZE", "EXPLAIN", "PRAGMA", "SET", "RESET", "USE",
+        "CHECKPOINT", "FORCE", "VACUUM", "ANALYZE", "PREPARE", "DEALLOCATE", "PIVOT", "UNPIVOT");
+
+    public void ReadEffect(string batchText, BatchEffect effect)
+    {
+        foreach (var st in DuckDbTokenizer.Split(DuckDbTokenizer.Tokenize(batchText)))
+        {
+            var code = st.Where(t => !t.IsTrivia).ToList();
+            if (code.Count == 0 || code[0].Text == ";") continue;
+            // What EXPLAIN ANALYZE runs, a few levels deep.
+            var plansOnly = false;
+            for (var level = 0; code[0].Is("EXPLAIN") && !plansOnly && level < MaxNesting; level++)
+            {
+                if (ExplainTarget(code) is { Count: > 0 } target) code = target;
+                else plansOnly = true;
+            }
+            var from = 0;
+            while (from < code.Count - 1 && code[from].Text == "(") from++;
+            if (from > 0) code = code.GetRange(from, code.Count - from);
+            var first = code[0];
+            if (first.Is("BEGIN") || (first.Is("START") && code.Count > 1 && code[1].Is("TRANSACTION"))) effect.Begin();
+            else if (first.Is("COMMIT") || first.Is("END")) effect.Commit();
+            else if (first.Is("ROLLBACK") || first.Is("ABORT")) effect.Rollback();
+            else
+            {
+                var verb = code[VerbIndex(code)].Text;
+                var made = first.Is("CREATE") ? code.Count > 3 && code[1].Is("OR") && code[2].Is("REPLACE") ? 3 : 1 : 0;
+                var temporary = made > 0 && made < code.Count && (code[made].Is("TEMP") || code[made].Is("TEMPORARY"));
+                effect.Statement(plansOnly || temporary || Reads.Contains(verb) ? WriteEffect.None : Writes.Contains(verb) ? WriteEffect.Write : WriteEffect.Possible);
+            }
+        }
+    }
+
     /// <summary>The statement's verb: the first statement keyword after an optional WITH … clause (WITH t AS (…) DELETE …).</summary>
     static int VerbIndex(List<PgToken> code)
     {

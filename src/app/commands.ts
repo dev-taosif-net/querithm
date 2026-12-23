@@ -31,6 +31,7 @@ import { stepUiScale } from "./uiScale";
 import { GOTO_COLUMN, GOTO_COLUMN_KEYS, openGoToColumn } from "../results/goToColumn";
 import { applyReadability, openFontSettings, stepFontSize } from "../settings/fontSettings";
 import { openRowLimitMenu, ROW_LIMIT_NOT_SHOWING } from "./rowLimit";
+import { toggleActualPlan } from "./runRefusal";
 
 export interface Command {
   id: string;
@@ -63,7 +64,7 @@ export const commands: Command[] = [
   { id: "query.estimatedPlan", title: "Show estimated plan", keys: ["Ctrl+L"], category: "Query", run: withTab((id) => showPlan(id, "estimated")) },
   {
     id: "query.toggleActualPlan", title: "Toggle include actual plan", keys: ["Ctrl+M"], category: "Query",
-    run: withTab((id) => useTabs.getState().update(id, { actualPlan: !useTabs.getState().tabs[id].actualPlan })),
+    run: withTab(toggleActualPlan),
   },
   { id: "query.actualPlan", title: "Run with actual plan", category: "Query", run: withTab((id) => showPlan(id, "actual")) },
   // The row limit is set only from the top bar's button (two-row top bar plan S1); this opens its menu.

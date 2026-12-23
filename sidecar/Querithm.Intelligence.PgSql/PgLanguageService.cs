@@ -22,6 +22,8 @@ public sealed class PgLanguageService : IDialectService
 
     public void Forget(string docId) => Completion.DocumentCaches.Forget(docId);
 
+    public void ReadEffect(string batchText, BatchEffect effect) => PgBatchEffect.Read(batchText, _cockroach, effect);
+
     // No IsPlainQuery: a PostgreSQL statement the row limit cuts short is never stopped (the interface's default, false).
     // Four review rounds (2026-11-30) each found hidden code a text cannot see — row-level security policies, inheritance
     // and foreign partitions, domain CHECKs, user aggregates and casts, temporary views — and a stop rolls back what it wrote.
@@ -259,7 +261,7 @@ public sealed class PgLanguageService : IDialectService
     /// scanner follows standard_conforming_strings too) — before, always the standard way, so the non-standard reading
     /// never saw a DROP hidden in a body (Gemini review 2026-11-25).
     /// </param>
-    sealed class Scan(bool standardStrings)
+    internal sealed class Scan(bool standardStrings)
     {
         public readonly List<DestructiveFinding> Findings = [];
         public bool HasDdl, Begins, Ends;
@@ -428,7 +430,7 @@ public sealed class PgLanguageService : IDialectService
         /// The statement EXPLAIN executes, or null when it only plans it. <c>EXPLAIN ANALYZE [VERBOSE] stmt</c> and
         /// <c>EXPLAIN (ANALYZE [true|on|1], ...) stmt</c> execute; <c>EXPLAIN (ANALYZE false) stmt</c> does not.
         /// </summary>
-        static List<PgToken>? ExplainTarget(List<PgToken> words)
+        internal static List<PgToken>? ExplainTarget(List<PgToken> words)
         {
             var analyze = false;
             var i = 1;

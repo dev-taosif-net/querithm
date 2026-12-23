@@ -38,13 +38,15 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     {
         "pg" => new PgLanguageService(), "mysql" => new MySqlLanguageService(), "oracle" => new OracleLanguageService(),
         "sqlite" => new SqliteLanguageService(), "clickhouse" => new ClickHouseLanguageService(), "cockroach" => new CockroachDbLanguageService(),
-        _ => new DuckDbLanguageService(),
+        "duckdb" => new DuckDbLanguageService(),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
         "pg" => Dialect.Pg, "mysql" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, "clickhouse" => Dialect.ClickHouse,
-        "cockroach" => Dialect.CockroachDb, _ => Dialect.DuckDb,
+        "cockroach" => Dialect.CockroachDb, "duckdb" => Dialect.DuckDb,
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     [Theory]

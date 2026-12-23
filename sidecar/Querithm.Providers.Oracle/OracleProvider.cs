@@ -460,6 +460,15 @@ public sealed class OracleProvider : IDbProvider
         };
     }
 
+    /// <summary>ODP.NET gives no SQLSTATE: the ORA code says whether the server answered (codes from 50000 are the driver's own, the TNS ranges the network's).</summary>
+    public bool OutcomeKnown(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is OracleException o && OracleErrors.Code(o) is var code)
+                return code is 28 or 1012 or 2396 || (code is > 0 and < 50_000 and not (>= 12150 and <= 12285) and not (>= 12500 and <= 12699) && !OracleErrors.IsConnectionLost(code));
+        return false;
+    }
+
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) =>
         ex is OracleException o ? OracleErrors.Translate(o, commandText) : [new ProviderMessage(Severity.Error, ex.Message)];
 

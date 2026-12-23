@@ -27,13 +27,14 @@ public class LargeSchemaTests(ITestOutputHelper output)
     {
         "tsql" => new TSqlLanguageService(), "pg" => new PgLanguageService(), "cockroach" => new CockroachDbLanguageService(), "mysql" => new MySqlLanguageService(),
         "tidb" => new TiDbLanguageService(), "oracle" => new OracleLanguageService(), "sqlite" => new SqliteLanguageService(), "duckdb" => new DuckDbLanguageService(),
-        _ => new ClickHouseLanguageService(),
+        "clickhouse" => new ClickHouseLanguageService(), _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
         "tsql" => Dialect.Tsql, "pg" => Dialect.Pg, "cockroach" => Dialect.CockroachDb, "mysql" or "tidb" => Dialect.MySql, "oracle" => Dialect.Oracle,
-        "sqlite" => Dialect.Sqlite, "duckdb" => Dialect.DuckDb, _ => Dialect.ClickHouse,
+        "sqlite" => Dialect.Sqlite, "duckdb" => Dialect.DuckDb, "clickhouse" => Dialect.ClickHouse,
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     internal static string DefaultSchema(string engine) => engine switch
