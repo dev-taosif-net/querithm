@@ -597,6 +597,11 @@ costs nothing because nothing is reconnected.
    the pool per execution and returns it. Oracle (Phase D4): the driver's own pool is off (`Pooling=false`, Core pools)
    and the pool key stays the profile — a connection reaches the profile's one service, and a schema chosen with
    `ALTER SESSION SET CURRENT_SCHEMA` is not a database (see the table below).
+   A tab with no database picked, on a profile without a default one, runs where the server puts a new connection, never where
+   another tab went (2026-12-23): it only gets a connection that was opened with none and is still there (`Pool.BorrowForTabAsync`).
+   Without such an idle connection a new one is opened; in a full pool the one unused longest is closed and replaced. Where the
+   server does not report a `USE` (TiDB, `DatabaseNotReported`) nobody can tell, so such a tab signs in for every run. Tests:
+   `PooledDatabaseTests`, `PooledDatabaseIntegrationTests`.
 3. `tx.begin` pins a physical connection to the session until commit/rollback. Pinned
    connections are never shared. (An active Trace also pins, so the SPID filter stays valid.)
 4. Two sessions on the same profile run queries concurrently on different physical connections.
@@ -823,6 +828,26 @@ back again or close the tab; one whose connection drops says the server rolled b
 COMMIT, the webview says the outcome is unknown rather than showing the transport error. Executing `COMMIT`/`ROLLBACK` text also updates txState by inspecting connection state after the
 batch (SQL Server: `@@TRANCOUNT` on the pinned connection after each batch; PostgreSQL:
 `NpgsqlConnection` transaction status; Oracle: `DBMS_TRANSACTION.LOCAL_TRANSACTION_ID` on the pinned connection).
+
+**A write cut short (2026-12-23).** When a batch the user ran gets no answer (its connection was lost or closed by the cancel
+escalation, `IDbProvider.OutcomeUnknown` says so, or the rows it returned could not be sent to the window), the run adds a warning
+after the error. For a write: "The write may or may not have been applied. Check before running it again." For text that does
+not show whether it writes (EXEC, CALL, DO, a block): "If this statement writes, its changes may or may not have been applied.
+Check before running it again." A read says nothing. The dialect reports each statement on its tokens or AST
+(`IDialectService.ReadEffect` into `BatchEffect`), with the transaction it is in: a write in an open transaction went with its
+connection, so it is told as rolled back, unless a COMMIT, or a statement that commits by itself (DDL on MySQL, TiDB, Oracle
+and CockroachDB; BEGIN, FLUSH and table maintenance on MySQL), may have run. Those say that the commit is unknown, never
+"rolled back by the server". After a branch that may not have run (T-SQL IF, WHILE, CATCH), a rollback by a name that may be the
+transaction's own, an earlier GO batch that failed while the run went on, or a procedure on SQL Server and MySQL (it may begin or
+end the caller's transaction), both answers count: a write is told as unknown. "Rolled back by the server" is said only when the
+batch was in a transaction that held work; after a COMMIT that had its answer it would send the user to run committed work again.
+`IDbProvider.OutcomeKnown` keeps the warning away when the server did answer before the
+connection went (a killed session) or the statement never left. ClickHouse has no transactions: an INSERT … SELECT that fails
+part-way keeps the rows it wrote (measured on 26.8: 17,791,248 of 20,000,000 after an error at row 19,000,000), so its
+errors warn when the response's `X-ClickHouse-Summary` counts written rows, or for the codes after which a write may go on (159, 209, 210, 236, 319,
+341, 394, 999). Not seen from the text: a function called by a SELECT that writes; autocommit turned off by an earlier run or by the
+server's default while no transaction is open; `autocommit_before_ddl` turned off on CockroachDB. Tests: `OutcomeUnknownTests`, `ProviderOutcomeTests`, `OutcomeUnknownIntegrationTests`
+(connections cut on real servers, and which statements commit there).
 
 **Oracle (Phase D4).** `tx.begin` turns the driver's autocommit off and has the server allocate the transaction
 (`DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE)`, §16 "Oracle transactions"); a PL/SQL `BEGIN … END;` block is never taken
@@ -1999,6 +2024,9 @@ pointer change.
 | Center group | Tool tabs | ER diagram, schema compare, data compare, activity monitor (`src/store/toolTabs.ts`): the same two lines with a kind icon (compare tabs read source → target, each in its environment color), the close slot and the tab menu; they open where query tabs open, count in the strip order, "≡", Ctrl+P, Ctrl+Tab, Alt+N and Ctrl+PageUp/PageDown; not persisted; while one is active no query tab is active |
 | Bottom panel of the active tab, 35 % (12–85 %), collapsible, maximizable, docked under or right of the editor | Results / Messages / Plan ┃ Runtime / Usages | One panel per query tab; it follows the tab (see Bottom panel below) |
 | Status bar, 24 px | Always | server · database · server address · TX state · execution timer · row count · Selection bar on / off (an icon button, below) · sidecar health (otherwise plain text; the 4 px top edge in the environment color). The address is the profile's host or IP as typed, never resolved, with the port only when it is not the engine's default and "· SSH" when tunnelled; Prod and Staging show it at ≥ 1280 px, others at ≥ 1440 px; narrower, it is in the connection's tooltip. File and in-memory databases have none. The tab tooltip carries the same "Server …" line (compare tabs: source → target) (`src/connections/serverAddress.ts`) |
+
+Tx and Plan are greyed with the server's own reason where its capabilities (`session.capabilities`) have none; the palette,
+the shortcuts and Run's menu refuse with the same words (`src/app/runRefusal.ts`). Commit and Roll back never are.
 
 **The two-row layout and the keyboard.** The bars are WAI-ARIA toolbars, each one Tab stop that comes back to the
 control used last, with ←/→ (wrapping) and Home/End inside; a ▾ opens its menu on ↓. With the two-row layout row 1 is
@@ -3507,6 +3535,7 @@ answering the user's own @@ROWCOUNT, and result sets counted past a conditional 
 | TiDB, ClickHouse and CockroachDB out of the hidden-engine flag (2026-12-14, owner decision) | Phase D merge model: the three engines hidden (not in the picker, no connection-string detection, not in the README or the webview's engine lists) until the owner decides | `EngineSetup.BehindFlag` is empty again and `EngineTraits.hidden` is false for all three: they are in the picker, read pasted strings and are active engines (CLAUDE.md). The mechanism stays for the next engine; `EngineRegistryTests`, `ClickHouseSecurityTests`, `CockroachDbSecurityTests` and `CockroachDbTests` keep it covered with these engines named behind it. With the exposure (owner decision the same day): a **MySQL / MariaDB profile refuses a TiDB server that a TiDB profile opens** (8.5 and later; `MySqlProvider.RefuseServer`, from the handshake's version, no round trip; an older TiDB still opens as MySQL, since refusing it there too would leave it reachable by no profile) and a **PostgreSQL profile refuses a CockroachDB server** (`PostgresProvider.OpenAsync`: CockroachDB sends a `crdb_version` run-time parameter at sign-in, PostgreSQL never does; measured on v26.2.13; no round trip), each naming the connection type to use; before, both connected and half failed (no `FORMAT=JSON` plans, catalog reads on `xmin`). A pasted `postgres://` / `postgresql://` URI now ranks by its explicit port as a `Port` keyword does (`ConnectionStringKeywords.Tokenize`), so CockroachDB's console URIs on 26257 become CockroachDB profiles. Every UI smoke run is a default build (the bridge clears `QUERITHM_DEV_ENGINES`); the default run checks the picker offers all three and the `--oracle` run ClickHouse | The release gates: CI release-smoke on every RID for v0.1.9 (run 48491865417: the trimmed self-test's `tidb ok`, `clickhouse ok` and `cockroachdb ok` on win-x64, linux-x64, osx-x64 and osx-arm64), installer sizes in the release run 48501336051 within metric 17 (largest under the 120 MB budget: the 68.2 MiB .deb / .rpm; AppImage 142.5 MiB of its 150 MB), and each engine's gate rows (D5 "ClickHouse capabilities", "CockroachDB …" rows, "TiDB release gate") |
 | TiDB and CockroachDB through SSH on macOS (2026-12-15, owner decision) | D6 / D7: SSH tunnels on every platform | Refused on save, test and open with the reason, as ClickHouse is (`SshRefusal`): macOS cannot name a loopback connection's process, so the forward admits only the connections made while connecting. Cancel opens another connection later (TiDB's `KILL QUERY`, Npgsql's cancel request); refused there, the driver's fallback closes the tab's connection and its open transaction is lost. Windows and Linux are unchanged | Ticketing the side connections would let another local process use the forward in that window; a refusal says what to expect before a transaction is at stake |
 | Decisions on open questions (2026-12-15, taken by the lead at the owner's request) | OPEN-ITEMS asked for a decision on each | A COMMIT or ROLLBACK that never answers gets no "Stop waiting": it keeps its bound (`SessionManager.TxEndLimit`) and the tab's forced close. TiDB before 8.5 stays refused. `font-medium` text stays regular on Windows. The last tab has no separator on its right. The start screen's last step has no glow or settle | A commit cut short has an unknown outcome, which a button would invite; no fixture runs an older TiDB; the static Segoe UI has no 500 weight and 600 is heavier than meant; as in other editors; those effects started after the screen was gone |
+| A write cut short (2026-12-23) | §7: a lost connection is reported with the driver's error; only import, grid Apply and the Commit button say that an outcome is unknown | A typed write says so too, by engine tokens or AST; four more sentences for code whose text does not show a write, commits and open transactions (§7) | Found while planning Cassandra: an INSERT cut short read like one that did nothing, and running it again could write twice |
 
 ### TiDB release gate (Phase D7, exposed 2026-12-14)
 

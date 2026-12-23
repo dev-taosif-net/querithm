@@ -178,7 +178,8 @@ Members not listed here keep their default, where they have one. These have none
 | `AddParameter` | Keeps the text. It is synchronous, so the command prepares and converts to each marker's type inside `ExecuteReaderAsync` |
 | `SubscribeMessages` | Server warnings, and the notices of §5.3. Drop the warning that `USE` with prepared statements is an anti-pattern: Querithm prepares, not the user |
 | `Cancel` / `IsCancelError` | §5.3 |
-| `OutcomeUnknown` | True for a write timeout, a write failure, and a connection lost after a write was sent |
+| `OutcomeUnknown` | True for a write timeout and a write failure. A lost connection is Core's to see (ARCHITECTURE §7) |
+| `OutcomeKnown` | Needs an own answer, since our errors carry no SQLSTATE: true for an ERROR frame other than write timeout and write failure, and for a request that was never sent |
 | `ListDatabasesAsync` | `system_schema.keyspaces` and `system_virtual_schema.keyspaces`, system ones marked |
 
 ### 5.3 Running a statement
@@ -263,6 +264,7 @@ An Arrow column has one type, sent before its rows, so a single cell cannot turn
 | `INSERT`, `UPDATE` with `WHERE` | A write: first-run confirm on Production only |
 | Unknown first word | Not parsed, so Production asks |
 
+- **`ReadEffect`** (`IDialectService`, no default since slice P): INSERT, UPDATE, DELETE, a batch, TRUNCATE and DDL are `Write`; SELECT, USE, DESCRIBE and LIST are `None`; an unknown verb is `Possible`. Cassandra joins `OutcomeUnknownTests.Of` in S4. Core's texts for a cut write do not say that a cancelled write can land later: S4 lets the provider add §5.3's text.
 - **cqlsh commands are not CQL.**
 
 | Command | Answer |
@@ -301,6 +303,7 @@ existing capability `Capabilities.EstimatedPlan`, not by a trait.
 
 - **Connection dialog.** "Host" takes one node; a list is refused with "Querithm connects to one node. Enter one address." Hint: "Querithm uses only this node. If it goes down, choose another." "Database" becomes "Keyspace", optional. No datacenter field: with one node there is nothing to choose.
 - **Explorer.** Key columns read `uuid · partition key 1`, `timestamp · clustering ↓`, `text · static`: words, not colour alone. "Select top" writes `SELECT * FROM ks.t LIMIT 100;`. "Count rows" is refused: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it." The INSERT template says "INSERT replaces an existing row with the same primary key". Counter tables get only an UPDATE template.
+- **Plan wording.** `runRefusal.ts` `estimatedPlanOnly` says "… shows the estimated plan only" until the capabilities are known: wrong for an engine without any plan (S4).
 - **Toolbar.** Tx and Plan are greyed with the sidecar's reason. Today `TxSlot` never reads `caps.transactions`, so ClickHouse shows a Tx button that fails; slice P fixes both. S7 adds a consistency chip beside the row limit and a Tracing toggle in Messages (off by default: it costs work on the cluster).
 - **Results.** Collections, UDTs and vectors open in the cell viewer as CQL literals. "Fetch all rows" says "Runs the query again and reads every page." "Copy as IN" quotes every value that is not a number, which is wrong CQL for uuid, duration and blob: write those bare, and refuse collections.
 - **ER diagram.** Shows the tables, and says "Cassandra has no foreign keys, so no links are drawn."
@@ -557,14 +560,14 @@ Updated after every merge into `dev`. A new session continues from here alone.
 
 | Slice | State | Branch | Evidence |
 |---|---|---|---|
-| P | In progress since 2026-12-23 | `cassandra/p` | – |
+| P | **Merged 2026-12-23** (`676c154`) | `cassandra/p` | On `dev` after the merge: 2,240 sidecar tests of the touched suites passed, 142 skipped (they need servers), 0 failed; Vitest `Bars`, `actions`, `commands` 525 passed; `tsc` clean. On the branch: `OutcomeUnknownIntegrationTests` 14 of 14 on seven real servers, pool cases on MySQL, MariaDB, TiDB, ClickHouse. SQL Server: CI only (OPEN-ITEMS). Full `pnpm test` runs at the end of the wave |
 | S0 | **Done 2026-12-23** | `cassandra/s0-spike` (never merged, never pushed) | §10: 84 types and 227 values against `cqlsh` on 5.0, 196 on 4.1, none wrong; 1M rows page; Cancel returns in 0.3–5 ms |
 | S1 | In progress since 2026-12-23 | `cassandra/s1-fixture` | – |
 | S2 | In progress since 2026-12-23 | `cassandra/s2-cql` | – |
 | S3 | In progress since 2026-12-23 | `cassandra/s3-protocol` | – |
 | S4–S11 | Not started | – | – |
 
-**Next:** merge P; S1, S2 and S3 run together; then S4 alone.
+**Next:** S1, S2 and S3 run together; merge them, full gate on `dev`, then S4 alone. S2 must add `ReadEffect` (merge `dev` into its branch).
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
