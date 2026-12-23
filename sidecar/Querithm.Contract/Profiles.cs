@@ -27,7 +27,7 @@ public sealed record Profile
     public int? TimeoutS { get; init; }
     /// <summary>Command timeout, seconds; 0 = none.</summary>
     public int? CommandTimeoutS { get; init; }
-    /// <summary>Engine-specific extras: applicationIntent, multiSubnetFailover, entraTenantId, entraClientId, appName.</summary>
+    /// <summary>Engine-specific extras: applicationIntent, multiSubnetFailover, entraTenantId, entraClientId, appName, cassandraConsistency.</summary>
     public Dictionary<string, string>? Options { get; init; }
     /// <summary>Connect through an SSH bastion; null = direct. Host/Port above are as the bastion sees the server.</summary>
     public SshSettings? Ssh { get; init; }

@@ -3,20 +3,20 @@ namespace Querithm.Contract;
 /// <summary>Contract version; system.ping returns it and the webview refuses to run on a mismatch (§5).</summary>
 public static class ContractInfo
 {
-    public const string Version = "1.35.0";
+    public const string Version = "1.36.0";
 }
 
 /// <summary>
 /// Members are appended as providers land (Phase D); existing spellings never change ("mssql", "pg"). TiDb (Phase D7) speaks
 /// MySQL's language and so has no dialect of its own (§16, 2026-12-08).
 /// </summary>
-public enum Engine { Mssql, Pg, Sqlite, MySql, DuckDb, Oracle, TiDb, ClickHouse, CockroachDb }
+public enum Engine { Mssql, Pg, Sqlite, MySql, DuckDb, Oracle, TiDb, ClickHouse, CockroachDb, Cassandra }
 
 /// <summary>
 /// Every engine has a dialect of its own (Phase D0a): language calls route by dialect to exactly one provider. One exception
 /// (§16, 2026-12-08): TiDB reads MySQL's dialect, and a dialect-only call goes to the MySQL provider (the lowest engine).
 /// </summary>
-public enum Dialect { Tsql, Pg, Sqlite, MySql, DuckDb, Oracle, ClickHouse, CockroachDb }
+public enum Dialect { Tsql, Pg, Sqlite, MySql, DuckDb, Oracle, ClickHouse, CockroachDb, Cql }
 
 public enum EnvironmentKind { Dev, Staging, Prod, Local, Test }
 
@@ -37,7 +37,7 @@ public enum LocationKind { Server, File, Memory }
 /// <summary>How the SSH tunnel signs in to the bastion. Agent is listed so profiles can say so; it is refused with a reason.</summary>
 public enum SshAuthKind { Password, PrivateKey, Agent }
 
-/// <summary>Mssql: Strict | Mandatory | Optional. Pg: Require | VerifyCa | VerifyFull | Prefer | Disable.</summary>
+/// <summary>Mssql: Strict | Mandatory | Optional. Pg: Require | VerifyCa | VerifyFull | Prefer | Disable. Cassandra: as Pg, without Prefer.</summary>
 public enum TlsMode { Default, Strict, Mandatory, Optional, Require, VerifyCa, VerifyFull, Prefer, Disable }
 
 public enum TxState { None, Open, Unknown }
