@@ -121,7 +121,7 @@ public sealed class CassandraFailureTests
     public async Task A_read_and_an_aggregate_get_the_texts_that_fit_them()
     {
         var code = CqlError.Overloaded;
-        await using var server = Answering("SELECT n", (_, peer) => peer.ErrorAsync(code, "said the server"));
+        await using var server = Answering("SELECT n", (_, peer) => peer.ErrorAsync(code, "said the server")); // the sizes for an aggregate's page: no answer of use
         var (c, _) = await OpenAsync(server);
         await using var _c = c;
         async Task<string> Told(Action<CassandraCommand> with)
@@ -134,7 +134,7 @@ public sealed class CassandraFailureTests
         Assert.Equal("said the server " + CassandraErrors.PartlyWritten, await Told(cmd => cmd.Writes = null));
         code = CqlError.ReadTimeout;
         Assert.Equal("said the server", await Told(_ => { }));
-        Assert.Equal("said the server " + CassandraErrors.AggregateTooLong, await Told(cmd => cmd.AggregatePage = 100));
+        Assert.Equal("said the server " + CassandraErrors.AggregateTooLong, await Told(cmd => cmd.AggregateOf = ("ks", "t")));
     }
 
     [Theory, MemberData(nameof(ServerAnswers))]
@@ -344,7 +344,8 @@ public sealed class CassandraFailureTests
         cmd.Cancel();
         cmd.Cancel(); // Core's escalation asks again
         var ex = Assert.IsType<CassandraStoppedException>(await Ends(run));
-        Assert.Equal((true, true, false, false), (CassandraErrors.IsCancel(ex), CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
+        // "Known" to Core: this client has said what may follow, so Core's shorter "may or may not" would come second and say less.
+        Assert.Equal((true, true, false, true), (CassandraErrors.IsCancel(ex), CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
         Assert.Equal([told], messages);
         await hungUp.Task.WaitAsync(Limit);
         await Dropped(c);
@@ -450,9 +451,74 @@ public sealed class CassandraFailureTests
         c.AnswerRead = cmd.Cancel;
         var ex = await Assert.ThrowsAsync<CassandraStoppedException>(() => cmd.ExecuteReaderAsync(Bound()));
         Assert.True(ex.MayHaveRun);
-        Assert.False(CassandraErrors.OutcomeKnown(ex));
+        Assert.True(CassandraErrors.OutcomeKnown(ex)); // the text below is all that is said
         Assert.Equal(ConnectionState.Closed, c.State);
         Assert.Equal([CassandraErrors.StoppedWrite], messages);
+    }
+
+    /// <summary>The caller could not show the answer (its window is gone): that error asks for the statement to be run again, so what it did is said.</summary>
+    [Theory]
+    [InlineData(true, false, new[] { CassandraErrors.AppliedNotShown })]
+    [InlineData(true, true, new string[0])]
+    [InlineData(false, false, new[] { CassandraErrors.NotApplied })]
+    public async Task An_applied_write_whose_answer_was_not_taken_says_so(bool applied, bool taken, string[] told)
+    {
+        await using var server = Answering("INSERT", (_, peer) => peer.RowsAsync([("[applied]", "0004")], [[[applied ? (byte)1 : (byte)0]]]));
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        await using (var r = await Command(c, "INSERT INTO t (k) VALUES (5) IF NOT EXISTS").ExecuteReaderAsync(Bound()))
+        {
+            Assert.True(await r.ReadAsync(Bound()));
+            if (taken) Assert.False(await r.NextResultAsync(Bound()));
+        }
+        Assert.Equal(told, messages);
+    }
+
+    /// <summary>§9: part of a batch may stand when its answer never came.</summary>
+    [Theory]
+    [InlineData(true, "The connection to the server was lost before it answered. Some of the batch may be applied.")]
+    [InlineData(false, "The connection to the server was lost before it answered.")]
+    public async Task A_batch_cut_by_a_lost_connection_may_be_half_done(bool batch, string message)
+    {
+        await using var server = Answering("BEGIN", (_, peer) => { peer.Drop(); return Task.CompletedTask; });
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "BEGIN BATCH INSERT INTO t (k) VALUES (1); INSERT INTO t (k) VALUES (2) APPLY BATCH");
+        (cmd.Writes, cmd.Batch) = (true, batch);
+        var ex = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => ReadAsync(cmd));
+        Assert.Equal((message, true, true, false), (Text(ex), ex.MayHaveRun, CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.Single(server.Statements);
+    }
+
+    /// <summary>Cancel while the sizes for an aggregate's page are read: nothing of the user's had left, so nothing is said to go on.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cancel_or_a_timeout_while_an_aggregates_page_is_chosen_ends_the_statement(bool timeout)
+    {
+        var arrived = new TaskCompletionSource();
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (!q.Text.Contains("size_estimates", StringComparison.Ordinal)) return false;
+                arrived.SetResult();
+                await peer.StallAsync();
+                return true;
+            },
+        };
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "SELECT count(*) FROM ks.t", timeoutS: timeout ? 1 : 0);
+        cmd.AggregateOf = ("ks", "t");
+        var run = ReadAsync(cmd);
+        await arrived.Task.WaitAsync(Limit);
+        if (!timeout) cmd.Cancel();
+        var ex = Assert.IsAssignableFrom<CassandraStoppedException>(await Ends(run));
+        Assert.Equal((timeout, false), (ex is CassandraTimeoutException, ex.MayHaveRun));
+        Assert.Empty(messages);
+        Assert.Empty(server.Statements);
+        await Dropped(c);
     }
 
     /// <summary>The same moment, and the connection is closed by something else than the statement's Cancel: the pool, or a run that would not stop.</summary>

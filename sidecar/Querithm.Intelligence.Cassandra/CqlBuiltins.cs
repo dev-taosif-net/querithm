@@ -19,7 +19,7 @@ public static class CqlBuiltins
     /// <summary>
     /// One object per overload, in the shape of <see cref="SystemCatalog.Routines"/>. A function that still works but has a
     /// newer name says so in <see cref="SnapObject.Comment"/>. <paramref name="serverVersion"/> as the server gives it
-    /// (<c>5.0.9</c>, <c>4.1.12</c>, <c>6.0-alpha2</c>), or null.
+    /// (<c>5.0.9</c>, <c>4.1.12</c>, <c>6.0-alpha2</c>), also after the product's name, or null.
     /// </summary>
     public static IReadOnlyList<SnapObject> For(string? serverVersion) =>
         ByVersion.GetOrAdd(Covered(Line(serverVersion) ?? Newest), static v => new Lazy<IReadOnlyList<SnapObject>>(() => Build(v))).Value;
@@ -51,6 +51,7 @@ public static class CqlBuiltins
     static (int Major, int Minor)? Line(string? version)
     {
         if (version == null) return null;
+        version = version[(version.LastIndexOf(' ') + 1)..]; // a snapshot's version starts with the product: "Apache Cassandra 5.0.9"
         var dot = version.IndexOf('.');
         if (dot <= 0 || !Number(version.AsSpan(0, dot), out var major)) return null;
         var end = dot + 1;

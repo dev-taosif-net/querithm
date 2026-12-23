@@ -47,6 +47,10 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <summary>What answered, and its version; read at open.</summary>
     public CassandraProduct Product { get; private set; } = new(CassandraProduct.Cassandra, "");
 
+    int _noticeTaken;
+    /// <summary><see cref="CassandraProduct.Notice"/>, once for this connection: null for Apache Cassandra and after the first call.</summary>
+    public string? TakeNotice() => Product.Notice is { } notice && Interlocked.Exchange(ref _noticeTaken, 1) == 0 ? notice : null;
+
     /// <summary>The text columns of <c>system.local</c> at open: data_center, cluster_name, release_version, ….</summary>
     public IReadOnlyDictionary<string, string?> Local { get; private set; } = FrozenDictionary<string, string?>.Empty;
 

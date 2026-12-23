@@ -59,12 +59,12 @@ internal static class CqlClassifier
     {
         var errors = new List<CqlLexError>();
         foreach (var part in CqlScript.Split(CqlTokenizer.Tokenize(text, errors)))
-        {
-            var s = CqlStatement.Read(part.Code);
-            var read = errors.Count == 0 && (part.Batch ? part.Closed : IsKnown(s));
-            effect.Statement(!read ? WriteEffect.Possible : part.Batch || Writes.Contains(s.Verb) ? WriteEffect.Write : WriteEffect.None);
-        }
+            effect.Statement(EffectOf(part, CqlStatement.Read(part.Code), errors.Count > 0));
     }
+
+    /// <summary>One request's own effect. <paramref name="unreadable"/>: the text holds something CQL's lexer refuses.</summary>
+    internal static WriteEffect EffectOf(CqlPart part, CqlStatement s, bool unreadable) =>
+        unreadable || !(part.Batch ? part.Closed : IsKnown(s)) ? WriteEffect.Possible : part.Batch || Writes.Contains(s.Verb) ? WriteEffect.Write : WriteEffect.None;
 
     static void Statement(string text, CqlStatement s, List<DestructiveFinding> findings, List<CqlLexError> errors, ref int unknown)
     {

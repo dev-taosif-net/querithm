@@ -299,6 +299,14 @@ public interface IDbProvider
     void PrepareCommand(DbCommand command) { }
 
     /// <summary>
+    /// The same with the run's options and its row limit, for an engine whose client has to know them before the statement is sent
+    /// (Phase D8, Cassandra: rows are asked for page by page, so the client asks for no more than the limit). Core calls only this
+    /// one; by default it is <see cref="PrepareCommand(DbCommand)"/>.
+    /// </summary>
+    /// <param name="maxRows">The rows the run shows of each result, 0 for all of them.</param>
+    void PrepareCommand(DbCommand command, ExecuteOptions options, int maxRows) => PrepareCommand(command);
+
+    /// <summary>
     /// Phase D4: the shape of each column of the reader's current result set where the provider knows better than the
     /// reader's CLR type and <see cref="DbColumn"/> (ODP.NET reports NUMBER(12,3) as Double and no precision); null
     /// entries (or a null list) keep the default mapping. Read once per result set, before any row.
@@ -406,6 +414,13 @@ public sealed record EngineTraits
     /// reuse. One round trip each.
     /// </summary>
     public bool DatabaseNotReported { get; init; }
+    /// <summary>
+    /// Phase D8: a batch is one request, and its reader is there only once the server answered it. From then on what became of the
+    /// statement is known, so a Cancel, rows that could not be shown or a connection lost while they were read never add that a
+    /// write "may or may not have been applied" (Cassandra, whose client tells a conditional write's answer itself). False: a
+    /// batch may still be running after its first result.
+    /// </summary>
+    public bool AnswerSettlesStatement { get; init; }
 }
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>

@@ -150,6 +150,9 @@ internal static class CassandraErrors
     /// </summary>
     public const string PartlyWritten = "If the statement writes several partitions, some of them may be written.";
 
+    /// <summary>Added to every error after which part of a batch may stand; Core says the rest ("may or may not").</summary>
+    public const string PartOfBatch = "Some of the batch may be applied.";
+
     /// <summary>Added when an aggregate ran into the server's read timeout.</summary>
     public const string AggregateTooLong = "The server has one time limit for all the rows an aggregate reads: let it read fewer, for example one partition.";
 
@@ -157,6 +160,8 @@ internal static class CassandraErrors
     public const string NotAppliedShowsRow = NotApplied + " The row shows the current values.";
     /// <summary>A Cancel that came after a lightweight transaction's answer.</summary>
     public const string AppliedAnyway = "The statement had already run when it was cancelled: its condition was met and the write is applied.";
+    /// <summary>The same without a Cancel, when its row could not be shown: the run's own error then asks to run it again.</summary>
+    public const string AppliedNotShown = "The statement ran, although its answer could not be shown: its condition was met and the write is applied.";
 
     /// <summary>A text from the server, cut to a length that can be shown.</summary>
     public static string Shorten(string text, int max = CassandraLimits.MaxMessageChars) => text.Length <= max ? text : text[..max] + "…";
@@ -189,12 +194,13 @@ internal static class CassandraErrors
             || Find<CassandraStoppedException>(ex) is { MayHaveRun: true });
 
     /// <summary>
-    /// The error settles what became of the statement (<c>IDbProvider.OutcomeKnown</c>): any other answer of the server, or a
-    /// statement that never left.
+    /// The error leaves nothing for Core to add (<c>IDbProvider.OutcomeKnown</c>): any other answer of the server, a statement that
+    /// never left, or a Cancel or timeout, after which the connection itself said what a write may still do
+    /// (<see cref="StoppedWrite"/>). Core's "may or may not have been applied" after that text would say less, a second time.
     /// </summary>
     public static bool OutcomeKnown(Exception ex) =>
-        !OutcomeUnknown(ex) && !Unanswered(ex)
-        && (Find<CassandraException>(ex) != null || Find<CassandraTlsException>(ex) != null || Find<CassandraStoppedException>(ex) != null);
+        Find<CassandraStoppedException>(ex) != null
+        || (!OutcomeUnknown(ex) && !Unanswered(ex) && (Find<CassandraException>(ex) != null || Find<CassandraTlsException>(ex) != null));
 
     /// <summary>A stop Querithm asked for: a Cancel, or the command's timer.</summary>
     public static bool IsCancel(Exception ex) => ex is OperationCanceledException;
@@ -251,7 +257,7 @@ internal static class CassandraErrors
         var what = e.Code == CqlError.WriteTimeout ? "The write timed out on the server" : "The write failed on the server";
         var counts = e.Required == null ? $" ({e.Message})."
             : $": {e.Answered} of {Replicas(e.Required)} confirmed it{(e.Failures is { } f ? $" and {f} failed" : "")} (consistency {level}).";
-        return what + counts + (e.WriteType is "BATCH" or "UNLOGGED_BATCH" or "BATCH_LOG" ? " Some of the batch may be applied." : "");
+        return what + counts + (e.WriteType is "BATCH" or "UNLOGGED_BATCH" or "BATCH_LOG" ? " " + PartOfBatch : "");
     }
 
     static string Replicas(int? n) => n == 1 ? "1 replica" : $"{n} replicas";

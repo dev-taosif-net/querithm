@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <ProjectReference Include="..\Querithm.Contract\Querithm.Contract.csproj" />
+    <!-- The provider reads a statement's tokens before it runs (CqlRequest); the protocol client itself reads no CQL. -->
+    <ProjectReference Include="..\Querithm.Intelligence.Cassandra\Querithm.Intelligence.Cassandra.csproj" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Querithm.Tests" />

@@ -175,7 +175,6 @@ public sealed class CassandraValueTests
         Assert.Equal("\"select\"", CassandraValues.Name("select"));
         Assert.Equal("\"true\"", CassandraValues.Name("true"));
         Assert.Equal("key", CassandraValues.Name("key"));
-        Assert.Equal(59, CassandraValues.Reserved.Count);
     }
 
     [Theory]

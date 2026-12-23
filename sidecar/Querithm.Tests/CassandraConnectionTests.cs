@@ -177,21 +177,102 @@ public sealed class CassandraConnectionTests
         Assert.Equal(ConnectionState.Open, c.State);
     }
 
+    /// <summary>Answers the read of <c>system.size_estimates</c> with one row per token range: the mean size of a partition and how many there are.</summary>
+    internal static Func<Request, Peer, Task<bool>> Estimates(Func<Request, Peer, Task<bool>> others, params (long Mean, long Count)[] ranges) => async (q, peer) =>
+    {
+        if (!q.Text.Contains("system.size_estimates", StringComparison.Ordinal)) return await others(q, peer);
+        await peer.RowsAsync([("mean_partition_size", "0002"), ("partitions_count", "0002")], [.. ranges.Select(r => new byte[]?[] { I64(r.Mean), I64(r.Count) })]);
+        return true;
+    };
+
+    static byte[] I64(long v) { var b = new byte[8]; System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(b, v); return b; }
+
     /// <summary>The server reads an aggregate's input in steps of the page size: small ones, or the row limit's, end in its read timeout.</summary>
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(100)]
-    public async Task An_aggregate_keeps_the_page_its_caller_chose_whatever_the_row_limit(int maxRows)
+    public async Task An_aggregate_keeps_its_page_whatever_the_row_limit(int maxRows)
     {
-        await using var server = new FakeCassandraServer { Respond = Numbers(7_000) };
+        await using var server = new FakeCassandraServer { Respond = Estimates(Numbers(7_000), (60, 1_000_000)) };
         var (c, _) = await OpenAsync(server);
         await using var _c = c;
         var cmd = Command(c, "SELECT n, max(b) FROM t GROUP BY n", maxRows);
-        cmd.AggregatePage = 5_000;
+        cmd.AggregateOf = ("ks", "t");
         var rows = await ReadAsync(cmd);
         Assert.Equal(maxRows == 0 ? 7_000 : maxRows + 1, rows.Count);
         Assert.All(PageSizes(server), size => Assert.Equal(5_000, size));
+    }
+
+    /// <summary>
+    /// The step comes from the table, so that it reads about 32 MiB: 5,000 of 1 MB rows took a node with 1 GB of heap out of memory
+    /// (plan §10.3). Without an estimate it is the smallest one. A server's numbers are no more than numbers.
+    /// </summary>
+    [Theory]
+    [InlineData(5_000, new[] { 60L, 1_000_000 })]
+    [InlineData(100, new[] { 1_000_000L, 1_000 })]
+    [InlineData(1_024, new[] { 32_768L, 10 })]
+    [InlineData(2_048, new[] { 1_024L, 30, 62_464, 10 })] // by the partitions in each range: 16 KiB, where a plain mean gives 31
+    [InlineData(100, new long[0])]
+    [InlineData(100, new[] { 0L, 0, -5, 10, 10, -5 })]
+    [InlineData(5_000, new[] { long.MaxValue, 0L, 1, long.MaxValue })]
+    [InlineData(100, new[] { long.MaxValue, long.MaxValue })]
+    public async Task An_aggregates_page_comes_from_the_size_of_the_tables_partitions(int page, long[] estimates)
+    {
+        await using var server = new FakeCassandraServer { Respond = Estimates(Numbers(1), [.. estimates.Chunk(2).Select(e => (e[0], e[1]))]) };
+        var (c, messages) = await OpenAsync(server, Settings(server, keyspace: "Shop"));
+        await using var _c = c;
+        var cmd = Command(c, "SELECT n, count(*) FROM t");
+        cmd.AggregateOf = (null, "T1");
+        cmd.Consistency = CqlConsistency.Quorum;
+        await ReadAsync(cmd);
+        Assert.Equal([page], PageSizes(server));
+        var read = Assert.Single(server.Requests, q => q.Text.Contains("size_estimates", StringComparison.Ordinal));
+        // The names travel as values, the connection's keyspace where the text has none, at a level that reads the node's own table.
+        Assert.Equal((Query, (int)CqlConsistency.LocalOne, "Shop", "T1"), (read.Opcode, read.Consistency, Encoding.UTF8.GetString(read.Values![0]!), Encoding.UTF8.GetString(read.Values[1]!)));
+        Assert.Empty(messages);
+    }
+
+    /// <summary>What is no aggregate asks nothing first, and an aggregate without any keyspace is the server's to refuse.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_sizes_are_read_for_an_aggregate_with_a_keyspace_only(bool aggregate)
+    {
+        await using var server = new FakeCassandraServer { Respond = Estimates(Numbers(1), (60, 10)) };
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "SELECT n FROM t");
+        if (aggregate) cmd.AggregateOf = (null, "t");
+        await ReadAsync(cmd);
+        Assert.DoesNotContain(server.Requests, q => q.Text.Contains("size_estimates", StringComparison.Ordinal));
+        Assert.Equal([aggregate ? 100 : 10], PageSizes(server));
+    }
+
+    /// <summary>A role without the right to read it, a product without the table, an answer of another shape: the smallest step, and the statement runs.</summary>
+    [Theory]
+    [InlineData(CqlError.Unauthorized)]
+    [InlineData(CqlError.Invalid)]
+    [InlineData(null)]
+    public async Task Without_the_sizes_an_aggregate_runs_in_the_smallest_steps(int? error)
+    {
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (!q.Text.Contains("size_estimates", StringComparison.Ordinal)) return await Numbers(1)(q, peer);
+                if (error is { } code) await peer.ErrorAsync(code, "no");
+                else await peer.RowsAsync([("mean_partition_size", "000d"), ("partitions_count", "000d")], [[[1], [2]]]);
+                return true;
+            },
+        };
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "SELECT n, count(*) FROM t");
+        cmd.AggregateOf = ("ks", "t");
+        Assert.Single(await ReadAsync(cmd));
+        Assert.Equal([CassandraCommand.SmallestAggregatePage], PageSizes(server));
+        Assert.Empty(messages);
     }
 
     [Fact]
