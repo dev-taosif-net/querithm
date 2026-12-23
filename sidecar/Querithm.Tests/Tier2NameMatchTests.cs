@@ -34,7 +34,8 @@ public class Tier2NameMatchTests
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite, "main"),
         "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb, "main"),
         "tidb" => (new TiDbLanguageService(), Dialect.MySql, "shop"),
-        _ => (new MySqlLanguageService(), Dialect.MySql, "shop"),
+        "mysql" or "mysql-0" => (new MySqlLanguageService(), Dialect.MySql, "shop"),
+        _ => throw new ArgumentOutOfRangeException(nameof(server), server, "a new engine: add it here"),
     };
 
     static string Q(string server, string name) => server switch { "tsql" => $"[{name}]", "mysql" or "mysql-0" or "tidb" or "clickhouse" => $"`{name}`", _ => $"\"{name}\"" };

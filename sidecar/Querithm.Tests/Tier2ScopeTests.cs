@@ -23,7 +23,11 @@ public class Tier2ScopeTests
     {
         var upper = engine == Engine.Oracle;
         string N(string s) => upper ? s.ToUpperInvariant() : s;
-        var schema = engine switch { Engine.Mssql => "dbo", Engine.Pg or Engine.CockroachDb => "public", Engine.Oracle => "APP", Engine.Sqlite or Engine.DuckDb => "main", _ => "shop" };
+        var schema = engine switch
+        {
+            Engine.Mssql => "dbo", Engine.Pg or Engine.CockroachDb => "public", Engine.Oracle => "APP", Engine.Sqlite or Engine.DuckDb => "main",
+            Engine.MySql or Engine.TiDb or Engine.ClickHouse => "shop", _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
+        };
         SnapObject T(long id, string name, params string[] cols) =>
             new() { Id = id, Schema = schema, Name = N(name), Kind = ObjectKind.Table, Columns = [.. cols.Select(c => new SnapColumn { Name = N(c), Type = "int" })] };
         var snapshot = new SchemaSnapshot
@@ -35,7 +39,8 @@ public class Tier2ScopeTests
         {
             Engine.Mssql => ((IDialectService)new TSqlLanguageService(), Dialect.Tsql), Engine.Pg => (new PgLanguageService(), Dialect.Pg), Engine.MySql => (new MySqlLanguageService(), Dialect.MySql),
             Engine.Oracle => (new OracleLanguageService(), Dialect.Oracle), Engine.Sqlite => (new SqliteLanguageService(), Dialect.Sqlite), Engine.DuckDb => (new DuckDbLanguageService(), Dialect.DuckDb),
-            Engine.ClickHouse => (new ClickHouseLanguageService(), Dialect.ClickHouse), Engine.CockroachDb => (new CockroachDbLanguageService(), Dialect.CockroachDb), _ => (new TiDbLanguageService(), Dialect.MySql),
+            Engine.ClickHouse => (new ClickHouseLanguageService(), Dialect.ClickHouse), Engine.CockroachDb => (new CockroachDbLanguageService(), Dialect.CockroachDb), Engine.TiDb => (new TiDbLanguageService(), Dialect.MySql),
+            _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
         };
         var at = marked.IndexOf('|');
         return [.. service.Complete(new CompleteParams

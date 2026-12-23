@@ -28,7 +28,8 @@ public class CompletionPkFlagTests
         "oracle" => (new OracleLanguageService(), Dialect.Oracle),
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite),
         "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb),
-        _ => (new ClickHouseLanguageService(), Dialect.ClickHouse),
+        "clickhouse" => (new ClickHouseLanguageService(), Dialect.ClickHouse),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     [Theory]
