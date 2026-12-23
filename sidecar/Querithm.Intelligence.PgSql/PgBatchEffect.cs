@@ -59,6 +59,7 @@ static class PgBatchEffect
             effect.ImpliedCommit();
             effect.Begin(); // the server still waits for the COMMIT, which has nothing left to keep
         }
+        else if (cockroach && Is(words, 0, "RELEASE")) effect.MayEnd(); // of any name it commits with force_savepoint_restart on
         else effect.Statement(Of(words, cockroach, 0));
     }
 

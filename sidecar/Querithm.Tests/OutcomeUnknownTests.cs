@@ -563,6 +563,7 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData("SHOWPLAN skips", Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1\nGO\nSET SHOWPLAN_XML ON\nGO\nCOMMIT\nGO\nSET SHOWPLAN_XML OFF\nGO\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a trigger in TRY", Engine.Mssql, "none", "BEGIN TRAN; BEGIN TRY INSERT dbo.notes VALUES (1) END TRY BEGIN CATCH INSERT dbo.errors VALUES (1) END CATCH\nGO\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a quoted name", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT \"cockroach_restart\";\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT \"cockroach_restart\";\nSELECT id FROM orders", "orders", 1, "")]
+    [InlineData("force_savepoint_restart", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT a;\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT a;\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("SHOW COMMIT TIMESTAMP commits", Engine.CockroachDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSHOW COMMIT TIMESTAMP", "SHOW", 1, "A")]
     [InlineData("a commit, then nothing certain", Engine.MySql, "open", "OPTIMIZE TABLE orders", "orders", 1, "A")]
     [InlineData("MariaDB does not commit", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nCACHE INDEX notes IN keys;\nSELECT id FROM orders", "orders", 1, "U")]
