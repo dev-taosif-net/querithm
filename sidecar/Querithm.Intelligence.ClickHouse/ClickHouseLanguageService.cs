@@ -250,6 +250,22 @@ public sealed class ClickHouseLanguageService : IDialectService
     /// <summary>Words that start a DDL statement (the snapshot is read again after a run that has one).</summary>
     static readonly HashSet<string> DdlVerbs = Set("CREATE", "REPLACE", "ALTER", "DROP", "RENAME", "TRUNCATE", "ATTACH", "DETACH", "EXCHANGE", "UNDROP", "GRANT", "REVOKE", "RESTORE");
 
+    /// <summary>OPTIMIZE too: with FINAL or DEDUPLICATE it folds or drops rows, and a plain one starts the same merges.</summary>
+    static readonly HashSet<string> RowWrites = Set("INSERT", "UPDATE", "DELETE", "OPTIMIZE");
+    static readonly HashSet<string> Reads = Set("SELECT", "WITH", "FROM", "EXPLAIN", "DESCRIBE", "DESC", "SHOW", "EXISTS", "CHECK", "SET", "USE", "KILL");
+
+    /// <summary>Every statement stands on its own: Querithm refuses transactions here (<see cref="Refused"/>).</summary>
+    public void ReadEffect(string batchText, BatchEffect effect)
+    {
+        foreach (var st in ClickHouseTokenizer.Split(ClickHouseTokenizer.Tokenize(batchText)))
+        {
+            var code = st.Where(t => !t.IsTrivia).SkipWhile(t => t.Text == "(").ToList();
+            if (code.Count == 0 || code[0].Text == ";") continue;
+            var verb = code[VerbIndex(code)].Text;
+            effect.Statement(RowWrites.Contains(verb) || DdlVerbs.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
+        }
+    }
+
     static void Statement(List<PgToken> code, string excerpt, List<DestructiveFinding> findings, ref bool ddl, ref bool begins, ref bool ends)
     {
         var first = code[0];

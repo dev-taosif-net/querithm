@@ -147,6 +147,27 @@ public sealed class SqliteLanguageService : IDialectService
         };
     }
 
+    static readonly HashSet<string> Writes = new(["INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP"], StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> Reads = new(["SELECT", "VALUES", "WITH", "EXPLAIN", "PRAGMA", "ANALYZE", "REINDEX", "VACUUM", "SAVEPOINT", "RELEASE"], StringComparer.OrdinalIgnoreCase);
+
+    public void ReadEffect(string batchText, BatchEffect effect)
+    {
+        foreach (var st in SqliteSplitter.Split(SqliteTokenizer.Tokenize(batchText)))
+        {
+            var code = st.Where(t => !t.IsTrivia).ToList();
+            if (code.Count == 0 || code[0].IsP(";")) continue;
+            var verb = Verb(code);
+            if (verb == "BEGIN") effect.Begin();
+            else if (verb is "COMMIT" or "END") effect.Commit();
+            else if (verb == "ROLLBACK")
+            {
+                if (!code.Exists(t => t.Is("TO"))) effect.Rollback(); // back to a savepoint: the transaction stays open
+            }
+            else if (verb == "CREATE" && code.Count > 1 && (code[1].Is("TEMP") || code[1].Is("TEMPORARY"))) effect.Statement(WriteEffect.None);
+            else effect.Statement(Writes.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
+        }
+    }
+
     /// <summary>The statement's verb: the first keyword after an optional WITH … clause (WITH t AS (…) DELETE …).</summary>
     static string Verb(List<SqliteToken> code)
     {

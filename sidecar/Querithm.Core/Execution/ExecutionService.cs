@@ -585,6 +585,48 @@ public sealed class ExecutionService : IAsyncDisposable
         ctx.AbandonConnection("Querithm could not roll back the actual plan, so it closed the connection: the server rolls its changes back.");
     }
 
+    /// <summary>§7: a write whose answer never came, in the user's words. Exact text (tests, docs).</summary>
+    public const string WriteOutcomeUnknown = "The write may or may not have been applied. Check before running it again.";
+
+    /// <summary>The same for a statement whose text does not show whether it writes (EXEC, CALL, DO, a block).</summary>
+    public const string MayWriteOutcomeUnknown = "If this statement writes, its changes may or may not have been applied. Check before running it again.";
+
+    /// <summary>Added when the statement would also have committed the transaction that was open (DDL on MySQL and Oracle).</summary>
+    public const string AlsoCommitsOutcomeUnknown =
+        "This statement also commits the open transaction, so whether the work done in it before was committed is unknown: the server may have rolled it back. Check the data before running that work again.";
+
+    /// <summary>
+    /// What the user is told when the batch in flight got no answer: nothing when nothing it did can stand (it only reads, or
+    /// its transaction was rolled back with the connection). Read on the engine's tokens or AST, only for such a run.
+    /// </summary>
+    (List<string> Texts, bool MayHaveCommitted) OutcomeTexts(Execution exec, Session session, Classification classification, int batchIndex, bool inTransaction, bool lost)
+    {
+        var effect = new Contract.Providers.BatchEffect(inTransaction);
+        var batch = classification.Batches[batchIndex];
+        try
+        {
+            // Which transaction the batch is in: what the run did before it, read in one piece.
+            if (batchIndex > 0 && (inTransaction || classification.BeginsTransaction))
+            {
+                session.Provider.Language.ReadEffect(exec.Sql[..batch.StartOffset], effect);
+                effect.NextBatch();
+            }
+            session.Provider.Language.ReadEffect(exec.Sql.Substring(batch.StartOffset, batch.Length), effect);
+        }
+        catch (Exception ex)
+        {
+            _log.LogWarning("Execution {Id}: reading what the batch may have written failed: {Message}", exec.IdText, ex.Message);
+            effect.Statement(Contract.Providers.WriteEffect.Possible);
+        }
+        if (effect.CommitsEarlierWork)
+            return ([SessionManager.CommitOutcomeUnknownText(lost ? "The connection was lost during COMMIT" : "The server could not tell whether the COMMIT took effect")], true);
+        var texts = new List<string>();
+        if (effect.Lasting != Contract.Providers.WriteEffect.None)
+            texts.Add(effect.Lasting == Contract.Providers.WriteEffect.Write ? WriteOutcomeUnknown : MayWriteOutcomeUnknown);
+        if (effect.AlsoCommitsEarlierWork) texts.Add(AlsoCommitsOutcomeUnknown);
+        return (texts, effect.AlsoCommitsEarlierWork);
+    }
+
     async Task RunAsync(Execution exec, Classification classification)
     {
         var session = exec.Session!;
@@ -610,6 +652,26 @@ public sealed class ExecutionService : IAsyncDisposable
         // the run stopped at an error), a cancel that lands in the remaining steps changes nothing the server did.
         var workDone = false;
         var cancelled = false;
+        // The batch was sent and has not answered yet; it may have committed the open transaction all the same.
+        var inFlight = false;
+        var mayHaveCommitted = false;
+
+        // After the error itself is reported: whether the batch in flight may stand although it failed or was cut short.
+        void TellOutcome(Exception ex)
+        {
+            if (!inFlight || conn == null) return;
+            inFlight = false;
+            var lost = !conn.IsOpen || exec.Aborting;
+            if (lost && session.InMemory) return; // the database is gone with its connection, and the run says so
+            // The rows a write returned could not be sent to the window: that says nothing about the write (and its error
+            // asks for the query to be run again).
+            var undelivered = ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException;
+            if (!undelivered && !session.Provider.OutcomeUnknown(ex) && (!lost || session.Provider.OutcomeKnown(ex))) return;
+            (var texts, mayHaveCommitted) = OutcomeTexts(exec, session, classification, batchIndex, txWasOpen, lost);
+            if (mayHaveCommitted) session.CommitOutcomeUnknown = true; // as after the Commit button: a second COMMIT never reads as this one
+            foreach (var text in texts)
+                Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, BatchIndex = batchIndex, Ts = Time.NowMs() }, server: false);
+        }
 
         try
         {
@@ -701,7 +763,9 @@ public sealed class ExecutionService : IAsyncDisposable
                         try
                         {
                             if (counted) messages.Stop();
+                            inFlight = true;
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
+                            inFlight = false;
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
                             // A cancel requested before the driver came back stopped the statement even when the driver
@@ -744,6 +808,7 @@ public sealed class ExecutionService : IAsyncDisposable
                                     Procedure = m.Procedure, Number = m.Number, State = m.State, Class = m.Class, BatchIndex = batchIndex, Ts = Time.NowMs(),
                                 });
                             }
+                            TellOutcome(ex);
                             if (!conn.IsOpen) throw; // connection-level failure: stop
                             // Phase D4: what the failed batch printed before it raised (Oracle DBMS_OUTPUT), shown with its error.
                             try
@@ -803,6 +868,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 firstError ??= new ErrorInfo { Message = text, BatchIndex = batchIndex };
                 Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Error, Message = text, BatchIndex = batchIndex, Ts = Time.NowMs() }, server: false);
             }
+            TellOutcome(ex);
         }
         catch (Exception ex)
         {
@@ -811,6 +877,7 @@ public sealed class ExecutionService : IAsyncDisposable
             var first = msgs.FirstOrDefault() ?? new Contract.Providers.ProviderMessage(Severity.Error, ex.Message);
             firstError ??= new ErrorInfo { Message = first.Message, Number = first.Number, Line = first.Line, Procedure = first.Procedure, BatchIndex = batchIndex };
             Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Error, Message = first.Message, Number = first.Number, BatchIndex = batchIndex, Ts = Time.NowMs() }, server: false);
+            TellOutcome(ex);
         }
         finally
         {
@@ -857,8 +924,9 @@ public sealed class ExecutionService : IAsyncDisposable
                 if ((aborted || !conn.IsOpen) && session.Pinned == conn)
                 {
                     // Lost the pinned connection: its transaction is gone (and an in-memory database with it); tell the user.
+                    // Not after a commit that may have taken effect: "rolled back by the server" would be a guess.
                     var lost = await _sessions.ConnectionLostAsync(session, conn).ConfigureAwait(false);
-                    Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = lost, Ts = Time.NowMs() }, server: false);
+                    if (!mayHaveCommitted) Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = lost, Ts = Time.NowMs() }, server: false);
                 }
                 else if (aborted) await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
                 // Not pinned after a successful state read = no transaction: straight back to the pool; otherwise the pool

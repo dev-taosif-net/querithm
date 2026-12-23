@@ -31,6 +31,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// <summary>M12: the PostgreSQL-family caches this engine's completion fills (documents, statement splits, USE / SET scans).</summary>
     public void Forget(string docId) => DocumentCaches.Forget(docId);
 
+    public void ReadEffect(string batchText, BatchEffect effect) => MySqlBatchEffect.Read(batchText, _mode, effect);
+
     public Redaction RedactSecrets(string text)
     {
         if (!SecretRedaction.MayContainSecrets(text, SecretSyntax)) return new Redaction(text, []);
@@ -717,7 +719,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// and FOR outside a stored program. Fail closed for sql_mode=ORACLE's anonymous blocks (MariaDB): a BEGIN that is no
     /// transaction start, or a leading DECLARE, also has its body read.
     /// </summary>
-    static bool RunsNowAsBlock(List<MySqlToken> code)
+    internal static bool RunsNowAsBlock(List<MySqlToken> code)
     {
         var i = code.Count > 2 && code[0].Kind is MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent && code[1].IsP(":") ? 2 : 0;
         var t = code[i];

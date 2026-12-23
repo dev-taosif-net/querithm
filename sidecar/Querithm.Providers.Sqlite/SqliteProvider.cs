@@ -209,6 +209,14 @@ public sealed class SqliteProvider : IDbProvider
     public IDisposable SubscribeMessages(DbConnection connection, Action<ProviderMessage> onMessage) => Nop.Instance;
 
     /// <summary>The engine's error, with what to do about the cases a user meets (locks, read-only, refusals, cancel).</summary>
+    /// <summary>The engine runs in this process: its own error is always its answer.</summary>
+    public bool OutcomeKnown(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is SqliteException) return true;
+        return false;
+    }
+
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null)
     {
         if (ex is not SqliteException e) return [new ProviderMessage(Severity.Error, ex.Message)];

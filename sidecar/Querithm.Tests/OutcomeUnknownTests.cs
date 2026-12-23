@@ -1,0 +1,447 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Core;
+using Querithm.Core.Execution;
+using Querithm.Core.Sessions;
+using Querithm.Core.Store;
+using Querithm.Intelligence.ClickHouse;
+using Querithm.Intelligence.DuckDb;
+using Querithm.Intelligence.MySql;
+using Querithm.Intelligence.Oracle;
+using Querithm.Intelligence.PgSql;
+using Querithm.Intelligence.Sqlite;
+using Querithm.Intelligence.TSql;
+using Querithm.Tests.Fakes;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// A statement the user ran whose answer never came (§7): a write says that it may have been applied, a read says nothing,
+/// and nothing is claimed for a transaction the server rolled back with its connection. Before, only an import and the
+/// Commit button said so: a typed INSERT cut short read like one that did nothing. Every engine's own classifier runs over
+/// fake connections; ClickHouse's answers over HTTP are in <see cref="ClickHouseOutcomeTests"/>.
+/// </summary>
+public sealed class OutcomeUnknownTests
+{
+    const string Unknown = "The write may or may not have been applied. Check before running it again.";
+    const string CommitUnknown = "whether the transaction committed is unknown";
+    const string RolledBack = "any open transaction was rolled back by the server";
+    static readonly TimeSpan Wait = TestTime.Of(TimeSpan.FromSeconds(10));
+    static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(300);
+
+    /// <param name="Hidden">Runs code its text does not show; null where the engine has nothing of the kind.</param>
+    /// <param name="Begin">Null: no transactions (ClickHouse refuses BEGIN).</param>
+    /// <param name="DdlCommits">DDL ends the open transaction and stands, whatever becomes of the connection.</param>
+    sealed record Spec(IDialectService Language, string? Hidden, string? Begin, string Between, bool DdlCommits);
+
+    static Spec Of(Engine engine) => engine switch
+    {
+        Engine.Mssql => new(new TSqlLanguageService(), "EXEC dbo.close_month", "BEGIN TRAN", "\nGO\n", false),
+        Engine.Pg => new(new PgLanguageService(), "CALL close_month()", "BEGIN", ";\n", false),
+        Engine.CockroachDb => new(new CockroachDbLanguageService(), "CALL close_month()", "BEGIN", ";\n", false),
+        Engine.MySql => new(new MySqlLanguageService(), "CALL close_month()", "START TRANSACTION", ";\n", true),
+        Engine.TiDb => new(new TiDbLanguageService(), "EXECUTE monthly", "BEGIN", ";\n", true),
+        Engine.Oracle => new(new OracleLanguageService(), "BEGIN close_month; END;", "SET TRANSACTION READ WRITE", ";\n", true),
+        Engine.Sqlite => new(new SqliteLanguageService(), null, "BEGIN", ";\n", false),
+        Engine.DuckDb => new(new DuckDbLanguageService(), "CALL close_month()", "BEGIN", ";\n", false),
+        Engine.ClickHouse => new(new ClickHouseLanguageService(), "SYSTEM FLUSH LOGS", null, ";\n", false),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
+    };
+
+    public static TheoryData<Engine> Engines => new(Enum.GetValues<Engine>());
+
+    const string Insert = "INSERT INTO orders (id) VALUES (1)", Select = "SELECT id FROM orders", Ddl = "CREATE TABLE notes (id INT)";
+
+    sealed class Rig : IAsyncDisposable
+    {
+        public FakeDbProvider Provider { get; } = new();
+        public SessionManager Sessions { get; }
+        public CapturingNotifier Notifier { get; } = new();
+        public ExecutionService Executions { get; }
+        public Session Session { get; }
+
+        public Rig(IDialectService language, Engine engine = Engine.Mssql, IFrameSink? frames = null)
+        {
+            Provider.As(engine, language);
+            var store = LocalStore.InMemory();
+            var profiles = new ProfileStore(store);
+            var profile = profiles.Save(new Profile { Id = "", Name = "fake", Engine = engine, Host = "h", Auth = AuthKind.Password, Username = "u" });
+            Sessions = new SessionManager(profiles, new ProviderRegistry([Provider]), Notifier, Log.Null);
+            Sessions.RememberSecret(profile.Id, "x");
+            Executions = new ExecutionService(Sessions, frames ?? new CapturingFrames(), Notifier, new HistoryStore(store), Log.Null) { CancelGrace = Grace, StuckLimit = Grace, FrameDrainLimit = Grace };
+            Session = Sessions.Get(Sessions.Open(new SessionOpenParams { ProfileId = profile.Id, Secret = "x" }).SessionId);
+        }
+
+        /// <summary>Statements containing <paramref name="text"/> fail with <paramref name="error"/>; the connection goes with them unless <paramref name="stays"/>.</summary>
+        public void FailOn(string text, Exception error, bool stays = false) => Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains(text, StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            if (!stays) cmd.Fake.Break();
+            return Task.FromException<FakeResult>(error);
+        };
+
+        public string Start(string sql) =>
+            Executions.Execute(new QueryExecuteParams { SessionId = Session.Id, Sql = sql, Options = new ExecuteOptions { NoHistory = true, ConfirmedDestructive = true } }).ExecutionId!;
+
+        /// <summary>What the run told the user after its error, and how it ended.</summary>
+        public async Task<(ExecState State, string[] Warnings)> End(string id)
+        {
+            var done = await Notifier.WaitDone(id, (int)Wait.TotalMilliseconds);
+            return (done.State, [.. Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id && m.Severity == Severity.Warning).Select(m => m.Message)]);
+        }
+
+        public Task<(ExecState State, string[] Warnings)> Run(string sql) => End(Start(sql));
+
+        public async ValueTask DisposeAsync()
+        {
+            await Executions.DisposeAsync();
+            await Sessions.DisposeAsync();
+        }
+    }
+
+    static Exception Reset => new FakeDbException("The connection was reset.");
+
+    /// <summary>The server's own answer, with the SQLSTATE only such an answer has.</summary>
+    sealed class ServerError(string state) : System.Data.Common.DbException("the server says why")
+    {
+        public override string? SqlState => state;
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_write_whose_connection_was_lost_says_it_may_have_been_applied(Engine engine)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        rig.FailOn("orders", Reset);
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal([Unknown], warnings);
+        // The batch it was in is the one that was sent, not one after it, and an earlier one that answered is not named.
+        rig.FailOn("orders", Reset);
+        var second = await rig.Run(Ddl + Of(engine).Between + Insert);
+        Assert.Equal([Unknown], second.Warnings);
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_read_whose_connection_was_lost_claims_nothing_about_a_write(Engine engine)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        rig.FailOn("orders", Reset);
+        Assert.Equal((ExecState.Failed, 0), await Count(rig.Run(Select)));
+        // The write before it had its answer.
+        rig.FailOn("SELECT", Reset);
+        Assert.Equal((ExecState.Failed, 0), await Count(rig.Run(Insert + Of(engine).Between + Select)));
+
+        static async Task<(ExecState, int)> Count(Task<(ExecState State, string[] Warnings)> run) => ((await run).State, (await run).Warnings.Length);
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_write_the_server_refused_or_ended_itself_has_a_known_outcome(Engine engine)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        // An ordinary error on a connection that stays.
+        rig.FailOn("orders", new ServerError("23505"), stays: true);
+        Assert.Empty((await rig.Run(Insert)).Warnings);
+        // A killed session: the server says so and rolls the statement back, then closes the connection.
+        rig.FailOn("orders", new ServerError("57P01"));
+        Assert.Empty((await rig.Run(Insert)).Warnings);
+        // Class 08 is a proxy, or the server, saying that a connection failed: no answer to the statement.
+        rig.FailOn("orders", new ServerError("08006"));
+        Assert.Equal([Unknown], (await rig.Run(Insert)).Warnings);
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public async Task Code_the_text_does_not_show_is_said_to_be_that(Engine engine)
+    {
+        if (Of(engine).Hidden is not { } hidden) return;
+        await using var rig = new Rig(Of(engine).Language, engine);
+        rig.FailOn(hidden, Reset);
+        Assert.Equal([ExecutionService.MayWriteOutcomeUnknown], (await rig.Run(hidden)).Warnings);
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public async Task Inside_a_transaction_only_a_commit_can_have_applied_the_write(Engine engine)
+    {
+        var spec = Of(engine);
+        if (spec.Begin is not { } begin) return;
+        await using var rig = new Rig(spec.Language, engine);
+
+        rig.FailOn("orders", Reset);
+        Assert.DoesNotContain(Unknown, (await rig.Run(begin + spec.Between + Insert)).Warnings);
+
+        rig.FailOn("COMMIT", Reset);
+        var commit = await rig.Run(begin + spec.Between + Insert + spec.Between + "COMMIT");
+        Assert.Contains(CommitUnknown, Assert.Single(commit.Warnings));
+
+        // Rolled back in the text: the write after it stands on its own.
+        rig.FailOn("orders (id) VALUES (1)", Reset);
+        Assert.Equal([Unknown], (await rig.Run(begin + spec.Between + "ROLLBACK" + spec.Between + Insert)).Warnings);
+
+        // DDL: part of the transaction, or (MySQL, TiDB, Oracle) a commit of its own.
+        rig.FailOn("notes", Reset);
+        var ddl = await rig.Run(begin + spec.Between + Insert + spec.Between + Ddl);
+        if (spec.DdlCommits) Assert.Equal([Unknown, ExecutionService.AlsoCommitsOutcomeUnknown], ddl.Warnings);
+        else Assert.DoesNotContain(Unknown, ddl.Warnings);
+    }
+
+    [Fact]
+    public async Task A_transaction_open_before_the_run_is_rolled_back_with_the_connection_and_its_lost_COMMIT_is_not_called_rolled_back()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        rig.FailOn("orders", Reset);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        var write = await rig.Run(Insert);
+        Assert.Contains(RolledBack, Assert.Single(write.Warnings));
+
+        rig.FailOn("COMMIT", Reset);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        var commit = await rig.Run("COMMIT");
+        var said = Assert.Single(commit.Warnings);
+        Assert.Contains(CommitUnknown, said);
+        Assert.DoesNotContain(RolledBack, said);
+        Assert.Null(rig.Session.Pinned);
+    }
+
+    [Fact]
+    public async Task DDL_that_commits_the_open_transaction_is_not_told_as_a_rollback()
+    {
+        await using var rig = new Rig(new MySqlLanguageService(), Engine.MySql);
+        rig.FailOn("notes", Reset);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        Assert.Equal([Unknown, ExecutionService.AlsoCommitsOutcomeUnknown], (await rig.Run(Ddl)).Warnings);
+    }
+
+    [Fact]
+    public async Task After_a_typed_COMMIT_whose_answer_was_lost_the_Commit_button_does_not_report_success()
+    {
+        await using var rig = new Rig(new PgLanguageService(), Engine.Pg);
+        rig.FailOn("COMMIT", Reset);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        await rig.Run("COMMIT");
+        var refused = await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(rig.Session.Id, "commit", CancellationToken.None));
+        Assert.DoesNotContain("committed.", refused.Message);
+    }
+
+    /// <summary>The window's channel, not the server, failed: the error asks to run the query again, which would write twice.</summary>
+    [Fact]
+    public async Task A_write_whose_returned_rows_could_not_be_shown_says_it_may_have_been_applied()
+    {
+        await using var rig = new Rig(new PgLanguageService(), Engine.Pg, new NoReader());
+        rig.Provider.Handler = (_, _) => Task.FromResult(FakeResult.Rows(("id", typeof(int))));
+        Assert.Equal([Unknown], (await rig.Run(Insert + " RETURNING id")).Warnings);
+        Assert.Empty((await rig.Run(Select)).Warnings);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        Assert.Empty((await rig.Run(Insert + " RETURNING id")).Warnings); // it goes with the user's own COMMIT or ROLLBACK
+    }
+
+    sealed class NoReader : IFrameSink
+    {
+        public ValueTask WriteFrameAsync(byte kind, Ulid executionId, ushort resultIndex, ReadOnlyMemory<byte> payload, CancellationToken ct) =>
+            ValueTask.FromException(new DataPlaneUnavailableException());
+    }
+
+    [Fact]
+    public async Task The_servers_own_doubt_is_told_on_a_working_connection_but_not_inside_a_transaction()
+    {
+        await using var rig = new Rig(new CockroachDbLanguageService(), Engine.CockroachDb);
+        rig.Provider.OutcomeUnknownImpl = ex => ex is ServerError { SqlState: "40003" };
+        rig.FailOn("orders", new ServerError("40003"), stays: true);
+        Assert.Equal([Unknown], (await rig.Run(Insert)).Warnings);
+        Assert.Empty((await rig.Run(Select)).Warnings);
+        Assert.Empty((await rig.Run("BEGIN;\n" + Insert)).Warnings);
+        rig.FailOn("COMMIT", new ServerError("40003"), stays: true);
+        Assert.StartsWith("The server could not tell whether the COMMIT took effect", Assert.Single((await rig.Run("BEGIN;\n" + Insert + ";\nCOMMIT")).Warnings));
+        // Each batch that failed so is told, not only the last.
+        rig.FailOn("orders", new ServerError("40003"), stays: true);
+        var both = await rig.Run(Insert + ";\n" + Insert);
+        Assert.Equal([Unknown, Unknown], both.Warnings);
+    }
+
+    [Fact]
+    public async Task A_cancel_the_server_never_acknowledged_leaves_the_write_unknown_and_one_it_did_does_not()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (!cmd.CommandText.Contains("orders")) return FakeResult.None;
+            entered.TrySetResult();
+            while (cmd.Fake.State == System.Data.ConnectionState.Open) await Task.Delay(10, CancellationToken.None); // no answer until the connection is closed under it
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        var stuck = rig.Start(Insert);
+        await entered.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(stuck);
+        var closed = await rig.End(stuck);
+        Assert.Equal(ExecState.Cancelled, closed.State);
+        Assert.Equal(2, closed.Warnings.Length); // that Querithm closed the connection, then what it means for the write
+        Assert.StartsWith("The query did not stop within", closed.Warnings[0]);
+        Assert.Equal(Unknown, closed.Warnings[1]);
+
+        entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (!cmd.CommandText.Contains("orders")) return FakeResult.None;
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return FakeResult.None;
+        };
+        var stopped = rig.Start(Insert);
+        await entered.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(stopped);
+        var known = await rig.End(stopped);
+        Assert.Equal(ExecState.Cancelled, known.State);
+        Assert.Empty(known.Warnings); // the server stopped the statement and rolled it back
+    }
+
+    [Fact]
+    public async Task A_timeout_that_took_the_connection_leaves_the_write_unknown()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        rig.FailOn("orders", new OperationCanceledException());
+        Assert.Equal((ExecState.Failed, 1), ((await rig.Run(Insert)) is var (s, w) ? s : default, w.Count(m => m == Unknown)));
+        rig.FailOn("orders", new OperationCanceledException(), stays: true);
+        Assert.Empty((await rig.Run(Insert)).Warnings);
+    }
+
+    [Fact]
+    public async Task A_run_that_never_sent_its_statement_claims_nothing()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        rig.Provider.OnOpen = _ => throw Reset;
+        Assert.Equal(ExecState.Failed, (await rig.Run(Insert)) is var (state, warnings) && warnings.Length == 0 ? state : default);
+    }
+
+    // ------------------------------------------------------------------ what each dialect reads
+
+    static WriteEffect Lasting(Engine engine, string batch)
+    {
+        var effect = new BatchEffect(inTransaction: false);
+        Of(engine).Language.ReadEffect(batch, effect);
+        return effect.Lasting;
+    }
+
+    [Theory]
+    // SQL Server: many statements in one batch.
+    [InlineData(Engine.Mssql, "SELECT id INTO dbo.copy FROM dbo.t", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "SELECT id INTO #copy FROM dbo.t", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "DECLARE @t TABLE (id int); INSERT @t VALUES (1); INSERT #x VALUES (1); SELECT * FROM @t", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "DELETE #x OUTPUT deleted.id INTO dbo.log", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "INSERT #x EXEC dbo.p", WriteEffect.Possible)]
+    [InlineData(Engine.Mssql, "DROP TABLE #a, #b", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "DROP TABLE #a, dbo.b", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "GRANT SELECT ON dbo.t TO u", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "CREATE PROCEDURE dbo.p AS SELECT 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "IF 1 = 1 BEGIN UPDATE dbo.t SET a = 1 END ELSE SELECT 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "MERGE dbo.t AS t USING dbo.s AS s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1;", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; UPDATE dbo.t SET a = 1", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; UPDATE dbo.t SET a = 1; COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; BEGIN TRAN; UPDATE dbo.t SET a = 1; COMMIT", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; UPDATE dbo.t SET a = 1; ROLLBACK", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "BEGIN TRY BEGIN TRAN; UPDATE dbo.t SET a = 1; END TRY BEGIN CATCH ROLLBACK; THROW; END CATCH; COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "IF @@TRANCOUNT = 0 BEGIN TRAN; UPDATE dbo.t SET a = 1; IF @@TRANCOUNT > 0 COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "IF 1 = 1 BEGIN BEGIN TRAN; UPDATE dbo.t SET a = 1 END", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "WHILE 1 = 1 BEGIN BEGIN TRAN; DELETE TOP (10) dbo.t; COMMIT END", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "WAITFOR (RECEIVE * FROM dbo.q), TIMEOUT 100", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "SET NOCOUNT ON; PRINT 'DELETE FROM t'; WAITFOR DELAY '00:00:01'", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "SELECT 1 -- UPDATE t SET a = 1", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "FROBNICATE dbo.t WITH (x)", WriteEffect.Possible)]
+    // PostgreSQL
+    [InlineData(Engine.Pg, "WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "(WITH gone AS (DELETE FROM t RETURNING *) SELECT * FROM gone)", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "WITH a AS (SELECT 1) INSERT INTO t SELECT * FROM a", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "WITH a AS (SELECT 1) SELECT * FROM a FOR UPDATE", WriteEffect.None)]
+    [InlineData(Engine.Pg, "SELECT * FROM t FOR UPDATE", WriteEffect.None)]
+    [InlineData(Engine.Pg, "SELECT 'INSERT', \"delete\" FROM t", WriteEffect.None)]
+    [InlineData(Engine.Pg, "SELECT * INTO copy FROM t", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "SELECT * INTO TEMP copy FROM t", WriteEffect.None)]
+    [InlineData(Engine.Pg, "CREATE TEMP TABLE x (id int)", WriteEffect.None)]
+    [InlineData(Engine.Pg, "CREATE MATERIALIZED VIEW v AS SELECT 1", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "EXPLAIN ANALYZE DELETE FROM t", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "EXPLAIN DELETE FROM t", WriteEffect.None)]
+    [InlineData(Engine.Pg, "COPY t FROM STDIN", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "COPY (SELECT * FROM t) TO STDOUT", WriteEffect.None)]
+    [InlineData(Engine.Pg, "SELECT * FROM f() AS (update int)", WriteEffect.None)]
+    [InlineData(Engine.Pg, "DO $$ BEGIN DELETE FROM t; END $$", WriteEffect.Possible)]
+    [InlineData(Engine.Pg, "COMMIT PREPARED 'x'", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "VACUUM t", WriteEffect.None)]
+    // CockroachDB
+    [InlineData(Engine.CockroachDb, "SELECT * FROM [INSERT INTO t VALUES (1) RETURNING id]", WriteEffect.Write)]
+    [InlineData(Engine.CockroachDb, "SELECT ARRAY[update, set] FROM t", WriteEffect.None)]
+    [InlineData(Engine.CockroachDb, "UPSERT INTO t VALUES (1)", WriteEffect.Write)]
+    [InlineData(Engine.CockroachDb, "EXPLAIN ANALYZE (DEBUG) UPDATE t SET a = 1 WHERE b = 2", WriteEffect.Write)]
+    [InlineData(Engine.CockroachDb, "SET CLUSTER SETTING sql.defaults.x = 1", WriteEffect.Write)]
+    // MySQL / MariaDB
+    [InlineData(Engine.MySql, "REPLACE INTO t VALUES (1)", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "WITH a AS (SELECT 1) UPDATE t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "SELECT REPLACE(a, 'x', 'y') FROM t", WriteEffect.None)]
+    [InlineData(Engine.MySql, "(SELECT 1) UNION (SELECT 2)", WriteEffect.None)]
+    [InlineData(Engine.MySql, "CREATE TEMPORARY TABLE x (id INT)", WriteEffect.None)]
+    [InlineData(Engine.MySql, "EXPLAIN ANALYZE SELECT 1", WriteEffect.None)]
+    [InlineData(Engine.MySql, "ANALYZE FORMAT=JSON DELETE FROM t WHERE a = 1", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "ANALYZE TABLE t", WriteEffect.None)]
+    [InlineData(Engine.MySql, "ANALYZE LOCAL TABLE t", WriteEffect.None)]
+    [InlineData(Engine.MySql, "BEGIN NOT ATOMIC DELETE FROM t; END", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "SET PASSWORD FOR 'u'@'%' = 'x'", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "SET @x = 1", WriteEffect.None)]
+    // TiDB
+    [InlineData(Engine.TiDb, "BATCH ON id LIMIT 1000 DELETE FROM t WHERE a = 1", WriteEffect.Write)]
+    [InlineData(Engine.TiDb, "/*T! DELETE FROM t WHERE a = 1 */", WriteEffect.Write)]
+    [InlineData(Engine.TiDb, "EXPLAIN ANALYZE DELETE FROM t WHERE a = 1", WriteEffect.Write)]
+    [InlineData(Engine.TiDb, "EXPLAIN DELETE FROM t WHERE a = 1", WriteEffect.None)]
+    // Oracle
+    [InlineData(Engine.Oracle, "MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.Oracle, "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", WriteEffect.None)]
+    [InlineData(Engine.Oracle, "COMMENT ON TABLE t IS 'x'", WriteEffect.Write)]
+    [InlineData(Engine.Oracle, "SELECT * FROM t FOR UPDATE", WriteEffect.None)]
+    [InlineData(Engine.Oracle, "CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;", WriteEffect.Write)]
+    // SQLite
+    [InlineData(Engine.Sqlite, "WITH a AS (SELECT 1) DELETE FROM t", WriteEffect.Write)]
+    [InlineData(Engine.Sqlite, "CREATE TEMP TABLE x (id)", WriteEffect.None)]
+    [InlineData(Engine.Sqlite, "PRAGMA table_info(t)", WriteEffect.None)]
+    [InlineData(Engine.Sqlite, "EXPLAIN QUERY PLAN DELETE FROM t", WriteEffect.None)]
+    // DuckDB
+    [InlineData(Engine.DuckDb, "FROM t SELECT a", WriteEffect.None)]
+    [InlineData(Engine.DuckDb, "CREATE OR REPLACE TEMP TABLE x AS SELECT 1", WriteEffect.None)]
+    [InlineData(Engine.DuckDb, "CREATE OR REPLACE TABLE x AS SELECT 1", WriteEffect.Write)]
+    [InlineData(Engine.DuckDb, "EXPLAIN ANALYZE DELETE FROM t", WriteEffect.Write)]
+    [InlineData(Engine.DuckDb, "EXPLAIN DELETE FROM t", WriteEffect.None)]
+    [InlineData(Engine.DuckDb, "(SELECT 1)", WriteEffect.None)]
+    // ClickHouse
+    [InlineData(Engine.ClickHouse, "INSERT INTO t SELECT number FROM numbers(10)", WriteEffect.Write)]
+    [InlineData(Engine.ClickHouse, "ALTER TABLE t DELETE WHERE a = 1", WriteEffect.Write)]
+    [InlineData(Engine.ClickHouse, "OPTIMIZE TABLE t FINAL", WriteEffect.Write)]
+    [InlineData(Engine.ClickHouse, "EXPLAIN SELECT 1", WriteEffect.None)]
+    [InlineData(Engine.ClickHouse, "WITH 1 AS x SELECT x", WriteEffect.None)]
+    [InlineData(Engine.ClickHouse, "KILL QUERY WHERE query_id = 'x'", WriteEffect.None)]
+    public void What_a_batch_may_leave_behind_is_read_from_its_tokens(Engine engine, string batch, WriteEffect expected) => Assert.Equal(expected, Lasting(engine, batch));
+
+    [Theory]
+    [InlineData(Engine.Pg, "ROLLBACK TO SAVEPOINT a; INSERT INTO t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.Pg, "COMMIT AND CHAIN; INSERT INTO t VALUES (1)", WriteEffect.None, true)]
+    [InlineData(Engine.Pg, "COMMIT AND NO CHAIN; INSERT INTO t VALUES (1)", WriteEffect.Write, true)]
+    [InlineData(Engine.Pg, "INSERT INTO t VALUES (1); COMMIT", WriteEffect.Write, true)]
+    [InlineData(Engine.Pg, "ROLLBACK; INSERT INTO t VALUES (1)", WriteEffect.Write, false)]
+    [InlineData(Engine.Pg, "ROLLBACK AND CHAIN; INSERT INTO t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.Pg, "PREPARE TRANSACTION 'x'", WriteEffect.None, true)]
+    [InlineData(Engine.MySql, "ROLLBACK WORK TO SAVEPOINT a; INSERT INTO t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.MySql, "BEGIN", WriteEffect.None, true)]
+    [InlineData(Engine.MySql, "LOCK TABLES t WRITE", WriteEffect.None, true)]
+    [InlineData(Engine.MySql, "DROP TABLE t", WriteEffect.Write, true)]
+    [InlineData(Engine.MySql, "CREATE TEMPORARY TABLE x (id INT); INSERT INTO t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.Oracle, "DROP TABLE t", WriteEffect.Write, true)]
+    [InlineData(Engine.Oracle, "BEGIN p; COMMIT; END;", WriteEffect.Possible, true)]
+    [InlineData(Engine.Oracle, "BEGIN p; END;", WriteEffect.None, false)]
+    [InlineData(Engine.Oracle, "ROLLBACK TO a", WriteEffect.None, false)]
+    [InlineData(Engine.Sqlite, "ROLLBACK TO a; INSERT INTO t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.DuckDb, "END; INSERT INTO t VALUES (1)", WriteEffect.Write, true)]
+    [InlineData(Engine.Mssql, "ROLLBACK TRAN before_it; INSERT dbo.t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.Mssql, "IF @@TRANCOUNT > 0 COMMIT", WriteEffect.None, true)]
+    [InlineData(Engine.Mssql, "IF @@TRANCOUNT = 0 BEGIN TRAN; COMMIT", WriteEffect.None, true)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; COMMIT", WriteEffect.None, false)]
+    public void Inside_an_open_transaction_only_what_a_commit_may_have_kept_counts(Engine engine, string batch, WriteEffect expected, bool commitsEarlierWork)
+    {
+        var effect = new BatchEffect(inTransaction: true);
+        Of(engine).Language.ReadEffect(batch, effect);
+        Assert.Equal((expected, commitsEarlierWork), (effect.Lasting, effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork));
+    }
+}

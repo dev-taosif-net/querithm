@@ -970,8 +970,11 @@ public sealed class SessionManager : IAsyncDisposable
     /// </summary>
     internal TimeSpan TxEndLimit { get; set; } = TimeSpan.FromMinutes(30);
 
-    static QuerithmException OutcomeUnknown(string what) => new("txOutcomeUnknown",
-        $"{what}, so whether the transaction committed is unknown: the server may have rolled it back. Check the data before running the work again.");
+    static QuerithmException OutcomeUnknown(string what) => new("txOutcomeUnknown", CommitOutcomeUnknownText(what));
+
+    /// <summary>A COMMIT without an answer, whether a button or a typed statement sent it.</summary>
+    internal static string CommitOutcomeUnknownText(string what) =>
+        $"{what}, so whether the transaction committed is unknown: the server may have rolled it back. Check the data before running the work again.";
 
     static QuerithmException NoTransaction(bool afterCutShort) => new("txNone", afterCutShort
         ? "No transaction was open on this tab's connection, so nothing was committed now: the COMMIT that was stopped earlier either committed it or the server rolled it back. Check the data before running the work again."
