@@ -831,25 +831,42 @@ COMMIT, the webview says the outcome is unknown rather than showing the transpor
 batch (SQL Server: `@@TRANCOUNT` on the pinned connection after each batch; PostgreSQL:
 `NpgsqlConnection` transaction status; Oracle: `DBMS_TRANSACTION.LOCAL_TRANSACTION_ID` on the pinned connection).
 
-**A write cut short (2026-12-23).** When a batch the user ran gets no answer (its connection was lost or closed by the cancel
-escalation, `IDbProvider.OutcomeUnknown` says so, or the rows it returned could not be sent to the window), the run adds a warning
-after the error. For a write: "The write may or may not have been applied. Check before running it again." For text that does
-not show whether it writes (EXEC, CALL, DO, a block): "If this statement writes, its changes may or may not have been applied.
-Check before running it again." A read says nothing. The dialect reports each statement on its tokens or AST
-(`IDialectService.ReadEffect` into `BatchEffect`), with the transaction it is in: a write in an open transaction went with its
-connection, so it is told as rolled back, unless a COMMIT, or a statement that commits by itself (DDL on MySQL, TiDB, Oracle
-and CockroachDB; BEGIN, FLUSH and table maintenance on MySQL), may have run. Those say that the commit is unknown, never
-"rolled back by the server". After a branch that may not have run (T-SQL IF, WHILE, CATCH), a rollback by a name that may be the
-transaction's own, an earlier GO batch that failed while the run went on, or a procedure on SQL Server and MySQL (it may begin or
-end the caller's transaction), both answers count: a write is told as unknown. "Rolled back by the server" is said only when the
-batch was in a transaction that held work; after a COMMIT that had its answer it would send the user to run committed work again.
-`IDbProvider.OutcomeKnown` keeps the warning away when the server did answer before the
-connection went (a killed session) or the statement never left. ClickHouse has no transactions: an INSERT … SELECT that fails
-part-way keeps the rows it wrote (measured on 26.8: 17,791,248 of 20,000,000 after an error at row 19,000,000), so its
-errors warn when the response's `X-ClickHouse-Summary` counts written rows, or for the codes after which a write may go on (159, 209, 210, 236, 319,
-341, 394, 999). Not seen from the text: a function called by a SELECT that writes; autocommit turned off by an earlier run or by the
-server's default while no transaction is open; `autocommit_before_ddl` turned off on CockroachDB. Tests: `OutcomeUnknownTests`, `ProviderOutcomeTests`, `OutcomeUnknownIntegrationTests`
-(connections cut on real servers, and which statements commit there).
+**A write cut short (2026-12-23).** When a batch the user ran gets no answer (its connection was lost or closed by the
+cancel escalation, `IDbProvider.OutcomeUnknown` says so, or the rows it returned could not be sent to the window), the
+run adds a warning after the error. For a write: "The write may or may not have been applied. Check before running it
+again." For text that does not show whether it writes (EXEC, CALL, DO, a block): "If this statement writes, its
+changes may or may not have been applied. Check before running it again." A read says nothing. The dialect reports the
+run's statements on its tokens or AST (`IDialectService.ReadEffect` into `BatchEffect`), `CutRun` turns that into
+sentences, and **the burden of proof is on the text**. While it settles which transaction is open (plain statements,
+BEGIN, COMMIT, ROLLBACK, the commits a statement implies on that engine, branches and loops that hold only reads and
+plain writes), the reading is certain: a write in an open transaction is told as "rolled back by the server", a cut
+COMMIT as unknown, and work that an answered COMMIT kept is not mentioned. The first thing that leaves it open makes
+the reading uncertain **for the rest of the run**: BEGIN, COMMIT or ROLLBACK in a branch, a loop or TRY … CATCH, after
+a label, or after a GOTO, RETURN or THROW that may skip it; a write in a TRY while a transaction is open (a trigger
+may roll it back, and the CATCH takes the error); SET NOEXEC, PARSEONLY, FMTONLY and SHOWPLAN; EXEC, CALL and blocks
+(not on PostgreSQL and CockroachDB, whose procedures cannot end the caller's transaction, nor on Oracle outside the Tx
+button, where the driver commits each statement); a nested BEGIN TRANSACTION, or a COMMIT of one that was open before
+the run (SQL Server counts them); ROLLBACK TRANSACTION with a name; autocommit turned off, or unknown once the
+transaction from before the run has ended; `completion_type`; a statement that commits on some servers or settings
+only (LOAD INDEX and CACHE INDEX; CockroachDB's DDL in a transaction, `autocommit_before_ddl`, and its RELEASE,
+`force_savepoint_restart`); an earlier GO batch that failed; GO n; a syntax error; a transaction state that could not
+be read. No statement makes it certain again. From there every write or possible write of the cut batch is told as
+"may or may not", a cut batch with a COMMIT says that the commit is unknown when anything before it may be in a
+transaction, and "rolled back" is never said plainly, only "The server rolled back any open transaction, unless a
+statement of this run had committed it: check the data before running the work again.", and only when a transaction
+may have held work. Too careful is accepted; a false "nothing happened" is not. `CutRunPropertyTests` hold this
+against random scripts: a model of each server's transaction rules runs them over every outcome of their branches,
+loops, calls, triggers and failures (a sample where there are too many), cut after every statement in each way a run
+is cut. A connection lost after the last answer is told by what the run left; one closed after the server said that no
+transaction is open is no loss. `IDbProvider.OutcomeKnown` keeps the write warning away when the server did answer
+before the connection went (a killed session) or the statement never left. ClickHouse has no transactions: an INSERT …
+SELECT that fails part-way keeps the rows it wrote (measured on 26.8: 17,791,248 of 20,000,000 after an error at row
+19,000,000), so its errors warn when the response's `X-ClickHouse-Summary` counts written rows, or for the codes after
+which a write may go on (159, 209, 210, 236, 319, 341, 394, 999). Not seen from the text (OPEN-ITEMS): a function
+called by a SELECT that writes; a table without transactions (MyISAM); autocommit or NOEXEC set by an earlier run, or
+autocommit by the server's default, while no transaction is open. Tests: `OutcomeUnknownTests`, `CutRunPropertyTests`,
+`ProviderOutcomeTests`, `OutcomeUnknownIntegrationTests` (connections cut on real servers, and which statements commit
+there).
 
 **Oracle (Phase D4).** `tx.begin` turns the driver's autocommit off and has the server allocate the transaction
 (`DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE)`, §16 "Oracle transactions"); a PL/SQL `BEGIN … END;` block is never taken
