@@ -2181,6 +2181,14 @@ describe("showPlan", () => {
     await A.showPlan(id, "estimated");
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("estimated"));
   });
+  it.each(["estimated", "actual"] as const)("Cassandra has no %s plan: the reason is said without a hint to Explain, and nothing is sent", async (mode) => {
+    useProfiles.setState({ profiles: [ms, pg, { id: "x1", name: "X", engine: "cassandra", environment: "dev", auth: "password" } as never], groups: [] });
+    const id = A.newQueryTab({ profileId: "x1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    await A.showPlan(id, mode);
+    expect(h.rpc).not.toHaveBeenCalled();
+    expect(toasts()).toContain("Cassandra has no EXPLAIN, so there is no query plan to show.");
+  });
   it.each(["estimated", "actual"] as const)("a server that reports no %s plan: the palette and the shortcut say its reason and send nothing", async (mode) => {
     const reason = "The login lacks SHOWPLAN permission in this database.";
     const off = { available: false, reason };

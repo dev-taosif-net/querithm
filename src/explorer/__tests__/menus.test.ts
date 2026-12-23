@@ -113,6 +113,31 @@ describe.each<[Engine, SnapObject["kind"], string | undefined]>([
   });
 });
 
+describe("object menus (Cassandra)", () => {
+  const reason = "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type.";
+  beforeEach(() => useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "cassandra", environment: "dev" } as never] }));
+
+  it("Rename and Find usages say why they are off, on a table and on its columns", () => {
+    const menu = objectMenu(objRow(obj("table")));
+    expect(find(menu, "Rename…").unavailable).toBe(reason);
+    expect(find(menu, "Find usages").unavailable).toBe(reason);
+    const leaf = leafMenu({ ...base, t: "leaf", key: "k", text: "id", icon: "column", tone: "muted", obj: obj("table"), profileId: "p", db: "AppDb", column: "id" } as never);
+    expect(find(leaf, "Rename…").unavailable).toBe(reason);
+    expect(find(leaf, "Find usages").unavailable).toBe(reason);
+  });
+
+  it("Count rows is off: it would read every partition of the cluster", () => {
+    expect(find(objectMenu(objRow(obj("table"))), "Count rows").unavailable).toBe("Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.");
+  });
+});
+
+// The menu names the number of rows the sidecar's script really asks for (the provider's SelectTopScript).
+it.each<[Engine, number]>([["mssql", 1000], ["pg", 1000], ["oracle", 1000], ["cockroachDb", 1000], ["sqlite", 100], ["duckDb", 100], ["mySql", 100], ["tiDb", 100], ["clickHouse", 100], ["cassandra", 100]])(
+  "%s: the first action is Select top %i, as its script reads", (engine, rows) => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    expect(items(objectMenu(objRow(obj("table"))))[0].label).toBe(`Select top ${rows}`);
+  });
+
 describe.each<Engine>(["mssql", "pg"])("object menus (%s)", (engine) => {
   beforeEach(() => useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "prod" } as never] }));
 
@@ -516,7 +541,7 @@ describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the 
 });
 
 // Cancel for metadata calls (ARCHITECTURE §16): Count rows on a server that never answers.
-describe.each(ENGINE_LIST)("Count rows on %s", (engine) => {
+describe.each(ENGINE_LIST.filter((e) => ENGINES[e].countRowsRefusal === null))("Count rows on %s", (engine) => {
   beforeEach(() => {
     resetBusy();
     useUi.setState({ toasts: [] } as never);

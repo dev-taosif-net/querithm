@@ -127,6 +127,13 @@ describe("snippet store", () => {
     expect(snippetsFor([...LIB, blankSnippet({ id: "o1", prefix: "plblock", dialect: "oracle" })], "oracle").map((s) => s.prefix)).toEqual(["audit", "plblock"]);
   });
 
+  it("CQL leaves out the built-in snippets for every dialect, which are SQL it does not have; the user's own stay", () => {
+    const builtInForAll = sn({ id: "builtin:any:sins", prefix: "sins", title: "INSERT … SELECT", dialect: null, builtIn: true });
+    const own = blankSnippet({ id: "c1", prefix: "cqlonly", dialect: "cql" });
+    expect(snippetsFor([...LIB, builtInForAll, own], "cql").map((s) => s.prefix)).toEqual(["audit", "cqlonly"]);
+    for (const d of ["tsql", "pg", "clickHouse", "cockroachDb"] as const) expect(snippetsFor([builtInForAll, own], d).map((s) => s.prefix), d).toEqual(["sins"]);
+  });
+
   it("the snippet editor offers every dialect, the Phase D ones included", () => {
     render(<SnippetEditor snippet={blankSnippet({ prefix: "x" })} close={() => {}} />);
     const options = [...document.querySelectorAll("option")].map((o) => o.getAttribute("value"));

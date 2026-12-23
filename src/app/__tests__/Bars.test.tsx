@@ -624,8 +624,8 @@ describe("TopBar: Plan and Tx follow what the server reports", () => {
     }
   });
 
-  it("ClickHouse is the engine whose Tx is greyed; its reason stays while a query runs", () => {
-    expect(ENGINE_LIST.filter((e) => !ENGINE_RUN_CAPS[e].transactions.available)).toEqual(["clickHouse"]);
+  it("ClickHouse and Cassandra are the engines whose Tx is greyed; the reason stays while a query runs", () => {
+    expect(ENGINE_LIST.filter((e) => !ENGINE_RUN_CAPS[e].transactions.available)).toEqual(["clickHouse", "cassandra"]);
     onEngine("clickHouse", ENGINE_RUN_CAPS.clickHouse);
     setTab({ profileId: "x1", busy: true });
     render(<TopBar />);
@@ -639,7 +639,20 @@ describe("TopBar: Plan and Tx follow what the server reports", () => {
     available(btn(/^Plan:/));
   });
 
-  it.each(ENGINE_LIST)("%s: Plan and its menu offer what the server reports, with its reason for the rest", async (engine) => {
+  it("Cassandra is the engine without any plan: Plan is greyed with the reason, before the server has said it too", async () => {
+    expect(ENGINE_LIST.filter((e) => !ENGINE_RUN_CAPS[e].estimatedPlan.available)).toEqual(["cassandra"]);
+    for (const caps of [ENGINE_RUN_CAPS.cassandra, {}]) {
+      onEngine("cassandra", caps);
+      render(<TopBar />);
+      unavailable(btn(/^Plan:/));
+      expect(btn(/^Plan:/).getAttribute("title")).toContain("Cassandra has no EXPLAIN, so there is no query plan to show.");
+      await userEvent.setup().click(btn(/^Plan:/));
+      expect(h.a.showPlan).not.toHaveBeenCalled();
+      cleanup();
+    }
+  });
+
+  it.each(ENGINE_LIST.filter((e) => ENGINE_RUN_CAPS[e].estimatedPlan.available))("%s: Plan and its menu offer what the server reports, with its reason for the rest", async (engine) => {
     const user = userEvent.setup();
     const caps = ENGINE_RUN_CAPS[engine];
     onEngine(engine, caps);

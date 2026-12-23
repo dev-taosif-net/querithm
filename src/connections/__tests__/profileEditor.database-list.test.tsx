@@ -108,6 +108,29 @@ describe.each(LISTED)("Database list on %s", (engine) => {
   });
 });
 
+// Phase D8 (hidden engine): the same list, by the engine's own word.
+describe("Keyspace list on Cassandra", () => {
+  it("the field, its hint, its list and the result all say keyspace", async () => {
+    render(<ProfileEditor preset="cassandra" onClose={() => {}} />);
+    expect(screen.queryByLabelText("Database")).toBeNull();
+    const field = screen.getByLabelText("Keyspace") as HTMLInputElement;
+    expect(field.placeholder).toBe("(none)");
+    expect(hint()).toContain("Test connection lists this server's keyspaces");
+    await testAndWait();
+    expect(testCalls()[0].listDatabases).toBe(true);
+    expect(screen.getByText(/Connected: 16\.0 \(3 ms\) · 3 keyspaces/)).toBeTruthy();
+    await settle();
+    expect(hint()).toBe("3 keyspaces found. Click the field to choose one, or type a name.");
+    await userEvent.click(field);
+    const keyspaces = screen.getByRole("listbox", { name: "Keyspaces on this server" });
+    expect(within(keyspaces).getByText("System keyspaces")).toBeTruthy();
+    await userEvent.click(within(keyspaces).getByRole("option", { name: /^sales/ }));
+    expect(field.value).toBe("sales");
+    // Nothing on the page calls them databases.
+    expect(document.querySelector("[data-q-modal-box]")!.textContent).not.toMatch(/databases?\b/i);
+  });
+});
+
 describe("Database list: the field and its button", () => {
   it("typing in the open field filters the list, ↓ and Enter pick, and Escape leaves the dialog open", async () => {
     const onClose = vi.fn();

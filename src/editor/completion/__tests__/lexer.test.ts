@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { DIALECT_LIST } from "../../../engines";
 import type { Dialect } from "../../../ipc/contract";
 import { CACHE_MAX_CHARS, clearTokenCache, getStream, retainTokenStreams, tokenCacheSize, tokenize, type Token } from "../lexer";
 
@@ -27,6 +28,18 @@ describe("lexer: comments", () => {
   it("closed block comment is not open", () => expect(one("/* x */").open).toBeUndefined());
   it("comments are merged into source order with code", () => {
     expect(kt("SELECT /*c*/ 1 -- d")).toEqual(["keyword:SELECT", "comment:/*c*/", "number:1", "comment:-- d"]);
+  });
+});
+
+describe("lexer: CQL", () => {
+  it("-- and // both start a line comment; elsewhere // is two operators", () => {
+    expect(kt("a // b\n-- c\nd", "cql")).toEqual(["ident:a", "comment:// b", "comment:-- c", "ident:d"]);
+    for (const d of DIALECT_LIST.filter((x) => x !== "cql")) expect(tokenize("a // b", d).some((t) => t.kind === "comment"), d).toBe(false);
+  });
+  it("comments do not nest", () => expect(kt("/* a /* b */ c", "cql")).toEqual(["comment:/* a /* b */", "ident:c"]));
+  it("$$ strings take no tag, and a double-quoted name is a name", () => {
+    expect(kt("$$ it's -- $$ x", "cql")).toEqual(["string:$$ it's -- $$", "ident:x"]);
+    expect(one('"My ""T"""', "cql")).toMatchObject({ kind: "qident", value: 'My "T"' });
   });
 });
 
