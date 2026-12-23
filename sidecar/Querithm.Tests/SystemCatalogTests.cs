@@ -20,7 +20,7 @@ public class SystemCatalogTests
     public static TheoryData<string, int, int> Engines => new()
     {
         // engine, at least this many relations, at least this many routine overloads
-        { "mssql", 500, 0 }, { "pg", 150, 1000 }, { "mysql", 200, 0 }, { "oracle", 1500, 300 }, { "duckdb", 40, 800 }, { "sqlite", 30, 0 },
+        { "mssql", 500, 0 }, { "pg", 150, 1000 }, { "mysql", 200, 0 }, { "oracle", 1500, 300 }, { "duckdb", 40, 800 }, { "sqlite", 30, 0 }, { "cassandra", 0, 134 },
     };
 
     [Theory]
@@ -65,6 +65,20 @@ public class SystemCatalogTests
         Assert.Contains("SYSDATE", SystemCatalog.For("oracle")!.Niladic);
         Assert.Contains("CURRENT_DATE", SystemCatalog.For("pg")!.Niladic);
         Assert.Contains(SystemCatalog.For("duckdb")!.Routines, r => r.Name == "list_transform");
+    }
+
+    /// <summary>Phase D8: only Cassandra's functions carry the versions that have them; every other list is the fixture server's.</summary>
+    [Fact]
+    public void Versions_stand_beside_cassandras_functions_only()
+    {
+        Assert.All(new[] { "mssql", "pg", "mysql", "oracle", "duckdb", "sqlite" }, e => Assert.Null(SystemCatalog.For(e)!.Versions));
+        var c = SystemCatalog.For("cassandra")!;
+        Assert.Equal(c.Routines.Count, c.Versions!.Count);
+        Assert.All(c.Versions, v => Assert.Contains(v.Since, new[] { "4.0", "4.1", "5.0" }));
+        RoutineVersions Of(string name) => c.Versions[c.Routines.Select((r, i) => (r, i)).First(x => x.r.Name == name).i];
+        Assert.Equal(new RoutineVersions("4.0", "5.0", null, "toTimestamp"), Of("dateOf"));
+        Assert.Equal(new RoutineVersions("4.0", null, "5.0", "to_date"), Of("toDate"));
+        Assert.Equal(new RoutineVersions("5.0", null, null, null), Of("to_date"));
     }
 
     // ------------------------------------------------------------------------------------------ tier 2
@@ -258,6 +272,7 @@ public class SystemCatalogTimingTests(Xunit.Abstractions.ITestOutputHelper outpu
     [InlineData("oracle")]
     [InlineData("duckdb")]
     [InlineData("sqlite")]
+    [InlineData("cassandra")]
     public void A_catalog_loads_within_its_first_use_budget(string engine)
     {
         SystemCatalog.Load(engine); // JIT

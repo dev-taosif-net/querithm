@@ -6,8 +6,8 @@ namespace Querithm.Core.Logging;
 
 /// <summary>
 /// §13 rule 1: replaces any known secret, Password=..., pwd=..., passphrase: ..., token=..., api_key: ..., --password x,
-/// scheme://user:password@, Authorization: ... and JSON secret fields with *** before a message leaves the sidecar. Regex
-/// here runs over log text, not query text.
+/// scheme://user:password@, Authorization: ..., JSON secret fields and a CQL map's ('password': 'x') with *** before a
+/// message leaves the sidecar. Regex here runs over log text, not query text.
 /// </summary>
 public static partial class LogScrubber
 {
@@ -44,6 +44,11 @@ public static partial class LogScrubber
 
     [GeneratedRegex(@"(?i)(""(?:" + JsonKeys + @")""\s*:\s*)""(?:[^""\\]|\\.)*""")]
     private static partial Regex JsonSecretField();
+
+    // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in quotes (doubled inside), between $$, a number or a
+    // uuid; and the map's element: m['password'] = 'x'.
+    [GeneratedRegex(@"(?i)('(?:[a-z0-9_\-]*?(?:password|passphrase|pwd|secret|token|credentials?|(?:api|access|private)[_\-]?key)|(?:[a-z0-9_\-]*[_\-])?pass)'\s*(?::|\]\s*=)\s*)(?:'((?:[^']|'')*)'?|\$\$((?:(?!\$\$).)*)(?:\$\$)?|""((?:[^""]|"""")*)""?|([0-9][^\s,}]*|[0-9a-f]{8}-[^\s,}]*))", RegexOptions.Singleline)]
+    private static partial Regex QuotedMapField();
 
     // A secret field holding an array (PT6-5): {"password":["x"]}.
     [GeneratedRegex(@"(?i)(""(?:" + JsonKeys + @")""\s*:\s*)\[[^\]]*\]")]
@@ -147,6 +152,12 @@ public static partial class LogScrubber
         s = ArgvJson().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}***\""; });
         s = ArgvBare().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}***"; });
         s = AccessToken().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}=***"; });
+        // Last: a value nothing closes runs to the end of the text, and must not take a bracket or quote the patterns above need.
+        s = QuotedMapField().Replace(s, m =>
+        {
+            if (m.Groups[2].Value + m.Groups[3].Value + m.Groups[4].Value + m.Groups[5].Value is { Length: > 0 } value) masked?.Add(value);
+            return $"{m.Groups[1].Value}'***'";
+        });
         return s;
     }
 

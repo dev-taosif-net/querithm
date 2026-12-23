@@ -169,16 +169,20 @@ public static class SecretRedaction
             if (rules.Extra?.Invoke(tokens, i) is int x and >= 0) AddRun(tokens, x, secret);
         }
         if (secret.Count == 0) return new Redaction(text, []);
-        var sb = new StringBuilder(text);
+        // Written once from the front: a script can hold tens of thousands of secrets (an import of INSERTs with a password column).
+        var sb = new StringBuilder(text.Length);
         var values = new List<string>();
-        foreach (var k in secret.Reverse())
+        var copied = 0;
+        foreach (var k in secret)
         {
             var t = tokens[k];
             if (t.Kind != RedactTokenKind.String) continue;
             values.AddRange(Inner(t.Text));
             // The whole token goes, a prefix too (N'…', E'…', X'…', $$…$$): what is left must not be a literal.
-            sb.Remove(t.Offset, t.Length).Insert(t.Offset, t.Offset > 0 && OperatorChars.Contains(text[t.Offset - 1]) ? " " + Mask : Mask);
+            sb.Append(text, copied, t.Offset - copied).Append(t.Offset > 0 && OperatorChars.Contains(text[t.Offset - 1]) ? " " + Mask : Mask);
+            copied = t.Offset + t.Length;
         }
+        sb.Append(text, copied, text.Length - copied);
         return new Redaction(sb.ToString(), values.Where(v => v.Length >= 3).Distinct().OrderByDescending(v => v.Length).ToArray());
     }
 
@@ -312,6 +316,14 @@ public static class SecretRedaction
         if (literal.Length > 0 && (char.IsLetterOrDigit(literal[0]) || literal[0] == '_') && literal.IndexOfAny(['\'', '"', '$']) < 0)
         {
             yield return literal;
+            yield break;
+        }
+        // $$pw$$ (CQL), $tag$pw$tag$ (PostgreSQL): what stands between the two delimiters, quotes and all.
+        if (literal.Length > 1 && literal[0] == '$' && literal.IndexOf('$', 1) is var tagEnd and > 0)
+        {
+            var delimiter = literal[..(tagEnd + 1)];
+            yield return literal.Length >= 2 * delimiter.Length && literal.EndsWith(delimiter, StringComparison.Ordinal)
+                ? literal[delimiter.Length..^delimiter.Length] : literal[delimiter.Length..];
             yield break;
         }
         var open = literal.IndexOfAny(['\'', '"']);

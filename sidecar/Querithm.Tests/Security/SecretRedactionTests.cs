@@ -3,6 +3,7 @@ using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core.Monitoring;
 using Querithm.Core.Store;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.PgSql;
@@ -106,6 +107,117 @@ public class SecretRedactionTests
     [Theory]
     [MemberData(nameof(Sqlite))]
     public void Sqlite_secrets_are_masked_on_its_tokens(string sql, string expected) => Assert.Equal(expected, Redact(new SqliteLanguageService(), sql));
+
+    public static TheoryData<string, string> Cassandra => new()
+    {
+        { "CREATE ROLE app WITH PASSWORD = 'Hunter2!' AND LOGIN = true", "CREATE ROLE app WITH PASSWORD = <redacted> AND LOGIN = true" },
+        { "ALTER ROLE app WITH LOGIN = true AND PASSWORD = $$Hunter2!$$", "ALTER ROLE app WITH LOGIN = true AND PASSWORD = <redacted>" },
+        { "CREATE ROLE app WITH HASHED PASSWORD = '$2a$10$abc'", "CREATE ROLE app WITH HASHED PASSWORD = <redacted>" },
+        { "CREATE ROLE app WITH password='it''s'", "CREATE ROLE app WITH password= <redacted>" },
+        { "CREATE USER u WITH PASSWORD 'pw1' SUPERUSER", "CREATE USER u WITH PASSWORD <redacted> SUPERUSER" },
+        { "ALTER USER u WITH HASHED PASSWORD '$2a$10$abc'", "ALTER USER u WITH HASHED PASSWORD <redacted>" },
+        { "CREATE ROLE r WITH OPTIONS = {'password': 'pw1', 'realm': 'x'}", "CREATE ROLE r WITH OPTIONS = {'password': <redacted>, 'realm': 'x'}" },
+        { "CREATE ROLE r WITH OPTIONS = {'bind_password':'pw1', 'access_token' : $$t1$$}", "CREATE ROLE r WITH OPTIONS = {'bind_password': <redacted>, 'access_token' : <redacted>}" },
+        { "CREATE ROLE r WITH OPTIONS = {'a': 'b'} AND PASSWORD = 'pw1'", "CREATE ROLE r WITH OPTIONS = {'a': 'b'} AND PASSWORD = <redacted>" },
+        { "CREATE ROLE r WITH PASSWORD = 'pw1' // PASSWORD\nAND LOGIN = true", "CREATE ROLE r WITH PASSWORD = <redacted> // PASSWORD\nAND LOGIN = true" },
+        { "CREATE ROLE r WITH PASSWORD /* the new one */ = -- here\n 'pw1'", "CREATE ROLE r WITH PASSWORD /* the new one */ = -- here\n <redacted>" },
+        { "/* /* */ ALTER ROLE r WITH PASSWORD = 'pw1'", "/* /* */ ALTER ROLE r WITH PASSWORD = <redacted>" },
+        { "LOGIN app 'pw1'", "LOGIN app <redacted>" },
+        { "login \"App\" 'pw1';\nSELECT 1", "login \"App\" <redacted>;\nSELECT 1" },
+        { "LOGIN app p@ss w0rd\nSELECT 1", "LOGIN app <redacted>\nSELECT 1" },
+        { "SELECT 1\nLOGIN app 'pw1'", "SELECT 1\nLOGIN app <redacted>" },
+        { "CREATE ROLE r WITH PASSWORD = 'open", "CREATE ROLE r WITH PASSWORD = <redacted>" },
+        // Double quotes: the server refuses it, and the text is kept in the history all the same.
+        { "CREATE ROLE app WITH PASSWORD = \"Hunter2!\"", "CREATE ROLE app WITH PASSWORD = <redacted>" },
+        { "CREATE USER app WITH PASSWORD \"Hunter2!\" SUPERUSER", "CREATE USER app WITH PASSWORD <redacted> SUPERUSER" },
+        { "CREATE ROLE r WITH OPTIONS = {'password': \"pw1\"}", "CREATE ROLE r WITH OPTIONS = {'password': <redacted>}" },
+        { "CREATE ROLE r WITH OPTIONS = {'privateKey': 'k1', 'accessKey': 'k2', 'pass': 'p1', 'access_credentials': 'c1'}", "CREATE ROLE r WITH OPTIONS = {'privateKey': <redacted>, 'accessKey': <redacted>, 'pass': <redacted>, 'access_credentials': <redacted>}" },
+        // A map's value may be a number or a uuid (valid for OPTIONS), and what the server refuses is kept too.
+        { "CREATE ROLE r WITH OPTIONS = {'password': 12345678, 'n': 5}", "CREATE ROLE r WITH OPTIONS = {'password': <redacted>, 'n': 5}" },
+        { "CREATE ROLE r WITH OPTIONS = {'api_token':5b6962dd-3f90-4c93-8f61-eabfa4a803e2}", "CREATE ROLE r WITH OPTIONS = {'api_token': <redacted>}" },
+        { "CREATE ROLE r WITH OPTIONS = {'password': hunter2!, 'use_token': true}", "CREATE ROLE r WITH OPTIONS = {'password': <redacted>, 'use_token': true}" },
+        { "ALTER ROLE r WITH PASSWORD = Hunter2! AND LOGIN = true", "ALTER ROLE r WITH PASSWORD = <redacted> AND LOGIN = true" },
+        { "CREATE USER u WITH PASSWORD ab--cd", "CREATE USER u WITH PASSWORD <redacted>" },
+        { "SELECT 1\nCREATE ROLE r WITH LOGIN = true AND PASSWORD = 12345678;", "SELECT 1\nCREATE ROLE r WITH LOGIN = true AND PASSWORD = <redacted>;" },
+        // One element of a map.
+        { "UPDATE t SET settings['password'] = 'Hunter2!', settings['realm'] = 'x' WHERE id = 1", "UPDATE t SET settings['password'] = <redacted>, settings['realm'] = 'x' WHERE id = 1" },
+        { "UPDATE t SET settings['api_token']=12345678 WHERE id = 1 IF settings['password'] = $$old$$", "UPDATE t SET settings['api_token']= <redacted> WHERE id = 1 IF settings['password'] = <redacted>" },
+        { "UPDATE t SET m['api_token'] = ?, m['id_token'] = uuid(), m['sort_key'] = 'eu' WHERE id = 1", "UPDATE t SET m['api_token'] = ?, m['id_token'] = uuid(), m['sort_key'] = 'eu' WHERE id = 1" },
+        // LOGIN however it was typed, to the end of its line.
+        { "LOGIN 1app 'pw1'", "LOGIN 1app <redacted>" },
+        { "LOGIN -u app -p pw1", "LOGIN -u <redacted>" },
+        { "LOGIN app ab--cd", "LOGIN app <redacted>" },
+        { "LOGIN app //pw1", "LOGIN app <redacted>" },
+        { "LOGIN app/**/'pw1'", "LOGIN app<redacted>" },
+        { "LOGIN app'pw1' -- the test user", "LOGIN app<redacted> -- the test user" },
+        { "SELECT * FROM t\nLOGIN app pw1\nSELECT 1", "SELECT * FROM t\nLOGIN app <redacted>\nSELECT 1" },
+        { "SELECT * FROM t WHERE id = 1 -- first\r\n  LOGIN app pw1", "SELECT * FROM t WHERE id = 1 -- first\r\n  LOGIN app <redacted>" },
+        // … and whatever the statement before it ends with.
+        { "CREATE ROLE app WITH PASSWORD = 'pw1' AND LOGIN = true\nLOGIN app pw1", "CREATE ROLE app WITH PASSWORD = <redacted> AND LOGIN = true\nLOGIN app <redacted>" },
+        { "LIST ROLES NORECURSIVE\nLOGIN app pw1", "LIST ROLES NORECURSIVE\nLOGIN app <redacted>" },
+        { "DESCRIBE SCHEMA\nLOGIN app pw1", "DESCRIBE SCHEMA\nLOGIN app <redacted>" },
+        { "ALTER TABLE t ADD tags set<text>\nLOGIN app pw1", "ALTER TABLE t ADD tags set<text>\nLOGIN app <redacted>" },
+        { "DELETE FROM t WHERE id = 1 IF EXISTS\nLOGIN app pw1", "DELETE FROM t WHERE id = 1 IF EXISTS\nLOGIN app <redacted>" },
+        { "SELECT * FROM t ORDER BY id DESC\nLOGIN app pw1", "SELECT * FROM t ORDER BY id DESC\nLOGIN app <redacted>" },
+        // What only looks like one stays as typed.
+        { "SELECT * FROM users WHERE login LIKE 'bob%' AND id = 1", "SELECT * FROM users WHERE login LIKE 'bob%' AND id = 1" },
+        { "SELECT * FROM users WHERE login CONTAINS 'x'", "SELECT * FROM users WHERE login CONTAINS 'x'" },
+        { "INSERT INTO login JSON '{\"id\": 1}'", "INSERT INTO login JSON '{\"id\": 1}'" },
+        { "CREATE TRIGGER a ON shop.login USING 'org.Audit'", "CREATE TRIGGER a ON shop.login USING 'org.Audit'" },
+        { "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'", "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'" },
+        { "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1", "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1" },
+        { "CREATE TABLE u (id int PRIMARY KEY, password \"HashType\", secret_count int)", "CREATE TABLE u (id int PRIMARY KEY, password \"HashType\", secret_count int)" },
+        { "SELECT * FROM t WHERE secret_count = 5", "SELECT * FROM t WHERE secret_count = 5" },
+        { "ALTER TABLE users ADD IF NOT EXISTS\n  login text static", "ALTER TABLE users ADD IF NOT EXISTS\n  login text static" },
+        { "CREATE ROLE password WITH LOGIN = true", "CREATE ROLE password WITH LOGIN = true" },
+        { "CREATE ROLE r WITH GENERATED PASSWORD AND LOGIN = true", "CREATE ROLE r WITH GENERATED PASSWORD AND LOGIN = true" },
+        { "ALTER ROLE r WITH PASSWORD = :pw", "ALTER ROLE r WITH PASSWORD = :pw" },
+        { "INSERT INTO t (id, m) VALUES (1, {'sort_key': 'eu', 'compass': 'north', 'api_token': uuid(), 'id_token': system.uuid(), 'access_token': ?})", "INSERT INTO t (id, m) VALUES (1, {'sort_key': 'eu', 'compass': 'north', 'api_token': uuid(), 'id_token': system.uuid(), 'access_token': ?})" },
+        { "LOGIN app\nSELECT 'x'", "LOGIN app\nSELECT 'x'" },
+        { "CREATE TABLE u (\n  id int PRIMARY KEY,\n  login text,\n  name text\n)", "CREATE TABLE u (\n  id int PRIMARY KEY,\n  login text,\n  name text\n)" },
+        { "ALTER TABLE u ADD\n  login text", "ALTER TABLE u ADD\n  login text" },
+        { "SELECT id,\n  login, name\nFROM u WHERE\n  login = 'x' AND name = 'y'", "SELECT id,\n  login, name\nFROM u WHERE\n  login = 'x' AND name = 'y'" },
+        { "SELECT\n  login FROM u", "SELECT\n  login FROM u" },
+        { "ALTER ROLE r WITH SUPERUSER = false AND\n  LOGIN = true", "ALTER ROLE r WITH SUPERUSER = false AND\n  LOGIN = true" },
+        { "INSERT INTO t (id, m) VALUES (1, {'key': 'a', 'monkey': 'b'})", "INSERT INTO t (id, m) VALUES (1, {'key': 'a', 'monkey': 'b'})" },
+        { "SELECT \"password\", \"Name\" FROM \"Users\"", "SELECT \"password\", \"Name\" FROM \"Users\"" },
+        { "CREATE ROLE r WITH LOGIN = true AND SUPERUSER = false", "CREATE ROLE r WITH LOGIN = true AND SUPERUSER = false" },
+        { "CREATE CUSTOM INDEX i ON t (v) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false', 'similarity_function': 'cosine'}", "CREATE CUSTOM INDEX i ON t (v) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false', 'similarity_function': 'cosine'}" },
+        { "SELECT password FROM t WHERE id = 'x' -- PASSWORD = 'in a comment'", "SELECT password FROM t WHERE id = 'x' -- PASSWORD = 'in a comment'" },
+        { "SELECT key FROM t WHERE key = 'x'", "SELECT key FROM t WHERE key = 'x'" },
+        { "SELECT 'PASSWORD' FROM t", "SELECT 'PASSWORD' FROM t" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Cassandra))]
+    public void Cassandra_secrets_are_masked_on_its_tokens(string cql, string expected) => Assert.Equal(expected, Redact(new CassandraLanguageService(), cql));
+
+    [Theory]
+    [InlineData("ALTER ROLE r WITH PASSWORD = $$Hunter2!$$", "near 'Hunter2!'", "near '***'")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = $$Hunter2!$$", "at input '$$Hunter2!$$'", "at input '$$***$$'")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = 'Hunter2!'", "near 'Hunter2!'", "near '***'")]
+    public void An_error_that_quotes_a_secret_is_masked_too(string cql, string error, string masked)
+    {
+        var text = new CassandraLanguageService().RedactSecrets(cql).Mask(error);
+        Assert.DoesNotContain("Hunter2!", text, StringComparison.Ordinal);
+        Assert.Equal(masked.Replace("$$***$$", "***"), text.Replace("$$***$$", "***"));
+    }
+
+    /// <summary>A password without quotes is several tokens to the server; its error names the one it stopped at.</summary>
+    [Theory]
+    [InlineData("ALTER ROLE r WITH PASSWORD = Summer2026-prod", "line 1:29 mismatched input 'Summer2026' (ALTER ROLE r WITH PASSWORD = [Summer2026]-prod)", "line 1:29 mismatched input '***' (ALTER ROLE r WITH PASSWORD = [***]-***)")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = -12345678", "mismatched input '-12345678' (... = [-12345678])", "mismatched input '***' (... = [***])")]
+    [InlineData("CREATE ROLE r WITH OPTIONS = {'password': Hunter2-x9y8}", "(...{'password': Hunter2[-]x9y8})", "(...{'password': ***[-]***})")]
+    [InlineData("SELECT * FROM t\nLOGIN app Hunter2-x9y8 SELECT", "mismatched input 'LOGIN' expecting SELECT (SELECT * FROM t [LOGIN] app Hunter2-x9y8...)", "mismatched input 'LOGIN' expecting SELECT (SELECT * FROM t [LOGIN] app ***-***...)")]
+    public void An_error_that_quotes_a_part_of_an_unquoted_password_is_masked(string cql, string error, string masked) =>
+        Assert.Equal(masked, new CassandraLanguageService().RedactSecrets(cql).Mask(error));
+
+    /// <summary>The reading of '$' literals is shared: PostgreSQL's tags have the same body.</summary>
+    [Theory]
+    [InlineData("CREATE ROLE r PASSWORD $$Hunter2!$$")]
+    [InlineData("CREATE ROLE r PASSWORD $tag$Hunter2!$tag$")]
+    public void A_dollar_quoted_password_is_masked_in_postgresqls_errors(string sql) =>
+        Assert.DoesNotContain("Hunter2!", new PgLanguageService().RedactSecrets(sql).Mask("syntax error at or near \"Hunter2!\""), StringComparison.Ordinal);
 
     [Fact]
     public void The_secret_is_also_masked_in_an_error_that_quotes_it()

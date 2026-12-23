@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.PgSql;
@@ -24,6 +25,7 @@ public sealed class LexicalParityTests
         "duckdb" => new DuckDbLanguageService(),
         "pg" => new PgLanguageService(),
         "mysql" => new MySqlLanguageService(),
+        "cql" => new CassandraLanguageService(),
         _ => throw new ArgumentException(engine),
     };
 
@@ -75,8 +77,36 @@ public sealed class LexicalParityTests
     [InlineData("pg", "UPDATE t SET v = 0 WHERE;")]
     [InlineData("mysql", "DELETE FROM t WHERE")]
     [InlineData("mysql", "UPDATE t SET v = 0 WHERE # c")]
+    [InlineData("cql", "DELETE FROM t WHERE")]
+    [InlineData("cql", "DELETE v FROM t WHERE;")]
+    [InlineData("cql", "UPDATE t SET v = 0 WHERE // c")]
     public void A_trailing_where_counts_as_no_where(string engine, string sql) =>
         Assert.NotEmpty(Lang(engine).Classify(sql).Destructive);
+
+    /// <summary>
+    /// CQL's names are ASCII only and form feed is no blank to it: where another engine glues the character to a name, this
+    /// server's lexer refuses the text (spike S0), so it is reported as not checked and Production asks.
+    /// </summary>
+    [Theory]
+    [InlineData("\u20AC")]
+    [InlineData("\u0085")]
+    [InlineData("\u2028")]
+    [InlineData("\u200C")]
+    [InlineData("\u00A0")]
+    [InlineData("\u3000")]
+    [InlineData("\uFEFF")]
+    [InlineData("\uD83D\uDE00")]
+    [InlineData("\f")]
+    [InlineData("\v")]
+    [InlineData("\0")]
+    public void Cql_reports_a_character_its_lexer_refuses(string c)
+    {
+        var lang = Lang("cql");
+        Assert.NotEmpty(lang.Classify($"DELETE FROM t{c}WHERE id = 1").ParseErrors);
+        Assert.NotEmpty(lang.Classify($"SELECT 1;{c}SELECT 2").ParseErrors);
+        Assert.Empty(lang.Classify($"DELETE FROM \"t{c}\" WHERE id = '{c}' -- {c}").ParseErrors); // in a name, a string or a comment it is text
+        Assert.Empty(lang.Classify("DELETE\tFROM\nt\r\nWHERE id = 1").Destructive);
+    }
 
     /// <summary>T-SQL is classified by ScriptDom, not by these tokenizers: the same texts are destructive or unparsed there.</summary>
     [Theory]
