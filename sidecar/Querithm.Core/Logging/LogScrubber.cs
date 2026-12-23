@@ -46,7 +46,7 @@ public static partial class LogScrubber
     private static partial Regex JsonSecretField();
 
     // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in single quotes (doubled inside) or between $$.
-    [GeneratedRegex(@"(?i)('[a-z0-9_\-]*?(?:password|passphrase|pwd|secret|token|api[_\-]?key)'\s*:\s*)(?:'(?:[^']|'')*'?|\$\$(?:(?!\$\$).)*(?:\$\$)?)", RegexOptions.Singleline)]
+    [GeneratedRegex(@"(?i)('[a-z0-9_\-]*?(?:password|passphrase|pwd|pass|secret|token|credentials?|[_\-]key|(?:api|access|private)key)'\s*:\s*)(?:'((?:[^']|'')*)'?|\$\$((?:(?!\$\$).)*)(?:\$\$)?)", RegexOptions.Singleline)]
     private static partial Regex QuotedMapField();
 
     // A secret field holding an array (PT6-5): {"password":["x"]}.
@@ -141,7 +141,6 @@ public static partial class LogScrubber
         s = UriUserInfo().Replace(s, m => { masked?.Add(m.Groups[2].Value); return $"{m.Groups[1].Value}:***@"; });
         s = AuthorizationHeader().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}: ***"; });
         s = JsonSecretField().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}\"***\""; });
-        s = QuotedMapField().Replace(s, m => { masked?.Add(m.Value[m.Groups[1].Length..].Trim('\'', '$')); return $"{m.Groups[1].Value}'***'"; });
         s = JsonSecretArray().Replace(s, m => $"{m.Groups[1].Value}[\"***\"]");
         s = EscapedJsonSecretField().Replace(s, m =>
         {
@@ -152,6 +151,12 @@ public static partial class LogScrubber
         s = ArgvJson().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}***\""; });
         s = ArgvBare().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}***"; });
         s = AccessToken().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}=***"; });
+        // Last: a value nothing closes runs to the end of the text, and must not take a bracket or quote the patterns above need.
+        s = QuotedMapField().Replace(s, m =>
+        {
+            if (m.Groups[2].Value + m.Groups[3].Value is { Length: > 0 } value) masked?.Add(value);
+            return $"{m.Groups[1].Value}'***'";
+        });
         return s;
     }
 

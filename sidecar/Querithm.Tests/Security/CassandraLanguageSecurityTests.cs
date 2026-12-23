@@ -127,6 +127,12 @@ public class CassandraLanguageSecurityTests
     [InlineData("failed: CREATE ROLE r WITH OPTIONS = {'password': 'pw1-x', 'a': 'b'}", "failed: CREATE ROLE r WITH OPTIONS = {'password': '***', 'a': 'b'}")]
     [InlineData("failed: {'bind_password' : 'it''s', 'a': 'b'}", "failed: {'bind_password' : '***', 'a': 'b'}")]
     [InlineData("failed: {'api_key':$$k'1$$}", "failed: {'api_key':'***'}")]
+    [InlineData("failed: {'privateKey': 'k1', 'credentials': 'c1', 'pass': 'p1'}", "failed: {'privateKey': '***', 'credentials': '***', 'pass': '***'}")]
+    [InlineData("failed: {'password': 'open", "failed: {'password': '***'")]
+    [InlineData("failed: {'password': 'Hunter2$'} then Hunter2$ again", "failed: {'password': '***'} then *** again")]
+    [InlineData("failed: {'password': $$pa$$$$} x", "failed: {'password': '***'$$} x")]
+    // The patterns for JSON come first: a value that looks like a map does not take their closing quote.
+    [InlineData("{\"password\":[\"x 'token': 'y\"]}", "{\"password\":[\"***\"]}")]
     [InlineData("options {'class': 'SimpleStrategy', 'replication_factor': '1'}", "options {'class': 'SimpleStrategy', 'replication_factor': '1'}")]
     public void A_cql_maps_secret_never_reaches_a_log(string line, string scrubbed) => Assert.Equal(scrubbed, LogScrubber.Scrub(line));
 }
