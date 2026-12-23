@@ -1,4 +1,5 @@
 -- Cassandra fixture objects for 4.1 and 5.0 (Phase D8). Loaded once by setup.sh, which drops the three keyspaces first.
+-- A new table also goes into the list in setup.sh's objects_state, or a change of its rows is not seen.
 -- Values come from the spike's type sheet (docs/plans/cassandra.md §10). What only 5.0 has is in objects-5.0.cql.
 CREATE KEYSPACE querithm WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};
 USE querithm;

@@ -27,7 +27,8 @@ check "querithm_ro is refused DDL" "has no CREATE permission" cql ro -e 'CREATE 
 check "querithm_ro is refused a function" "has no EXECUTE permission" cql ro -e 'SELECT querithm.total_of(id) FROM querithm.customers'
 check "querithm_ro is refused querithm_private" "has no SELECT permission" cql ro -e 'SELECT * FROM querithm_private.payroll'
 
-check "the 1,000,000-row table is complete" "1000000" cql admin -e 'PAGING 5000; SELECT COUNT(*) FROM querithm_bench.rows_1m'
+count_rows() { cql admin -f /tmp/querithm/rows_summary.cql | awk '$2 == "|" && $1 ~ /^[0-9]+$/ { n += $1 } END { print "[" n "]" }'; } # setup.sh wrote the file
+check "the 1,000,000-row table is complete" "[1000000]" count_rows
 check "seven rows of every type" "(7 rows)" cql admin -e 'SELECT id FROM querithm.all_types'
 check "counters" "-7" cql admin -e "SELECT hits FROM querithm.page_hits WHERE page = '/home'"
 check "the materialized view" "(2 rows)" cql admin -e "SELECT name FROM querithm.customers_by_city WHERE city = 'Dhaka'"

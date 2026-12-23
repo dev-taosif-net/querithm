@@ -17,9 +17,10 @@ fail() { echo "querithm: $*" >&2; exit 1; }
 quoted() { printf %s "${1//\'/\'\'}"; }
 
 # cqlsh's settings, and one credentials file per role, so no password is on a command line. `validate` does nothing in these
-# versions of cqlsh: their driver accepts any certificate. check.sh checks the certificate.
+# versions of cqlsh: their driver accepts any certificate. check.sh checks the certificate. The precision shows every digit, so a
+# changed number changes the text of `objects_state`.
 {
-  printf '[connection]\nhostname = 127.0.0.1\nport = 9042\nrequest_timeout = 120\ntimeout = 20\n'
+  printf '[ui]\nfloat_precision = 9\ndouble_precision = 17\n[connection]\nhostname = 127.0.0.1\nport = 9042\nrequest_timeout = 120\ntimeout = 20\n'
   [ -z "${QUERITHM_TLS_SAN:-}" ] || printf 'ssl = true\n[ssl]\ncertfile = /var/lib/cassandra/querithm-tls/ca.crt\nvalidate = true\n'
 } > "$work/cqlshrc"
 credentials() { printf '[plain_text_auth]\nusername = %s\npassword = %s\n' "$2" "$3" > "$work/$1.credentials"; }
@@ -51,24 +52,39 @@ CQL
 cql admin -f "$work/roles.cql"
 say "roles ready"
 
-# What a part left in the database, as text: the schema and the rows.
+# What a part left in the database, as text: the schema, and the rows or what tells of a change in them.
+schema() {
+  local kind
+  for kind in keyspaces tables columns views indexes types functions aggregates; do echo "SELECT * FROM system_schema.$kind WHERE keyspace_name IN ($1);"; done
+}
 objects_state() {
-  local spaces="('querithm', 'querithm_private', 'QuerithmMixed')" kind table
-  local tables=(querithm.{all_types,out_of_range,sensor_readings,page_hits,customers} querithm_private.payroll '"QuerithmMixed"."OrderItems"' '"QuerithmMixed".orderitems')
+  local table tables=(querithm.{all_types,out_of_range,sensor_readings,page_hits,customers} querithm_private.payroll '"QuerithmMixed"."OrderItems"' '"QuerithmMixed".orderitems')
   [[ $CASSANDRA_VERSION == 4.* ]] || tables+=(querithm.documents)
   {
-    for kind in tables columns views indexes types functions aggregates; do echo "SELECT * FROM system_schema.$kind WHERE keyspace_name IN $spaces;"; done
+    schema "'querithm', 'querithm_private', 'QuerithmMixed'"
     for table in "${tables[@]}"; do echo "SELECT * FROM $table;"; done
     # As JSON from the server: cqlsh's driver cannot read vectors of text or lists.
     [[ $CASSANDRA_VERSION == 4.* ]] || echo "SELECT JSON * FROM querithm.vector_types;"
   } > "$work/objects_state.cql"
   cql admin -f "$work/objects_state.cql"
 }
-# The server counts in pieces of the client's page size: at cqlsh's 100 it does not finish within its 10 s limit.
 rows_state() {
-  local try
-  for try in 1 2 3; do cql admin -e 'PAGING 5000; SELECT COUNT(*) FROM querithm_bench.rows_1m' | grep -oE '^ +[0-9]+$' && return; done
-  return 1
+  schema "'querithm_bench'" > "$work/rows_state.cql"
+  cql admin -f "$work/rows_state.cql" && rows_summary
+}
+# How many rows and values, and the newest write of each column, which any later write moves. In 16 token ranges: the server
+# gives a statement about 10 s; with every CPU busy one count over all rows failed 16 times of 16, the ranges 0 of 16. It
+# counts in pieces of the client's page size, so cqlsh's 100 would be slow. check.sh runs the same file.
+{
+  echo 'PAGING 5000;'
+  for ((i = -8; i < 8; i++)); do
+    echo "SELECT COUNT(*), COUNT(amount), COUNT(price), COUNT(label), MAX(WRITETIME(amount)), MAX(WRITETIME(price)), MAX(WRITETIME(label)) FROM querithm_bench.rows_1m WHERE token(bucket) >= $((i << 60)) AND token(bucket) <= $(((i << 60) + (1 << 60) - 1));"
+  done
+} > "$work/rows_summary.cql"
+rows_summary() {
+  local out
+  out=$(cql admin -f "$work/rows_summary.cql") || return 1
+  grep -E '^ +[0-9]+ \|' <<< "$out"
 }
 
 # due <part> <its files>: true when the part must be loaded: not yet on this volume, its files changed, its last load was cut
@@ -78,9 +94,9 @@ due() {
   local part=$1
   rm -rf "${work:?}/$part"
   mkdir "$work/$part"
-  cp "${@:2}" "$work/$part/"
+  cp "${@:2}" "$work/$part/" || fail "cannot copy the seed files of $part" # `set -e` is off here: due runs in an `if`
   if [ -f "$marks/$part" ] && "${part}_state" > "$work/$part.state" 2> /dev/null && [ "$(mark "$part")" = "$(cat "$marks/$part")" ]; then return 1; fi
-  rm -f "$marks/$part"
+  rm -f "$marks/$part" || fail "cannot remove the mark of $part"
 }
 mark() { cat "$work/$1"/* "$work/$1.state" | sha256sum; }
 loaded() {
@@ -103,7 +119,7 @@ if due rows "$seed/rows.cql" "$seed/rows.py"; then
   cql admin -e 'DROP KEYSPACE IF EXISTS querithm_bench'
   cql admin -f "$work/rows/rows.cql"
   python3 "$work/rows/rows.py" 9042 "$work/admin.credentials" ${QUERITHM_TLS_SAN:+/var/lib/cassandra/querithm-tls/ca.crt}
-  count=$(rows_state | tr -d ' ') || true
+  count=$(rows_summary | awk '{ n += $1 } END { print n }') || true
   [ "$count" = 1000000 ] || fail "rows_1m has ${count:-unreadable} rows, not 1000000"
   nodetool flush
   loaded rows
