@@ -47,10 +47,10 @@ public class CqlTimingTests(Xunit.Abstractions.ITestOutputHelper output)
         [
             string.Concat(Enumerable.Repeat("/* ", 200_000)), new string('(', 500_000), string.Concat(Enumerable.Repeat("BEGIN BATCH ", 50_000)), new string('\'', 500_001),
             string.Concat(Enumerable.Repeat("$$ ", 200_001)), "DELETE FROM t WHERE " + string.Concat(Enumerable.Repeat("a = 1 AND ", 60_000)), new string('#', 500_000), new string('1', 500_000),
-            string.Concat(Enumerable.Repeat("1h", 250_000)), string.Concat(Enumerable.Repeat("DELETE ", 60_000)), "SELECT " + new string('-', 500_000), string.Concat(Enumerable.Repeat("LOGIN a b\n", 30_000)),
+            string.Concat(Enumerable.Repeat("1h", 250_000)), string.Concat(Enumerable.Repeat("DELETE ", 60_000)), "SELECT " + new string('-', 500_000), string.Concat(Enumerable.Repeat("LOGIN a b\n", 100_000)),
             // One line of many short statements: the work per statement must not grow with what stands before it.
             string.Concat(Enumerable.Repeat("x;", 500_000)), string.Concat(Enumerable.Repeat("DROP;", 100_000)), string.Concat(Enumerable.Repeat("SELECT 1;", 100_000)), string.Concat(Enumerable.Repeat("DELETE FROM t WHERE a IN (1);", 30_000)),
-            string.Concat(Enumerable.Repeat("LOGIN a b;", 60_000)), string.Concat(Enumerable.Repeat("\nLOGIN", 60_000)), "LOGIN " + string.Concat(Enumerable.Repeat("a ", 200_000)),
+            string.Concat(Enumerable.Repeat("LOGIN a b;", 60_000)), string.Concat(Enumerable.Repeat("CREATE ROLE a WITH PASSWORD = b AND PASSWORD = c ", 20_000)), "{" + string.Concat(Enumerable.Repeat("'token':1x", 60_000)) + "(", string.Concat(Enumerable.Repeat("\nLOGIN", 60_000)), "LOGIN " + string.Concat(Enumerable.Repeat("a ", 200_000)),
             "BEGIN BATCH " + string.Concat(Enumerable.Repeat("DELETE FROM t WHERE a = 1 ", 30_000)), string.Concat(Enumerable.Repeat("{:", 200_000)), "CREATE MATERIALIZED VIEW v AS " + string.Concat(Enumerable.Repeat("SELECT CREATE VIEW ", 40_000)),
         ];
         var service = new CassandraLanguageService();

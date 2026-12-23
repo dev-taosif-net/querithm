@@ -45,8 +45,8 @@ public static partial class LogScrubber
     [GeneratedRegex(@"(?i)(""(?:" + JsonKeys + @")""\s*:\s*)""(?:[^""\\]|\\.)*""")]
     private static partial Regex JsonSecretField();
 
-    // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in single quotes (doubled inside) or between $$.
-    [GeneratedRegex(@"(?i)('[a-z0-9_\-]*?(?:password|passphrase|pwd|pass|secret|token|credentials?|[_\-]key|(?:api|access|private)key)'\s*:\s*)(?:'((?:[^']|'')*)'?|\$\$((?:(?!\$\$).)*)(?:\$\$)?)", RegexOptions.Singleline)]
+    // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in quotes (doubled inside), between $$, a number or a uuid.
+    [GeneratedRegex(@"(?i)('(?:[a-z0-9_\-]*?(?:password|passphrase|pwd|secret|token|credentials?|(?:api|access|private)[_\-]?key)|(?:[a-z0-9_\-]*[_\-])?pass)'\s*:\s*)(?:'((?:[^']|'')*)'?|\$\$((?:(?!\$\$).)*)(?:\$\$)?|""((?:[^""]|"""")*)""?|([0-9][^\s,}]*|[0-9a-f]{8}-[^\s,}]*))", RegexOptions.Singleline)]
     private static partial Regex QuotedMapField();
 
     // A secret field holding an array (PT6-5): {"password":["x"]}.
@@ -154,7 +154,7 @@ public static partial class LogScrubber
         // Last: a value nothing closes runs to the end of the text, and must not take a bracket or quote the patterns above need.
         s = QuotedMapField().Replace(s, m =>
         {
-            if (m.Groups[2].Value + m.Groups[3].Value is { Length: > 0 } value) masked?.Add(value);
+            if (m.Groups[2].Value + m.Groups[3].Value + m.Groups[4].Value + m.Groups[5].Value is { Length: > 0 } value) masked?.Add(value);
             return $"{m.Groups[1].Value}'***'";
         });
         return s;

@@ -129,6 +129,10 @@ public class CassandraLanguageSecurityTests
     [InlineData("failed: {'api_key':$$k'1$$}", "failed: {'api_key':'***'}")]
     [InlineData("failed: {'privateKey': 'k1', 'credentials': 'c1', 'pass': 'p1'}", "failed: {'privateKey': '***', 'credentials': '***', 'pass': '***'}")]
     [InlineData("failed: {'password': 'open", "failed: {'password': '***'")]
+    [InlineData("failed: {'password': 12345678, 'n': 5}", "failed: {'password': '***', 'n': 5}")]
+    [InlineData("failed: {'api_token': 5b6962dd-3f90-4c93-8f61-eabfa4a803e2}", "failed: {'api_token': '***'}")]
+    [InlineData("failed: {'password': \"pw1\", 'db_pass': 'pw2'}", "failed: {'password': '***', 'db_pass': '***'}")]
+    [InlineData("row {'sort_key': 'north', 'compass': 'north', 'use_token': true}", "row {'sort_key': 'north', 'compass': 'north', 'use_token': true}")]
     [InlineData("failed: {'password': 'Hunter2$'} then Hunter2$ again", "failed: {'password': '***'} then *** again")]
     [InlineData("failed: {'password': $$pa$$$$} x", "failed: {'password': '***'$$} x")]
     // The patterns for JSON come first: a value that looks like a map does not take their closing quote.
