@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Security;
-using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
@@ -52,52 +51,12 @@ internal static class ClickHouseConnections
             : new Endpoint(scheme, host, port, null, RuleOf(p), roots);
     }
 
-    /// <summary>The profile's CA file (PEM, or one DER certificate), or null for the system's trusted CAs.</summary>
-    internal static X509Certificate2Collection? Roots(string? caPath)
-    {
-        if (string.IsNullOrEmpty(caPath)) return null;
-        var roots = new X509Certificate2Collection();
-        try
-        {
-            roots.ImportFromPemFile(caPath);
-            if (roots.Count == 0) roots.Add(X509CertificateLoader.LoadCertificateFromFile(caPath));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
-        {
-            throw new InvalidOperationException($"The CA file {Path.GetFileName(caPath)} could not be read as a certificate: {ex.Message}", ex);
-        }
-        return roots;
-    }
+    /// <summary>The profile's CA file, or null for the system's trusted CAs (<see cref="ServerCertificate.Roots"/>).</summary>
+    internal static X509Certificate2Collection? Roots(string? caPath) => ServerCertificate.Roots(caPath);
 
-    /// <summary>
-    /// The certificate check of <paramref name="rule"/>: a server-auth chain to a trusted root (the CA file's, else the system's)
-    /// and, for Verify full, a certificate issued for <paramref name="host"/> (DNS name or IP address). Null when it passes,
-    /// else what failed.
-    /// </summary>
-    internal static TlsCertReason? CertificateProblem(X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors, CertificateRule rule, string host, X509Certificate2Collection? roots)
-    {
-        if (rule == CertificateRule.None) return null;
-        if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return TlsCertReason.Other;
-        using var leaf = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
-        var now = DateTime.Now;
-        if (leaf.NotAfter < now || leaf.NotBefore > now) return TlsCertReason.Expired;
-        if (roots == null)
-        {
-            if ((errors & SslPolicyErrors.RemoteCertificateChainErrors) != 0) return TlsCertReason.UntrustedRoot;
-        }
-        else
-        {
-            using var custom = new X509Chain();
-            custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            custom.ChainPolicy.CustomTrustStore.AddRange(roots);
-            custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            custom.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1")); // server authentication
-            if (chain != null)
-                foreach (var e in chain.ChainElements) custom.ChainPolicy.ExtraStore.Add(e.Certificate);
-            if (!custom.Build(leaf)) return TlsCertReason.UntrustedRoot;
-        }
-        return rule == CertificateRule.ChainAndName && !leaf.MatchesHostname(host) ? TlsCertReason.NameMismatch : null;
-    }
+    /// <summary>The certificate check of <paramref name="rule"/> (<see cref="ServerCertificate.Problem"/>): null when it passes.</summary>
+    internal static TlsCertReason? CertificateProblem(X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors, CertificateRule rule, string host, X509Certificate2Collection? roots) =>
+        ServerCertificate.Problem(certificate, chain, errors, rule, host, roots);
 
     /// <summary>The driver's settings for a profile: Querithm builds them itself, so nothing from a profile's extras reaches the driver.</summary>
     public static ClickHouseClientSettings Settings(Profile p, Endpoint endpoint, string? secret, string? database)

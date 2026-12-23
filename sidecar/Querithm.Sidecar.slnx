@@ -12,6 +12,7 @@
   <Project Path="Querithm.Intelligence.PgSql/Querithm.Intelligence.PgSql.csproj" />
   <Project Path="Querithm.Intelligence.Sqlite/Querithm.Intelligence.Sqlite.csproj" />
   <Project Path="Querithm.Intelligence.TSql/Querithm.Intelligence.TSql.csproj" />
+  <Project Path="Querithm.Providers.Cassandra/Querithm.Providers.Cassandra.csproj" />
   <Project Path="Querithm.Providers.ClickHouse/Querithm.Providers.ClickHouse.csproj" />
   <Project Path="Querithm.Providers.DuckDb/Querithm.Providers.DuckDb.csproj" />
   <Project Path="Querithm.Providers.MySql/Querithm.Providers.MySql.csproj" />

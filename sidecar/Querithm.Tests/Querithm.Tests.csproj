@@ -20,5 +20,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Querithm.Host\Querithm.Host.csproj" />
     <ProjectReference Include="..\Querithm.Intelligence.Cassandra\Querithm.Intelligence.Cassandra.csproj" />
+    <ProjectReference Include="..\Querithm.Providers.Cassandra\Querithm.Providers.Cassandra.csproj" />
   </ItemGroup>
 </Project>
