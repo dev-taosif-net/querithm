@@ -119,6 +119,7 @@ public class CqlClassifierTests
         { "drop materialized view v", ["drop"] },
         { "DROP ROLE r", ["drop"] },
         { "DROP USER IF EXISTS u", ["drop"] },
+        { "DROP", ["drop"] },
         { "TRUNCATE t", ["truncate"] },
         { "TRUNCATE TABLE shop.t", ["truncate"] },
         { "ALTER TABLE t DROP v", ["alter"] },
@@ -181,6 +182,15 @@ public class CqlClassifierTests
         Assert.Equal("Removes every row of shop.\"Orders\" on all replicas. There is no transaction to roll back.", d.Description);
         Assert.Equal(("TRUNCATE TABLE shop . \"Orders\"", 2), (d.Statement, d.Line));
     }
+
+    [Theory]
+    [InlineData("DROP", "DROP permanently removes the object.")]
+    [InlineData("DROP TABLE t", "DROP TABLE permanently removes the object.")]
+    [InlineData("DROP SCHEMA s", "DROP KEYSPACE permanently removes the keyspace with every table and row in it.")]
+    [InlineData("ALTER", "ALTER changes an existing object.")]
+    [InlineData("ALTER MATERIALIZED VIEW v WITH comment = 'x'", "ALTER MATERIALIZED VIEW changes an existing object.")]
+    [InlineData("DELETE FROM t WHERE id IN (1)", "This DELETE shows a range (such as IN, <, > or token()), so it can remove many rows at once. There is no transaction to roll back.")]
+    public void The_dialogs_words(string cql, string description) => Assert.Equal(description, Assert.Single(Classify(cql).Destructive).Description);
 
     [Theory]
     [InlineData("SELEC 1", 1)]

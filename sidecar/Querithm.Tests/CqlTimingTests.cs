@@ -48,17 +48,29 @@ public class CqlTimingTests(Xunit.Abstractions.ITestOutputHelper output)
             string.Concat(Enumerable.Repeat("/* ", 200_000)), new string('(', 500_000), string.Concat(Enumerable.Repeat("BEGIN BATCH ", 50_000)), new string('\'', 500_001),
             string.Concat(Enumerable.Repeat("$$ ", 200_001)), "DELETE FROM t WHERE " + string.Concat(Enumerable.Repeat("a = 1 AND ", 60_000)), new string('#', 500_000), new string('1', 500_000),
             string.Concat(Enumerable.Repeat("1h", 250_000)), string.Concat(Enumerable.Repeat("DELETE ", 60_000)), "SELECT " + new string('-', 500_000), string.Concat(Enumerable.Repeat("LOGIN a b\n", 30_000)),
+            // One line of many short statements: the work per statement must not grow with what stands before it.
+            string.Concat(Enumerable.Repeat("x;", 500_000)), string.Concat(Enumerable.Repeat("DROP;", 100_000)), string.Concat(Enumerable.Repeat("SELECT 1;", 100_000)), string.Concat(Enumerable.Repeat("DELETE FROM t WHERE a IN (1);", 30_000)),
+            string.Concat(Enumerable.Repeat("LOGIN a b;", 60_000)), string.Concat(Enumerable.Repeat("\nLOGIN", 60_000)), "LOGIN " + string.Concat(Enumerable.Repeat("a ", 200_000)),
             "BEGIN BATCH " + string.Concat(Enumerable.Repeat("DELETE FROM t WHERE a = 1 ", 30_000)), string.Concat(Enumerable.Repeat("{:", 200_000)), "CREATE MATERIALIZED VIEW v AS " + string.Concat(Enumerable.Repeat("SELECT CREATE VIEW ", 40_000)),
         ];
+        var service = new CassandraLanguageService();
         foreach (var s in scripts)
         {
-            var watch = Stopwatch.StartNew();
-            new CassandraLanguageService().Classify(s);
-            new CassandraLanguageService().RedactSecrets(s + " password token");
-            CqlMarkers.Find(s);
-            CqlCompletion.Items(new CompleteParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default);
-            CqlCompletion.Call(new SignatureParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default);
-            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"{s[..30]}: {watch.Elapsed}"); // seconds would mean a quadratic path, not a slow machine
+            Bounded("classify", s, () => service.Classify(s));
+            Bounded("redact", s, () => service.RedactSecrets(s + " password token"));
+            Bounded("markers", s, () => CqlMarkers.Find(s));
+            Bounded("complete", s, () => CqlCompletion.Items(new CompleteParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default));
+            Bounded("signature", s, () => CqlCompletion.Call(new SignatureParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default));
         }
+    }
+
+    /// <summary>Five seconds would mean a path that grows with the square of the text, not a slow machine.</summary>
+    void Bounded(string what, string script, Action action)
+    {
+        var watch = Stopwatch.StartNew();
+        action();
+        var name = script[..Math.Min(24, script.Length)].ReplaceLineEndings(" ");
+        if (watch.Elapsed > TimeSpan.FromMilliseconds(300)) output.WriteLine($"{what} of {name} … ({script.Length:N0}): {watch.ElapsedMilliseconds} ms");
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"{what} of {name} … ({script.Length:N0} characters): {watch.Elapsed}");
     }
 }

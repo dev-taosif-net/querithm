@@ -23,6 +23,7 @@ internal static class CqlClassifier
         var batches = new List<BatchInfo>();
         string? refusal = null, use = null;
         var ddl = false;
+        var unknown = 0;
         foreach (var part in CqlScript.Split(tokens))
         {
             batches.Add(new BatchInfo { Index = batches.Count, StartLine = part.Code[0].Line, EndLine = CassandraLanguageService.EndLine(part), StartOffset = part.Start, Length = part.End - part.Start });
@@ -30,7 +31,7 @@ internal static class CqlClassifier
             foreach (var code in CqlScript.Statements(part))
             {
                 var s = CqlStatement.Read(code);
-                Statement(text, s, findings, errors);
+                Statement(text, s, findings, errors, ref unknown);
                 ddl |= s.Verb is "CREATE" or "ALTER" or "DROP" or "GRANT" or "REVOKE" or "ADD";
                 if (s is { Verb: "USE", Object: { } keyspace }) use = keyspace.Name.Name;
             }
@@ -45,7 +46,7 @@ internal static class CqlClassifier
         };
     }
 
-    static void Statement(string text, CqlStatement s, List<DestructiveFinding> findings, List<CqlLexError> errors)
+    static void Statement(string text, CqlStatement s, List<DestructiveFinding> findings, List<CqlLexError> errors, ref int unknown)
     {
         var code = s.Code;
         void Add(string rule, string description) =>
@@ -55,13 +56,13 @@ internal static class CqlClassifier
         switch (s.Verb)
         {
             case "DROP":
-                Add("drop", s.ObjectType == "KEYSPACE" ? "DROP KEYSPACE permanently removes the keyspace with every table and row in it." : $"DROP {Kind(s)} permanently removes the object.");
+                Add("drop", s.ObjectType == "KEYSPACE" ? "DROP KEYSPACE permanently removes the keyspace with every table and row in it." : $"DROP {Kind(s)}".TrimEnd() + " permanently removes the object.");
                 break;
             case "TRUNCATE":
                 Add("truncate", $"Removes every row of {TableAsWritten(s)} on all replicas. There is no transaction to roll back.");
                 break;
             case "ALTER":
-                Add("alter", $"ALTER {Kind(s)} changes an existing object.");
+                Add("alter", $"ALTER {Kind(s)}".TrimEnd() + " changes an existing object.");
                 break;
             case "CREATE" when Next(s, 1).Is("OR") && Next(s, 2).Is("REPLACE"):
                 Add("alter", $"CREATE OR REPLACE replaces an existing {(s.ObjectType is { } type ? type.ToLowerInvariant() : "object")}.");
@@ -74,7 +75,7 @@ internal static class CqlClassifier
                 Add("updateWithoutWhere", "UPDATE without a WHERE clause changes every row.");
                 break;
             case "DELETE" when HasWhere(s, out var where) && ShowsRange(s, where):
-                Add("deleteRange", "This DELETE names a range (IN, <, >, token()), so it can remove many rows at once. There is no transaction to roll back.");
+                Add("deleteRange", "This DELETE shows a range (such as IN, <, > or token()), so it can remove many rows at once. There is no transaction to roll back.");
                 break;
         }
         var known = Harmless.Contains(s.Verb) || s.Verb is "DROP" or "TRUNCATE" or "ALTER" or "DELETE";
@@ -82,6 +83,8 @@ internal static class CqlClassifier
         var first = code[0];
         // The lexer's own message says more about a refused character.
         if (CqlTokenizer.IsRefused(first)) return;
+        // They come in the order of the text, so the ones past the limit are never shown; each looks back for its line's start.
+        if (++unknown > CqlTokenizer.MaxErrors) return;
         errors.Add(new CqlLexError(first.Offset, first.Line, ColumnOf(text, first.Offset), "This does not start with a CQL statement Querithm knows."));
     }
 
