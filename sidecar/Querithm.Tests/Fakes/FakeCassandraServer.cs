@@ -85,8 +85,7 @@ public sealed class FakeCassandraServer : IAsyncDisposable
                 var tls = new SslStream(stream);
                 await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
-                    // offline: this process is the client too, and only the client's own connections are to be counted.
-                    ServerCertificateContext = SslStreamCertificateContext.Create(Certificate, null, offline: true), ClientCertificateRequired = AsksForClientCertificate, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    ServerCertificate = Certificate, ClientCertificateRequired = AsksForClientCertificate, EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     RemoteCertificateValidationCallback = (_, certificate, _, _) => !AsksForClientCertificate || certificate != null,
                 }, _stop.Token);
                 stream = tls;

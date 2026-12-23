@@ -19,18 +19,7 @@ internal static class CassandraTls
         var tls = new SslStream(watched, leaveInnerStreamOpen: false);
         try
         {
-            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-            {
-                TargetHost = endpoint.Host,
-                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                // A certificate can name an address to fetch its unknown issuer from. The server chose that address and nothing is
-                // trusted yet, so nobody goes there: only the profile's address is dialled (D2). The server has to send its
-                // intermediate certificates itself, as TLS asks of it. .NET has one switch for both, so Windows does not fetch a
-                // public root it does not have yet either: such a certificate is refused, and the profile can name its CA file.
-                CertificateChainPolicy = new X509ChainPolicy { RevocationMode = X509RevocationMode.NoCheck, DisableCertificateDownloads = true },
-                RemoteCertificateValidationCallback = (_, certificate, chain, errors) =>
-                    (refused = ServerCertificate.Problem(certificate, chain, errors, endpoint.Rule, endpoint.Host, endpoint.Roots)) == null,
-            }, ct).ConfigureAwait(false);
+            await tls.AuthenticateAsClientAsync(Options(endpoint, reason => refused = reason), ct).ConfigureAwait(false);
             return tls;
         }
         catch (Exception ex)
@@ -45,6 +34,24 @@ internal static class CassandraTls
                 : new CassandraConnectException($"The TLS connection could not be set up: {TlsCertificateClassifier.CleanDetail(TlsCertificateClassifier.DeepestInnerMessage(ex) ?? ex.Message)}", ex);
         }
     }
+
+    /// <summary>What the handshake is told; <paramref name="refused"/> hears why the certificate failed the profile's rule.</summary>
+    internal static SslClientAuthenticationOptions Options(CassandraEndpoint endpoint, Action<TlsCertReason> refused) => new()
+    {
+        TargetHost = endpoint.Host,
+        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        // A certificate can name an address to fetch its unknown issuer from. The server chose that address and nothing is trusted
+        // yet, so nobody goes there: only the profile's address is dialled (D2). The server has to send its intermediate
+        // certificates itself, as TLS asks of it. .NET has one switch for both, so Windows does not fetch a public root it does not
+        // have yet either: such a certificate is refused, and the profile can name its CA file.
+        CertificateChainPolicy = new X509ChainPolicy { RevocationMode = X509RevocationMode.NoCheck, DisableCertificateDownloads = true },
+        RemoteCertificateValidationCallback = (_, certificate, chain, errors) =>
+        {
+            if (ServerCertificate.Problem(certificate, chain, errors, endpoint.Rule, endpoint.Host, endpoint.Roots) is not { } reason) return true;
+            refused(reason);
+            return false;
+        },
+    };
 
     /// <summary>Passes everything through and remembers the first byte the server sent.</summary>
     sealed class FirstByteStream(Stream inner) : Stream

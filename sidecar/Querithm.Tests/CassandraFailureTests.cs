@@ -234,7 +234,7 @@ public sealed class CassandraFailureTests
     [InlineData("8400000108ffffffff", "frame length -1")]
     [InlineData("840000010810000001", "frame length 268435457")]
     [InlineData("150303000202464646", "first byte 0x15")]
-    [InlineData("8400000108000000020000", "a length of 4 with 0 bytes left")]
+    [InlineData("8400000108000000020000", "a length of 4 with 2 bytes left")]
     public async Task A_reply_that_cannot_be_read_drops_the_connection(string hex, string why)
     {
         await using var server = Answering("INSERT", (q, peer) =>

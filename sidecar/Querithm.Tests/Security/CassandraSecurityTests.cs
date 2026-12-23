@@ -1,6 +1,8 @@
 using System.Data;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
@@ -24,7 +26,7 @@ public sealed class CassandraSecurityTests : IDisposable
     static Profile Profile(FakeCassandraServer server, Func<Profile, Profile>? with = null) => (with ?? (p => p))(new Profile
     { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "localhost", Port = server.Port, Auth = AuthKind.Password, Username = "tester", TimeoutS = 20 });
 
-    string Pem(System.Security.Cryptography.X509Certificates.X509Certificate2 ca)
+    string Pem(X509Certificate2 ca)
     {
         var path = Path.Combine(_dir, $"{Guid.NewGuid():N}.pem");
         File.WriteAllText(path, ca.ExportCertificatePem());
@@ -111,37 +113,34 @@ public sealed class CassandraSecurityTests : IDisposable
 
     /// <summary>
     /// A certificate can name an address to fetch its unknown issuer from. The server chose it, and nothing is trusted yet, so
-    /// nobody goes there (D2 of the plan): neither the TLS library nor the check against a CA file.
+    /// nobody goes there (D2 of the plan): neither the handshake's own check nor the one against a CA file. Without a TLS server
+    /// here: Windows' own server side looks for its issuer too, and would be counted.
     /// </summary>
     [Theory]
     [InlineData(TlsMode.VerifyFull, false)]
     [InlineData(TlsMode.VerifyFull, true)]
     [InlineData(TlsMode.VerifyCa, true)]
     [InlineData(TlsMode.Require, false)]
-    public async Task An_address_inside_the_certificate_is_never_dialled(TlsMode mode, bool caFile)
+    public void An_address_inside_the_certificate_is_never_dialled(TlsMode mode, bool caFile)
     {
         using var elsewhere = new TcpListener(IPAddress.Loopback, 0);
         elsewhere.Start();
         var (_, certificate) = Certificates(issuerUrl: $"http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/{Guid.NewGuid():N}.crt");
-        await using var server = new FakeCassandraServer { Certificate = certificate };
-        var ex = await Open(Profile(server, p => p with { TlsMode = mode, CaPath = caFile ? Pem(Certificates().Ca) : null }));
-        if (mode == TlsMode.Require) Assert.Null(ex);
-        else Assert.Equal(TlsCertReason.UntrustedRoot, Assert.IsType<CassandraTlsException>(ex).Reason);
-        Assert.False(elsewhere.Pending());
-    }
-
-    /// <summary>The control for the test above: unless it is told not to, .NET does go to that address.</summary>
-    [Fact]
-    public void An_address_inside_a_certificate_is_dialled_by_default()
-    {
-        if (OperatingSystem.IsMacOS()) return; // its own trust service fetches, in its own way
-        using var elsewhere = new TcpListener(IPAddress.Loopback, 0);
-        elsewhere.Start();
-        var (_, certificate) = Certificates(issuerUrl: $"http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/{Guid.NewGuid():N}.crt");
-        using var chain = new System.Security.Cryptography.X509Certificates.X509Chain();
-        chain.ChainPolicy.RevocationMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck;
-        chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(1);
+        var refused = new List<TlsCertReason>();
+        var options = CassandraTls.Options(CassandraConnections.SettingsOf(new Profile
+        { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "localhost", Auth = AuthKind.Password, TlsMode = mode, CaPath = caFile ? Pem(Certificates().Ca) : null }, null, null).Endpoint, refused.Add);
+        // As SslStream does it: the chain with the policy it was given, and then the callback.
+        using var chain = new X509Chain { ChainPolicy = options.CertificateChainPolicy! };
         Assert.False(chain.Build(certificate));
+        Assert.Equal(mode == TlsMode.Require, options.RemoteCertificateValidationCallback!(this, certificate, chain, SslPolicyErrors.RemoteCertificateChainErrors));
+        Assert.Equal(mode == TlsMode.Require ? [] : [TlsCertReason.UntrustedRoot], refused);
+        Assert.False(elsewhere.Pending());
+        // The control: a chain that is not told so does go there.
+        if (OperatingSystem.IsMacOS()) return; // its own trust service fetches, in its own way
+        using var usual = new X509Chain();
+        usual.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        usual.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(1);
+        Assert.False(usual.Build(certificate));
         Assert.True(elsewhere.Pending());
     }
 

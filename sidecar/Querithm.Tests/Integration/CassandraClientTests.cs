@@ -118,12 +118,16 @@ public sealed class CassandraClientTests
             {
                 if (!s.Name.Contains(version, StringComparison.Ordinal) || !s.Value.TryGetProperty("encodeRoundTrips", out var e) || e.GetString() != "yes") continue;
                 var wire = s.Value.GetProperty("wireType").GetString()!;
-                if (type.Contains("addr", StringComparison.Ordinal) || wire.Contains('\'') || type == "counter") continue; // the sheet's UDT, and custom classes
+                if (wire.Contains('\'') || type == "counter") continue; // custom classes; a counter cannot stand beside other columns
                 values.Add((type, s.Value.GetProperty("display").GetString()!, s.Value.GetProperty("literal").GetString()!));
             }
         }
         var types = values.Select(v => v.Type).Distinct().ToArray();
         Assert.True(types.Length > 20, $"{types.Length} types");
+        // The sheet's own types.
+        await ReadAsync(Command(c, "CREATE TYPE addr (street text, zip int, tags frozen<set<text>>)"));
+        await ReadAsync(Command(c, "CREATE TYPE person (\"Full Name\" text, home frozen<addr>, moves list<frozen<addr>>, since duration)"));
+        if (version == "5.0") await ReadAsync(Command(c, "CREATE TYPE withvec (name text, v vector<float, 3>)"));
         await ReadAsync(Command(c, $"CREATE TABLE v (id int PRIMARY KEY, {string.Join(", ", types.Select((t, i) => $"c{i} {t}"))})"));
         for (var id = 0; id < values.Count; id++)
         {
