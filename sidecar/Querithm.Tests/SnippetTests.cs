@@ -187,7 +187,8 @@ public class SnippetTests
     /// <summary>The snippet as the editor inserts it around <paramref name="selection"/> (surround.ts lays the lines out; here one line).</summary>
     internal static string Around(Snippet s, string selection) => Expanded(s.Body.Replace("$SELECTEDTEXT$", selection));
 
-    internal static Snippet[] Surrounds(Dialect d) => [.. BuiltInSnippets.All.Where(s => (s.Dialect == null || s.Dialect == d) && s.Tags.Contains("surround"))];
+    /// <summary>As the webview offers them (snippetStore.ts): CQL has no CASE, COALESCE, EXISTS, subquery or CTE, so it gets none of those for every dialect.</summary>
+    internal static Snippet[] Surrounds(Dialect d) => [.. BuiltInSnippets.All.Where(s => (s.Dialect == null ? d != Dialect.Cql : s.Dialect == d) && s.Tags.Contains("surround"))];
 
     /// <summary>Each dialect has the surrounds its syntax has, and no other: ClickHouse has no transaction, Oracle starts one by itself, and MySQL's IF stands only in a routine (TiDB has none).</summary>
     [Theory]
@@ -199,10 +200,11 @@ public class SnippetTests
     [InlineData(Dialect.Sqlite, "swtran")]
     [InlineData(Dialect.DuckDb, "swtran")]
     [InlineData(Dialect.ClickHouse, "")]
+    [InlineData(Dialect.Cql, "")]
     public void Each_dialect_has_the_surrounds_its_syntax_has(Dialect d, string own)
     {
         var all = Surrounds(d);
-        Assert.Equal(["swcase", "swcoalesce", "swcte", "swexists", "swsub"], all.Where(s => s.Dialect == null).Select(s => s.Prefix).Order(StringComparer.Ordinal));
+        Assert.Equal(d == Dialect.Cql ? [] : ["swcase", "swcoalesce", "swcte", "swexists", "swsub"], all.Where(s => s.Dialect == null).Select(s => s.Prefix).Order(StringComparer.Ordinal));
         Assert.Equal(own, string.Join(' ', all.Where(s => s.Dialect == d).Select(s => s.Prefix).Order(StringComparer.Ordinal)));
         Assert.All(all, s => Assert.Contains("$SELECTEDTEXT$", s.Body));
     }

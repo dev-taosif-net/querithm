@@ -7,6 +7,7 @@ using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Metadata;
 using Querithm.Core.Store;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -44,13 +45,14 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
         Engine.ClickHouse => new ClickHouseLanguageService(),
         Engine.CockroachDb => new CockroachDbLanguageService(),
         Engine.TiDb => new TiDbLanguageService(),
+        Engine.Cassandra => new CassandraLanguageService(),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "an engine without a completion benchmark"),
     };
 
     static Dialect DialectOf(Engine engine) => engine switch
     {
         Engine.Mssql => Dialect.Tsql, Engine.Pg => Dialect.Pg, Engine.MySql or Engine.TiDb => Dialect.MySql, Engine.Oracle => Dialect.Oracle, Engine.Sqlite => Dialect.Sqlite,
-        Engine.DuckDb => Dialect.DuckDb, Engine.ClickHouse => Dialect.ClickHouse, Engine.CockroachDb => Dialect.CockroachDb,
+        Engine.DuckDb => Dialect.DuckDb, Engine.ClickHouse => Dialect.ClickHouse, Engine.CockroachDb => Dialect.CockroachDb, Engine.Cassandra => Dialect.Cql,
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "an engine without a completion benchmark"),
     };
 
@@ -138,7 +140,8 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
             ProfileId = "bench", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
             Objects = [new SnapObject { Id = 1, Schema = DefaultSchema(engine, "shop"), Name = engine == Engine.Oracle ? "ORDERS" : "orders", Kind = ObjectKind.Table, Columns = [new SnapColumn { Name = id, Type = "int" }] }],
         };
-        const string head = "SELECT * FROM orders o WHERE o.";
+        // CQL gives a table no other name.
+        var head = engine == Engine.Cassandra ? "SELECT * FROM orders WHERE " : "SELECT * FROM orders o WHERE o.";
         var a = AnswerAll(new EngineRequests("x", engine, DialectOf(engine), "shop", engine == Engine.Oracle ? "APP" : null, snapshot, [],
             [new Request("d", head, "customer_id", "", 0), new Request("d", head, "customer_id", "", 3), new Request("d", head, "custmer_id", "", 1)]));
         // Once a word; a second time where the first answer has nothing for it and a typo may (list.ts covers).

@@ -146,7 +146,7 @@ public class SecretAtRestMatrixTests
         {
             _provider = new ScrubbingLoggerProvider(LogDir, LogLevel.Trace, echoToStderr: false);
             _logs = LoggerFactory.Create(b => b.SetMinimumLevel(LogLevel.Trace).AddProvider(_provider));
-            var providers = new ProviderRegistry([new SqlServerProvider(), new PostgresProvider(), new MySqlProvider(), new SqliteProvider(), new DuckDbProvider(DataDir), TestOracle.Supported(DataDir)]);
+            var providers = new ProviderRegistry([new SqlServerProvider(), new PostgresProvider(), new MySqlProvider(), new SqliteProvider(), new DuckDbProvider(DataDir), TestOracle.Supported(DataDir), new Querithm.Providers.Cassandra.CassandraProvider()]);
             Services = Services.Create(Store, new CapturingFrames(), new CapturingNotifier(), _logs, providers, DataDir);
             Rpc = new RpcServer(Services, () => { });
         }
@@ -206,6 +206,7 @@ public class SecretAtRestMatrixTests
         { Engine.Pg, AuthKind.Password }, { Engine.Pg, AuthKind.EntraToken },
         { Engine.MySql, AuthKind.Password },
         { Engine.Oracle, AuthKind.Password },
+        { Engine.Cassandra, AuthKind.Password },
     };
 
     [Theory]
@@ -257,6 +258,8 @@ public class SecretAtRestMatrixTests
         { Engine.MySql, "Server=db.local;Uid=root;Pwd=fake-my-paste-6", "fake-my-paste-6" },
         { Engine.Oracle, "Data Source=//db.local:2484/SALES;User Id=app;Password=fake-ora-paste-7", "fake-ora-paste-7" },
         { Engine.Oracle, "Data Source=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db.local)(PORT=2484))(CONNECT_DATA=(SERVICE_NAME=SALES)));User Id=app;Password=\"fake;ora;paste;8\";Proxy Password=fake-ora-proxy-9", "fake;ora;paste;8" },
+        { Engine.Cassandra, "Contact Points=db.local;Port=9042;Default Keyspace=sales;Username=app;Password=fake-cas-paste-10", "fake-cas-paste-10" },
+        { Engine.Cassandra, "Contact Points=db.local;Username=app;Password='fake;cas;paste;11'", "fake;cas;paste;11" },
     };
 
     [Theory]
@@ -283,6 +286,7 @@ public class SecretAtRestMatrixTests
     [InlineData(Engine.Pg, "Host=db.local;Password='fake-unterminated")]
     [InlineData(Engine.MySql, "Server=db.local;Password={fake-unterminated")]
     [InlineData(Engine.Oracle, "Data Source=//db.local/S;Password=\"fake-unterminated")]
+    [InlineData(Engine.Cassandra, "Contact Points=db.local;Password=\"fake-unterminated")]
     public async Task A_malformed_pasted_string_is_refused_without_echoing_its_secret(Engine engine, string cs)
     {
         await using var h = new Harness();

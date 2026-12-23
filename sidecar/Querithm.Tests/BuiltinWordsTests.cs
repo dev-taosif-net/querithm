@@ -26,6 +26,7 @@ public class BuiltinWordsTests
         Dialect.Sqlite => Catalog("sqlite").Concat(SqliteCompletion.Builtins.Select(r => r.Name)),
         Dialect.DuckDb => Catalog("duckdb"),
         Dialect.ClickHouse => [], // read from the server (ClickHouseBuiltins): the webview has its highlighter's list, and tier 2's answer
+        Dialect.Cql => Catalog("cassandra"),
         _ => throw new ArgumentOutOfRangeException(nameof(d)),
     };
 

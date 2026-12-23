@@ -37,7 +37,7 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
         Auth = engine switch
         {
             Engine.Mssql => AuthKind.Sql,
-            Engine.Pg or Engine.MySql or Engine.Oracle or Engine.TiDb or Engine.ClickHouse or Engine.CockroachDb => AuthKind.Password,
+            Engine.Pg or Engine.MySql or Engine.Oracle or Engine.TiDb or Engine.ClickHouse or Engine.CockroachDb or Engine.Cassandra => AuthKind.Password,
             _ => AuthKind.None,
         },
         Username = null, Environment = EnvironmentKind.Dev, TimeoutS = 15,
@@ -198,7 +198,7 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
 
     public static TheoryData<Engine> EveryBasis => new()
     {
-        Engine.Mssql, Engine.Pg, Engine.MySql, Engine.Sqlite, Engine.DuckDb, Engine.Oracle, Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb,
+        Engine.Mssql, Engine.Pg, Engine.MySql, Engine.Sqlite, Engine.DuckDb, Engine.Oracle, Engine.TiDb, Engine.ClickHouse, Engine.CockroachDb, Engine.Cassandra,
     };
 
     [Fact]
@@ -254,6 +254,24 @@ public sealed class ConnectionStringPasteMatrixTests : IAsyncDisposable
             var r = await Parse(cs, editor);
             Assert.True(r.Profile.Engine == Engine.ClickHouse, $"{editor}: '{cs}' read as {r.Profile.Engine}");
             Assert.Equal((port, "pw", "web", "reader"), (r.Profile.Port, r.Secret, r.Profile.DatabaseDefault, r.Profile.Username));
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(EveryBasis))]
+    public async Task Typical_cassandra_strings_are_cassandra_from_every_basis(Engine editor)
+    {
+        // The DataStax C# driver's keys: Contact Points is what tells them from PostgreSQL's and MySQL's.
+        foreach (var (cs, host) in new[]
+        {
+            ("Contact Points=node1.example.test;Port=9042;Default Keyspace=shop;Username=app;Password=pw", "node1.example.test"),
+            ("contact points=node1.example.test,node2.example.test;port=9042;default keyspace=shop;username=app;password=pw;Cluster Name=c", "node1.example.test"),
+        })
+        {
+            var r = await Parse(cs, editor);
+            Assert.True(r.Profile.Engine == Engine.Cassandra, $"{editor}: '{cs}' read as {r.Profile.Engine}");
+            Assert.Equal((host, 9042, "app", "pw", "shop", AuthKind.Password), (r.Profile.Host, r.Profile.Port, r.Profile.Username, r.Secret, r.Profile.DatabaseDefault, r.Profile.Auth));
+            Assert.Equal(cs.Contains("node2", StringComparison.Ordinal) ? ["Querithm connects to one node: node1.example.test is used, and not node2.example.test."] : [], r.Notes);
         }
     }
 

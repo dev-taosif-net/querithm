@@ -6,11 +6,13 @@ using Querithm.Core;
 using Querithm.Core.Execution;
 using Querithm.Core.Sessions;
 using Querithm.Core.Store;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.Oracle;
 using Querithm.Intelligence.PgSql;
 using Querithm.Intelligence.TSql;
+using Querithm.Providers.Cassandra;
 using Querithm.Providers.ClickHouse;
 using Querithm.Providers.MySql;
 using Querithm.Providers.Oracle;
@@ -39,6 +41,7 @@ public sealed class PooledDatabaseTests
         "mysql" => (Engine.MySql, new MySqlLanguageService(), new MySqlProvider().Traits, ""),
         "tidb" => (Engine.TiDb, new TiDbLanguageService(), new TiDbProvider().Traits, ""),
         "clickhouse" => (Engine.ClickHouse, new ClickHouseLanguageService(), new ClickHouseProvider().Traits, ""),
+        "cassandra" => (Engine.Cassandra, new CassandraLanguageService(), new CassandraProvider().Traits, ""),
         "oracle" => (Engine.Oracle, new OracleLanguageService(), new OracleProvider().Traits, "FREEPDB1"),
         "postgres" => (Engine.Pg, new PgLanguageService(), new PostgresProvider().Traits, "postgres"),
         "cockroachdb" => (Engine.CockroachDb, new CockroachDbLanguageService(), new CockroachDbProvider().Traits, "defaultdb"),
@@ -127,6 +130,7 @@ public sealed class PooledDatabaseTests
     [InlineData("mysql")]
     [InlineData("tidb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     [InlineData("oracle")]
     public async Task A_tab_without_a_database_never_writes_in_the_one_another_tab_switched_to(string engine)
     {
@@ -147,6 +151,7 @@ public sealed class PooledDatabaseTests
     [InlineData("sqlserver")]
     [InlineData("mysql")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     [InlineData("oracle")]
     public async Task The_tab_that_switched_keeps_its_database_beside_one_without(string engine)
     {
@@ -168,6 +173,7 @@ public sealed class PooledDatabaseTests
     [InlineData("sqlserver", 1)]
     [InlineData("mysql", 1)]
     [InlineData("clickhouse", 1)]
+    [InlineData("cassandra", 1)]
     [InlineData("oracle", 1)]
     [InlineData("tidb", 3)] // a USE may have moved it and nobody would say so: a used connection never counts as untouched
     public async Task A_connection_that_is_still_where_it_opened_is_used_again(string engine, int opened)
@@ -184,6 +190,7 @@ public sealed class PooledDatabaseTests
     [InlineData("mysql")]
     [InlineData("tidb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     public async Task With_a_default_database_one_connection_serves_every_tab(string engine)
     {
         await using var rig = new Rig(engine, defaultDatabase: "sales");
@@ -210,6 +217,7 @@ public sealed class PooledDatabaseTests
     [InlineData("mysql")]
     [InlineData("tidb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     [InlineData("oracle")]
     public async Task In_a_full_pool_a_switched_connection_is_replaced_in_its_slot(string engine)
     {
@@ -226,6 +234,7 @@ public sealed class PooledDatabaseTests
     [InlineData("mysql")]
     [InlineData("tidb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     [InlineData("oracle")]
     public async Task A_queued_tab_that_is_handed_a_switched_connection_replaces_it(string engine)
     {
@@ -405,6 +414,7 @@ public sealed class PooledDatabaseTests
     [InlineData("mysql")]
     [InlineData("tidb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     public async Task Many_tabs_at_once_never_land_in_each_others_database(string engine)
     {
         await using var rig = new Rig(engine, max: 3);

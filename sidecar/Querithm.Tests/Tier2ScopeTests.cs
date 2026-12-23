@@ -17,7 +17,8 @@ namespace Querithm.Tests;
 /// </summary>
 public class Tier2ScopeTests
 {
-    public static TheoryData<Engine> Engines => new(Enum.GetValues<Engine>());
+    /// <summary>Cassandra is left out by name: these cases stand on joins, aliases, CTEs and subqueries, and CQL has none (its own are in CqlCompletionTests).</summary>
+    public static TheoryData<Engine> Engines => new(Enum.GetValues<Engine>().Where(e => e != Engine.Cassandra));
 
     static string[] Labels(Engine engine, string marked)
     {

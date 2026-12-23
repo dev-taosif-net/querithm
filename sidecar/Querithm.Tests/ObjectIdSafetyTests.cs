@@ -10,14 +10,16 @@ public class ObjectIdSafetyTests
 {
     static readonly string[] Names = [.. Enumerable.Range(0, 2_000).Select(i => $"t{i}"), "smoke_ch_t", "smoke_tidb_t", "SMOKE", "日本語", ".inner_id.1edefd80-19ab"];
 
-    public static TheoryData<string> Engines => ["mysql", "sqlite", "duckdb", "clickhouse"];
+    public static TheoryData<string> Engines => ["mysql", "sqlite", "duckdb", "clickhouse", "cassandra"];
 
     static long IdOf(string engine, string name) => engine switch
     {
         "mysql" => Querithm.Providers.MySql.MySqlMetadata.IdOf("db", "table", name),
         "sqlite" => Querithm.Providers.Sqlite.SqliteMetadata.IdOf("main", "table", name),
         "duckdb" => Querithm.Providers.DuckDb.DuckDbMetadata.IdOf("main", "table", name),
-        _ => Querithm.Providers.ClickHouse.ClickHouseMetadata.IdOf("querithm", name),
+        "clickhouse" => Querithm.Providers.ClickHouse.ClickHouseMetadata.IdOf("querithm", name),
+        "cassandra" => Querithm.Providers.Cassandra.CassandraMetadata.IdOf("querithm", name),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     [Theory]
@@ -39,7 +41,9 @@ public class ObjectIdSafetyTests
         "mysql" => Querithm.Providers.MySql.MySqlMetadata.Hash(parts),
         "sqlite" => Querithm.Providers.Sqlite.SqliteMetadata.Hash(parts),
         "duckdb" => Querithm.Providers.DuckDb.DuckDbMetadata.Hash(parts),
-        _ => Querithm.Providers.ClickHouse.ClickHouseMetadata.Hash(parts),
+        "clickhouse" => Querithm.Providers.ClickHouse.ClickHouseMetadata.Hash(parts),
+        "cassandra" => Querithm.Contract.Providers.ObjectIds.Hash(parts),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     /// <summary>
