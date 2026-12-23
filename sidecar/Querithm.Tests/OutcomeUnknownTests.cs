@@ -565,6 +565,8 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData("a quoted name", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT \"cockroach_restart\";\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT \"cockroach_restart\";\nSELECT id FROM orders", "orders", 1, "")]
     [InlineData("SHOW COMMIT TIMESTAMP commits", Engine.CockroachDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSHOW COMMIT TIMESTAMP", "SHOW", 1, "A")]
     [InlineData("a commit, then nothing certain", Engine.MySql, "open", "OPTIMIZE TABLE orders", "orders", 1, "A")]
+    [InlineData("MariaDB does not commit", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nCACHE INDEX notes IN keys;\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("SET DEFAULT ROLE commits", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSET DEFAULT ROLE NONE TO 'u'@'%';\nSELECT id FROM orders", "orders", 1, "")]
     [InlineData("SAVEPOINT begins", Engine.Sqlite, "none", "SAVEPOINT a;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "orders", 1, "R")]
     [InlineData("RELEASE commits", Engine.Sqlite, "open", "INSERT INTO notes VALUES (1);\nRELEASE a;\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a prepared BEGIN", Engine.DuckDb, "none", "EXECUTE monthly;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "orders", 1, "U")]

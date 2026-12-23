@@ -60,7 +60,7 @@ static class MySqlBatchEffect
         else if (Is(code, 0, "UNLOCK") && effect.BeganInTransaction) effect.MayEnd();
         else if (CommittingReads.Contains(code[0].Text) || (!tidb && Is(code, 0, "ANALYZE") && Collects(code)) || (Is(code, 0, "LOAD") && Is(code, 1, "INDEX")))
         {
-            if (Is(code, 0, "LOAD")) effect.MayEnd(); // commits on MySQL, not on MariaDB (measured)
+            if (Is(code, 0, "LOAD") || Is(code, 0, "CACHE")) effect.MayEnd(); // these commit on MySQL, not on MariaDB (measured)
             effect.ImpliedCommit();
             effect.Statement(WriteEffect.None);
         }
@@ -83,7 +83,7 @@ static class MySqlBatchEffect
             if (Is(code, 1, "TEMPORARY") || (Is(code, 1, "OR") && Is(code, 3, "TEMPORARY"))) effect.Statement(WriteEffect.None);
             else effect.CommittingWrite();
         }
-        else if (Is(code, 0, "SET") && Is(code, 1, "PASSWORD")) effect.CommittingWrite();
+        else if (Is(code, 0, "SET") && (Is(code, 1, "PASSWORD") || (Is(code, 1, "DEFAULT") && Is(code, 2, "ROLE")))) effect.CommittingWrite();
         else if (Of(code) is var kind && kind == WriteEffect.Possible) effect.Call();
         else effect.Statement(kind);
     }

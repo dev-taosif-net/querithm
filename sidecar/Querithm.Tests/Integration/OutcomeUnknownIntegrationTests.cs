@@ -114,8 +114,8 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
                 "ANALYZE TABLE q_commit", "CACHE INDEX q_commit IN default", "OPTIMIZE TABLE q_commit", "REPAIR TABLE q_commit", "CHECK TABLE q_commit", "CHECKSUM TABLE q_commit",
                 "FLUSH TABLES", "FLUSH STATUS", "LOCK TABLES q_commit READ", "UNLOCK TABLES", "BEGIN", "START TRANSACTION", "SET @x = 1", "SET autocommit = 0; SET autocommit = 1",
                 "GRANT SELECT ON *.* TO 'q_nobody'@'%'", "SELECT 1", "SAVEPOINT a", "PREPARE s FROM 'SELECT 1'", "EXPLAIN ANALYZE SELECT * FROM q_commit", "SHOW TABLES", "KILL QUERY 4294967290",
-                // Commits on MySQL and not on MariaDB. The reader does not know which it is on and says that the commit is unknown.
-                .. engine == "mysql" ? ["LOAD INDEX INTO CACHE q_commit", "LOCK INSTANCE FOR BACKUP", "UNLOCK INSTANCE", "SET ROLE NONE", "SET DEFAULT ROLE NONE TO 'q_nobody'@'%'", "SET completion_type = 0"] : Array.Empty<string>(),
+                "LOAD INDEX INTO CACHE q_commit", engine == "mariadb" ? "SET DEFAULT ROLE NONE" : "SET DEFAULT ROLE NONE TO 'q_nobody'@'%'",
+                .. engine == "mysql" ? ["LOCK INSTANCE FOR BACKUP", "UNLOCK INSTANCE", "SET ROLE NONE", "SET completion_type = 0"] : Array.Empty<string>(),
                 .. engine == "mariadb" ? ["SET STATEMENT max_statement_time = 0 FOR CREATE TABLE q_for (id int)", "SET STATEMENT max_statement_time = 0 FOR SELECT 1", "BEGIN NOT ATOMIC SELECT 1; END", "BEGIN NOT ATOMIC COMMIT; END"] : Array.Empty<string>(),
                 .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "BEGIN PESSIMISTIC", "BEGIN OPTIMISTIC", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2"] : Array.Empty<string>(),
             ],
@@ -178,8 +178,8 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
                 var read = effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork;
                 var line = $"{engine}: {statements[i]}: committed {committed}, read as {read}{(error == null ? "" : $" ({error})")}";
                 output.WriteLine(line);
-                if (committed != read && !(error != null && !committed)) wrong.Add(line); // one this server refuses commits nothing here
-                await tab.DisposeAsync();
+                if (!committed && (error != null || !effect.Certain)) continue; // refused here; or some servers commit and others do not (CACHE INDEX), and the reader says "may"
+                if (committed != read) wrong.Add(line);
             }
         }
         finally { await Clean(); }

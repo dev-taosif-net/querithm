@@ -536,7 +536,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             var nodes = new List<Node>();
             for (; count > 0; count--)
             {
-                var kind = random.Next(depth < 2 ? 16 : 11);
+                var kind = random.Next(depth < 2 ? 18 : 11);
                 if (kind >= 10 && !Odd(true)) kind = 0;
                 nodes.Add(kind switch
                 {
