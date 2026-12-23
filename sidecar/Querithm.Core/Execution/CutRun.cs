@@ -4,21 +4,52 @@ using Querithm.Core.Sessions;
 
 namespace Querithm.Core.Execution;
 
+/// <summary>How far the server's answers go in a run's text, kept while it runs.</summary>
+sealed class RunProgress
+{
+    BatchInfo? _sent;
+    int _answered, _unsettledFrom = int.MaxValue;
+
+    public void Sent(BatchInfo batch)
+    {
+        _sent = batch;
+        if (batch.RepeatCount > 1) Unsettled(batch); // GO n
+    }
+
+    /// <param name="failed">With an error, and the run may go on: XACT_ABORT or a deadlock may have ended the transaction, a COMMIT may have been skipped.</param>
+    public void Answered(BatchInfo batch, bool failed)
+    {
+        _sent = null;
+        _answered = batch.StartOffset + batch.Length;
+        if (failed) Unsettled(batch);
+    }
+
+    /// <summary>Where the run stands. Asked again later (its connection may still go), a batch without an answer was sent, and how far it came is not known.</summary>
+    public RunCut Cut()
+    {
+        var cut = new RunCut(_sent, _answered, _unsettledFrom);
+        if (_sent is { } batch) Answered(batch, failed: true);
+        return cut;
+    }
+
+    void Unsettled(BatchInfo batch) => _unsettledFrom = Math.Min(_unsettledFrom, batch.StartOffset);
+}
+
+/// <param name="Batch">The batch that was sent and got no answer; null when every batch sent was answered.</param>
+/// <param name="Answered">Up to here in the run's text every batch had its answer.</param>
+/// <param name="UnsettledFrom">From here on the text does not say what ran: a batch that failed, or one that runs more than once.</param>
+readonly record struct RunCut(BatchInfo? Batch, int Answered, int UnsettledFrom);
+
 /// <summary>
 /// What the user is told of a run that was cut short (§7): read from its text once the connection is gone, a write was left
 /// in doubt or its rows could not be shown. Kept apart from the run itself so that it can be asked about any script.
 /// </summary>
 static class CutRun
 {
-    /// <param name="cut">The batch that was sent and got no answer; null when every batch sent was answered.</param>
-    /// <param name="answered">Up to here in <paramref name="sql"/> every batch had its answer.</param>
-    /// <param name="unsettledFrom">
-    /// From here on the text does not say what ran: a batch that failed while the run went on (XACT_ABORT or a deadlock may
-    /// have ended the transaction, a COMMIT may have been skipped), or one that runs more than once (GO n).
-    /// </param>
     /// <param name="before">The tab's transaction when the run began.</param>
-    public static BatchEffect Read(IDialectService language, string sql, BatchInfo? cut, int answered, int unsettledFrom, TxState before)
+    public static BatchEffect Read(IDialectService language, string sql, RunCut at, TxState before)
     {
+        var (cut, answered, unsettledFrom) = at;
         var effect = new BatchEffect(before == TxState.Open, orNot: before == TxState.Unknown);
         var settled = Math.Min(answered, unsettledFrom);
         if (settled > 0) language.ReadEffect(sql[..settled], effect); // in one piece: a parse for each of 10,000 batches would take a second
@@ -53,19 +84,21 @@ static class CutRun
     {
         var batch = new List<string>();
         var also = effect.AlsoCommitsEarlierWork && !effect.CommitsEarlierWork;
+        // Where nothing is certain, "unless …" below says the same, if it is said.
+        var alone = also && (effect.Certain || !lost || !effect.HoldsEarlierWork);
         if (unknown)
         {
             if (effect.CommitsEarlierWork)
                 batch.Add(SessionManager.CommitOutcomeUnknownText(lost ? "The connection was lost during COMMIT" : "The server could not tell whether the COMMIT took effect"));
             if (effect.Lasting != WriteEffect.None)
                 batch.Add(effect.Lasting == WriteEffect.Write ? ExecutionService.WriteOutcomeUnknown : ExecutionService.MayWriteOutcomeUnknown);
-            if (also && effect.Certain) batch.Add(ExecutionService.AlsoCommitsOutcomeUnknown);
-            if (effect.CommitsEarlierWork || (also && effect.Certain)) return (batch, null); // that sentence speaks of the transaction
+            if (alone) batch.Add(ExecutionService.AlsoCommitsOutcomeUnknown);
+            if (effect.CommitsEarlierWork || alone) return (batch, null); // that sentence speaks of the transaction
         }
         if (!lost) return (batch, null);
         if (effect.Certain && !effect.KeptWork) return (batch, effect.HeldWork ? SessionManager.TransactionGone : null);
         // The server's answer (a killed session) does not say which statement of the batch it ended.
-        var inDoubt = effect.HoldsEarlierWork || (!unknown && (effect.CommitsEarlierWork || also || effect.Lasting != WriteEffect.None));
+        var inDoubt = effect.HoldsEarlierWork || (!unknown && (effect.CommitsEarlierWork || also || effect.HeldWork));
         return (batch, inDoubt ? SessionManager.TransactionGoneUnlessCommitted : null);
     }
 }

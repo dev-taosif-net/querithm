@@ -8,10 +8,14 @@ namespace Querithm.Intelligence.TSql;
 /// statements, each its own transaction outside BEGIN TRANSACTION, so they are read in order, into IF, WHILE and TRY. A
 /// BEGIN, COMMIT or ROLLBACK the text does not show to run exactly once, there and in that order (in a branch, a loop or a
 /// TRY … CATCH, after a label, or after a GOTO, RETURN or THROW that may skip it) leaves the reading uncertain for the rest
-/// of the run; reads and plain writes in a branch do not.
+/// of the run; reads and plain writes in a branch do not. A write in a TRY does while a transaction is open: a trigger may
+/// roll it back, and the CATCH takes the error.
 /// </summary>
 static class TSqlBatchEffect
 {
+    /// <summary>While one of these is on the server runs no statement, or only its plan.</summary>
+    const SetOptions Skips = SetOptions.NoExec | SetOptions.ParseOnly | SetOptions.FmtOnly | SetOptions.ShowPlanAll | SetOptions.ShowPlanText | SetOptions.ShowPlanXml;
+
     public static void Read(ParsedScript parsed, BatchEffect effect)
     {
         effect.AutocommitMayBeOff(); // IMPLICIT_TRANSACTIONS
@@ -23,32 +27,35 @@ static class TSqlBatchEffect
     /// <summary>One pass with its own stack: a script may nest deeper than a recursion can go.</summary>
     static void Statements(IList<TSqlStatement> batch, BatchEffect effect)
     {
-        var left = new Stack<(TSqlStatement Statement, bool Settled)>();
+        var left = new Stack<(TSqlStatement Statement, bool Settled, bool Caught)>();
         var jumps = false;
-        void Push(IList<TSqlStatement>? statements, bool settled)
+        void Push(IList<TSqlStatement>? statements, bool settled, bool caught)
         {
-            for (var i = (statements?.Count ?? 0) - 1; i >= 0; i--) PushOne(statements![i], settled);
+            for (var i = (statements?.Count ?? 0) - 1; i >= 0; i--) PushOne(statements![i], settled, caught);
         }
-        void PushOne(TSqlStatement? statement, bool settled)
+        void PushOne(TSqlStatement? statement, bool settled, bool caught)
         {
-            if (statement != null) left.Push((statement, settled));
+            if (statement != null) left.Push((statement, settled, caught));
         }
-        Push(batch, settled: true);
+        Push(batch, settled: true, caught: false);
         while (left.TryPop(out var next))
             switch (next.Statement)
             {
-                case BeginEndBlockStatement block: Push(block.StatementList?.Statements, next.Settled); break;
+                case BeginEndBlockStatement block: Push(block.StatementList?.Statements, next.Settled, next.Caught); break;
                 case IfStatement choice:
-                    PushOne(choice.ElseStatement, false);
-                    PushOne(choice.ThenStatement, false);
+                    PushOne(choice.ElseStatement, false, next.Caught);
+                    PushOne(choice.ThenStatement, false, next.Caught);
                     break;
-                case WhileStatement loop: PushOne(loop.Statement, false); break;
+                case WhileStatement loop: PushOne(loop.Statement, false, next.Caught); break;
                 case TryCatchStatement attempt:
-                    Push(attempt.CatchStatements?.Statements, false);
-                    Push(attempt.TryStatements?.Statements, false);
+                    Push(attempt.CatchStatements?.Statements, false, next.Caught);
+                    Push(attempt.TryStatements?.Statements, false, caught: true);
                     break;
                 case LabelStatement or GoToStatement or ReturnStatement or ThrowStatement: jumps = true; break; // BREAK and CONTINUE stay in their loop
-                default: One(next.Statement, next.Settled && !jumps, effect); break;
+                default:
+                    One(next.Statement, next.Settled && !jumps, effect);
+                    if (next.Caught && Of(next.Statement) != WriteEffect.None) effect.MayEnd();
+                    break;
             }
     }
 
@@ -62,6 +69,7 @@ static class TSqlBatchEffect
             case RollbackTransactionStatement { Name: null }: effect.Rollback(); break;
             case RollbackTransactionStatement: effect.MayEnd(); break; // the name of a savepoint, or of the transaction itself
             case PredicateSetStatement { IsOn: true } set when (set.Options & (SetOptions.ImplicitTransactions | SetOptions.AnsiDefaults)) != 0: effect.NotCertain(mayBegin: true); break;
+            case PredicateSetStatement set when (set.Options & Skips) != 0: effect.NotCertain(); break;
             case ExecuteStatement: effect.Call(); break;
             case InsertStatement { InsertSpecification.InsertSource: ExecuteInsertSource }: effect.Call(Of(statement)); break;
             default: effect.Statement(Of(statement)); break;

@@ -555,6 +555,19 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData("completion_type", Engine.MySql, "none", "SET completion_type = 1;\nBEGIN;\nCOMMIT;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("MariaDB does not commit", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nLOAD INDEX INTO CACHE notes;\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("autocommit_before_ddl", Engine.CockroachDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nCREATE TABLE more (id INT);\nSELECT id FROM orders", "orders", 1, "U")]
+    // Found by the review of that change.
+    [InlineData("implied, then a CALL", Engine.MySql, "open", "DELIMITER //\nSTART TRANSACTION; CALL p()//\nDELIMITER ;", "CALL", 1, "M A")]
+    [InlineData("implied, then a CALL", Engine.MySql, "open", "DELIMITER //\nCREATE TABLE more (id INT); CALL p()//\nDELIMITER ;", "CALL", 1, "W A")]
+    [InlineData("NOEXEC skips", Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1\nGO\nIF @@ROWCOUNT <> 1 SET NOEXEC ON\nGO\nCOMMIT\nGO\nSET NOEXEC OFF\nGO\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("NOEXEC skips", Engine.Mssql, "none", "SET NOEXEC ON\nGO\nBEGIN TRAN\nGO\nSET NOEXEC OFF\nGO\nUPDATE dbo.notes SET id = 1\nGO\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("SHOWPLAN skips", Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1\nGO\nSET SHOWPLAN_XML ON\nGO\nCOMMIT\nGO\nSET SHOWPLAN_XML OFF\nGO\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("a trigger in TRY", Engine.Mssql, "none", "BEGIN TRAN; BEGIN TRY INSERT dbo.notes VALUES (1) END TRY BEGIN CATCH INSERT dbo.errors VALUES (1) END CATCH\nGO\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("a quoted name", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT \"cockroach_restart\";\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT \"cockroach_restart\";\nSELECT id FROM orders", "orders", 1, "")]
+    [InlineData("SHOW COMMIT TIMESTAMP commits", Engine.CockroachDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSHOW COMMIT TIMESTAMP", "SHOW", 1, "A")]
+    [InlineData("a commit, then nothing certain", Engine.MySql, "open", "OPTIMIZE TABLE orders", "orders", 1, "A")]
+    [InlineData("SAVEPOINT begins", Engine.Sqlite, "none", "SAVEPOINT a;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "orders", 1, "R")]
+    [InlineData("RELEASE commits", Engine.Sqlite, "open", "INSERT INTO notes VALUES (1);\nRELEASE a;\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("a prepared BEGIN", Engine.DuckDb, "none", "EXECUTE monthly;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "orders", 1, "U")]
     public async Task What_the_text_does_not_settle_is_neither_told_as_rolled_back_nor_passed_over(string finding, Engine engine, string before, string script, string cutAt, int nth, string expected)
     {
         await using var rig = new Rig(Of(engine).Language, engine);
@@ -571,6 +584,8 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1; COMMIT\nGO\nSELECT id FROM orders", "")]
     [InlineData(Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1; COMMIT; BEGIN TRAN; UPDATE dbo.notes SET id = 2\nGO\nSELECT id FROM orders", "R")]
     [InlineData(Engine.Mssql, "none", "INSERT dbo.notes VALUES (1)\nGO 5\nSELECT id FROM orders", "")]
+    [InlineData(Engine.Mssql, "none", "BEGIN TRY INSERT dbo.notes VALUES (1) END TRY BEGIN CATCH INSERT dbo.errors VALUES (1) END CATCH\nGO\nSELECT id FROM orders", "")]
+    [InlineData(Engine.Mssql, "none", "BEGIN TRAN; BEGIN TRY SELECT 1 / 0 END TRY BEGIN CATCH INSERT dbo.errors VALUES (1) END CATCH\nGO\nSELECT id FROM orders", "R")]
     [InlineData(Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1; IF @x IS NULL RETURN; UPDATE dbo.notes SET id = 2\nGO\nSELECT id FROM orders", "R")]
     [InlineData(Engine.Pg, "open", "DO $$ BEGIN DELETE FROM notes; END $$;\nSELECT id FROM orders", "R")]
     [InlineData(Engine.Pg, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSAVEPOINT a;\nROLLBACK TO a;\nSELECT id FROM orders", "R")]
@@ -603,6 +618,35 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
             return Task.FromResult(FakeResult.None);
         };
         Assert.Equal(expected, Codes((await rig.Run(script)).Warnings));
+    }
+
+    /// <summary>The profile was saved while the transaction was open, so its connection is closed as soon as the COMMIT ends it: nothing was lost.</summary>
+    [Theory]
+    [InlineData(Engine.Mssql, "COMMIT")]
+    [InlineData(Engine.Mssql, "EXEC dbo.p; COMMIT")]
+    [InlineData(Engine.MySql, "COMMIT")]
+    public async Task A_connection_the_pool_closes_after_the_transaction_ended_is_no_loss(Engine engine, string script)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        await rig.StartIn("open");
+        var conn = rig.Session.Pinned!;
+        rig.Sessions.ForgetPools(rig.Session.Profile.Id);
+        rig.Sessions.TransactionEnded += _ => SpinWait.SpinUntil(() => !conn.IsOpen, Wait); // after the pool got it back: closed before the run looks again
+        var (state, warnings) = await rig.Run(script);
+        Assert.Equal((ExecState.Done, ""), (state, Codes(warnings)));
+        Assert.False(conn.IsOpen);
+    }
+
+    /// <summary>The server cannot say whether a statement that commits by itself took effect (40003), and the connection stays: the work before it is in doubt.</summary>
+    [Theory]
+    [InlineData("CREATE TABLE more (id INT)", "W A")]
+    [InlineData("ANALYZE more", "A")]
+    public async Task The_servers_own_doubt_about_an_implied_commit_covers_the_work_before_it(string statement, string expected)
+    {
+        await using var rig = new Rig(new CockroachDbLanguageService(), Engine.CockroachDb);
+        rig.Provider.OutcomeUnknownImpl = ex => ex is ServerError { SqlState: "40003" };
+        rig.FailOn("more", new ServerError("40003"), stays: true);
+        Assert.Equal(expected, Codes((await rig.Run("BEGIN;\n" + Insert + ";\n" + statement)).Warnings));
     }
 
     /// <summary>The sentences as letters, in the order they were told; one that is none of them is given as it is.</summary>
@@ -830,6 +874,16 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData("BEGIN TRY ", 9_900)]
     public void A_deeply_nested_script_is_read_in_one_pass(string open, int depth)
     {
+        ReadNested(open, 100); // compiled
+        var quarter = ReadNested(open, depth / 4);
+        var whole = ReadNested(open, depth);
+        output.WriteLine($"{open}x {depth / 4}: {quarter.TotalMilliseconds:0.0} ms, x {depth}: {whole.TotalMilliseconds:0.0} ms");
+        // Four times the depth takes four times as long; a second look at every level would take sixteen times.
+        Assert.InRange(whole, TimeSpan.Zero, TestTime.Of(8 * quarter + TimeSpan.FromMilliseconds(200)));
+    }
+
+    static TimeSpan ReadNested(string open, int depth)
+    {
         var close = open switch { "BEGIN " => " END", "BEGIN TRY " => " END TRY BEGIN CATCH PRINT 1 END CATCH", _ => "" };
         var parsed = DeepStack.Run(() => TSqlParsing.ParseUncached(string.Concat(Enumerable.Repeat(open, depth)) + "COMMIT" + string.Concat(Enumerable.Repeat(close, depth))));
         Assert.Empty(parsed.Errors);
@@ -839,8 +893,8 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         reading.Start();
         Assert.True(reading.Join(TestTime.Of(TimeSpan.FromSeconds(5))), "not one pass");
         time.Stop();
-        output.WriteLine($"{open}x {depth}: {time.Elapsed.TotalMilliseconds:0.0} ms");
         Assert.True(effect.CommitsEarlierWork);
+        return time.Elapsed;
     }
 
     [Theory, MemberData(nameof(Engines))]

@@ -621,32 +621,17 @@ public sealed class ExecutionService : IAsyncDisposable
         var workDone = false;
         var cancelled = false;
         var txBefore = TxState.None;
-        // The batch was sent and has not answered yet; how far the answers go, and from where the text no longer says what ran.
-        var inFlight = false;
-        var answered = 0;
-        var unsettledFrom = int.MaxValue;
+        var progress = new RunProgress();
         // The connection's loss was told of, and what it means for the tab's own transaction (null: nothing to say).
         var lossTold = false;
         string? transactionGone = null;
-        void Answered(BatchInfo batch)
-        {
-            answered = batch.StartOffset + batch.Length;
-            if (hadError) unsettledFrom = Math.Min(unsettledFrom, batch.StartOffset);
-        }
 
         // After the error itself is reported: what of the run may stand although it failed, or its connection went (§7).
         void TellOutcome(Exception? ex, bool closed = false)
         {
             if (conn == null || lossTold) return;
-            var cut = inFlight ? batches[batchIndex] : null;
-            inFlight = false;
-            var (before, settled) = (answered, unsettledFrom);
-            if (cut != null)
-            {
-                // Should the connection go later: this batch was sent, and how far it came is not known.
-                answered = cut.StartOffset + cut.Length;
-                unsettledFrom = Math.Min(unsettledFrom, cut.StartOffset);
-            }
+            var at = progress.Cut();
+            var cut = at.Batch;
             var lost = closed || !conn.IsOpen || exec.Aborting;
             lossTold = lost;
             if (lost && session.InMemory) return; // the database is gone with its connection, and the run says so
@@ -656,7 +641,7 @@ public sealed class ExecutionService : IAsyncDisposable
             var unknown = cut != null && (undelivered || (ex != null && session.Provider.OutcomeUnknown(ex)) || (lost && (ex == null || !session.Provider.OutcomeKnown(ex))));
             if (!unknown && !lost) return;
             Contract.Providers.BatchEffect effect;
-            try { effect = CutRun.Read(session.Provider.Language, exec.Sql, cut, before, settled, txBefore); }
+            try { effect = CutRun.Read(session.Provider.Language, exec.Sql, at, txBefore); }
             catch (Exception readEx)
             {
                 _log.LogWarning("Execution {Id}: reading what the run may have written failed: {Message}", exec.IdText, readEx.Message);
@@ -754,7 +739,6 @@ public sealed class ExecutionService : IAsyncDisposable
                     var batch = batches[batchIndex];
                     var text = exec.Sql.Substring(batch.StartOffset, batch.Length);
                     var reps = Math.Max(1, batch.RepeatCount);
-                    if (reps > 1) unsettledFrom = Math.Min(unsettledFrom, batch.StartOffset);
                     // P2 (performance stress 2026-11-30): a run of one batch, run once, outside any transaction, without an
                     // actual plan (it arrives as a result set after the rows) may stop a statement the row limit cut short.
                     // One batch: no earlier batch changed the session (SET IMPLICIT_TRANSACTIONS, a BEGIN) and no later one
@@ -772,10 +756,9 @@ public sealed class ExecutionService : IAsyncDisposable
                         try
                         {
                             if (counted) messages.Stop();
-                            inFlight = true;
+                            progress.Sent(batch);
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
-                            inFlight = false;
-                            Answered(batch);
+                            progress.Answered(batch, hadError);
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
                             // A cancel requested before the driver came back stopped the statement even when the driver
@@ -801,7 +784,7 @@ public sealed class ExecutionService : IAsyncDisposable
                                     Number = m.Number, BatchIndex = batchIndex, Ts = Time.NowMs(),
                                 });
                             }
-                            Answered(batch); // with the errors just read
+                            progress.Answered(batch, hadError); // with the errors just read
                         }
                         // No data plane reader, or a frame it broke off: every later batch would fail the same way (or run
                         // after results the user never saw complete), so the run ends here.
@@ -894,6 +877,7 @@ public sealed class ExecutionService : IAsyncDisposable
         {
             sw.Stop();
             var stateRead = false;
+            var nothingOpen = false; // the server said so: the connection may be closed from then on (its pool retired), and nothing goes with it
             exec.State = cancelled ? ExecState.Cancelled : hadError ? ExecState.Failed : ExecState.Done;
             if (conn != null)
             {
@@ -919,7 +903,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     catch (Exception ex) { _log.LogWarning("Identifying the connection again after the run failed: {Message}", ex.Message); }
                     // Always, even when the identity read failed: a transaction the run opened must be pinned, never
                     // returned to the pool for the next borrower.
-                    if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
+                    if (conn.IsOpen) nothingOpen = await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false) && session.TxState == TxState.None;
                     stateRead = conn.IsOpen;
                     if (TransactionEndedUnder(txWasOpen, cancelled || hadError, session, conn)) session.TransactionLost();
                     // SQL Server with XACT_ABORT ON rolls the transaction back on a cancel or an error (B0 row 3). Querithm
@@ -932,7 +916,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 // From here on the connection is the pool's or the session's pin — unless the escalation closed it.
                 var aborted = exec.LetGo();
                 if (aborted) await exec.WaitAbortCloseAsync().ConfigureAwait(false);
-                if (aborted || !conn.IsOpen) TellOutcome(null, closed: true); // lost after the last answer, or while the state was read
+                if (!nothingOpen && (aborted || !conn.IsOpen)) TellOutcome(null, closed: true); // lost after the last answer, or while the state was read
                 if ((aborted || !conn.IsOpen) && session.Pinned == conn)
                 {
                     // Lost the pinned connection: its transaction is gone (and an in-memory database with it); tell the user.

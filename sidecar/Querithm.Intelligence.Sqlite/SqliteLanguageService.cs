@@ -163,6 +163,12 @@ public sealed class SqliteLanguageService : IDialectService
             {
                 if (!code.Exists(t => t.Is("TO"))) effect.Rollback(); // back to a savepoint: the transaction stays open
             }
+            else if (verb == "SAVEPOINT") effect.Begin(); // begins one where none is open
+            else if (verb == "RELEASE")
+            {
+                effect.MayEnd(); // of the savepoint that began it, it commits
+                effect.ImpliedCommit();
+            }
             else if (verb == "CREATE" && code.Count > 1 && (code[1].Is("TEMP") || code[1].Is("TEMPORARY"))) effect.Statement(WriteEffect.None);
             else effect.Statement(Writes.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
         }

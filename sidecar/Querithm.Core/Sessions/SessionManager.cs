@@ -1210,13 +1210,16 @@ public sealed class SessionManager : IAsyncDisposable
     }
 
     /// <summary>Re-reads @@TRANCOUNT / tx status; pins on open, unpins and returns to the pool on none (§7 Transactions).</summary>
-    public async Task RefreshTxStateAsync(Session s, PhysicalConnection conn, CancellationToken ct)
+    /// <returns>False when the server did not say: what the session's state is then is no answer of its own (None: the connection is gone).</returns>
+    public async Task<bool> RefreshTxStateAsync(Session s, PhysicalConnection conn, CancellationToken ct)
     {
         TxState state;
+        var said = true;
         try { state = await s.Provider.Transactions.StateAsync(conn.Db, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning("Could not read transaction state: {Message}", ex.Message);
+            said = false;
             state = conn.IsOpen ? TxState.Unknown : TxState.None;
         }
         if (s.Closed && state != TxState.None)
@@ -1229,7 +1232,7 @@ public sealed class SessionManager : IAsyncDisposable
             s.TxStartedAt = null;
             await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
             if (s.RefreshDeferred) TransactionEnded?.Invoke(s); // the rollback ended what its DDL deferred
-            return;
+            return said;
         }
         if (state == TxState.Open)
         {
@@ -1261,6 +1264,7 @@ public sealed class SessionManager : IAsyncDisposable
             s.TxState = TxState.Unknown;
             if (s.Pinned != conn) Pin(s, conn);
         }
+        return said;
     }
 
     /// <summary>

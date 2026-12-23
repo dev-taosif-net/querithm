@@ -53,7 +53,8 @@ static class PgBatchEffect
             if (Is(words, 0, "ANALYZE")) effect.ImpliedCommit();
             else effect.CommittingWrite();
         }
-        else if (cockroach && Is(words, 0, "RELEASE") && words[^1].Is("COCKROACH_RESTART"))
+        else if (cockroach && ((Is(words, 0, "RELEASE") && words[^1].Text.Trim('"').Equals("cockroach_restart", StringComparison.OrdinalIgnoreCase))
+                               || (Is(words, 0, "SHOW") && Is(words, 1, "COMMIT") && Is(words, 2, "TIMESTAMP"))))
         {
             effect.ImpliedCommit();
             effect.Begin(); // the server still waits for the COMMIT, which has nothing left to keep
