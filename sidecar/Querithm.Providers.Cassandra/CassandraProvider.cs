@@ -47,6 +47,8 @@ public sealed class CassandraProvider : IDbProvider
         NameMatch = StringComparer.Ordinal,
         // Rows are asked for page by page: a result that is not read to its end costs no more than the page in hand.
         ReadsRemainingRows = false,
+        // One request each, and the reader comes with its answer: nothing after that leaves a write in doubt.
+        AnswerSettlesStatement = true,
     };
 
     public string? FeatureRefusal(Feature feature) => feature switch
@@ -139,6 +141,7 @@ public sealed class CassandraProvider : IDbProvider
         var request = CqlRequest.Read(c.CommandText);
         c.MaxRows = maxRows;
         c.Writes = request.Writes;
+        c.Batch = request.Batch;
         c.AggregateOf = request.Aggregate;
         c.HasQuestionMarks = request.HasQuestionMarks;
     }
