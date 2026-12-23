@@ -1,6 +1,6 @@
 # Apache Cassandra support (Phase D8)
 
-Status: **planned, nothing built.** Written 2026-12-22 from six specialist reviews (driver and protocol, sidecar, CQL
+Status: **being built** (state after each merge: end of §12). Written 2026-12-22 from six specialist reviews (driver and protocol, sidecar, CQL
 language, UI/UX, security and recovery, tests and release) and a read of the code at `4c029d1`.
 
 Goal: Apache Cassandra as the tenth engine. A user connects over TLS, browses keyspaces, writes CQL with completion and
@@ -13,7 +13,7 @@ from their source and docs (§18). A line marked **[S0]** is unproven: the spike
 ## 1. How to pick this up
 
 1. Read [CLAUDE.md](../../CLAUDE.md), this file, and the ClickHouse rows of [ARCHITECTURE.md §16](../ARCHITECTURE.md#16-deviations-from-the-original-spec). ClickHouse is the closest precedent: own provider, no transactions, several refused features.
-2. Get the owner's answers to §3. Each has a recommended default, so work can start on P and S0 without them.
+2. The owner's answers are in §3 (2026-12-23). The state of the work is at the end of §12.
 3. Re-check the versions in §18, since they will have moved.
 4. Build the slices of §12 in order. Each can merge alone while the engine stays hidden behind `dev.engines`.
 5. When a slice ends, update its row in §12 and write anything left open to [OPEN-ITEMS](../OPEN-ITEMS.md).
@@ -40,7 +40,20 @@ from their source and docs (§18). A line marked **[S0]** is unproven: the spike
 Not claimed at all, because no fixture proves them: ScyllaDB, DataStax Enterprise / HCD, Astra DB, Amazon Keyspaces,
 Azure Cosmos DB for Cassandra. If one is detected, the connection opens with a notice that Querithm is not tested with it.
 
-## 3. Decisions the owner must take
+## 3. Owner decisions
+
+**Decided 2026-12-23** by the owner, all of them. "Why" is the reasoning the decision was taken on.
+
+| # | Decided 2026-12-23 |
+|---|---|
+| O1 | Own CQL v4 client, if spike S0 passes its gate. If S0 rows 1–3 fail: spike the fallback as §10 says, choose by the numbers, and write why into §10 |
+| O2 | Connect from Cassandra 4.0; CI on 4.1 and 5.0 |
+| O3 | Only a `DELETE` whose text shows a range (`IN`, `<`, `>`, `token()`) counts as destructive |
+| O4 | Default consistency `LOCAL_ONE` |
+| O5 | If the Linux AppImage grows by more than 3 MiB: stop and ask the owner |
+| O6 | Expose the engine (S11) only if S10 ends with every area Supported or Refused, with evidence. Otherwise it stays hidden behind `dev.engines`, with the reason written down |
+
+The questions as they were put:
 
 | # | Question | Recommended | Why | Needed before |
 |---|---|---|---|---|
@@ -397,6 +410,21 @@ projects of S2 and S3 join `Querithm.Sidecar.slnx` and the test project; the Hos
 - S4 runs alone, since it touches every exhaustive table. S5 and S6 run in order: completion needs the key role.
 - One integrator owns `CassandraProvider.cs`, `Core.cs`, `contract.ts`, `ARCHITECTURE.md` and `OPEN-ITEMS.md`; other agents hand over text for these.
 - Give each agent its slice row, the sections it names, and §9. Each slice ends with the gate of CLAUDE.md §5 and `/review-fix`.
+
+### State of the work
+
+Updated after every merge into `dev`. A new session continues from here alone.
+
+| Slice | State | Branch | Evidence |
+|---|---|---|---|
+| P | In progress since 2026-12-23 | `cassandra/p` | – |
+| S0 | In progress since 2026-12-23 | `cassandra/s0-spike` (never merged) | – |
+| S1–S11 | Not started | – | – |
+
+**Next:** P and S0 end, then S1, S2 and S3 together.
+
+How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
+suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
 
 ## 13. Performance targets
 

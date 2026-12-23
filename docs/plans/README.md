@@ -7,7 +7,7 @@ Start here for work that is still open. The order below is a suggested implement
 | 1 | [Release verification](release-verification.md) | Needs verification | Capture a fresh Windows baseline, then rerun the native Linux WebKitGTK gate. |
 | 2 | [Local-first AI Copilot](ai-copilot.md) | Planned | Write the privacy and network tests, then add the sidecar provider interface and loopback Ollama integration. |
 | 3 | [Headless CLI and team snippets](devops-cli.md) | Planned | Define the CLI exit-code contract and implement read-only `compare-schema`. Team snippets can start independently using the existing local snippet library. |
-| 4 | [Apache Cassandra](cassandra.md) (Phase D8) | Planned, not started; six owner decisions with recommended answers in its §3 | Slice P (useful without Cassandra: a tab with no database must not inherit another tab's) and the S0 spike that decides the driver. |
+| 4 | [Apache Cassandra](cassandra.md) (Phase D8) | In progress since 2026-12-23; owner decisions taken (its §3) | Continue from the state table at the end of its §12. |
 
 Local Copilot and the read-only CLI can start independently against the current app. ClickHouse, CockroachDB and TiDB ship behind the dev setting (see [OPEN-ITEMS](../OPEN-ITEMS.md) for what stays open and the owner decisions before exposing each); when one of them meets a shared feature, extend that engine's capability checks and tests before claiming support for the combination.
 
