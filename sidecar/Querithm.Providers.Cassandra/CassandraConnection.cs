@@ -127,8 +127,12 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         }
     }
 
+    /// <summary>For the self-test: talks over this stream and dials nothing.</summary>
+    internal Stream? Transport { get; set; }
+
     async Task ConnectAsync(CancellationToken ct)
     {
+        if (Transport != null) { _stream = Transport; return; }
         var (host, port) = settings.Endpoint.Dial ?? (settings.Endpoint.Host, settings.Endpoint.Port);
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         lock (_gate)

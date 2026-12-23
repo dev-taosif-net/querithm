@@ -67,6 +67,10 @@ public sealed class CassandraMetadataTests
 
     static readonly CassandraProvider Provider = new();
 
+    /// <summary>What the Host's --self-test runs in the trimmed build.</summary>
+    [Fact]
+    public async Task The_self_test_opens_and_reads_every_value_family() => Assert.Null(await CassandraSelfTest.RunAsync(Bound()));
+
     static async Task<CassandraConnection> OpenAsync(FakeCassandraServer server, string? keyspace) => (await CassandraConnectionTests.OpenAsync(server, Settings(server, keyspace: keyspace))).Connection;
 
     [Fact]
