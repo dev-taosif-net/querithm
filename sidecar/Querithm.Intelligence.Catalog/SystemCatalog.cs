@@ -10,7 +10,8 @@ namespace Querithm.Intelligence.Catalog;
 /// DMVs and <c>INFORMATION_SCHEMA</c>; PostgreSQL <c>pg_catalog</c> and <c>information_schema</c>; MySQL
 /// <c>information_schema</c>, <c>performance_schema</c> and <c>sys</c>; Oracle <c>V$</c>, <c>ALL_</c> and <c>USER_</c> views;
 /// DuckDB <c>duckdb_*()</c> functions and its <c>information_schema</c> / <c>pg_catalog</c> views; SQLite's schema table and
-/// pragma functions) with their columns, and its built-in functions with every overload. Generated from the §14 fixture's
+/// pragma functions) with their columns, and its built-in functions with every overload. Cassandra's file holds functions
+/// only, written from the server's source, since no server lists them (Phase D8). The others are generated from the §14 fixture's
 /// servers (<c>SystemCatalogGenerator</c>, QUERITHM_GEN_CATALOGS=1), never read from a server at run time: the snapshot
 /// leaves system objects out, and completion works before any connection.
 /// </summary>
@@ -40,10 +41,16 @@ public sealed class SystemCatalog
     /// <summary>Built-ins written without parentheses (<c>CURRENT_DATE</c>, Oracle <c>SYSDATE</c>), upper case.</summary>
     public required IReadOnlySet<string> Niladic { get; init; }
 
+    /// <summary>
+    /// Phase D8 (Cassandra): which server versions have each of <see cref="Routines"/>, by its place there. The server does
+    /// not list its own functions, and they differ by version. Null when the file names none, as every other engine's.
+    /// </summary>
+    public IReadOnlyList<RoutineVersions>? Versions { get; init; }
+
     static readonly ConcurrentDictionary<string, Lazy<SystemCatalog?>> Loaded = new(StringComparer.Ordinal);
 
     /// <summary>
-    /// The catalog of <paramref name="engine"/> (mssql, pg, mysql, oracle, duckdb, sqlite), read from the assembly on first
+    /// The catalog of <paramref name="engine"/> (mssql, pg, mysql, oracle, duckdb, sqlite, cassandra), read from the assembly on first
     /// use (never at start: §12 cold start), or null when none is bundled or it cannot be read.
     /// </summary>
     // Read once even when warm-up and the first request ask together (review 2026-12-03: both parsed the file).
@@ -81,6 +88,7 @@ public sealed class SystemCatalog
         }
         var routines = new List<SnapObject>();
         var niladic = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        List<RoutineVersions>? versions = file.Functions.Any(f => f.Since != null) ? [] : null;
         foreach (var f in file.Functions)
         {
             if (string.IsNullOrEmpty(f.Name)) continue;
@@ -93,11 +101,12 @@ public sealed class SystemCatalog
                     Schema = "", Name = f.Name, Kind = f.Kind == "table" ? ObjectKind.Tvf : ObjectKind.Func, ReturnType = doc,
                     Params = o.Params.Select((p, i) => new SnapParam { Name = p, Type = "", Ordinal = i + 1 }).ToArray(),
                 });
+                versions?.Add(new RoutineVersions(o.Since ?? f.Since, f.Removed, f.Deprecated, f.Instead));
             }
         }
         return new SystemCatalog
         {
-            Source = file.Source, Relations = relations, Routines = routines, Niladic = niladic,
+            Source = file.Source, Relations = relations, Routines = routines, Niladic = niladic, Versions = versions,
             UnqualifiedSchemas = new HashSet<string>(file.UnqualifiedSchemas ?? [], StringComparer.OrdinalIgnoreCase),
         };
     }
@@ -116,6 +125,12 @@ public sealed class SystemCatalog
         return -2 - (long)(h & 0x3FFF_FFFF_FFFF_FFFFUL);
     }
 }
+
+/// <summary>
+/// The versions of one routine (<see cref="SystemCatalog.Versions"/>), as "major.minor": the first that has it, the first
+/// that has it no more, the first whose documentation says to use another, and that other name.
+/// </summary>
+public readonly record struct RoutineVersions(string? Since, string? Removed, string? Deprecated, string? Instead);
 
 /// <summary>The bundled file (Data/&lt;engine&gt;.json). Short property names: the files are read on every first use.</summary>
 public sealed record CatalogFile
@@ -148,6 +163,11 @@ public sealed record CatalogFunction
     [JsonPropertyName("z")] public bool Niladic { get; init; }
     [JsonPropertyName("d")] public string? Description { get; init; }
     [JsonPropertyName("o")] public required CatalogOverload[] Overloads { get; init; }
+    /// <summary>Only in a file whose functions differ by server version (<see cref="RoutineVersions"/>).</summary>
+    [JsonPropertyName("since")] public string? Since { get; init; }
+    [JsonPropertyName("removed")] public string? Removed { get; init; }
+    [JsonPropertyName("deprecated")] public string? Deprecated { get; init; }
+    [JsonPropertyName("instead")] public string? Instead { get; init; }
 }
 
 public sealed record CatalogOverload
@@ -155,6 +175,8 @@ public sealed record CatalogOverload
     /// <summary>Each parameter as shown: <c>text</c>, <c>start integer</c>, <c>VARIADIC "any"</c>, <c>[Z]</c>.</summary>
     [JsonPropertyName("p")] public required string[] Params { get; init; }
     [JsonPropertyName("r")] public string Returns { get; init; } = "";
+    /// <summary>An overload that came after the function itself.</summary>
+    [JsonPropertyName("since")] public string? Since { get; init; }
 }
 
 [JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Metadata, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault)]
