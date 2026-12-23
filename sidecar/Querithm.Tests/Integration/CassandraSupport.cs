@@ -77,9 +77,12 @@ public static class TestCassandra
         BinaryArray a => Convert.ToHexStringLower(a.GetBytes(row)),
         TimestampArray a => a.GetTimestamp(row)!.Value.ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
         Date32Array a => a.GetDateTime(row)!.Value.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
-        System.Collections.IList list => Convert.ToString(list[row], System.Globalization.CultureInfo.InvariantCulture),
+        Int8Array a => Text(a.GetValue(row)), Int16Array a => Text(a.GetValue(row)), Int32Array a => Text(a.GetValue(row)), Int64Array a => Text(a.GetValue(row)),
+        FloatArray a => Text(a.GetValue(row)), DoubleArray a => Text(a.GetValue(row)),
         _ => throw new NotSupportedException(column.GetType().Name),
     };
+
+    static string? Text<T>(T? value) where T : struct, IFormattable => value?.ToString(null, System.Globalization.CultureInfo.InvariantCulture);
 
     public sealed class Host : IAsyncDisposable
     {
