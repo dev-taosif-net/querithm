@@ -19,6 +19,8 @@ public sealed class CassandraLanguageService : IDialectService
 {
     public Classification Classify(string text) => CqlClassifier.Classify(text);
 
+    public void ReadEffect(string batchText, BatchEffect effect) => CqlClassifier.ReadEffect(batchText, effect);
+
     public Redaction RedactSecrets(string text) => CqlRedaction.Apply(text);
 
     public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct)

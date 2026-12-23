@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Intelligence.PgSql;
 
 namespace Querithm.Intelligence.Cassandra;
@@ -11,9 +12,9 @@ namespace Querithm.Intelligence.Cassandra;
 /// </summary>
 internal static class CqlClassifier
 {
-    /// <summary>The first words that take nothing away: GRANT, REVOKE and a new role change rights, as on every other engine.</summary>
-    static readonly HashSet<string> Harmless = new(
-        ["SELECT", "INSERT", "UPDATE", "CREATE", "USE", "GRANT", "REVOKE", "LIST", "DESCRIBE", "DESC", "ADD"], StringComparer.OrdinalIgnoreCase);
+    /// <summary>The first words CQL has (<see cref="CqlStatement.Verb"/>: DESC is DESCRIBE). A write is no finding by itself: GRANT, REVOKE and a new role change rights, as on every other engine.</summary>
+    static readonly HashSet<string> Reads = new(["SELECT", "USE", "LIST", "DESCRIBE"], StringComparer.Ordinal);
+    static readonly HashSet<string> Writes = new(["INSERT", "UPDATE", "DELETE", "TRUNCATE", "CREATE", "ALTER", "DROP", "GRANT", "REVOKE", "ADD"], StringComparer.Ordinal);
 
     public static Classification Classify(string text)
     {
@@ -44,6 +45,25 @@ internal static class CqlClassifier
             ParseErrors = errors.OrderBy(e => e.Offset).Take(CqlTokenizer.MaxErrors)
                 .Select(e => new Diagnostic { Line = e.Line, Column = e.Column, EndLine = e.Line, EndColumn = e.Column + 1, Message = e.Message, Severity = Severity.Error }).ToArray(),
         };
+    }
+
+    /// <summary>The statement starts with a word CQL knows, and with nothing in front of it.</summary>
+    static bool IsKnown(CqlStatement s) => s.Code[0].Kind == PgTokenKind.Word && (Reads.Contains(s.Verb) || Writes.Contains(s.Verb));
+
+    /// <summary>
+    /// §7: what a request whose answer never came may have left behind. Each request stands on its own: Cassandra has no
+    /// transactions, and BEGIN BATCH … APPLY BATCH is one write. A text that cannot be read (a first word CQL does not
+    /// have, a character its lexer refuses, a batch without its end) may have done something.
+    /// </summary>
+    public static void ReadEffect(string text, BatchEffect effect)
+    {
+        var errors = new List<CqlLexError>();
+        foreach (var part in CqlScript.Split(CqlTokenizer.Tokenize(text, errors)))
+        {
+            var s = CqlStatement.Read(part.Code);
+            var read = errors.Count == 0 && (part.Batch ? part.Closed : IsKnown(s));
+            effect.Statement(!read ? WriteEffect.Possible : part.Batch || Writes.Contains(s.Verb) ? WriteEffect.Write : WriteEffect.None);
+        }
     }
 
     static void Statement(string text, CqlStatement s, List<DestructiveFinding> findings, List<CqlLexError> errors, ref int unknown)
@@ -78,8 +98,7 @@ internal static class CqlClassifier
                 Add("deleteRange", "This DELETE shows a range (such as IN, <, > or token()), so it can remove many rows at once. There is no transaction to roll back.");
                 break;
         }
-        var known = Harmless.Contains(s.Verb) || s.Verb is "DROP" or "TRUNCATE" or "ALTER" or "DELETE";
-        if (known && code[0].Kind == PgTokenKind.Word) return;
+        if (IsKnown(s)) return;
         var first = code[0];
         // The lexer's own message says more about a refused character.
         if (CqlTokenizer.IsRefused(first)) return;

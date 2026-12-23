@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.PgSql;
 
@@ -222,6 +223,7 @@ public class CqlTokenizerTests
             foreach (var b in c.Batches) Assert.InRange(b.StartOffset + b.Length, 1, text.Length);
             Assert.True(c.Batches.Zip(c.Batches.Skip(1)).All(x => x.First.StartOffset + x.First.Length <= x.Second.StartOffset));
             service.RedactSecrets(text);
+            service.ReadEffect(text, new BatchEffect(inTransaction: false));
             CqlMarkers.Find(text);
             service.Folding(new FoldingParams { DocId = "d", Text = text });
             CqlCompletion.Items(new CompleteParams { DocId = "d", ProfileId = "p1", Database = "shop", Text = text, Offset = random.Next(text.Length + 1) }, schema, default);

@@ -247,6 +247,53 @@ public class CqlClassifierTests
     [InlineData("", false)]
     public void A_plain_query_is_one_select(string cql, bool plain) => Assert.Equal(plain, Service.IsPlainQuery(cql, null));
 
+    /// <summary>§7: what may stand when the answer never came. Nothing opens or ends a transaction, so what is written lasts.</summary>
+    [Theory]
+    [InlineData("INSERT INTO t (id) VALUES (1)", WriteEffect.Write)]
+    [InlineData("INSERT INTO t (id) VALUES (1) IF NOT EXISTS", WriteEffect.Write)]
+    [InlineData("update t SET v = 'a' WHERE id = 1", WriteEffect.Write)]
+    [InlineData("DELETE FROM t WHERE id = 1", WriteEffect.Write)]
+    [InlineData("TRUNCATE t", WriteEffect.Write)]
+    [InlineData("BEGIN BATCH INSERT INTO t (id) VALUES (1); DELETE FROM t WHERE id = 2; APPLY BATCH", WriteEffect.Write)]
+    [InlineData("BEGIN UNLOGGED BATCH UPDATE t SET v = 'a' WHERE id = 1 APPLY BATCH;", WriteEffect.Write)]
+    [InlineData("BEGIN COUNTER BATCH UPDATE c SET n = n + 1 WHERE id = 1; APPLY BATCH", WriteEffect.Write)]
+    [InlineData("CREATE TABLE t (id int PRIMARY KEY)", WriteEffect.Write)]
+    [InlineData("CREATE OR REPLACE FUNCTION f () CALLED ON NULL INPUT RETURNS int LANGUAGE java AS $$ return 1; $$", WriteEffect.Write)]
+    [InlineData("ALTER KEYSPACE shop WITH durable_writes = true", WriteEffect.Write)]
+    [InlineData("DROP MATERIALIZED VIEW v", WriteEffect.Write)]
+    [InlineData("GRANT SELECT ON t TO r", WriteEffect.Write)]
+    [InlineData("REVOKE ALL ON ALL KEYSPACES FROM r", WriteEffect.Write)]
+    [InlineData("CREATE ROLE r WITH LOGIN = true", WriteEffect.Write)]
+    [InlineData("ALTER USER u WITH PASSWORD 'x'", WriteEffect.Write)]
+    [InlineData("DROP ROLE r", WriteEffect.Write)]
+    [InlineData("ADD IDENTITY 'x' TO ROLE 'r'", WriteEffect.Write)]
+    [InlineData("-- c\nSELECT * FROM t", WriteEffect.None)]
+    [InlineData("SELECT 'INSERT INTO t' FROM t", WriteEffect.None)]
+    [InlineData("USE shop", WriteEffect.None)]
+    [InlineData("DESCRIBE TABLE t", WriteEffect.None)]
+    [InlineData("desc keyspaces", WriteEffect.None)]
+    [InlineData("LIST ROLES", WriteEffect.None)]
+    [InlineData("-- INSERT INTO t (id) VALUES (1)", WriteEffect.None)]
+    [InlineData("", WriteEffect.None)]
+    [InlineData("MERGE INTO t", WriteEffect.Possible)]
+    [InlineData("\"INSERT\" INTO t", WriteEffect.Possible)]
+    [InlineData("SELECT # FROM t", WriteEffect.Possible)]
+    [InlineData("SELECT 'open", WriteEffect.Possible)]
+    [InlineData("BEGIN BATCH INSERT INTO t (id) VALUES (1)", WriteEffect.Possible)]
+    [InlineData("INSERT INTO t (id) VALUES ('open", WriteEffect.Possible)]
+    [InlineData("SELECT 1; INSERT INTO t (id) VALUES (1); SELECT 2", WriteEffect.Write)]
+    public void What_a_request_without_an_answer_may_have_done(string cql, WriteEffect expected)
+    {
+        var effect = new BatchEffect(inTransaction: false);
+        Service.ReadEffect(cql, effect);
+        Assert.Equal(expected, effect.Lasting);
+        Assert.False(effect.EndsInTransaction || effect.HadWorkInTransaction || effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork || effect.Unsure);
+        // In a transaction (which no Cassandra session has) a COMMIT or ROLLBACK reported by mistake would show.
+        var held = new BatchEffect(inTransaction: true);
+        Service.ReadEffect(cql, held);
+        Assert.True(held is { EndsInTransaction: true, Unsure: false, CommitsEarlierWork: false, AlsoCommitsEarlierWork: false, Lasting: WriteEffect.None });
+    }
+
     [Fact]
     public void The_text_is_given_back_unformatted_and_without_diagnostics()
     {

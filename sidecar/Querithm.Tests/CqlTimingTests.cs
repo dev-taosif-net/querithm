@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Intelligence.Cassandra;
 
 namespace Querithm.Tests;
@@ -58,6 +59,7 @@ public class CqlTimingTests(Xunit.Abstractions.ITestOutputHelper output)
         {
             Bounded("classify", s, () => service.Classify(s));
             Bounded("redact", s, () => service.RedactSecrets(s + " password token"));
+            Bounded("effect", s, () => service.ReadEffect(s, new BatchEffect(inTransaction: false)));
             Bounded("markers", s, () => CqlMarkers.Find(s));
             Bounded("complete", s, () => CqlCompletion.Items(new CompleteParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default));
             Bounded("signature", s, () => CqlCompletion.Call(new SignatureParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default));
