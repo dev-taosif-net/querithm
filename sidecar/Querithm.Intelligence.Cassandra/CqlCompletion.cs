@@ -309,6 +309,12 @@ internal static class CqlCompletion
                     if (After("BEGIN")) Keywords("BATCH", "UNLOGGED BATCH", "COUNTER BATCH");
                     else if (After("UNLOGGED") || After("COUNTER")) Keywords("BATCH");
                     break;
+                case "APPLY": // of a batch, as is a USING that starts (CqlScript.LastStatement)
+                    if (After("APPLY")) Keywords("BATCH");
+                    break;
+                case "USING":
+                    if (After("USING")) Keywords("TIMESTAMP");
+                    break;
                 case "CREATE": Create(); break;
                 case "ALTER": Alter(); break;
                 case "DROP": Drop(); break;
@@ -447,8 +453,9 @@ internal static class CqlCompletion
                     if (After("FROM")) Tables();
                     else Keywords("WHERE", "USING TIMESTAMP");
                     break;
-                case CqlClause.Using:
-                    Using("WHERE");
+                case CqlClause.Using: // a DELETE takes no TTL
+                    if (After("USING")) Keywords("TIMESTAMP");
+                    else if (!After("TIMESTAMP")) Keywords("WHERE");
                     break;
                 case CqlClause.Where:
                     Where(clause, ["AND", "IF", "IF EXISTS"]);

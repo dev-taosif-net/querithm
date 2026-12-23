@@ -94,6 +94,8 @@ internal static class CqlScript
     public static IReadOnlyList<PgToken> LastStatement(CqlPart part)
     {
         if (!part.Batch) return part.Code;
+        // The batch's own words, half written: APPLY, and BEGIN BATCH USING.
+        if (part.Code[^1].Is("APPLY") || (part.Code.Count > 1 && part.Code[^1].Is("USING") && part.Code[^2].Is("BATCH"))) return [part.Code[^1]];
         for (var i = part.Code.Count - 1; i >= 0; i--)
         {
             var t = part.Code[i];
