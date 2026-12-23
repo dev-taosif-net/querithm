@@ -234,6 +234,10 @@ public sealed class OutcomeUnknownTests
         Assert.Contains(CommitUnknown, Assert.Single((await rig.Run(off + Insert + between + "COMMIT")).Warnings));
         rig.FailOn("orders", Reset);
         Assert.Contains(RolledBack, Assert.Single((await rig.Run(off + Insert)).Warnings));
+        if (engine == Engine.Mssql) return;
+        // It was on already: turning it on again commits nothing (measured), so the transaction the run began went with the connection.
+        rig.FailOn("autocommit", Reset);
+        Assert.Contains(RolledBack, Assert.Single((await rig.Run("BEGIN" + between + Insert + between + "SET autocommit = 1")).Warnings));
     }
 
     /// <summary>Under the Tx button autocommit stays off for the whole run: after a typed COMMIT the next statement begins another transaction.</summary>
@@ -255,6 +259,47 @@ public sealed class OutcomeUnknownTests
         Assert.Contains(CommitUnknown, Assert.Single((await rig.Run(Insert + ";\nCOMMIT;\n" + Insert + ";\nCOMMIT")).Warnings));
     }
 
+    /// <summary>
+    /// SQL Server runs on after a batch that failed: XACT_ABORT or a deadlock may have ended the transaction, and a COMMIT
+    /// after the failed statement may not have run.
+    /// </summary>
+    [Fact]
+    public async Task After_a_batch_that_failed_nobody_knows_whether_its_transaction_is_open()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        void Fail(string first, string then) => rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText.Contains(then)) cmd.Fake.Break();
+            return cmd.CommandText.Contains(then) ? Task.FromException<FakeResult>(Reset)
+                : cmd.CommandText.Contains(first) ? Task.FromException<FakeResult>(new ServerError("23505")) : Task.FromResult(FakeResult.None);
+        };
+        Fail("notes", "orders");
+        Assert.Equal([Unknown], (await rig.Run("SET XACT_ABORT ON; BEGIN TRAN; INSERT dbo.notes VALUES (1)\nGO\n" + Insert)).Warnings);
+        // One that was open before the run is gone in either case.
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        var open = (await rig.Run("INSERT dbo.notes VALUES (1)\nGO\n" + Insert)).Warnings;
+        Assert.Equal(Unknown, open[0]);
+        Assert.Contains(RolledBack, Assert.Single(open[1..]));
+        // The COMMIT of the failed batch may not have run: the second one may be the one that counts.
+        Fail("notes", "SELECT 7");
+        Assert.Contains(CommitUnknown, Assert.Single((await rig.Run("BEGIN TRAN; INSERT dbo.notes VALUES (1); COMMIT\nGO\nSELECT 7; COMMIT")).Warnings));
+        // No transaction anywhere: a cut read claims nothing, a write stands on its own.
+        Assert.Empty((await rig.Run("INSERT dbo.notes VALUES (1)\nGO\nSELECT 7")).Warnings);
+    }
+
+    /// <summary>The error of a killed session does not say which statement of the batch was running.</summary>
+    [Fact]
+    public async Task A_session_killed_after_the_batchs_COMMIT_is_not_told_as_a_rollback()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        rig.FailOn("COMMIT", new ServerError("57P01"));
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        Assert.Equal([SessionManager.TransactionGoneUnlessCommitted], (await rig.Run("COMMIT; WAITFOR DELAY '00:10'")).Warnings);
+        rig.FailOn("orders", new ServerError("57P01"));
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        Assert.Equal([SessionManager.TransactionGone], (await rig.Run(Insert)).Warnings);
+    }
+
     /// <summary>A procedure may commit the open transaction itself, which its call does not show.</summary>
     [Fact]
     public async Task A_procedure_cut_in_an_open_transaction_may_have_committed_it()
@@ -263,6 +308,11 @@ public sealed class OutcomeUnknownTests
         await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
         rig.FailOn("CALL", Reset);
         Assert.Contains("unless the statement that was running had committed it", Assert.Single((await rig.Run("CALL close_month()")).Warnings));
+        // Also where the same batch writes: T-SQL sends both at once.
+        await using var batch = new Rig(new TSqlLanguageService());
+        await batch.Sessions.TxAsync(batch.Session.Id, "begin", CancellationToken.None);
+        batch.FailOn("EXEC", Reset);
+        Assert.Equal([SessionManager.TransactionGoneUnlessCommitted], (await batch.Run("UPDATE dbo.orders SET id = 1; EXEC dbo.close_month")).Warnings);
     }
 
     [Fact]
@@ -420,6 +470,15 @@ public sealed class OutcomeUnknownTests
     [InlineData(Engine.Mssql, "BEGIN TRY BEGIN TRAN; UPDATE dbo.t SET a = 1; END TRY BEGIN CATCH ROLLBACK; THROW; END CATCH; COMMIT", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "IF @@TRANCOUNT = 0 BEGIN TRAN; UPDATE dbo.t SET a = 1; IF @@TRANCOUNT > 0 COMMIT", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "IF 1 = 1 BEGIN BEGIN TRAN; UPDATE dbo.t SET a = 1 END", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "IF @@TRANCOUNT = 0 BEGIN BEGIN TRAN; UPDATE dbo.t SET a = 1 END IF @@TRANCOUNT > 0 COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "IF 1 = 1 BEGIN TRAN; BEGIN TRAN; UPDATE dbo.t SET a = 1; COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; UPDATE #t SET a = 1; IF @@ERROR <> 0 ROLLBACK; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; IF @@ERROR <> 0 ROLLBACK ELSE UPDATE dbo.t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRY BEGIN TRAN; SELECT 1; END TRY BEGIN CATCH ROLLBACK; INSERT dbo.log VALUES (1); END CATCH", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN t1; ROLLBACK TRAN t1; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; SAVE TRAN s; ROLLBACK TRAN s; UPDATE dbo.t SET a = 1", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "IF 1 = 1 SET IMPLICIT_TRANSACTIONS ON; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "IF 1 = 1 SET IMPLICIT_TRANSACTIONS ON; UPDATE dbo.t SET a = 1; COMMIT", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "WHILE 1 = 1 BEGIN BEGIN TRAN; DELETE TOP (10) dbo.t; COMMIT END", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "WAITFOR (RECEIVE * FROM dbo.q), TIMEOUT 100", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "SET NOCOUNT ON; PRINT 'DELETE FROM t'; WAITFOR DELAY '00:00:01'", WriteEffect.None)]
@@ -544,7 +603,13 @@ public sealed class OutcomeUnknownTests
     [InlineData(Engine.Oracle, "ROLLBACK TO a", WriteEffect.None, false)]
     [InlineData(Engine.Sqlite, "ROLLBACK TO a; INSERT INTO t VALUES (1)", WriteEffect.None, false)]
     [InlineData(Engine.DuckDb, "END; INSERT INTO t VALUES (1)", WriteEffect.Write, true)]
-    [InlineData(Engine.Mssql, "ROLLBACK TRAN before_it; INSERT dbo.t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.Mssql, "SAVE TRAN before_it; ROLLBACK TRAN before_it; INSERT dbo.t VALUES (1)", WriteEffect.None, false)]
+    [InlineData(Engine.Mssql, "ROLLBACK TRAN a_name; INSERT dbo.t VALUES (1)", WriteEffect.Write, false)] // a savepoint, or the transaction itself
+    [InlineData(Engine.Mssql, "IF 1 = 1 ROLLBACK; COMMIT", WriteEffect.None, true)]
+    [InlineData(Engine.Mssql, "IF 1 = 1 COMMIT; COMMIT", WriteEffect.None, true)]
+    [InlineData(Engine.CockroachDb, "RELEASE SAVEPOINT cockroach_restart", WriteEffect.None, true)]
+    [InlineData(Engine.CockroachDb, "RELEASE SAVEPOINT a", WriteEffect.None, false)]
+    [InlineData(Engine.Pg, "RELEASE SAVEPOINT cockroach_restart", WriteEffect.None, false)]
     [InlineData(Engine.Mssql, "IF @@TRANCOUNT > 0 COMMIT", WriteEffect.None, true)]
     [InlineData(Engine.Mssql, "IF @@TRANCOUNT = 0 BEGIN TRAN; COMMIT", WriteEffect.None, true)]
     [InlineData(Engine.Mssql, "BEGIN TRAN; COMMIT", WriteEffect.None, false)]

@@ -124,7 +124,7 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
                 "CREATE TABLE q_more (id int)", "ALTER TABLE q_more ADD COLUMN b int", "CREATE INDEX q_ix ON q_more (b)", "COMMENT ON TABLE q_more IS 'x'", "GRANT SELECT ON q_more TO public", "REVOKE SELECT ON q_more FROM public",
                 "TRUNCATE q_more", "CREATE TABLE q_as AS SELECT 1 AS a", "CREATE VIEW q_view AS SELECT 1 AS a", "CREATE MATERIALIZED VIEW q_mat AS SELECT 1 AS a", "REFRESH MATERIALIZED VIEW q_mat", "ANALYZE q_commit",
                 "CREATE STATISTICS q_stat FROM q_commit", "CREATE ROLE q_role", "DROP ROLE q_role", "DROP TABLE q_more", "EXPLAIN CREATE TABLE q_plan (id int)", "SELECT 1", "SET application_name = 'x'", "SAVEPOINT a",
-                "EXPLAIN ANALYZE SELECT * FROM q_commit", "UPSERT INTO q_commit VALUES (7)",
+                "EXPLAIN ANALYZE SELECT * FROM q_commit", "UPSERT INTO q_commit VALUES (7)", "RELEASE SAVEPOINT cockroach_restart",
             ],
             _ =>
             [
@@ -165,6 +165,7 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
             {
                 await using var tab = await Open(database);
                 await provider.Transactions.BeginAsync(tab, CancellationToken.None);
+                if (statements[i].StartsWith("RELEASE")) await Exec(tab, statements[i]["RELEASE ".Length..]); // it is set before the first statement
                 await Exec(tab, $"INSERT INTO q_commit VALUES ({100 + i})");
                 string? error = null;
                 try { await Exec(tab, statements[i]); }

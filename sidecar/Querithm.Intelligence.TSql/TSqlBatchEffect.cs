@@ -6,51 +6,56 @@ namespace Querithm.Intelligence.TSql;
 /// <summary>
 /// What a T-SQL batch does to data (<see cref="IDialectService.ReadEffect"/>), on the ScriptDom AST. A batch holds many
 /// statements, each its own transaction outside BEGIN TRANSACTION, so they are walked in order, into IF, WHILE and TRY.
-/// A ROLLBACK that only a branch may reach (IF, CATCH) does not count: the COMMIT after it may have run. A BEGIN
-/// TRANSACTION there counts for its branch alone (<c>IF @@TRANCOUNT = 0 BEGIN TRAN</c>).
+/// After a branch that may not have run (IF, WHILE, CATCH) both states count: <c>IF @@TRANCOUNT = 0 BEGIN TRAN</c>, <c>IF
+/// @@ERROR &lt;&gt; 0 ROLLBACK</c>.
 /// </summary>
 static class TSqlBatchEffect
 {
     public static void Read(ParsedScript parsed, BatchEffect effect)
     {
+        var savepoints = new HashSet<string>(StringComparer.Ordinal); // the server compares these names case-sensitively
         if (parsed.Script is { } script)
             foreach (var batch in script.Batches)
-                All(batch.Statements, effect, branch: false);
+                All(batch.Statements, effect, savepoints);
         // A syntax this parser does not know: the server may.
         if (parsed.Errors.Count > 0) effect.Statement(WriteEffect.Possible);
     }
 
-    static void All(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, bool branch)
+    static void All(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, HashSet<string> savepoints)
     {
-        foreach (var s in statements ?? []) One(s, effect, branch);
+        foreach (var s in statements ?? []) One(s, effect, savepoints);
     }
 
-    static void Branch(IEnumerable<TSqlStatement?>? statements, BatchEffect effect)
+    static void Branch(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, HashSet<string> savepoints)
     {
         var before = effect.StartBranch();
-        All(statements, effect, branch: true);
+        All(statements, effect, savepoints);
         effect.EndBranch(before);
     }
 
-    static void One(TSqlStatement? statement, BatchEffect effect, bool branch)
+    static void One(TSqlStatement? statement, BatchEffect effect, HashSet<string> savepoints)
     {
         switch (statement)
         {
             case null: break;
-            case BeginEndBlockStatement block: All(block.StatementList?.Statements, effect, branch); break;
-            case WhileStatement loop: Branch([loop.Statement], effect); break;
+            case BeginEndBlockStatement block: All(block.StatementList?.Statements, effect, savepoints); break;
+            case WhileStatement loop: Branch([loop.Statement], effect, savepoints); break;
             case IfStatement choice:
-                Branch([choice.ThenStatement], effect);
-                Branch([choice.ElseStatement], effect);
+                Branch([choice.ThenStatement], effect, savepoints);
+                Branch([choice.ElseStatement], effect, savepoints);
                 break;
             case TryCatchStatement attempt:
-                All(attempt.TryStatements?.Statements, effect, branch);
-                Branch(attempt.CatchStatements?.Statements, effect);
+                All(attempt.TryStatements?.Statements, effect, savepoints);
+                Branch(attempt.CatchStatements?.Statements, effect, savepoints);
                 break;
             case BeginTransactionStatement: effect.Begin(nests: true); break;
             case CommitTransactionStatement: effect.Commit(); break;
-            // With a name it may go back to a savepoint only.
-            case RollbackTransactionStatement { Name: null } when !branch: effect.Rollback(); break;
+            case SaveTransactionStatement { Name.Value: { } name }: savepoints.Add(name); break;
+            case RollbackTransactionStatement { Name: null }: effect.Rollback(); break;
+            // Back to a savepoint of this text, or by a name that may be the transaction's own.
+            case RollbackTransactionStatement named:
+                if (named.Name.Value is not { } to || !savepoints.Contains(to)) effect.RollbackOrNot();
+                break;
             case PredicateSetStatement set when (set.Options & (SetOptions.ImplicitTransactions | SetOptions.AnsiDefaults)) != 0: effect.Autocommit(!set.IsOn); break;
             default: effect.Statement(Of(statement)); break;
         }

@@ -46,6 +46,7 @@ static class PgBatchEffect
         }
         // autocommit_before_ddl, on by default: CockroachDB commits the open transaction before DDL (measured on 26.2).
         else if (cockroach && CommitsFirst.Contains(words[0].Text) && words[0].Kind == PgTokenKind.Word) effect.CommittingWrite();
+        else if (cockroach && Is(words, 0, "RELEASE") && words[^1].Is("COCKROACH_RESTART")) effect.CommitAhead();
         else if (cockroach && Is(words, 0, "ANALYZE")) effect.ImpliedCommit(); // it makes statistics, as CREATE STATISTICS does
         else effect.Statement(Of(words, cockroach, 0));
     }

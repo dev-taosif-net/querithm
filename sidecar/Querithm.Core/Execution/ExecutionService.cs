@@ -596,7 +596,7 @@ public sealed class ExecutionService : IAsyncDisposable
         "This statement also commits the open transaction, so whether the work done in it before was committed is unknown: the server may have rolled it back. Check the data before running that work again.";
 
     /// <summary>What the batch in flight may have left, read on the engine's tokens or AST; only for a run that was cut short.</summary>
-    Contract.Providers.BatchEffect EffectOf(Execution exec, Session session, Classification classification, int batchIndex, TxState before)
+    Contract.Providers.BatchEffect EffectOf(Execution exec, Session session, Classification classification, int batchIndex, TxState before, bool failedBefore)
     {
         var effect = new Contract.Providers.BatchEffect(before == TxState.Open, orNot: before == TxState.Unknown);
         var batch = classification.Batches[batchIndex];
@@ -606,7 +606,7 @@ public sealed class ExecutionService : IAsyncDisposable
             if (batchIndex > 0)
             {
                 session.Provider.Language.ReadEffect(exec.Sql[..batch.StartOffset], effect);
-                effect.NextBatch();
+                effect.NextBatch(failedBefore);
             }
             session.Provider.Language.ReadEffect(exec.Sql.Substring(batch.StartOffset, batch.Length), effect);
         }
@@ -660,8 +660,9 @@ public sealed class ExecutionService : IAsyncDisposable
         var workDone = false;
         var cancelled = false;
         var txBefore = TxState.None;
-        // The batch was sent and has not answered yet.
+        // The batch was sent and has not answered yet; an earlier one failed and the run went on.
         var inFlight = false;
+        var failedBefore = false;
         // What may be said of the open transaction once its connection is lost; null when the batch may have committed it.
         string? transactionGone = SessionManager.TransactionGone;
 
@@ -677,7 +678,7 @@ public sealed class ExecutionService : IAsyncDisposable
             var undelivered = ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException;
             var unknown = undelivered || session.Provider.OutcomeUnknown(ex) || (lost && !session.Provider.OutcomeKnown(ex));
             if (!unknown && !lost) return;
-            var effect = EffectOf(exec, session, classification, batchIndex, txBefore);
+            var effect = EffectOf(exec, session, classification, batchIndex, txBefore, failedBefore);
             var commits = effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork;
             if (undelivered && !lost)
             {
@@ -697,9 +698,11 @@ public sealed class ExecutionService : IAsyncDisposable
                 }
                 // "Rolled back by the server" would be a guess after a commit that may have taken effect, and would
                 // contradict what was just said where nobody knows whether a transaction was open.
-                if (commits || (told && txBefore == TxState.Unknown)) transactionGone = null;
-                else if (effect.InOpenTransaction == Contract.Providers.WriteEffect.Possible) transactionGone = SessionManager.TransactionGoneUnlessCommitted;
+                if (commits || (told && (txBefore == TxState.Unknown || (effect.Unsure && txBefore != TxState.Open)))) transactionGone = null;
+                else if (effect.MayHaveCommittedItself) transactionGone = SessionManager.TransactionGoneUnlessCommitted;
             }
+            // The server's answer (a killed session) does not say which statement of the batch it ended.
+            else if (commits || effect.MayHaveCommittedItself) transactionGone = SessionManager.TransactionGoneUnlessCommitted;
             // A transaction this run began is not the tab's pinned one yet: its end is told here, the other's below.
             if (lost && transactionGone != null && effect.InOpenTransaction != null && session.Pinned != conn) Tell(transactionGone);
 
@@ -798,6 +801,7 @@ public sealed class ExecutionService : IAsyncDisposable
                         try
                         {
                             if (counted) messages.Stop();
+                            failedBefore = hadError;
                             inFlight = true;
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
                             inFlight = false;

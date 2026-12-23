@@ -45,6 +45,9 @@ public sealed class ProviderOutcomeTests
     [InlineData(3113, false)]  // end-of-file on communication channel
     [InlineData(3135, false)]  // connection lost contact
     [InlineData(12571, false)] // TNS packet writer failure
+    [InlineData(12592, false)] // TNS bad packet
+    [InlineData(12152, false)] // TNS unable to send break message
+    [InlineData(12899, true)]  // value too large for column
     [InlineData(50000, false)] // the driver's own
     public void Oracles_code_says_whether_the_server_answered(int code, bool known)
     {

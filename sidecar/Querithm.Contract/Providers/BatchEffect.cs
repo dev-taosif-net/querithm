@@ -22,7 +22,12 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
 {
     bool _open = inTransaction || orNot;
     bool _orNot = orNot;
-    bool _autocommit = true;
+    /// <summary>Null: a branch that may not have run changed it.</summary>
+    bool? _autocommit = true;
+    /// <summary>The batches so far were in a transaction at some point, by their text or from before.</summary>
+    bool _began = inTransaction || orNot;
+    /// <summary>The open transaction ran code of this batch that may have committed it (a procedure, a block).</summary>
+    bool _hidden;
     int _nested;
     /// <summary>What the open transaction holds: this batch's part, and whether earlier batches or runs may have written in it.</summary>
     WriteEffect _pending;
@@ -33,6 +38,12 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
 
     /// <summary>What the current batch did in a transaction that is still open, so that it went with the connection; null when none is.</summary>
     public WriteEffect? InOpenTransaction => _open ? _pending : null;
+
+    /// <summary>That transaction may have been committed by code the batch called.</summary>
+    public bool MayHaveCommittedItself => _open && _hidden;
+
+    /// <summary>Whether a transaction is open after the batch depends on what the text does not show (a branch, an earlier failure).</summary>
+    public bool Unsure => _orNot;
 
     /// <summary>The strongest effect of the current batch's own statements that may stand whatever became of the connection.</summary>
     public WriteEffect Lasting { get; private set; }
@@ -45,8 +56,16 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
 
     public void Statement(WriteEffect effect)
     {
-        if (!_autocommit) _open = true;
-        if (_open) _pending = Max(_pending, effect);
+        if (!_open && _autocommit != true)
+        {
+            _open = _began = true;
+            _orNot = _autocommit == null;
+        }
+        if (_open)
+        {
+            _pending = Max(_pending, effect);
+            _hidden |= effect == WriteEffect.Possible;
+        }
         if (!_open || _orNot) Lasting = Max(Lasting, effect);
     }
 
@@ -59,7 +78,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     /// <summary>MySQL: turning autocommit on again commits. In a transaction from before the run, that is what it is typed for.</summary>
     public void AutocommitAgain()
     {
-        if (!_autocommit || _earlier) ImpliedCommit();
+        if (_autocommit != true || BeganInTransaction) ImpliedCommit();
         _autocommit = true;
     }
 
@@ -73,8 +92,10 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     /// <param name="nests">T-SQL: a second BEGIN TRANSACTION only counts up; elsewhere it changes nothing.</param>
     public void Begin(bool nests = false)
     {
-        if (nests && (_open || !_autocommit)) _nested++; // with IMPLICIT_TRANSACTIONS on, a first BEGIN TRANSACTION counts twice
-        _open = true;
+        // With IMPLICIT_TRANSACTIONS on, a first BEGIN TRANSACTION counts twice. Where one may be open already, the next COMMIT may be the last.
+        if (nests && !_orNot && (_open || _autocommit == false)) _nested++;
+        _open = _began = true;
+        _orNot = false;
     }
 
     /// <param name="chain">COMMIT AND CHAIN: the next transaction is open at once.</param>
@@ -103,30 +124,54 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
         _open = chain;
     }
 
-    /// <summary>Taken before code that may not run (IF, WHILE, CATCH), for <see cref="EndBranch"/>.</summary>
-    public (bool Open, int Nested) StartBranch() => (_open, _nested);
+    /// <summary>A rollback that may be to a savepoint only: the transaction may have ended, and what it held may still be there.</summary>
+    public void RollbackOrNot() => _orNot = _open;
+
+    /// <summary>CockroachDB's RELEASE SAVEPOINT cockroach_restart: it commits, and the transaction still waits for its COMMIT.</summary>
+    public void CommitAhead()
+    {
+        ImpliedCommit();
+        _open = _orNot = _earlier = true;
+    }
+
+    /// <summary>The state before code that may not run (IF, WHILE, CATCH), for <see cref="EndBranch"/>.</summary>
+    public readonly record struct Before(bool Open, bool OrNot, bool? Autocommit, bool Hidden, int Nested, WriteEffect Pending, bool Earlier);
+
+    public Before StartBranch() => new(_open, _orNot, _autocommit, _hidden, _nested, _pending, _earlier);
 
     /// <summary>
-    /// A transaction begun in the branch and still open at its end may never have been begun: what follows counts as
-    /// outside one, so that a write or COMMIT after it is never taken for one a rollback has settled.
+    /// The branch ran or did not: where the two leave different transactions, a write or COMMIT after it counts for both,
+    /// so that it is never taken for one a rollback has settled.
     /// </summary>
-    public void EndBranch((bool Open, int Nested) before)
+    public void EndBranch(Before before)
     {
-        if (_open && !before.Open && _autocommit) End();
-        else _nested = Math.Min(_nested, before.Nested);
+        _orNot = _orNot || before.OrNot || _open != before.Open;
+        _open |= before.Open;
+        _hidden |= before.Hidden;
+        _earlier |= before.Earlier;
+        _nested = Math.Min(_nested, before.Nested);
+        _pending = Max(_pending, before.Pending);
+        if (_autocommit != before.Autocommit) _autocommit = null;
     }
 
     /// <summary>The batch reported so far had its answer: only what its transaction still holds is carried on.</summary>
-    public void NextBatch()
+    /// <param name="failed">
+    /// The answer, or an earlier one, was an error and the run went on (SQL Server): the BEGIN, COMMIT or ROLLBACK after the
+    /// failed statement may not have run, and XACT_ABORT or a deadlock ends the transaction.
+    /// </param>
+    public void NextBatch(bool failed = false)
     {
         _earlier |= _pending != WriteEffect.None;
         _pending = Lasting = WriteEffect.None;
-        CommitsEarlierWork = AlsoCommitsEarlierWork = false;
+        CommitsEarlierWork = AlsoCommitsEarlierWork = _hidden = false;
+        if (!failed || !_began) return;
+        _open = _orNot = _earlier = true;
+        _nested = 0;
     }
 
     void End()
     {
-        _open = _earlier = _orNot = false;
+        _open = _earlier = _orNot = _hidden = false;
         _nested = 0;
         _pending = WriteEffect.None;
     }
