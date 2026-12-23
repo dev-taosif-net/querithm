@@ -1,6 +1,7 @@
 // Snippet library (Phase A3): built-in and user snippets from the sidecar (store.db), cached for completion.
 import { create } from "zustand";
 import type { Dialect, Snippet } from "../ipc/contract";
+import { DIALECTS } from "../engines";
 import { RpcError, rpc } from "../ipc/client";
 
 /** A refused save names the field the sidecar objected to, so the editor can show it inline. */
@@ -57,9 +58,13 @@ export const useSnippets = create<SnippetState>((set, get) => ({
   },
 }));
 
-/** What a tab of this dialect offers: snippets of that dialect and those for every dialect. */
+/**
+ * What a tab of this dialect offers: snippets of that dialect and those for every dialect. The built-in ones for every
+ * dialect stay out where they are no statement of the language (DialectTraits.sharedSnippets); the user's own never do.
+ */
 export function snippetsFor(list: Snippet[], dialect: Dialect): Snippet[] {
-  return list.filter((s) => s.dialect == null || s.dialect === dialect);
+  const shared = DIALECTS[dialect].sharedSnippets;
+  return list.filter((s) => s.dialect === dialect || (s.dialect == null && (shared || !s.builtIn)));
 }
 
 /** A new, unsaved snippet (the sidecar assigns the id). */

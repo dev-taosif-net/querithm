@@ -59,6 +59,8 @@ const VALUE_RULES: Record<Engine, ValueRules> = {
   // Phase D6 (grid edit since D6, keys from the primary key): PostgreSQL's input rules — DECIMAL and FLOAT take NaN
   // and Infinity, BYTES reads \x hex, no money type.
   cockroachDb: { nanInfinity: true, moneyIsNumber: false, timestampIsDateTime: true, byteaHex: true, anyValue: false },
+  // Phase D8 (grid edit refused in the sidecar): TINYINT is signed, FLOAT and DOUBLE take NaN and Infinity, a blob is 0x hex.
+  cassandra: { nanInfinity: true, moneyIsNumber: true, timestampIsDateTime: true, byteaHex: false, anyValue: false, intRanges: SIGNED_TINYINT, blobHex: true },
 };
 
 const INT_RANGES: Record<string, [bigint, bigint]> = {

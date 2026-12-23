@@ -49,7 +49,11 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   // Phase D5: no stored routines.
   clickHouse: null,
   cockroachDb: (kind) => (kind === "proc" ? "CALL" : "SELECT"),
+  // Phase D8: no stored procedures; a function is called in a SELECT over a table's rows, which no template can name.
+  cassandra: null,
 };
+/** Phase D8: the sidecar's CassandraUnavailable.ReferencesReason, for tables and columns alike. */
+const CASSANDRA_RENAME = "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type.";
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
  * Rename… instead of an error after the dialog opens. Completion Phase 2 slice 1b added SQLite and DuckDB.
@@ -72,6 +76,7 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
   // Phase D6: ALTER … RENAME for every kind; the sidecar refuses a rename a view or routine reads (CockroachDB keeps
   // those references and refuses the rename itself), with their names.
   cockroachDb: () => undefined,
+  cassandra: () => CASSANDRA_RENAME,
 };
 
 /**
@@ -91,6 +96,7 @@ export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) =>
   mySql: (kind) => (kind === "view" ? "MySQL and MariaDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   tiDb: (kind) => (kind === "view" ? "TiDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   oracle: (kind) => (kind === "view" ? "Oracle cannot rename a column of a view; name it with AS in the view's definition" : undefined),
+  cassandra: () => CASSANDRA_RENAME,
   mssql: (kind) =>
     kind === "view"
       ? "SQL Server cannot rename a column of a view for good (sp_rename leaves the view's definition, which gives the old name back); name it with AS in the view's definition"
@@ -113,6 +119,8 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   clickHouse: { always: "ClickHouse has no triggers" },
   // ALTER TABLE … ENABLE / DISABLE TRIGGER, as on PostgreSQL (measured v26.2).
   cockroachDb: { onView: "ALTER TABLE does not accept views" },
+  // Phase D8: a trigger is a Java class on the nodes; CQL has CREATE and DROP TRIGGER only.
+  cassandra: { always: "Cassandra cannot disable a trigger; drop and create it instead" },
 };
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,
@@ -190,8 +198,8 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
   const routine = o.kind === "proc" || o.kind === "func" || o.kind === "tvf";
   const out: MenuEntry[] = [];
   if (o.kind === "trigger") out.push(item(engineTraits(engine).triggerFunctions ? "Modify trigger function" : "Modify", () => void modifyTrigger(profileId, db, o), { bold: true, hint: "Double-click", unavailable: waiting }));
-  else if (o.kind === "table" || o.kind === "view") out.push(item("Select top 1000", () => openObject(profileId, db, o), { bold: true, detail: "runs", hint: "Double-click", unavailable: waiting }));
-  if (o.kind === "table") out.push(item("Count rows", () => void countRows(profileId, db, o), { unavailable: waiting }));
+  else if (o.kind === "table" || o.kind === "view") out.push(item(`Select top ${engineTraits(engine).selectTopRows}`, () => openObject(profileId, db, o), { bold: true, detail: "runs", hint: "Double-click", unavailable: waiting }));
+  if (o.kind === "table") out.push(item("Count rows", () => void countRows(profileId, db, o), { unavailable: engineTraits(engine).countRowsRefusal ?? waiting }));
   if (o.kind === "view" || routine || isPackage(o)) out.push(item("Modify", () => void openDefinition(profileId, db, ref(o), true), { bold: o.kind !== "view", hint: o.kind !== "view" ? "Double-click" : undefined, unavailable: waiting }));
   if (routine) {
     const traits = engineTraits(engine);

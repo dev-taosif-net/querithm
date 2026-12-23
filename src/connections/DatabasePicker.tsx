@@ -26,11 +26,13 @@ export function databaseMatches(items: DatabaseInfo[], query: string): DatabaseI
  * and is the name, ↑↓ and Enter pick one, Escape closes the list. A name that is not listed (no permission to see it,
  * made later) can always be typed. Escape and Enter are left to the list while it is open (see Modal).
  */
-export function DatabaseField({ inputProps, value, onType, choices, loading, unavailable, open, onOpenChange, onLoad, onPick }: {
+export function DatabaseField({ inputProps, value, onType, noun = "database", choices, loading, unavailable, open, onOpenChange, onLoad, onPick }: {
   /** The text box's own attributes (id, ref, class, placeholder, aria-describedby, …); value and onChange come from here. */
   inputProps: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> };
   value: string;
   onType: (value: string) => void;
+  /** What the engine calls it (EngineTraits.databaseNoun). */
+  noun?: "database" | "keyspace";
   /** The list from the last test of this server, sign-in and encryption; null before one. */
   choices: DatabaseChoices | null;
   /** A test is running. */
@@ -146,15 +148,15 @@ export function DatabaseField({ inputProps, value, onType, choices, loading, una
   const label = unavailable
     ? unavailable
     : loading
-      ? "Listing the server's databases…"
+      ? `Listing the server's ${noun}s…`
       : !choices
-        ? "List this server's databases (runs Test connection)"
+        ? `List this server's ${noun}s (runs Test connection)`
         : items.length
-          ? `Choose from ${items.length} database${items.length === 1 ? "" : "s"}`
-          : "No databases were listed";
+          ? `Choose from ${items.length} ${noun}${items.length === 1 ? "" : "s"}`
+          : `No ${noun}s were listed`;
   const groups = [
-    { key: "user", title: "Databases", rows: list.filter((d) => !d.isSystem) },
-    { key: "system", title: "System databases", rows: list.filter((d) => d.isSystem) },
+    { key: "user", title: noun === "keyspace" ? "Keyspaces" : "Databases", rows: list.filter((d) => !d.isSystem) },
+    { key: "system", title: `System ${noun}s`, rows: list.filter((d) => d.isSystem) },
   ].filter((g) => g.rows.length);
   const { ref: inputRef, style, ...rest } = inputProps;
   const setField = (el: HTMLInputElement | null) => {
@@ -226,7 +228,7 @@ export function DatabaseField({ inputProps, value, onType, choices, loading, una
           onMouseDown={(e) => e.preventDefault()}
         >
           {items.length > 0 ? (
-            <ul id={listId} role="listbox" aria-label="Databases on this server" className="min-h-0 max-h-[240px] overflow-auto">
+            <ul id={listId} role="listbox" aria-label={noun === "keyspace" ? "Keyspaces on this server" : "Databases on this server"} className="min-h-0 max-h-[240px] overflow-auto">
               {groups.map((g) => (
                 <li key={g.key} role="group" aria-labelledby={`${id}-g-${g.key}`}>
                   <div id={`${id}-g-${g.key}`} role="presentation" className="px-2.5 pt-1.5 pb-0.5 text-[11px] font-semibold tracking-wider uppercase text-muted">{g.title}</div>
@@ -254,10 +256,10 @@ export function DatabaseField({ inputProps, value, onType, choices, loading, una
                   </ul>
                 </li>
               ))}
-              {!list.length && <li role="presentation" className="px-2.5 py-2 text-[12px] text-muted">No listed database matches “{query}”. Keep it to use it anyway.</li>}
+              {!list.length && <li role="presentation" className="px-2.5 py-2 text-[12px] text-muted">No listed {noun} matches “{query}”. Keep it to use it anyway.</li>}
             </ul>
           ) : (
-            <p id={listId} className="px-2.5 py-2 text-[12px] text-muted">{choices?.note ?? "The server listed no databases you can open. Type the name instead."}</p>
+            <p id={listId} className="px-2.5 py-2 text-[12px] text-muted">{choices?.note ?? `The server listed no ${noun}s you can open. Type the name instead.`}</p>
           )}
           {items.length > 0 && choices?.note && <p className="px-2.5 pt-1 pb-0.5 text-[11px] text-muted leading-snug border-t border-line">{choices.note}</p>}
         </div>,

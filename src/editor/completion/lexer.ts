@@ -85,6 +85,7 @@ const OPS_S = ["->>", "->", "||", "==", "!=", "<>", "<=", ">=", "<<", ">>"];
 const OPS_M = ["<=>", "->>", "->", ":=", "||", "&&", "<=", ">=", "<>", "!=", "<<", ">>"];
 const OPS_O = ["||", ":=", "=>", "<>", "!=", "^=", "~=", "<=", ">=", "**", "..", "<<", ">>"];
 const OPS_D = ["->>", "->", "::", "//", "**", "||", "==", "!=", "<>", "<=", ">=", "<<", ">>", ":=", "=>"];
+const OPS_CQL = ["<=", ">=", "!=", "+=", "-="];
 const OPS_C = ["->", "::", "||", "==", "!=", "<>", "<=", ">="];
 
 /** The lexical rules of a dialect. Each flag is one rule; the T-SQL and PostgreSQL rows reproduce the older two modes. */
@@ -111,6 +112,8 @@ interface LexRules {
   /** `#` starts a line comment, and `--` needs whitespace after it to be one (MySQL). */
   hashComments: boolean;
   dashNeedsSpace: boolean;
+  /** `//` starts a line comment too (CQL). */
+  slashComments: boolean;
   /** Block comments nest (SQL Server, PostgreSQL); in SQLite and MySQL the first `*\/` ends one. */
   nestedComments: boolean;
   /** `0x…` binary literals. */
@@ -130,29 +133,29 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
   tsql: {
     tsql: true, ops: OPS_T, prefixes: "Nn", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false, brackets: true,
     backticks: false, dollar: null, at: "variable", colonParams: false, questionParams: false, hashComments: false,
-    dashNeedsSpace: false, nestedComments: true, hexLiterals: true, go: true, dollarStart: false, oracle: false,
+    dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: true, dollarStart: false, oracle: false,
   },
   pg: {
     tsql: false, ops: OPS_P, prefixes: "NnEeBbXx", backslashPrefixes: "Ee", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: "numberedAndBodies", at: null, colonParams: true, questionParams: false, hashComments: false,
-    dashNeedsSpace: false, nestedComments: true, hexLiterals: false, go: false, dollarStart: false, oracle: false,
+    dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: false, go: false, dollarStart: false, oracle: false,
   },
   sqlite: {
     tsql: false, ops: OPS_S, prefixes: "Xx", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false, brackets: true,
     backticks: true, dollar: "named", at: "param", colonParams: true, questionParams: true, hashComments: false,
-    dashNeedsSpace: false, nestedComments: false, hexLiterals: true, go: false, dollarStart: false, oracle: false,
+    dashNeedsSpace: false, slashComments: false, nestedComments: false, hexLiterals: true, go: false, dollarStart: false, oracle: false,
   },
   mySql: {
     tsql: false, ops: OPS_M, prefixes: "NnXxBb", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: true,
     brackets: false, backticks: true, dollar: null, at: "variable", colonParams: false, questionParams: false, hashComments: true,
-    dashNeedsSpace: true, nestedComments: false, hexLiterals: true, go: false, dollarStart: true, oracle: false,
+    dashNeedsSpace: true, slashComments: false, nestedComments: false, hexLiterals: true, go: false, dollarStart: true, oracle: false,
   },
   // DuckDB's scanner is PostgreSQL's (nested comments, E'' strings, $tag$ bodies) plus $name parameters, ?, //, ** and ==;
   // [ ] are lists and { } structs, never names.
   duckDb: {
     tsql: false, ops: OPS_D, prefixes: "EeXx", backslashPrefixes: "Ee", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: "all", at: null, colonParams: false, questionParams: true, hashComments: false,
-    dashNeedsSpace: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: false, oracle: false,
+    dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: false, oracle: false,
   },
   // Oracle (D4 S06), as the sidecar's OracleTokenizer reads it: N'' and q'…' / nq'…' strings, "" names (no escape inside),
   // :name / :1 / :"name" binds (:= is an operator), non-nesting comments (/*+ hints */ are comments here). A / alone on a
@@ -160,14 +163,22 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
   oracle: {
     tsql: false, ops: OPS_O, prefixes: "Nn", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: null, at: null, colonParams: true, questionParams: false, hashComments: false,
-    dashNeedsSpace: false, nestedComments: false, hexLiterals: false, go: false, dollarStart: false, oracle: true,
+    dashNeedsSpace: false, slashComments: false, nestedComments: false, hexLiterals: false, go: false, dollarStart: false, oracle: true,
   },
   // ClickHouse (Phase D5), as the sidecar's ClickHouseTokenizer reads it: '' strings with backslash escapes, `` and "" names,
   // nesting block comments, # comments, names that may start with $. [ ] are arrays and { } parameters, never names.
   clickHouse: {
     tsql: false, ops: OPS_C, prefixes: "", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: false,
     brackets: false, backticks: true, dollar: null, at: null, colonParams: false, questionParams: false, hashComments: true,
-    dashNeedsSpace: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
+    dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
+  },
+  // CQL (Phase D8), as the sidecar's CqlTokenizer reads it: '' strings without escapes, $$ … $$ strings, "" names, comments
+  // that do not nest, -- and // comments, ? and :name markers. A ':' inside { } may be a map's separator instead, which only
+  // the text around it says (cqlParams.ts). [ ] and { } are lists, sets and maps, never names.
+  cql: {
+    tsql: false, ops: OPS_CQL, prefixes: "", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false,
+    brackets: false, backticks: false, dollar: "numberedAndBodies", at: null, colonParams: true, questionParams: true, hashComments: false,
+    dashNeedsSpace: false, slashComments: true, nestedComments: false, hexLiterals: true, go: false, dollarStart: false, oracle: false,
   },
 });
 
@@ -254,9 +265,9 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
     }
     const start = pos;
     const c1 = pos + 1 < n ? text.charCodeAt(pos + 1) : -1;
-    // -- line comment (MySQL: only when whitespace or the end follows), # line comment (MySQL)
+    // -- line comment (MySQL: only when whitespace or the end follows), # line comment (MySQL), // line comment (CQL)
     const dash = c === 45 && c1 === 45 && (!rules.dashNeedsSpace || pos + 2 >= n || isSpace(text.charCodeAt(pos + 2)));
-    if (dash || (c === 35 && rules.hashComments)) {
+    if (dash || (c === 35 && rules.hashComments) || (c === 47 && c1 === 47 && rules.slashComments)) {
       let e = text.indexOf("\n", pos + 1);
       if (e < 0) e = n;
       else if (e > pos && text.charCodeAt(e - 1) === C_CR) e--;

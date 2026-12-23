@@ -37,6 +37,7 @@ export const ENGINE_TERMS: Record<Engine, string[]> = {
   oracle: ["oracle", "ora", "plsql", "pl/sql"],
   tiDb: ["tidb", "ti db"],
   clickHouse: ["clickhouse", "click house", "ch"],
+  cassandra: ["cassandra", "apache cassandra", "cql"],
 };
 
 /** The engine words that find `p`: for an engine this build does not know, "unknown engine" — never its placeholder's. */

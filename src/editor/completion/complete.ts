@@ -47,6 +47,7 @@ const PSEUDO_TABLES: Record<Dialect, Set<string>> = pgFamily({
   mySql: new Set(),
   oracle: new Set(),
   clickHouse: new Set(),
+  cql: new Set(),
 });
 
 const STATEMENT_END_WORDS =new Set(["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "DEFAULT", "ONLY", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_USER"]);
@@ -269,6 +270,13 @@ const RULES: Record<Dialect, CompletionRules> = pgFamily({
     call: null,
     namedArguments: "arrow",
   },
+  // Phase D8: no CALL and no named arguments.
+  cql: {
+    plainName: DIALECTS.cql.regularIdentifier,
+    qualifyScalarFunctions: false,
+    call: null,
+    namedArguments: null,
+  },
   // Phase D5: no stored procedures; arguments are positional.
   clickHouse: {
     plainName: DIALECTS.clickHouse.regularIdentifier,
@@ -356,7 +364,7 @@ function mayBeRight(ctx: CursorContext, text: string, base: number, dialect: Dia
 }
 
 /** Characters that open a quoted identifier per dialect (the lexer reads what follows as one name). */
-const OPEN_QUOTES: Record<Dialect, string> = pgFamily({ tsql: '["', sqlite: '["`', mySql: "`", pg: '"', duckDb: '"', oracle: '"', clickHouse: '`"' });
+const OPEN_QUOTES: Record<Dialect, string> = pgFamily({ tsql: '["', sqlite: '["`', mySql: "`", pg: '"', duckDb: '"', oracle: '"', clickHouse: '`"', cql: '"' });
 const CLOSE_QUOTE: Record<string, string> = { "[": "]", '"': '"', "`": "`" };
 
 /**

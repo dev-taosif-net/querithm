@@ -2,6 +2,7 @@
 // one entry per dialect, so a new dialect cannot compile without its editor language.
 import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";
 import { CLICKHOUSE_FUNCTIONS, CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, clickhouseLanguage, clickhouseLanguageConfiguration } from "./clickhouseLanguage";
+import { CQL_FUNCTIONS, CQL_KEYWORDS, CQL_TYPES, cqlLanguage, cqlLanguageConfiguration } from "./cqlLanguage";
 import type { Dialect } from "../ipc/contract";
 import { pgFamily } from "../engines";
 
@@ -72,6 +73,8 @@ export const LEXICAL_KINDS: Record<Dialect, LexicalKinds> = pgFamily({
   oracle: { constantKeywords: ["NULL"], constantIdents: ["TRUE", "FALSE"], wordOperators: WORD_OPERATORS },
   // ClickHouse: inf and nan are number literals the server reads as names.
   clickHouse: { constantKeywords: ["TRUE", "FALSE", "NULL"], constantIdents: ["INF", "NAN"], wordOperators: [...WORD_OPERATORS, "ILIKE", "GLOBAL"] },
+  // CQL has no OR and no BETWEEN (its conditions are joined with AND only), so neither is colored as if it worked.
+  cql: { constantKeywords: ["TRUE", "FALSE", "NULL", "NAN", "INFINITY"], constantIdents: [], wordOperators: ["AND", "NOT", "IN", "LIKE", "IS", "CONTAINS"] },
 });
 
 /** Every word a dialect's highlighter knows: its keywords, types, functions and operators. */
@@ -83,6 +86,7 @@ const LISTS: Record<Dialect, () => string[][]> = pgFamily({
   tsql: () => [TSQL_KEYWORDS, TSQL_TYPES, TSQL_FUNCTIONS], pg: () => [PG_KEYWORDS, PG_TYPES, PG_FUNCTIONS], sqlite: () => [SQLITE_KEYWORDS, SQLITE_TYPES, SQLITE_FUNCTIONS],
   mySql: () => [MYSQL_KEYWORDS, MYSQL_TYPES, MYSQL_FUNCTIONS], duckDb: () => [DUCKDB_KEYWORDS, DUCKDB_TYPES, DUCKDB_FUNCTIONS],
   oracle: () => [ORACLE_KEYWORDS, ORACLE_TYPES, ORACLE_FUNCTIONS], clickHouse: () => [CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS],
+  cql: () => [CQL_KEYWORDS, CQL_TYPES, CQL_FUNCTIONS],
 });
 
 /** The Monarch word lists of one dialect: its keywords, types and functions, and its §5.2 kinds (lower case). */
@@ -769,6 +773,13 @@ export const LANGUAGES: Record<Dialect, EditorLanguage> = {
     tokens: () => clickhouseLanguage(wordLists("clickHouse", CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS), wordCases("clickHouse")),
     configuration: clickhouseLanguageConfiguration(sharedConfiguration),
     words: [CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS],
+  },
+  // Phase D8. No file extensions: .cql files are not claimed, a tab takes its language from its connection.
+  cql: {
+    aliases: ["CQL", "cql"], extensions: [],
+    tokens: () => cqlLanguage(wordLists("cql", CQL_KEYWORDS, CQL_TYPES, CQL_FUNCTIONS), wordCases("cql")),
+    configuration: cqlLanguageConfiguration(sharedConfiguration, nonNestingAutoClosingPairs),
+    words: [CQL_KEYWORDS, CQL_TYPES, CQL_FUNCTIONS],
   },
   // Phase D6: PostgreSQL's tokenizer and brackets under CockroachDB's own language id (so its tabs reach its provider).
   cockroachDb: {

@@ -34,6 +34,12 @@ export const ENGINE_TOOL_CAPS: Record<Engine, ToolCaps> = {
   },
   cockroachDb: all,
   tiDb: all,
+  cassandra: {
+    import: no("Import into Cassandra is not available yet: rows with an existing key are overwritten without a warning, and a failed import cannot be undone."),
+    schemaCompare: no("Schema compare is not available for Cassandra yet."),
+    dataCompare: no("Data compare is not available for Cassandra yet: rows are stored in token order, so two tables cannot be read side by side in key order."),
+    monitor: no("The activity monitor is not available for Cassandra yet: each node reports only its own activity."),
+  },
 };
 
 export type RunCaps = Pick<Capabilities, "transactions" | "estimatedPlan" | "actualPlan">;
@@ -59,4 +65,11 @@ export const ENGINE_RUN_CAPS: Record<Engine, RunCaps> = {
   },
   cockroachDb: runs,
   tiDb: runs,
+  cassandra: {
+    transactions: no(
+      "Cassandra has no transactions that can be rolled back: each statement takes effect when it runs. Use BEGIN BATCH … APPLY BATCH to send writes together.",
+    ),
+    estimatedPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show."),
+    actualPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show."),
+  },
 };

@@ -204,7 +204,7 @@ export function usesOf(T: readonly Token[], o: Operand, next: number, clause: st
 
 /** An integer type CAST takes on each engine: the placeholder of `cast`. */
 const CAST_TYPE: Record<Dialect, string> = {
-  tsql: "int", pg: "integer", mySql: "SIGNED", oracle: "NUMBER", sqlite: "INTEGER", duckDb: "INTEGER", clickHouse: "Int64", cockroachDb: "INT8",
+  tsql: "int", pg: "integer", mySql: "SIGNED", oracle: "NUMBER", sqlite: "INTEGER", duckDb: "INTEGER", clickHouse: "Int64", cockroachDb: "INT8", cql: "int",
 };
 
 /** One postfix word's result as a Monaco snippet, the operand literal in it; keywords through `kw` (the user's case). */

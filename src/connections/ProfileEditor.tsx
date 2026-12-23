@@ -41,6 +41,8 @@ interface EngineFields {
   multiSubnetFailover: boolean;
   /** Read-only application intent. */
   applicationIntent: boolean;
+  /** Host takes one address: a list is refused, where other drivers try its servers in order. */
+  oneNode: boolean;
   /** TLS modes that encrypt without checking the server certificate: warned like "Trust server certificate". */
   certNotChecked: TlsMode[];
   /** Words the server-type search also finds the engine by. */
@@ -50,54 +52,60 @@ interface EngineFields {
 const FIELDS: Record<Engine, EngineFields> = {
   mssql: {
     connectionStringExample: "Server=localhost,1433;Database=master;User ID=sa;Password=…;Encrypt=True",
-    instanceNames: true, trustServerCertificate: true, multiSubnetFailover: true, applicationIntent: true, certNotChecked: [],
+    instanceNames: true, trustServerCertificate: true, multiSubnetFailover: true, applicationIntent: true, oneNode: false, certNotChecked: [],
     aliases: "mssql sqlserver sql server azure tsql t-sql",
   },
   pg: {
     connectionStringExample: "Host=localhost;Port=5432;Database=postgres;Username=postgres;Password=…  or  postgres://…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "postgres postgresql pg psql",
   },
   // A file is only ever picked through the shell's dialog (§13 rule 6): no connection string names one.
   sqlite: {
     connectionStringExample: "",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "sqlite sqlite3 file",
   },
   mySql: {
     connectionStringExample: "Server=localhost;Port=3306;User ID=root;Password=…;Database=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
     aliases: "mysql mariadb",
   },
   duckDb: {
     connectionStringExample: "",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "duckdb duck file parquet",
   },
   // Phase D4 (hidden engine). Easy Connect or a descriptor in Data Source; the driver always checks the certificate over
   // TCPS, so no mode encrypts without checking it.
   oracle: {
     connectionStringExample: "Data Source=//localhost:2484/FREEPDB1;User Id=app;Password=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "oracle ora plsql pl/sql",
   },
   // Phase D7: MySqlConnector's keywords; TiDB listens on 4000.
   tiDb: {
     connectionStringExample: "Server=localhost;Port=4000;User ID=root;Password=…;Database=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
     aliases: "tidb ti db pingcap",
   },
   // Phase D5: the driver's keywords; HTTPS checks the certificate by default, Require skips the check.
   clickHouse: {
     connectionStringExample: "Host=localhost;Port=8443;Protocol=https;Username=default;Password=…;Database=default",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
     aliases: "clickhouse click house olap analytics",
   },
   // Phase D6: libpq keywords and postgresql:// URIs, read by the PostgreSQL rules in the sidecar.
   cockroachDb: {
     connectionStringExample: "Host=localhost;Port=26257;Database=defaultdb;Username=app;Password=…  or  postgresql://…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "cockroachdb cockroach crdb",
+  },
+  // Phase D8 (hidden engine): the keywords of DataStax's C# driver, read by the sidecar's CassandraConnections.
+  cassandra: {
+    connectionStringExample: "Contact Points=localhost;Port=9042;Default Keyspace=…;Username=cassandra;Password=…",
+    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: true, certNotChecked: ["require"],
+    aliases: "cassandra apache cql",
   },
 };
 
@@ -118,6 +126,10 @@ export const AUTH_UNAVAILABLE: Record<Engine, { label: string; reason: string }[
     { label: "Client certificate", reason: "not available yet: sign in with a user name and password." },
     { label: "Single sign-on (JWT / OIDC)", reason: "not available yet: sign in with a user name and password." },
   ],
+  cassandra: [
+    { label: "Client certificate", reason: "signing in with a client certificate is not available for Cassandra yet." },
+    { label: "Astra secure connect bundle", reason: "Querithm cannot open an Astra secure connect bundle yet." },
+  ],
   oracle: [
     { label: "Oracle wallet", reason: "not available yet: give the CA file under Encryption for TCPS, and sign in with a password." },
     { label: "OS authentication (/)", reason: "not available yet: sign in as the database user with its password." },
@@ -134,6 +146,23 @@ export function defaultPortOf(p: Pick<Profile, "engine" | "tlsMode">): number | 
 
 /** Profile option: the service name is a SID (CONNECT_DATA=(SID=…)) — the sidecar's OracleConnectionStrings.SidOption. */
 export const ORACLE_SID_OPTION = "oracleSid";
+
+/** Profile option: the consistency level the user's statements run with — the sidecar's CassandraConnections.ConsistencyOption. */
+export const CONSISTENCY_OPTION = "cassandraConsistency";
+/** The level without the option, as in the sidecar. */
+const DEFAULT_CONSISTENCY = "LOCAL_ONE";
+/** The levels a profile may choose, as CassandraConnections.ConsistencyNames; the sidecar refuses any other. */
+export const CONSISTENCY_LEVELS: { id: string; label: string }[] = [
+  { id: "LOCAL_ONE", label: "LOCAL_ONE: one replica in the node's datacenter (default)" },
+  { id: "ONE", label: "ONE: one replica" },
+  { id: "TWO", label: "TWO: two replicas" },
+  { id: "THREE", label: "THREE: three replicas" },
+  { id: "LOCAL_QUORUM", label: "LOCAL_QUORUM: most replicas in the node's datacenter" },
+  { id: "QUORUM", label: "QUORUM: most replicas of all datacenters together" },
+  { id: "EACH_QUORUM", label: "EACH_QUORUM: most replicas in each datacenter" },
+  { id: "ALL", label: "ALL: every replica" },
+  { id: "ANY", label: "ANY: writes only" },
+];
 
 const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   mssql: [
@@ -156,6 +185,7 @@ const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   tiDb: [{ id: "password", label: "Password" }],
   clickHouse: [{ id: "password", label: "Password" }],
   cockroachDb: [{ id: "password", label: "Password / SCRAM" }],
+  cassandra: [{ id: "password", label: "Password" }],
 };
 
 const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
@@ -193,6 +223,13 @@ const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
     { id: "verifyCa", label: "HTTPS — Verify CA (certificate chain; host name not checked)" },
     { id: "require", label: "HTTPS — Require (encrypted, certificate not checked) — not recommended" },
     { id: "disable", label: "HTTP — not encrypted (not recommended)" },
+  ],
+  // The sidecar's CassandraConnections: a port speaks TLS or it does not, so there is no "prefer TLS".
+  cassandra: [
+    { id: "default", label: "Default — Verify full (certificate and host name)" },
+    { id: "verifyCa", label: "Verify CA (certificate chain; host name not checked)" },
+    { id: "require", label: "Require (encrypted, certificate not checked) — not recommended" },
+    { id: "disable", label: "Disable — not recommended" },
   ],
   mySql: [
     { id: "default", label: "Default — Verify full (certificate and host name)" },
@@ -250,6 +287,8 @@ export function profileFieldErrors(p: Profile): Partial<Record<FieldKey, string>
   const host = p.host ?? "";
   // eslint-disable-next-line no-control-regex
   if (host.length > MAX_HOST || /[\u0000-\u001f\u007f-\u009f]/.test(host)) e.host = `The host must be at most ${MAX_HOST} characters, without line breaks or control characters.`;
+  // As the sidecar's CassandraConnections.Validate.
+  else if (FIELDS[knownEngine(p.engine)].oneNode && /[,;\s]/.test(host.trim())) e.host = "Querithm connects to one node. Enter one address.";
   if (p.port != null && !(Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535)) {
     const dflt = defaultPortOf(p);
     e.port = `Enter a port from 1 to 65535${dflt == null ? "" : `, or leave it empty for ${dflt}`}.`;
@@ -566,6 +605,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
   const fields = FIELDS[knownEngine(p.engine)];
   const defaultPort = defaultPortOf(p);
   const oracle = knownEngine(p.engine) === "oracle";
+  const consistency = p.options?.[CONSISTENCY_OPTION] || DEFAULT_CONSISTENCY;
   const oracleSid = oracle && p.options?.[ORACLE_SID_OPTION] === "true";
   const offered = offeredEngines(engineInfo, existing?.engine);
   const unavailable = unavailableEngines(engineInfo);
@@ -600,6 +640,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     ssh: !!p.ssh,
     time: (p.timeoutS ?? 15) !== 15 || (p.commandTimeoutS ?? 0) !== 0,
     avail: p.options?.multiSubnetFailover === "true" || p.options?.applicationIntent === "readOnly",
+    level: !!p.options?.[CONSISTENCY_OPTION],
   }));
   // A row never folds a warning away: it opens when its state becomes risky.
   useEffect(() => {
@@ -611,13 +652,14 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
   const testStale = !!test && test.key !== connKey;
   // The Database field's list belongs to the server it was read from; the tip shows until the user has a name or a list.
   const dbList = dbChoices && dbChoices.key === endpointKey(p) ? dbChoices : null;
+  const noun = engineTraits(p.engine).databaseNoun;
   const dbHint = !hasDatabaseList(p)
     ? null
     : dbList
       ? (dbList.items.length
-        ? (dbOpen ? null : `${dbList.items.length} database${dbList.items.length === 1 ? "" : "s"} found. Click the field to choose one, or type a name.`)
-        : dbList.note ?? "The server listed no databases you can open. Type the name instead.")
-      : ownDatabase(p) ? null : "Not sure of the name? Test connection lists this server's databases.";
+        ? (dbOpen ? null : `${dbList.items.length} ${noun}${dbList.items.length === 1 ? "" : "s"} found. Click the field to choose one, or type a name.`)
+        : dbList.note ?? `The server listed no ${noun}s you can open. Type the name instead.`)
+      : ownDatabase(p) ? null : `Not sure of the name? Test connection lists this server's ${noun}s.`;
   // A list that no longer applies (another server) never opens by itself when the fields come back to it.
   useEffect(() => {
     if (dbOpen && !dbList) setDbOpen(false);
@@ -738,7 +780,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
       if (r.ok) {
         const items = Array.isArray(r.databases) ? r.databases.filter((x) => typeof x?.name === "string" && x.name.length > 0) : null;
         const listed = listDatabases && (items || r.databasesNote) ? { items: items ?? [], note: r.databasesNote ?? null } : undefined;
-        const found = items?.length ? ` · ${items.length} database${items.length === 1 ? "" : "s"}` : "";
+        const found = items?.length ? ` · ${items.length} ${engineTraits(d.p.engine).databaseNoun}${items.length === 1 ? "" : "s"}` : "";
         return { ok: true, text: `Connected: ${shownVersion(r.serverVersion)} (${Math.round(r.elapsedMs)} ms)${d.p.ssh ? " through the SSH tunnel" : ""}${found}${notes}`, key, listed };
       }
       return { ok: false, text: r.error || "Failed", key, cert: r.untrustedCertificate ?? undefined };
@@ -1016,7 +1058,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     if (locationsOf(engineInfo, e).includes("server") && !local) {
       const typed = typedOver(p);
       if (!typed.user && t.defaultUser) changes.push(`user is ${t.defaultUser}`);
-      const kept = [p.host?.trim() ? "host" : null, typed.user ? "user" : null, typed.database ? "database" : null].filter((x): x is string => !!x);
+      const kept = [p.host?.trim() ? "host" : null, typed.user ? "user" : null, typed.database ? t.databaseNoun : null].filter((x): x is string => !!x);
       if (kept.length) changes.push(`your ${joinWords(kept)} ${kept.length > 1 ? "were" : "was"} kept`);
     }
     setUndo({ before: p, access, text: `Switched to ${t.shortLabel}: ${changes.join("; ")}.` });
@@ -1124,8 +1166,9 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
     setPortOffer(other ?? null);
   };
 
-  // PostgreSQL and MySQL take a comma-separated failover list in Host (SQL Server's `host,port` is one server).
-  const hostList = !local && engineChosen && knownEngine(p.engine) !== "mssql" ? (p.host ?? "").split(",").map((h) => h.trim()).filter(Boolean) : [];
+  // PostgreSQL and MySQL take a comma-separated failover list in Host (SQL Server's `host,port` is one server, and Cassandra's
+  // list is refused).
+  const hostList = !local && engineChosen && knownEngine(p.engine) !== "mssql" && !fields.oneNode ? (p.host ?? "").split(",").map((h) => h.trim()).filter(Boolean) : [];
   const prodWord = !local && engineChosen && p.environment !== "prod" ? looksLikeProduction(p.host, p.databaseDefault) : null;
   const prodKey = `${p.host}|${p.databaseDefault}`;
   const recent = useMemo(() => {
@@ -1464,7 +1507,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                     <input
                       id={`${fid}-host`} ref={refs.host} className={`${INPUT} q-mono`} value={p.host ?? ""} onChange={(e) => { set({ host: e.target.value }); setNote(null); setHostBlurred(false); }} placeholder="localhost"
                       title="Empty: localhost" autoComplete="off" spellCheck={false} onPaste={onHostPaste} onBlur={onHostBlur}
-                      {...invalidProps("host", fields.instanceNames ? `${fid}-host-hint` : undefined)}
+                      {...invalidProps("host", fields.instanceNames || fields.oneNode ? `${fid}-host-hint` : undefined)}
                     />
                     <label htmlFor={`${fid}-port`} className={LABEL}>Port</label>
                     <input
@@ -1483,6 +1526,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                     </span>
                   )}
                   {fields.instanceNames && <span id={`${fid}-host-hint`} className="block mt-1.5 text-[11px] text-muted">Server name, host\instance, or tcp:host</span>}
+                  {fields.oneNode && <span id={`${fid}-host-hint`} className="block mt-1.5 text-[11px] text-muted">Querithm uses only this node. If it goes down, choose another.</span>}
                   {note && <span className="block mt-1.5 text-[11px] text-muted">{note}</span>}
                   {errorLine("host")}
                   {errorLine("port")}
@@ -1537,11 +1581,11 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                   </div>
                 </div>
               ) : (
-                <Row label="Database" htmlFor={`${fid}-db`} hint={dbHint && <span data-q-db-hint>{dbHint}</span>} hintId={`${fid}-db-hint`}>
+                <Row label={noun === "keyspace" ? "Keyspace" : "Database"} htmlFor={`${fid}-db`} hint={dbHint && <span data-q-db-hint>{dbHint}</span>} hintId={`${fid}-db-hint`}>
                   <DatabaseField
-                    inputProps={{ id: `${fid}-db`, className: `${INPUT} q-mono`, placeholder: traits.defaultDatabase ?? "(login default)", "aria-describedby": dbHint ? `${fid}-db-hint` : undefined }}
+                    inputProps={{ id: `${fid}-db`, className: `${INPUT} q-mono`, placeholder: traits.defaultDatabase ?? (noun === "keyspace" ? "(none)" : "(login default)"), "aria-describedby": dbHint ? `${fid}-db-hint` : undefined }}
                     value={p.databaseDefault ?? ""} onType={(v) => set({ databaseDefault: v || null })}
-                    choices={dbList} loading={busyAction === "test"} open={dbOpen && !!dbList} onOpenChange={setDbOpen}
+                    noun={noun} choices={dbList} loading={busyAction === "test"} open={dbOpen && !!dbList} onOpenChange={setDbOpen}
                     onLoad={() => void runTest(undefined, { openList: true })} onPick={(name) => set({ databaseDefault: name })}
                   />
                 </Row>
@@ -1725,7 +1769,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                       <Row label="Certificate" hint={p.trustCert ? <span className="q-profile-reveal text-warn">The server certificate is not validated: anyone on the network path could pose as this server. Use only for development servers.</span> : undefined} hintId={`${fid}-trust-hint`}>
                         <Check checked={p.trustCert} onChange={(v) => set({ trustCert: v })} describedBy={p.trustCert ? `${fid}-trust-hint` : undefined}>Trust server certificate</Check>
                       </Row>
-                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || knownEngine(p.engine) === "tiDb" || knownEngine(p.engine) === "clickHouse" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
+                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || knownEngine(p.engine) === "tiDb" || knownEngine(p.engine) === "clickHouse" || knownEngine(p.engine) === "cassandra" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
                       <Row label="CA certificate" htmlFor={`${fid}-ca`} hint="Used by Verify CA / Verify full." hintId={`${fid}-ca-hint`}>
                         <input id={`${fid}-ca`} ref={refs.ca} className={`${INPUT} q-mono`} value={p.caPath ?? ""} onChange={(e) => set({ caPath: e.target.value || null })} placeholder="/etc/ssl/certs/root.crt" aria-describedby={`${fid}-ca-hint`} />
                       </Row>
@@ -1771,6 +1815,26 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                     <span className="inline-flex"><NumberField id={`${fid}-command-timeout`} value={p.commandTimeoutS ?? 0} min={0} max={86400} unit="seconds" width={96} describedBy={`${fid}-command-timeout-hint`} onCommit={(n) => set({ commandTimeoutS: n })} /></span>
                   </Row>
                 </Disclosure>
+                {!local && traits.consistency && (
+                  <Disclosure id={`${fid}-level`} title="Consistency" summary={consistency} open={open.level} onToggle={() => setOpen((o) => ({ ...o, level: !o.level }))}>
+                    <Row
+                      label="Level" htmlFor={`${fid}-consistency`} hintId={`${fid}-consistency-hint`}
+                      hint={consistency === "ANY" ? <span className="text-warn">Cassandra refuses every SELECT at this level.</span> : "How many replicas must answer before a statement counts as done."}
+                    >
+                      <select
+                        id={`${fid}-consistency`} className={`${INPUT} q-select`} value={consistency} aria-describedby={`${fid}-consistency-hint`}
+                        onChange={(e) => {
+                          const { [CONSISTENCY_OPTION]: _, ...rest } = p.options ?? {};
+                          set({ options: e.target.value === DEFAULT_CONSISTENCY ? (Object.keys(rest).length ? rest : null) : { ...rest, [CONSISTENCY_OPTION]: e.target.value } });
+                        }}
+                      >
+                        {CONSISTENCY_LEVELS.map((l) => (
+                          <option key={l.id} value={l.id}>{l.label}</option>
+                        ))}
+                      </select>
+                    </Row>
+                  </Disclosure>
+                )}
                 {!local && (fields.multiSubnetFailover || fields.applicationIntent) && (
                   <Disclosure
                     id={`${fid}-avail`} title="Availability" open={open.avail} onToggle={() => setOpen((o) => ({ ...o, avail: !o.avail }))}

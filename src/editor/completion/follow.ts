@@ -370,6 +370,8 @@ const IS_REST: Partial<Record<Dialect, string>> = {
   mySql: "NULL | NOT NULL | TRUE | FALSE | NOT TRUE | NOT FALSE",
   pg: "NULL | NOT NULL | TRUE | FALSE | NOT TRUE | NOT FALSE | DISTINCT FROM | NOT DISTINCT FROM",
   duckDb: "NULL | NOT NULL | TRUE | FALSE | NOT TRUE | NOT FALSE | DISTINCT FROM | NOT DISTINCT FROM",
+  // Only for the key columns of a materialized view; CQL has no IS NULL.
+  cql: "NOT NULL",
 };
 
 /** Where token `k` stands in a window's frame (`ROWS BETWEEN 1 PRECEDING AND …`): its start, its end, or in none. */

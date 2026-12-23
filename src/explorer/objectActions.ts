@@ -83,6 +83,7 @@ export function columnName(name: string, engine: Engine | undefined) {
     case "duckDb":
     case "oracle":
     case "clickHouse":
+    case "cql":
       return quoteIdentifier(name, dialect);
     default: return assertNever(dialect);
   }

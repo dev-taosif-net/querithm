@@ -910,6 +910,8 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
     // Oracle: sql-formatter's PL/SQL language on each SQL statement; PL/SQL units and / lines as written (D4 S06).
     case "oracle": return formatLocally(text, "plsql");
     case "clickHouse": return formatLocally(text, "clickhouse");
+    // sql-formatter knows no CQL (// comments, $$ bodies, maps): the text stays as written until Phase D8's own formatter.
+    case "cql": return { text };
     case "tsql":
       return rpc("lang.format", {
         text, dialect, options: { keywordCase: s.keywordCase, indentSize: s.indentSize, leadingCommas: s.leadingCommas, newlineBeforeJoin: s.newlineBeforeJoin },
