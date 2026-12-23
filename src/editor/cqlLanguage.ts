@@ -21,7 +21,7 @@ log10 map_keys map_values mask_default mask_hash mask_inner mask_null mask_outer
 min_timeuuid mintimeuuid now round similarity_cosine similarity_dot_product similarity_euclidean sum to_date to_json to_timestamp
 to_unix_timestamp todate tojson token totimestamp tounixtimestamp unixtimestampof writetime`.split(/\s+/);
 
-/** A named marker: `:name` or `:"Name"`. */
+/** A named marker: `:name` or `:"Name"`. The server takes `: name` too; there the ':' stays a plain sign, since nobody writes it. */
 const BIND = /:(?:[a-z]\w*|"(?:[^"]|"")+")/;
 
 export function cqlLanguage(wordLists: Record<string, string[]>, words: unknown): Monaco.languages.IMonarchLanguage {
@@ -32,8 +32,8 @@ export function cqlLanguage(wordLists: Record<string, string[]>, words: unknown)
     ...wordLists,
     operators: [],
     tokenizer: {
-      root: [{ include: "@value" }],
-      // Everything but a map's own signs: a map's entries read their values with it too.
+      root: [[BIND, "variable.bind"], { include: "@value" }],
+      // Everything but the ':' of a marker, which a map may read as its own.
       value: [
         { include: "@comments" },
         [/[ \t\r\n]+/, "white"],
@@ -46,8 +46,6 @@ export function cqlLanguage(wordLists: Record<string, string[]>, words: unknown)
         [/(?:[0-9]+(?:mo|ms|us|ns|[ywdhms]))+(?![\w])/, "number"],
         [/[0-9]+(?:\.[0-9]*)?(?:e[+-]?[0-9]+)?/, "number"],
         [/\?/, "variable.bind"],
-        // `: name` with a blank is a marker to the server too; here the ':' stays a sign, since nobody writes it.
-        [BIND, "variable.bind"],
         [/[;,.:]/, "delimiter"],
         [/\{/, { token: "@brackets", next: "@entry" }],
         [/[()[\]}]/, "@brackets"],
@@ -70,6 +68,7 @@ export function cqlLanguage(wordLists: Record<string, string[]>, words: unknown)
         { include: "@value" },
       ],
       entryValue: [
+        [BIND, "variable.bind"],
         [/,/, { token: "delimiter", switchTo: "@entry" }],
         [/\}/, { token: "@brackets", next: "@pop" }],
         { include: "@value" },

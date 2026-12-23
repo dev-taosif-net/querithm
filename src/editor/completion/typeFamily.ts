@@ -26,6 +26,7 @@ const OWN: Partial<Record<Dialect, ReadonlyMap<string, Family | undefined>>> = {
   tsql: new Map([["BIT", "bool"], ["TIMESTAMP", "binary"]]), // a row version
   mySql: new Map([["YEAR", "date"]]),
   oracle: new Map([["LONG", "text"]]),
+  cql: new Map([["VARINT", "number"], ["COUNTER", "number"], ["ASCII", "text"], ["TIMEUUID", "uuid"]]),
 };
 
 /** Families by type text, per engine: a schema has few types and many columns. The text is the server's, so the memo is bounded. */

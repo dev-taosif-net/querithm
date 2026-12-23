@@ -3261,6 +3261,7 @@ describe("a text that is only comments runs nothing", () => {
     oracle: ["/* a */ -- b"],
     duckDb: ["/* a /* nested */ still a comment */", "/*+ no hint syntax on DuckDB */"],
     clickHouse: ["# select 1", "#! select 1", "--select 1", "/* a /* nested */ still a comment */", "/*+ no hint syntax on ClickHouse */"],
+    cassandra: ["// select 1", "-- select 1\n// select 2", "/*+ no hint syntax on Cassandra */"],
   };
   const codeOn: Record<string, string[]> = {
     mssql: ["# select 1", "/*+ x */ select 1"],
@@ -3272,6 +3273,7 @@ describe("a text that is only comments runs nothing", () => {
     oracle: ["# select 1", "/*+ FULL(t) */", "--+ FULL(t)"],
     duckDb: ["# select 1"],
     clickHouse: ["select 1 # a note", "#select 1\nselect 2"],
+    cassandra: ["# select 1", "select 1 // a note", "/* a /* b */ c */"],
   };
 
   it.each(ENGINE_LIST)("%s: a comments-only selection runs nothing and says why", async (engine) => {

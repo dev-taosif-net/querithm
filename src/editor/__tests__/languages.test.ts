@@ -32,7 +32,9 @@ describe("lexical kinds: the word lists (T9)", () => {
     expect(l.constantIdents.filter((w) => keywords.has(w)), "constantIdents ∩ keywords = ∅").toEqual([]);
     // Nor a type or a function: the word was a plain identifier before, which is what its legacy role says.
     expect(l.constantIdents.filter((w) => l.typeKeywords.includes(w) || l.builtinFunctions.includes(w))).toEqual([]);
-    expect(l.wordOperators).toEqual(expect.arrayContaining(["and", "or", "not", "in", "like", "between", "is"]));
+    // CQL joins its conditions with AND only: no OR, no BETWEEN.
+    expect(l.wordOperators).toEqual(expect.arrayContaining(d === "cql" ? ["and", "not", "in", "like", "is", "contains"] : ["and", "or", "not", "in", "like", "between", "is"]));
+    if (d === "cql") expect(l.keywords).not.toContain("between");
   });
 
   it("follow the §5.2 table", () => {
@@ -118,6 +120,20 @@ describe("lexical kinds: what the tokenizer emits", () => {
     expect(highlight("oracle", "x := :name + :1 + :\"x\"")).toEqual([
       "x→identifier", ":=→operator", ":name→variable.bind", "+→operator", ":1→variable.bind", "+→operator", ":\"x\"→variable.bind",
     ]);
+  });
+
+  it("CQL: both line comments, $$ strings, uuids, durations and blobs as one constant, and markers beside a map's separators", () => {
+    expect(highlight("cql", "SELECT a FROM t // note")).toEqual(["SELECT→keyword", "a→identifier", "FROM→keyword", "t→identifier", "// note→comment"]);
+    expect(highlight("cql", "id = 5f2e8400-e29b-41d4-a716-446655440000 AND d = 1h30m AND b = 0xCAFE AND n = -1.5e3")).toEqual([
+      "id→identifier", "=→operator", "5f2e8400-e29b-41d4-a716-446655440000→number", "AND→keyword.operator", "d→identifier", "=→operator", "1h30m→number",
+      "AND→keyword.operator", "b→identifier", "=→operator", "0xCAFE→number.hex", "AND→keyword.operator", "n→identifier", "=→operator", "-→operator", "1.5e3→number",
+    ]);
+    expect(highlight("cql", "$$ it's $1 $$ ?")).toEqual(["$$→string.quote", " it's $1 →string", "$$→string.quote", "?→variable.bind"]);
+    // Only what the text around a ':' says tells a marker from a map's separator.
+    const binds = (text: string) => highlight("cql", text).filter((t) => t.endsWith("→variable.bind")).map((t) => t.slice(0, t.indexOf("→")));
+    expect(binds("a = :a AND b = :\"B\"")).toEqual([":a", ':"B"']);
+    expect(binds("{'k':now(), 'l'::v, :m: :n, x:y}")).toEqual([":v", ":m", ":n"]);
+    expect(binds("{'k': {'j':x, 'i': :w}, 'z':x} + {:s, :t} = :u")).toEqual([":w", ":s", ":t", ":u"]);
   });
 
   it.each(DIALECT_LIST)("%s: language configuration includes block-comment auto-close and Enter continuation rules", (d) => {

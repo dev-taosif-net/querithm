@@ -358,6 +358,7 @@ describe("the whole word typed", () => {
       sqlite: ["CREATE TRIGGER t AFTER INSERT ON orders|", "ANALYZE orders|", "REINDEX orders|"],
       duckDb: ["COMMENT ON TABLE orders|", "ANALYZE orders|", "COPY orders|"],
       clickHouse: ["OPTIMIZE TABLE orders|", "RENAME TABLE orders|"],
+      cql: [], // not in ENGINES: CQL has no joins, which most of this file ranks
     }[e.dialect];
     const common = ["GRANT SELECT ON orders|", `GRANT SELECT ON ${q}|`, "GRANT SELECT ON a, orders|", "REVOKE SELECT ON orders|", "ALTER TABLE orders|", "DROP TABLE orders|", "TRUNCATE TABLE orders|", "CREATE INDEX ix ON orders|", "CREATE UNIQUE INDEX ix ON orders|", "CREATE TABLE z (a INT REFERENCES orders|", "INSERT INTO orders|", "UPDATE orders|", "DELETE FROM orders|", "SELECT 1 FROM orders|", "SELECT 1 FROM orders o JOIN orders|"];
     const wrong: string[] = [];
@@ -473,6 +474,7 @@ describe("a whole word that is a value", () => {
     sqlite: ["TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP"],
     duckDb: ["true", "false", "current_user", "session_user", "user", "current_date", "current_timestamp", "localtimestamp"],
     clickHouse: ["true", "false", "current_timestamp"],
+    cql: ["true", "false", "null"],
   };
   each("goes first, before a column it starts, in the query's tables and in any other", (e) => {
     const N = (n: string) => (e.dialect === "oracle" ? n.toUpperCase() : n);

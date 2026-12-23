@@ -260,3 +260,20 @@ export function clickHouseShapes(): RecordBatch {
     { name: "f", type: new Float64(), values: [0.1, -2.5, null], meta: field("Float64", 5) },
   ]);
 }
+
+/**
+ * Cassandra (Phase D8): uuid as text, timestamp as an instant with an offset of 0 (the server keeps none), decimal and varint
+ * (no limit in CQL) as exact numeric text, a collection as its CQL literal in a text column that may be cut, int.
+ */
+export function cassandraShapes(): RecordBatch {
+  return makeBatch([
+    { name: "id", type: new Utf8(), values: ["5f2e8400-e29b-41d4-a716-446655440000", "00000000-0000-0000-0000-000000000000", null], meta: field("uuid", 0) },
+    { name: "at", type: new TimestampMicrosecond("UTC"), values: [], data: timestampData([1_793_420_430_123_000n, 0n, null], "UTC"), meta: field("timestamp", 1) },
+    { name: "at__offset", type: new Int16(), values: [0, 0, null], meta: { "q:hidden": "offset", "q:of": "at" } },
+    { name: "d", type: new Utf8(), values: ["0.10", "-1234567890123456789012345678901234567890.5", null], meta: field("decimal", 2, NUMERIC) },
+    { name: "n", type: new Utf8(), values: ["170141183460469231731687303715884105728", "7", null], meta: field("varint", 3, NUMERIC) },
+    { name: "qty", type: new Int32(), values: [1, null, -3], meta: field("int", 4) },
+    { name: "tags", type: new Utf8(), values: ["['a', 'it''s']", "['one', 'tw", null], meta: field("list<text>", 5) },
+    flagOf("tags", [false, true, false]),
+  ]);
+}

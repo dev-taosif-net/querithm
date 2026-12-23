@@ -14,7 +14,7 @@ import type { Tier1Item } from "../types";
 import { pgFamily } from "../../../engines";
 
 const ENGINES: Dialect[] = ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle"];
-const SCHEMA: Record<Dialect, string> = pgFamily({ tsql: "dbo", pg: "public", mySql: "shop", sqlite: "main", duckDb: "main", oracle: "APP", clickHouse: "shop" });
+const SCHEMA: Record<Dialect, string> = pgFamily({ tsql: "dbo", pg: "public", mySql: "shop", sqlite: "main", duckDb: "main", oracle: "APP", clickHouse: "shop", cql: "shop" });
 
 function col(name: string, type: string, extra: Partial<SnapColumn> = {}): SnapColumn {
   return { name, type, nullable: true, identity: false, computed: false, pk: false, ordinal: 1, ...extra };

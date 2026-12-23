@@ -94,6 +94,21 @@ const PINNED: Record<Dialect, [name: string, sql: string][]> = pgFamily({
     ["back\\slash", "`back\\\\slash`"],
     ["1st", "`1st`"],
   ],
+  // CQL: an unquoted name folds to lower case; most keywords (key, type, values) are plain names.
+  cql: [
+    ["orders", "orders"],
+    ["order_lines2", "order_lines2"],
+    ["key", "key"],
+    ["values", "values"],
+    ["Orders", '"Orders"'],
+    ["order", '"order"'],
+    ["token", '"token"'],
+    ["nan", '"nan"'],
+    ["_x", '"_x"'],
+    ["my table", '"my table"'],
+    ['we"ird', '"we""ird"'],
+    ["1st", '"1st"'],
+  ],
 });
 
 describe("quoteIdentifier (the per-dialect table)", () => {

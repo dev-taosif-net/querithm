@@ -163,14 +163,14 @@ describe("T1 highlight golden: every character keeps its colour and font style u
   });
 });
 
-/** Every state the lexer can be in: its start state and every `next` target (a `name.$n` state reads its base). */
+/** Every state the lexer can be in: its start state and every `next` and `switchTo` target (a `name.$n` state reads its base). */
 function enteredStates(def: Monaco.languages.IMonarchLanguage, start: string): Set<string> {
   const out = new Set([start]);
   const walk = (a: unknown): void => {
     if (Array.isArray(a)) a.forEach(walk);
     else if (a && typeof a === "object") {
-      const o = a as { next?: string; cases?: Record<string, unknown> };
-      if (o.next && !["@push", "@pop", "@popall"].includes(o.next)) out.add(o.next.replace(/^@/, "").split(".")[0]);
+      const o = a as { next?: string; switchTo?: string; cases?: Record<string, unknown> };
+      for (const to of [o.next, o.switchTo]) if (to && !["@push", "@pop", "@popall"].includes(to)) out.add(to.replace(/^@/, "").split(".")[0]);
       if (o.cases) Object.values(o.cases).forEach(walk);
     }
   };

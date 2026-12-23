@@ -11,11 +11,13 @@ const ENGINE_TRAITS = {
   statisticsTime: "boolean", actualPlan: "string", actualPlanConfirm: "string|null", actualPlanRun: "string|null", trace: "boolean", debugger: "boolean",
   synonyms: "boolean", packages: "boolean", foreignServers: "boolean", dbLinks: "boolean", serverObjects: "boolean", linkedServersLabel: "string|null", triggerFunctions: "boolean",
   procedures: "boolean", monitor: "boolean", serverOutput: "boolean", locations: "object", hidden: "boolean",
+  databaseNoun: "string", consistency: "boolean", queryTracing: "boolean", selectTopRows: "number", countRowsRefusal: "string|null",
 } satisfies Record<keyof EngineTraits, string>;
 
 const DIALECT_TRAITS = {
   label: "string", language: "string", defaultSchema: "string|null", quote: "function", regularIdentifier: "object", identifierFold: "string|null",
   stringLiteral: "function", useStatement: "boolean", serverDiagnostics: "boolean", dollarQuotedBodies: "boolean", loginSchema: "boolean",
+  sharedSnippets: "boolean",
 } satisfies Record<keyof DialectTraits, string>;
 
 const typeOf = (v: unknown) => (v === null ? "null" : typeof v);
@@ -73,6 +75,7 @@ describe("engine table", () => {
       defaultAuth: "none", defaultUser: null, defaultDatabase: "main", statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: false, linkedServersLabel: null,
       triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["file", "memory"], hidden: false,
+      databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null,
     });
   });
 
@@ -82,6 +85,7 @@ describe("engine table", () => {
       defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: false, locations: ["server"], hidden: false,
+      databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null,
     });
   });
 });
@@ -94,7 +98,7 @@ describe("Oracle (Phase D4, hidden engine)", () => {
       statisticsTime: false, actualPlan: "explainAnalyze", actualPlanConfirm: ENGINES.oracle.actualPlanConfirm, actualPlanRun: "Run for the actual plan",
       trace: false, debugger: false, synonyms: false, packages: true, foreignServers: false, dbLinks: true, serverObjects: false, linkedServersLabel: null,
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: true,
-      locations: ["server"], hidden: false,
+      locations: ["server"], hidden: false, databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 1000, countRowsRefusal: null,
     });
     // D4 S09: actual plans run the statement (GATHER_PLAN_STATISTICS) and are rolled back; DDL is refused, since Oracle commits it.
     expect(ENGINES.oracle.actualPlanConfirm).toContain("DDL is refused");
@@ -169,10 +173,10 @@ describe("naming the engines Querithm works with", () => {
   it("lists every engine once, servers first, then databases on this computer", () => {
     expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle", "cockroachDb", "tiDb", "clickHouse"]);
     expect(LOCAL_ENGINES).toEqual(["sqlite", "duckDb"]);
-    // A hidden engine is in none of the lists Querithm names itself by until it is exposed. None is since 2026-12-14
-    // (ClickHouse, Phase D5; CockroachDB, Phase D6; TiDB, Phase D7 left the sidecar's dev setting).
+    // A hidden engine is in none of the lists Querithm names itself by until it is exposed: Cassandra (Phase D8) while the
+    // sidecar has it behind its dev setting.
     expect([...ENGINES_BY_PLACE].sort()).toEqual(ENGINE_LIST.filter((e) => !ENGINES[e].hidden).sort());
-    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual([]);
+    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual(["cassandra"]);
     for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e) && !ENGINES[e].hidden);
   });
 
@@ -241,6 +245,31 @@ describe("ClickHouse (Phase D5)", () => {
   });
 });
 
+describe("Cassandra (Phase D8, hidden engine)", () => {
+  it("a keyspace is its database, a run has a consistency level, and plans, transactions' tools and routines are off", () => {
+    expect(ENGINES.cassandra).toEqual({
+      label: "Apache Cassandra", shortLabel: "Cassandra", listLabel: "Cassandra", badge: "CA", dialect: "cql", language: "cql", defaultSchema: null,
+      defaultPort: 9042, defaultAuth: "password", defaultUser: "cassandra", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
+      actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false,
+      serverObjects: false, linkedServersLabel: null, triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["server"],
+      hidden: true, databaseNoun: "keyspace", consistency: true, queryTracing: true, selectTopRows: 100,
+      countRowsRefusal: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.",
+    });
+    // Alone in each of the three until another engine has one.
+    for (const trait of ["consistency", "queryTracing", "countRowsRefusal"] as const) expect(ENGINE_LIST.filter((e) => ENGINES[e][trait])).toEqual(["cassandra"]);
+    expect(ENGINE_LIST.filter((e) => ENGINES[e].databaseNoun !== "database")).toEqual(["cassandra"]);
+  });
+
+  it("CQL: names fold to lower case, strings double their quote and nothing else, and SQL's shared snippets do not fit", () => {
+    expect(DIALECTS.cql).toMatchObject({ label: "CQL", defaultSchema: null, identifierFold: "lower", useStatement: true, serverDiagnostics: false, dollarQuotedBodies: false });
+    expect(foldIdentifier("Orders", false, "cql")).toBe("orders");
+    expect(foldIdentifier("Orders", true, "cql")).toBe("Orders");
+    expect(DIALECTS.cql.stringLiteral("it's a \\ path")).toBe("'it''s a \\ path'");
+    for (const [name, plain] of [["order_lines", true], ["o1", true], ["Orders", false], ["_x", false], ["1st", false], ["a$b", false]] as const) expect(DIALECTS.cql.regularIdentifier.test(name), name).toBe(plain);
+    expect(DIALECT_LIST.filter((d) => !DIALECTS[d].sharedSnippets)).toEqual(["cql"]);
+  });
+});
+
 describe("identifier quoting table", () => {
   const cases: Record<Dialect, [name: string, quoted: string][]> = pgFamily({
     tsql: [["Orders", "[Orders]"], ["Odd]Name", "[Odd]]Name]"], ["a]]b", "[a]]]]b]"], ["]", "[]]]"], ['say "hi"', '[say "hi"]'], ["", "[]"]],
@@ -250,6 +279,7 @@ describe("identifier quoting table", () => {
     duckDb: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["{a}", '"{a}"'], ["", '""']],
     oracle: [["ORDERS", '"ORDERS"'], ['we"ird', '"we""ird"'], ["x]y", '"x]y"'], ["", '""']],
     clickHouse: [["Orders", "`Orders`"], ["we`ird", "`we\\`ird`"], ["a\\b", "`a\\\\b`"], ['say "hi"', '`say "hi"`'], ["", "``"]],
+    cql: [["Orders", '"Orders"'], ['we"ird', '"we""ird"'], ["a\\b", '"a\\b"'], ["x]y", '"x]y"'], ["", '""']],
   });
   it.each(DIALECT_LIST)("%s delimits and doubles its closing delimiter", (d) => {
     for (const [name, quoted] of cases[d]) expect(DIALECTS[d].quote(name)).toBe(quoted);
@@ -401,7 +431,7 @@ describe("CockroachDB", () => {
   });
 
   it("pgFamily gives CockroachDB PostgreSQL's entry unless a table lists its own", () => {
-    const t = pgFamily({ tsql: 1, pg: 2, sqlite: 3, mySql: 4, duckDb: 5, oracle: 6, clickHouse: 7 });
+    const t = pgFamily({ tsql: 1, pg: 2, sqlite: 3, mySql: 4, duckDb: 5, oracle: 6, clickHouse: 7, cql: 8 });
     expect(t.cockroachDb).toBe(2);
     expect(Object.keys(t).sort()).toEqual([...DialectValues].sort());
   });

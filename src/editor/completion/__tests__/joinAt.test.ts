@@ -6,7 +6,7 @@ import { buildSchemaIndex, fkReference } from "../schemaIndex";
 import type { DeclaredJoin } from "../types";
 import { at } from "./fixture";
 
-const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public" };
+const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public", cql: "shop" };
 const N = (d: Dialect, s: string) => (d === "oracle" ? s.toUpperCase() : s);
 
 function index(d: Dialect, declared: DeclaredJoin[] = []) {

@@ -25,6 +25,18 @@ const shared: Case[] = [
 
 /** Per engine: `#`, `--` without a space, nested block comments, and the hint / executable comments that run as code. */
 const byEngine: Record<Engine, Case[]> = {
+  cassandra: [
+    ["// select 1", "commentsOnly"], // CQL's second line comment
+    ["// select 1\r\n-- select 2", "commentsOnly"],
+    ["--select 1", "commentsOnly"],
+    ["// a\nselect 1", "code"],
+    ["select 1 // a", "code"],
+    ["'// in a string'", "code"],
+    ["$$ // in a string $$", "code"],
+    ["# select 1", "code"], // the server refuses it
+    ["/* a /* b */ c */", "code"], // CQL's comments do not nest
+    ["/*+ no hint comments on Cassandra */", "commentsOnly"],
+  ],
   mssql: [
     ["# select 1", "code"], // #temp names: never a comment
     ["--select 1", "commentsOnly"],

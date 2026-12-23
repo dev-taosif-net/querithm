@@ -66,6 +66,7 @@ const ENGINE_ERROR: Record<Engine, string> = {
   clickHouse: "Code: 60. DB::Exception: Unknown table expression identifier 'invoce'. (UNKNOWN_TABLE)",
   cockroachDb: 'relation "invoce" does not exist',
   tiDb: "Table 'shop.invoce' doesn't exist",
+  cassandra: "table invoce does not exist",
 };
 
 beforeAll(async () => {

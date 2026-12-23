@@ -86,7 +86,7 @@ export const SQLITE = [
 /** The table, and the letters of a column of one that links to it. */
 export const WORDS: [table: string, typed: string][] = [["orders", "emai"], ["orders", "nickn"], ["orders", "paid_"], ["orders", "qt"], ["orders", "shel"], ["order_lines", "titl"], ["order_lines", "order_n"], ["customers", "regio"], ["notes", "nickn"]];
 
-const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public" };
+const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public", cql: "shop" };
 /** Oracle keeps a name written without quotes in upper case. */
 const stored = (d: Dialect, name: string) => (d === "oracle" && /^[a-z_]+$/.test(name) ? name.toUpperCase() : name.replace("~", " "));
 
@@ -114,6 +114,8 @@ export const FUNCTIONS: Record<Dialect, string> = {
   sqlite: "INSTR(name, 'n'), HEX(name), JULIANDAY(made_on), UNICODE(name), TYPEOF(total), PRINTF('%d', id), CAST(total AS VARCHAR(10))",
   duckDb: "SPLIT_PART(name, 'n', 1), DATE_DIFF('day', DATE '2020-01-01', made_on), LAST_DAY(made_on), DAYOFWEEK(made_on), CAST(total AS DECIMAL(10, 2)), CHR(65), REPEAT(name, 2), QUARTER(made_on)",
   clickHouse: "toYear(made_on), toStartOfMonth(made_on), toString(id), position(name, 'n'), multiIf(id > 1, 1, 0), formatDateTime(made_on, '%Y'), CAST(id AS Nullable(Int64)), lengthUTF8(name)",
+  // CQL has no joins, so no test adds a column to these.
+  cql: "WRITETIME(name), TTL(name), TOUNIXTIMESTAMP(made_on), CAST(total AS text)",
 };
 export const withFunctions = (d: Dialect): string => `SELECT id, ${FUNCTIONS[d]}, # FROM T ORDER BY T.id`;
 
