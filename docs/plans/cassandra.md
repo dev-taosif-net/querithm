@@ -562,6 +562,7 @@ Updated after every merge into `dev`. A new session continues from here alone.
 |---|---|---|---|
 | P | **Merged 2026-12-23** (`676c154`) | `cassandra/p` | On `dev` after the merge: 2,240 sidecar tests of the touched suites passed, 142 skipped (they need servers), 0 failed; Vitest `Bars`, `actions`, `commands` 525 passed; `tsc` clean. On the branch: `OutcomeUnknownIntegrationTests` 14 of 14 on seven real servers, pool cases on MySQL, MariaDB, TiDB, ClickHouse. SQL Server: CI only (OPEN-ITEMS). Full `pnpm test` runs at the end of the wave |
 | S0 | **Done 2026-12-23** | `cassandra/s0-spike` (never merged, never pushed) | §10: 84 types and 227 values against `cqlsh` on 5.0, 196 on 4.1, none wrong; 1M rows page; Cancel returns in 0.3–5 ms |
+| P follow-up | In progress since 2026-12-23 | `cassandra/p-fixes` | A review after the merge found false reassurances about a cut write: after `BEGIN TRAN; UPDATE …; IF @@ERROR = 0 COMMIT ELSE ROLLBACK`, a cut `SELECT` in the next batch says "rolled back by the server"; after a nested `BEGIN TRAN; EXEC …; COMMIT`, a cut last `COMMIT` says nothing. `BatchEffect` is being rebuilt so that it warns unless the text proves the outcome |
 | S1 | In progress since 2026-12-23 | `cassandra/s1-fixture` | – |
 | S2 | In progress since 2026-12-23 | `cassandra/s2-cql` | – |
 | S3 | In progress since 2026-12-23 | `cassandra/s3-protocol` | – |
