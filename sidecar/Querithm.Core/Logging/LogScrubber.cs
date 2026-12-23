@@ -6,8 +6,8 @@ namespace Querithm.Core.Logging;
 
 /// <summary>
 /// §13 rule 1: replaces any known secret, Password=..., pwd=..., passphrase: ..., token=..., api_key: ..., --password x,
-/// scheme://user:password@, Authorization: ... and JSON secret fields with *** before a message leaves the sidecar. Regex
-/// here runs over log text, not query text.
+/// scheme://user:password@, Authorization: ..., JSON secret fields and a CQL map's ('password': 'x') with *** before a
+/// message leaves the sidecar. Regex here runs over log text, not query text.
 /// </summary>
 public static partial class LogScrubber
 {
@@ -44,6 +44,10 @@ public static partial class LogScrubber
 
     [GeneratedRegex(@"(?i)(""(?:" + JsonKeys + @")""\s*:\s*)""(?:[^""\\]|\\.)*""")]
     private static partial Regex JsonSecretField();
+
+    // A CQL map (Phase D8): OPTIONS = {'password': 'x'}, its value in single quotes (doubled inside) or between $$.
+    [GeneratedRegex(@"(?i)('[a-z0-9_\-]*?(?:password|passphrase|pwd|secret|token|api[_\-]?key)'\s*:\s*)(?:'(?:[^']|'')*'?|\$\$(?:(?!\$\$).)*(?:\$\$)?)", RegexOptions.Singleline)]
+    private static partial Regex QuotedMapField();
 
     // A secret field holding an array (PT6-5): {"password":["x"]}.
     [GeneratedRegex(@"(?i)(""(?:" + JsonKeys + @")""\s*:\s*)\[[^\]]*\]")]
@@ -137,6 +141,7 @@ public static partial class LogScrubber
         s = UriUserInfo().Replace(s, m => { masked?.Add(m.Groups[2].Value); return $"{m.Groups[1].Value}:***@"; });
         s = AuthorizationHeader().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}: ***"; });
         s = JsonSecretField().Replace(s, m => { Collect(masked, m); return $"{m.Groups[1].Value}\"***\""; });
+        s = QuotedMapField().Replace(s, m => { masked?.Add(m.Value[m.Groups[1].Length..].Trim('\'', '$')); return $"{m.Groups[1].Value}'***'"; });
         s = JsonSecretArray().Replace(s, m => $"{m.Groups[1].Value}[\"***\"]");
         s = EscapedJsonSecretField().Replace(s, m =>
         {

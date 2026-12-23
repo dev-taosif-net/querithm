@@ -314,6 +314,14 @@ public static class SecretRedaction
             yield return literal;
             yield break;
         }
+        // $$pw$$ (CQL), $tag$pw$tag$ (PostgreSQL): what stands between the two delimiters, quotes and all.
+        if (literal.Length > 1 && literal[0] == '$' && literal.IndexOf('$', 1) is var tagEnd and > 0)
+        {
+            var delimiter = literal[..(tagEnd + 1)];
+            yield return literal.Length >= 2 * delimiter.Length && literal.EndsWith(delimiter, StringComparison.Ordinal)
+                ? literal[delimiter.Length..^delimiter.Length] : literal[delimiter.Length..];
+            yield break;
+        }
         var open = literal.IndexOfAny(['\'', '"']);
         if (open < 0 || literal.Length - open < 2) yield break;
         var q = literal[open];
