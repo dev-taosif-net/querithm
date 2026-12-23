@@ -48,8 +48,11 @@ internal static class CqlCompletion
     /// <param name="Batch">The cursor is in a BEGIN BATCH that has no APPLY BATCH before it.</param>
     internal sealed record Cursor(List<PgToken> Before, List<PgToken> After, string? Keyspace, bool Batch)
     {
-        /// <summary>Null where nothing can be offered: in a string, a comment, a number or a bind marker's name.</summary>
-        public static Cursor? At(string text, int offset)
+        /// <summary>
+        /// Null where nothing can be offered: in a string, a comment, a number or a bind marker's name. With
+        /// <paramref name="call"/> (signature help) only a string or a comment: <c>f(1|</c> is still inside the call.
+        /// </summary>
+        public static Cursor? At(string text, int offset, bool call = false)
         {
             offset = Math.Clamp(offset, 0, text.Length);
             var head = CqlTokenizer.Tokenize(text[..offset]);
@@ -58,7 +61,7 @@ internal static class CqlCompletion
             if (head.Count > 0)
             {
                 typing = head[^1];
-                if (typing.Kind is PgTokenKind.Number || (typing.Kind == PgTokenKind.Comment && (typing.Text[1] != '*' || CqlTokenizer.IsUnclosed(typing)))) return null;
+                if ((typing.Kind is PgTokenKind.Number && !call) || (typing.Kind == PgTokenKind.Comment && (typing.Text[1] != '*' || CqlTokenizer.IsUnclosed(typing)))) return null;
                 if (typing.Kind is PgTokenKind.String or PgTokenKind.DollarString && CqlTokenizer.IsUnclosed(typing)) return null;
                 quoted = typing.Kind == PgTokenKind.QuotedIdent && CqlTokenizer.IsUnclosed(typing);
                 if (quoted || typing.Kind == PgTokenKind.Word) head.RemoveAt(head.Count - 1);
@@ -70,7 +73,7 @@ internal static class CqlCompletion
                 if (part != current && part.Code[0].Is("USE") && CqlStatement.Read(part.Code).Object is { } used) keyspace = used.Name.Name;
             var before = current == null ? [] : SinceLineStart(CqlScript.LastStatement(current));
             // `= :na|`: the name of a marker is the user's own.
-            if (before.Count > 0 && before[^1].Text == ":")
+            if (!call && before.Count > 0 && before[^1].Text == ":")
             {
                 var named = before.Append(new PgToken(PgTokenKind.Word, before[^1].Offset + 1, 1, before[^1].Line, "x")).ToList();
                 if (CqlMarkers.Find(named) is { Count: > 0 } markers && markers[^1].Offset == before[^1].Offset) return null;
@@ -674,7 +677,7 @@ internal static class CqlCompletion
     internal static SignatureHelp Call(SignatureParams p, ISchemaSource source, CancellationToken ct)
     {
         var none = new SignatureHelp { Signatures = [] };
-        if (Cursor.At(p.Text ?? "", p.Offset) is not { } cursor) return none;
+        if (Cursor.At(p.Text ?? "", p.Offset, call: true) is not { } cursor) return none;
         var schemas = new Schemas(source, p.ProfileId, p.Database, cursor.Keyspace);
         var b = cursor.Before;
         var depth = 0;

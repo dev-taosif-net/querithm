@@ -331,6 +331,9 @@ public class CqlCompletionTests
     [InlineData("SELECT shop.discount(1, | FROM orders", "discount(price decimal, pct int)", 1)]
     [InlineData("SELECT * FROM orders WHERE token(|", "token(partition key columns…)", 0)]
     [InlineData("SELECT TTL(|", "ttl(column)", 0)]
+    [InlineData("SELECT discount(1|", "discount(price decimal, pct int)", 0)]
+    [InlineData("SELECT discount(price, 10|)", "discount(price decimal, pct int)", 1)]
+    [InlineData("SELECT discount(price, :pc|", "discount(price decimal, pct int)", 1)]
     [InlineData("INSERT INTO orders (status) VALUES (discount([1, 2], |", "discount(price decimal, pct int)", 1)]
     public void The_innermost_calls_signature(string cql, string label, int argument)
     {
@@ -343,6 +346,8 @@ public class CqlCompletionTests
     [InlineData("INSERT INTO orders (|")]
     [InlineData("SELECT discount(1) |")]
     [InlineData("SELECT 'discount(|")]
+    [InlineData("SELECT discount('1|")]
+    [InlineData("SELECT discount( -- 1|")]
     public void No_signature_where_no_known_call_is_open(string cql) => Assert.Empty(Signature(cql).Signatures);
 
     [Fact]
