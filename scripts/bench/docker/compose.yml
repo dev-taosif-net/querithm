@@ -358,7 +358,7 @@ services:
       test: ["CMD", "bash", "-c", "test -f /tmp/querithm-ready && cqlsh --cqlshrc=/tmp/querithm/cqlshrc --credentials=/tmp/querithm/admin.credentials -e 'SELECT key FROM system.local' > /dev/null"]
       interval: 30s
       timeout: 20s
-      start_period: 10m
+      start_period: 15m
       start_interval: 2s
       retries: 5
     stop_grace_period: 30s

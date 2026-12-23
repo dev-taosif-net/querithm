@@ -24,6 +24,7 @@ check "querithm_ro reads \"QuerithmMixed\"" "a reserved word" cql ro -e 'SELECT 
 # Both statements would change nothing if the role had the right by mistake.
 check "querithm_ro is refused a write" "has no MODIFY permission" cql ro -e 'DELETE FROM querithm.customers WHERE id = -1'
 check "querithm_ro is refused DDL" "has no CREATE permission" cql ro -e 'CREATE TABLE IF NOT EXISTS querithm.customers (id int PRIMARY KEY)'
+check "querithm_ro is refused a function" "has no EXECUTE permission" cql ro -e 'SELECT querithm.total_of(id) FROM querithm.customers'
 check "querithm_ro is refused querithm_private" "has no SELECT permission" cql ro -e 'SELECT * FROM querithm_private.payroll'
 
 check "the 1,000,000-row table is complete" "1000000" cql admin -e 'PAGING 5000; SELECT COUNT(*) FROM querithm_bench.rows_1m'

@@ -17,6 +17,9 @@ tls=$data/querithm-tls
 yaml=$CASSANDRA_CONF/cassandra.yaml
 trap 'exit 143' TERM INT # until the server runs: Linux ignores a signal the first process has no handler for
 rm -f /tmp/querithm-ready /tmp/querithm-failed
+# Always from the image's own file: the image's entrypoint rewrites the yaml in place, and a kill meanwhile leaves it empty.
+[ -f "$yaml.image" ] || { cp "$yaml" "$yaml.new"; mv "$yaml.new" "$yaml.image"; }
+cp "$yaml.image" "$yaml"
 
 # Replaces a top-level `key: value` line. The key must be there: a renamed setting stops the fixture instead of being lost.
 set_key() {
@@ -27,6 +30,7 @@ set_key() {
 make_certificate() {
   local tmp pass
   [ "$(cat "$tls/names" 2>/dev/null)" = "$QUERITHM_TLS_SAN" ] && return
+  rm -f "$tls/names" # first: without it the folder does not count as complete
   rm -rf "$tls" "$data"/.querithm-tls.*
   tmp=$(mktemp -d "$data/.querithm-tls.XXXXXX")
   pass=$tmp/store.pass
@@ -72,13 +76,15 @@ fi
 export JVM_EXTRA_OPTS="${JVM_EXTRA_OPTS:-} -XX:-HeapDumpOnOutOfMemoryError"
 docker-entrypoint.sh cassandra -f &
 server=$!
-trap 'kill -TERM "$server" 2>/dev/null || true' TERM INT
-# A failed setup ends the container, so `up --wait` reports it at once instead of waiting out the health check.
-{ bash /opt/querithm/setup.sh || { touch /tmp/querithm-failed; kill -TERM "$server"; }; } &
+stopping=
+trap 'stopping=1; kill -TERM "$server" 2>/dev/null || true' TERM INT
+# A failed setup ends the container, so `up --wait` reports it at once instead of waiting out the health check. A server that
+# does not end within 30 s is killed.
+{ bash /opt/querithm/setup.sh || { touch /tmp/querithm-failed; kill -TERM "$server"; sleep 30; kill -KILL "$server"; }; } &
 
 code=0
 wait "$server" || code=$?
 while kill -0 "$server" 2>/dev/null; do code=0; wait "$server" || code=$?; done # a trapped signal ends `wait` early
-[ ! -f /tmp/querithm-failed ] || code=1
+[ ! -f /tmp/querithm-failed ] || [ -n "$stopping" ] || code=1 # a stop from outside makes a running setup fail too
 echo "querithm: Cassandra ended with code $code"
 exit "$code"
