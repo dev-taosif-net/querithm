@@ -14,49 +14,83 @@ static class TSqlBatchEffect
     public static void Read(ParsedScript parsed, BatchEffect effect)
     {
         var savepoints = new HashSet<string>(StringComparer.Ordinal); // the server compares these names case-sensitively
-        if (parsed.Script is { } script)
-            foreach (var batch in script.Batches)
-                All(batch.Statements, effect, savepoints);
+        effect.AutocommitMayBeOff(); // IMPLICIT_TRANSACTIONS
+        foreach (var batch in parsed.Script?.Batches ?? [])
+        {
+            var reading = new Reading(savepoints);
+            All(batch.Statements, effect, reading);
+            if (reading.GoesBack) Branch(batch.Statements, effect, reading);
+        }
         // A syntax this parser does not know: the server may.
-        if (parsed.Errors.Count > 0) effect.Statement(WriteEffect.Possible);
+        if (parsed.Errors.Count > 0) effect.Call();
     }
 
-    static void All(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, HashSet<string> savepoints)
+    /// <summary>What reading one batch keeps beside the transaction.</summary>
+    sealed class Reading(HashSet<string> savepoints)
     {
-        foreach (var s in statements ?? []) One(s, effect, savepoints);
+        public readonly HashSet<string> Savepoints = savepoints;
+        /// <summary>The state at each GOTO, for its label.</summary>
+        public readonly List<(string Label, BatchEffect.Before State)> Jumps = [];
+        public readonly HashSet<string> Labels = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>A GOTO to a label before it: a loop.</summary>
+        public bool GoesBack;
+        public bool InLoop;
     }
 
-    static void Branch(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, HashSet<string> savepoints)
+    static void All(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, Reading reading)
+    {
+        foreach (var s in statements ?? []) One(s, effect, reading);
+    }
+
+    static void Branch(IEnumerable<TSqlStatement?>? statements, BatchEffect effect, Reading reading)
     {
         var before = effect.StartBranch();
-        All(statements, effect, savepoints);
+        All(statements, effect, reading);
         effect.EndBranch(before);
     }
 
-    static void One(TSqlStatement? statement, BatchEffect effect, HashSet<string> savepoints)
+    static void One(TSqlStatement? statement, BatchEffect effect, Reading reading)
     {
         switch (statement)
         {
             case null: break;
-            case BeginEndBlockStatement block: All(block.StatementList?.Statements, effect, savepoints); break;
-            case WhileStatement loop: Branch([loop.Statement], effect, savepoints); break;
+            case BeginEndBlockStatement block: All(block.StatementList?.Statements, effect, reading); break;
+            case WhileStatement loop:
+                Branch([loop.Statement], effect, reading);
+                // Again, for a COMMIT at the top and what the turn before it wrote; a loop inside is repeated by this one's turns.
+                if (reading.InLoop) break;
+                reading.InLoop = true;
+                Branch([loop.Statement], effect, reading);
+                reading.InLoop = false;
+                break;
+            case GoToStatement { LabelName.Value: { } jump }:
+                if (reading.Labels.Contains(jump)) reading.GoesBack = true;
+                else reading.Jumps.Add((jump, effect.StartBranch()));
+                break;
+            case LabelStatement { Value: { } label }:
+                label = label.TrimEnd(':').TrimEnd();
+                reading.Labels.Add(label);
+                foreach (var (target, state) in reading.Jumps)
+                    if (string.Equals(target, label, StringComparison.OrdinalIgnoreCase)) effect.EndBranch(state);
+                break;
             case IfStatement choice:
-                Branch([choice.ThenStatement], effect, savepoints);
-                Branch([choice.ElseStatement], effect, savepoints);
+                Branch([choice.ThenStatement], effect, reading);
+                Branch([choice.ElseStatement], effect, reading);
                 break;
             case TryCatchStatement attempt:
-                All(attempt.TryStatements?.Statements, effect, savepoints);
-                Branch(attempt.CatchStatements?.Statements, effect, savepoints);
+                All(attempt.TryStatements?.Statements, effect, reading);
+                Branch(attempt.CatchStatements?.Statements, effect, reading);
                 break;
             case BeginTransactionStatement: effect.Begin(nests: true); break;
             case CommitTransactionStatement: effect.Commit(); break;
-            case SaveTransactionStatement { Name.Value: { } name }: savepoints.Add(name); break;
+            case SaveTransactionStatement { Name.Value: { } name }: reading.Savepoints.Add(name); break;
             case RollbackTransactionStatement { Name: null }: effect.Rollback(); break;
             // Back to a savepoint of this text, or by a name that may be the transaction's own.
             case RollbackTransactionStatement named:
-                if (named.Name.Value is not { } to || !savepoints.Contains(to)) effect.RollbackOrNot();
+                if (named.Name.Value is not { } to || !reading.Savepoints.Contains(to)) effect.RollbackOrNot();
                 break;
             case PredicateSetStatement set when (set.Options & (SetOptions.ImplicitTransactions | SetOptions.AnsiDefaults)) != 0: effect.Autocommit(!set.IsOn); break;
+            case ExecuteStatement: effect.Call(); break;
             default: effect.Statement(Of(statement)); break;
         }
     }
@@ -74,7 +108,7 @@ static class TSqlBatchEffect
         AlterTableStatement t => On(t.SchemaObjectName),
         IndexStatement i => On(i.OnName),
         DropTableStatement d => d.Objects.All(Temporary) ? WriteEffect.None : WriteEffect.Write,
-        ExecuteStatement or DbccStatement => WriteEffect.Possible,
+        DbccStatement => WriteEffect.Possible,
         WaitForStatement { Statement: { } waited } => Of(waited),
         RestoreStatement or BulkInsertBase or ReceiveStatement or SendStatement or TextModificationStatement or EnableDisableTriggerStatement => WriteEffect.Write,
         // Every other CREATE, ALTER, DROP, GRANT, DENY and REVOKE: the AST has a class for each object kind.
@@ -95,7 +129,7 @@ static class TSqlBatchEffect
     static TableReference? Aliased(DataModificationSpecification s)
     {
         if ((s as UpdateDeleteSpecificationBase)?.FromClause is not { } from || s.Target is not NamedTableReference { SchemaObject.Identifiers: [{ Value: var name }] }) return null;
-        var tables = new Tables();
+        var tables = new Aliases();
         from.Accept(tables);
         return tables.Found.Find(t => string.Equals(t.Alias?.Value, name, StringComparison.OrdinalIgnoreCase));
     }
@@ -108,11 +142,17 @@ static class TSqlBatchEffect
         return tables.Written.Exists(w => !Own(w));
     }
 
-    sealed class Tables : TSqlFragmentVisitor
+    /// <summary>The FROM clause's own tables: a name inside a subquery is another one.</summary>
+    sealed class Aliases : TSqlFragmentVisitor
     {
         public List<TableReferenceWithAlias> Found { get; } = [];
-        public List<DataModificationSpecification> Written { get; } = [];
         public override void Visit(TableReferenceWithAlias node) => Found.Add(node);
+        public override void ExplicitVisit(QuerySpecification node) { }
+    }
+
+    sealed class Tables : TSqlFragmentVisitor
+    {
+        public List<DataModificationSpecification> Written { get; } = [];
         public override void Visit(DataModificationTableReference node) => Written.Add(node.DataModificationSpecification);
     }
 

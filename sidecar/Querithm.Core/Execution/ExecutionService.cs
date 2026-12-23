@@ -625,13 +625,10 @@ public sealed class ExecutionService : IAsyncDisposable
     static IEnumerable<string> OutcomeTexts(Contract.Providers.BatchEffect effect, bool lost)
     {
         if (effect.CommitsEarlierWork)
-        {
             yield return SessionManager.CommitOutcomeUnknownText(lost ? "The connection was lost during COMMIT" : "The server could not tell whether the COMMIT took effect");
-            yield break;
-        }
         if (effect.Lasting != Contract.Providers.WriteEffect.None)
             yield return effect.Lasting == Contract.Providers.WriteEffect.Write ? WriteOutcomeUnknown : MayWriteOutcomeUnknown;
-        if (effect.AlsoCommitsEarlierWork) yield return AlsoCommitsOutcomeUnknown;
+        if (effect.AlsoCommitsEarlierWork && !effect.CommitsEarlierWork) yield return AlsoCommitsOutcomeUnknown;
     }
 
     async Task RunAsync(Execution exec, Classification classification)
@@ -699,12 +696,13 @@ public sealed class ExecutionService : IAsyncDisposable
                 // "Rolled back by the server" would be a guess after a commit that may have taken effect, and would
                 // contradict what was just said where nobody knows whether a transaction was open.
                 if (commits || (told && (txBefore == TxState.Unknown || (effect.Unsure && txBefore != TxState.Open)))) transactionGone = null;
-                else if (effect.MayHaveCommittedItself) transactionGone = SessionManager.TransactionGoneUnlessCommitted;
             }
-            // The server's answer (a killed session) does not say which statement of the batch it ended.
-            else if (commits || effect.MayHaveCommittedItself) transactionGone = SessionManager.TransactionGoneUnlessCommitted;
+            if (transactionGone != null)
+                // The server's answer (a killed session) does not say which statement of the batch it ended.
+                transactionGone = commits || effect.MayHaveCommittedItself ? SessionManager.TransactionGoneUnlessCommitted
+                    : effect.HadWorkInTransaction ? SessionManager.TransactionGone : null; // null: committed or rolled back before this batch
             // A transaction this run began is not the tab's pinned one yet: its end is told here, the other's below.
-            if (lost && transactionGone != null && effect.InOpenTransaction != null && session.Pinned != conn) Tell(transactionGone);
+            if (lost && transactionGone != null && effect.EndsInTransaction && session.Pinned != conn) Tell(transactionGone);
 
             void Tell(string text) =>
                 Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, BatchIndex = batchIndex, Ts = Time.NowMs() }, server: false);

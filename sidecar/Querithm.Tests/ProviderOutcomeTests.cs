@@ -102,7 +102,7 @@ public sealed class ProviderOutcomeTests
         DatabaseDefault = "db", TlsMode = TlsMode.Disable, TimeoutS = 5, CommandTimeoutS = 2,
     };
 
-    static async Task<(ExecState State, string[] Warnings)> Run(string sql, Func<Stream, CancellationToken, Task> answer)
+    static async Task<(ExecState State, string[] Warnings, string? Error)> Run(string sql, Func<Stream, CancellationToken, Task> answer)
     {
         await using var server = new FakeClickHouseServer();
         server.Respond = async (req, s, ct) =>
@@ -113,7 +113,7 @@ public sealed class ProviderOutcomeTests
         await using var h = new TestClickHouse.Host();
         var sid = await h.OpenAsync(ProfileOf(server), "pw");
         var run = await h.RunAsync(sid, sql, timeoutMs: 30_000);
-        return (run.Done.State, [.. run.Messages.Where(m => m.Severity == Severity.Warning).Select(m => m.Message)]);
+        return (run.Done.State, [.. run.Messages.Where(m => m.Severity == Severity.Warning).Select(m => m.Message)], run.Done.Error?.Message);
     }
 
     const string Insert = "INSERT INTO orders SELECT number FROM numbers(10)";
@@ -128,7 +128,7 @@ public sealed class ProviderOutcomeTests
     [InlineData(319, null, 1)]       // the server itself does not know
     public async Task A_ClickHouse_write_that_failed_after_writing_rows_says_so(int code, long? wrote, int warnings)
     {
-        var (state, said) = await Run(Insert, (s, ct) => FakeClickHouseServer.WriteErrorAsync(s, code, "STOPPED", "the statement stopped", ct, wrote));
+        var (state, said, _) = await Run(Insert, (s, ct) => FakeClickHouseServer.WriteErrorAsync(s, code, "STOPPED", "the statement stopped", ct, wrote));
         Assert.Equal(ExecState.Failed, state);
         Assert.Equal(Enumerable.Repeat(ExecutionService.WriteOutcomeUnknown, warnings), said);
         Assert.Empty((await Run("SELECT id FROM orders", (s, ct) => FakeClickHouseServer.WriteErrorAsync(s, code, "STOPPED", "the statement stopped", ct, wrote))).Warnings);
@@ -140,13 +140,16 @@ public sealed class ProviderOutcomeTests
         // Dropped after the request was read.
         Assert.Equal([ExecutionService.WriteOutcomeUnknown], (await Run(Insert, (_, _) => Task.CompletedTask)).Warnings);
         // No answer within the query timeout.
-        var (state, warnings) = await Run(Insert, (_, ct) => Task.Delay(Timeout.Infinite, ct));
+        var (state, warnings, _) = await Run(Insert, (_, ct) => Task.Delay(Timeout.Infinite, ct));
         Assert.Equal(ExecState.Failed, state);
         Assert.Equal([ExecutionService.WriteOutcomeUnknown], warnings);
         // A proxy's own answer: the server behind it may have run the whole statement.
         var proxy = "HTTP/1.1 504 Gateway Timeout\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\ntimeout"u8.ToArray();
         Assert.Equal([ExecutionService.WriteOutcomeUnknown], (await Run(Insert, async (s, ct) => await s.WriteAsync(proxy, ct))).Warnings);
         Assert.Empty((await Run("SELECT id FROM orders", (_, _) => Task.CompletedTask)).Warnings);
+        // A summary that is JSON but no object never hides the server's own error.
+        var odd = "HTTP/1.1 404 Not Found\r\nX-ClickHouse-Exception-Code: 60\r\nX-ClickHouse-Summary: [1]\r\nContent-Length: 46\r\nConnection: close\r\n\r\nCode: 60. DB::Exception: Table db.x is missing"u8.ToArray();
+        Assert.Contains("is missing", (await Run(Insert, async (s, ct) => await s.WriteAsync(odd, ct))).Error);
     }
 
     [Fact]

@@ -177,7 +177,7 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
             try
             {
                 using var summary = System.Text.Json.JsonDocument.Parse(text);
-                return summary.RootElement.TryGetProperty("written_rows", out var rows) && long.TryParse(rows.ToString(), out var n) ? n : 0;
+                return summary.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && summary.RootElement.TryGetProperty("written_rows", out var rows) && long.TryParse(rows.ToString(), out var n) ? n : 0;
             }
             catch (System.Text.Json.JsonException) { return 0; }
         }

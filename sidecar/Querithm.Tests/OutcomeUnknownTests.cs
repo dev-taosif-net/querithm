@@ -287,6 +287,73 @@ public sealed class OutcomeUnknownTests
         Assert.Empty((await rig.Run("INSERT dbo.notes VALUES (1)\nGO\nSELECT 7")).Warnings);
     }
 
+    /// <summary>Autocommit may be off since an earlier run (that is what the open transaction may come from): a second COMMIT counts too.</summary>
+    [Theory]
+    [InlineData(Engine.MySql, ";\n")]
+    [InlineData(Engine.TiDb, ";\n")]
+    [InlineData(Engine.Mssql, "\nGO\n")]
+    public async Task A_run_that_starts_in_a_transaction_may_begin_another_after_its_COMMIT(Engine engine, string between)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        var commits = 0;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText.Trim() != "COMMIT" || ++commits < 2) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(Reset);
+        };
+        Assert.Contains(CommitUnknown, Assert.Single((await rig.Run(string.Join(between, Insert, "COMMIT", Insert, "COMMIT"))).Warnings));
+        Assert.True(rig.Session.CommitOutcomeUnknown);
+    }
+
+    /// <summary>What a procedure did to the transaction is not known after it: it may have ended the open one, or left one open.</summary>
+    [Fact]
+    public async Task After_a_procedure_nobody_knows_whether_a_transaction_is_open()
+    {
+        await using var rig = new Rig(new MySqlLanguageService(), Engine.MySql);
+        rig.FailOn("orders", Reset);
+        Assert.Equal([Unknown], (await rig.Run("BEGIN;\nCALL p();\n" + Insert)).Warnings);
+        rig.FailOn("COMMIT", Reset);
+        Assert.Contains(CommitUnknown, Assert.Single((await rig.Run("CALL begin_work();\n" + Insert + ";\nCOMMIT")).Warnings));
+        // Without a BEGIN in the text nothing is said of a transaction where nothing was written.
+        rig.FailOn("SELECT", Reset);
+        Assert.Empty((await rig.Run("CALL p();\n" + Select)).Warnings);
+        rig.FailOn("notes", Reset);
+        Assert.Equal([Unknown], (await rig.Run("CALL p();\n" + Ddl)).Warnings);
+        await using var tidb = new Rig(new TiDbLanguageService(), Engine.TiDb);
+        tidb.FailOn("COMMIT", Reset);
+        Assert.Contains(CommitUnknown, Assert.Single((await tidb.Run("BEGIN PESSIMISTIC;\n" + Insert + ";\nCOMMIT")).Warnings));
+    }
+
+    /// <summary>The COMMIT had its answer: "rolled back" after it would send the user to run the committed work again.</summary>
+    [Theory]
+    [InlineData(Engine.Pg)]
+    [InlineData(Engine.MySql)]
+    public async Task A_read_cut_after_the_runs_own_COMMIT_says_nothing_of_a_rollback(Engine engine)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        rig.FailOn("orders", Reset);
+        Assert.Empty((await rig.Run("COMMIT;\n" + Select)).Warnings);
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        rig.FailOn("ROLLBACK", Reset);
+        Assert.Contains(RolledBack, Assert.Single((await rig.Run("ROLLBACK")).Warnings));
+    }
+
+    /// <summary>One T-SQL batch commits the transaction and then writes: both are in doubt.</summary>
+    [Fact]
+    public async Task A_write_after_the_COMMIT_in_the_same_batch_is_told_beside_it()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        await rig.Sessions.TxAsync(rig.Session.Id, "begin", CancellationToken.None);
+        rig.FailOn("orders", Reset);
+        var told = (await rig.Run("COMMIT; UPDATE dbo.orders SET id = 1")).Warnings;
+        Assert.Equal(2, told.Length);
+        Assert.Contains(CommitUnknown, told[0]);
+        Assert.Equal(Unknown, told[1]);
+    }
+
     /// <summary>The error of a killed session does not say which statement of the batch was running.</summary>
     [Fact]
     public async Task A_session_killed_after_the_batchs_COMMIT_is_not_told_as_a_rollback()
@@ -475,6 +542,13 @@ public sealed class OutcomeUnknownTests
     [InlineData(Engine.Mssql, "BEGIN TRAN; UPDATE #t SET a = 1; IF @@ERROR <> 0 ROLLBACK; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "BEGIN TRAN; IF @@ERROR <> 0 ROLLBACK ELSE UPDATE dbo.t SET a = 1", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "BEGIN TRY BEGIN TRAN; SELECT 1; END TRY BEGIN CATCH ROLLBACK; INSERT dbo.log VALUES (1); END CATCH", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; WHILE @i < 9 BEGIN IF @i % 3 = 0 BEGIN COMMIT; BEGIN TRAN END; INSERT dbo.t VALUES (@i); SET @i += 1 END", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "WHILE 1 = 1 BEGIN IF @@TRANCOUNT > 0 COMMIT; BEGIN TRAN; DELETE TOP (5) dbo.t END", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; UPDATE dbo.t SET a = 1; IF @@ERROR = 0 GOTO ok; ROLLBACK; RETURN; ok: COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "again: IF @@TRANCOUNT > 0 COMMIT; BEGIN TRAN; DELETE TOP (5) dbo.t; IF @@ROWCOUNT > 0 GOTO again", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "SET IMPLICIT_TRANSACTIONS ON; UPDATE #t SET a = 1; COMMIT; PRINT 'done'; SET IMPLICIT_TRANSACTIONS OFF; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "BEGIN TRAN; EXEC dbo.p; UPDATE dbo.t SET a = 1", WriteEffect.Write)] // p may have committed
+    [InlineData(Engine.Mssql, "UPDATE x SET a = 1 FROM (SELECT id FROM #t AS x) AS d JOIN dbo.t AS x ON x.id = d.id", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "BEGIN TRAN t1; ROLLBACK TRAN t1; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
     [InlineData(Engine.Mssql, "BEGIN TRAN; SAVE TRAN s; ROLLBACK TRAN s; UPDATE dbo.t SET a = 1", WriteEffect.None)]
     [InlineData(Engine.Mssql, "IF 1 = 1 SET IMPLICIT_TRANSACTIONS ON; UPDATE dbo.t SET a = 1", WriteEffect.Write)]
@@ -530,6 +604,12 @@ public sealed class OutcomeUnknownTests
     [InlineData(Engine.MySql, "SET autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.None)]
     [InlineData(Engine.MySql, "SET autocommit = 0; INSERT INTO t VALUES (1); SET autocommit = 1", WriteEffect.Write)]
     [InlineData(Engine.MySql, "SET sql_mode = '', @@session.autocommit = OFF; INSERT INTO t VALUES (1)", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SET autocommit = 'OFF'; INSERT INTO t VALUES (1)", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SET autocommit = @old; INSERT INTO t VALUES (1)", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "SET autocommit = 0; LOCK TABLES t WRITE; UPDATE t SET a = 1; UNLOCK TABLES", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "BEGIN; CALL p(); UPDATE t SET a = 1", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "BEGIN; COMMIT AND CHAIN NO RELEASE; INSERT INTO t VALUES (1)", WriteEffect.None)]
+    [InlineData(Engine.Pg, "BEGIN; CALL p(); UPDATE t SET a = 1", WriteEffect.None)] // a procedure cannot commit its caller's transaction
     [InlineData(Engine.MySql, "SET GLOBAL autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.Write)]
     [InlineData(Engine.MySql, "SET @@global.autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.Write)]
     [InlineData(Engine.MySql, "SET @autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.Write)]
@@ -540,6 +620,8 @@ public sealed class OutcomeUnknownTests
     [InlineData(Engine.TiDb, "EXPLAIN DELETE FROM t WHERE a = 1", WriteEffect.None)]
     [InlineData(Engine.TiDb, "TRACE FORMAT = 'row' DELETE FROM t WHERE a = 1", WriteEffect.Write)]
     [InlineData(Engine.TiDb, "TRACE SELECT 1", WriteEffect.None)]
+    [InlineData(Engine.TiDb, "BEGIN PESSIMISTIC; UPDATE t SET a = 1", WriteEffect.None)]
+    [InlineData(Engine.TiDb, "BEGIN OPTIMISTIC; UPDATE t SET a = 1; COMMIT", WriteEffect.Write)]
     // Oracle
     [InlineData(Engine.Oracle, "MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET a = 1", WriteEffect.Write)]
     [InlineData(Engine.Oracle, "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", WriteEffect.None)]
@@ -598,6 +680,7 @@ public sealed class OutcomeUnknownTests
     [InlineData(Engine.MySql, "DROP TABLE t", WriteEffect.Write, true)]
     [InlineData(Engine.MySql, "CREATE TEMPORARY TABLE x (id INT); INSERT INTO t VALUES (1)", WriteEffect.None, false)]
     [InlineData(Engine.Oracle, "DROP TABLE t", WriteEffect.Write, true)]
+    [InlineData(Engine.Oracle, "ALTER SYSTEM FLUSH SHARED_POOL", WriteEffect.Write, false)]
     [InlineData(Engine.Oracle, "BEGIN p; COMMIT; END;", WriteEffect.Possible, true)]
     [InlineData(Engine.Oracle, "BEGIN p; END;", WriteEffect.None, false)]
     [InlineData(Engine.Oracle, "ROLLBACK TO a", WriteEffect.None, false)]

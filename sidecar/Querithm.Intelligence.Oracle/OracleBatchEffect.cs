@@ -34,6 +34,7 @@ static class OracleBatchEffect
                 if (!code.Exists(t => t.Is("TO"))) effect.Rollback(); // back to a savepoint: the transaction stays open
             }
             else if (verb == "ALTER" && code.Count > 1 && code[1].Is("SESSION")) effect.Statement(WriteEffect.None);
+            else if (verb == "ALTER" && code.Count > 1 && code[1].Is("SYSTEM")) effect.WriteOutside();
             else if (verb == "CREATE" && code.Count > 2 && code[1].Is("PRIVATE") && code[2].Is("TEMPORARY")) effect.Statement(WriteEffect.None); // the session's own; commits nothing
             else if (ddlVerbs.Contains(verb)) effect.CommittingWrite();
             else effect.Statement(RowWrites.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);

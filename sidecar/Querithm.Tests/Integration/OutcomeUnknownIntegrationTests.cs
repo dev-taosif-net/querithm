@@ -115,9 +115,9 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
                 "FLUSH TABLES", "FLUSH STATUS", "LOCK TABLES q_commit READ", "UNLOCK TABLES", "BEGIN", "START TRANSACTION", "SET @x = 1", "SET autocommit = 0; SET autocommit = 1",
                 "GRANT SELECT ON *.* TO 'q_nobody'@'%'", "SELECT 1", "SAVEPOINT a", "PREPARE s FROM 'SELECT 1'", "EXPLAIN ANALYZE SELECT * FROM q_commit", "SHOW TABLES", "KILL QUERY 4294967290",
                 // Commits on MySQL and not on MariaDB. The reader does not know which it is on and says that the commit is unknown.
-                .. engine == "mysql" ? ["LOAD INDEX INTO CACHE q_commit"] : Array.Empty<string>(),
+                .. engine == "mysql" ? ["LOAD INDEX INTO CACHE q_commit", "CACHE INDEX q_commit IN default"] : Array.Empty<string>(),
                 .. engine == "mariadb" ? ["SET STATEMENT max_statement_time = 0 FOR CREATE TABLE q_for (id int)", "SET STATEMENT max_statement_time = 0 FOR SELECT 1", "BEGIN NOT ATOMIC SELECT 1; END", "BEGIN NOT ATOMIC COMMIT; END"] : Array.Empty<string>(),
-                .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2"] : Array.Empty<string>(),
+                .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "BEGIN PESSIMISTIC", "BEGIN OPTIMISTIC", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2"] : Array.Empty<string>(),
             ],
             "crdb" =>
             [
@@ -130,7 +130,7 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
             [
                 "CREATE TABLE q_more (id NUMBER)", "COMMENT ON TABLE q_more IS 'x'", "ALTER TABLE q_more ADD b NUMBER", "TRUNCATE TABLE q_more", "ANALYZE TABLE q_more COMPUTE STATISTICS", "RENAME q_more TO q_more2", "DROP TABLE q_more2 PURGE",
                 "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", "SET ROLE ALL", "LOCK TABLE q_commit IN ROW SHARE MODE", "SELECT 1 FROM dual", "SAVEPOINT a", "BEGIN NULL; END;", "BEGIN COMMIT; END;",
-                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_q (id NUMBER)", "EXPLAIN PLAN FOR SELECT 1 FROM dual",
+                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_q (id NUMBER)", "EXPLAIN PLAN FOR SELECT 1 FROM dual", "ALTER SYSTEM FLUSH SHARED_POOL",
             ],
         };
         var (provider, profile, secret) = Server(engine);

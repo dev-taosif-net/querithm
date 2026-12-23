@@ -18,13 +18,14 @@ static class MySqlBatchEffect
     static readonly HashSet<string> Reads = Set("SELECT VALUES TABLE SHOW DESCRIBE DESC EXPLAIN SET USE HELP LOCK UNLOCK PREPARE DEALLOCATE CHECK CHECKSUM FLUSH HANDLER KILL SAVEPOINT RELEASE ANALYZE OPTIMIZE REPAIR CACHE TRACE LOCAL NO_WRITE_TO_BINLOG INCREMENTAL");
 
     /// <summary>Change no rows, but commit the open transaction (measured on MySQL 8.4 and MariaDB 11.8; TiDB 8.5: FLUSH and UNLOCK TABLES only).</summary>
-    static readonly HashSet<string> CommittingReads = Set("OPTIMIZE REPAIR CHECK FLUSH");
+    static readonly HashSet<string> CommittingReads = Set("OPTIMIZE REPAIR CHECK FLUSH CACHE");
 
     /// <summary>MariaDB's SET STATEMENT … FOR inside itself is read this deep.</summary>
     const int MaxNesting = 16;
 
     public static void Read(string text, MySqlLexMode mode, BatchEffect effect)
     {
+        effect.AutocommitMayBeOff();
         foreach (var st in MySqlSplitter.Split(text, mode))
             foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
                 if (code.Count > 0) Statement(code, mode.TiDb, effect, 0);
@@ -39,28 +40,29 @@ static class MySqlBatchEffect
             Statement(run, tidb, effect, depth + 1);
             return;
         }
-        if (MySqlLanguageService.RunsNowAsBlock(code))
+        var begins = Is(code, 0, "BEGIN") && (code.Count == 1 || Is(code, 1, "WORK") || Is(code, 1, "PESSIMISTIC") || Is(code, 1, "OPTIMISTIC")); // the last two: TiDB
+        if (!begins && MySqlLanguageService.RunsNowAsBlock(code))
         {
-            effect.Statement(WriteEffect.Possible);
+            effect.Call();
             if (code.Exists(t => t.Is("COMMIT"))) effect.ImpliedCommit();
             return;
         }
-        var chain = Is(code, code.Count - 1, "CHAIN") && !(code.Count > 1 && Is(code, code.Count - 2, "NO"));
-        if (Is(code, 0, "BEGIN") || (Is(code, 0, "START") && Is(code, 1, "TRANSACTION")))
+        var chain = code.FindIndex(t => t.Is("CHAIN")) is > 0 and var last && !code[last - 1].Is("NO"); // … AND CHAIN [NO RELEASE]
+        if (begins || (Is(code, 0, "START") && Is(code, 1, "TRANSACTION")))
         {
             effect.ImpliedCommit();
             effect.Begin();
         }
-        else if (Is(code, 0, "LOCK") || (tidb && Is(code, 0, "UNLOCK"))) effect.ImpliedCommit(); // LOCK TABLES
+        else if (Is(code, 0, "LOCK") || (Is(code, 0, "UNLOCK") && (tidb || effect.AutocommitOff))) effect.ImpliedCommit(); // [UN]LOCK TABLES: MySQL commits only what ran under the locks, and BEGIN releases them
         else if (CommittingReads.Contains(code[0].Text) || (!tidb && Is(code, 0, "ANALYZE") && Collects(code)) || (Is(code, 0, "LOAD") && Is(code, 1, "INDEX")))
         {
             effect.ImpliedCommit();
             effect.Statement(WriteEffect.None);
         }
-        else if (SetsAutocommit(code) is { } on)
+        else if (SetsAutocommit(code, out var on))
         {
-            if (on) effect.AutocommitAgain();
-            else effect.Autocommit(false);
+            if (on == true) effect.AutocommitAgain();
+            else effect.Autocommit(on);
         }
         else if (Is(code, 0, "COMMIT")) effect.Commit(chain);
         else if (Is(code, 0, "ROLLBACK"))
@@ -73,17 +75,20 @@ static class MySqlBatchEffect
             if (!(Is(code, 1, "TEMPORARY") || (Is(code, 1, "OR") && Is(code, 3, "TEMPORARY")))) effect.CommittingWrite();
         }
         else if (Is(code, 0, "SET") && Is(code, 1, "PASSWORD")) effect.CommittingWrite();
-        else effect.Statement(Of(code));
+        else if (Of(code) is var kind && kind == WriteEffect.Possible) effect.Call();
+        else effect.Statement(kind);
     }
 
     /// <summary>ANALYZE [LOCAL | NO_WRITE_TO_BINLOG] TABLE collects statistics; MariaDB's ANALYZE &lt;statement&gt; runs one.</summary>
     static bool Collects(List<MySqlToken> code) => Is(code, 1, "TABLE") || Is(code, 1, "TABLES") || Is(code, 1, "LOCAL") || Is(code, 1, "NO_WRITE_TO_BINLOG");
 
-    /// <summary><c>SET [SESSION | LOCAL | @@[session.]] autocommit = 0 | 1 | ON | OFF</c>, alone or in a list; null when it is not set here (GLOBAL counts for new connections).</summary>
-    static bool? SetsAutocommit(List<MySqlToken> code)
+    /// <summary><c>SET [SESSION | LOCAL | @@[session.]] autocommit = 0 | 1 | ON | OFF</c>, alone or in a list (GLOBAL counts for new connections).</summary>
+    /// <param name="on">Null: a value the text does not show (<c>= @old</c>).</param>
+    static bool SetsAutocommit(List<MySqlToken> code, out bool? on)
     {
-        if (!Is(code, 0, "SET")) return null;
-        bool? on = null;
+        on = null;
+        if (!Is(code, 0, "SET")) return false;
+        var found = false;
         var global = false;
         for (var i = 1; i < code.Count; i++)
         {
@@ -95,10 +100,12 @@ static class MySqlBatchEffect
             {
                 var value = i + 1;
                 while (value < code.Count && (code[value].IsP("=") || code[value].IsP(":") || code[value].IsP(":="))) value++;
-                if (value > i + 1 && value < code.Count) on = !(code[value].Text is "0" || code[value].Is("OFF") || code[value].Is("FALSE"));
+                if (value == i + 1 || value >= code.Count) continue;
+                found = true;
+                on = code[value].Text.Trim('\'', '"').ToUpperInvariant() switch { "0" or "OFF" or "FALSE" => false, "1" or "ON" or "TRUE" => true, _ => null };
             }
         }
-        return on;
+        return found;
     }
 
     /// <summary>A name without <c>@@</c>, a scope or backticks, in capitals: <c>@@session.autocommit</c> → AUTOCOMMIT, whichever way the lexer cut it.</summary>
