@@ -52,6 +52,7 @@ public sealed class CassandraConnectionTests
 
     static void Bind(CassandraCommand cmd, params (string Name, string? Value)[] values)
     {
+        cmd.HasQuestionMarks ??= false;
         foreach (var (name, value) in values)
         {
             var p = cmd.CreateParameter();
@@ -324,6 +325,10 @@ public sealed class CassandraConnectionTests
         cmd.HasQuestionMarks = true;
         Bind(cmd, (":a", "2"), (":b", "b"));
         Assert.Equal(together, (await Assert.ThrowsAsync<CassandraValueException>(() => ReadAsync(cmd))).Message);
+        cmd = Command(c, "x");
+        Bind(cmd, (":a", "2"), (":b", "b"));
+        cmd.HasQuestionMarks = null; // the caller has not looked
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ReadAsync(cmd));
         cmd = Command(c, "x");
         Bind(cmd, ("a", "one"), ("b", ""));
         ex = await Assert.ThrowsAsync<CassandraValueException>(() => ReadAsync(cmd));

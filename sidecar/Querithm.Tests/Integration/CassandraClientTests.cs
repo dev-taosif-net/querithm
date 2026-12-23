@@ -68,6 +68,7 @@ public sealed class CassandraClientTests
 
     static CassandraCommand With(CassandraCommand cmd, params (string Name, string? Value)[] values)
     {
+        cmd.HasQuestionMarks = cmd.CommandText.Contains('?', StringComparison.Ordinal);
         foreach (var (name, value) in values)
         {
             var p = cmd.CreateParameter();

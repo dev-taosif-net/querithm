@@ -400,7 +400,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     async Task UseAsync(string keyspace, CancellationToken ct)
     {
         using var result = await OwnQueryAsync("USE " + CassandraValues.Quote(keyspace), ct).ConfigureAwait(false);
-        if (result.Kind != CqlResultKind.SetKeyspace) throw new CassandraProtocolException("no answer to USE");
+        if (result.Kind != CqlResultKind.SetKeyspace) { Break(); throw new CassandraProtocolException("no answer to USE"); } // which keyspace it is in is unknown
     }
 
     public override Task ChangeDatabaseAsync(string databaseName, CancellationToken ct = default) => UseAsync(databaseName, ct);
@@ -445,21 +445,26 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     async Task<bool> SchemaAgreesAsync(CancellationToken ct)
     {
-        var peers = await SchemaVersionsAsync("SELECT schema_version FROM system.peers", ct).ConfigureAwait(false);
-        if (peers.Count == 0) return true;
-        var own = await SchemaVersionsAsync("SELECT schema_version FROM system.local", ct).ConfigureAwait(false);
-        return own.Count == 1 && own[0] != null && peers.TrueForAll(p => p == own[0]);
+        var peers = await SchemaVersionAsync("SELECT schema_version FROM system.peers", ct).ConfigureAwait(false);
+        if (peers.Rows == 0) return true;
+        var own = await SchemaVersionAsync("SELECT schema_version FROM system.local", ct).ConfigureAwait(false);
+        return own.Rows == 1 && own.Version != null && peers.Version == own.Version;
     }
 
-    async Task<List<Guid?>> SchemaVersionsAsync(string cql, CancellationToken ct)
+    /// <summary>The version all rows have, or null when they differ or one has none. Nothing is collected: the server decides how many rows come.</summary>
+    async Task<(int Rows, Guid? Version)> SchemaVersionAsync(string cql, CancellationToken ct)
     {
         using var result = await OwnQueryAsync(cql, ct).ConfigureAwait(false);
-        var versions = new List<Guid?>();
-        if (result.Kind != CqlResultKind.Rows || result.Columns.Length != 1) return versions;
+        if (result.Kind != CqlResultKind.Rows || result.Columns.Length != 1) return (0, null);
+        Guid? version = null;
         var r = new CqlReader(result.Buffer.AsSpan(result.RowsAt, result.Bytes - result.RowsAt));
         for (var i = 0; i < result.RowCount; i++)
-            versions.Add(r.Bytes(out var cell) && cell.Length == 16 ? CassandraValues.Uuid(result.Columns[0].Type, cell) : null);
-        return versions;
+        {
+            Guid? row = r.Bytes(out var cell) && cell.Length == 16 ? CassandraValues.Uuid(result.Columns[0].Type, cell) : null;
+            if (row == null || (i > 0 && row != version)) return (result.RowCount, null);
+            version = row;
+        }
+        return (result.RowCount, version);
     }
 
     // ---------------------------------------------------------------- end

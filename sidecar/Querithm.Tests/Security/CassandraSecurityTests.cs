@@ -130,6 +130,21 @@ public sealed class CassandraSecurityTests : IDisposable
         Assert.False(elsewhere.Pending());
     }
 
+    /// <summary>The control for the test above: unless it is told not to, .NET does go to that address.</summary>
+    [Fact]
+    public void An_address_inside_a_certificate_is_dialled_by_default()
+    {
+        if (OperatingSystem.IsMacOS()) return; // its own trust service fetches, in its own way
+        using var elsewhere = new TcpListener(IPAddress.Loopback, 0);
+        elsewhere.Start();
+        var (_, certificate) = Certificates(issuerUrl: $"http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/{Guid.NewGuid():N}.crt");
+        using var chain = new System.Security.Cryptography.X509Certificates.X509Chain();
+        chain.ChainPolicy.RevocationMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck;
+        chain.ChainPolicy.UrlRetrievalTimeout = TimeSpan.FromSeconds(1);
+        Assert.False(chain.Build(certificate));
+        Assert.True(elsewhere.Pending());
+    }
+
     [Fact]
     public async Task An_expired_certificate_is_refused()
     {
@@ -287,7 +302,7 @@ public sealed class CassandraSecurityTests : IDisposable
             Assert.DoesNotContain(secret, c.ConnectionString + c.DataSource + c);
             var cmd = Command(c, text, timeoutS: how == "timeout" ? 1 : 0);
             var p = cmd.CreateParameter();
-            (p.ParameterName, p.Value) = (":k", value);
+            (p.ParameterName, p.Value, cmd.HasQuestionMarks) = (":k", value, false);
             cmd.Parameters.Add(p);
             using var cancel = new CancellationTokenSource();
             if (how == "cancel") cancel.CancelAfter(100);

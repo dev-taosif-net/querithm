@@ -491,13 +491,24 @@ public sealed class CassandraFailureTests
         Assert.Single(server.Statements);
     }
 
+    /// <summary>Which keyspace the connection is in is then unknown, and the pool would hand it to a tab on the old one.</summary>
+    [Fact]
+    public async Task An_answer_to_USE_that_is_none_drops_the_connection()
+    {
+        await using var server = Answering("USE", (_, peer) => peer.VoidAsync());
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        await Assert.ThrowsAsync<CassandraProtocolException>(() => c.ChangeDatabaseAsync("b", Bound()));
+        await Dropped(c);
+    }
+
     // ---------------------------------------------------------------- prepared statements
 
     static CassandraCommand WithValue(CassandraConnection c, string value = "1")
     {
         var cmd = Command(c, "INSERT INTO t (k) VALUES (:k)");
         var p = cmd.CreateParameter();
-        (p.ParameterName, p.Value) = (":k", value);
+        (p.ParameterName, p.Value, cmd.HasQuestionMarks) = (":k", value, false);
         cmd.Parameters.Add(p);
         return cmd;
     }

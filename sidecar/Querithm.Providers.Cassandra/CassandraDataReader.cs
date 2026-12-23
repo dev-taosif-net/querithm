@@ -78,7 +78,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
             connection.Warn(_started || command.Writes == false ? CassandraErrors.Stopped : command.Writes == true ? CassandraErrors.StoppedWrite : CassandraErrors.StoppedMayWrite);
             throw;
         }
-        catch (CassandraServerException ex) 
+        catch (CassandraServerException ex)
         {
             ex.MayWrite = !_started && command.Writes != false;
             ex.Aggregates = command.AggregatePage > 0;

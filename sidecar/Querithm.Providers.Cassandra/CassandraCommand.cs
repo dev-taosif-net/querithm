@@ -59,9 +59,10 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
 
     /// <summary>
     /// The statement has a <c>?</c> marker, told by the caller, who can read CQL. The server names such a marker after its
-    /// column, so its answer looks like a named one's: without this, a value named like the column would be sent for it.
+    /// column, so its answer looks like a named one's, and a value named like the column would be sent for it. Named values are
+    /// therefore refused while this is null (nobody has looked): a mistake of the caller, not of the user.
     /// </summary>
-    public bool HasQuestionMarks { get; set; }
+    public bool? HasQuestionMarks { get; set; }
 
     public CqlConsistency Consistency { get; set; } = CqlConsistency.LocalOne;
     /// <summary>For the condition of a lightweight transaction: SERIAL (the server's default) or LOCAL_SERIAL.</summary>
@@ -178,7 +179,7 @@ internal sealed class CassandraParameters : DbParameterCollection
     /// there are as many values as markers: with a script of several statements nobody could tell whose values they are.
     /// Both kinds together are refused, since the server does not say which kind a marker is.
     /// </summary>
-    public byte[]?[] Bind(CqlColumn[] markers, bool hasQuestionMarks)
+    public byte[]?[] Bind(CqlColumn[] markers, bool? hasQuestionMarks)
     {
         var values = new byte[]?[markers.Length];
         if (_list.TrueForAll(p => IsPosition(p.ParameterName)))
@@ -188,8 +189,9 @@ internal sealed class CassandraParameters : DbParameterCollection
             for (var i = 0; i < markers.Length; i++) values[i] = Encode(_list[i], markers[i], $"marker {i + 1}");
             return values;
         }
-        if (hasQuestionMarks || _list.Exists(p => IsPosition(p.ParameterName)))
+        if (hasQuestionMarks == true || _list.Exists(p => IsPosition(p.ParameterName)))
             throw new CassandraValueException("Named values (:name) and ? markers cannot be used together. Name every marker, or give every value by its position.");
+        if (hasQuestionMarks == null) throw new InvalidOperationException("Set HasQuestionMarks before a statement with named values runs.");
         var byName = new Dictionary<string, CassandraParameter>(StringComparer.Ordinal);
         foreach (var p in _list) byName[Folded(p.ParameterName)] = p;
         for (var i = 0; i < markers.Length; i++)
