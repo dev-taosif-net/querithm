@@ -31,7 +31,7 @@ def load(part, port, user, password, ca):
     tls = dict(ca_certs=ca, cert_reqs=ssl.CERT_REQUIRED, ssl_version=ssl.PROTOCOL_TLS_CLIENT) if ca else None
     # Without TCP_NODELAY each batch waits about 50 ms for the server's delayed ACK: 42 s for the load instead of 13 s.
     cluster = Cluster(["127.0.0.1"], port=port, auth_provider=PlainTextAuthProvider(user, password), ssl_options=tls, protocol_version=4,
-                      sockopts=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)])
+                      sockopts=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)], connect_timeout=20, control_connection_timeout=20)
     session = cluster.connect("querithm_bench")
     insert = session.prepare("INSERT INTO rows_1m (bucket, id, amount, price, label) VALUES (?, ?, ?, ?, ?)")
     slots, failures = threading.Semaphore(UNDER_WAY), []

@@ -74,7 +74,7 @@ public class FixtureSecretTests
             ["ssh key passphrase"] = FixtureSecrets.SshKeyPassphrase,
         };
         string[] skipDirs = ["bin", "obj", "node_modules", "target", "dist", "out", ".git", "results", "gen"];
-        string[] exts = [".cs", ".mjs", ".js", ".ts", ".tsx", ".rs", ".md", ".yml", ".yaml", ".json", ".ps1", ".sh", ".toml", ".sql", ".py", ".Dockerfile"];
+        string[] exts = [".cs", ".mjs", ".js", ".ts", ".tsx", ".rs", ".md", ".yml", ".yaml", ".json", ".ps1", ".sh", ".toml", ".sql", ".cql", ".py", ".Dockerfile"];
         IEnumerable<string> Walk(string dir)
         {
             foreach (var f in Directory.EnumerateFiles(dir))

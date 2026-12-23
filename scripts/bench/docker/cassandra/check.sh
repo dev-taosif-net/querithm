@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks a healthy Cassandra fixture with cqlsh, from inside its container (Phase D8): sign-in, TLS, what the read-only role
-# may do, the seed. It changes nothing, so it can run before and after a restart:
+# may do, the seed. It leaves the data as it is, so it can run before and after a restart:
 #   f="docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra"
 #   $f exec -T cassandra50 bash /opt/querithm/check.sh
 #   $f restart cassandra50 && $f up -d --wait cassandra50 && $f exec -T cassandra50 bash /opt/querithm/check.sh
@@ -21,8 +21,9 @@ check "the default superuser cannot sign in" "Provided username cassandra and/or
 
 check "querithm_ro reads querithm" "ordinary values" cql ro -e 'SELECT about FROM querithm.all_types WHERE id = 1'
 check "querithm_ro reads \"QuerithmMixed\"" "a reserved word" cql ro -e 'SELECT "select" FROM "QuerithmMixed"."OrderItems"'
-check "querithm_ro is refused a write" "has no MODIFY permission" cql ro -e "INSERT INTO querithm.customers (id, name) VALUES (99, 'x')"
-check "querithm_ro is refused DDL" "has no CREATE permission" cql ro -e 'CREATE TABLE querithm.nope (id int PRIMARY KEY)'
+# Both statements would change nothing if the role had the right by mistake.
+check "querithm_ro is refused a write" "has no MODIFY permission" cql ro -e 'DELETE FROM querithm.customers WHERE id = -1'
+check "querithm_ro is refused DDL" "has no CREATE permission" cql ro -e 'CREATE TABLE IF NOT EXISTS querithm.customers (id int PRIMARY KEY)'
 check "querithm_ro is refused querithm_private" "has no SELECT permission" cql ro -e 'SELECT * FROM querithm_private.payroll'
 
 check "the 1,000,000-row table is complete" "1000000" cql admin -e 'PAGING 5000; SELECT COUNT(*) FROM querithm_bench.rows_1m'
@@ -52,7 +53,7 @@ except ssl.SSLError as e: print(e)' "$1" "$2"; }
   check "the certificate is refused with another CA" "certificate verify failed" handshake "$work/other-ca.crt" localhost
   sed 's|^ssl = true|ssl = false|' "$work/cqlshrc" > "$work/plain.cqlshrc"
   rc=$work/plain.cqlshrc check "a connection without TLS is refused" "Connection error" cql admin -e 'SELECT key FROM system.local'
-  check "the CA's private key was not kept" "names server.p12 store.pass" bash -c "ls ${ca%/*} | grep -v ca.crt | xargs"
+  check "the CA's private key was not kept" "[ca.crt names server.p12 store.pass]" bash -c "echo [\$(ls -A ${ca%/*} | xargs)]"
 fi
 [ "$failed" = 0 ] && echo "all checks passed"
 exit "$failed"

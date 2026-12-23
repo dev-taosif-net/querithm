@@ -15,6 +15,7 @@ set -euo pipefail
 data=/var/lib/cassandra
 tls=$data/querithm-tls
 yaml=$CASSANDRA_CONF/cassandra.yaml
+trap 'exit 143' TERM INT # until the server runs: Linux ignores a signal the first process has no handler for
 rm -f /tmp/querithm-ready /tmp/querithm-failed
 
 # Replaces a top-level `key: value` line. The key must be there: a renamed setting stops the fixture instead of being lost.
@@ -59,12 +60,12 @@ set_key sasi_indexes_enabled true
 if [ -n "${QUERITHM_TLS_SAN:-}" ]; then
   make_certificate
   # The whole block is replaced, up to its first empty line: server_encryption_options has keys of the same names.
-  awk -v store="$tls/server.p12" -v pass="$(cat "$tls/store.pass")" '
+  awk -v store="$tls/server.p12" -v passfile="$tls/store.pass" '
+    BEGIN { getline pass < passfile }
     /^client_encryption_options:/ { print; print "  enabled: true\n  optional: false\n  keystore: " store "\n  keystore_password: " pass "\n  store_type: PKCS12\n  require_client_auth: false"; skip = 1; next }
     skip && /^$/ { skip = 0 }
-    !skip { print }' "$yaml" > /tmp/cassandra.yaml
-  cat /tmp/cassandra.yaml > "$yaml"
-  rm /tmp/cassandra.yaml
+    !skip { print }' "$yaml" > "$yaml.new"
+  mv "$yaml.new" "$yaml"
 fi
 
 # No heap dump on out-of-memory: 600 MB and more in the container's own layer, and nobody reads it.
@@ -76,7 +77,8 @@ trap 'kill -TERM "$server" 2>/dev/null || true' TERM INT
 { bash /opt/querithm/setup.sh || { touch /tmp/querithm-failed; kill -TERM "$server"; }; } &
 
 code=0
-while kill -0 "$server" 2>/dev/null; do code=0; wait "$server" || code=$?; done # the loop: a trapped signal ends `wait` early
+wait "$server" || code=$?
+while kill -0 "$server" 2>/dev/null; do code=0; wait "$server" || code=$?; done # a trapped signal ends `wait` early
 [ ! -f /tmp/querithm-failed ] || code=1
 echo "querithm: Cassandra ended with code $code"
 exit "$code"
