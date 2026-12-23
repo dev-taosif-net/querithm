@@ -143,6 +143,45 @@ public class SecretRedactionTests
         { "UPDATE t SET settings['password'] = 'Hunter2!', settings['realm'] = 'x' WHERE id = 1", "UPDATE t SET settings['password'] = <redacted>, settings['realm'] = 'x' WHERE id = 1" },
         { "UPDATE t SET settings['api_token']=12345678 WHERE id = 1 IF settings['password'] = $$old$$", "UPDATE t SET settings['api_token']= <redacted> WHERE id = 1 IF settings['password'] = <redacted>" },
         { "UPDATE t SET m['api_token'] = ?, m['id_token'] = uuid(), m['sort_key'] = 'eu' WHERE id = 1", "UPDATE t SET m['api_token'] = ?, m['id_token'] = uuid(), m['sort_key'] = 'eu' WHERE id = 1" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] != 'old1' AND m['api_token'] IN ('t1', $$t2$$, 12345678) AND m['realm'] IN ('a')", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] != <redacted> AND m['api_token'] IN (<redacted>, <redacted>, <redacted>) AND m['realm'] IN ('a')" },
+        { "UPDATE t SET m['password'] = (text)'pw1', b = (text)'x' WHERE id = 1 IF m['password'] NOT IN ('old1') AND b = 'y'", "UPDATE t SET m['password'] = (text)<redacted>, b = (text)'x' WHERE id = 1 IF m['password'] NOT IN (<redacted>) AND b = 'y'" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (?, 'pw1'); SELECT * FROM t WHERE id IN ('x')", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (?, <redacted>); SELECT * FROM t WHERE id IN ('x')" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': (text)'pw1', 'realm': (text)'x'})", "INSERT INTO t (id, m) VALUES (1, {'password': (text)<redacted>, 'realm': (text)'x'})" },
+        { "UPDATE t SET m['password'] = -Hunter2, m['api_token'] = #Hunter2 WHERE id = 1", "UPDATE t SET m['password'] = <redacted>, m['api_token'] = <redacted> WHERE id = 1" },
+        // A marker's name in the list is none, and stays: the statement runs again from the history.
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (:old, :\"Older\", ( : last ), (text):x) AND b = 'y'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (:old, :\"Older\", ( : last ), (text):x) AND b = 'y'" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (:old, 'pw1', (text)12345678, ab cd)", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (:old, <redacted>, (text)<redacted>, <redacted> <redacted>)" },
+        // Refused by the server and kept in the history: not equal and equal as SQL and C# write them, and a comment inside.
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] <> 'old1' AND m['token'] == 'old2' AND m['realm'] <> 'x'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] <> <redacted> AND m['token'] == <redacted> AND m['realm'] <> 'x'" },
+        { "UPDATE t SET m['password'] = Hunter2--Xy99z8\nWHERE id = 1", "UPDATE t SET m['password'] = <redacted>\nWHERE id = 1" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': Hunter2/*Xy99z8*/, 'realm': 'x'})", "INSERT INTO t (id, m) VALUES (1, {'password': <redacted>, 'realm': 'x'})" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': 12345678 /* old */, 'token': - 12345678, 'realm': 5})", "INSERT INTO t (id, m) VALUES (1, {'password': <redacted> /* old */, 'token': <redacted>, 'realm': 5})" },
+        { "UPDATE t SET m['password'] = +Hunter2, m['api_token'] = %Hunter2, m['id_token'] = *Hunter2 WHERE id = 1", "UPDATE t SET m['password'] = <redacted>, m['api_token'] = <redacted>, m['id_token'] = <redacted> WHERE id = 1" },
+        // A password that begins like an operator, with a blank behind it or without; a marker or a call behind a minus is CQL.
+        { "UPDATE t SET m['password'] = <Hunter2x, m['api_token'] = +=Hunter2x, m['id_token'] = - Hunter2x WHERE id = 1", "UPDATE t SET m['password'] = < <redacted>, m['api_token'] = += <redacted>, m['id_token'] = <redacted> WHERE id = 1" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': =Hunter2x, 'token': + 12345678, 'realm': 5})", "INSERT INTO t (id, m) VALUES (1, {'password': = <redacted>, 'token': <redacted>, 'realm': 5})" },
+        { "INSERT INTO t (id, m) VALUES (1, {'token': -:x, 'api_token': -?, 'id_token': - f(x)})", "INSERT INTO t (id, m) VALUES (1, {'token': -:x, 'api_token': -?, 'id_token': - f(x)})" },
+        // The value is missing: the next key or line is not taken for it, and its own secret is found.
+        { "INSERT INTO t (id, m) VALUES (1, {'password': + 'token': Hunter2x})", "INSERT INTO t (id, m) VALUES (1, {'password': + 'token': <redacted>})" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': -x:y, 'realm': 5})", "INSERT INTO t (id, m) VALUES (1, {'password': <redacted>, 'realm': 5})" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] !=\nLOGIN app 'Hunter2x'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] !=\nLOGIN app <redacted>" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] !=\nLOGIN app Hunter2x", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] !=\nLOGIN app <redacted>" },
+        { "INSERT INTO t (id, m) VALUES (1, {'token': +\nLOGIN app 'Hunter2x'", "INSERT INTO t (id, m) VALUES (1, {'token': <redacted>\nLOGIN app <redacted>" },
+        { "ALTER ROLE r WITH PASSWORD =\nLOGIN app Hunter2x", "ALTER ROLE r WITH PASSWORD =\nLOGIN app <redacted>" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': +'token': Hunter2x})", "INSERT INTO t (id, m) VALUES (1, {'password': +'token': <redacted>})" },
+        { "INSERT INTO t (id, m) VALUES (1, {password: = token: Hunter2x})", "INSERT INTO t (id, m) VALUES (1, {password: = token: <redacted>})" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] != m['api_token'] = 'Hunter2x'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] != m['api_token'] = <redacted>" },
+        { "UPDATE t SET m['password'] = -m['api_token'] = 'Hunter2x' WHERE id = 1", "UPDATE t SET m['password'] = -m['api_token'] = <redacted> WHERE id = 1" },
+        // A password that begins with the word, or a LOGIN without a user and a password: values.
+        { "UPDATE t SET m['password'] =\nlogin-Hunter2x WHERE id = 1", "UPDATE t SET m['password'] =\n<redacted> WHERE id = 1" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password':\nLOGIN 'Hunter2x'})", "INSERT INTO t (id, m) VALUES (1, {'password':\n<redacted> <redacted>})" },
+        { "INSERT INTO t (id, m) VALUES (1, {'api_token':\nLOGIN 'Hunter2x', 'realm': 5})", "INSERT INTO t (id, m) VALUES (1, {'api_token':\n<redacted> <redacted>, 'realm': 5})" },
+        { "INSERT INTO t (id, m) VALUES (1, {'token': m['password']Hunter2x, 'realm': 5})", "INSERT INTO t (id, m) VALUES (1, {'token': <redacted>, 'realm': 5})" },
+        { "ALTER ROLE r WITH PASSWORD =\nLOGIN = true", "ALTER ROLE r WITH PASSWORD =\n<redacted> = true" },
+        // A bracket inside a value does not end the list.
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (Pa#s(w)d, 'pw2222') AND b = 'y'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (<redacted>, <redacted>) AND b = 'y'" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (-f(a), 'pw2222') AND b = 'y'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (-f(a), <redacted>) AND b = 'y'" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN ('pw1' AND b = 5", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (<redacted> AND <redacted> = <redacted>" },
         // LOGIN however it was typed, to the end of its line.
         { "LOGIN 1app 'pw1'", "LOGIN 1app <redacted>" },
         { "LOGIN -u app -p pw1", "LOGIN -u <redacted>" },
@@ -163,6 +202,8 @@ public class SecretRedactionTests
         { "SELECT * FROM users WHERE login LIKE 'bob%' AND id = 1", "SELECT * FROM users WHERE login LIKE 'bob%' AND id = 1" },
         { "SELECT * FROM users WHERE login CONTAINS 'x'", "SELECT * FROM users WHERE login CONTAINS 'x'" },
         { "INSERT INTO login JSON '{\"id\": 1}'", "INSERT INTO login JSON '{\"id\": 1}'" },
+        { "INSERT INTO shop.login JSON '{\"id\": 1}'", "INSERT INTO shop.login JSON '{\"id\": 1}'" },
+        { "SELECT * FROM t LOGIN json 'pw1'", "SELECT * FROM t LOGIN json <redacted>" },
         { "CREATE TRIGGER a ON shop.login USING 'org.Audit'", "CREATE TRIGGER a ON shop.login USING 'org.Audit'" },
         { "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'", "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'" },
         { "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1", "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1" },
@@ -209,8 +250,80 @@ public class SecretRedactionTests
     [InlineData("ALTER ROLE r WITH PASSWORD = -12345678", "mismatched input '-12345678' (... = [-12345678])", "mismatched input '***' (... = [***])")]
     [InlineData("CREATE ROLE r WITH OPTIONS = {'password': Hunter2-x9y8}", "(...{'password': Hunter2[-]x9y8})", "(...{'password': ***[-]***})")]
     [InlineData("SELECT * FROM t\nLOGIN app Hunter2-x9y8 SELECT", "mismatched input 'LOGIN' expecting SELECT (SELECT * FROM t [LOGIN] app Hunter2-x9y8...)", "mismatched input 'LOGIN' expecting SELECT (SELECT * FROM t [LOGIN] app ***-***...)")]
+    // To the server the password holds a comment: that part is as secret as the rest.
+    [InlineData("ALTER ROLE r WITH PASSWORD = Hunter2--Xy99z8\nAND LOGIN = true", "(...PASSWORD = [Hunter2]--Xy99z8\nAND...)", "(...PASSWORD = [***]***\nAND...)")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = Abc123/*def456*/", "(...PASSWORD = [Abc123]/*def456*/)", "(...PASSWORD = [***]***)")]
+    [InlineData("SELECT * FROM t\nLOGIN app Hunter2 --Xy99z8", "(SELECT * FROM t [LOGIN] app [Hunter2] --Xy99z8)", "(SELECT * FROM t [LOGIN] app [***] ***)")]
+    // An error that cuts the whole password short: its parts do not take the start away first.
+    [InlineData("ALTER ROLE r WITH PASSWORD = Hunter2-x9y8zz", "near '... = Hunter2-x9y'", "near '... = ***'")]
+    // A marker's name is no secret: the words it is a part of stay.
+    [InlineData("UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (:old, :older)", "cannot hold a threshold older than 5", "cannot hold a threshold older than 5")]
     public void An_error_that_quotes_a_part_of_an_unquoted_password_is_masked(string cql, string error, string masked) =>
         Assert.Equal(masked, new CassandraLanguageService().RedactSecrets(cql).Mask(error));
+
+    /// <summary>The value ends at a blank, inside a bracket it opened: that bracket's end is not the list's.</summary>
+    [Fact]
+    public void A_bracket_that_closes_behind_a_password_does_not_end_the_list() =>
+        Assert.Equal("UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (<redacted> d), <redacted>) AND b = 'y'",
+            new CassandraLanguageService().RedactSecrets("UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (Pa#s(w d), 'pw2222') AND b = 'y'").Text);
+
+    /// <summary>A statement from the history is masked again when it is run again.</summary>
+    [Theory, MemberData(nameof(Cassandra))]
+    public void A_masked_CQL_text_stays_as_it_is(string text, string masked)
+    {
+        // A password typed against the user's name reads as a part of it the second time, and the comment as the password: more is hidden, not less.
+        var again = text == "LOGIN app'pw1' -- the test user" ? "LOGIN app<redacted> <redacted>" : masked;
+        Assert.Equal(again, new CassandraLanguageService().RedactSecrets(masked).Text);
+    }
+
+    /// <summary>
+    /// Passwords that hold the start of a longer one, at their own start or inside, some with a quote: that start, cut short by
+    /// the quote, must not take a part of them away and leave the rest readable.
+    /// </summary>
+    [Theory]
+    [InlineData("near 'Summer20''26x'", "near '***'")]
+    [InlineData("near 'Summer20''26", "near '***")]
+    [InlineData("near 'Summer20\"", "near '***\"")]
+    [InlineData("near 'Summer2026-lo'", "near '***'")]
+    [InlineData("near 'Summer20''2 and more", "near '***''2 and more")]
+    [InlineData("near 'MySummer2026'", "near '***'")]
+    [InlineData("near 'abcSummer20'def' at 5", "near '***' at 5")]
+    [InlineData("near 'MySummer2026-long'", "near '***'")]
+    [InlineData("MySummer2026MySummer2026, Summer2026", "******, ***")]
+    [InlineData("no secret: Summer 2026", "no secret: Summer 2026")]
+    public void Secrets_that_hold_a_part_of_each_other_are_masked_whole(string error, string masked)
+    {
+        string[] secrets = ["Summer2026-long", "Summer20''26x", "MySummer2026", "abcSummer20'def"];
+        Assert.Equal(masked, new Redaction("", secrets).Mask(error));
+        Assert.Equal(masked, new Redaction("", secrets.Reverse().ToArray()).Mask(error)); // TiDB joins three lists: no order may matter
+    }
+
+    /// <summary>A password that repeats its own start stands at places that overlap, and another one can begin before them: nothing of it stays.</summary>
+    [Theory]
+    [InlineData("baaaaa", "***", "baa", "aaa")]
+    [InlineData("a'aaaa", "***", "a'a", "aaa")]
+    [InlineData("aaaaaaaaaa''aaaaaaaaaa", "a******", "aaaaaaaaa''a")] // the second one touches the first
+    [InlineData("code 11111, 111", "code ***, ***", "111")]
+    public void A_secret_that_overlaps_itself_is_masked_whole(string error, string masked, params string[] secrets) =>
+        Assert.Equal(masked, new Redaction("", secrets).Mask(error));
+
+    /// <summary>A message and a secret of one repeated character: one pass, not one per place.</summary>
+    [Fact]
+    public async Task A_repeated_character_is_masked_in_one_pass()
+    {
+        var redaction = new Redaction("", [new string('a', 10_000), new string('a', 20_000) + "b"]);
+        var masked = await Task.Run(() => redaction.Mask(new string('a', 1_000_000) + " end")).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        Assert.Equal("*** end", masked);
+    }
+
+    /// <summary>100,000 values without commas are one run to the redactor, and each of them is a secret: every string once, not once per string before it.</summary>
+    [Fact]
+    public async Task A_long_secret_list_without_commas_is_masked_in_one_pass()
+    {
+        var cql = "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (" + string.Concat(Enumerable.Range(0, 100_000).Select(i => $"'pw{i}'\n")) + ")";
+        var text = await Task.Run(() => new CassandraLanguageService().RedactSecrets(cql).Text).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(20)));
+        Assert.DoesNotContain("pw", text, StringComparison.Ordinal);
+    }
 
     /// <summary>The reading of '$' literals is shared: PostgreSQL's tags have the same body.</summary>
     [Theory]

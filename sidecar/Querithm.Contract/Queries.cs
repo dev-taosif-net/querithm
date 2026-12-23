@@ -44,7 +44,7 @@ public enum GuardReason { ProdFirstRun, Destructive, ProdWrite }
 
 public sealed record DestructiveFinding
 {
-    /// <summary>deleteWithoutWhere | updateWithoutWhere | drop | truncate | alter</summary>
+    /// <summary>deleteWithoutWhere | updateWithoutWhere | deleteRange | drop | truncate | alter | unparsed; of a tool, gridEdit | import | delete; and an engine's own (such as crdbNestedSource)</summary>
     public required string Rule { get; init; }
     public required string Statement { get; init; }
     public int Line { get; init; }

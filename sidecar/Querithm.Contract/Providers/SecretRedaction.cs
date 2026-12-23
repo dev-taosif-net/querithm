@@ -19,43 +19,64 @@ public readonly record struct RedactToken(RedactTokenKind Kind, int Offset, int 
 /// <summary>Query text with the secret literals masked, and the literals' text (to mask them in an error message too).</summary>
 public readonly record struct Redaction(string Text, IReadOnlyList<string> Secrets)
 {
-    /// <summary><paramref name="message"/> with every secret this redaction found replaced by <c>***</c>.</summary>
-    public string? Mask(string? message)
-    {
-        if (string.IsNullOrEmpty(message)) return message;
-        foreach (var s in Secrets) message = message.Replace(s, "***", StringComparison.Ordinal);
-        foreach (var s in Secrets) if (s.Length > TruncatedPrefix) message = MaskTruncated(message, s);
-        return message;
-    }
-
     /// <summary>The shortest cut-off start of a secret <see cref="Mask"/> still masks (PT6-9).</summary>
     public const int TruncatedPrefix = 8;
 
     /// <summary>
-    /// PT6-9: an engine error may quote a window of the statement that cuts the secret short (MySQL 1064's
-    /// <c>near '%.80s'</c>): a start of <paramref name="secret"/>, at least <see cref="TruncatedPrefix"/> characters long,
-    /// that runs to a quote or to the end of the message, is masked too.
+    /// <paramref name="message"/> with every secret this redaction found replaced by <c>***</c>. Also its start (PT6-9): an
+    /// engine error may quote a window of the statement that cuts the secret short (MySQL 1064's <c>near '%.80s'</c>), so as
+    /// much of its start as stands somewhere goes too, when that is at least <see cref="TruncatedPrefix"/> characters and runs
+    /// to a quote or to the end of the message.
     /// </summary>
-    static string MaskTruncated(string message, string secret)
+    public string? Mask(string? message)
     {
-        var head = secret[..TruncatedPrefix];
-        var at = message.IndexOf(head, StringComparison.Ordinal);
-        if (at < 0) return message;
-        var sb = new StringBuilder();
-        var from = 0;
-        while (at >= 0)
+        if (string.IsNullOrEmpty(message)) return message;
+        // Every place is looked for in the message as it came, and what they cover together is masked. Masked one after the
+        // other, one secret can take away the start or the middle of another, whose rest then stays readable.
+        // Every place counts, one inside another match of the same secret too (aaa stands three times in aaaaa).
+        int[]? ends = null; // for each place, the end of the longest match that starts there
+        foreach (var s in Secrets)
         {
-            var n = TruncatedPrefix;
-            while (n < secret.Length && at + n < message.Length && message[at + n] == secret[n]) n++;
-            var end = at + n;
-            if (end == message.Length || message[end] is '\'' or '"' or '`')
+            if (s.Length == 0) continue;
+            var head = s.Length > TruncatedPrefix ? s[..TruncatedPrefix] : s;
+            var at = message.IndexOf(head, StringComparison.Ordinal);
+            if (at < 0) continue;
+            // The Z algorithm: one pass, however often the secret repeats itself. message[left..right] is the secret's start as
+            // far as it is known; behind it, straight on to the next place that can count.
+            var own = OwnStarts(s);
+            for (int left = 0, right = 0; at >= 0; at = at + 1 < right ? at + 1 : message.IndexOf(head, at + 1, StringComparison.Ordinal))
             {
-                sb.Append(message, from, at - from).Append("***");
-                from = end;
+                var n = at < right ? Math.Min(right - at, own[at - left]) : 0;
+                while (n < s.Length && at + n < message.Length && s[n] == message[at + n]) n++;
+                if (at + n > right) (left, right) = (at, at + n);
+                if (n == s.Length || (n >= TruncatedPrefix && (at + n == message.Length || message[at + n] is '\'' or '"' or '`')))
+                    (ends ??= new int[message.Length])[at] = Math.Max(ends[at], at + n);
             }
-            at = message.IndexOf(head, Math.Max(end, at + 1), StringComparison.Ordinal);
         }
-        return sb.Append(message, from, message.Length - from).ToString();
+        if (ends == null) return message;
+        var sb = new StringBuilder(message.Length);
+        for (var i = 0; i < message.Length;)
+        {
+            var end = ends[i];
+            if (end == 0) { sb.Append(message[i++]); continue; }
+            while (++i < end) end = Math.Max(end, ends[i]);
+            sb.Append("***");
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>For each place of <paramref name="secret"/> but the first, how many characters of its own start stand there.</summary>
+    static int[] OwnStarts(string secret)
+    {
+        var own = new int[secret.Length];
+        for (int i = 1, left = 0, right = 0; i < secret.Length; i++)
+        {
+            var n = i < right ? Math.Min(right - i, own[i - left]) : 0;
+            while (i + n < secret.Length && secret[n] == secret[i + n]) n++;
+            own[i] = n;
+            if (i + n > right) (left, right) = (i, i + n);
+        }
+        return own;
     }
 }
 
@@ -205,6 +226,7 @@ public static class SecretRedaction
 
     static void AddRun(IReadOnlyList<RedactToken> tokens, int first, SortedSet<int> secret)
     {
+        if (secret.Contains(first)) return; // the run it is in was added to its end: a rule may name each string of a long one
         foreach (var k in Run(tokens, first)) secret.Add(k);
     }
 
