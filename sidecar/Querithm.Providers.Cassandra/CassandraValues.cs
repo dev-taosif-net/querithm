@@ -135,7 +135,8 @@ internal static class CassandraValues
     public static string Text(ReadOnlySpan<byte> v)
     {
         try { return StrictUtf8.GetString(v); }
-        catch (DecoderFallbackException ex) { throw new CassandraProtocolException("text that is not UTF-8", ex); }
+        // The server takes some sequences that are no UTF-8, C0 80 for one: a value to refuse, not a broken reply.
+        catch (DecoderFallbackException ex) { throw new CassandraValueException("it holds text that is not valid UTF-8", ex); }
     }
 
     static BigInteger Number(ReadOnlySpan<byte> v) => v.Length <= CassandraLimits.MaxNumberBytes
@@ -173,7 +174,7 @@ internal static class CassandraValues
             case CqlKind.Time:
             {
                 var time = new CqlTime(Bigint(t, v));
-                return time.Valid ? time : throw new CassandraProtocolException("a time outside one day");
+                return time.Valid ? time : throw new CassandraValueException("it holds a time outside one day");
             }
             case CqlKind.Duration:
             {
@@ -247,7 +248,7 @@ internal static class CassandraValues
                 for (var i = 0; i < t.Args.Length; i++)
                 {
                     if (i > 0) b.Append(", ");
-                    if (t.Kind == CqlKind.Udt) b.Append(Name(t.FieldNames[i])).Append(": ");
+                    if (t.Kind == CqlKind.Udt) b.Append(t.FieldLabels[i]).Append(": ");
                     // A tuple may hold fewer parts than its type, and fields added by a later ALTER TYPE are not in an old value: null.
                     if (r.Left == 0) Bounded(b).Append("null");
                     else Element(b, t.Args[i], ref r, depth);
@@ -391,6 +392,9 @@ internal static class CassandraValues
 
         void Need(char c) { if (!Try(c)) throw new CqlFormatException($"{c} is missing at character {_at + 1}"); }
 
+        /// <summary>The comma before another element, where <paramref name="close"/> could stand as well.</summary>
+        void Next(char close) { if (!Try(',')) throw new CqlFormatException($", or {close} is missing at character {_at + 1}"); }
+
         /// <summary>A text between <paramref name="quote"/>s, where two of them stand for one.</summary>
         string Quoted(char quote)
         {
@@ -430,9 +434,9 @@ internal static class CassandraValues
             var word = Bare(topLevel);
             if (t.Kind != CqlKind.Blob && word.StartsWith("blobAs", StringComparison.OrdinalIgnoreCase))
             {
-                // The one function a literal may hold: an empty value that is not null.
-                if (!topLevel) Need(')'); // Bare stopped at it
-                return word.EndsWith("(0x", StringComparison.Ordinal) || topLevel && word.EndsWith("(0x)", StringComparison.Ordinal) ? [] : throw Unexpected();
+                // The one function a literal may hold: this type's own, for an empty value that is not null.
+                if (!topLevel) { Need(')'); word += ")"; } // Bare stopped at it
+                return BlobAs.TryGetValue(t.Kind, out var own) && word.Equals($"blobAs{own}(0x)", StringComparison.OrdinalIgnoreCase) ? [] : throw Unexpected();
             }
             return One(t, word, quoted: false);
         }
@@ -449,7 +453,7 @@ internal static class CassandraValues
                     var items = new List<byte[]?>();
                     while (!Try(close))
                     {
-                        if (items.Count > 0) Need(',');
+                        if (items.Count > 0) Next(close);
                         items.Add(Value(t.Args[0]));
                         if (t.Kind != CqlKind.Map) continue;
                         Need(':');
@@ -470,7 +474,7 @@ internal static class CassandraValues
                     var fields = new byte[]?[t.Args.Length];
                     for (var first = true; !Try('}'); first = false)
                     {
-                        if (!first) Need(',');
+                        if (!first) Next('}');
                         Blank();
                         var name = _at < s.Length && s[_at] == '"' ? Quoted('"') : Bare(false).ToLowerInvariant();
                         Need(':');
@@ -559,12 +563,22 @@ internal static class CassandraValues
             w.Raw(unscaled.ToByteArray(isUnsigned: false, isBigEndian: true));
         }
 
-        /// <summary>An address in full: .NET would also read "1" as 0.0.0.1, and a scope the server does not store.</summary>
+        /// <summary>
+        /// An address in full. .NET would also read "1" as 0.0.0.1, "010.0.0.1" as 8.0.0.1 (octal), 0x0a as 10, and a scope the
+        /// server does not store.
+        /// </summary>
         static byte[] Address(string x)
         {
-            var dots = 0;
-            foreach (var ch in x) dots += ch == '.' ? 1 : 0;
-            return (x.Contains(':') ? !x.Contains('%') && !x.Contains('[') : dots == 3) ? IPAddress.Parse(x).GetAddressBytes() : throw new FormatException();
+            if (x.AsSpan().ContainsAny('%', '[', ']')) throw new FormatException();
+            var colon = x.LastIndexOf(':');
+            if (colon < 0 || x.Contains('.'))
+            {
+                var parts = x[(colon + 1)..].Split('.');
+                if (parts.Length != 4) throw new FormatException();
+                foreach (var part in parts)
+                    if (part.Length > 1 && part[0] == '0' || !byte.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out _)) throw new FormatException();
+            }
+            return IPAddress.Parse(x).GetAddressBytes();
         }
 
         static readonly string[] Moments =

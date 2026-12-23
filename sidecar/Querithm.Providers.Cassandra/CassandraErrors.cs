@@ -157,7 +157,7 @@ internal static class CassandraErrors
     /// connection broke after the statement had left. Never after a Cancel or a timeout: <see cref="Stopped"/>'s text has said so.
     /// </summary>
     public static bool OutcomeUnknown(Exception ex) =>
-        Find<CassandraServerException>(ex) is { Code: CqlError.WriteTimeout or CqlError.WriteFailure or CqlError.CasWriteUnknown }
+        Find<CassandraServerException>(ex) is { Code: CqlError.WriteTimeout or CqlError.WriteFailure or CqlError.CasWriteUnknown or CqlError.Truncate }
         || Find<CassandraConnectionLostException>(ex) is { MayHaveRun: true }
         || Find<CassandraProtocolException>(ex) is { MayHaveRun: true };
 
@@ -192,8 +192,9 @@ internal static class CassandraErrors
     {
         if (Find<CassandraTlsException>(ex) is { } tls)
             return [new(Severity.Error, $"Connected to Cassandra, but its TLS certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(tls.Reason)}). {CertificateAdvice}")];
-        if (Find<CassandraServerException>(ex) is { } server && Find<CassandraSignInException>(ex) == null) return [Translate(server)];
-        return [new(Severity.Error, (Find<CassandraException>(ex) ?? ex).Message)];
+        // The outermost of this client's errors speaks: where it wraps the server's, its text was written for the user.
+        var own = Find<CassandraException>(ex);
+        return own is CassandraServerException server ? [Translate(server)] : [new(Severity.Error, (own ?? ex).Message)];
     }
 
     static ProviderMessage Translate(CassandraServerException e)

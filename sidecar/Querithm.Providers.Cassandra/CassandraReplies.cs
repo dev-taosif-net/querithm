@@ -164,7 +164,8 @@ internal sealed class CqlResult : IDisposable
         return [.. columns];
     }
 
-    static bool Same(CqlColumn[] a, CqlColumn[] b)
+    /// <summary>The same names with the same types, field by field: a type recreated under its old name is another one.</summary>
+    internal static bool Same(CqlColumn[] a, CqlColumn[] b)
     {
         if (a.Length != b.Length) return false;
         for (var i = 0; i < a.Length; i++)

@@ -13,12 +13,14 @@ namespace Querithm.Providers.Cassandra;
 /// Asks for a statement's pages (§5.3 of the plan). The size is not fixed: 10 rows first, then as many as fit about 4 MiB by
 /// the last page's rows, at most ten times more than before and never more than 5,000. A fixed page of 1,000 rows of 1 MB took a
 /// server with 1 GB of heap out of memory (spike S0 row 6), and the size of the first rows cannot be known beforehand.
+/// An aggregate is the exception: the server reads its input in steps of the size asked for, all within one read timeout, so
+/// COUNT(*) over a million rows takes 1.5 s in steps of 5,000 and times out in steps of 10 (5.0.9). It starts at the largest page.
 /// </summary>
 internal sealed class CassandraPages(CassandraCommand command, CqlStatement statement)
 {
     public const int FirstPage = 10, LargestPage = 5_000, PageBytes = 4 * 1024 * 1024;
 
-    int _next = FirstPage;
+    int _next = command.Aggregates ? LargestPage : FirstPage;
     long _rows;
     byte[]? _state;
     CqlColumn[]? _columns;
@@ -40,7 +42,8 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
     /// <summary>The first page or the next one. The caller disposes it before it asks for another.</summary>
     public async Task<CqlResult> NextAsync(CancellationToken ct)
     {
-        var ask = (int)Math.Min(_next, Room);
+        // The row limit must not shrink an aggregate's steps either; the few rows too many are not read.
+        var ask = command.Aggregates ? _next : (int)Math.Min(_next, Room);
         CqlResult page;
         try { page = await SendAsync(ask, ct).ConfigureAwait(false); }
         catch (CassandraServerException ex) when (ex.Code == CqlError.Unprepared && statement.PreparedId != null)
@@ -48,7 +51,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
             // The server forgot the statement (its cache is full, the schema changed), so it ran nothing: preparing it again and
             // sending it once more is no retry of a write.
             var (id, markers) = await command.PrepareAsync(statement.Text, ct).ConfigureAwait(false);
-            if (markers.Length != statement.Markers.Length || !markers.Zip(statement.Markers).All(m => m.First.Type.ToString() == m.Second.Type.ToString()))
+            if (!CqlResult.Same(markers, statement.Markers))
                 throw new CassandraValueException("The table's columns changed while the statement ran. Run it again.", ex);
             statement.PreparedId = id;
             page = await SendAsync(ask, ct).ConfigureAwait(false);
@@ -80,7 +83,8 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         {
             throw new CassandraConnectionLostException("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", false, ex);
         }
-        catch (CassandraProtocolException ex) when (_started) { ex.MayHaveRun = false; throw; } // a later page belongs to a read
+        // A reply came, so the statement ran, whatever the reply says. A later page belongs to a read.
+        catch (CassandraProtocolException ex) { ex.MayHaveRun = !_started; throw; }
     }
 }
 
@@ -115,9 +119,13 @@ internal sealed class CassandraDataReader : DbDataReader
     readonly CqlColumn[] _columns;
     /// <summary>The cells of the current row in the page's buffer: where each starts and its length, -1 for null.</summary>
     readonly int[] _at, _length;
+    /// <summary>A lightweight transaction's answer: the one result that belongs to a write.</summary>
+    readonly bool _conditional;
     CqlResult? _page;
+    Exception? _failed;
     int _row = -1;
     int _next;
+    long _read;
     bool _closed;
 
     public CassandraDataReader(CassandraCommand command, CassandraPages pages, CqlResult first)
@@ -131,13 +139,16 @@ internal sealed class CassandraDataReader : DbDataReader
         if (_columns.Length == 0) { first.Dispose(); return; }
         _page = first;
         _next = first.RowsAt;
-        TellIfNotApplied(first);
+        _conditional = _columns[0] is { Name: "[applied]", Type.Kind: CqlKind.Boolean };
+        if (!_conditional) return;
+        try { TellIfNotApplied(first); }
+        catch (CassandraProtocolException ex) { Release(); throw Unreadable(ex); }
     }
 
     /// <summary>A lightweight transaction answers with a row whose first column is <c>[applied]</c>: false is not an error, but nothing was written.</summary>
     void TellIfNotApplied(CqlResult first)
     {
-        if (_columns[0] is not { Name: "[applied]", Type.Kind: CqlKind.Boolean } || first.RowCount == 0) return;
+        if (first.RowCount == 0) return;
         var r = new CqlReader(first.Buffer.AsSpan(first.RowsAt, first.Bytes - first.RowsAt));
         // The row holds the current values only when there is one: a missing row answers with [applied] alone.
         if (r.Bytes(out var applied) && applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
@@ -155,9 +166,11 @@ internal sealed class CassandraDataReader : DbDataReader
     public override Task<bool> ReadAsync(CancellationToken ct)
     {
         if (_closed) throw new InvalidOperationException("The reader is closed.");
+        if (_failed != null) return Task.FromException<bool>(_failed); // a result cut short never reads as one that ended
         if (_page == null) return No;
         // Cancelled between two rows: nothing is on its way, so the read just ends.
         if (ct.IsCancellationRequested || _command.StopRequested) return Task.FromException<bool>(new CassandraStoppedException("The statement was cancelled.", false, null, ct));
+        if (_command.MaxRows > 0 && _read > _command.MaxRows) { Release(); return No; } // an aggregate's page may hold more
         if (_row + 1 < _page.RowCount)
         {
             NextRow(_page);
@@ -167,6 +180,12 @@ internal sealed class CassandraDataReader : DbDataReader
     }
 
     async Task<bool> NextPageAsync(CancellationToken ct)
+    {
+        try { return await MoreRowsAsync(ct).ConfigureAwait(false); }
+        catch (Exception ex) { _failed = ex; throw; }
+    }
+
+    async Task<bool> MoreRowsAsync(CancellationToken ct)
     {
         while (true)
         {
@@ -201,12 +220,14 @@ internal sealed class CassandraDataReader : DbDataReader
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
         _next += r.Position;
         _row++;
+        _read++;
     }
 
     /// <summary>The page is not what it said it is: nothing more is read from this server on this connection.</summary>
     CassandraProtocolException Unreadable(CassandraProtocolException ex)
     {
         _command.Owner.Break();
+        ex.MayHaveRun |= _conditional;
         return ex;
     }
 
@@ -362,7 +383,10 @@ internal sealed class CassandraDataReader : DbDataReader
         var c = _columns[ordinal];
         try { return CassandraValues.Show(c.Type, Cell(ordinal)); }
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
-        catch (CassandraValueException ex) { throw new CassandraValueException($"The column {Shown(c)} cannot be shown: {ex.Message}.", ex); }
+        catch (CassandraValueException ex)
+        {
+            throw new CassandraValueException($"The column {Shown(c)} cannot be shown: {ex.Message}.{(c.Type.IsNested || c.Type.Kind == CqlKind.Custom ? "" : $" Select it as {c.Type}AsBlob({Shown(c)}) to see it.")}", ex);
+        }
     }
 
     /// <summary>For <c>IDbProvider.ReadAsString</c>.</summary>

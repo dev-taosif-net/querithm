@@ -33,7 +33,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     readonly Lock _gate = new();
     readonly byte[] _header = new byte[CqlFrameIO.HeaderBytes];
-    readonly ConcurrentDictionary<Action<ProviderMessage>, byte> _listeners = new();
+    readonly ConcurrentDictionary<Subscription, Action<ProviderMessage>> _listeners = new();
     Socket? _socket;
     Stream? _stream;
     Flight? _flight;
@@ -71,18 +71,19 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <summary>A run's message listener (<c>IDbProvider.SubscribeMessages</c>): disposing it stops the messages.</summary>
     public IDisposable Listen(Action<ProviderMessage> onMessage)
     {
-        _listeners[onMessage] = 0;
-        return new Unlisten(this, onMessage);
+        var subscription = new Subscription(this);
+        _listeners[subscription] = onMessage;
+        return subscription;
     }
 
-    sealed class Unlisten(CassandraConnection owner, Action<ProviderMessage> onMessage) : IDisposable
+    sealed class Subscription(CassandraConnection owner) : IDisposable
     {
-        public void Dispose() => owner._listeners.TryRemove(onMessage, out _);
+        public void Dispose() => owner._listeners.TryRemove(this, out _);
     }
 
     internal void Warn(string text)
     {
-        foreach (var listener in _listeners.Keys)
+        foreach (var listener in _listeners.Values)
             try { listener(new ProviderMessage(Severity.Warning, text)); } catch { /* a listener's own failure is not the statement's */ }
     }
 
@@ -141,9 +142,10 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         }
         catch (SocketException) { /* a system without these options: Cancel and the query timeout still end a read */ }
         try { await socket.ConnectAsync(host.Trim('[', ']'), port, ct).ConfigureAwait(false); }
-        catch (SocketException ex)
+        catch (Exception ex) when (ex is SocketException or ArgumentException)
         {
-            throw new CassandraConnectException($"{settings.Endpoint} could not be reached ({ex.SocketErrorCode}). Check the host and the port, and that the server is running.", ex);
+            var why = ex is SocketException s ? s.SocketErrorCode.ToString() : "not a host name";
+            throw new CassandraConnectException($"{settings.Endpoint} could not be reached ({why}). Check the host and the port, and that the server is running.", ex);
         }
         Stream stream = new NetworkStream(socket, ownsSocket: true);
         if (settings.Endpoint.Tls) stream = await CassandraTls.HandshakeAsync(stream, settings.Endpoint, ct).ConfigureAwait(false);
@@ -259,7 +261,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             foreach (var column in result.Columns)
             {
                 var some = r.Bytes(out var cell);
-                if (column.Type.Kind is CqlKind.Text or CqlKind.Ascii) local[column.Name] = some ? CassandraErrors.Shorten(CassandraValues.Text(cell)) : null;
+                if (!some || column.Type.Kind is not (CqlKind.Text or CqlKind.Ascii)) continue;
+                try { local[column.Name] = CassandraErrors.Shorten(CassandraValues.Text(cell)); }
+                catch (CassandraValueException) { /* not text: as if the server had not said it */ }
             }
         }
         Local = local;
@@ -288,18 +292,19 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         if (clock is { Left: { } left } && left <= TimeSpan.Zero) throw new CassandraTimeoutException(clock.TimeoutS, false, null);
         var frame = request.Frame();
         var flight = new Flight(command);
+        using var limit = clock?.Start(ct);
         Stream stream;
         lock (_gate)
         {
+            // Asked first: a Cancel may have closed the connection just as the reply before this request came.
+            if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             if (_state is not (ConnectionState.Open or ConnectionState.Connecting) || _stream == null)
                 throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false);
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
-            if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             stream = _stream;
             _flight = flight;
         }
         var id = _streamId;
-        using var limit = clock?.Start(ct);
         var token = limit?.Token ?? ct;
         try
         {
@@ -415,7 +420,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// and warns when they do not. It reads <c>system.peers</c> and dials nobody. The change itself is done, so nothing
     /// here fails the statement; a Cancel ends the wait.
     /// </summary>
-    internal async Task WaitForSchemaAsync(CancellationToken ct)
+    internal async Task WaitForSchemaAsync(CassandraCommand command, CancellationToken ct)
     {
         // The time is looked at between two reads, so running out of it leaves the connection usable; a read that does not come
         // back at all ends a little later and closes it.
@@ -427,6 +432,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             while (!await SchemaAgreesAsync(limit.Token).ConfigureAwait(false))
             {
                 if (waited.Elapsed + AgreementPause > AgreementLimit) { Warn(CassandraErrors.NotAgreed); return; }
+                if (command.StopRequested) { Warn(CassandraErrors.AgreementUnknown); return; }
                 await Task.Delay(AgreementPause, limit.Token).ConfigureAwait(false);
             }
         }
@@ -460,12 +466,15 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// </summary>
     internal void Cancel(CassandraCommand command)
     {
+        (Socket?, Stream?) taken;
         lock (_gate)
         {
             if (_flight == null || _flight.Command != command) return;
             Volatile.Write(ref _flight.Stopped, true);
+            // Taken under the same lock: the reply may come now and another command start, whose socket this must not close.
+            taken = Leave();
         }
-        Break();
+        Drop(taken, abort: true);
     }
 
     /// <summary>Closes the socket at once, without a goodbye: a read waiting on it ends with an error.</summary>
@@ -473,14 +482,26 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     void End(bool abort)
     {
-        Socket? socket;
-        Stream? stream;
+        (Socket?, Stream?) taken;
         lock (_gate)
         {
-            _state = ConnectionState.Closed;
             abort |= _flight != null;
-            (socket, stream, _socket, _stream) = (_socket, _stream, null, null);
+            taken = Leave();
         }
+        Drop(taken, abort);
+    }
+
+    /// <summary>Under the lock: the connection is closed from here on, and its socket is the caller's to close outside of it.</summary>
+    (Socket?, Stream?) Leave()
+    {
+        var taken = (_socket, _stream);
+        (_state, _socket, _stream) = (ConnectionState.Closed, null, null);
+        return taken;
+    }
+
+    static void Drop((Socket?, Stream?) taken, bool abort)
+    {
+        var (socket, stream) = taken;
         try
         {
             if (abort) socket?.Close(0);

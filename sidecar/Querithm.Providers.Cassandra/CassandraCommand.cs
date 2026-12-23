@@ -49,6 +49,12 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     /// <summary>Whether the statement writes, told by the caller, who can read CQL; null when nobody has looked. Only the text after a Cancel depends on it.</summary>
     public bool? Writes { get; set; }
 
+    /// <summary>
+    /// The select list calls an aggregate, told by the caller, who can read CQL: its pages start large (see
+    /// <see cref="CassandraPages"/>). False when nobody has looked: then COUNT(*) over a large table may time out on the server.
+    /// </summary>
+    public bool Aggregates { get; set; }
+
     public CqlConsistency Consistency { get; set; } = CqlConsistency.LocalOne;
     /// <summary>For the condition of a lightweight transaction: SERIAL (the server's default) or LOCAL_SERIAL.</summary>
     public CqlConsistency? SerialConsistency { get; set; }
@@ -87,7 +93,7 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
         var statement = await PrepareIfNeededAsync(ct).ConfigureAwait(false);
         var pages = new CassandraPages(this, statement);
         var first = await pages.NextAsync(ct).ConfigureAwait(false);
-        if (first.Kind == CqlResultKind.SchemaChange) await connection.WaitForSchemaAsync(ct).ConfigureAwait(false);
+        if (first.Kind == CqlResultKind.SchemaChange) await connection.WaitForSchemaAsync(this, ct).ConfigureAwait(false);
         return new CassandraDataReader(this, pages, first);
     }
 

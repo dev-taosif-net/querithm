@@ -23,6 +23,7 @@ internal sealed class CqlType
         Kind = kind;
         Args = args ?? [];
         FieldNames = fieldNames ?? [];
+        FieldLabels = kind == CqlKind.Udt ? [.. FieldNames.Select(CassandraValues.Name)] : [];
         Name = name;
         ClassName = className;
         Dimensions = dimensions;
@@ -33,6 +34,8 @@ internal sealed class CqlType
     /// <summary>List, set and vector: one; map: key and value; tuple and UDT: one per field.</summary>
     public CqlType[] Args { get; }
     public string[] FieldNames { get; }
+    /// <summary>A UDT's field names as CQL writes them, quoted where needed: made once, not for every value.</summary>
+    public string[] FieldLabels { get; }
     /// <summary>A UDT's name.</summary>
     public string? Name { get; }
     public int Dimensions { get; }
@@ -179,6 +182,7 @@ internal sealed class CqlType
 
         CqlType Next(int depth)
         {
+            if (depth > CassandraLimits.MaxTypeDepth) throw new FormatException(); // stays a custom type, shown as hex
             Count(depth, ref _nodes);
             Blank();
             var from = _at;
