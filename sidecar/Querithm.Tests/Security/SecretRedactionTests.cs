@@ -3,6 +3,7 @@ using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core.Monitoring;
 using Querithm.Core.Store;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.PgSql;
@@ -106,6 +107,56 @@ public class SecretRedactionTests
     [Theory]
     [MemberData(nameof(Sqlite))]
     public void Sqlite_secrets_are_masked_on_its_tokens(string sql, string expected) => Assert.Equal(expected, Redact(new SqliteLanguageService(), sql));
+
+    public static TheoryData<string, string> Cassandra => new()
+    {
+        { "CREATE ROLE app WITH PASSWORD = 'Hunter2!' AND LOGIN = true", "CREATE ROLE app WITH PASSWORD = <redacted> AND LOGIN = true" },
+        { "ALTER ROLE app WITH LOGIN = true AND PASSWORD = $$Hunter2!$$", "ALTER ROLE app WITH LOGIN = true AND PASSWORD = <redacted>" },
+        { "CREATE ROLE app WITH HASHED PASSWORD = '$2a$10$abc'", "CREATE ROLE app WITH HASHED PASSWORD = <redacted>" },
+        { "CREATE ROLE app WITH password='it''s'", "CREATE ROLE app WITH password= <redacted>" },
+        { "CREATE USER u WITH PASSWORD 'pw1' SUPERUSER", "CREATE USER u WITH PASSWORD <redacted> SUPERUSER" },
+        { "ALTER USER u WITH HASHED PASSWORD '$2a$10$abc'", "ALTER USER u WITH HASHED PASSWORD <redacted>" },
+        { "CREATE ROLE r WITH OPTIONS = {'password': 'pw1', 'realm': 'x'}", "CREATE ROLE r WITH OPTIONS = {'password': <redacted>, 'realm': 'x'}" },
+        { "CREATE ROLE r WITH OPTIONS = {'bind_password':'pw1', 'access_token' : $$t1$$}", "CREATE ROLE r WITH OPTIONS = {'bind_password': <redacted>, 'access_token' : <redacted>}" },
+        { "CREATE ROLE r WITH OPTIONS = {'a': 'b'} AND PASSWORD = 'pw1'", "CREATE ROLE r WITH OPTIONS = {'a': 'b'} AND PASSWORD = <redacted>" },
+        { "CREATE ROLE r WITH PASSWORD = 'pw1' // PASSWORD\nAND LOGIN = true", "CREATE ROLE r WITH PASSWORD = <redacted> // PASSWORD\nAND LOGIN = true" },
+        { "CREATE ROLE r WITH PASSWORD /* the new one */ = -- here\n 'pw1'", "CREATE ROLE r WITH PASSWORD /* the new one */ = -- here\n <redacted>" },
+        { "/* /* */ ALTER ROLE r WITH PASSWORD = 'pw1'", "/* /* */ ALTER ROLE r WITH PASSWORD = <redacted>" },
+        { "LOGIN app 'pw1'", "LOGIN app <redacted>" },
+        { "login \"App\" 'pw1';\nSELECT 1", "login \"App\" <redacted>;\nSELECT 1" },
+        { "LOGIN app p@ss w0rd\nSELECT 1", "LOGIN app <redacted>\nSELECT 1" },
+        { "SELECT 1\nLOGIN app 'pw1'", "SELECT 1\nLOGIN app <redacted>" },
+        { "CREATE ROLE r WITH PASSWORD = 'open", "CREATE ROLE r WITH PASSWORD = <redacted>" },
+        // What only looks like one stays as typed.
+        { "LOGIN app\nSELECT 'x'", "LOGIN app\nSELECT 'x'" },
+        { "CREATE ROLE r WITH LOGIN = true AND SUPERUSER = false", "CREATE ROLE r WITH LOGIN = true AND SUPERUSER = false" },
+        { "CREATE CUSTOM INDEX i ON t (v) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false', 'similarity_function': 'cosine'}", "CREATE CUSTOM INDEX i ON t (v) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false', 'similarity_function': 'cosine'}" },
+        { "SELECT password FROM t WHERE id = 'x' -- PASSWORD = 'in a comment'", "SELECT password FROM t WHERE id = 'x' -- PASSWORD = 'in a comment'" },
+        { "SELECT key FROM t WHERE key = 'x'", "SELECT key FROM t WHERE key = 'x'" },
+        { "SELECT 'PASSWORD' FROM t", "SELECT 'PASSWORD' FROM t" },
+    };
+
+    [Theory]
+    [MemberData(nameof(Cassandra))]
+    public void Cassandra_secrets_are_masked_on_its_tokens(string cql, string expected) => Assert.Equal(expected, Redact(new CassandraLanguageService(), cql));
+
+    [Theory]
+    [InlineData("ALTER ROLE r WITH PASSWORD = $$Hunter2!$$", "near 'Hunter2!'", "near '***'")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = $$Hunter2!$$", "at input '$$Hunter2!$$'", "at input '$$***$$'")]
+    [InlineData("ALTER ROLE r WITH PASSWORD = 'Hunter2!'", "near 'Hunter2!'", "near '***'")]
+    public void An_error_that_quotes_a_secret_is_masked_too(string cql, string error, string masked)
+    {
+        var text = new CassandraLanguageService().RedactSecrets(cql).Mask(error);
+        Assert.DoesNotContain("Hunter2!", text, StringComparison.Ordinal);
+        Assert.Equal(masked.Replace("$$***$$", "***"), text.Replace("$$***$$", "***"));
+    }
+
+    /// <summary>The reading of '$' literals is shared: PostgreSQL's tags have the same body.</summary>
+    [Theory]
+    [InlineData("CREATE ROLE r PASSWORD $$Hunter2!$$")]
+    [InlineData("CREATE ROLE r PASSWORD $tag$Hunter2!$tag$")]
+    public void A_dollar_quoted_password_is_masked_in_postgresqls_errors(string sql) =>
+        Assert.DoesNotContain("Hunter2!", new PgLanguageService().RedactSecrets(sql).Mask("syntax error at or near \"Hunter2!\""), StringComparison.Ordinal);
 
     [Fact]
     public void The_secret_is_also_masked_in_an_error_that_quotes_it()
