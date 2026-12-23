@@ -974,9 +974,9 @@ public sealed class SessionManager : IAsyncDisposable
 
     internal const string TransactionGone = "The connection was lost; any open transaction was rolled back by the server.";
 
-    /// <summary>The same after a procedure or block whose text does not show whether it commits.</summary>
+    /// <summary>The same where the run's text does not settle whether one was open or was committed: true in either case.</summary>
     internal const string TransactionGoneUnlessCommitted =
-        "The connection was lost. The server rolled back the open transaction, unless the statement that was running had committed it: check the data before running the work again.";
+        "The connection was lost. The server rolled back any open transaction, unless a statement of this run had committed it: check the data before running the work again.";
 
     /// <summary>A COMMIT without an answer, whether a button or a typed statement sent it.</summary>
     internal static string CommitOutcomeUnknownText(string what) =>
@@ -1210,13 +1210,16 @@ public sealed class SessionManager : IAsyncDisposable
     }
 
     /// <summary>Re-reads @@TRANCOUNT / tx status; pins on open, unpins and returns to the pool on none (§7 Transactions).</summary>
-    public async Task RefreshTxStateAsync(Session s, PhysicalConnection conn, CancellationToken ct)
+    /// <returns>False when the server did not say: what the session's state is then is no answer of its own (None: the connection is gone).</returns>
+    public async Task<bool> RefreshTxStateAsync(Session s, PhysicalConnection conn, CancellationToken ct)
     {
         TxState state;
+        var said = true;
         try { state = await s.Provider.Transactions.StateAsync(conn.Db, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _log.LogWarning("Could not read transaction state: {Message}", ex.Message);
+            said = false;
             state = conn.IsOpen ? TxState.Unknown : TxState.None;
         }
         if (s.Closed && state != TxState.None)
@@ -1229,7 +1232,7 @@ public sealed class SessionManager : IAsyncDisposable
             s.TxStartedAt = null;
             await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
             if (s.RefreshDeferred) TransactionEnded?.Invoke(s); // the rollback ended what its DDL deferred
-            return;
+            return said;
         }
         if (state == TxState.Open)
         {
@@ -1261,6 +1264,7 @@ public sealed class SessionManager : IAsyncDisposable
             s.TxState = TxState.Unknown;
             if (s.Pinned != conn) Pin(s, conn);
         }
+        return said;
     }
 
     /// <summary>

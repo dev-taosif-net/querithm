@@ -5,7 +5,8 @@ namespace Querithm.Intelligence.MySql;
 /// <summary>
 /// What a MySQL, MariaDB or TiDB batch does to data (<see cref="IDialectService.ReadEffect"/>), on tokens. DDL and account
 /// statements commit the open transaction before they run, and so do BEGIN and table maintenance
-/// (OutcomeUnknownIntegrationTests asks each server).
+/// (OutcomeUnknownIntegrationTests asks each server). Code the text does not show, a compound statement and a changed
+/// autocommit leave the reading uncertain: a procedure may begin or end the transaction, and turn autocommit off.
 /// </summary>
 static class MySqlBatchEffect
 {
@@ -44,7 +45,7 @@ static class MySqlBatchEffect
         if (!begins && MySqlLanguageService.RunsNowAsBlock(code))
         {
             effect.Call();
-            if (code.Exists(t => t.Is("COMMIT"))) effect.ImpliedCommit();
+            if (code.Exists(t => t.Is("COMMIT"))) effect.Commit();
             return;
         }
         var chain = code.FindIndex(t => t.Is("CHAIN")) is > 0 and var last && !code[last - 1].Is("NO"); // … AND CHAIN [NO RELEASE]
@@ -53,17 +54,24 @@ static class MySqlBatchEffect
             effect.ImpliedCommit();
             effect.Begin();
         }
-        else if (Is(code, 0, "LOCK") || (Is(code, 0, "UNLOCK") && (tidb || effect.AutocommitOff))) effect.ImpliedCommit(); // [UN]LOCK TABLES: MySQL commits only what ran under the locks, and BEGIN releases them
+        else if ((Is(code, 0, "LOCK") || (tidb && Is(code, 0, "UNLOCK"))) && (Is(code, 1, "TABLES") || Is(code, 1, "TABLE"))) effect.ImpliedCommit();
+        else if (Is(code, 0, "LOCK")) effect.MayEnd(); // INSTANCE, and what else a version may have
+        // MySQL commits what ran under the locks, and only with autocommit off; a BEGIN of this run has released them.
+        else if (Is(code, 0, "UNLOCK") && effect.BeganInTransaction) effect.MayEnd();
         else if (CommittingReads.Contains(code[0].Text) || (!tidb && Is(code, 0, "ANALYZE") && Collects(code)) || (Is(code, 0, "LOAD") && Is(code, 1, "INDEX")))
         {
+            if (Is(code, 0, "LOAD") || Is(code, 0, "CACHE")) effect.MayEnd(); // these commit on MySQL, not on MariaDB (measured)
             effect.ImpliedCommit();
             effect.Statement(WriteEffect.None);
         }
         else if (SetsAutocommit(code, out var on))
         {
-            if (on == true) effect.AutocommitAgain();
-            else effect.Autocommit(on);
+            // On, where nothing of the run or before it can have turned it off, changes nothing (measured).
+            if (on == true && effect.Certain && !effect.BeganInTransaction) return;
+            effect.NotCertain(mayBegin: true);
+            if (on == true) effect.ImpliedCommit();
         }
+        else if (Is(code, 0, "SET") && code.Exists(t => Bare(t) == "COMPLETION_TYPE")) effect.NotCertain(mayBegin: true); // 1: every COMMIT begins the next transaction
         else if (Is(code, 0, "COMMIT")) effect.Commit(chain);
         else if (Is(code, 0, "ROLLBACK"))
         {
@@ -72,9 +80,14 @@ static class MySqlBatchEffect
         else if (Committing.Contains(code[0].Text) && code[0].Kind == MySqlTokenKind.Word)
         {
             // A temporary table goes with the connection, and making or dropping one commits nothing.
-            if (!(Is(code, 1, "TEMPORARY") || (Is(code, 1, "OR") && Is(code, 3, "TEMPORARY")))) effect.CommittingWrite();
+            if (Is(code, 1, "TEMPORARY") || (Is(code, 1, "OR") && Is(code, 3, "TEMPORARY"))) effect.Statement(WriteEffect.None);
+            else effect.CommittingWrite();
         }
-        else if (Is(code, 0, "SET") && Is(code, 1, "PASSWORD")) effect.CommittingWrite();
+        else if (Is(code, 0, "SET") && (Is(code, 1, "PASSWORD") || (Is(code, 1, "DEFAULT") && Is(code, 2, "ROLE"))))
+        {
+            if (tidb) effect.MayEnd(); // TiDB writes it beside the open transaction (measured for the role)
+            effect.CommittingWrite();
+        }
         else if (Of(code) is var kind && kind == WriteEffect.Possible) effect.Call();
         else effect.Statement(kind);
     }

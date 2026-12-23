@@ -287,11 +287,12 @@ public class CqlClassifierTests
         var effect = new BatchEffect(inTransaction: false);
         Service.ReadEffect(cql, effect);
         Assert.Equal(expected, effect.Lasting);
-        Assert.False(effect.EndsInTransaction || effect.HadWorkInTransaction || effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork || effect.Unsure);
+        Assert.True(effect.Certain);
+        Assert.False(effect.HeldWork || effect.HoldsEarlierWork || effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork);
         // In a transaction (which no Cassandra session has) a COMMIT or ROLLBACK reported by mistake would show.
         var held = new BatchEffect(inTransaction: true);
         Service.ReadEffect(cql, held);
-        Assert.True(held is { EndsInTransaction: true, Unsure: false, CommitsEarlierWork: false, AlsoCommitsEarlierWork: false, Lasting: WriteEffect.None });
+        Assert.True(held is { HoldsEarlierWork: true, Certain: true, CommitsEarlierWork: false, AlsoCommitsEarlierWork: false, Lasting: WriteEffect.None });
     }
 
     [Fact]

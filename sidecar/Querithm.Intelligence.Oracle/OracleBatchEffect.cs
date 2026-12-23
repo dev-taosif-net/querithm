@@ -4,9 +4,9 @@ namespace Querithm.Intelligence.Oracle;
 
 /// <summary>
 /// What an Oracle batch does to data (<see cref="IDialectService.ReadEffect"/>), on tokens. DDL commits before and after
-/// itself; a PL/SQL block may do anything its calls do, and may commit. Outside the Tx button the driver commits every
-/// statement, also after a typed SET TRANSACTION (measured); under it, the statement after a typed COMMIT begins the next
-/// transaction.
+/// itself; a PL/SQL block or CALL may do anything its calls do, and may commit. Outside the Tx button the driver commits
+/// every statement, also after a typed SET TRANSACTION (measured), so nothing stays open; under it, the statement after a
+/// typed COMMIT begins the next transaction.
 /// </summary>
 static class OracleBatchEffect
 {
@@ -15,29 +15,41 @@ static class OracleBatchEffect
 
     public static void Read(string text, IReadOnlySet<string> ddlVerbs, BatchEffect effect)
     {
-        if (effect.BeganInTransaction) effect.Autocommit(false);
+        var held = effect.BeganInTransaction; // the Tx button's mode: a transaction follows each one that ends
         foreach (var st in OracleSplitter.Split(text))
         {
             if (st.Kind == OracleStatementKind.ClientCommand) continue;
-            var code = st.Code.ToList();
-            while (code.Count > 0 && code[0].IsP("(")) code.RemoveAt(0);
+            var code = st.Code.SkipWhile(t => t.IsP("(")).ToList();
             if (code.Count == 0) continue;
             var verb = OracleLanguageService.Verb(code);
-            if (st.Kind == OracleStatementKind.PlSql && verb != "CREATE")
-            {
-                effect.Statement(WriteEffect.Possible);
-                if (code.Exists(t => t.Is("COMMIT"))) effect.ImpliedCommit();
-            }
-            else if (verb == "COMMIT") effect.Commit();
+            if (st.Kind == OracleStatementKind.PlSql && verb != "CREATE") Hidden(code, held, effect);
+            else if (verb == "COMMIT") effect.Commit(chain: held);
             else if (verb == "ROLLBACK")
             {
-                if (!code.Exists(t => t.Is("TO"))) effect.Rollback(); // back to a savepoint: the transaction stays open
+                if (!code.Exists(t => t.Is("TO"))) effect.Rollback(chain: held); // back to a savepoint: the transaction stays open
             }
             else if (verb == "ALTER" && code.Count > 1 && code[1].Is("SESSION")) effect.Statement(WriteEffect.None);
-            else if (verb == "ALTER" && code.Count > 1 && code[1].Is("SYSTEM")) effect.WriteOutside();
+            else if (verb == "ALTER" && code.Count > 1 && code[1].Is("SYSTEM"))
+            {
+                effect.Statement(WriteEffect.Write);
+                effect.MayEnd(); // the documentation says it does not; not measured (the fixture's user may not run it)
+            }
             else if (verb == "CREATE" && code.Count > 2 && code[1].Is("PRIVATE") && code[2].Is("TEMPORARY")) effect.Statement(WriteEffect.None); // the session's own; commits nothing
-            else if (ddlVerbs.Contains(verb)) effect.CommittingWrite();
-            else effect.Statement(RowWrites.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
+            else if (ddlVerbs.Contains(verb)) effect.CommittingWrite(chain: held);
+            else if (RowWrites.Contains(verb)) effect.Statement(WriteEffect.Write);
+            else if (Reads.Contains(verb)) effect.Statement(WriteEffect.None);
+            else Hidden(code, held, effect);
         }
+    }
+
+    static void Hidden(List<OracleToken> code, bool held, BatchEffect effect)
+    {
+        if (!held)
+        {
+            effect.Statement(WriteEffect.Possible);
+            return;
+        }
+        effect.Call();
+        if (code.Exists(t => t.Is("COMMIT"))) effect.Commit(chain: true);
     }
 }

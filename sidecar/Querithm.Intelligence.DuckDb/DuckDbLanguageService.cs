@@ -203,6 +203,7 @@ public sealed class DuckDbLanguageService : IDialectService
             if (first.Is("BEGIN") || (first.Is("START") && code.Count > 1 && code[1].Is("TRANSACTION"))) effect.Begin();
             else if (first.Is("COMMIT") || first.Is("END")) effect.Commit();
             else if (first.Is("ROLLBACK") || first.Is("ABORT")) effect.Rollback();
+            else if (first.Is("EXECUTE")) effect.Call(); // a prepared BEGIN or COMMIT
             else
             {
                 var verb = code[VerbIndex(code)].Text;
