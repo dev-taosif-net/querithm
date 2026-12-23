@@ -75,7 +75,8 @@ public sealed class ProviderOutcomeTests
             Engine.Pg => new PostgresProvider(),
             Engine.CockroachDb => new CockroachDbProvider(),
             Engine.MySql => new MySqlProvider(),
-            _ => new TiDbProvider(),
+            Engine.TiDb => new TiDbProvider(),
+            _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "no such engine here"),
         };
         Assert.True(p.OutcomeKnown(new StateError("23505")));
         Assert.True(p.OutcomeKnown(new InvalidOperationException("wrapped", new StateError("57P01"))));

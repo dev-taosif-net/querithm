@@ -540,13 +540,15 @@ public class IncrementalDocumentTests
     {
         "pg" => new PgLanguageService(), "mysql" => new MySqlLanguageService(), "oracle" => new OracleLanguageService(),
         "sqlite" => new SqliteLanguageService(), "cockroach" => new CockroachDbLanguageService(), "clickhouse" => new ClickHouseLanguageService(),
-        "tidb" => new TiDbLanguageService(), _ => new DuckDbLanguageService(),
+        "tidb" => new TiDbLanguageService(), "duckdb" or "duckdb-dont" => new DuckDbLanguageService(),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
         "pg" => Dialect.Pg, "mysql" or "tidb" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, "cockroach" => Dialect.CockroachDb,
-        "clickhouse" => Dialect.ClickHouse, _ => Dialect.DuckDb,
+        "clickhouse" => Dialect.ClickHouse, "duckdb" or "duckdb-dont" => Dialect.DuckDb,
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static SchemaSnapshot Orders(string engine)

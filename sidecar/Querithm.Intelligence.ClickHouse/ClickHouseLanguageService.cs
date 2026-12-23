@@ -262,7 +262,8 @@ public sealed class ClickHouseLanguageService : IDialectService
             var code = st.Where(t => !t.IsTrivia).SkipWhile(t => t.Text == "(").ToList();
             if (code.Count == 0 || code[0].Text == ";") continue;
             var verb = code[VerbIndex(code)].Text;
-            effect.Statement(RowWrites.Contains(verb) || DdlVerbs.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
+            if (code[0].Is("CREATE") && code.Count > 1 && (code[1].Is("TEMPORARY") || code[1].Is("TEMP"))) effect.Statement(WriteEffect.None);
+            else effect.Statement(RowWrites.Contains(verb) || DdlVerbs.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
         }
     }
 

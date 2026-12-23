@@ -51,6 +51,7 @@ static class TSqlBatchEffect
             case CommitTransactionStatement: effect.Commit(); break;
             // With a name it may go back to a savepoint only.
             case RollbackTransactionStatement { Name: null } when !branch: effect.Rollback(); break;
+            case PredicateSetStatement set when (set.Options & (SetOptions.ImplicitTransactions | SetOptions.AnsiDefaults)) != 0: effect.Autocommit(!set.IsOn); break;
             default: effect.Statement(Of(statement)); break;
         }
     }
@@ -58,7 +59,7 @@ static class TSqlBatchEffect
     static WriteEffect Of(TSqlStatement statement) => statement switch
     {
         InsertStatement { InsertSpecification.InsertSource: ExecuteInsertSource } i => Own(i.InsertSpecification) ? WriteEffect.Possible : WriteEffect.Write,
-        InsertStatement i => Rows(i.InsertSpecification),
+        InsertStatement i => Nested(i.InsertSpecification) ? WriteEffect.Write : Rows(i.InsertSpecification),
         UpdateStatement u => Rows(u.UpdateSpecification),
         DeleteStatement d => Rows(d.DeleteSpecification),
         MergeStatement m => Rows(m.MergeSpecification),
@@ -82,7 +83,33 @@ static class TSqlBatchEffect
     static WriteEffect On(SchemaObjectName? name) => Temporary(name) ? WriteEffect.None : WriteEffect.Write;
 
     /// <summary>It writes only into the session's own tables: a table variable or a <c>#temp</c> table.</summary>
-    static bool Own(DataModificationSpecification? s) => s != null && Own(s.Target) && (s.OutputIntoClause == null || Own(s.OutputIntoClause.IntoTable));
+    static bool Own(DataModificationSpecification? s) =>
+        s != null && (Own(s.Target) || Own(Aliased(s))) && (s.OutputIntoClause == null || Own(s.OutputIntoClause.IntoTable));
+
+    /// <summary>The table behind an alias target: <c>UPDATE x SET … FROM #t AS x</c>.</summary>
+    static TableReference? Aliased(DataModificationSpecification s)
+    {
+        if ((s as UpdateDeleteSpecificationBase)?.FromClause is not { } from || s.Target is not NamedTableReference { SchemaObject.Identifiers: [{ Value: var name }] }) return null;
+        var tables = new Tables();
+        from.Accept(tables);
+        return tables.Found.Find(t => string.Equals(t.Alias?.Value, name, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary><c>INSERT #t SELECT … FROM (DELETE dbo.t OUTPUT …) AS d</c>: the inner statement writes a table that stays.</summary>
+    static bool Nested(InsertSpecification s)
+    {
+        var tables = new Tables();
+        s.InsertSource?.Accept(tables);
+        return tables.Written.Exists(w => !Own(w));
+    }
+
+    sealed class Tables : TSqlFragmentVisitor
+    {
+        public List<TableReferenceWithAlias> Found { get; } = [];
+        public List<DataModificationSpecification> Written { get; } = [];
+        public override void Visit(TableReferenceWithAlias node) => Found.Add(node);
+        public override void Visit(DataModificationTableReference node) => Written.Add(node.DataModificationSpecification);
+    }
 
     static bool Own(TableReference? t) => t is VariableTableReference || (t is NamedTableReference n && Temporary(n.SchemaObject));
 

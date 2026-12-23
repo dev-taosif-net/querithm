@@ -11,6 +11,7 @@ static class PgBatchEffect
     static HashSet<string> Set(string words) => new(words.Split(' '), StringComparer.OrdinalIgnoreCase);
 
     static readonly HashSet<string> Writes = Set("INSERT UPDATE DELETE MERGE UPSERT TRUNCATE CREATE ALTER DROP COMMENT GRANT REVOKE REINDEX CLUSTER REFRESH IMPORT SECURITY REASSIGN RESTORE BACKUP EXPORT");
+    static readonly HashSet<string> CommitsFirst = Set("CREATE ALTER DROP TRUNCATE COMMENT GRANT REVOKE REFRESH REASSIGN");
     static readonly HashSet<string> Reads = Set("SELECT VALUES TABLE SHOW SET RESET USE DECLARE FETCH MOVE CLOSE LISTEN UNLISTEN NOTIFY LOCK SAVEPOINT RELEASE DISCARD DEALLOCATE PREPARE ANALYZE VACUUM CHECKPOINT LOAD EXPLAIN");
     static readonly HashSet<string> RowWrites = Set("INSERT UPDATE DELETE MERGE UPSERT");
     static readonly HashSet<string> MainVerbs = Set("SELECT VALUES TABLE INSERT UPDATE DELETE MERGE UPSERT");
@@ -43,6 +44,9 @@ static class PgBatchEffect
             var to = Is(words, 1, "WORK") || Is(words, 1, "TRANSACTION") ? 2 : 1;
             if (!Is(words, to, "TO")) effect.Rollback(chain); // back to a savepoint: the transaction stays open
         }
+        // autocommit_before_ddl, on by default: CockroachDB commits the open transaction before DDL (measured on 26.2).
+        else if (cockroach && CommitsFirst.Contains(words[0].Text) && words[0].Kind == PgTokenKind.Word) effect.CommittingWrite();
+        else if (cockroach && Is(words, 0, "ANALYZE")) effect.ImpliedCommit(); // it makes statistics, as CREATE STATISTICS does
         else effect.Statement(Of(words, cockroach, 0));
     }
 
@@ -68,7 +72,11 @@ static class PgBatchEffect
         if (verb.Kind != PgTokenKind.Word) return WriteEffect.Possible;
         if (verb.Is("SELECT")) return IntoTable(words, at) ? WriteEffect.Write : WriteEffect.None;
         if (verb.Is("CREATE") && Temporary(words, at + 1)) return WriteEffect.None;
-        if (verb.Is("COPY")) return TopLevel(words, at, "FROM") >= 0 ? WriteEffect.Write : WriteEffect.None;
+        if (verb.Is("COPY"))
+        {
+            if (words.Count > at + 2 && words[at + 1].Text == "(" && depth < MaxNesting) return Of(words.GetRange(at + 2, words.Count - at - 2), cockroach, depth + 1); // COPY (DELETE … RETURNING …) TO
+            return TopLevel(words, at, "FROM") >= 0 ? WriteEffect.Write : WriteEffect.None;
+        }
         if (cockroach && verb.Is("SET") && Is(words, at + 1, "CLUSTER")) return WriteEffect.Write;
         return Writes.Contains(verb.Text) ? WriteEffect.Write : Reads.Contains(verb.Text) ? WriteEffect.None : WriteEffect.Possible;
     }

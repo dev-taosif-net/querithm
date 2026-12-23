@@ -190,7 +190,6 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
 
     public IDisposable SubscribeMessages(DbConnection connection, Action<ProviderMessage> onMessage) => Nop.Instance;
 
-    /// <summary>The engine's error, with what to do about the cases a user meets (refusals, locks, read-only, cancel, driver limits).</summary>
     /// <summary>The engine runs in this process: its own error is always its answer.</summary>
     public bool OutcomeKnown(Exception ex)
     {
@@ -199,6 +198,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         return false;
     }
 
+    /// <summary>The engine's error, with what to do about the cases a user meets (refusals, locks, read-only, cancel, driver limits).</summary>
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null)
     {
         var text = ex switch

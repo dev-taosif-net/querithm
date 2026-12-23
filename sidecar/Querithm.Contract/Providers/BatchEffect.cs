@@ -17,13 +17,22 @@ public enum WriteEffect
 /// have run, because the server rolls an open transaction back when its connection goes.
 /// </summary>
 /// <param name="inTransaction">Whether a transaction was open before the run (what it did is not known here).</param>
-public sealed class BatchEffect(bool inTransaction)
+/// <param name="orNot">The server could not say: a write may stand on its own, and a COMMIT may have ended a transaction.</param>
+public sealed class BatchEffect(bool inTransaction, bool orNot = false)
 {
-    bool _open = inTransaction;
+    bool _open = inTransaction || orNot;
+    bool _orNot = orNot;
+    bool _autocommit = true;
     int _nested;
     /// <summary>What the open transaction holds: this batch's part, and whether earlier batches or runs may have written in it.</summary>
     WriteEffect _pending;
-    bool _earlier = inTransaction;
+    bool _earlier = inTransaction || orNot;
+
+    /// <summary>A transaction was open, or may have been, when the run began.</summary>
+    public bool BeganInTransaction { get; } = inTransaction || orNot;
+
+    /// <summary>What the current batch did in a transaction that is still open, so that it went with the connection; null when none is.</summary>
+    public WriteEffect? InOpenTransaction => _open ? _pending : null;
 
     /// <summary>The strongest effect of the current batch's own statements that may stand whatever became of the connection.</summary>
     public WriteEffect Lasting { get; private set; }
@@ -36,8 +45,22 @@ public sealed class BatchEffect(bool inTransaction)
 
     public void Statement(WriteEffect effect)
     {
+        if (!_autocommit) _open = true;
         if (_open) _pending = Max(_pending, effect);
-        else Lasting = Max(Lasting, effect);
+        if (!_open || _orNot) Lasting = Max(Lasting, effect);
+    }
+
+    /// <summary>
+    /// From here on, off: every statement begins a transaction that only a COMMIT ends (SET autocommit = 0, IMPLICIT_TRANSACTIONS,
+    /// Oracle under the Tx button).
+    /// </summary>
+    public void Autocommit(bool on) => _autocommit = on;
+
+    /// <summary>MySQL: turning autocommit on again commits. In a transaction from before the run, that is what it is typed for.</summary>
+    public void AutocommitAgain()
+    {
+        if (!_autocommit || _earlier) ImpliedCommit();
+        _autocommit = true;
     }
 
     /// <summary>A write that commits the open transaction before it runs, and itself after (DDL on MySQL and Oracle).</summary>
@@ -50,7 +73,7 @@ public sealed class BatchEffect(bool inTransaction)
     /// <param name="nests">T-SQL: a second BEGIN TRANSACTION only counts up; elsewhere it changes nothing.</param>
     public void Begin(bool nests = false)
     {
-        if (_open && nests) _nested++;
+        if (nests && (_open || !_autocommit)) _nested++; // with IMPLICIT_TRANSACTIONS on, a first BEGIN TRANSACTION counts twice
         _open = true;
     }
 
@@ -89,7 +112,7 @@ public sealed class BatchEffect(bool inTransaction)
     /// </summary>
     public void EndBranch((bool Open, int Nested) before)
     {
-        if (_open && !before.Open) End();
+        if (_open && !before.Open && _autocommit) End();
         else _nested = Math.Min(_nested, before.Nested);
     }
 
@@ -103,7 +126,7 @@ public sealed class BatchEffect(bool inTransaction)
 
     void End()
     {
-        _open = _earlier = false;
+        _open = _earlier = _orNot = false;
         _nested = 0;
         _pending = WriteEffect.None;
     }

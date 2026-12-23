@@ -4,7 +4,9 @@ namespace Querithm.Intelligence.Oracle;
 
 /// <summary>
 /// What an Oracle batch does to data (<see cref="IDialectService.ReadEffect"/>), on tokens. DDL commits before and after
-/// itself; a PL/SQL block may do anything its calls do, and may commit.
+/// itself; a PL/SQL block may do anything its calls do, and may commit. Outside the Tx button the driver commits every
+/// statement, also after a typed SET TRANSACTION (measured); under it, the statement after a typed COMMIT begins the next
+/// transaction.
 /// </summary>
 static class OracleBatchEffect
 {
@@ -13,6 +15,7 @@ static class OracleBatchEffect
 
     public static void Read(string text, IReadOnlySet<string> ddlVerbs, BatchEffect effect)
     {
+        if (effect.BeganInTransaction) effect.Autocommit(false);
         foreach (var st in OracleSplitter.Split(text))
         {
             if (st.Kind == OracleStatementKind.ClientCommand) continue;
@@ -30,8 +33,8 @@ static class OracleBatchEffect
             {
                 if (!code.Exists(t => t.Is("TO"))) effect.Rollback(); // back to a savepoint: the transaction stays open
             }
-            else if (verb == "SET" && code.Count > 1 && code[1].Is("TRANSACTION")) effect.Begin();
             else if (verb == "ALTER" && code.Count > 1 && code[1].Is("SESSION")) effect.Statement(WriteEffect.None);
+            else if (verb == "CREATE" && code.Count > 2 && code[1].Is("PRIVATE") && code[2].Is("TEMPORARY")) effect.Statement(WriteEffect.None); // the session's own; commits nothing
             else if (ddlVerbs.Contains(verb)) effect.CommittingWrite();
             else effect.Statement(RowWrites.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible);
         }

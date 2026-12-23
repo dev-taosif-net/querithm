@@ -493,16 +493,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 // Fourth round (C4): MariaDB's SET STATEMENT var = … FOR <statement> runs the statement; MariaDB's ANALYZE
                 // [FORMAT=JSON] <statement> and EXPLAIN / DESCRIBE ANALYZE <statement> run it too (not ANALYZE TABLE).
                 case "SET" when code.Count > 2 && code[1].Is("STATEMENT"):
-                    for (int k = 2, d = 0; k < code.Count; k++)
-                    {
-                        if (code[k].IsP("(")) d++;
-                        else if (code[k].IsP(")")) d = Math.Max(0, d - 1);
-                        else if (d == 0 && code[k].Is("FOR") && k + 1 < code.Count)
-                        {
-                            Nested(code.GetRange(k + 1, code.Count - k - 1), " It runs under SET STATEMENT … FOR.");
-                            break;
-                        }
-                    }
+                    if (ForStatement(code) is { } run) Nested(run, " It runs under SET STATEMENT … FOR.");
                     break;
                 case "ANALYZE" when code.Count > 1 && !(code[1].Is("TABLE") || code[1].Is("TABLES") || code[1].Is("LOCAL") || code[1].Is("NO_WRITE_TO_BINLOG")):
                     Nested(code.GetRange(AfterFormat(code, 1), code.Count - AfterFormat(code, 1)), " MariaDB's ANALYZE runs the statement.");
@@ -517,6 +508,18 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 foreach (var body in BlockStatements(code))
                     Statement(body, context + " It runs now, inside a compound statement.", inBlock: true);
         }
+    }
+
+    /// <summary>What MariaDB's <c>SET STATEMENT var = … FOR &lt;statement&gt;</c> runs; null without one.</summary>
+    internal static List<MySqlToken>? ForStatement(List<MySqlToken> code)
+    {
+        for (int k = 2, d = 0; k < code.Count; k++)
+        {
+            if (code[k].IsP("(")) d++;
+            else if (code[k].IsP(")")) d = Math.Max(0, d - 1);
+            else if (d == 0 && code[k].Is("FOR") && k + 1 < code.Count) return code.GetRange(k + 1, code.Count - k - 1);
+        }
+        return null;
     }
 
     /// <summary>The index after an optional <c>FORMAT = x</c> at <paramref name="i"/> (ANALYZE FORMAT=JSON …, EXPLAIN ANALYZE FORMAT=TREE …).</summary>
