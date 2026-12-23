@@ -46,7 +46,11 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     /// </summary>
     public int MaxRows { get; set; }
 
-    /// <summary>Whether the statement writes, told by the caller, who can read CQL; null when nobody has looked. Only the texts after a Cancel and after a refusal by the server depend on it.</summary>
+    /// <summary>
+    /// Whether the statement writes, told by the caller, who can read CQL; null when nobody has looked. The texts after a Cancel and
+    /// after a refusal by the server depend on it, and so does whether a first column named <c>[applied]</c> is a lightweight
+    /// transaction's answer: a SELECT can name one so too, and null counts as a write there.
+    /// </summary>
     public bool? Writes { get; set; }
 
     /// <summary>
@@ -72,7 +76,7 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     internal CommandClock Clock { get; private set; } = new(0);
     internal bool StopRequested => Volatile.Read(ref _stop) != 0;
 
-    /// <summary>From any thread, any number of times (§5.3): between two pages the read just ends, in the middle of one the connection closes.</summary>
+    /// <summary>From any thread, any number of times (§5.3): between two pages the read just ends, in the middle of one the connection closes. The answer to a lightweight transaction can still be read.</summary>
     public override void Cancel()
     {
         Volatile.Write(ref _stop, 1);
@@ -103,7 +107,7 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
         var pages = new CassandraPages(this, statement);
         var first = await pages.NextAsync(ct).ConfigureAwait(false);
         if (first.Kind == CqlResultKind.SchemaChange) await connection.WaitForSchemaAsync(this, ct).ConfigureAwait(false);
-        return new CassandraDataReader(this, pages, first);
+        return new CassandraDataReader(this, pages, first, ct);
     }
 
     async Task<CqlStatement> PrepareIfNeededAsync(CancellationToken ct)

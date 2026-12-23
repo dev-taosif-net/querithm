@@ -128,7 +128,7 @@ public sealed class CassandraSecurityTests : IDisposable
         var (_, certificate) = Certificates(issuerUrl: $"http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/{Guid.NewGuid():N}.crt");
         var refused = new List<TlsCertReason>();
         var options = CassandraTls.Options(CassandraConnections.SettingsOf(new Profile
-        { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "localhost", Auth = AuthKind.Password, TlsMode = mode, CaPath = caFile ? Pem(Certificates().Ca) : null }, null, null).Endpoint, refused.Add);
+        { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "localhost", Auth = AuthKind.Password, TlsMode = mode, CaPath = caFile ? Pem(Certificates(caName: "Another CA").Ca) : null }, null, null).Endpoint, refused.Add);
         // As SslStream does it: the chain with the policy it was given, and then the callback.
         using var chain = new X509Chain { ChainPolicy = options.CertificateChainPolicy! };
         Assert.False(chain.Build(certificate));

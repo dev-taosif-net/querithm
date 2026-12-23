@@ -272,6 +272,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     // ---------------------------------------------------------------- one request, one reply
 
+    /// <summary>For tests: called when an answer has been read and does not count yet: the last moment a Cancel or a close still wins.</summary>
+    internal Action? AnswerRead { get; set; }
+
     internal CqlWriter Request(CqlOpcode opcode, CqlFrameFlags flags = CqlFrameFlags.None, int capacity = 256)
     {
         _streamId = (short)((_streamId + 1) & 0x7FFF);
@@ -304,7 +307,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             stream = _stream;
             _flight = flight;
         }
-        var id = _streamId;
+        var id = request.StreamId;
         var token = limit?.Token ?? ct;
         try
         {
@@ -315,7 +318,20 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
                 var reply = await CqlFrameIO.ReadAsync(stream, _header, token).ConfigureAwait(false);
                 // An error may come on stream 0 instead of the request's, when the server could not read the request.
                 if (reply.Opcode == CqlOpcode.Error) using (reply) throw ErrorOf(reply);
-                if (reply.StreamId == id) return reply;
+                if (reply.StreamId == id)
+                {
+                    AnswerRead?.Invoke();
+                    // The answer or the Cancel, never both: a run whose answer counts is not closed by its own Cancel, so nobody is
+                    // told "applied" by the answer and "may or may not have been applied" because the connection is gone.
+                    lock (_gate)
+                        if (!flight.Stopped && _stream == stream)
+                        {
+                            _flight = null;
+                            return reply;
+                        }
+                    reply.Dispose();
+                    throw new OperationCanceledException("The connection was closed just as the answer came.");
+                }
                 reply.Dispose();
                 // Events come on negative streams. None is asked for, so they are skipped.
                 if (reply.StreamId >= 0) throw new CassandraProtocolException($"a reply to request {reply.StreamId} instead of {id}");
@@ -343,7 +359,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         finally
         {
             clock?.Stop();
-            lock (_gate) _flight = null;
+            lock (_gate)
+                if (_flight == flight) _flight = null;
         }
     }
 
@@ -399,8 +416,13 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     async Task UseAsync(string keyspace, CancellationToken ct)
     {
+        var before = Volatile.Read(ref _database);
         using var result = await OwnQueryAsync("USE " + CassandraValues.Quote(keyspace), ct).ConfigureAwait(false);
-        if (result.Kind != CqlResultKind.SetKeyspace) { Break(); throw new CassandraProtocolException("no answer to USE"); } // which keyspace it is in is unknown
+        if (result.Kind == CqlResultKind.SetKeyspace && result.Keyspace == keyspace) return;
+        // Which keyspace it is in is unknown, or not the one the tab will believe: the next connection starts where the last good answer was.
+        Volatile.Write(ref _database, before);
+        Break();
+        throw new CassandraProtocolException(result.Kind == CqlResultKind.SetKeyspace ? "an answer to USE that names another keyspace" : "no answer to USE");
     }
 
     public override Task ChangeDatabaseAsync(string databaseName, CancellationToken ct = default) => UseAsync(databaseName, ct);

@@ -403,6 +403,91 @@ public sealed class CassandraFailureTests
         Assert.Equal(100, n);
     }
 
+    /// <summary>The write is decided: a Cancel that comes between its answer and the reading of it does not hide what happened.</summary>
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, true, false)] // Core: its next step runs on the cancelled token, so the row is never asked for
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    public async Task A_cancel_after_a_conditional_write_was_answered_still_tells_the_answer(bool token, bool applied, bool read)
+    {
+        await using var server = Answering("INSERT", (_, peer) => peer.RowsAsync([("[applied]", "0004")], [[[applied ? (byte)1 : (byte)0]]]));
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "INSERT INTO t (k) VALUES (5) IF NOT EXISTS");
+        cmd.Writes = true;
+        using var cancel = new CancellationTokenSource();
+        await using (var r = await cmd.ExecuteReaderAsync(cancel.Token))
+        {
+            if (token) await cancel.CancelAsync(); else cmd.Cancel();
+            if (read)
+            {
+                Assert.True(await r.ReadAsync(cancel.Token));
+                Assert.Equal(applied, r.GetBoolean(0));
+                Assert.False(await r.ReadAsync(cancel.Token));
+            }
+        }
+        Assert.Equal([applied ? CassandraErrors.AppliedAnyway : CassandraErrors.NotApplied], messages);
+        await StillUsable(c);
+    }
+
+    /// <summary>
+    /// The Cancel closes the connection after the answer was read: the answer no longer counts. With both, the run would say that
+    /// the write is applied and, for the closed connection, that it may or may not be.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_cancel_that_closes_the_connection_leaves_no_answer(bool applied)
+    {
+        await using var server = Answering("INSERT", (_, peer) => peer.RowsAsync([("[applied]", "0004")], [[[applied ? (byte)1 : (byte)0]]]));
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "INSERT INTO t (k) VALUES (1) IF NOT EXISTS");
+        cmd.Writes = true;
+        c.AnswerRead = cmd.Cancel;
+        var ex = await Assert.ThrowsAsync<CassandraStoppedException>(() => cmd.ExecuteReaderAsync(Bound()));
+        Assert.True(ex.MayHaveRun);
+        Assert.False(CassandraErrors.OutcomeKnown(ex));
+        Assert.Equal(ConnectionState.Closed, c.State);
+        Assert.Equal([CassandraErrors.StoppedWrite], messages);
+    }
+
+    /// <summary>The same moment, and the connection is closed by something else than the statement's Cancel: the pool, or a run that would not stop.</summary>
+    [Fact]
+    public async Task A_connection_closed_as_the_answer_comes_leaves_no_answer()
+    {
+        await using var server = Answering("INSERT", (_, peer) => peer.RowsAsync([("[applied]", "0004")], [[[1]]]));
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        c.AnswerRead = c.Break;
+        var ex = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => Command(c, "INSERT INTO t (k) VALUES (1) IF NOT EXISTS").ExecuteReaderAsync(Bound()));
+        Assert.True(ex.MayHaveRun);
+        Assert.Equal(ConnectionState.Closed, c.State);
+        Assert.Empty(messages);
+    }
+
+    /// <summary>A SELECT can give a column that name: it is no lightweight transaction, and a Cancel ends its reading.</summary>
+    [Fact]
+    public async Task A_read_with_a_column_named_applied_is_a_read()
+    {
+        await using var server = Answering("SELECT", (_, peer) => peer.RowsAsync([("[applied]", "0004")], [[[0]], [[1]]]));
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "SELECT ok AS \"[applied]\" FROM t");
+        cmd.Writes = false;
+        await using (var r = await cmd.ExecuteReaderAsync(Bound()))
+        {
+            Assert.True(await r.ReadAsync(Bound()));
+            cmd.Cancel();
+            await Assert.ThrowsAsync<CassandraStoppedException>(() => r.ReadAsync(Bound()));
+        }
+        Assert.Empty(messages);
+        await StillUsable(c);
+    }
+
     [Fact]
     public async Task A_cancel_while_a_page_is_on_its_way_drops_the_connection()
     {
@@ -500,6 +585,39 @@ public sealed class CassandraFailureTests
         await using var _c = c;
         await Assert.ThrowsAsync<CassandraProtocolException>(() => c.ChangeDatabaseAsync("b", Bound()));
         await Dropped(c);
+    }
+
+    [Fact]
+    public async Task An_answer_to_USE_that_names_another_keyspace_drops_the_connection()
+    {
+        await using var server = new FakeCassandraServer();
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        await c.ChangeDatabaseAsync("a", Bound());
+        server.Respond = async (q, peer) =>
+        {
+            if (!q.Text.StartsWith("USE", StringComparison.Ordinal)) return false;
+            await peer.SendAsync(Result, new Body().Int(3).String("zzz"));
+            return true;
+        };
+        await Assert.ThrowsAsync<CassandraProtocolException>(() => c.ChangeDatabaseAsync("b", Bound()));
+        await Dropped(c);
+        Assert.Equal("a", c.Database); // where the tab's next connection starts
+    }
+
+    /// <summary>The reply is matched to the request that was sent, not to the last one that was written.</summary>
+    [Fact]
+    public async Task A_request_written_meanwhile_does_not_take_the_reply()
+    {
+        await using var server = new FakeCassandraServer();
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        var sent = c.Request(CqlOpcode.Query);
+        sent.LongString("SELECT release_version FROM system.local\n");
+        CassandraConnection.WriteParameters(sent, CqlConsistency.LocalOne, null, null, 100, null);
+        c.Request(CqlOpcode.Query);
+        using (var reply = await c.ExchangeAsync(sent, null, false, null, Bound())) Assert.Equal((CqlOpcode.Result, sent.StreamId), (reply.Opcode, reply.StreamId));
+        await StillUsable(c);
     }
 
     // ---------------------------------------------------------------- prepared statements

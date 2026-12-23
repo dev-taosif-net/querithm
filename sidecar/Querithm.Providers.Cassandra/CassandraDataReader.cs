@@ -126,6 +126,10 @@ internal sealed class CassandraDataReader : DbDataReader
     readonly int[] _at, _length;
     /// <summary>A lightweight transaction's answer: the one result that belongs to a write.</summary>
     readonly bool _conditional;
+    /// <summary>The run's own token: a caller that was cancelled may stop reading without a word to this reader.</summary>
+    readonly CancellationToken _run;
+    /// <summary>The condition was met, so the write is applied.</summary>
+    bool _applied;
     CqlResult? _page;
     Exception? _failed;
     int _row = -1;
@@ -133,9 +137,10 @@ internal sealed class CassandraDataReader : DbDataReader
     long _read;
     bool _closed;
 
-    public CassandraDataReader(CassandraCommand command, CassandraPages pages, CqlResult first)
+    public CassandraDataReader(CassandraCommand command, CassandraPages pages, CqlResult first, CancellationToken run)
     {
         _command = command;
+        _run = run;
         _pages = pages;
         _columns = first.Columns;
         _at = new int[_columns.Length];
@@ -144,19 +149,21 @@ internal sealed class CassandraDataReader : DbDataReader
         if (_columns.Length == 0) { first.Dispose(); return; }
         _page = first;
         _next = first.RowsAt;
-        _conditional = _columns[0] is { Name: "[applied]", Type.Kind: CqlKind.Boolean };
+        _conditional = command.Writes != false && _columns[0] is { Name: "[applied]", Type.Kind: CqlKind.Boolean }; // a SELECT can name a column so
         if (!_conditional) return;
-        try { TellIfNotApplied(first); }
+        try { ReadApplied(first); }
         catch (CassandraProtocolException ex) { Release(); throw Unreadable(ex); }
     }
 
-    /// <summary>A lightweight transaction answers with a row whose first column is <c>[applied]</c>: false is not an error, but nothing was written.</summary>
-    void TellIfNotApplied(CqlResult first)
+    /// <summary>A lightweight transaction answers with a row whose first column is <c>[applied]</c>: false is not an error, but nothing was written, which is said.</summary>
+    void ReadApplied(CqlResult first)
     {
         if (first.RowCount == 0) return;
         var r = new CqlReader(first.Buffer.AsSpan(first.RowsAt, first.Bytes - first.RowsAt));
         // The row holds the current values only when there is one: a missing row answers with [applied] alone.
-        if (r.Bytes(out var applied) && applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
+        if (!r.Bytes(out var applied)) return;
+        _applied = applied is [1];
+        if (applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
     }
 
     public override int FieldCount => _columns.Length;
@@ -173,8 +180,9 @@ internal sealed class CassandraDataReader : DbDataReader
         if (_closed) throw new InvalidOperationException("The reader is closed.");
         if (_failed != null) return Task.FromException<bool>(_failed); // a result cut short never reads as one that ended
         if (_page == null) return No;
-        // Cancelled between two rows: nothing is on its way, so the read just ends.
-        if (ct.IsCancellationRequested || _command.StopRequested) return Task.FromException<bool>(new CassandraStoppedException("The statement was cancelled.", false, null, ct));
+        // Cancelled between two rows: nothing is on its way, so the read just ends. Not on a lightweight transaction's answer:
+        // the write is decided, and only this row tells how.
+        if (!_conditional && (ct.IsCancellationRequested || _command.StopRequested)) return Task.FromException<bool>(new CassandraStoppedException("The statement was cancelled.", false, null, ct));
         if (_command.MaxRows > 0 && _read > _command.MaxRows) { Release(); return No; } // an aggregate's page may hold more
         if (_row + 1 < _page.RowCount)
         {
@@ -252,6 +260,8 @@ internal sealed class CassandraDataReader : DbDataReader
 
     public override void Close()
     {
+        // A cancelled run shows no rows, so the user would never learn that the write had been applied before the Cancel.
+        if (!_closed && _applied && (_run.IsCancellationRequested || _command.StopRequested)) _command.Owner.Warn(CassandraErrors.AppliedAnyway);
         _closed = true;
         Release();
     }

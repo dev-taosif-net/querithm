@@ -118,6 +118,7 @@ internal sealed class CqlWriter
     {
         _b = new byte[capacity];
         _frame = true;
+        StreamId = stream;
         Byte(CqlFrameIO.RequestV4);
         Byte((byte)flags);
         Short(stream);
@@ -125,6 +126,8 @@ internal sealed class CqlWriter
         Int(0);
     }
 
+    /// <summary>The request's id, which its reply repeats.</summary>
+    public short StreamId { get; }
     public int Length => _n;
     public ReadOnlySpan<byte> Written => _b.AsSpan(0, _n);
     public byte[] ToArray() => Written.ToArray();

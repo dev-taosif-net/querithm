@@ -155,6 +155,8 @@ internal static class CassandraErrors
 
     public const string NotApplied = "Not applied: the condition was not met.";
     public const string NotAppliedShowsRow = NotApplied + " The row shows the current values.";
+    /// <summary>A Cancel that came after a lightweight transaction's answer.</summary>
+    public const string AppliedAnyway = "The statement had already run when it was cancelled: its condition was met and the write is applied.";
 
     /// <summary>A text from the server, cut to a length that can be shown.</summary>
     public static string Shorten(string text, int max = CassandraLimits.MaxMessageChars) => text.Length <= max ? text : text[..max] + "…";

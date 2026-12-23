@@ -290,11 +290,11 @@ public sealed class FakeCassandraServer : IAsyncDisposable
 
     public static byte[] I32(int v) { var b = new byte[4]; BinaryPrimitives.WriteInt32BigEndian(b, v); return b; }
 
-    /// <summary>A certificate authority and a server certificate from it, for a TLS fake; the certificate can name an address to fetch its issuer from.</summary>
-    public static (X509Certificate2 Ca, X509Certificate2 Server) Certificates(string dns = "localhost", IPAddress? ip = null, DateTimeOffset? until = null, string? issuerUrl = null)
+    /// <summary>A certificate authority and a server certificate from it, for a TLS fake; the certificate can name an address to fetch its issuer from. OpenSSL looks for an issuer only by name: a stranger needs a <paramref name="caName"/> of its own.</summary>
+    public static (X509Certificate2 Ca, X509Certificate2 Server) Certificates(string dns = "localhost", IPAddress? ip = null, DateTimeOffset? until = null, string? issuerUrl = null, string caName = "Querithm Fake CA")
     {
         using var caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var caRequest = new CertificateRequest("CN=Querithm Fake CA", caKey, HashAlgorithmName.SHA256);
+        var caRequest = new CertificateRequest($"CN={caName}", caKey, HashAlgorithmName.SHA256);
         caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
         caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
         var now = DateTimeOffset.UtcNow;
