@@ -252,6 +252,8 @@ public sealed class TiDbLanguageService : IDialectService
     public FormatResult Format(FormatParams p) => _tidb.Format(p);
     public FoldingRange[] Folding(FoldingParams p) => _tidb.Folding(p);
 
+    public void ReadEffect(string batchText, BatchEffect effect) => _tidb.ReadEffect(batchText, effect);
+
     public void Forget(string docId)
     {
         _tidb.Forget(docId);

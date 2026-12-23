@@ -40,7 +40,8 @@ public class OtherDatabaseCompletionTests
         "pg" => (new PgLanguageService(), Dialect.Pg),
         "oracle" => (new OracleLanguageService(), Dialect.Oracle),
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite),
-        _ => (new DuckDbLanguageService(), Dialect.DuckDb),
+        "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static string N(string engine, string s) => engine == "oracle" ? s.ToUpperInvariant() : s;

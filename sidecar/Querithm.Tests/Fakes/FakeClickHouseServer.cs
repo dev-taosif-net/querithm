@@ -269,11 +269,13 @@ public sealed class FakeClickHouseServer : IAsyncDisposable
     public static byte[] Nullable(byte[]? value) => value == null ? [1] : [0, .. value];
 
     /// <summary>A server error as ClickHouse sends it over HTTP: a 500 (403 for access) with the code in a header and the message as the body.</summary>
-    public static async Task WriteErrorAsync(Stream s, int code, string name, string message, CancellationToken ct = default)
+    /// <param name="wrote">The rows the statement had written, as the server's summary header says it; null for none sent.</param>
+    public static async Task WriteErrorAsync(Stream s, int code, string name, string message, CancellationToken ct = default, long? wrote = null)
     {
         var body = Encoding.UTF8.GetBytes($"Code: {code}. DB::Exception: {message}. ({name}) (version 26.8.58.3 (official build))\n");
         var status = code == 497 ? "403 Forbidden" : "500 Internal Server Error";
-        var headers = $"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=UTF-8\r\nX-ClickHouse-Exception-Code: {code}\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n";
+        var summary = wrote is { } rows ? $"X-ClickHouse-Summary: {{\"read_rows\":\"10\",\"written_rows\":\"{rows}\",\"written_bytes\":\"80\"}}\r\n" : "";
+        var headers = $"HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=UTF-8\r\nX-ClickHouse-Exception-Code: {code}\r\n{summary}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n";
         await s.WriteAsync(Encoding.ASCII.GetBytes(headers), ct);
         await s.WriteAsync(body, ct);
         await s.FlushAsync(ct);

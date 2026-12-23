@@ -113,4 +113,116 @@ public sealed class PooledDatabaseIntegrationTests(ITestOutputHelper output)
         Assert.Equal((r.Own.ToLowerInvariant(), r.Own.ToLowerInvariant()), ((await r.Shown(one))?.ToLowerInvariant(), (await r.Database(one)).ToLowerInvariant()));
         output.WriteLine($"{engine}: {r.Own}");
     }
+
+    // ------------------------------------------------------------------ a profile without a default database
+
+    static Profile WithoutDatabase(string engine) => engine switch
+    {
+        "mssql" => new Profile
+        {
+            Id = "", Name = engine, Engine = Engine.Mssql, Host = TestHost.MssqlHost, Port = TestHost.MssqlPort, Auth = AuthKind.Sql, Username = "sa",
+            TlsMode = TlsMode.Mandatory, TrustCert = true,
+        },
+        "mysql" or "mariadb" => MySqlIntegrationTests.ProfileFor(engine) with { DatabaseDefault = null },
+        "tidb" => TiDbIntegrationTests.ProfileFor(database: null),
+        "clickhouse" => TestClickHouse.Http() with { DatabaseDefault = null },
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "no fixture profile for this engine"),
+    };
+
+    static string Secret(string engine) => engine switch
+    {
+        "mssql" => TestHost.MssqlPassword,
+        "tidb" => TestHost.TiDbPassword,
+        "clickhouse" => TestClickHouse.Password(),
+        _ => TestHost.MySqlPassword,
+    };
+
+    /// <summary>
+    /// D4 of docs/plans/cassandra.md: on a profile without a default database, a new tab got whatever connection was idle, in
+    /// the database another tab had switched it to, and its unqualified INSERT went there. PostgreSQL and CockroachDB have a
+    /// pool per database; an Oracle tab cannot leave its service.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mssql", 8)]
+    [InlineData("mssql", 1)]
+    [InlineData("mysql", 8)]
+    [InlineData("mysql", 1)]
+    [InlineData("mariadb", 8)]
+    [InlineData("mariadb", 1)]
+    [InlineData("tidb", 8)]
+    [InlineData("tidb", 1)]
+    [InlineData("clickhouse", 8)]
+    [InlineData("clickhouse", 1)]
+    public async Task A_tab_without_a_database_never_writes_in_the_one_another_tab_switched_to(string engine, int connections)
+    {
+        var other = $"q_nodb_{engine}_{connections}";
+        await using var h = new TestClickHouse.Host(); // every engine's provider
+        h.Services.Sessions.MaxPerProfile = connections;
+        var p = await h.Rpc.ProfileSave(WithoutDatabase(engine));
+        async Task<string> Open() => (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = Secret(engine) })).SessionId;
+        async Task Ok(string sid, string sql)
+        {
+            var ran = await h.RunAsync(sid, sql, confirmed: true);
+            Assert.True(ran.Done.State == ExecState.Done, $"{sql}: {ran.Why}");
+        }
+        async Task<string> Where(string sid)
+        {
+            var ran = await h.RunAsync(sid, engine switch
+            {
+                "mssql" => "SELECT DB_NAME() AS d",
+                "clickhouse" => "SELECT currentDatabase() AS d",
+                _ => "SELECT DATABASE() AS d",
+            });
+            Assert.True(ran.Done.State == ExecState.Done, ran.Why);
+            return MySqlIntegrationTests.Text(ran.Batches[0].Batch, "d") ?? "";
+        }
+        async Task<string> Rows(string sid)
+        {
+            var ran = await h.RunAsync(sid, engine switch
+            {
+                "mssql" => $"SELECT CAST(COUNT(*) AS varchar(10)) AS n FROM {other}.dbo.customers",
+                "clickhouse" => $"SELECT toString(count()) AS n FROM {other}.customers",
+                _ => $"SELECT CAST(COUNT(*) AS CHAR) AS n FROM {other}.customers",
+            });
+            Assert.True(ran.Done.State == ExecState.Done, ran.Why);
+            return MySqlIntegrationTests.Text(ran.Batches[0].Batch, "n")!;
+        }
+
+        var admin = await Open();
+        var login = await Where(admin);
+        await Ok(admin, $"DROP DATABASE IF EXISTS {other}");
+        await Ok(admin, $"CREATE DATABASE {other}");
+        try
+        {
+            await Ok(admin, engine switch
+            {
+                "mssql" => $"CREATE TABLE {other}.dbo.customers (id int)",
+                "clickhouse" => $"CREATE TABLE {other}.customers (id Int32) ENGINE = MergeTree ORDER BY id",
+                _ => $"CREATE TABLE {other}.customers (id int)",
+            });
+
+            var first = await Open();
+            if (engine == "clickhouse") await h.Rpc.SessionChangeDatabase(new ChangeDatabaseParams { SessionId = first, Database = other }); // it refuses a typed USE
+            else await Ok(first, $"USE {other}");
+            await Ok(first, "INSERT INTO customers VALUES (1)");
+
+            for (var i = 0; i < 2; i++)
+            {
+                var second = await Open();
+                var write = await h.RunAsync(second, "INSERT INTO customers VALUES (2)");
+                output.WriteLine($"{engine}/{connections}: {write.Why}");
+                Assert.Equal(ExecState.Failed, write.Done.State); // there is no such table where this tab is
+                Assert.Equal(login, await Where(second));
+            }
+
+            Assert.Equal(other, await Where(first)); // and the tab that switched is still there
+            Assert.Equal("1", await Rows(first));
+            Assert.InRange(h.Services.Sessions.PoolFor(p, h.Services.Sessions.Get(first).Provider, null).Total, 1, connections);
+        }
+        finally
+        {
+            var end = await Open();
+            await h.RunAsync(end, engine == "mssql" ? $"ALTER DATABASE {other} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE {other}" : $"DROP DATABASE IF EXISTS {other}", confirmed: true);
+        }
+    }
 }

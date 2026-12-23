@@ -758,7 +758,7 @@ public sealed class SessionManager : IAsyncDisposable
         // Stale until the tab ran something again.
         if (ended || s.RefreshDeferred) TransactionEnded?.Invoke(s);
         if (s.InMemory) return MemoryLostMessage;
-        return "The connection was lost; any open transaction was rolled back by the server.";
+        return TransactionGone;
     }
 
     /// <summary>A connection for one execution: the pinned one, or a borrowed one set to the session database.</summary>
@@ -795,7 +795,7 @@ public sealed class SessionManager : IAsyncDisposable
         if (Stored(s.Profile.Id) is { } stored && !SameConnectionSettings(s.Profile, stored)) throw ProfileChanged();
         if (!HasCredentials(s.Profile.Id) && NeedsSecret(s.Profile))
             throw new QuerithmException("needsSecret", "The connection's credentials are not loaded. Reconnect the profile.");
-        var conn = await PoolFor(s).BorrowAsync(s.Database, onQueued, ct).ConfigureAwait(false);
+        var conn = await PoolFor(s).BorrowForTabAsync(s.Database, onQueued, ct).ConfigureAwait(false);
         conn.LeasedBy = s.Id;
         MarkConnected(s, conn);
         return (conn, true);
@@ -970,8 +970,17 @@ public sealed class SessionManager : IAsyncDisposable
     /// </summary>
     internal TimeSpan TxEndLimit { get; set; } = TimeSpan.FromMinutes(30);
 
-    static QuerithmException OutcomeUnknown(string what) => new("txOutcomeUnknown",
-        $"{what}, so whether the transaction committed is unknown: the server may have rolled it back. Check the data before running the work again.");
+    static QuerithmException OutcomeUnknown(string what) => new("txOutcomeUnknown", CommitOutcomeUnknownText(what));
+
+    internal const string TransactionGone = "The connection was lost; any open transaction was rolled back by the server.";
+
+    /// <summary>The same after a procedure or block whose text does not show whether it commits.</summary>
+    internal const string TransactionGoneUnlessCommitted =
+        "The connection was lost. The server rolled back the open transaction, unless the statement that was running had committed it: check the data before running the work again.";
+
+    /// <summary>A COMMIT without an answer, whether a button or a typed statement sent it.</summary>
+    internal static string CommitOutcomeUnknownText(string what) =>
+        $"{what}, so whether the transaction committed is unknown: the server may have rolled it back. Check the data before running the work again.";
 
     static QuerithmException NoTransaction(bool afterCutShort) => new("txNone", afterCutShort
         ? "No transaction was open on this tab's connection, so nothing was committed now: the COMMIT that was stopped earlier either committed it or the server rolled it back. Check the data before running the work again."

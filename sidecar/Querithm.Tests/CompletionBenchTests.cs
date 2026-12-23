@@ -50,7 +50,8 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
     static Dialect DialectOf(Engine engine) => engine switch
     {
         Engine.Mssql => Dialect.Tsql, Engine.Pg => Dialect.Pg, Engine.MySql or Engine.TiDb => Dialect.MySql, Engine.Oracle => Dialect.Oracle, Engine.Sqlite => Dialect.Sqlite,
-        Engine.DuckDb => Dialect.DuckDb, Engine.ClickHouse => Dialect.ClickHouse, _ => Dialect.CockroachDb,
+        Engine.DuckDb => Dialect.DuckDb, Engine.ClickHouse => Dialect.ClickHouse, Engine.CockroachDb => Dialect.CockroachDb,
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "an engine without a completion benchmark"),
     };
 
     /// <summary>One request as LanguageService.CompleteAsync answers it: the dialect's items through the filter.</summary>

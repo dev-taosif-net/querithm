@@ -191,6 +191,7 @@ public class CompletionBudgetTests(Xunit.Abstractions.ITestOutputHelper output)
         public FoldingRange[] Folding(FoldingParams p) => [];
         public Redaction RedactSecrets(string text) => throw new NotSupportedException();
         public void Forget(string docId) { }
+        public void ReadEffect(string batchText, BatchEffect effect) { }
     }
 
     internal static (LanguageService Service, BlockingLanguage Language) Rpc(TimeSpan? deadline = null)

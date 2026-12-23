@@ -50,6 +50,8 @@ import { executionData } from "../../results/model";
 import { busySource, resetBusy, trackBusy, txBusyKey, TX_BUSY } from "../busy";
 import { useSelectionScope } from "../../editor/selectionScopeStore";
 import { defaultSettings, useSettings } from "../../store/settings";
+import { ENGINE_LIST, engineTraits } from "../../engines";
+import { ENGINE_RUN_CAPS } from "../../testing/engineToolCaps";
 
 const defaultMaxRows = defaultSettings.maxRows;
 
@@ -594,6 +596,110 @@ describe.each<[string, string]>([["sqlite", "SQLite"], ["mySql", "MySQL"]])("Top
     await user.keyboard("{Escape}");
     await user.click(btn("More ways to run"));
     unavailable(screen.getByRole("menuitem", { name: /Run with actual plan/ }));
+  });
+});
+
+describe("TopBar: Plan and Tx follow what the server reports", () => {
+  const connected = (id: string, caps: object, extra: object = {}) =>
+    useConnections.setState({ servers: { [id]: { profileId: id, status: "connected", sessionId: "s", databases: [], database: "Sales", caps, ...extra } } } as any);
+  const onEngine = (engine: string, caps: object) => {
+    useProfiles.setState({ profiles: [ms, pg, { id: "x1", name: "X", engine, environment: "dev", auth: "none" } as any], groups: [] });
+    setTab({ profileId: "x1" });
+    connected("x1", caps);
+  };
+
+  it.each(ENGINE_LIST)("%s: Tx is greyed with the sidecar's reason where the server holds no transactions, else it begins one", async (engine) => {
+    const caps = ENGINE_RUN_CAPS[engine];
+    onEngine(engine, caps);
+    render(<TopBar />);
+    const tx = btn("Begin transaction (Tx)");
+    await userEvent.setup().click(tx);
+    if (caps.transactions.available) {
+      available(tx);
+      expect(h.a.txAction).toHaveBeenCalledWith("t1", "begin");
+    } else {
+      unavailable(tx);
+      expect(tx).toHaveAttribute("title", caps.transactions.reason);
+      expect(h.a.txAction).not.toHaveBeenCalled();
+    }
+  });
+
+  it("ClickHouse is the engine whose Tx is greyed; its reason stays while a query runs", () => {
+    expect(ENGINE_LIST.filter((e) => !ENGINE_RUN_CAPS[e].transactions.available)).toEqual(["clickHouse"]);
+    onEngine("clickHouse", ENGINE_RUN_CAPS.clickHouse);
+    setTab({ profileId: "x1", busy: true });
+    render(<TopBar />);
+    expect(btn("Begin transaction (Tx)")).toHaveAttribute("title", ENGINE_RUN_CAPS.clickHouse.transactions.reason);
+  });
+
+  it("before the server has said what it can do, Tx and Plan work: the sidecar refuses by itself", () => {
+    onEngine("clickHouse", {});
+    render(<TopBar />);
+    available(btn("Begin transaction (Tx)"));
+    available(btn(/^Plan:/));
+  });
+
+  it.each(ENGINE_LIST)("%s: Plan and its menu offer what the server reports, with its reason for the rest", async (engine) => {
+    const user = userEvent.setup();
+    const caps = ENGINE_RUN_CAPS[engine];
+    onEngine(engine, caps);
+    render(<TopBar />);
+    available(btn(/^Plan:/));
+    await user.click(btn("Plan options"));
+    const actual = screen.getAllByRole("menuitem")[1];
+    const offered = caps.actualPlan.available && engineTraits(engine).actualPlan !== "none";
+    if (offered) available(actual);
+    else {
+      unavailable(actual);
+      expect(actual).toHaveAccessibleName(new RegExp(`${engineTraits(engine).shortLabel} shows the estimated plan only`));
+      if (caps.actualPlan.reason) expect(actual.getAttribute("aria-label")).toContain(caps.actualPlan.reason);
+    }
+    await user.click(actual);
+    expect(h.a.showPlan).toHaveBeenCalledTimes(offered ? 1 : 0);
+  });
+
+  const noPlans = { available: false, reason: "This engine has no plans." };
+  it("a server without plans: the button and its menu are greyed with the reason, and Run ▾ says it too", async () => {
+    const user = userEvent.setup();
+    onEngine("sqlite", { ...ENGINE_RUN_CAPS.sqlite, estimatedPlan: noPlans, actualPlan: noPlans });
+    render(<TopBar />);
+    for (const el of [btn(/^Plan:/), btn("Plan options")]) {
+      unavailable(el);
+      expect(el).toHaveAttribute("title", "This engine has no plans.");
+      await user.click(el);
+    }
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(h.a.showPlan).not.toHaveBeenCalled();
+    await user.click(btn("More ways to run"));
+    const item = screen.getByRole("menuitem", { name: /Run with actual plan/ });
+    unavailable(item);
+    expect(item.getAttribute("aria-label")).toBe("Run with actual plan, runs the query, not available here, This engine has no plans.");
+  });
+
+  const lacks = "The login lacks SHOWPLAN permission in this database.";
+  const denied = { ...ENGINE_RUN_CAPS.mssql, estimatedPlan: { available: false, reason: lacks }, actualPlan: { available: false, reason: lacks } };
+  it("SQL Server without SHOWPLAN: greyed in the database it was read in, left to the server in another one", async () => {
+    connected("ms1", denied);
+    const { unmount } = render(<TopBar />);
+    unavailable(btn(/^Plan:/));
+    expect(btn(/^Plan:/)).toHaveAttribute("title", lacks);
+    unmount();
+    setTab({ database: "Stock" });
+    render(<TopBar />);
+    available(btn(/^Plan:/));
+    await userEvent.setup().click(btn(/^Plan:/));
+    expect(h.a.showPlan).toHaveBeenCalledWith("t1", "estimated");
+  });
+
+  it("SQL Server without SHOWPLAN: an actual plan on every run can still be turned off, not on again", async () => {
+    const user = userEvent.setup();
+    connected("ms1", denied);
+    setTab({ actualPlan: true });
+    render(<TopBar />);
+    await user.click(btn("Plan options"));
+    await user.click(screen.getByRole("menuitemcheckbox", { name: /Include actual plan on every run/ }));
+    expect(useTabs.getState().tabs.t1.actualPlan).toBe(false);
+    unavailable(btn("Plan options"));
   });
 });
 

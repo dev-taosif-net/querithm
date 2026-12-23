@@ -438,6 +438,7 @@ public class MemoryAuditLanguageTests
         public FoldingRange[] Folding(FoldingParams p) { Wait(); return []; }
         public Redaction RedactSecrets(string text) => _inner.RedactSecrets(text);
         public void Forget(string docId) => Forgotten.Enqueue(docId);
+        public void ReadEffect(string batchText, BatchEffect effect) { }
     }
 
     [Theory]
@@ -496,6 +497,7 @@ public class MemoryAuditLanguageTests
         public FoldingRange[] Folding(FoldingParams p) => [];
         public Redaction RedactSecrets(string text) => _inner.RedactSecrets(text);
         public void Forget(string docId) => Forgotten.Enqueue(docId);
+        public void ReadEffect(string batchText, BatchEffect effect) { }
     }
 
     [Fact]

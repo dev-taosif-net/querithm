@@ -8,7 +8,7 @@
 // transaction has been open. The status bar keeps the quiet detail. Below 1440 px labels drop, never functions; state
 // (environment, Run/Cancel, transaction) never collapses.
 import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { useActiveTab, useTabs, type TabBinding, type TabState } from "../store/tabs";
+import { useActiveTab, type TabBinding, type TabState } from "../store/tabs";
 import { useUi } from "../store/ui";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
 import { useExecutions } from "../store/executions";
@@ -26,9 +26,10 @@ import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from "../editor/runScope";
 import { selectionScopeOf, useSelectionScope } from "../editor/selectionScopeStore";
 import { RowLimitChip } from "./RowLimitChip";
+import { estimatedPlanOnly, PER_RUN_PLAN_ONLY, planRefusal, toggleActualPlan, txRefusal } from "./runRefusal";
 import { DbTools } from "./DbTools";
 import { useSettings } from "../store/settings";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits, ENGINE_LIST, ENGINES, markEngine } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, markEngine } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { busySource, txBusyKey, TX_BUSY, useBusy, useBusyLabel, useSwitchingDatabase } from "./busy";
 import { BusyIconSwap, useShowAfter } from "./LoadingStatus";
@@ -44,8 +45,12 @@ function useRunning(tab: TabState | undefined) {
 }
 
 /** A face button and its ▾ menu, as two real buttons (each with its own name, focus ring and target). */
-function SplitButton({ face, caretLabel, menuLabel, items, caretClass = "", disabled = false, className = "", onClose }: {
-  face: ReactNode; caretLabel: string; menuLabel: string; items: () => MenuEntry[]; caretClass?: string; disabled?: boolean; className?: string; onClose?: () => void;
+function SplitButton({ face, caretLabel, menuLabel, items, caretClass = "", disabled = false, why, className = "", onClose }: {
+  face: ReactNode; caretLabel: string; menuLabel: string; items: () => MenuEntry[]; caretClass?: string;
+  disabled?: boolean;
+  /** Why the menu is off: the tooltip says it instead of the menu's name. */
+  why?: string;
+  className?: string; onClose?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const caret = useRef<HTMLButtonElement>(null);
@@ -64,7 +69,7 @@ function SplitButton({ face, caretLabel, menuLabel, items, caretClass = "", disa
         ref={caret}
         type="button"
         className={`q-tb !min-w-0 w-[18px] !px-0 rounded-l-none ${caretClass}`}
-        title={caretLabel}
+        title={why ?? caretLabel}
         aria-label={caretLabel}
         aria-haspopup="menu"
         aria-expanded={open}
@@ -375,15 +380,8 @@ function EnvPill({ color, label }: { color: string; label: string }) {
   );
 }
 
-/**
- * How Run ▾ and Plan ▾ name an engine's plans; no engine (no connection) reads as the default engine. `unavailable`
- * says why an engine without actual plans greys those items out.
- */
-function planLabels(engine: Engine | undefined): {
-  estimated: string;
-  actual: { label: string; detail: string; unavailable?: string };
-  run: { label: string; detail: string; unavailable?: string };
-} {
+/** How Run ▾ and Plan ▾ name an engine's plans; no engine (no connection) reads as the default engine. */
+function planLabels(engine: Engine | undefined): { estimated: string; actual: { label: string; detail: string }; run: { label: string; detail: string } } {
   const traits = engineTraits(engine);
   const mode = traits.actualPlan;
   switch (mode) {
@@ -391,26 +389,31 @@ function planLabels(engine: Engine | undefined): {
       return { estimated: "Estimated plan", actual: { label: "Actual plan", detail: "runs the query" }, run: { label: "Run with actual plan", detail: "runs the query" } };
     case "explainAnalyze":
       return { estimated: "Explain", actual: { label: "Explain analyze…", detail: "runs, asks first" }, run: { label: "Explain analyze…", detail: "runs, asks first" } };
-    case "none": {
-      const unavailable = `${traits.shortLabel} shows the estimated plan only`;
-      return { estimated: "Explain", actual: { label: "Actual plan", detail: "runs the query", unavailable }, run: { label: "Run with actual plan", detail: "runs the query", unavailable } };
-    }
+    case "none":
+      return { estimated: "Explain", actual: { label: "Actual plan", detail: "runs the query" }, run: { label: "Run with actual plan", detail: "runs the query" } };
     default:
       return assertNever(mode);
   }
 }
 
-/** The engines whose runs can include the actual plan ("SQL Server only"). */
-const PER_RUN_PLAN_ONLY = `${ENGINE_LIST.filter(actualPlanWithRun).map((e) => ENGINES[e].shortLabel).join(", ")} only`;
+/** A plan item that is off: a few words in the item, and the server's own reason under it, where it wraps (runRefusal.ts). */
+function planOff(engine: Engine | undefined, refused: { estimated?: string; actual?: string }, mode: "estimated" | "actual"): { unavailable?: string; note?: string } {
+  const why = refused[mode];
+  if (!why || !engine) return {};
+  const short = engineTraits(engine).actualPlan === "none" && !refused.estimated ? estimatedPlanOnly(engine) : "not available here";
+  return { unavailable: short, note: why === short ? undefined : why };
+}
 
 function runMenu(tab: TabState | undefined, engine: Engine | undefined, scope: (m: ScopeMode) => (on: boolean) => void): MenuEntry[] {
   const unavailable = tab?.profileId ? undefined : "choose a connection first";
   const id = tab?.id ?? "";
+  const { servers } = useConnections.getState();
+  const refused = { estimated: planRefusal(servers, engine, tab, "estimated"), actual: planRefusal(servers, engine, tab, "actual") };
   return [
     { label: "Run selection or whole script", hint: keyOf("query.run"), run: () => runCommand("query.run"), onHighlight: scope("auto"), unavailable },
     { label: "Run current statement", hint: keyOf("query.runStatement"), run: () => runCommand("query.runStatement"), onHighlight: scope("statement"), unavailable },
     "sep",
-    { ...planLabels(engine).run, run: () => void showPlan(id, "actual"), onHighlight: scope("auto"), unavailable: unavailable ?? planLabels(engine).run.unavailable },
+    { ...planLabels(engine).run, run: () => void showPlan(id, "actual"), onHighlight: scope("auto"), ...(unavailable ? { unavailable } : planOff(engine, refused, "actual")) },
   ];
 }
 
@@ -418,25 +421,35 @@ function runMenu(tab: TabState | undefined, engine: Engine | undefined, scope: (
 function PlanButton({ tab }: { tab: TabState | undefined }) {
   const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab?.profileId)?.engine);
   const running = useRunning(tab);
-  const off = !tab?.profileId || running;
-  const why = !tab ? "Open a query first" : !tab.profileId ? "Connect to a server first" : "Wait for the running query";
+  // The server's own refusals first (a login without SHOWPLAN): they stay when the query ends.
+  const noEstimated = useConnections((s) => planRefusal(s.servers, engine, tab, "estimated"));
+  const noActual = useConnections((s) => planRefusal(s.servers, engine, tab, "actual"));
+  const busy = !tab?.profileId || running;
+  const off = busy || !!noEstimated;
+  const why = noEstimated ?? (!tab ? "Open a query first" : !tab.profileId ? "Connect to a server first" : "Wait for the running query");
+  // Without either plan the menu has nothing to offer (but turning "on every run" off); else it says why one is off.
+  const refused = { estimated: noEstimated, actual: noActual };
   const perRun = actualPlanWithRun(engine);
   const on = !!engine && perRun && !!tab?.actualPlan;
+  const none = noEstimated && noActual && !on ? noEstimated : undefined;
   const labels = planLabels(engine);
   const id = tab?.id ?? "";
   return (
     <SplitButton
       caretLabel="Plan options"
       menuLabel="Plans"
-      disabled={off}
+      disabled={busy || !!none}
+      why={none}
       caretClass="text-muted"
       items={() => [
-        { label: labels.estimated, detail: "doesn't run", hint: keyOf("query.estimatedPlan"), run: () => void showPlan(id, "estimated") },
-        { ...labels.actual, run: () => void showPlan(id, "actual") },
+        { label: labels.estimated, detail: "doesn't run", hint: keyOf("query.estimatedPlan"), run: () => void showPlan(id, "estimated"), ...planOff(engine, refused, "estimated") },
+        { ...labels.actual, run: () => void showPlan(id, "actual"), ...planOff(engine, refused, "actual") },
         "sep",
-        perRun
-          ? { label: "Include actual plan on every run", checked: on, hint: keyOf("query.toggleActualPlan"), run: () => useTabs.getState().update(id, { actualPlan: !on }) }
-          : { label: "Include actual plan on every run", checked: false, unavailable: PER_RUN_PLAN_ONLY, run: () => {} },
+        {
+          label: "Include actual plan on every run", checked: on, hint: keyOf("query.toggleActualPlan"), run: () => toggleActualPlan(id),
+          // On, it can always be turned off.
+          ...(on ? {} : perRun ? planOff(engine, refused, "actual") : { unavailable: PER_RUN_PLAN_ONLY }),
+        },
       ]}
       face={
         <button
@@ -472,8 +485,10 @@ function TxSlot({ tab, oneRow }: { tab: TabState | undefined; oneRow: boolean })
   const offline = useConnections((s) => !!tab?.profileId && (!!s.disconnected[tab.profileId] || s.servers[tab.profileId]?.status === "error"));
   // Begin, Commit or Roll back waiting on the server: its button shows a spinner and a second click does nothing.
   const pending = useTxPending(tab?.id);
+  // The server holds no transactions (ClickHouse): its reason first, since it stays when the query ends.
+  const refusal = useConnections((s) => txRefusal(s.servers, tab?.profileId));
   if (tab && (tab.txState === "open" || tab.txState === "unknown")) return <TxGroup tab={tab} running={running} pending={pending} oneRow={oneRow} />;
-  const off = !tab?.profileId || running || offline || !!pending;
+  const off = !tab?.profileId || running || offline || !!pending || !!refusal;
   return (
     <button
       type="button"
@@ -481,7 +496,7 @@ function TxSlot({ tab, oneRow }: { tab: TabState | undefined; oneRow: boolean })
       aria-disabled={off || undefined}
       aria-busy={!!pending || undefined}
       onClick={guarded(off, () => tab && void txAction(tab.id, "begin"))}
-      title={pending ?? (!tab ? "Open a query first" : !tab.profileId ? "Connect to a server first" : running ? "Wait for the running query" : offline ? "Reconnect first" : "Begin transaction: pins a connection to this tab")}
+      title={pending ?? refusal ?? (!tab ? "Open a query first" : !tab.profileId ? "Connect to a server first" : running ? "Wait for the running query" : offline ? "Reconnect first" : "Begin transaction: pins a connection to this tab")}
       aria-label="Begin transaction (Tx)"
     >
       <BusyIconSwap busy={!!pending} size={14}><Icon name="transaction" className="text-muted" /></BusyIconSwap>

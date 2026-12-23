@@ -21,6 +21,12 @@ public sealed class TSqlLanguageService : IDialectService
     public bool IsPlainQuery(string batchText, SchemaSnapshot? schema) =>
         batchText.Length <= PlainQuery.MaxText && DeepStack.Run(() => PlainQuery.Is(TSqlParsing.ParseUncached(batchText)));
 
+    public void ReadEffect(string batchText, BatchEffect effect) => DeepStack.Run(() =>
+    {
+        TSqlBatchEffect.Read(TSqlParsing.ParseUncached(batchText), effect);
+        return true;
+    });
+
     public void Forget(string docId)
     {
         TSqlParsing.Forget(docId);

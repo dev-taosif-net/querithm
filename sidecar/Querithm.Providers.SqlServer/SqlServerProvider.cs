@@ -778,4 +778,16 @@ public sealed partial class SqlServerProvider : IDbProvider
     /// command … Operation cancelled by user." carrying error 0 of class 11 (measured on SqlClient, 2026-11-30).
     /// </summary>
     public bool IsCancelError(Exception error) => error is SqlException e && e.Errors.Cast<SqlError>().Any(x => x.Number == 0 && x.Class == 11);
+
+    /// <summary>
+    /// SqlClient gives no SQLSTATE. The server's own answers are 596 (the session was killed: it rolls back) and errors below
+    /// class 20; the driver reports a lost transport as class 20, after the errors of a batch's earlier statements.
+    /// </summary>
+    public bool OutcomeKnown(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is SqlException { Errors.Count: > 0 } sql)
+                return sql.Errors.Cast<SqlError>().Any(x => x.Number == 596) || sql.Errors.Cast<SqlError>().All(x => x.Number > 0 && x.Class < 20);
+        return false;
+    }
 }

@@ -227,10 +227,24 @@ public interface IDbProvider
 
     /// <summary>
     /// Phase D6: the error says the server could not tell whether the write took effect — a COMMIT, or a statement that
-    /// committed on its own (CockroachDB's 40003, result is ambiguous). An import or grid apply then reports the outcome as
-    /// unknown, never as "nothing was written", and sends nothing again. Default: only <see cref="CommitOutcomeUnknownException"/>.
+    /// committed on its own (CockroachDB's 40003, result is ambiguous) — or, on an engine without transactions, that a write
+    /// stopped part-way (ClickHouse). An import or grid apply then reports the outcome as unknown, never as "nothing was
+    /// written", and sends nothing again; a statement the user ran says so too (§7). A lost connection alone is not this: Core
+    /// sees that itself, and only for the statement in flight. Default: only <see cref="CommitOutcomeUnknownException"/>.
     /// </summary>
     bool OutcomeUnknown(Exception ex) => ex is CommitOutcomeUnknownException;
+
+    /// <summary>
+    /// The error settles what became of the statement although its connection is gone: it is the server's own answer (a killed
+    /// session: the server rolled the statement back), or the statement never left. Core then claims no unknown outcome.
+    /// Default: an SQLSTATE, which only a server's answer carries, except class 08 (a proxy or the server saying a connection failed).
+    /// </summary>
+    bool OutcomeKnown(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is DbException { SqlState: { Length: > 0 } state } && !state.StartsWith("08", StringComparison.Ordinal)) return true;
+        return false;
+    }
 
     /// <summary>
     /// Creates and opens a physical connection. <paramref name="file"/> is the injected grant of a file profile (Phase

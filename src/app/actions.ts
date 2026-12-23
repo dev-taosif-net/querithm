@@ -14,6 +14,7 @@ import { isDisconnected, obtainSecret, REPICK_HINT, useConnections } from "../st
 import { needsRepick } from "../connections/fileGrants";
 import { locationOf } from "../connections/auth";
 import { newTabBinding } from "./tabBinding";
+import { estimatedPlanOnly, planRefusal, txRefusal } from "./runRefusal";
 import { isUntitledTitle, objectLabel, tabTitleText } from "./tabTitle";
 import { announce } from "../store/announce";
 import { announceQueryDone } from "./announcements";
@@ -1400,6 +1401,13 @@ export const COMMIT_ENGINE_STOPPED =
 
 /** Begins, commits or rolls back the tab's transaction; a failure is toasted and returned (its message). */
 export function txAction(tabId: string, op: "begin" | "commit" | "rollback"): Promise<string | undefined> {
+  // A server without transactions (ClickHouse): the palette's command refuses in the greyed Tx button's words. Only begin:
+  // Commit and Roll back must always reach the server.
+  const refusal = op === "begin" ? txRefusal(useConnections.getState().servers, tab(tabId)?.profileId) : undefined;
+  if (refusal) {
+    toast("info", refusal);
+    return Promise.resolve(refusal);
+  }
   // One transaction action per tab at a time: a second Commit joins the first instead of sending another; another
   // action (Commit from the palette while Rollback is pending) is refused with the reason, never silently dropped.
   const pending = txPending.get(tabId)?.op;
@@ -1950,6 +1958,12 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
   const t = tab(tabId);
   const profile = profileOf(t);
   if (!t || !profile) return;
+  // The palette, Ctrl+L and Run ▾ get here too: they refuse in the greyed Plan button's words, and nothing is sent.
+  const why = planRefusal(useConnections.getState().servers, profile.engine, t, mode);
+  if (why) {
+    toast("info", why === estimatedPlanOnly(profile.engine) ? `${why}. Use Explain.` : why);
+    return;
+  }
   // Before the actual plan's confirmation: a comments-only selection is said at once, not after "Run the query?". A
   // notebook keeps no text under its tab (its cells have their own models): left to the paths below, as before.
   if (!t.notebook) {
@@ -1974,9 +1988,7 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
         break;
       }
       case "none":
-        // The sidecar refuses actual plans here; say so instead of sending a request it rejects.
-        toast("info", `${traits.shortLabel} shows the estimated plan only. Use Explain.`);
-        return;
+        return; // refused above, with the reason
       default:
         return assertNever(how);
     }

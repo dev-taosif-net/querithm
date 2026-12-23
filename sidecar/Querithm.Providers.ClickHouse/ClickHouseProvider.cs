@@ -294,6 +294,30 @@ public sealed class ClickHouseProvider : IDbProvider
         return null;
     }
 
+    /// <summary>
+    /// Codes after which a write may stand, or go on, whatever the count of written rows says: TIMEOUT_EXCEEDED (an ON CLUSTER
+    /// statement goes on in the background), SOCKET_TIMEOUT, NETWORK_ERROR, ABORTED, UNKNOWN_STATUS_OF_INSERT, UNFINISHED (a
+    /// mutation), QUERY_WAS_CANCELLED, KEEPER_EXCEPTION.
+    /// </summary>
+    static readonly HashSet<int> StoppedPartWay = [159, 209, 210, 236, 319, 341, 394, 999];
+
+    /// <summary>
+    /// ClickHouse has no transaction to roll a stopped write back: the blocks an INSERT … SELECT wrote before its error stay
+    /// (measured on 26.8). A request that never reached the server, or an error before any row was written, is a known outcome.
+    /// </summary>
+    public bool OutcomeUnknown(Exception ex)
+    {
+        if (Find<ClickHouseServerException>(ex) is { } server) return StoppedPartWay.Contains(server.ErrorCode) || server.Data.Contains(ClickHouseHttpConnection.WroteKey);
+        if (NeverSent(ex)) return false;
+        return Find<OperationCanceledException>(ex) != null || Find<IOException>(ex) != null || Find<HttpRequestException>(ex) != null;
+    }
+
+    public bool OutcomeKnown(Exception ex) => !OutcomeUnknown(ex) && (Find<ClickHouseServerException>(ex) != null || NeverSent(ex));
+
+    static bool NeverSent(Exception ex) =>
+        Find<ClickHouseConnectException>(ex) != null || FindTls(ex) != null
+        || Find<HttpRequestException>(ex) is { HttpRequestError: HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError or HttpRequestError.SecureConnectionError };
+
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null)
     {
         if (FindTls(ex) is { } tls)

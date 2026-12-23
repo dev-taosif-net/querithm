@@ -444,6 +444,8 @@ public sealed class OracleLanguageService : IDialectService
         Extra = (tokens, i) => i >= 1 && tokens[i].Is("VALUES") && tokens[i - 1].Is("BY") && i + 1 < tokens.Count && tokens[i + 1].Kind == RedactTokenKind.String ? i + 1 : -1,
     };
 
+    public void ReadEffect(string batchText, BatchEffect effect) => OracleBatchEffect.Read(batchText, DdlVerbs, effect);
+
     /// <summary>M12: the shared engine's document and scan caches (PostgreSQL's <see cref="DocumentCaches"/> holds both).</summary>
     public void Forget(string docId)
     {

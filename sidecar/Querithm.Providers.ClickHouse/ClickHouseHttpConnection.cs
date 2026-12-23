@@ -146,9 +146,41 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
             RemoteCertificateValidationCallback = endpoint.Validate,
             CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
         };
-        var http = new HttpClient(handler, disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
+        var http = new HttpClient(new FailureReader(handler, () => connection!), disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
         connection = new ClickHouseHttpConnection(new ClickHouseClientSettings(settings) { HttpClient = http }, http, endpoint, settings, connectTimeoutS);
         return connection;
+    }
+
+    /// <summary>In an error's <see cref="Exception.Data"/>: the statement may have written rows before it failed.</summary>
+    internal const string WroteKey = "Querithm.Wrote";
+
+    /// <summary>What the last response said: a failure after rows were written, or one ClickHouse itself did not answer.</summary>
+    internal bool FailedAfterWriting { get; private set; }
+
+    /// <summary>
+    /// Reads from a failed response's headers, which the driver drops, how many rows the statement had written
+    /// (<c>X-ClickHouse-Summary</c>). A 5xx without ClickHouse's own error code is a proxy's: the server may have run it all.
+    /// </summary>
+    sealed class FailureReader(HttpMessageHandler inner, Func<ClickHouseHttpConnection> owner) : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            owner().FailedAfterWriting = !response.IsSuccessStatusCode
+                && (WrittenRows(response) > 0 || ((int)response.StatusCode >= 500 && !response.Headers.Contains("X-ClickHouse-Exception-Code")));
+            return response;
+        }
+
+        static long WrittenRows(HttpResponseMessage response)
+        {
+            if (!response.Headers.TryGetValues("X-ClickHouse-Summary", out var values) || values.FirstOrDefault() is not { Length: > 0 and < 4096 } text) return 0;
+            try
+            {
+                using var summary = System.Text.Json.JsonDocument.Parse(text);
+                return summary.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object && summary.RootElement.TryGetProperty("written_rows", out var rows) && long.TryParse(rows.ToString(), out var n) ? n : 0;
+            }
+            catch (System.Text.Json.JsonException) { return 0; }
+        }
     }
 
     /// <summary>

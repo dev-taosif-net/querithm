@@ -33,7 +33,8 @@ public class Tier2ColumnTests
         "oracle" => (new OracleLanguageService(), Dialect.Oracle, "APP"),
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite, "main"),
         "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb, "main"),
-        _ => (new ClickHouseLanguageService(), Dialect.ClickHouse, "shop"),
+        "clickhouse" => (new ClickHouseLanguageService(), Dialect.ClickHouse, "shop"),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     /// <summary>A label as the engine's catalog spells an unquoted name: Oracle upper case.</summary>

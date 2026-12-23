@@ -89,6 +89,7 @@ import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import { displayKeys } from "../shortcuts";
 import * as A from "../actions";
+import { ENGINE_RUN_CAPS } from "../../testing/engineToolCaps";
 import { ENGINE_LIST } from "../../engines";
 import { tabSnapKey, useSnapshots } from "../../store/snapshots";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
@@ -1359,6 +1360,19 @@ describe("transactions", () => {
     expect(h.rpc).toHaveBeenCalledWith(method, { sessionId: "s1" });
     expect(useTabs.getState().tabs[id].txState).toBe(op === "begin" ? "open" : "none");
   });
+  it("ClickHouse: Begin transaction from the palette says the server's reason and sends nothing; Commit and Roll back still go", async () => {
+    const reason = ENGINE_RUN_CAPS.clickHouse.transactions.reason!;
+    useProfiles.setState({ profiles: [ms, pg, { id: "ch1", name: "Click", engine: "clickHouse", environment: "dev", auth: "password" } as never], groups: [] });
+    useConnections.setState({ servers: { ch1: { profileId: "ch1", sessionId: "ex", status: "connected", databases: [], caps: ENGINE_RUN_CAPS.clickHouse as never } } });
+    const id = A.newQueryTab({ profileId: "ch1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    expect(await A.txAction(id, "begin")).toBe(reason);
+    expect(h.rpc).not.toHaveBeenCalled();
+    expect(toasts()).toEqual([reason]);
+    h.rpc.mockResolvedValue({ txState: "none" });
+    await A.txAction(id, "rollback");
+    expect(h.rpc).toHaveBeenCalledWith("tx.rollback", { sessionId: "s1" });
+  });
   it("toasts a failure", async () => {
     const id = A.newQueryTab();
     await A.txAction(id, "begin");
@@ -2166,6 +2180,23 @@ describe("showPlan", () => {
     expect(toasts()).toContain(`${name} shows the estimated plan only. Use Explain.`);
     await A.showPlan(id, "estimated");
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("estimated"));
+  });
+  it.each(["estimated", "actual"] as const)("a server that reports no %s plan: the palette and the shortcut say its reason and send nothing", async (mode) => {
+    const reason = "The login lacks SHOWPLAN permission in this database.";
+    const off = { available: false, reason };
+    useConnections.setState({ servers: { ms1: { profileId: "ms1", sessionId: "ex", status: "connected", databases: [], database: "Sales", caps: { estimatedPlan: off, actualPlan: off } as never } } });
+    const id = A.newQueryTab({ profileId: "ms1", database: "sales" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    // Opening the tab reads its schema: only what runs or plans counts here.
+    const sent = () => h.rpc.mock.calls.map((c) => c[0]).filter((m) => m === "plan.get" || m === "query.execute");
+    await A.showPlan(id, mode);
+    expect(sent()).toEqual([]);
+    expect(toasts()).toEqual([reason]);
+    // The permission is one database's: in another the server decides.
+    useTabs.getState().update(id, { database: "Stock" });
+    h.rpc.mockResolvedValue({ executionId: "p9" });
+    await A.showPlan(id, mode);
+    expect(sent()).toEqual([mode === "estimated" ? "plan.get" : "query.execute"]);
   });
   it("does nothing for empty sql or a busy tab, and toasts errors", async () => {
     const id = A.newQueryTab({ profileId: "pg1" });
