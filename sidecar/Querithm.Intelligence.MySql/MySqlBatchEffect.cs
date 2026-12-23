@@ -15,6 +15,9 @@ static class MySqlBatchEffect
     static readonly HashSet<string> RowWrites = Set("INSERT UPDATE DELETE REPLACE LOAD BATCH");
     static readonly HashSet<string> Committing = Set("CREATE ALTER DROP RENAME TRUNCATE GRANT REVOKE INSTALL UNINSTALL IMPORT RESTORE FLASHBACK RECOVER");
 
+    /// <summary>What CREATE, ALTER and DROP commit the transaction for, as far as it is known; the first word after them (and OR REPLACE).</summary>
+    static readonly HashSet<string> CommittingKinds = Set("TABLE TABLES DATABASE SCHEMA INDEX UNIQUE FULLTEXT SPATIAL ONLINE IGNORE SERVER TABLESPACE VIEW USER ROLE PROCEDURE FUNCTION AGGREGATE TRIGGER EVENT SEQUENCE PACKAGE ALGORITHM DEFINER SQL");
+
     /// <summary>LOCAL, NO_WRITE_TO_BINLOG, INCREMENTAL and TABLE follow ANALYZE where it collects statistics.</summary>
     static readonly HashSet<string> Reads = Set("SELECT VALUES TABLE SHOW DESCRIBE DESC EXPLAIN SET USE HELP LOCK UNLOCK PREPARE DEALLOCATE CHECK CHECKSUM FLUSH HANDLER KILL SAVEPOINT RELEASE ANALYZE OPTIMIZE REPAIR CACHE TRACE LOCAL NO_WRITE_TO_BINLOG INCREMENTAL");
 
@@ -28,9 +31,16 @@ static class MySqlBatchEffect
     {
         effect.AutocommitMayBeOff();
         foreach (var st in MySqlSplitter.Split(text, mode))
+        {
+            if (st.Tokens.Exists(SkippedSomewhere)) effect.NotCertain();
             foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
                 if (code.Count > 0) Statement(code, mode.TiDb, effect, 0);
+        }
     }
+
+    /// <summary>The marker of a comment that is code on some servers of today only: <c>/*!80000</c> (MariaDB skips 50700 to 99999, MySQL what is newer than itself) and <c>/*M!</c>.</summary>
+    static bool SkippedSomewhere(MySqlToken t) =>
+        t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*", StringComparison.Ordinal) && MySqlTokenizer.Executable(t.Text, 0) is { } e && (e.Maria || e.Version >= 50700);
 
     static bool Is(List<MySqlToken> code, int i, string word) => i < code.Count && code[i].Is(word);
 
@@ -80,16 +90,22 @@ static class MySqlBatchEffect
         else if (Committing.Contains(code[0].Text) && code[0].Kind == MySqlTokenKind.Word)
         {
             // A temporary table goes with the connection, and making or dropping one commits nothing.
-            if (Is(code, 1, "TEMPORARY") || (Is(code, 1, "OR") && Is(code, 3, "TEMPORARY"))) effect.Statement(WriteEffect.None);
-            else effect.CommittingWrite();
+            var kind = Is(code, 1, "OR") ? 3 : 1;
+            if (Is(code, kind, "TEMPORARY") || (Is(code, 0, "DROP") && Is(code, 1, "PREPARE"))) effect.Statement(WriteEffect.None);
+            else
+            {
+                // TiDB keeps statistics and bindings beside the transaction, MySQL has kinds of its own (INSTANCE, RESOURCE GROUP), and IMPORT and RESTORE are no DDL.
+                if (code[0].Text.ToUpperInvariant() is "CREATE" or "ALTER" or "DROP" ? kind >= code.Count || !CommittingKinds.Contains(code[kind].Text) : Is(code, 0, "IMPORT") || Is(code, 0, "RESTORE")) effect.MayEnd();
+                effect.CommittingWrite();
+            }
         }
         else if (Is(code, 0, "SET") && (Is(code, 1, "PASSWORD") || (Is(code, 1, "DEFAULT") && Is(code, 2, "ROLE"))))
         {
             if (tidb) effect.MayEnd(); // TiDB writes it beside the open transaction (measured for the role)
             effect.CommittingWrite();
         }
-        else if (Of(code) is var kind && kind == WriteEffect.Possible) effect.Call();
-        else effect.Statement(kind);
+        else if (Of(code) is var does && does == WriteEffect.Possible) effect.Call();
+        else effect.Statement(does);
     }
 
     /// <summary>ANALYZE [LOCAL | NO_WRITE_TO_BINLOG] TABLE collects statistics; MariaDB's ANALYZE &lt;statement&gt; runs one.</summary>

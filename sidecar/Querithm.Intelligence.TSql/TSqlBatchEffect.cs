@@ -19,9 +19,21 @@ static class TSqlBatchEffect
     public static void Read(ParsedScript parsed, BatchEffect effect)
     {
         effect.AutocommitMayBeOff(); // IMPLICIT_TRANSACTIONS
-        foreach (var batch in parsed.Script?.Batches ?? []) Statements(batch.Statements, effect);
+        foreach (var batch in parsed.Script?.Batches ?? [])
+        {
+            if (NamesParseOnly(batch)) effect.NotCertain();
+            Statements(batch.Statements, effect);
+        }
         // A syntax this parser does not know: the server may.
         if (parsed.Errors.Count > 0) effect.Call();
+    }
+
+    /// <summary>SET PARSEONLY acts while the batch is parsed, wherever it stands: what is before it does not run either (measured).</summary>
+    static bool NamesParseOnly(TSqlBatch batch)
+    {
+        for (var i = Math.Max(0, batch.FirstTokenIndex); i <= batch.LastTokenIndex; i++)
+            if (string.Equals(batch.ScriptTokenStream[i].Text, "PARSEONLY", StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 
     /// <summary>One pass with its own stack: a script may nest deeper than a recursion can go.</summary>
@@ -93,10 +105,18 @@ static class TSqlBatchEffect
         WaitForStatement { Statement: { } waited } => Of(waited),
         RestoreStatement or BulkInsertBase or ReceiveStatement or SendStatement or TextModificationStatement or EnableDisableTriggerStatement => WriteEffect.Write,
         // Every other CREATE, ALTER, DROP, GRANT, DENY and REVOKE: the AST has a class for each object kind.
-        _ => Verbs.Any(v => statement.GetType().Name.StartsWith(v, StringComparison.Ordinal)) ? WriteEffect.Write : WriteEffect.None,
+        _ when Named(statement, Verbs) => WriteEffect.Write,
+        _ when Named(statement, Reads) => WriteEffect.None,
+        _ => WriteEffect.Possible, // RECONFIGURE, a conversation's statements, and what a later parser adds
     };
 
-    static readonly string[] Verbs = ["Create", "Alter", "Drop", "Grant", "Deny", "Revoke", "Rename"];
+    static bool Named(TSqlStatement statement, string[] verbs) => Array.Exists(verbs, v => statement.GetType().Name.StartsWith(v, StringComparison.Ordinal));
+
+    static readonly string[] Verbs = ["Create", "Alter", "Drop", "Grant", "Deny", "Revoke", "Rename", "Add", "Copy", "Restore"];
+
+    /// <summary>Change no data and no object: variables, cursors, settings, messages, keys opened for the session, backups, KILL.</summary>
+    static readonly string[] Reads = ["Set", "PredicateSet", "Declare", "Print", "RaiseError", "Open", "Close", "Fetch", "Deallocate", "ReadText", "Use", "Save", "WaitFor", "Break", "Continue",
+        "ExecuteAs", "Revert", "LineNo", "Checkpoint", "Backup", "Kill", "UpdateStatistics", "GetConversationGroup", "Shutdown"];
 
     static WriteEffect Rows(DataModificationSpecification? s) => Own(s) ? WriteEffect.None : WriteEffect.Write;
 

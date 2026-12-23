@@ -758,7 +758,7 @@ public sealed class ExecutionService : IAsyncDisposable
                             if (counted) messages.Stop();
                             progress.Sent(batch);
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
-                            progress.Answered(batch, hadError);
+                            progress.Answered(batch, hadError || ct.IsCancellationRequested); // a stopped one may return normally, below
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
                             // A cancel requested before the driver came back stopped the statement even when the driver
@@ -908,7 +908,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (TransactionEndedUnder(txWasOpen, cancelled || hadError, session, conn)) session.TransactionLost();
                     // SQL Server with XACT_ABORT ON rolls the transaction back on a cancel or an error (B0 row 3). Querithm
                     // never does, but the user is told that the transaction they had open is gone.
-                    if (txWasOpen && (cancelled || hadError) && conn.IsOpen && session.TxState == TxState.None)
+                    if (txWasOpen && (cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
                 }
@@ -916,13 +916,14 @@ public sealed class ExecutionService : IAsyncDisposable
                 // From here on the connection is the pool's or the session's pin — unless the escalation closed it.
                 var aborted = exec.LetGo();
                 if (aborted) await exec.WaitAbortCloseAsync().ConfigureAwait(false);
-                if (!nothingOpen && (aborted || !conn.IsOpen)) TellOutcome(null, closed: true); // lost after the last answer, or while the state was read
-                if ((aborted || !conn.IsOpen) && session.Pinned == conn)
+                var gone = aborted || !conn.IsOpen; // once, for both: what is told of a loss is told with the pin's end
+                if (gone && !nothingOpen) TellOutcome(null, closed: true); // lost after the last answer, or while the state was read
+                if (gone && session.Pinned == conn)
                 {
                     // Lost the pinned connection: its transaction is gone (and an in-memory database with it); tell the user.
                     var lost = await _sessions.ConnectionLostAsync(session, conn).ConfigureAwait(false);
-                    if ((session.InMemory ? lost : transactionGone) is { } gone)
-                        Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = gone, Ts = Time.NowMs() }, server: false);
+                    if ((session.InMemory ? lost : transactionGone) is { } text)
+                        Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, Ts = Time.NowMs() }, server: false);
                 }
                 else if (aborted) await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
                 // Not pinned after a successful state read = no transaction: straight back to the pool; otherwise the pool

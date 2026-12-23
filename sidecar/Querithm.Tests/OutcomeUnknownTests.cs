@@ -563,6 +563,17 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData("SHOWPLAN skips", Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1\nGO\nSET SHOWPLAN_XML ON\nGO\nCOMMIT\nGO\nSET SHOWPLAN_XML OFF\nGO\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a trigger in TRY", Engine.Mssql, "none", "BEGIN TRAN; BEGIN TRY INSERT dbo.notes VALUES (1) END TRY BEGIN CATCH INSERT dbo.errors VALUES (1) END CATCH\nGO\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a quoted name", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT \"cockroach_restart\";\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT \"cockroach_restart\";\nSELECT id FROM orders", "orders", 1, "")]
+    // Found by its second review: what is no commit was read as one, and a lost COMMIT or a rollback was passed over.
+    [InlineData("DROP of a private table", Engine.Oracle, "open", "INSERT INTO notes VALUES (1);\nDROP TABLE ora$ptt_work;\nCOMMIT", "COMMIT", 1, "C")]
+    [InlineData("DROP of a private table", Engine.Oracle, "open", "INSERT INTO notes VALUES (1);\nDROP TABLE ora$ptt_work;\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("CREATE of a private table that stays", Engine.Oracle, "open", "INSERT INTO notes VALUES (1);\nCREATE PRIVATE TEMPORARY TABLE ora$ptt_work (id NUMBER) ON COMMIT PRESERVE DEFINITION;\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("DROP PREPARE", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nDROP PREPARE s;\nCOMMIT", "COMMIT", 1, "C")]
+    [InlineData("DROP PREPARE", Engine.MySql, "open", "INSERT INTO notes VALUES (1);\nDROP PREPARE s;\nSELECT id FROM orders", "orders", 1, "R")]
+    [InlineData("DROP STATS", Engine.TiDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nDROP STATS notes;\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("a skipped comment", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\n/*!50700 CREATE TABLE more (id INT) */;\nCOMMIT", "COMMIT", 1, "C")]
+    [InlineData("a quoted capital", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT \"COCKROACH_RESTART\";\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT \"COCKROACH_RESTART\";\nCOMMIT", "COMMIT", 1, "C")]
+    [InlineData("PARSEONLY skips its batch", Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1\nGO\nCOMMIT; SET PARSEONLY ON\nGO\nSET PARSEONLY OFF\nGO\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("PARSEONLY skips its batch", Engine.Mssql, "none", "BEGIN TRAN; UPDATE dbo.notes SET id = 1\nGO\nCOMMIT; IF 1 = 1 BEGIN SET PARSEONLY ON END\nGO\nSET PARSEONLY OFF\nGO\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("force_savepoint_restart", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT a;\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT a;\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("SHOW COMMIT TIMESTAMP commits", Engine.CockroachDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSHOW COMMIT TIMESTAMP", "SHOW", 1, "A")]
     [InlineData("a commit, then nothing certain", Engine.MySql, "open", "OPTIMIZE TABLE orders", "orders", 1, "A")]
@@ -594,6 +605,10 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.Pg, "open", "DO $$ BEGIN DELETE FROM notes; END $$;\nSELECT id FROM orders", "R")]
     [InlineData(Engine.Pg, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSAVEPOINT a;\nROLLBACK TO a;\nSELECT id FROM orders", "R")]
     [InlineData(Engine.MySql, "none", "SET autocommit = 1;\nBEGIN;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "R")]
+    [InlineData(Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nCREATE OR REPLACE VIEW v AS SELECT 1;\nSELECT id FROM orders", "")]
+    [InlineData(Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\n/*!50001 CREATE ALGORITHM=UNDEFINED */ /*!50013 DEFINER=`a`@`b` SQL SECURITY DEFINER */ /*!50001 VIEW `v` AS SELECT 1 */;\nSELECT id FROM orders", "")]
+    [InlineData(Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nCREATE SPATIAL INDEX place ON notes (at);\nSELECT id FROM orders", "")]
+    [InlineData(Engine.MySql, "none", "/*!40101 SET NAMES utf8mb4 */;\n/*!80000 SET SESSION information_schema_stats_expiry = 0 */;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "")]
     [InlineData(Engine.Oracle, "none", "BEGIN close_month; COMMIT; END;\n/\nSELECT id FROM orders", "")]
     [InlineData(Engine.Oracle, "open", "INSERT INTO notes VALUES (1);\nCOMMIT;\nSELECT id FROM orders", "")]
     [InlineData(Engine.Oracle, "open", "COMMIT;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "R")]
@@ -638,6 +653,27 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         rig.Sessions.TransactionEnded += _ => SpinWait.SpinUntil(() => !conn.IsOpen, Wait); // after the pool got it back: closed before the run looks again
         var (state, warnings) = await rig.Run(script);
         Assert.Equal((ExecState.Done, ""), (state, Codes(warnings)));
+        Assert.False(conn.IsOpen);
+    }
+
+    /// <summary>The same, but the statement failed and the server ended the transaction with it (XACT_ABORT ON): the user is told that the work is gone, whoever closes the connection first.</summary>
+    [Fact]
+    public async Task A_rollback_by_the_server_is_told_also_when_the_pool_closes_the_connection()
+    {
+        await using var rig = new Rig(Of(Engine.Mssql).Language, Engine.Mssql);
+        await rig.StartIn("open");
+        var conn = rig.Session.Pinned!;
+        rig.Sessions.ForgetPools(rig.Session.Profile.Id);
+        rig.Sessions.TransactionEnded += _ => SpinWait.SpinUntil(() => !conn.IsOpen, Wait);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            cmd.Fake.TxDepth = 0;
+            return Task.FromException<FakeResult>(new ServerError("22012"));
+        };
+        var (state, warnings) = await rig.Run("UPDATE dbo.notes SET id = 1; UPDATE orders SET id = 1 / 0");
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Contains("its changes were rolled back", Assert.Single(warnings));
         Assert.False(conn.IsOpen);
     }
 
@@ -786,6 +822,10 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.TiDb, "TRACE SELECT 1", WriteEffect.None)]
     [InlineData(Engine.TiDb, "BEGIN PESSIMISTIC; UPDATE t SET a = 1", WriteEffect.None)]
     [InlineData(Engine.TiDb, "BEGIN OPTIMISTIC; UPDATE t SET a = 1; COMMIT", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "ADD SIGNATURE TO dbo.p BY CERTIFICATE c", WriteEffect.Write)]
+    [InlineData(Engine.Mssql, "USE x; SET NOCOUNT ON; DECLARE @a int = 1; SET @a = 2; PRINT @a; RAISERROR('x', 10, 1); WAITFOR DELAY '00:00:01'; CHECKPOINT; EXECUTE AS USER = 'u'; REVERT", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "DECLARE @id int; DECLARE c CURSOR FOR SELECT id FROM t; OPEN c; FETCH NEXT FROM c INTO @id; WHILE @@FETCH_STATUS = 0 BEGIN IF @id = 5 BREAK; FETCH NEXT FROM c INTO @id; CONTINUE END; CLOSE c; DEALLOCATE c", WriteEffect.None)]
+    [InlineData(Engine.Mssql, "UPDATE STATISTICS t; KILL 55; SAVE TRAN a; BACKUP DATABASE x TO DISK = 'x.bak'", WriteEffect.None)]
     // Oracle
     [InlineData(Engine.Oracle, "MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET a = 1", WriteEffect.Write)]
     [InlineData(Engine.Oracle, "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", WriteEffect.None)]
@@ -840,6 +880,11 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.Pg, "ANALYZE t", WriteEffect.None, false)]
     [InlineData(Engine.Pg, "ALTER TABLE t ADD COLUMN b int", WriteEffect.None, false)]
     [InlineData(Engine.Oracle, "CREATE PRIVATE TEMPORARY TABLE ora$ptt_t (id NUMBER)", WriteEffect.None, false)]
+    [InlineData(Engine.Oracle, "CREATE PRIVATE TEMPORARY TABLE ora$ptt_t (id NUMBER) ON COMMIT DROP DEFINITION", WriteEffect.None, false)]
+    [InlineData(Engine.Oracle, "CREATE PRIVATE TEMPORARY TABLE ora$ptt_t (id NUMBER) ON COMMIT PRESERVE DEFINITION", WriteEffect.None, true)]
+    [InlineData(Engine.Oracle, "DROP TABLE ora$ptt_t", WriteEffect.None, true)]
+    [InlineData(Engine.Oracle, "DROP TABLE app.\"ORA$PTT_T\" PURGE", WriteEffect.None, true)]
+    [InlineData(Engine.MySql, "DROP PREPARE s", WriteEffect.None, false)]
     [InlineData(Engine.Oracle, "COMMIT; INSERT INTO t VALUES (1)", WriteEffect.None, true)]
     [InlineData(Engine.MySql, "DROP TABLE t", WriteEffect.Write, true)]
     [InlineData(Engine.MySql, "CREATE TEMPORARY TABLE x (id INT); INSERT INTO t VALUES (1)", WriteEffect.None, false)]
@@ -865,6 +910,16 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         var effect = new BatchEffect(inTransaction: true);
         Of(engine).Language.ReadEffect(batch, effect);
         Assert.Equal((expected, commitsEarlierWork), (effect.Lasting, effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork));
+    }
+
+    /// <summary>Statements the parser knows and no list of the reader does. (A text it cannot parse reads as possible too.)</summary>
+    [Theory]
+    [InlineData("RECONFIGURE")]
+    [InlineData("DECLARE @h uniqueidentifier; END CONVERSATION @h")]
+    public void A_T_SQL_statement_no_list_knows_may_write(string batch)
+    {
+        Assert.Empty(TSqlParsing.ParseUncached(batch).Errors);
+        Assert.Equal(WriteEffect.Possible, Lasting(Engine.Mssql, batch));
     }
 
     /// <summary>

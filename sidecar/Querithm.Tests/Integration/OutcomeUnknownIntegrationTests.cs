@@ -95,7 +95,7 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
     /// <summary>
     /// What the dialect readers take for a commit is one on the server: a row inserted in an open transaction, then the
     /// statement, then a look from another connection. A reader that misses one tells the user of a rollback that did not
-    /// happen. The list holds what the servers' documentation names, and near misses.
+    /// happen. The list holds what the servers' documentation names, and near misses; what stands before <c>=></c> runs before the row.
     /// </summary>
     [IntegrationTheory]
     [InlineData("mysql")]
@@ -111,26 +111,32 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
             [
                 "CREATE TABLE q_more (id int)", "ALTER TABLE q_more ADD b int", "CREATE INDEX q_ix ON q_more (b)", "RENAME TABLE q_more TO q_more2", "TRUNCATE TABLE q_more2", "DROP TABLE q_more2",
                 "CREATE TEMPORARY TABLE q_temp (id int)", "DROP TEMPORARY TABLE q_temp", "CREATE VIEW q_view AS SELECT 1 AS a", "DROP VIEW q_view",
+                "CREATE TABLE q_more (id int)", "ALTER IGNORE TABLE q_more ADD c int", "ALTER ONLINE TABLE q_more ADD d int", "DROP TABLE q_more",
+                "CREATE SERVER q_server FOREIGN DATA WRAPPER mysql OPTIONS (HOST '127.0.0.1')", "DROP SERVER q_server",
                 "ANALYZE TABLE q_commit", "CACHE INDEX q_commit IN default", "OPTIMIZE TABLE q_commit", "REPAIR TABLE q_commit", "CHECK TABLE q_commit", "CHECKSUM TABLE q_commit",
                 "FLUSH TABLES", "FLUSH STATUS", "LOCK TABLES q_commit READ", "UNLOCK TABLES", "BEGIN", "START TRANSACTION", "SET @x = 1", "SET autocommit = 0; SET autocommit = 1",
-                "GRANT SELECT ON *.* TO 'q_nobody'@'%'", "SELECT 1", "SAVEPOINT a", "PREPARE s FROM 'SELECT 1'", "EXPLAIN ANALYZE SELECT * FROM q_commit", "SHOW TABLES", "KILL QUERY 4294967290",
+                "GRANT SELECT ON *.* TO 'q_nobody'@'%'", "SELECT 1", "SAVEPOINT a", "PREPARE s FROM 'SELECT 1'", "PREPARE s FROM 'SELECT 1' => DROP PREPARE s", "PREPARE s FROM 'SELECT 1' => DEALLOCATE PREPARE s", "EXPLAIN ANALYZE SELECT * FROM q_commit", "SHOW TABLES", "KILL QUERY 4294967290",
                 "LOAD INDEX INTO CACHE q_commit", engine == "mariadb" ? "SET DEFAULT ROLE NONE" : "SET DEFAULT ROLE NONE TO 'q_nobody'@'%'",
+                .. engine == "tidb" ? Array.Empty<string>() : ["CREATE TABLE q_place (p point NOT NULL)", "CREATE SPATIAL INDEX q_sx ON q_place (p)", "DROP TABLE q_place"],
                 .. engine == "mysql" ? ["LOCK INSTANCE FOR BACKUP", "UNLOCK INSTANCE", "SET ROLE NONE", "SET completion_type = 0"] : Array.Empty<string>(),
                 .. engine == "mariadb" ? ["SET STATEMENT max_statement_time = 0 FOR CREATE TABLE q_for (id int)", "SET STATEMENT max_statement_time = 0 FOR SELECT 1", "BEGIN NOT ATOMIC SELECT 1; END", "BEGIN NOT ATOMIC COMMIT; END"] : Array.Empty<string>(),
-                .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "BEGIN PESSIMISTIC", "BEGIN OPTIMISTIC", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2"] : Array.Empty<string>(),
+                .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "BEGIN PESSIMISTIC", "BEGIN OPTIMISTIC", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2",
+                                     "DROP STATS q_commit", "CREATE SESSION BINDING FOR SELECT id FROM q_commit USING SELECT id FROM q_commit", "CREATE GLOBAL BINDING FOR SELECT id FROM q_commit USING SELECT id FROM q_commit"] : Array.Empty<string>(),
             ],
             "crdb" =>
             [
                 "CREATE TABLE q_more (id int)", "ALTER TABLE q_more ADD COLUMN b int", "CREATE INDEX q_ix ON q_more (b)", "COMMENT ON TABLE q_more IS 'x'", "GRANT SELECT ON q_more TO public", "REVOKE SELECT ON q_more FROM public",
                 "TRUNCATE q_more", "CREATE TABLE q_as AS SELECT 1 AS a", "CREATE VIEW q_view AS SELECT 1 AS a", "CREATE MATERIALIZED VIEW q_mat AS SELECT 1 AS a", "REFRESH MATERIALIZED VIEW q_mat", "ANALYZE q_commit",
                 "CREATE STATISTICS q_stat FROM q_commit", "CREATE ROLE q_role", "DROP ROLE q_role", "DROP TABLE q_more", "EXPLAIN CREATE TABLE q_plan (id int)", "SELECT 1", "SET application_name = 'x'", "SAVEPOINT a",
-                "EXPLAIN ANALYZE SELECT * FROM q_commit", "UPSERT INTO q_commit VALUES (7)", "RELEASE SAVEPOINT cockroach_restart", "SHOW COMMIT TIMESTAMP",
+                "EXPLAIN ANALYZE SELECT * FROM q_commit", "UPSERT INTO q_commit VALUES (7)", "SAVEPOINT cockroach_restart => RELEASE SAVEPOINT cockroach_restart", "SHOW COMMIT TIMESTAMP",
             ],
             _ =>
             [
                 "CREATE TABLE q_more (id NUMBER)", "COMMENT ON TABLE q_more IS 'x'", "ALTER TABLE q_more ADD b NUMBER", "TRUNCATE TABLE q_more", "ANALYZE TABLE q_more COMPUTE STATISTICS", "RENAME q_more TO q_more2", "DROP TABLE q_more2 PURGE",
                 "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", "SET ROLE ALL", "LOCK TABLE q_commit IN ROW SHARE MODE", "SELECT 1 FROM dual", "SAVEPOINT a", "BEGIN NULL; END;", "BEGIN COMMIT; END;",
-                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_q (id NUMBER)", "EXPLAIN PLAN FOR SELECT 1 FROM dual", "ALTER SYSTEM FLUSH SHARED_POOL",
+                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_q (id NUMBER)", "CREATE PRIVATE TEMPORARY TABLE ora$ptt_p (id NUMBER) ON COMMIT PRESERVE DEFINITION",
+                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_f (id NUMBER) => DROP TABLE ora$ptt_f", "CREATE PRIVATE TEMPORARY TABLE ora$ptt_g (id NUMBER) => TRUNCATE TABLE ora$ptt_g",
+                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_d (id NUMBER) ON COMMIT PRESERVE DEFINITION => DROP TABLE ora$ptt_d", "CREATE PRIVATE TEMPORARY TABLE ora$ptt_e (id NUMBER) ON COMMIT PRESERVE DEFINITION => TRUNCATE TABLE ora$ptt_e", "EXPLAIN PLAN FOR SELECT 1 FROM dual", "ALTER SYSTEM FLUSH SHARED_POOL",
             ],
         };
         var (provider, profile, secret) = Server(engine);
@@ -165,16 +171,19 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
             {
                 await using var tab = await Open(database);
                 await provider.Transactions.BeginAsync(tab, CancellationToken.None);
-                if (statements[i].StartsWith("RELEASE")) await Exec(tab, statements[i]["RELEASE ".Length..]); // it is set before the first statement
+                var parts = statements[i].Split(" => ");
+                foreach (var before in parts[..^1]) await Exec(tab, before);
                 await Exec(tab, $"INSERT INTO q_commit VALUES ({100 + i})");
-                string? error = null;
-                try { await Exec(tab, statements[i]); }
-                catch (Exception ex) when (ex is System.Data.Common.DbException or NotSupportedException) { error = ex.Message; }
                 // CockroachDB: a plain read would wait for the row the open transaction holds.
                 var held = engine == "crdb" ? " FOR UPDATE SKIP LOCKED" : "";
-                var committed = Convert.ToInt64(await Exec(outside, $"SELECT COUNT(*) FROM (SELECT id FROM q_commit WHERE id = {100 + i}{held}) x")) == 1;
+                async Task<bool> Committed() => Convert.ToInt64(await Exec(outside, $"SELECT COUNT(*) FROM (SELECT id FROM q_commit WHERE id = {100 + i}{held}) x")) == 1;
+                Assert.False(await Committed(), $"{engine}: committed before {parts[^1]} ran");
+                string? error = null;
+                try { await Exec(tab, parts[^1]); }
+                catch (Exception ex) when (ex is System.Data.Common.DbException or NotSupportedException) { error = ex.Message; }
+                var committed = await Committed();
                 var effect = new BatchEffect(inTransaction: true);
-                provider.Language.ReadEffect(statements[i], effect);
+                provider.Language.ReadEffect(parts[^1], effect);
                 var read = effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork;
                 var line = $"{engine}: {statements[i]}: committed {committed}, read as {read}{(error == null ? "" : $" ({error})")}";
                 output.WriteLine(line);
@@ -184,6 +193,45 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
         }
         finally { await Clean(); }
         Assert.Empty(wrong);
+    }
+
+    /// <summary>
+    /// Two rules of SQL Server that leave the reading uncertain: a trigger's ROLLBACK ends the transaction although a TRY takes
+    /// its error, so what the CATCH writes stands on its own; and SET PARSEONLY acts while its batch is parsed, so the COMMIT
+    /// before it does not run.
+    /// </summary>
+    [IntegrationFact]
+    public async Task On_SQL_Server_a_trigger_in_a_TRY_ends_the_transaction_and_PARSEONLY_skips_its_whole_batch()
+    {
+        var (provider, profile, secret) = Server("mssql");
+        await using var outside = await provider.OpenAsync(profile, secret, "tempdb", null, CancellationToken.None);
+        async Task<object?> Exec(System.Data.Common.DbConnection c, string sql)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            return await cmd.ExecuteScalarAsync();
+        }
+        async Task Clean() => await Exec(outside, "DROP TABLE IF EXISTS dbo.q_try, dbo.q_try_log");
+        await Clean();
+        await Exec(outside, "CREATE TABLE dbo.q_try (id int)");
+        await Exec(outside, "CREATE TABLE dbo.q_try_log (id int)");
+        await Exec(outside, "CREATE TRIGGER dbo.q_try_t ON dbo.q_try AFTER INSERT AS ROLLBACK");
+        try
+        {
+            await using (var tab = await provider.OpenAsync(profile, secret, "tempdb", null, CancellationToken.None))
+            {
+                var open = await Exec(tab, "SET XACT_ABORT OFF; BEGIN TRAN; BEGIN TRY INSERT dbo.q_try VALUES (1) END TRY BEGIN CATCH INSERT dbo.q_try_log VALUES (1) END CATCH; SELECT @@TRANCOUNT");
+                Assert.Equal((0, 1), (Convert.ToInt32(open), Convert.ToInt32(await Exec(outside, "SELECT COUNT(*) FROM dbo.q_try_log"))));
+                await Exec(tab, "BEGIN TRAN; INSERT dbo.q_try_log VALUES (2)");
+                foreach (var skipped in new[] { "COMMIT; SET PARSEONLY ON", "COMMIT; IF 1 = 1 BEGIN SET PARSEONLY ON END" })
+                {
+                    await Exec(tab, skipped);
+                    await Exec(tab, "SET PARSEONLY OFF");
+                    Assert.Equal((skipped, 1), (skipped, Convert.ToInt32(await Exec(tab, "SELECT @@TRANCOUNT"))));
+                }
+            }
+        }
+        finally { await Clean(); }
     }
 
     /// <summary>ODP.NET commits each statement unless Querithm began the transaction: a typed SET TRANSACTION does not change that.</summary>

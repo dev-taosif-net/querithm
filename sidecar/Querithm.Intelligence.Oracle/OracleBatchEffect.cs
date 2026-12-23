@@ -34,13 +34,28 @@ static class OracleBatchEffect
                 effect.Statement(WriteEffect.Write);
                 effect.MayEnd(); // the documentation says it does not; not measured (the fixture's user may not run it)
             }
-            else if (verb == "CREATE" && code.Count > 2 && code[1].Is("PRIVATE") && code[2].Is("TEMPORARY")) effect.Statement(WriteEffect.None); // the session's own; commits nothing
+            else if ((verb == "CREATE" && code.Count > 2 && code[1].Is("PRIVATE") && code[2].Is("TEMPORARY")) || (verb is "DROP" or "TRUNCATE" && PrivateTable(code)))
+            {
+                // The session's own table. One that goes at the end of the transaction commits nothing; one that stays (ON COMMIT
+                // PRESERVE DEFINITION) commits when it is made and dropped, against the documentation (both measured on 23.26). A
+                // DROP does not show which it is.
+                if (verb != "CREATE" || code.Exists(t => t.Is("PRESERVE")))
+                {
+                    effect.MayEnd();
+                    effect.ImpliedCommit(chain: held);
+                }
+                effect.Statement(WriteEffect.None);
+            }
             else if (ddlVerbs.Contains(verb)) effect.CommittingWrite(chain: held);
             else if (RowWrites.Contains(verb)) effect.Statement(WriteEffect.Write);
             else if (Reads.Contains(verb)) effect.Statement(WriteEffect.None);
             else Hidden(code, held, effect);
         }
     }
+
+    /// <summary>DROP or TRUNCATE TABLE of a name with the prefix the server demands for a private temporary table (its default, PRIVATE_TEMP_TABLE_PREFIX).</summary>
+    static bool PrivateTable(List<OracleToken> code) =>
+        code.Count > 2 && code[1].Is("TABLE") && code.Skip(2).Any(t => t.Text.TrimStart('"').StartsWith("ORA$PTT_", StringComparison.OrdinalIgnoreCase));
 
     static void Hidden(List<OracleToken> code, bool held, BatchEffect effect)
     {

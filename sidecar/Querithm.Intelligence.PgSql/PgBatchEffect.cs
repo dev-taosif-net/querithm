@@ -53,7 +53,7 @@ static class PgBatchEffect
             if (Is(words, 0, "ANALYZE")) effect.ImpliedCommit();
             else effect.CommittingWrite();
         }
-        else if (cockroach && ((Is(words, 0, "RELEASE") && words[^1].Text.Trim('"').Equals("cockroach_restart", StringComparison.OrdinalIgnoreCase))
+        else if (cockroach && ((Is(words, 0, "RELEASE") && (words[^1].Is("cockroach_restart") || words[^1] is { Kind: PgTokenKind.QuotedIdent, Text: "\"cockroach_restart\"" }))
                                || (Is(words, 0, "SHOW") && Is(words, 1, "COMMIT") && Is(words, 2, "TIMESTAMP"))))
         {
             effect.ImpliedCommit();
