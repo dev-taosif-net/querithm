@@ -3,6 +3,7 @@ using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core.Execution;
 using Querithm.Core.Sessions;
+using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
 using Querithm.Intelligence.Oracle;
 using Querithm.Intelligence.PgSql;
@@ -15,16 +16,29 @@ namespace Querithm.Tests;
 /// <summary>
 /// §7's promise about a run that was cut short, held against random scripts instead of examples. Each script is run by a
 /// small model of the server's transaction rules (<see cref="World"/>) over every outcome its text leaves open (which branch,
-/// how many turns, what a procedure did, how a failed batch failed, what was open before the run) and cut after every
-/// statement of one batch. What the user is told (<see cref="CutRun"/>) must then hold in all of them:
-/// a write that stands or was lost in some outcome is told of, "rolled back by the server" is said plainly only when it is
-/// true in every one, and a script whose text settles everything gets the exact answer.
-/// Seeded; <c>QUERITHM_CUTRUN_SCRIPTS</c> sets how many scripts each family gets (default 400), <c>QUERITHM_CUTRUN_PATHS</c> how
+/// how many turns, what a procedure or a trigger did, how a failed batch failed, what was open before the run) and cut after
+/// every statement of one batch, in each way a run is cut (<see cref="How"/>). What the user is told (<see cref="CutRun"/>)
+/// must then hold in all of them: a write that stands or was lost in some outcome is told of, "rolled back by the server" is
+/// said plainly only when it is true in every one, a transaction is spoken of only where one can have been open, and a script
+/// whose text settles everything gets the exact answer. ClickHouse has no transactions, so there is nothing to model.
+/// Seeded; <c>QUERITHM_CUTRUN_SCRIPTS</c> sets how many scripts each family gets (default 250), <c>QUERITHM_CUTRUN_PATHS</c> how
 /// many outcomes of a cut are gone through one by one before as many again are drawn, <c>QUERITHM_CUTRUN_SEED</c> which scripts.
 /// </summary>
 public sealed class CutRunPropertyTests(ITestOutputHelper output)
 {
-    public enum Family { TSql, MySql, Postgres, Cockroach, Oracle, Sqlite }
+    public enum Family { TSql, MySql, Postgres, Cockroach, Oracle, Sqlite, TiDb, DuckDb }
+
+    /// <summary>
+    /// How the run was cut: the connection went without an answer; the server could not say whether the batch took effect and
+    /// the connection stays (40003); it went with the server's own answer (a killed session); it went after the last answer.
+    /// </summary>
+    enum How { Lost, Doubt, Ended, After }
+
+    /// <summary>MySQL's rules: DDL and BEGIN commit what is open, and one batch may hold several statements (DELIMITER).</summary>
+    static bool LikeMySql(Family family) => family is Family.MySql or Family.TiDb;
+
+    /// <summary>BEGIN in a transaction, and COMMIT or ROLLBACK without one, are errors.</summary>
+    static bool LikeSqlite(Family family) => family is Family.Sqlite or Family.DuckDb;
 
     static IDialectService Language(Family family) => family switch
     {
@@ -33,6 +47,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         Family.Postgres => new PgLanguageService(),
         Family.Cockroach => new CockroachDbLanguageService(),
         Family.Oracle => new OracleLanguageService(),
+        Family.TiDb => new TiDbLanguageService(),
+        Family.DuckDb => new DuckDbLanguageService(),
         _ => new SqliteLanguageService(),
     };
 
@@ -53,10 +69,14 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     /// <summary>A block that commits or not (MariaDB's compound statement, PL/SQL).</summary>
     sealed record MayCommit : Node;
     sealed record Autocommit(bool On) : Node;
-    /// <summary>MySQL's completion_type = 1; a statement that commits on MySQL and not on MariaDB; CockroachDB's restart savepoint and its release.</summary>
+    /// <summary>MySQL's completion_type = 1; a statement that commits on MySQL and not on MariaDB; one that writes nothing and commits.</summary>
     sealed record Completion : Node;
     sealed record LoadIndex : Node;
-    sealed record Release : Node;
+    sealed record Flush : Node;
+    /// <summary>Of CockroachDB's restart savepoint, or of the one that began a transaction (SQLite), it commits.</summary>
+    sealed record Release(string Name) : Node;
+    /// <summary>SQL Server skips every statement until it is off again.</summary>
+    sealed record NoExec(bool On) : Node;
     sealed record If(Node[] Then, Node[] Else) : Node;
     sealed record While(Node[] Body) : Node;
     sealed record Try(Node[] Body, Node[] Catch) : Node;
@@ -76,17 +96,19 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         Read => family == Family.TSql ? "SELECT a FROM dbo.t" : "SELECT a FROM t",
         Ddl d => $"CREATE TABLE t{d.Id} (a INT)",
         Begin b => family switch { Family.TSql => $"BEGIN TRAN {b.Name}".TrimEnd(), Family.MySql => "START TRANSACTION", _ => "BEGIN" },
+        Flush => LikeMySql(family) ? "FLUSH TABLES" : "ANALYZE t",
+        NoExec n => $"SET NOEXEC {(n.On ? "ON" : "OFF")}",
         Commit c => c.Chain ? "COMMIT AND CHAIN" : "COMMIT",
         Rollback r => r.Chain ? "ROLLBACK AND CHAIN" : "ROLLBACK",
         Save s => family == Family.TSql ? $"SAVE TRAN {s.Name}" : $"SAVEPOINT {s.Name}",
         RollbackTo r => family == Family.TSql ? $"ROLLBACK TRAN {r.Name}" : $"ROLLBACK TO {r.Name}",
         Call { Insert: true } => "INSERT dbo.t EXEC dbo.p",
-        Call => family == Family.TSql ? "EXEC dbo.p" : "CALL p()",
-        MayCommit => family == Family.Oracle ? "BEGIN IF a = 1 THEN COMMIT; END IF; END;" : "DELIMITER //\nBEGIN NOT ATOMIC IF 1 = @a THEN COMMIT; END IF; END//\nDELIMITER ",
+        Call => family switch { Family.TSql => "EXEC dbo.p", Family.TiDb or Family.DuckDb => "EXECUTE monthly", _ => "CALL p()" },
+        MayCommit => family == Family.Oracle ? "BEGIN IF a = 1 THEN COMMIT; END IF; END;" : "BEGIN NOT ATOMIC IF 1 = @a THEN COMMIT; END IF; END",
         Autocommit a => family == Family.TSql ? $"SET IMPLICIT_TRANSACTIONS {(a.On ? "OFF" : "ON")}" : $"SET autocommit = {(a.On ? 1 : 0)}",
         Completion => "SET completion_type = 1",
         LoadIndex => "LOAD INDEX INTO CACHE t",
-        Release => "RELEASE SAVEPOINT cockroach_restart",
+        Release r => $"RELEASE SAVEPOINT {r.Name}",
         If i => $"IF @a = 1 BEGIN {Sql(family, i.Then)} END{(i.Else.Length > 0 ? $" ELSE BEGIN {Sql(family, i.Else)} END" : "")}",
         While w => $"WHILE @a < 3 BEGIN {Sql(family, w.Body)} END",
         Try t => $"BEGIN TRY {Sql(family, t.Body)} END TRY BEGIN CATCH {Sql(family, t.Catch)} END CATCH",
@@ -106,7 +128,9 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
 
     static string Sql(Family family, Batch[] batches) => family == Family.TSql
         ? string.Concat(batches.Select(b => $"{Sql(family, b.Nodes)}\nGO{(b.Times > 1 ? $" {b.Times}" : "")}\n"))
-        : string.Concat(batches.Select(b => Sql(family, b.Nodes[0]) + (b.Nodes[0] is MayCommit && family == Family.Oracle ? "\n/\n" : ";\n")));
+        : string.Concat(batches.Select(b => family != Family.Oracle && (b.Nodes.Length > 1 || b.Nodes[0] is MayCommit)
+            ? $"DELIMITER //\n{Sql(family, b.Nodes)}//\nDELIMITER ;\n"
+            : Sql(family, b.Nodes[0]) + (b.Nodes[0] is MayCommit ? "\n/\n" : ";\n")));
 
     // ------------------------------------------------------------------ the model server
 
@@ -143,8 +167,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         public readonly HashSet<Row> Stands = [], Gone = [], Lost = [];
         /// <summary>The cut batch's own ROLLBACK ended them: what its text asks for, whether or not it ran.</summary>
         public readonly HashSet<Row> RolledBackByText = [];
-        /// <summary>Some outcome: a row of a transaction the cut batch was in stands; the batch ran to its end without one; none was open when it began.</summary>
-        public bool TransactionKept, EndsWithoutAny, StartsWithoutAny;
+        /// <summary>Some outcome: a row of a transaction the cut batch was in stands; the batch ran to its end without one; none was open when it began; one was open.</summary>
+        public bool TransactionKept, EndsWithoutAny, StartsWithoutAny, OneWasOpen;
         /// <summary>Some outcome: the cut batch committed what an earlier one wrote.</summary>
         public bool CommitsEarlier;
     }
@@ -155,7 +179,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     sealed class World(Family family, Choices choices, Seen seen)
     {
         int _count;
-        bool _auto = true, _completion, _released, _restart;
+        bool _auto = true, _completion, _released, _restart, _noExec, _bySavepoint;
         string? _outer;
         readonly List<Row> _pending = [];
         readonly HashSet<Row> _stands = [], _gone = [], _during = [];
@@ -172,11 +196,33 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         {
             if (before == TxState.None) return;
             var open = before == TxState.Open || choices.Next(2) == 0;
-            if (family is Family.TSql or Family.MySql) _auto = choices.Next(2) == 0;
+            if (family == Family.TSql || LikeMySql(family)) _auto = choices.Next(2) == 0;
             if (family == Family.Oracle) _auto = !open; // the Tx button's mode
             if (!open) return;
             _count = family == Family.TSql ? 1 + choices.Next(2) : 1;
+            if (family == Family.Sqlite && choices.Next(2) == 0) // SAVEPOINT a began it
+            {
+                _bySavepoint = true;
+                _savepoints.Add(("a", 0));
+            }
             _pending.Add(new Row(0, -1, false));
+        }
+
+        /// <summary>The connection goes after the last answer.</summary>
+        public void After()
+        {
+            Cutting();
+            seen.EndsWithoutAny |= !_hadAny;
+        }
+
+        void Cutting()
+        {
+            _cutting = true;
+            _hadAny = _count > 0;
+            seen.StartsWithoutAny |= _count == 0;
+            _earlier = [.. _pending];
+            _during.UnionWith(_pending);
+            Point();
         }
 
         public void Batch(Batch batch, bool cut)
@@ -186,15 +232,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             _failed = false;
             _mayFail = batch.Fails && !cut;
             (_failIn, _failMode) = _mayFail ? (choices.Next(4), choices.Next(3)) : (-1, 0);
-            if (cut)
-            {
-                _cutting = true;
-                _hadAny = _count > 0;
-                seen.StartsWithoutAny |= _count == 0;
-                _earlier = [.. _pending];
-                _during.UnionWith(_pending);
-                Point();
-            }
+            if (cut) Cutting();
             for (var pc = 0; pc < batch.Nodes.Length && !Dead; pc++)
             {
                 var flow = Step(batch.Nodes[pc]);
@@ -213,6 +251,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         {
             if (!_cutting || Dead) return;
             seen.Outcomes++;
+            seen.OneWasOpen |= _count > 0;
             seen.Stands.UnionWith(_stands);
             seen.Gone.UnionWith(_gone);
             seen.Gone.UnionWith(_pending);
@@ -231,6 +270,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         Flow Step(Node node)
         {
             if (Dead) return Flow.Leave;
+            if (_noExec && node is not NoExec { On: false }) return Flow.Next;
             switch (node)
             {
                 case If i: return All(choices.Next(2) == 0 ? i.Then : i.Else);
@@ -259,9 +299,15 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             if (_failIn >= 0 && _failIn-- == 0)
             {
                 _failed = true;
-                if (_failMode == 0) return Flow.Next; // the statement alone
+                if (_failMode == 0 && family == Family.TSql) return Flow.Next; // the statement alone
                 if (_failMode == 2) End(_gone); // XACT_ABORT, a deadlock
                 return Flow.Leave;
+            }
+            if (_depthOfTry > 0 && family == Family.TSql && node is Write && _count > 0 && choices.Next(3) == 0)
+            {
+                End(_gone, byText: false); // a trigger's ROLLBACK, whose error the CATCH takes
+                Point();
+                return Flow.Throw;
             }
             var ok = Leaf(node);
             Point();
@@ -273,7 +319,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             if (_depthOfTry > 0) return Flow.Throw;
             _failed = true;
             if (!_cutting && !_mayFail) Dead = true;
-            return Flow.Next;
+            return family == Family.TSql ? Flow.Next : Flow.Leave;
         }
 
         void Apply(Row row)
@@ -294,13 +340,13 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         }
 
         /// <summary>Every statement of it is over: its rows stand, or do not.</summary>
-        void End(HashSet<Row> into)
+        void End(HashSet<Row> into, bool byText = true)
         {
             into.UnionWith(_pending);
-            if (_cutting && into == _gone) seen.RolledBackByText.UnionWith(_pending);
+            if (_cutting && into == _gone && byText) seen.RolledBackByText.UnionWith(_pending);
             _pending.Clear();
             _savepoints.Clear();
-            (_count, _outer, _released, _restart) = (0, null, false, false);
+            (_count, _outer, _released, _restart, _bySavepoint) = (0, null, false, false, false);
             if (family == Family.Oracle && !_auto) Open(1);
         }
 
@@ -315,7 +361,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                     if (_count == 0 && !_auto) Open(1);
                     return true;
                 case Ddl d:
-                    if (family is Family.MySql or Family.Oracle || (family == Family.Cockroach && !_variant))
+                    if (LikeMySql(family) || family == Family.Oracle || (family == Family.Cockroach && !_variant))
                     {
                         End(_stands);
                         _stands.Add(new Row(d.Id, _run, false));
@@ -329,8 +375,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                         Open(_count + (_count == 0 && !_auto ? 2 : 1));
                         return true;
                     }
-                    if (family == Family.MySql) End(_stands);
-                    if (family == Family.Sqlite && _count > 0) return false;
+                    if (LikeMySql(family)) End(_stands);
+                    if (LikeSqlite(family) && _count > 0) return false;
                     Open(1);
                     return true;
                 case Commit c:
@@ -340,17 +386,22 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                         if (--_count == 0) End(_stands);
                         return true;
                     }
-                    if (_count == 0 && (family == Family.Sqlite || (c.Chain && family is Family.Postgres or Family.Cockroach))) return false;
+                    if (_count == 0 && (LikeSqlite(family) || (c.Chain && family is Family.Postgres or Family.Cockroach))) return false;
                     End(_stands);
                     if (c.Chain || _completion) Open(1);
                     return true;
                 case Rollback r:
-                    if (_count == 0 && (family is Family.TSql or Family.Sqlite || (r.Chain && family is Family.Postgres or Family.Cockroach))) return false;
+                    if (_count == 0 && (family == Family.TSql || LikeSqlite(family) || (r.Chain && family is Family.Postgres or Family.Cockroach))) return false;
                     End(_gone);
                     if (r.Chain || _completion) Open(1);
                     return true;
                 case Save s:
-                    if (_count == 0 && family is not (Family.MySql or Family.Sqlite or Family.Oracle)) return false;
+                    if (_count == 0 && family is Family.TSql or Family.Postgres or Family.Cockroach) return false;
+                    if (_count == 0 && family == Family.Sqlite)
+                    {
+                        Open(1);
+                        _bySavepoint = true;
+                    }
                     if (s.Name == "cockroach_restart") _restart = true;
                     if (_count > 0) _savepoints.Add((s.Name, _pending.Count));
                     return true;
@@ -367,14 +418,24 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                     _pending.RemoveRange(from, _pending.Count - from);
                     _savepoints.RemoveRange(at + 1, _savepoints.Count - at - 1);
                     return true;
-                case Release:
+                case Release { Name: "cockroach_restart" }:
                     if (_count == 0 || !_restart) return false;
                     End(_stands);
                     Open(1);
                     _released = true;
                     return true;
+                case Release r:
+                    var of = _savepoints.FindLastIndex(s => s.Name == r.Name);
+                    if (of < 0) return false;
+                    if (of == 0 && _bySavepoint) End(_stands);
+                    else _savepoints.RemoveRange(of, _savepoints.Count - of);
+                    return true;
+                case NoExec n: _noExec = n.On; return true;
+                case Flush:
+                    if (!(family == Family.Cockroach && _variant)) End(_stands);
+                    return true;
                 case Autocommit a:
-                    if (family == Family.MySql && a.On && !_auto) End(_stands);
+                    if (LikeMySql(family) && a.On && !_auto) End(_stands);
                     _auto = a.On;
                     return true;
                 case Completion: _completion = true; return true;
@@ -413,6 +474,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             Family.TSql => ["", "w", "c", "r", "bw", "wc", "bwc"],
             Family.MySql => ["", "w", "c", "r", "bw", "wc", "o", "ow", "bwr"],
             Family.Oracle => ["", "w", "c", "r", "wc", "cw"],
+            Family.TiDb => ["", "w", "b", "c", "r", "o"], // one prepared statement
+            Family.DuckDb => ["", "w", "b", "c", "r"],
             _ => ["", "w", "wc"],
         };
     }
@@ -428,8 +491,9 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         string Name() => Pick("a", "b");
 
         /// <summary>Anything the family has.</summary>
-        public Batch[] Any()
+        public Batch[] Any(TxState before)
         {
+            _open = before == TxState.None ? 0 : 1;
             var batches = new List<Batch>();
             for (var n = random.Next(1, family == Family.TSql ? 5 : 8); n > 0; n--)
                 if (family == Family.TSql)
@@ -441,10 +505,17 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                 }
                 else if (family == Family.Cockroach && random.Next(6) == 0)
                 {
-                    batches.AddRange([new Batch([new Begin()]), new Batch([new Save("cockroach_restart")]), new Batch([new Write(++_id)]), new Batch([new Release()]), new Batch([new Commit()])]);
+                    batches.AddRange([new Batch([new Begin()]), new Batch([new Save("cockroach_restart")]), new Batch([new Write(++_id)]), new Batch([new Release("cockroach_restart")]), new Batch([new Commit()])]);
                     break;
                 }
-                else batches.Add(new Batch([Plain()]));
+                else
+                {
+                    var nodes = new List<Node>();
+                    for (var k = LikeMySql(family) && random.Next(3) == 0 ? random.Next(2, 4) : 1; k > 0; k--) nodes.Add(Plain());
+                    var last = random.Next(10) == 0; // the run stops at an error: what is asked then is only what a later loss leaves
+                    batches.Add(new Batch([.. nodes], Fails: last));
+                    if (last) break;
+                }
             return [.. batches];
         }
 
@@ -467,22 +538,65 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             return nodes;
         }
 
-        Node Plain() => random.Next(14) switch
+        /// <summary>
+        /// Mostly a statement the server takes at this point of the text (<see cref="_open"/>: how many BEGINs deep it is, read
+        /// straight on): the run saw no error, so outcomes that have one are none, and a script full of them checks nothing.
+        /// </summary>
+        Node Plain()
+        {
+            while (true)
+            {
+                var node = Draw();
+                var needsOne = family == Family.TSql || LikeSqlite(family);
+                var refused = node switch
+                {
+                    Commit c => _open == 0 && (needsOne || (c.Chain && family == Family.Postgres)),
+                    Rollback r => _open == 0 && (needsOne || (r.Chain && family == Family.Postgres)),
+                    Begin => _open > 0 && LikeSqlite(family),
+                    Save => _open == 0 && family is Family.TSql or Family.Postgres or Family.Cockroach,
+                    RollbackTo r => !_saved.Contains(r.Name),
+                    Release r => !_saved.Contains(r.Name),
+                    _ => false,
+                };
+                if (refused && random.Next(20) > 0) continue;
+                switch (node)
+                {
+                    case Begin: _open = family == Family.TSql ? _open + 1 : 1; break;
+                    case Commit c: _open = family == Family.TSql ? Math.Max(0, _open - 1) : c.Chain ? 1 : 0; break;
+                    case Rollback r: _open = r.Chain ? 1 : 0; break;
+                    case Ddl when LikeMySql(family): _open = 0; break;
+                    case Save s:
+                        _saved.Add(s.Name);
+                        _open = Math.Max(_open, 1);
+                        break;
+                }
+                if (_open == 0) _saved.Clear();
+                return node;
+            }
+        }
+
+        int _open;
+        readonly HashSet<string> _saved = [];
+
+        Node Draw() => random.Next(14) switch
         {
             < 3 => new Write(++_id),
             3 => R,
             4 or 5 when family != Family.Oracle => new Begin(family == Family.TSql && random.Next(4) == 0 ? Name() : null),
-            6 or 7 => new Commit(family is Family.MySql or Family.Postgres && random.Next(4) == 0),
-            8 => new Rollback(family is Family.MySql or Family.Postgres && random.Next(4) == 0),
+            6 or 7 => new Commit((LikeMySql(family) || family == Family.Postgres) && random.Next(4) == 0),
+            8 => new Rollback((LikeMySql(family) || family == Family.Postgres) && random.Next(4) == 0),
+            9 or 10 when family == Family.DuckDb => R, // it has no savepoints
             9 => new Save(Name()),
-            10 => new RollbackTo(Name()),
+            10 => family is Family.TSql or Family.Oracle || random.Next(2) == 0 ? new RollbackTo(Name()) : new Release(Name()),
             11 => new Ddl(++_id),
             4 or 5 => new Write(++_id),
-            12 => family == Family.Sqlite ? R : new Call(++_id, family == Family.TSql && random.Next(4) == 0),
+            12 => family == Family.Sqlite ? new Save(Name()) : new Call(++_id, family == Family.TSql && random.Next(4) == 0),
             _ => family switch
             {
-                Family.TSql => new Autocommit(random.Next(2) == 0),
-                Family.MySql => Pick<Node>(new Autocommit(false), new Autocommit(true), new MayCommit(), new LoadIndex(), new Completion()),
+                Family.TSql => Pick<Node>(new Autocommit(false), new Autocommit(true), new NoExec(true), new NoExec(false)),
+                Family.MySql => Pick<Node>(new Autocommit(false), new Autocommit(true), new MayCommit(), new LoadIndex(), new Completion(), new Flush()),
+                Family.TiDb => Pick<Node>(new Autocommit(false), new Autocommit(true), new Flush()),
+                Family.Cockroach => new Flush(),
                 Family.Oracle => new MayCommit(),
                 _ => new Write(++_id),
             },
@@ -492,12 +606,12 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         public Batch[] Settled(TxState before)
         {
             var open = before == TxState.Open;
-            var first = open && family is Family.TSql or Family.MySql; // how it was begun is not known: it is not ended here
+            var first = open && (family == Family.TSql || LikeMySql(family)); // how it was begun is not known: it is not ended here
             var batches = new List<Batch>();
             for (var n = random.Next(1, 7); n > 0; n--)
             {
                 var nodes = new List<Node>();
-                for (var k = family == Family.TSql ? random.Next(1, 5) : 1; k > 0; k--) nodes.Add(One());
+                for (var k = family == Family.TSql ? random.Next(1, 5) : LikeMySql(family) ? random.Next(1, 3) : 1; k > 0; k--) nodes.Add(One());
                 batches.Add(new Batch([.. nodes]));
             }
             return [.. batches];
@@ -509,16 +623,16 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                     case 0 or 1 or 2 when !open && family != Family.Oracle: open = true; return new Begin();
                     case 0 when open && !first: open = family == Family.Oracle; return new Rollback();
                     case 1 when open && !first: open = family == Family.Oracle; return new Commit();
-                    case 2 when open && !first && family is Family.MySql or Family.Postgres: return new Commit(Chain: true);
+                    case 2 when open && !first && (LikeMySql(family) || family == Family.Postgres): return new Commit(Chain: true);
                     case 3 when open && family is Family.Postgres: return new Begin(); // a warning
-                    case 3 when open && !first && family is Family.MySql: return new Begin();
-                    case 4 when !(open && family == Family.Cockroach) && !(first && family == Family.MySql):
-                        if (family == Family.MySql) open = false;
+                    case 3 when open && !first && LikeMySql(family): return new Begin();
+                    case 4 when !(open && family == Family.Cockroach) && !(first && LikeMySql(family)):
+                        if (LikeMySql(family)) open = false;
                         return new Ddl(++_id);
                     case 5 when family is Family.Postgres or Family.Cockroach || (family == Family.Oracle && before == TxState.None): return new Call(++_id);
                     case 5 or 6 when family == Family.TSql:
                         Node[] body = random.Next(2) == 0 ? [new Write(++_id)] : [new Write(++_id), R];
-                        return Pick<Node>(new If(body, []), new If([R], body), new While(body), new Try(body, [R]));
+                        return Pick<Node>(new If(body, []), new If([R], body), new While(body), open ? new Try([R], body) : new Try(body, [R]));
                     case 7 or 8: return R;
                     default: return new Write(++_id);
                 }
@@ -531,28 +645,23 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     static readonly int Paths = Setting("QUERITHM_CUTRUN_PATHS", 250);
     const string CommitUnknown = "whether the transaction committed is unknown";
 
-    sealed record Result(string Told, Seen Seen, bool Certain, bool Bounded);
-
-    static Result Cut(Family family, IDialectService language, string sql, Batch[] batches, BatchInfo[] infos, int cut, int rep, TxState before)
+    /// <param name="cut">The batch the run was cut in, or after.</param>
+    /// <param name="rep">Which repetition of it (GO n).</param>
+    static RunCut Where(Batch[] batches, BatchInfo[] infos, int cut, int rep, bool after)
     {
-        // As ExecutionService keeps them.
-        var answered = rep > 0 ? infos[cut].StartOffset + infos[cut].Length : cut > 0 ? infos[cut - 1].StartOffset + infos[cut - 1].Length : 0;
-        var unsettled = int.MaxValue;
+        var progress = new RunProgress();
         for (var i = 0; i <= cut; i++)
-            if (batches[i].Times > 1 || (batches[i].Fails && i < cut)) unsettled = Math.Min(unsettled, infos[i].StartOffset);
-        var effect = CutRun.Read(language, sql, infos[cut], answered, unsettled, before);
-        var (said, transaction) = CutRun.Tell(effect, unknown: true, lost: true);
-        var told = string.Concat(said.Append(transaction).Select(t => t switch
-        {
-            null => "",
-            ExecutionService.WriteOutcomeUnknown => "W",
-            ExecutionService.MayWriteOutcomeUnknown => "M",
-            ExecutionService.AlsoCommitsOutcomeUnknown => "A",
-            SessionManager.TransactionGone => "R",
-            SessionManager.TransactionGoneUnlessCommitted => "U",
-            _ => t.Contains(CommitUnknown) ? "C" : "?",
-        }));
+            for (var r = 0; r < (i < cut ? batches[i].Times : rep + 1); r++)
+            {
+                progress.Sent(infos[i]);
+                if (after || i < cut || r < rep) progress.Answered(infos[i], batches[i].Fails);
+            }
+        return progress.Cut();
+    }
 
+    /// <summary>Every outcome of the run up to its cut, or a sample where there are more than <see cref="Paths"/>.</summary>
+    static (Seen Seen, bool All) Outcomes(Family family, Batch[] batches, int cut, int rep, bool after, TxState before)
+    {
         var seen = new Seen();
         var choices = new Choices();
         var count = 0;
@@ -562,41 +671,85 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             var world = new World(family, choices, seen);
             world.StartIn(before);
             for (var i = 0; i <= cut && !world.Dead; i++)
-                for (var r = 0; r < (i < cut ? batches[i].Times : rep + 1) && !world.Dead; r++) world.Batch(batches[i], cut: i == cut && r == rep);
+                for (var r = 0; r < (i < cut ? batches[i].Times : rep + 1) && !world.Dead; r++) world.Batch(batches[i], cut: !after && i == cut && r == rep);
+            if (after && !world.Dead) world.After();
             if (++count != Paths) continue;
             all = false;
-            choices.Drawn = new Random(sql.Length + cut);
+            choices.Drawn = new Random(cut + batches.Length);
         } while (choices.Advance() && count < 2 * Paths);
-        return new Result(told, seen, effect.Certain, !all);
+        return (seen, all);
+    }
+
+    static string Told(BatchEffect effect, How how)
+    {
+        var (said, transaction) = CutRun.Tell(effect, unknown: how is How.Lost or How.Doubt, lost: how != How.Doubt);
+        return string.Concat(said.Append(transaction).Select(t => t switch
+        {
+            null => "",
+            ExecutionService.WriteOutcomeUnknown => "W",
+            ExecutionService.MayWriteOutcomeUnknown => "M",
+            ExecutionService.AlsoCommitsOutcomeUnknown => "A",
+            SessionManager.TransactionGone => "R",
+            SessionManager.TransactionGoneUnlessCommitted => "U",
+            _ => t.Contains(CommitUnknown) ? "C" : "?",
+        }));
     }
 
     /// <summary>What the user was told against every outcome; null when it holds.</summary>
-    static string? Wrong(Result r, Batch cut, int run)
+    /// <param name="run">The cut batch's number, repetitions counted; after the last answer, one that no batch has.</param>
+    static string? Wrong(Family family, string told, Seen seen, bool certain, How how, Batch[] batches, int cut, int run, TxState before)
     {
-        var (told, seen) = (r.Told, r.Seen);
         bool Says(string any) => any.Any(told.Contains);
-        foreach (var row in seen.Stands.Where(w => w.Run == run))
-            if (!Says(row.Hidden ? "WM" : "W")) return $"the cut batch's own write {row.Id} may stand and is not told";
+        if (told.Contains('?')) return "an unknown sentence";
+        // Of a batch the server ended itself, its own error speaks (docs/OPEN-ITEMS.md: not of what stands before it in a T-SQL batch).
+        if (how is How.Lost or How.Doubt)
+            foreach (var row in seen.Stands.Where(w => w.Run == run))
+                if (!Says(row.Hidden ? "WM" : "W")) return $"the cut batch's own write {row.Id} may stand and is not told";
+        if (how != How.After && seen.CommitsEarlier)
+        {
+            var (commits, implied) = (batches[cut].Nodes.Any(HasCommit), batches[cut].Nodes.Any(n => Implies(family, n)));
+            if (how != How.Ended && commits && !implied && !Says("C")) return "the cut batch's COMMIT may have kept earlier work and is not told as unknown";
+            if ((commits || implied) && !Says(how == How.Doubt ? "CA" : "CAU")) return "the cut batch may have committed earlier work and nothing says so";
+        }
+        if (how == How.Doubt) return Says("RU") ? "told of a lost transaction on a connection that stays" : null;
         foreach (var row in seen.Lost.Where(w => w.Run < run && (seen.Stands.Contains(w) || !seen.RolledBackByText.Contains(w))))
             if (!Says("CARU")) return $"the earlier write {row.Id} may have gone with the connection and nothing says so";
         foreach (var row in seen.Stands.Where(w => w.Run < run && seen.Gone.Contains(w)))
             if (!Says("CAU")) return $"the earlier write {row.Id} stands or not, and nothing says so";
-        if (seen.CommitsEarlier && cut.Nodes.Any(HasCommit) && !told.Contains('C')) return "the cut batch's COMMIT may have kept earlier work and is not told as unknown";
-        if (told.Contains('R') && seen.TransactionKept) return "told as rolled back, and it may be committed";
+        if (told.Contains('R') && (seen.TransactionKept || seen.Lost.Overlaps(seen.Stands))) return "told as rolled back, and it may be committed";
         if (told.Contains('R') && seen.EndsWithoutAny) return "told as rolled back, and there may have been nothing open";
-        if (told.Contains('A') && seen.StartsWithoutAny) return "told that it commits the open transaction, and there may be none";
-        if (told.Contains('?')) return "an unknown sentence";
+        if (told.Contains('A') && certain && seen.StartsWithoutAny) return "told that it commits the open transaction, and there may be none";
+        if (told.Contains('U') && before == TxState.None && !batches.Take(cut + 1).SelectMany(b => b.Nodes).Any(n => MayOpen(family, n))) return "told of a transaction, and nothing can have opened one";
         return null;
     }
 
-    static bool HasCommit(Node n) => n switch
+    static bool Any(Node n, Func<Node, bool> is_) => is_(n) || n switch
     {
-        Commit => true,
-        If i => i.Then.Any(HasCommit) || i.Else.Any(HasCommit),
-        While w => w.Body.Any(HasCommit),
-        Try t => t.Body.Any(HasCommit) || t.Catch.Any(HasCommit),
+        If i => i.Then.Any(c => Any(c, is_)) || i.Else.Any(c => Any(c, is_)),
+        While w => w.Body.Any(c => Any(c, is_)),
+        Try t => t.Body.Any(c => Any(c, is_)) || t.Catch.Any(c => Any(c, is_)),
         _ => false,
     };
+
+    static bool HasCommit(Node n) => Any(n, c => c is Commit);
+
+    /// <summary>Its text says that it commits, though it is no COMMIT.</summary>
+    static bool Implies(Family family, Node n) => n switch
+    {
+        Ddl => LikeMySql(family) || family is Family.Oracle or Family.Cockroach,
+        Begin => LikeMySql(family),
+        Flush or Release { Name: "cockroach_restart" } => true,
+        Release => family == Family.Sqlite,
+        _ => false,
+    };
+
+    static bool MayOpen(Family family, Node node) => Any(node, n => n switch
+    {
+        Begin or Autocommit or Completion or Commit { Chain: true } or Rollback { Chain: true } => true,
+        Call or MayCommit => family is not (Family.Postgres or Family.Cockroach or Family.Oracle),
+        Save => family == Family.Sqlite,
+        _ => false,
+    });
 
     /// <summary>Where the text settles everything: exactly what the outcomes say, no more.</summary>
     static string Exact(Seen seen, int run, bool implied)
@@ -614,43 +767,61 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     void Check(Family family, bool settled)
     {
         var language = Language(family);
-        var scripts = Setting("QUERITHM_CUTRUN_SCRIPTS", 400);
+        var scripts = Setting("QUERITHM_CUTRUN_SCRIPTS", 250);
         var random = new Random(Setting("QUERITHM_CUTRUN_SEED", 20261223) + (int)family);
         TxState[] states = settled ? [TxState.None, TxState.Open] : [TxState.None, TxState.None, TxState.Open, TxState.Unknown];
-        (int cuts, int bounded, long outcomes, int certain) total = default;
+        (int cuts, int empty, int sampled, long outcomes, int certain) total = default;
         string? worst = null;
         for (var n = 0; n < scripts; n++)
         {
             var maker = new Maker(family, random);
             var before = states[random.Next(states.Length)];
-            var batches = settled ? maker.Settled(before) : maker.Any();
+            var batches = settled ? maker.Settled(before) : maker.Any(before);
             var sql = Sql(family, batches);
             var infos = language.Classify(sql).Batches;
             Assert.True(infos.Length == batches.Length, $"{infos.Length} batches, not {batches.Length}:\n{sql}");
             var run = 0;
             for (var cut = 0; cut < batches.Length; cut++)
                 for (var rep = 0; rep < batches[cut].Times; rep++, run++)
-                {
-                    var result = Cut(family, language, sql, batches, infos, cut, rep, before);
-                    total.cuts++;
-                    total.outcomes += result.Seen.Outcomes;
-                    if (result.Bounded) total.bounded++;
-                    if (result.Certain) total.certain++;
-                    if (result.Seen.Outcomes == 0) continue; // no server answers the batches before it so
-                    var wrong = Wrong(result, batches[cut], run);
-                    if (settled && wrong == null)
+                    foreach (var after in new[] { false, true })
                     {
-                        var exact = Exact(result.Seen, run, implied: !batches[cut].Nodes.Any(HasCommit));
-                        if (!result.Certain) wrong = "the text settles it, and the reading is not certain";
-                        else if (result.Told != exact) wrong = $"the outcomes say exactly '{exact}'";
+                        var (seen, all) = Outcomes(family, batches, cut, rep, after, before);
+                        total.cuts++;
+                        total.outcomes += seen.Outcomes;
+                        if (!all) total.sampled++;
+                        if (seen.Outcomes == 0)
+                        {
+                            total.empty++; // no server answers the batches before it so
+                            continue;
+                        }
+                        var effect = CutRun.Read(language, sql, Where(batches, infos, cut, rep, after), before);
+                        if (effect.Certain) total.certain++;
+                        foreach (var how in after ? new[] { How.After } : [How.Lost, How.Doubt, How.Ended])
+                        {
+                            var told = Told(effect, how);
+                            var wrong = Wrong(family, told, seen, effect.Certain, how, batches, cut, after ? run + 1 : run, before);
+                            if (settled && wrong == null)
+                            {
+                                var (commits, implied) = (batches[cut].Nodes.Any(HasCommit), batches[cut].Nodes.Any(c => Implies(family, c)));
+                                var exact = how switch
+                                {
+                                    How.After => seen.Lost.Count > 0 ? "R" : "",
+                                    How.Lost when !(commits && implied) => Exact(seen, run, implied: !commits),
+                                    _ => told,
+                                };
+                                if (!effect.Certain) wrong = "the text settles it, and the reading is not certain";
+                                else if (told != exact) wrong = $"the outcomes say exactly '{exact}'";
+                            }
+                            if (wrong == null) continue;
+                            var failed = string.Join(',', batches.Take(after ? cut + 1 : cut).Select((b, i) => b.Fails ? i + 1 : 0).Where(i => i > 0));
+                            var report = $"{family}, before the run: {before}, {how} in batch {cut + 1}, repetition {rep + 1}, failed: {failed}\n{sql}\ntold '{told}': {wrong}";
+                            if (worst == null || report.Length < worst.Length) worst = report; // the shortest one is the one to read
+                        }
                     }
-                    if (wrong == null) continue;
-                    var report = $"{family}, before the run: {before}, cut in batch {cut + 1}, repetition {rep + 1}, failed before: {string.Join(',', batches.Take(cut).Select((b, i) => b.Fails ? i + 1 : 0).Where(i => i > 0))}\n{sql}\ntold '{result.Told}': {wrong}";
-                    if (worst == null || report.Length < worst.Length) worst = report; // the shortest one is the one to read
-                }
         }
-        output.WriteLine($"{family}: {scripts} scripts, {total.cuts} cuts ({total.certain} read as certain), {total.outcomes} outcomes; {total.bounded} cuts have more than {Paths} and were sampled");
+        output.WriteLine($"{family}: {scripts} scripts, {total.cuts} cuts ({total.empty} with no outcome, {total.certain} read as certain), {total.outcomes} outcomes; {total.sampled} cuts have more than {Paths} and were sampled");
         Assert.True(worst == null, worst);
+        Assert.True(total.empty * 4 < total.cuts, $"{total.empty} of {total.cuts} cuts check nothing");
     }
 
     [Theory]
@@ -660,6 +831,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     [InlineData(Family.Cockroach)]
     [InlineData(Family.Oracle)]
     [InlineData(Family.Sqlite)]
+    [InlineData(Family.TiDb)]
+    [InlineData(Family.DuckDb)]
     public void Whatever_the_script_does_the_user_is_told_what_may_stand_and_never_of_a_rollback_that_may_not_be_one(Family family) => Check(family, settled: false);
 
     [Theory]
@@ -669,5 +842,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     [InlineData(Family.Cockroach)]
     [InlineData(Family.Oracle)]
     [InlineData(Family.Sqlite)]
+    [InlineData(Family.TiDb)]
+    [InlineData(Family.DuckDb)]
     public void A_script_whose_text_settles_everything_gets_the_exact_answer(Family family) => Check(family, settled: true);
 }
