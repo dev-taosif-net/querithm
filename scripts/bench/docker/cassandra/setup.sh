@@ -69,8 +69,8 @@ if part rows "${rows[@]}"; then
   cql admin -f "$seed/rows.cql"
   python3 "$seed/rows.py" 9042 "$work/admin.credentials" ${QUERITHM_TLS_SAN:+/var/lib/cassandra/querithm-tls/ca.crt}
   # The server counts in pieces of the client's page size: at cqlsh's 100 it does not finish within its 10 s limit.
-  count=$(cql admin -e 'PAGING 5000; SELECT COUNT(*) FROM querithm_bench.rows_1m' | grep -oE '^ +[0-9]+$' | tr -d ' ')
-  [ "$count" = 1000000 ] || fail "rows_1m has $count rows, not 1000000"
+  count=$(cql admin -e 'PAGING 5000; SELECT COUNT(*) FROM querithm_bench.rows_1m' | grep -oE '^ +[0-9]+$' | tr -d ' ') || true
+  [ "$count" = 1000000 ] || fail "rows_1m has ${count:-unreadable} rows, not 1000000"
   nodetool flush
   loaded rows "${rows[@]}"
   say "1,000,000 rows loaded"
