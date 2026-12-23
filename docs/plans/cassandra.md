@@ -370,7 +370,7 @@ the trimmed size on every RID.
 
 **Existing suites.** Add a case to `CancelRecoveryTests`, `EngineRegistryTests`, `ConnectionStringPasteMatrixTests`,
 `SecretRedactionTests`, `SecretAtRestMatrixTests`, `ProviderTlsHardeningTests`, `LexicalParityTests`, `IdentifierIdentityTests`,
-`LiveCheckTests`, `ObjectIdSafetyTests` and the `Tier2*` suites. `git grep -l ClickHouse -- sidecar/Querithm.Tests src scripts` is the full list.
+`LiveCheckTests`, `ObjectIdSafetyTests` and the `Tier2*` suites. `git grep -il clickhouse -- sidecar/Querithm.Tests src scripts` lists most of them; suites that loop over every engine without naming one must be found by hand (S4).
 
 **Two suites pick up a new engine by themselves and test it as TiDB:** `Tier2ColumnRowTests` and `Tier2ScopeTests` loop over
 every engine, and their switches end in a default. Slice P makes them throw. S4 then leaves CQL out by name, with the
@@ -392,10 +392,10 @@ shows the dialog and Cancel keeps the rows.
 | **S1** fixture | S0 | `scripts/bench/docker/cassandra/`, compose, users, TLS, seed | Healthy; TLS and read-only sign-in shown by `cqlsh` |
 | **S2** CQL core | S0 | Tokenizer, statement reader, splitter, classifier, redaction, `cassandra.json`, basic completion (no key roles) | Unit and bypass tests; parity list ready for S4 |
 | **S3** protocol client | S0 | Frames, types, values, connection, command, reader, TLS, fake server | Frame, value, failure tests; fuzz run |
-| **S4** engine lands hidden | P, S1, S2, S3 | Enums, `gen:contract`, language service, provider with basic metadata (keyspaces, tables, columns, primary key) and `DESCRIBE`, traits and every exhaustive table, consistency option, self-test, CI markers | Full gate; `cassandra ok` on all four RIDs; not in the picker |
-| **S5** metadata | S4 | The other object kinds, change stamps, key role and store migration, explorer labels, Script as | `CassandraMetadataTests` on 4.1 and 5.0 |
+| **S4** engine lands hidden | P, S1, S2, S3 | Enums, `gen:contract`, language service, provider with basic metadata (keyspaces, tables, columns, primary key) and `DESCRIBE`, traits and every exhaustive table (about 40 compile-checked webview tables, the lexer's among them, need a plain `cql` row here; S6 refines them), the shared surround snippets hidden for CQL, consistency option, self-test, CI markers | Full gate; `cassandra ok` on all four RIDs; not in the picker |
+| **S5** metadata | S4 | The other object kinds, change stamps, key role and store migration, explorer labels, Script as, "Count rows" refused, the INSERT and counter templates | `CassandraMetadataTests` on 4.1 and 5.0 |
 | **S6** editor | S5 | Webview lexer, highlighting, tier 1, key-aware tier 2, checks, `USE` gaps, formatter, completion corpus | Vitest; metrics #4b, #5, #43, #44 |
-| **S7** consistency and tracing | S4 | `ExecuteOptions`, chip, toggle, messages | UI and integration tests |
+| **S7** consistency and tracing | S4 | `ExecuteOptions`, chip, toggle, messages; "Copy as IN" and the Production dialog lines of §7 (no slice owned them before 2026-12-23) | UI and integration tests |
 | **S8** SSH and cluster | S4 | Tunnel, three-node opt-in fixture, node loss, consistency errors | Tunnel tests on Windows, Linux, macOS; cluster suite |
 | **S9** bench and smoke | S5, S6 | `run.mjs --cassandra`, `smoke-ui.mjs --cassandra`, CI steps | First measured §14 rows |
 | **S10** release gate | all | `/qrm-security`, `/qrm-stress`, gate table in ARCHITECTURE | Every area Supported or Refused, with evidence |
