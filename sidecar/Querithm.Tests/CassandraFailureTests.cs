@@ -133,7 +133,7 @@ public sealed class CassandraFailureTests
         var (c, messages) = await OpenAsync(server);
         await using var _c = c;
         var ex = await Assert.ThrowsAsync<CassandraServerException>(() => ReadAsync(Command(c, Write)));
-        Assert.Equal((message, unknown, !unknown), (Text(ex), CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.Equal((message, unknown, !unknown, false), (Text(ex), CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex), CassandraErrors.Unanswered(ex)));
         Assert.Empty(messages);
         Assert.Equal([Write], server.Statements);
         await StillUsable(c);
@@ -175,12 +175,13 @@ public sealed class CassandraFailureTests
         var (c, messages) = await OpenAsync(server);
         await using var _c = c;
         var ex = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => ReadAsync(Command(c, Write)));
-        Assert.Equal(("The connection to the server was lost before it answered.", true, true, false), (Text(ex), ex.MayHaveRun, CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.Equal(("The connection to the server was lost before it answered.", true, true, false), (Text(ex), ex.MayHaveRun, CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.False(CassandraErrors.OutcomeUnknown(ex)); // the server said nothing: Core sees the lost connection
         Assert.Empty(messages);
         await Dropped(c);
         // Nothing left the second time, so its outcome is known.
         var again = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => ReadAsync(Command(c, Write)));
-        Assert.Equal((false, true), (CassandraErrors.OutcomeUnknown(again), CassandraErrors.OutcomeKnown(again)));
+        Assert.Equal((false, true), (CassandraErrors.Unanswered(again), CassandraErrors.OutcomeKnown(again)));
         Assert.Equal([Write], server.Statements);
         Assert.Equal(1, server.Connections);
     }
@@ -198,7 +199,7 @@ public sealed class CassandraFailureTests
         var ex = await Assert.ThrowsAsync<CassandraConnectionLostException>(async () => { while (await r.ReadAsync(Bound())) { Assert.Equal(rows, r.GetInt32(0)); rows++; } });
         Assert.Equal(110, rows);
         Assert.Equal("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", Text(ex));
-        Assert.Equal((false, true), (CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.Equal((false, true), (CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex)));
         Assert.Same(ex, await Assert.ThrowsAsync<CassandraConnectionLostException>(() => r.ReadAsync(Bound()))); // never "no more rows"
         await Dropped(c);
         Assert.Equal(3, server.Statements.Length);
@@ -224,7 +225,7 @@ public sealed class CassandraFailureTests
         await using var _c = c;
         var ex = await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(Command(c, Write)));
         Assert.StartsWith("The server sent a reply Querithm cannot read (" + why, Text(ex));
-        Assert.Equal((true, false), (CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex))); // it answered, so it ran the write
+        Assert.Equal((true, false), (CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex))); // it answered, so it ran the write
         await Dropped(c);
         Assert.Equal([Write], server.Statements);
     }
@@ -245,7 +246,7 @@ public sealed class CassandraFailureTests
         events = false;
         var ex = await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(Command(c, Write)));
         Assert.Contains("a reply to request", ex.Message);
-        Assert.True(CassandraErrors.OutcomeUnknown(ex));
+        Assert.True(CassandraErrors.Unanswered(ex));
         await Dropped(c);
         Assert.Equal(2, server.Statements.Length);
     }
@@ -270,7 +271,7 @@ public sealed class CassandraFailureTests
             await using var _c = c;
             var ex = await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(Command(c, "SELECT n FROM t")));
             Assert.Contains(why, ex.Message);
-            Assert.False(CassandraErrors.OutcomeUnknown(ex)); // a read
+            Assert.False(CassandraErrors.Unanswered(ex)); // rows came: only an [applied] result can hide a write
             await Dropped(c);
         }
     }
@@ -288,7 +289,7 @@ public sealed class CassandraFailureTests
         });
         var (c, _) = await OpenAsync(server);
         await using var _c = c;
-        Assert.True(CassandraErrors.OutcomeUnknown(await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(Command(c, Write + " IF NOT EXISTS")))));
+        Assert.True(CassandraErrors.Unanswered(await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(Command(c, Write + " IF NOT EXISTS")))));
         await Dropped(c);
         Assert.Single(server.Statements);
     }
@@ -321,7 +322,7 @@ public sealed class CassandraFailureTests
         cmd.Cancel();
         cmd.Cancel(); // Core's escalation asks again
         var ex = Assert.IsType<CassandraStoppedException>(await Ends(run));
-        Assert.Equal((true, true, false, true), (ex.MayHaveRun, CassandraErrors.IsCancel(ex), CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.Equal((true, true, false, false), (CassandraErrors.IsCancel(ex), CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeUnknown(ex), CassandraErrors.OutcomeKnown(ex)));
         Assert.Equal([told], messages);
         await hungUp.Task.WaitAsync(Limit);
         await Dropped(c);
@@ -412,7 +413,8 @@ public sealed class CassandraFailureTests
         await using var _c = c;
         var cmd = Command(c, Write);
         cmd.Cancel();
-        Assert.False((await Assert.ThrowsAsync<CassandraStoppedException>(() => ReadAsync(cmd))).MayHaveRun);
+        var early = await Assert.ThrowsAsync<CassandraStoppedException>(() => ReadAsync(cmd));
+        Assert.Equal((false, true), (CassandraErrors.Unanswered(early), CassandraErrors.OutcomeKnown(early)));
         using var cancelled = new CancellationTokenSource();
         await cancelled.CancelAsync();
         Assert.False((await Assert.ThrowsAsync<CassandraStoppedException>(() => ReadAsync(Command(c, Write), cancelled.Token))).MayHaveRun);

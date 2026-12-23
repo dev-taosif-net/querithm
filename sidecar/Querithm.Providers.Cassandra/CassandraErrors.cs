@@ -38,8 +38,8 @@ internal sealed class CassandraConnectionLostException(string message, bool mayH
 }
 
 /// <summary>
-/// The user's Cancel ended the wait. The user has been told what the server may still do (§5.3 of the plan) when a statement
-/// was on its way; nothing was on its way when <see cref="MayHaveRun"/> is false.
+/// The user's Cancel ended the wait. When a statement was on its way (<see cref="MayHaveRun"/>), the connection has also sent
+/// a message with what the server may still do (<see cref="CassandraErrors.Stopped"/> and the texts after it).
 /// </summary>
 internal class CassandraStoppedException(string message, bool mayHaveRun, Exception? inner, CancellationToken ct) : OperationCanceledException(message, inner, ct)
 {
@@ -118,8 +118,10 @@ internal static class CassandraErrors
 {
     /// <summary>§5.3: what a Cancel or a command timeout in the middle of a request tells the run. Exact texts (tests, docs).</summary>
     public const string Stopped = "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request.";
-    public const string StoppedWrite =
-        Stopped + " The write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again.";
+    /// <summary>What a write that was cut may still do: more than Core's general sentence says, because it can land after the message.</summary>
+    public const string WriteMayStillLand =
+        "The write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again.";
+    public const string StoppedWrite = Stopped + " " + WriteMayStillLand;
     /// <summary>The same when nobody has said whether the statement writes (<see cref="CassandraCommand.Writes"/> is null).</summary>
     public const string StoppedMayWrite =
         Stopped + " If it writes, the write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again.";
@@ -153,21 +155,31 @@ internal static class CassandraErrors
     }
 
     /// <summary>
-    /// The write may have been applied although an error came back: the server gave up waiting for its replicas, or the
-    /// connection broke after the statement had left. Never after a Cancel or a timeout: <see cref="Stopped"/>'s text has said so.
+    /// The server answered, and its answer leaves open whether the write stands (<c>IDbProvider.OutcomeUnknown</c>): it gave up
+    /// waiting for its replicas (0x1100, a condition's too), a replica failed (0x1500), a condition's end is unknown (0x1700),
+    /// or a TRUNCATE ended part-way, when some replicas may be empty already (0x1003). No answer at all: <see cref="Unanswered"/>.
     /// </summary>
     public static bool OutcomeUnknown(Exception ex) =>
-        Find<CassandraServerException>(ex) is { Code: CqlError.WriteTimeout or CqlError.WriteFailure or CqlError.CasWriteUnknown or CqlError.Truncate }
-        || Find<CassandraConnectionLostException>(ex) is { MayHaveRun: true }
-        || Find<CassandraProtocolException>(ex) is { MayHaveRun: true };
+        Find<CassandraServerException>(ex) is { Code: CqlError.WriteTimeout or CqlError.WriteFailure or CqlError.CasWriteUnknown or CqlError.Truncate };
 
     /// <summary>
-    /// The error settles what became of the statement, or the user has already been told that it is not settled
-    /// (<c>IDbProvider.OutcomeKnown</c>, slice P): the server's own answer, a statement that never left, a Cancel or a timeout.
+    /// The statement had left and no readable answer came: the connection broke, the reply made no sense, or a Cancel or the
+    /// timeout ended the wait. It may have run, and a write may still land. A run sees this by the closed connection; an
+    /// import has to ask.
+    /// </summary>
+    public static bool Unanswered(Exception ex) =>
+        Find<CassandraServerException>(ex) == null
+        && (Find<CassandraConnectionLostException>(ex) is { MayHaveRun: true }
+            || Find<CassandraProtocolException>(ex) is { MayHaveRun: true }
+            || Find<CassandraStoppedException>(ex) is { MayHaveRun: true });
+
+    /// <summary>
+    /// The error settles what became of the statement (<c>IDbProvider.OutcomeKnown</c>): any other answer of the server, or a
+    /// statement that never left.
     /// </summary>
     public static bool OutcomeKnown(Exception ex) =>
-        !OutcomeUnknown(ex)
-        && (Find<CassandraException>(ex) != null || Find<CassandraStoppedException>(ex) != null);
+        !OutcomeUnknown(ex) && !Unanswered(ex)
+        && (Find<CassandraException>(ex) != null || Find<CassandraTlsException>(ex) != null || Find<CassandraStoppedException>(ex) != null);
 
     /// <summary>A stop Querithm asked for: a Cancel, or the command's timer.</summary>
     public static bool IsCancel(Exception ex) => ex is OperationCanceledException;

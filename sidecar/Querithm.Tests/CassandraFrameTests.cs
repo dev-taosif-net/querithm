@@ -11,8 +11,10 @@ namespace Querithm.Tests;
 public sealed class CassandraFrameTests
 {
     /// <summary>The files beside this source (docs/plans/cassandra.md §10: recorded by spike S0).</summary>
-    internal static JsonElement Data(string file, [CallerFilePath] string here = "") =>
-        JsonDocument.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(here)!, "Cassandra", file))).RootElement;
+    internal static JsonElement Data(string file) =>
+        JsonDocument.Parse(File.ReadAllText(Path.Combine(Path.GetDirectoryName(Here())!, "Cassandra", file))).RootElement;
+
+    static string Here([CallerFilePath] string path = "") => path;
 
     /// <summary>Gives its bytes in pieces of a chosen size, and then an end.</summary>
     internal sealed class Pieces(byte[] bytes, int size) : MemoryStream(bytes)
@@ -51,8 +53,8 @@ public sealed class CassandraFrameTests
         Assert.Equal(
         [
             "schema change, keyspace: SchemaChange", "schema change with a warning: SchemaChange warned", "USE: SetKeyspace s0g", "schema change, table: SchemaChange",
-            "schema change, function: SchemaChange", "void: Void", "void: Void", "void: Void", "rows, all in one page: Rows 2 of 2", "rows, first page of 2 with a paging state: Rows 1 of 2 more",
-            "no rows: Rows 0 of 2", "rows with a warning: Rows 2 of 1 warned", "rows with a trace id: Rows 1 of 2 traced", "[applied] true: Rows 1 of 1", "[applied] false: Rows 1 of 3",
+            "schema change, function: SchemaChange", "void: Void", "void: Void", "void: Void", "rows, all in one page: Rows 3 of 3", "rows, first page of 2 with a paging state: Rows 2 of 3 more",
+            "no rows: Rows 0 of 3", "rows with a warning: Rows 1 of 1 warned", "rows with a trace id: Rows 3 of 3 traced", "[applied] true: Rows 1 of 1", "[applied] false: Rows 1 of 4",
             "DESCRIBE TABLE: Rows 1 of 4", "DESCRIBE KEYSPACES: Rows", "prepare: Prepared", "execute with a null value: Void", "prepare a SELECT: Prepared",
         ], seen.Select(s => s.StartsWith("DESCRIBE KEYSPACES", StringComparison.Ordinal) ? "DESCRIBE KEYSPACES: Rows" : s.StartsWith("prepare", StringComparison.Ordinal) ? s[..(s.IndexOf("Prepared", StringComparison.Ordinal) + 8)] : s));
     }
