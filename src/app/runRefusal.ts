@@ -1,0 +1,50 @@
+// Why Begin transaction, Explain or an actual plan is off on a tab's server. The top bar greys the buttons with these
+// reasons, and the same actions from the palette, a shortcut or a menu refuse with the same words (actions.ts), so
+// neither sends a request the sidecar only rejects. The words are the sidecar's (session.capabilities), which refuses a
+// crafted call itself.
+import { actualPlanWithRun, engineTraits, ENGINE_LIST, ENGINES } from "../engines";
+import type { Engine } from "../ipc/contract";
+import { capabilityRefusal, useConnections, type ServerConn } from "../store/connections";
+import { useProfiles } from "../store/profiles";
+import { useTabs } from "../store/tabs";
+import { toast } from "../store/ui";
+
+type Servers = Record<string, ServerConn>;
+
+/** Why the server holds no transactions (ClickHouse), or undefined when it does or that is not known yet. */
+export const txRefusal = (servers: Servers, profileId: string | undefined): string | undefined => capabilityRefusal(servers, profileId, "transactions");
+
+/**
+ * SQL Server's plan capability is a permission in one database (SHOWPLAN), read where the server's own session is: for a
+ * tab in another database only the server can say. Every other engine answers for the whole server.
+ */
+const PLAN_PERMISSION_PER_DATABASE: readonly Engine[] = ["mssql"];
+
+/** What an engine without actual plans says of itself before its server has said why. */
+export const estimatedPlanOnly = (engine: Engine) => `${engineTraits(engine).shortLabel} shows the estimated plan only`;
+
+/** Why the tab gets no estimated or actual plan, or undefined when it does or that is not known yet. */
+export function planRefusal(servers: Servers, engine: Engine | undefined, tab: { profileId?: string; database?: string } | undefined, mode: "estimated" | "actual"): string | undefined {
+  if (!engine || !tab?.profileId) return undefined;
+  const asked = servers[tab.profileId]?.database;
+  const elsewhere = PLAN_PERMISSION_PER_DATABASE.includes(engine) && !!tab.database && tab.database.toLowerCase() !== asked?.toLowerCase();
+  const told = elsewhere ? undefined : capabilityRefusal(servers, tab.profileId, mode === "estimated" ? "estimatedPlan" : "actualPlan");
+  return told ?? (mode === "actual" && engineTraits(engine).actualPlan === "none" ? estimatedPlanOnly(engine) : undefined);
+}
+
+/** The engines whose runs can include the actual plan ("SQL Server only"). */
+export const PER_RUN_PLAN_ONLY = `${ENGINE_LIST.filter(actualPlanWithRun).map((e) => ENGINES[e].shortLabel).join(", ")} only`;
+
+/**
+ * Include actual plan on every run (Ctrl+M, Plan ▾): turned on only where a run can bring one, else the reason is said.
+ * Turning it off always works. A tab without a connection keeps the choice for the one it gets.
+ */
+export function toggleActualPlan(tabId: string) {
+  const t = useTabs.getState().tabs[tabId];
+  if (!t) return;
+  const engine = useProfiles.getState().byId(t.profileId)?.engine;
+  const perRun = !engine || actualPlanWithRun(engine);
+  const why = t.actualPlan ? undefined : perRun ? planRefusal(useConnections.getState().servers, engine, t, "actual") : `Include actual plan on every run: ${PER_RUN_PLAN_ONLY}.`;
+  if (why) toast("info", why);
+  else useTabs.getState().update(tabId, { actualPlan: !t.actualPlan });
+}

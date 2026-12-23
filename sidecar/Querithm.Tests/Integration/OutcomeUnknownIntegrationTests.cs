@@ -1,0 +1,248 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Core;
+using Querithm.Core.Execution;
+using Querithm.Providers.ClickHouse;
+using Xunit.Abstractions;
+
+namespace Querithm.Tests.Integration;
+
+/// <summary>
+/// A real server's connection cut while it runs a statement (QUERITHM_IT=1), through a loopback relay that drops every
+/// socket: a write says that it may have been applied, a read claims nothing, and a write in an open transaction is told
+/// as rolled back. ClickHouse also: an INSERT … SELECT that failed part-way kept the rows it had written.
+/// </summary>
+public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
+{
+    static (IDbProvider Provider, Profile Profile, string Secret) Server(string engine) => engine == "clickhouse"
+        ? (new ClickHouseProvider(), TestClickHouse.Http(), TestClickHouse.Password())
+        : RightRowIntegrationTests.Server(engine);
+
+    /// <summary>A write and a read that each take some seconds on the server.</summary>
+    static (string Create, string Write, string Read, string Says) Statements(string engine) => engine switch
+    {
+        "mssql" => ("CREATE TABLE q_cut (id int)", "WAITFOR DELAY '00:00:05'; INSERT INTO q_cut VALUES (1)", "WAITFOR DELAY '00:00:05'; SELECT * FROM q_cut", ExecutionService.WriteOutcomeUnknown),
+        "pg" or "crdb" => ("CREATE TABLE q_cut (id int)", "INSERT INTO q_cut SELECT 1 FROM pg_sleep(5)", "SELECT 1 AS n FROM pg_sleep(5)", ExecutionService.WriteOutcomeUnknown),
+        "mysql" or "mariadb" or "tidb" => ("CREATE TABLE q_cut (id int)", "INSERT INTO q_cut SELECT SLEEP(5)", "SELECT SLEEP(5) AS n", ExecutionService.WriteOutcomeUnknown),
+        "clickhouse" => ("CREATE TABLE q_cut (id UInt64) ENGINE = MergeTree ORDER BY id", "INSERT INTO q_cut SELECT number + sleepEachRow(0.5) FROM numbers(10) SETTINGS max_block_size = 1",
+            "SELECT sum(sleepEachRow(0.5)) AS n FROM numbers(10) SETTINGS max_block_size = 1", ExecutionService.WriteOutcomeUnknown),
+        // Oracle sleeps only in PL/SQL, whose text does not show what it does.
+        "oracle" => ("CREATE TABLE q_cut (id NUMBER)", "BEGIN DBMS_SESSION.SLEEP(5); INSERT INTO q_cut VALUES (1); COMMIT; END;", "", ExecutionService.MayWriteOutcomeUnknown),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "no statements for this engine"),
+    };
+
+    [IntegrationTheory]
+    [InlineData("mssql")]
+    [InlineData("pg")]
+    [InlineData("crdb")]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    [InlineData("clickhouse")]
+    [InlineData("oracle")]
+    public async Task A_statement_whose_connection_is_cut_says_what_may_have_happened(string engine)
+    {
+        var (provider, direct, secret) = Server(engine);
+        var (create, write, read, says) = Statements(engine);
+        var database = engine == "oracle" ? direct.DatabaseDefault! : $"q_cut_{engine}";
+        async Task Admin(params string[] statements)
+        {
+            await using var c = await provider.OpenAsync(direct, secret, direct.DatabaseDefault, null, CancellationToken.None);
+            foreach (var sql in statements)
+            {
+                await using var cmd = c.CreateCommand();
+                cmd.CommandText = sql;
+                try { await cmd.ExecuteNonQueryAsync(); }
+                catch (System.Data.Common.DbException) when (sql.StartsWith("DROP", StringComparison.Ordinal)) { /* not there */ }
+            }
+        }
+        string[] drop = engine == "oracle" ? ["DROP TABLE q_cut PURGE"] : engine == "crdb" ? [$"DROP DATABASE IF EXISTS {database} CASCADE"] : [$"DROP DATABASE IF EXISTS {database}"];
+        await Admin(engine == "oracle" ? drop : [.. drop, $"CREATE DATABASE {database}"]);
+        try
+        {
+            await using var relay = new OracleRecoveryTests.Relay(direct.Port!.Value);
+            await using var h = new TestHost(provider);
+            var p = await h.Rpc.ProfileSave(direct with { DatabaseDefault = database, Host = "127.0.0.1", Port = relay.Port });
+            var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = secret, Database = database })).SessionId;
+            async Task<(QueryDoneEvent Done, string[] Warnings)> Cut(string sql)
+            {
+                var id = (await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = sql })).ExecutionId!;
+                await Task.Delay(2000); // running on the server
+                relay.DropAll();
+                var done = await h.Notifier.WaitDone(id, 60_000);
+                string[] warnings = [.. h.Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id && m.Severity == Severity.Warning).Select(m => m.Message)];
+                output.WriteLine($"{engine}: {sql}\n  {done.State}: {done.Error?.Message}\n  {string.Join("\n  ", warnings)}");
+                return (done, warnings);
+            }
+            var made = (await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = create })).ExecutionId!;
+            var state = await h.Notifier.WaitDone(made, 60_000);
+            Assert.True(state.State == ExecState.Done, state.Error?.Message);
+
+            var wrote = await Cut(write);
+            Assert.Equal(ExecState.Failed, wrote.Done.State);
+            Assert.Equal([says], wrote.Warnings);
+
+            if (read.Length > 0) Assert.Empty((await Cut(read)).Warnings);
+
+            if (engine is "clickhouse" or "oracle") return; // no transactions; its block commits itself
+            await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+            var inside = await Cut(write);
+            Assert.Contains("rolled back by the server", Assert.Single(inside.Warnings));
+        }
+        finally { await Admin(engine == "mssql" ? [$"ALTER DATABASE {database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop); }
+    }
+
+    /// <summary>
+    /// What the dialect readers take for a commit is one on the server: a row inserted in an open transaction, then the
+    /// statement, then a look from another connection. A reader that misses one tells the user of a rollback that did not
+    /// happen. The list holds what the servers' documentation names, and near misses.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    [InlineData("crdb")]
+    [InlineData("oracle")]
+    public async Task What_the_reader_calls_a_commit_is_one_on_the_server(string engine)
+    {
+        string[] statements = engine switch
+        {
+            "mysql" or "mariadb" or "tidb" =>
+            [
+                "CREATE TABLE q_more (id int)", "ALTER TABLE q_more ADD b int", "CREATE INDEX q_ix ON q_more (b)", "RENAME TABLE q_more TO q_more2", "TRUNCATE TABLE q_more2", "DROP TABLE q_more2",
+                "CREATE TEMPORARY TABLE q_temp (id int)", "DROP TEMPORARY TABLE q_temp", "CREATE VIEW q_view AS SELECT 1 AS a", "DROP VIEW q_view",
+                "ANALYZE TABLE q_commit", "OPTIMIZE TABLE q_commit", "REPAIR TABLE q_commit", "CHECK TABLE q_commit", "CHECKSUM TABLE q_commit",
+                "FLUSH TABLES", "FLUSH STATUS", "LOCK TABLES q_commit READ", "UNLOCK TABLES", "BEGIN", "START TRANSACTION", "SET @x = 1", "SET autocommit = 0; SET autocommit = 1",
+                "GRANT SELECT ON *.* TO 'q_nobody'@'%'", "SELECT 1", "SAVEPOINT a", "PREPARE s FROM 'SELECT 1'", "EXPLAIN ANALYZE SELECT * FROM q_commit", "SHOW TABLES", "KILL QUERY 4294967290",
+                // Commits on MySQL and not on MariaDB. The reader does not know which it is on and says that the commit is unknown.
+                .. engine == "mysql" ? ["LOAD INDEX INTO CACHE q_commit", "CACHE INDEX q_commit IN default"] : Array.Empty<string>(),
+                .. engine == "mariadb" ? ["SET STATEMENT max_statement_time = 0 FOR CREATE TABLE q_for (id int)", "SET STATEMENT max_statement_time = 0 FOR SELECT 1", "BEGIN NOT ATOMIC SELECT 1; END", "BEGIN NOT ATOMIC COMMIT; END"] : Array.Empty<string>(),
+                .. engine == "tidb" ? ["TRACE SELECT 1", "ADMIN CHECK TABLE q_commit", "BEGIN PESSIMISTIC", "BEGIN OPTIMISTIC", "SPLIT TABLE q_commit BETWEEN (0) AND (1000) REGIONS 2"] : Array.Empty<string>(),
+            ],
+            "crdb" =>
+            [
+                "CREATE TABLE q_more (id int)", "ALTER TABLE q_more ADD COLUMN b int", "CREATE INDEX q_ix ON q_more (b)", "COMMENT ON TABLE q_more IS 'x'", "GRANT SELECT ON q_more TO public", "REVOKE SELECT ON q_more FROM public",
+                "TRUNCATE q_more", "CREATE TABLE q_as AS SELECT 1 AS a", "CREATE VIEW q_view AS SELECT 1 AS a", "CREATE MATERIALIZED VIEW q_mat AS SELECT 1 AS a", "REFRESH MATERIALIZED VIEW q_mat", "ANALYZE q_commit",
+                "CREATE STATISTICS q_stat FROM q_commit", "CREATE ROLE q_role", "DROP ROLE q_role", "DROP TABLE q_more", "EXPLAIN CREATE TABLE q_plan (id int)", "SELECT 1", "SET application_name = 'x'", "SAVEPOINT a",
+                "EXPLAIN ANALYZE SELECT * FROM q_commit", "UPSERT INTO q_commit VALUES (7)", "RELEASE SAVEPOINT cockroach_restart",
+            ],
+            _ =>
+            [
+                "CREATE TABLE q_more (id NUMBER)", "COMMENT ON TABLE q_more IS 'x'", "ALTER TABLE q_more ADD b NUMBER", "TRUNCATE TABLE q_more", "ANALYZE TABLE q_more COMPUTE STATISTICS", "RENAME q_more TO q_more2", "DROP TABLE q_more2 PURGE",
+                "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'", "SET ROLE ALL", "LOCK TABLE q_commit IN ROW SHARE MODE", "SELECT 1 FROM dual", "SAVEPOINT a", "BEGIN NULL; END;", "BEGIN COMMIT; END;",
+                "CREATE PRIVATE TEMPORARY TABLE ora$ptt_q (id NUMBER)", "EXPLAIN PLAN FOR SELECT 1 FROM dual", "ALTER SYSTEM FLUSH SHARED_POOL",
+            ],
+        };
+        var (provider, profile, secret) = Server(engine);
+        var database = engine == "oracle" ? profile.DatabaseDefault! : $"q_commit_{engine}";
+        async Task<System.Data.Common.DbConnection> Open(string? db) => await provider.OpenAsync(profile, secret, db, null, CancellationToken.None);
+        static async Task<object?> Exec(System.Data.Common.DbConnection c, string sql)
+        {
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = sql;
+            return await cmd.ExecuteScalarAsync();
+        }
+        string[] objects = ["TABLE q_commit", "TABLE q_more", "TABLE q_more2"];
+        async Task Clean()
+        {
+            await using var c = await Open(profile.DatabaseDefault);
+            foreach (var sql in engine == "oracle" ? objects.Select(o => $"DROP {o} PURGE") : [$"DROP DATABASE IF EXISTS {database}{(engine == "crdb" ? " CASCADE" : "")}"])
+                try { await Exec(c, sql); }
+                catch (System.Data.Common.DbException) when (engine == "oracle") { /* not there */ }
+        }
+        await Clean();
+        if (engine != "oracle")
+        {
+            await using var c = await Open(profile.DatabaseDefault);
+            await Exec(c, $"CREATE DATABASE {database}");
+        }
+        var wrong = new List<string>();
+        try
+        {
+            await using var outside = await Open(database);
+            await Exec(outside, $"CREATE TABLE q_commit (id {(engine == "oracle" ? "NUMBER" : "int")} PRIMARY KEY)");
+            for (var i = 0; i < statements.Length; i++)
+            {
+                await using var tab = await Open(database);
+                await provider.Transactions.BeginAsync(tab, CancellationToken.None);
+                if (statements[i].StartsWith("RELEASE")) await Exec(tab, statements[i]["RELEASE ".Length..]); // it is set before the first statement
+                await Exec(tab, $"INSERT INTO q_commit VALUES ({100 + i})");
+                string? error = null;
+                try { await Exec(tab, statements[i]); }
+                catch (Exception ex) when (ex is System.Data.Common.DbException or NotSupportedException) { error = ex.Message; }
+                // CockroachDB: a plain read would wait for the row the open transaction holds.
+                var held = engine == "crdb" ? " FOR UPDATE SKIP LOCKED" : "";
+                var committed = Convert.ToInt64(await Exec(outside, $"SELECT COUNT(*) FROM (SELECT id FROM q_commit WHERE id = {100 + i}{held}) x")) == 1;
+                var effect = new BatchEffect(inTransaction: true);
+                provider.Language.ReadEffect(statements[i], effect);
+                var read = effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork;
+                var line = $"{engine}: {statements[i]}: committed {committed}, read as {read}{(error == null ? "" : $" ({error})")}";
+                output.WriteLine(line);
+                if (committed != read && !(error != null && !committed)) wrong.Add(line); // one this server refuses commits nothing here
+                await tab.DisposeAsync();
+            }
+        }
+        finally { await Clean(); }
+        Assert.Empty(wrong);
+    }
+
+    /// <summary>ODP.NET commits each statement unless Querithm began the transaction: a typed SET TRANSACTION does not change that.</summary>
+    [IntegrationFact]
+    public async Task On_Oracle_a_write_after_a_typed_SET_TRANSACTION_stands_on_its_own()
+    {
+        var (provider, profile, secret) = Server("oracle");
+        await using var outside = await provider.OpenAsync(profile, secret, profile.DatabaseDefault, null, CancellationToken.None);
+        async Task<object?> Exec(string sql)
+        {
+            await using var cmd = outside.CreateCommand();
+            cmd.CommandText = sql;
+            return await cmd.ExecuteScalarAsync();
+        }
+        try { await Exec("DROP TABLE q_settx PURGE"); } catch (System.Data.Common.DbException) { /* not there */ }
+        await Exec("CREATE TABLE q_settx (id NUMBER)");
+        try
+        {
+            await using var h = new TestHost(provider);
+            var p = await h.Rpc.ProfileSave(profile);
+            var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = secret })).SessionId;
+            async Task<QueryDoneEvent> Run(string sql) => await h.Notifier.WaitDone((await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = sql })).ExecutionId!, 60_000);
+            var run = await Run("SET TRANSACTION READ WRITE;\nINSERT INTO q_settx VALUES (1)");
+            Assert.True(run.State == ExecState.Done, run.Error?.Message);
+            output.WriteLine($"after SET TRANSACTION + INSERT: {await Exec("SELECT COUNT(*) FROM q_settx")} row(s) seen from outside");
+            // Under the Tx button a typed COMMIT ends one transaction and the next statement begins another.
+            await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+            var again = await Run("INSERT INTO q_settx VALUES (2);\nCOMMIT;\nINSERT INTO q_settx VALUES (3)");
+            output.WriteLine($"after the typed COMMIT: {again.State} {again.Error?.Message}; {await Exec("SELECT COUNT(*) FROM q_settx WHERE id = 2")} and {await Exec("SELECT COUNT(*) FROM q_settx WHERE id = 3")} seen from outside");
+            Assert.True(again.State == ExecState.Done, again.Error?.Message);
+            Assert.Equal(1m, Convert.ToDecimal(await Exec("SELECT COUNT(*) FROM q_settx WHERE id = 1")));
+            Assert.Equal(1m, Convert.ToDecimal(await Exec("SELECT COUNT(*) FROM q_settx WHERE id = 2")));
+            Assert.Equal(0m, Convert.ToDecimal(await Exec("SELECT COUNT(*) FROM q_settx WHERE id = 3")));
+        }
+        finally { await Exec("DROP TABLE q_settx PURGE"); }
+    }
+
+    [IntegrationFact]
+    public async Task A_ClickHouse_INSERT_that_fails_part_way_keeps_its_rows_and_says_so()
+    {
+        await using var h = new TestClickHouse.Host();
+        var sid = await h.OpenAsync(TestClickHouse.Http());
+        const string table = "q_partly";
+        await h.RunAsync(sid, $"DROP TABLE IF EXISTS {table}", confirmed: true);
+        try
+        {
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sid, $"CREATE TABLE {table} (n UInt64) ENGINE = MergeTree ORDER BY n")).Done.State);
+            var stopped = await h.RunAsync(sid, $"INSERT INTO {table} SELECT if(number = 19000000, throwIf(1, 'stop here'), number) FROM numbers(20000000)");
+            Assert.Equal(ExecState.Failed, stopped.Done.State);
+            var left = await h.RunAsync(sid, $"SELECT toString(count()) AS n FROM {table}");
+            var rows = long.Parse(MySqlIntegrationTests.Text(left.Batches[0].Batch, "n")!);
+            output.WriteLine($"{rows} rows stayed; {stopped.Why}");
+            Assert.InRange(rows, 1, 19_999_999);
+            Assert.Contains(ExecutionService.WriteOutcomeUnknown, stopped.Messages.Select(m => m.Message));
+
+            var refused = await h.RunAsync(sid, $"INSERT INTO {table} SELECT nope FROM numbers(1)");
+            Assert.Equal(ExecState.Failed, refused.Done.State);
+            Assert.DoesNotContain(ExecutionService.WriteOutcomeUnknown, refused.Messages.Select(m => m.Message));
+        }
+        finally { await h.RunAsync(sid, $"DROP TABLE IF EXISTS {table}", confirmed: true); }
+    }
+}

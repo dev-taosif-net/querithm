@@ -32,6 +32,12 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
     /// <summary>A run on it may have changed what table names mean there (<see cref="Contract.Providers.IDbProvider.ChangesNames"/>); it stays set, as the state does, until the connection is closed.</summary>
     internal bool NamesChanged { get; set; }
 
+    /// <summary>The database this connection was asked to open in; null = none was named, so the server chose (<see cref="OpenedIn"/>).</summary>
+    internal string? OpenedFor { get; init; }
+
+    /// <summary>Where the server put it right after opening, when none was named; null = in no database (MySQL without a default).</summary>
+    internal string? OpenedIn { get; init; }
+
     internal bool Move(ConnLifecycle from, ConnLifecycle to) =>
         Interlocked.CompareExchange(ref _state, (int)to, (int)from) == (int)from;
 
@@ -91,34 +97,87 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
     /// Borrow a connection set to <paramref name="db"/> (SQL Server switches with ChangeDatabase). <paramref name="maxQueueWait"/>
     /// bounds only the wait for a full pool (then "poolBusy" and the waiter is removed); opening a connection keeps its own timeout.
     /// </summary>
-    public async Task<PhysicalConnection> BorrowAsync(string? db, Action? onQueued, CancellationToken ct, string? purpose = null, TimeSpan? maxQueueWait = null)
+    public Task<PhysicalConnection> BorrowAsync(string? db, Action? onQueued, CancellationToken ct, string? purpose = null, TimeSpan? maxQueueWait = null) =>
+        BorrowAsync(db, asOpened: false, onQueued, ct, purpose, maxQueueWait);
+
+    /// <summary>
+    /// A tab's borrow. A tab that names no database (and whose pool and profile name none) runs where the server puts a new
+    /// connection, so it only gets one that was opened with none and is still there (<see cref="AsOpened"/>): any other idle
+    /// connection may stand in the database another tab switched it to, and an unqualified write would go there
+    /// (docs/plans/cassandra.md D4). A helper that names none (the blocking check) does not care and uses
+    /// <see cref="BorrowAsync(string?, Action?, CancellationToken, string?, TimeSpan?)"/>.
+    /// </summary>
+    internal Task<PhysicalConnection> BorrowForTabAsync(string? db, Action? onQueued, CancellationToken ct)
+    {
+        db ??= Database ?? Profile.DatabaseDefault;
+        return BorrowAsync(db, asOpened: db == null, onQueued, ct, null, null);
+    }
+
+    /// <summary>
+    /// True for a connection a tab without a database may run on: opened with none, and still where it was right after that.
+    /// Where the server does not report a USE (TiDB) nobody can tell, so a used connection never is. Reads no more than the
+    /// driver's own memory, so it may run under the lock.
+    /// </summary>
+    bool AsOpened(PhysicalConnection c) =>
+        c.OpenedFor == null && !Provider.Traits.DatabaseNotReported && string.Equals(Provider.CurrentDatabase(c.Db), c.OpenedIn, StringComparison.Ordinal);
+
+    /// <summary>
+    /// Takes the idle connection that suits the borrow best, and says whether it must be replaced first. Null with room in the
+    /// pool for one more, or with nothing idle. Runs under the lock.
+    /// </summary>
+    PhysicalConnection? TakeIdle(string? db, bool asOpened, out bool replace)
+    {
+        replace = false;
+        if (_idle.Count == 0) return null;
+        int i;
+        if (asOpened)
+        {
+            i = _idle.FindLastIndex(AsOpened);
+            if (i < 0)
+            {
+                if (_total < max) return null; // room for a new one: the others keep theirs
+                i = 0; // full: the one unused longest gives its slot
+                replace = true;
+            }
+        }
+        else
+        {
+            i = db == null ? -1 : _idle.FindIndex(c => string.Equals(Provider.CurrentDatabase(c.Db), db, StringComparison.Ordinal));
+            // One that has to be switched: rather not one a tab without a database could still use, which would then sign in again.
+            if (i < 0 && db != null) i = _idle.FindLastIndex(c => !AsOpened(c));
+            if (i < 0) i = _idle.Count - 1;
+        }
+        var conn = _idle[i];
+        _idle.RemoveAt(i);
+        conn.Move(ConnLifecycle.Idle, ConnLifecycle.Probing);
+        return conn;
+    }
+
+    async Task<PhysicalConnection> BorrowAsync(string? db, bool asOpened, Action? onQueued, CancellationToken ct, string? purpose, TimeSpan? maxQueueWait)
     {
         while (true)
         {
             ct.ThrowIfCancellationRequested();
-            PhysicalConnection? conn = null;
+            PhysicalConnection? conn;
+            var replace = false;
             TaskCompletionSource<Grant>? waiter = null;
             var create = false;
             lock (_gate)
             {
                 if (_closed) throw Closed();
-                if (_idle.Count > 0)
+                conn = TakeIdle(db, asOpened, out replace);
+                if (conn == null)
                 {
-                    var i = db == null ? -1 : _idle.FindIndex(c => string.Equals(Provider.CurrentDatabase(c.Db), db, StringComparison.Ordinal));
-                    if (i < 0) i = _idle.Count - 1;
-                    conn = _idle[i];
-                    _idle.RemoveAt(i);
-                    conn.Move(ConnLifecycle.Idle, ConnLifecycle.Probing);
-                }
-                else if (_total < max)
-                {
-                    _total++;
-                    create = true;
-                }
-                else
-                {
-                    waiter = new TaskCompletionSource<Grant>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    _waiters.AddLast(waiter);
+                    if (_total < max)
+                    {
+                        _total++;
+                        create = true;
+                    }
+                    else
+                    {
+                        waiter = new TaskCompletionSource<Grant>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        _waiters.AddLast(waiter);
+                    }
                 }
             }
 
@@ -152,16 +211,32 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 {
                     conn = grant.Conn;
                     conn.Move(ConnLifecycle.Leased, ConnLifecycle.Probing);
+                    replace = asOpened && !AsOpened(conn); // Return hands over what came back, whatever database it is in
                 }
+            }
+
+            if (replace)
+            {
+                if (!conn!.MoveToDiscarded()) continue; // somebody else closed it, and its slot is free again
+                var closing = CloseAsync(conn);
+                try { await closing.WaitAsync(ct).ConfigureAwait(false); }
+                catch
+                {
+                    // Cancelled while the old one closes: the borrower goes now, the slot follows once the close has ended.
+                    _ = ReleaseSlotAfterAsync(closing);
+                    throw;
+                }
+                create = true; // its slot is ours: open into it
             }
 
             if (create)
             {
                 try
                 {
-                    var c = await open(db ?? Database ?? Profile.DatabaseDefault, ct).ConfigureAwait(false);
+                    var openFor = db ?? Database ?? Profile.DatabaseDefault;
+                    var c = await open(openFor, ct).ConfigureAwait(false);
                     ServerVersion ??= Provider.ServerVersion(c);
-                    conn = new PhysicalConnection(c, this);
+                    conn = new PhysicalConnection(c, this) { OpenedFor = openFor, OpenedIn = openFor == null ? Provider.CurrentDatabase(c) : null };
                 }
                 catch
                 {
@@ -312,6 +387,13 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         if (!conn.MoveToDiscarded()) return;
         lock (_gate) _idle.Remove(conn);
         conn.LeasedBy = null;
+        await CloseAsync(conn).ConfigureAwait(false);
+        ReleaseSlot();
+    }
+
+    /// <summary>Closes a connection the caller moved to Discarded, waiting at most <see cref="CloseLimit"/>; never throws. The slot stays the caller's.</summary>
+    async Task CloseAsync(PhysicalConnection conn)
+    {
         // On a task of its own: SqlClient, Oracle and DuckDB close synchronously inside DisposeAsync, so the wait below could
         // not start before such a close returned.
         var closing = Task.Run(async () => await conn.Db.DisposeAsync().ConfigureAwait(false));
@@ -322,6 +404,12 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
             _ = closing.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the limit
         }
         catch { /* already broken */ }
+    }
+
+    /// <summary>Frees the slot of a connection once its close has ended (bounded by <see cref="CloseLimit"/>), so the pool never holds more than its limit.</summary>
+    async Task ReleaseSlotAfterAsync(Task closing)
+    {
+        await closing.ConfigureAwait(false);
         ReleaseSlot();
     }
 

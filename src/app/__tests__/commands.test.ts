@@ -5,6 +5,9 @@ import { commands, eventToShortcut, installKeybindings, keysFor } from "../comma
 import { useSettings } from "../../store/settings";
 import { useUi } from "../../store/ui";
 import { useExplorer } from "../../explorer/explorerState";
+import { useTabs } from "../../store/tabs";
+import { useProfiles } from "../../store/profiles";
+import { useConnections } from "../../store/connections";
 
 // isMac is read once at import, and Node's navigator.platform reports the host OS (e.g. "MacIntel" on macOS CI),
 // so pin a non-mac platform before commands.ts loads. commands.mac.test.ts covers the macOS mapping.
@@ -133,6 +136,37 @@ describe("commands: keysFor", () => {
   afterEach(() => useSettings.setState({ keybindings: {} }));
 
   it("defaults when there is no override", () => expect(keysFor(cmd("query.run"))).toEqual(["F5", "Ctrl+Enter"]));
+  it("Ctrl+M turns the actual plan on every run on and off on SQL Server; elsewhere it says why and changes nothing", () => {
+    const toggle = cmd("query.toggleActualPlan");
+    const on = () => useTabs.getState().tabs.t1.actualPlan;
+    const tabOn = (profileId?: string, actualPlan = false) => useTabs.setState({ tabs: { t1: { id: "t1", profileId, database: "Sales", actualPlan } as never } });
+    const told = () => useUi.getState().toasts.map((t) => t.text);
+    useUi.setState({ toasts: [] });
+    useProfiles.setState({ profiles: [{ id: "ms", engine: "mssql" }, { id: "pg", engine: "pg" }] as never });
+    useConnections.setState({ servers: {} });
+    tabOn("ms");
+    void toggle.run();
+    expect(on()).toBe(true);
+    void toggle.run();
+    expect(on()).toBe(false);
+    expect(told()).toEqual([]);
+
+    tabOn("pg");
+    void toggle.run();
+    expect(on()).toBe(false);
+    expect(told()).toEqual(["Include actual plan on every run: SQL Server only."]);
+    // On from another connection: turning it off always works.
+    tabOn("pg", true);
+    void toggle.run();
+    expect(on()).toBe(false);
+
+    const denied = { available: false, reason: "The login lacks SHOWPLAN permission in this database." };
+    useConnections.setState({ servers: { ms: { profileId: "ms", status: "connected", databases: [], database: "Sales", caps: { actualPlan: denied } as never } } });
+    tabOn("ms");
+    void toggle.run();
+    expect(on()).toBe(false);
+    expect(told().at(-1)).toBe(denied.reason);
+  });
   it("commands without a default shortcut", () => expect(keysFor(cmd("query.actualPlan"))).toEqual([]));
   it("an override replaces the defaults and is comma separated", () => {
     useSettings.setState({ keybindings: { "query.run": "Ctrl+Q ,  F9" } });

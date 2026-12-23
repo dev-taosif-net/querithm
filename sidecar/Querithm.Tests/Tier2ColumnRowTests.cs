@@ -20,7 +20,8 @@ public class Tier2ColumnRowTests
 
     static string SchemaName(Engine e) => e switch
     {
-        Engine.Mssql => "dbo", Engine.Pg or Engine.CockroachDb => "public", Engine.Oracle => "APP", Engine.Sqlite or Engine.DuckDb => "main", _ => "shop",
+        Engine.Mssql => "dbo", Engine.Pg or Engine.CockroachDb => "public", Engine.Oracle => "APP", Engine.Sqlite or Engine.DuckDb => "main",
+        Engine.MySql or Engine.TiDb or Engine.ClickHouse => "shop", _ => throw new ArgumentOutOfRangeException(nameof(e), e, "a new engine: add it here"),
     };
 
     static CompletionItem[] Complete(Engine engine, string marked)
@@ -41,7 +42,8 @@ public class Tier2ColumnRowTests
         {
             Engine.Mssql => ((IDialectService)new TSqlLanguageService(), Dialect.Tsql), Engine.Pg => (new PgLanguageService(), Dialect.Pg), Engine.MySql => (new MySqlLanguageService(), Dialect.MySql),
             Engine.Oracle => (new OracleLanguageService(), Dialect.Oracle), Engine.Sqlite => (new SqliteLanguageService(), Dialect.Sqlite), Engine.DuckDb => (new DuckDbLanguageService(), Dialect.DuckDb),
-            Engine.ClickHouse => (new ClickHouseLanguageService(), Dialect.ClickHouse), Engine.CockroachDb => (new CockroachDbLanguageService(), Dialect.CockroachDb), _ => (new TiDbLanguageService(), Dialect.MySql),
+            Engine.ClickHouse => (new ClickHouseLanguageService(), Dialect.ClickHouse), Engine.CockroachDb => (new CockroachDbLanguageService(), Dialect.CockroachDb), Engine.TiDb => (new TiDbLanguageService(), Dialect.MySql),
+            _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
         };
         var at = marked.IndexOf('|');
         return service.Complete(new CompleteParams

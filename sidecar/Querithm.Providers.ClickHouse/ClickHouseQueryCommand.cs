@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Text;
+using ClickHouse.Driver;
 using ClickHouse.Driver.ADO;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.PgSql;
@@ -60,6 +61,11 @@ internal sealed class ClickHouseQueryCommand(ClickHouseHttpConnection owner) : C
         catch (Exception e) when (_timedOut && e is not ClickHouseTimeoutException)
         {
             throw new ClickHouseTimeoutException(_timeoutS, e);
+        }
+        catch (ClickHouseServerException e) when (Owner.FailedAfterWriting)
+        {
+            e.Data[ClickHouseHttpConnection.WroteKey] = true; // read by ClickHouseProvider.OutcomeUnknown
+            throw;
         }
     }
 

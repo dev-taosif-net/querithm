@@ -168,7 +168,7 @@ public sealed class OracleRecoveryTests
     }
 
     /// <summary>A loopback TCP relay to the fixture that can stop forwarding (a server or network that goes silent) and then drop every connection.</summary>
-    sealed class Relay : IAsyncDisposable
+    internal sealed class Relay : IAsyncDisposable
     {
         readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         readonly CancellationTokenSource _stop = new();

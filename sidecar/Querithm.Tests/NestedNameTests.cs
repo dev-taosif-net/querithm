@@ -60,7 +60,8 @@ public class NestedNameTests
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite),
         "duckDb" => (new DuckDbLanguageService(), Dialect.DuckDb),
         "clickHouse" => (new ClickHouseLanguageService(), Dialect.ClickHouse),
-        _ => (new CockroachDbLanguageService(), Dialect.CockroachDb),
+        "cockroachDb" => (new CockroachDbLanguageService(), Dialect.CockroachDb),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     sealed class Source(SchemaSnapshot[] snapshots) : ISchemaSource

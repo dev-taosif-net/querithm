@@ -363,4 +363,6 @@ public sealed class CockroachDbLanguageService : IDialectService
     public FoldingRange[] Folding(FoldingParams p) => _pg.Folding(p);
     public Redaction RedactSecrets(string text) => CockroachDbRedaction.Redact(text);
     public void Forget(string docId) => _pg.Forget(docId);
+
+    public void ReadEffect(string batchText, BatchEffect effect) => _pg.ReadEffect(batchText, effect);
 }
