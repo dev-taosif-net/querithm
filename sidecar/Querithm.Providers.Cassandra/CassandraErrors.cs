@@ -78,6 +78,10 @@ internal sealed class CassandraServerException(int code, string message) : Cassa
     public int? Failures { get; private set; }
     /// <summary>SIMPLE, BATCH, UNLOGGED_BATCH, COUNTER, BATCH_LOG, CAS, VIEW, CDC (0x1100, 0x1500).</summary>
     public string? WriteType { get; private set; }
+    /// <summary>It answers a statement that writes, or that nobody has looked at.</summary>
+    public bool MayWrite { get; set; }
+    /// <summary>It answers a statement that calls an aggregate.</summary>
+    public bool Aggregates { get; set; }
     /// <summary>0x1400: <c>keyspace.name(types)</c>.</summary>
     public string? Function { get; private set; }
 
@@ -139,6 +143,15 @@ internal static class CassandraErrors
     /// <summary>§9: the server's schema change is done, but its nodes do not agree on the schema yet.</summary>
     public const string NotAgreed = "Done, but not every node has it yet. A statement that uses the change may fail until they do.";
     public const string AgreementUnknown = "Done, but Querithm could not check whether every node has it yet.";
+
+    /// <summary>
+    /// Added when the server refused a write. Without a batch log it takes the partitions one by one and looks at the replicas of
+    /// each only when its turn comes, so the ones before the refusal are on their way (StorageProxy.mutate of Cassandra 5.0).
+    /// </summary>
+    public const string PartlyWritten = "If the statement writes several partitions, some of them may be written.";
+
+    /// <summary>Added when an aggregate ran into the server's read timeout.</summary>
+    public const string AggregateTooLong = "The server has one time limit for all the rows an aggregate reads: let it read fewer, for example one partition.";
 
     public const string NotApplied = "Not applied: the condition was not met.";
     public const string NotAppliedShowsRow = NotApplied + " The row shows the current values.";
@@ -224,6 +237,8 @@ internal static class CassandraErrors
             CqlError.FunctionFailure when e.Function != null => $"The function {e.Function} failed: {e.Message}",
             _ => e.Message,
         };
+        if (e is { MayWrite: true, Code: CqlError.Unavailable or CqlError.Overloaded or CqlError.Server }) text = text.TrimEnd() + " " + PartlyWritten;
+        if (e is { Aggregates: true, Code: CqlError.ReadTimeout }) text = text.TrimEnd() + " " + AggregateTooLong;
         var (line, column) = e.Code == CqlError.Syntax ? Position(e.Message) : default;
         return new(Severity.Error, text, Line: line, Number: NumberOf(e.Code), Column: column);
     }

@@ -136,7 +136,7 @@ internal static class CassandraValues
     {
         try { return StrictUtf8.GetString(v); }
         // The server takes some sequences that are no UTF-8, C0 80 for one: a value to refuse, not a broken reply.
-        catch (DecoderFallbackException ex) { throw new CassandraValueException("it holds text that is not valid UTF-8", ex); }
+        catch (DecoderFallbackException) { throw new CassandraValueException("it holds text that is not valid UTF-8"); } // .NET's own error names the bytes
     }
 
     static BigInteger Number(ReadOnlySpan<byte> v) => v.Length <= CassandraLimits.MaxNumberBytes

@@ -102,18 +102,40 @@ public sealed class CassandraFailureTests
 
     public static TheoryData<int, string, bool> ServerAnswers => new()
     {
-        { CqlError.Unavailable, "The server refused the statement: consistency QUORUM needs 2 replicas, and 1 is alive. Querithm did not try again.", false },
+        { CqlError.Unavailable, "The server refused the statement: consistency QUORUM needs 2 replicas, and 1 is alive. Querithm did not try again. " + CassandraErrors.PartlyWritten, false },
         { CqlError.WriteTimeout, "The write timed out on the server: 1 of 2 replicas confirmed it (consistency QUORUM).", true },
         { CqlError.WriteFailure, "The write failed on the server: 1 of 2 replicas confirmed it and 1 failed (consistency QUORUM).", true },
         { CqlError.ReadTimeout, "The read timed out on the server: 1 of 2 replicas answered (consistency QUORUM). No data was changed.", false },
         { CqlError.ReadFailure, "The read failed on the server: 1 of 2 replicas answered and 1 failed (consistency QUORUM). No data was changed. (said the server)", false },
-        { CqlError.Overloaded, "said the server", false },
+        { CqlError.Overloaded, "said the server " + CassandraErrors.PartlyWritten, false },
+        { CqlError.Server, "said the server " + CassandraErrors.PartlyWritten, false },
         { CqlError.Invalid, "said the server", false },
         { CqlError.Unauthorized, "said the server", false },
         { CqlError.CasWriteUnknown, "said the server", true },
         { CqlError.Truncate, "said the server", true },
         { CqlError.FunctionFailure, "The function ks.f(int, text) failed: said the server", false },
     };
+
+    /// <summary>What the answer to a write says on top is not said to a read, and an aggregate's timeout says what to do.</summary>
+    [Fact]
+    public async Task A_read_and_an_aggregate_get_the_texts_that_fit_them()
+    {
+        var code = CqlError.Overloaded;
+        await using var server = Answering("SELECT n", (_, peer) => peer.ErrorAsync(code, "said the server"));
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        async Task<string> Told(Action<CassandraCommand> with)
+        {
+            var cmd = Command(c, "SELECT n FROM t");
+            with(cmd);
+            return Text(await Assert.ThrowsAsync<CassandraServerException>(() => ReadAsync(cmd)));
+        }
+        Assert.Equal("said the server", await Told(cmd => cmd.Writes = false));
+        Assert.Equal("said the server " + CassandraErrors.PartlyWritten, await Told(cmd => cmd.Writes = null));
+        code = CqlError.ReadTimeout;
+        Assert.Equal("said the server", await Told(_ => { }));
+        Assert.Equal("said the server " + CassandraErrors.AggregateTooLong, await Told(cmd => cmd.AggregatePage = 100));
+    }
 
     [Theory, MemberData(nameof(ServerAnswers))]
     public async Task A_servers_error_is_shown_and_the_statement_is_not_sent_again(int code, string message, bool unknown)
@@ -212,7 +234,7 @@ public sealed class CassandraFailureTests
     [InlineData("8400000108ffffffff", "frame length -1")]
     [InlineData("840000010810000001", "frame length 268435457")]
     [InlineData("150303000202464646", "first byte 0x15")]
-    [InlineData("8400000108000000020000", "")]
+    [InlineData("8400000108000000020000", "a length of 4 with 0 bytes left")]
     public async Task A_reply_that_cannot_be_read_drops_the_connection(string hex, string why)
     {
         await using var server = Answering("INSERT", (q, peer) =>
@@ -265,7 +287,7 @@ public sealed class CassandraFailureTests
             await peer.RawAsync(Peer.Frame(Result, q.Stream, body));
             return true;
         };
-        foreach (var why in new[] { "", "3 bytes left after the last row" })
+        foreach (var why in new[] { "a length of 200 with 4 bytes left", "3 bytes left after the last row" })
         {
             var (c, _) = await OpenAsync(server);
             await using var _c = c;
@@ -443,9 +465,10 @@ public sealed class CassandraFailureTests
         await using var server = new FakeCassandraServer { Respond = Numbers(15) };
         var (c, _) = await OpenAsync(server);
         await using var _c = c;
-        await using var r = await Command(c, "SELECT n FROM t", timeoutS: 1).ExecuteReaderAsync(Bound());
+        var timeoutS = (int)TestTime.Of(TimeSpan.FromSeconds(2)).TotalSeconds;
+        await using var r = await Command(c, "SELECT n FROM t", timeoutS: timeoutS).ExecuteReaderAsync(Bound());
         Assert.True(await r.ReadAsync(Bound()));
-        await Task.Delay(1_200);
+        await Task.Delay(TimeSpan.FromSeconds(timeoutS + 0.3));
         var n = 1;
         while (await r.ReadAsync(Bound())) n++;
         Assert.Equal(15, n);

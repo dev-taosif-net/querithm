@@ -181,13 +181,13 @@ public sealed class CassandraConnectionTests
     [InlineData(0)]
     [InlineData(1)]
     [InlineData(100)]
-    public async Task An_aggregate_starts_with_the_largest_page_whatever_the_row_limit(int maxRows)
+    public async Task An_aggregate_keeps_the_page_its_caller_chose_whatever_the_row_limit(int maxRows)
     {
         await using var server = new FakeCassandraServer { Respond = Numbers(7_000) };
         var (c, _) = await OpenAsync(server);
         await using var _c = c;
         var cmd = Command(c, "SELECT n, max(b) FROM t GROUP BY n", maxRows);
-        cmd.Aggregates = true;
+        cmd.AggregatePage = 5_000;
         var rows = await ReadAsync(cmd);
         Assert.Equal(maxRows == 0 ? 7_000 : maxRows + 1, rows.Count);
         Assert.All(PageSizes(server), size => Assert.Equal(5_000, size));
@@ -314,12 +314,21 @@ public sealed class CassandraConnectionTests
         cmd = Command(c, "x");
         Bind(cmd, (":a", "1"));
         ex = await Assert.ThrowsAsync<CassandraValueException>(() => ReadAsync(cmd));
-        Assert.StartsWith("No value was given for :b.", ex.Message);
+        Assert.Equal("No value was given for :b.", ex.Message);
+        // The server calls a ? after its column, so ? and :a look the same in its answer.
+        const string together = "Named values (:name) and ? markers cannot be used together. Name every marker, or give every value by its position.";
+        cmd = Command(c, "x");
+        Bind(cmd, ("?1", "1"), (":a", "2"), (":b", "b"));
+        Assert.Equal(together, (await Assert.ThrowsAsync<CassandraValueException>(() => ReadAsync(cmd))).Message);
+        cmd = Command(c, "x");
+        cmd.HasQuestionMarks = true;
+        Bind(cmd, (":a", "2"), (":b", "b"));
+        Assert.Equal(together, (await Assert.ThrowsAsync<CassandraValueException>(() => ReadAsync(cmd))).Message);
         cmd = Command(c, "x");
         Bind(cmd, ("a", "one"), ("b", ""));
         ex = await Assert.ThrowsAsync<CassandraValueException>(() => ReadAsync(cmd));
         Assert.Equal("The value given for :a is no int. Write it like 12.", ex.Message);
-        Assert.Single(server.Requests, q => q.Opcode == Execute); // only the first of the four ran
+        Assert.Single(server.Requests, q => q.Opcode == Execute); // only the first of them ran
         Assert.Equal(ConnectionState.Open, c.State);
     }
 

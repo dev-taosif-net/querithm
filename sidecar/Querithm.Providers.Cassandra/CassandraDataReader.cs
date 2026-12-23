@@ -13,14 +13,13 @@ namespace Querithm.Providers.Cassandra;
 /// Asks for a statement's pages (§5.3 of the plan). The size is not fixed: 10 rows first, then as many as fit about 4 MiB by
 /// the last page's rows, at most ten times more than before and never more than 5,000. A fixed page of 1,000 rows of 1 MB took a
 /// server with 1 GB of heap out of memory (spike S0 row 6), and the size of the first rows cannot be known beforehand.
-/// An aggregate is the exception: the server reads its input in steps of the size asked for, all within one read timeout, so
-/// COUNT(*) over a million rows takes 1.5 s in steps of 5,000 and times out in steps of 10 (5.0.9). It starts at the largest page.
+/// An aggregate has the size its caller chose (<see cref="CassandraCommand.AggregatePage"/>): what it reads cannot be seen here.
 /// </summary>
 internal sealed class CassandraPages(CassandraCommand command, CqlStatement statement)
 {
     public const int FirstPage = 10, LargestPage = 5_000, PageBytes = 4 * 1024 * 1024;
 
-    int _next = command.Aggregates ? LargestPage : FirstPage;
+    int _next = FirstPage;
     long _rows;
     byte[]? _state;
     CqlColumn[]? _columns;
@@ -43,7 +42,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
     public async Task<CqlResult> NextAsync(CancellationToken ct)
     {
         // The row limit must not shrink an aggregate's steps either; the few rows too many are not read.
-        var ask = command.Aggregates ? _next : (int)Math.Min(_next, Room);
+        var ask = command.AggregatePage > 0 ? command.AggregatePage : (int)Math.Min(_next, Room);
         CqlResult page;
         try { page = await SendAsync(ask, ct).ConfigureAwait(false); }
         catch (CassandraServerException ex) when (ex.Code == CqlError.Unprepared && statement.PreparedId != null)
@@ -77,6 +76,12 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         {
             // A later page belongs to a read, whatever the caller said.
             connection.Warn(_started || command.Writes == false ? CassandraErrors.Stopped : command.Writes == true ? CassandraErrors.StoppedWrite : CassandraErrors.StoppedMayWrite);
+            throw;
+        }
+        catch (CassandraServerException ex) 
+        {
+            ex.MayWrite = !_started && command.Writes != false;
+            ex.Aggregates = command.AggregatePage > 0;
             throw;
         }
         catch (CassandraConnectionLostException ex) when (_started)

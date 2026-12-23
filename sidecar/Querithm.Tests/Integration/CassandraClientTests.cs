@@ -117,7 +117,7 @@ public sealed class CassandraClientTests
             {
                 if (!s.Name.Contains(version, StringComparison.Ordinal) || !s.Value.TryGetProperty("encodeRoundTrips", out var e) || e.GetString() != "yes") continue;
                 var wire = s.Value.GetProperty("wireType").GetString()!;
-                if (s.Value.GetProperty("wireTypeHex").GetString()!.Contains("0030", StringComparison.Ordinal) || wire.Contains('\'') || type == "counter") continue; // UDTs and custom classes
+                if (type.Contains("addr", StringComparison.Ordinal) || wire.Contains('\'') || type == "counter") continue; // the sheet's UDT, and custom classes
                 values.Add((type, s.Value.GetProperty("display").GetString()!, s.Value.GetProperty("literal").GetString()!));
             }
         }
@@ -175,14 +175,14 @@ public sealed class CassandraClientTests
         Assert.Equal(4, (await ReadAsync(With(Command(c, "SELECT * FROM n WHERE p = :p AND k = :k"), ("p", "1"), ("k", "1"))))[0].Length);
     });
 
-    /// <summary>The fixture's million rows: with pages that start at 10 rows, as for any other statement, the server gives up after 10 s.</summary>
+    /// <summary>The fixture's million rows: in steps of 10 rows, as any other statement starts, the server gives up after 10 s.</summary>
     [IntegrationTheory, MemberData(nameof(Servers))]
     public async Task An_aggregate_over_a_million_rows_ends_in_time(string version)
     {
         await using var c = new CassandraConnection(await SettingsAsync(version));
         await c.OpenAsync(Bound());
         var cmd = Command(c, "SELECT COUNT(*) FROM querithm_bench.rows_1m", maxRows: 100);
-        cmd.Aggregates = true;
+        cmd.AggregatePage = 5_000;
         Assert.Equal(1_000_000L, Assert.Single(await ReadAsync(cmd))[0]);
     }
 
@@ -191,7 +191,7 @@ public sealed class CassandraClientTests
     {
         await ReadAsync(Command(c, "CREATE TABLE q (k int PRIMARY KEY)"));
         var ex = await Assert.ThrowsAsync<CassandraServerException>(() => ReadAsync(Command(c, "INSERT INTO q (k) VALUES (1)")));
-        Assert.Equal("The server refused the statement: consistency QUORUM needs 2 replicas, and 1 is alive. Querithm did not try again.", CassandraErrors.Translate(ex)[0].Message);
+        Assert.Equal("The server refused the statement: consistency QUORUM needs 2 replicas, and 1 is alive. Querithm did not try again. " + CassandraErrors.PartlyWritten, CassandraErrors.Translate(ex)[0].Message);
         Assert.True(CassandraErrors.OutcomeKnown(ex));
         // Querithm's own reads do not use the profile's level.
         await c.ValidateAsync(Bound());
@@ -217,7 +217,7 @@ public sealed class CassandraClientTests
         await c.ValidateAsync(Bound());
         // In the middle of a request (a count of a million rows takes the server seconds) the connection goes.
         var count = Command(c, "SELECT COUNT(*) FROM querithm_bench.rows_1m");
-        count.Aggregates = true;
+        count.AggregatePage = 5_000;
         var run = ReadAsync(count);
         await Task.Delay(100);
         count.Cancel();

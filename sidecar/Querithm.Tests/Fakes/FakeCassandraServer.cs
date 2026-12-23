@@ -290,8 +290,8 @@ public sealed class FakeCassandraServer : IAsyncDisposable
 
     public static byte[] I32(int v) { var b = new byte[4]; BinaryPrimitives.WriteInt32BigEndian(b, v); return b; }
 
-    /// <summary>A certificate authority and a server certificate from it, for a TLS fake.</summary>
-    public static (X509Certificate2 Ca, X509Certificate2 Server) Certificates(string dns = "localhost", IPAddress? ip = null, DateTimeOffset? until = null)
+    /// <summary>A certificate authority and a server certificate from it, for a TLS fake; the certificate can name an address to fetch its issuer from.</summary>
+    public static (X509Certificate2 Ca, X509Certificate2 Server) Certificates(string dns = "localhost", IPAddress? ip = null, DateTimeOffset? until = null, string? issuerUrl = null)
     {
         using var caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var caRequest = new CertificateRequest("CN=Querithm Fake CA", caKey, HashAlgorithmName.SHA256);
@@ -307,6 +307,7 @@ public sealed class FakeCassandraServer : IAsyncDisposable
         names.AddDnsName(dns);
         if (ip != null) names.AddIpAddress(ip);
         request.CertificateExtensions.Add(names.Build());
+        if (issuerUrl != null) request.CertificateExtensions.Add(new X509AuthorityInformationAccessExtension(null, [issuerUrl]));
         using var signed = request.Create(ca, now.AddDays(-20), until ?? now.AddDays(20), RandomNumberGenerator.GetBytes(8));
         using var withKey = signed.CopyWithPrivateKey(key);
         // SChannel needs a key it can reach: round-trip through PKCS#12.

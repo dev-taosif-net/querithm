@@ -46,14 +46,22 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     /// </summary>
     public int MaxRows { get; set; }
 
-    /// <summary>Whether the statement writes, told by the caller, who can read CQL; null when nobody has looked. Only the text after a Cancel depends on it.</summary>
+    /// <summary>Whether the statement writes, told by the caller, who can read CQL; null when nobody has looked. Only the texts after a Cancel and after a refusal by the server depend on it.</summary>
     public bool? Writes { get; set; }
 
     /// <summary>
-    /// The select list calls an aggregate, told by the caller, who can read CQL: its pages start large (see
-    /// <see cref="CassandraPages"/>). False when nobody has looked: then COUNT(*) over a large table may time out on the server.
+    /// The page size for a statement whose select list calls an aggregate, told by the caller, who can read CQL; 0 for every
+    /// other one. The server reads an aggregate's input in steps of it, all within one read timeout: too small a step ends in
+    /// that timeout (COUNT(*) over a million rows: 1.5 s at 5,000, no end at 10 or 100 on 5.0.9), and too large a one can take a
+    /// node out of memory where rows are large (1,000 rows of 1 MB, 1 GB of heap).
     /// </summary>
-    public bool Aggregates { get; set; }
+    public int AggregatePage { get; set => field = Math.Clamp(value, 0, CassandraPages.LargestPage); }
+
+    /// <summary>
+    /// The statement has a <c>?</c> marker, told by the caller, who can read CQL. The server names such a marker after its
+    /// column, so its answer looks like a named one's: without this, a value named like the column would be sent for it.
+    /// </summary>
+    public bool HasQuestionMarks { get; set; }
 
     public CqlConsistency Consistency { get; set; } = CqlConsistency.LocalOne;
     /// <summary>For the condition of a lightweight transaction: SERIAL (the server's default) or LOCAL_SERIAL.</summary>
@@ -104,7 +112,7 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
         if (_parameters.Count == 0) return new(text, null, [], null);
         var (id, markers) = await PrepareAsync(text, ct).ConfigureAwait(false);
         // A run hands each of its statements all of its parameters: one without markers runs as plain text.
-        return markers.Length == 0 ? new(text, null, [], null) : new(text, id, markers, _parameters.Bind(markers));
+        return markers.Length == 0 ? new(text, null, [], null) : new(text, id, markers, _parameters.Bind(markers, HasQuestionMarks));
     }
 
     internal async Task<(byte[] Id, CqlColumn[] Markers)> PrepareAsync(string text, CancellationToken ct)
@@ -168,8 +176,9 @@ internal sealed class CassandraParameters : DbParameterCollection
     /// The value of each marker. <c>:name</c> markers are matched by name — folded to lower case unless quoted, as the server
     /// folds them — and names the statement does not use are left alone. <c>?</c> markers are matched by position, and only when
     /// there are as many values as markers: with a script of several statements nobody could tell whose values they are.
+    /// Both kinds together are refused, since the server does not say which kind a marker is.
     /// </summary>
-    public byte[]?[] Bind(CqlColumn[] markers)
+    public byte[]?[] Bind(CqlColumn[] markers, bool hasQuestionMarks)
     {
         var values = new byte[]?[markers.Length];
         if (_list.TrueForAll(p => IsPosition(p.ParameterName)))
@@ -179,13 +188,15 @@ internal sealed class CassandraParameters : DbParameterCollection
             for (var i = 0; i < markers.Length; i++) values[i] = Encode(_list[i], markers[i], $"marker {i + 1}");
             return values;
         }
+        if (hasQuestionMarks || _list.Exists(p => IsPosition(p.ParameterName)))
+            throw new CassandraValueException("Named values (:name) and ? markers cannot be used together. Name every marker, or give every value by its position.");
         var byName = new Dictionary<string, CassandraParameter>(StringComparer.Ordinal);
         foreach (var p in _list) byName[Folded(p.ParameterName)] = p;
         for (var i = 0; i < markers.Length; i++)
         {
             var name = ":" + CassandraErrors.Shorten(CassandraValues.Name(markers[i].Name), 100);
             values[i] = byName.TryGetValue(markers[i].Name, out var p) ? Encode(p, markers[i], name)
-                : throw new CassandraValueException($"No value was given for {name}. Use either names (:name) or ? in one statement, not both.");
+                : throw new CassandraValueException($"No value was given for {name}.");
         }
         return values;
     }

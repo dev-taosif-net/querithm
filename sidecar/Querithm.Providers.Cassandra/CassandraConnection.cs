@@ -436,7 +436,11 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
                 await Task.Delay(AgreementPause, limit.Token).ConfigureAwait(false);
             }
         }
-        catch (Exception ex) when (ex is CassandraException or OperationCanceledException) { Warn(CassandraErrors.AgreementUnknown); }
+        catch (Exception ex) when (ex is CassandraException or OperationCanceledException)
+        {
+            if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
+            Warn(CassandraErrors.AgreementUnknown);
+        }
     }
 
     async Task<bool> SchemaAgreesAsync(CancellationToken ct)

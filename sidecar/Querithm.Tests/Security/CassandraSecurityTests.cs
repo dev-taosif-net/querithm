@@ -47,7 +47,7 @@ public sealed class CassandraSecurityTests : IDisposable
         await using var server = new FakeCassandraServer();
         // Another node's address: a loopback alias with the same port, where a driver that follows system.peers would go.
         using var peer = new TcpListener(IPAddress.Parse("127.0.0.2"), server.Port);
-        try { peer.Start(); } catch (SocketException) { /* macOS has no 127.0.0.2: the count below still tells */ }
+        try { peer.Start(); } catch (SocketException) { /* macOS has no 127.0.0.2: only the count of the server's own connections is left there */ }
         server.Peers.Add((IPAddress.Parse("127.0.0.2"), server.SchemaVersion));
         server.Local["broadcast_address"] = server.Local["rpc_address"] = server.Local["listen_address"] = "127.0.0.2";
         server.Supports["PEERS"] = ["127.0.0.2"];
@@ -107,6 +107,27 @@ public sealed class CassandraSecurityTests : IDisposable
         await Fine(p => p with { TlsMode = TlsMode.VerifyCa, CaPath = Pem(ca), Host = "127.0.0.1" });
         await Fine(p => p with { TlsMode = TlsMode.Require });
         Assert.Null(CassandraErrors.CertificateError(new InvalidOperationException(), Profile(server), Engine.ClickHouse));
+    }
+
+    /// <summary>
+    /// A certificate can name an address to fetch its unknown issuer from. The server chose it, and nothing is trusted yet, so
+    /// nobody goes there (D2 of the plan): neither the TLS library nor the check against a CA file.
+    /// </summary>
+    [Theory]
+    [InlineData(TlsMode.VerifyFull, false)]
+    [InlineData(TlsMode.VerifyFull, true)]
+    [InlineData(TlsMode.VerifyCa, true)]
+    [InlineData(TlsMode.Require, false)]
+    public async Task An_address_inside_the_certificate_is_never_dialled(TlsMode mode, bool caFile)
+    {
+        using var elsewhere = new TcpListener(IPAddress.Loopback, 0);
+        elsewhere.Start();
+        var (_, certificate) = Certificates(issuerUrl: $"http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/{Guid.NewGuid():N}.crt");
+        await using var server = new FakeCassandraServer { Certificate = certificate };
+        var ex = await Open(Profile(server, p => p with { TlsMode = mode, CaPath = caFile ? Pem(Certificates().Ca) : null }));
+        if (mode == TlsMode.Require) Assert.Null(ex);
+        else Assert.Equal(TlsCertReason.UntrustedRoot, Assert.IsType<CassandraTlsException>(ex).Reason);
+        Assert.False(elsewhere.Pending());
     }
 
     [Fact]
