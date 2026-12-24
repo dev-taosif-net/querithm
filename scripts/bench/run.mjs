@@ -300,8 +300,11 @@ function sidecarBin() {
 
 /** The folders of the sidecars that were stopped, being removed (removeWhenGone); awaited before the run ends. */
 const removals = [];
-/** Folders for the length of the run, removed at its end. */
+/** Folders for the length of the run, removed at its end, also when a metric ends it early. */
 const scratch = [];
+process.once("exit", () => {
+  for (const dir of scratch) try { rmSync(dir, { recursive: true, force: true }); } catch { /* a program still holds it */ }
+});
 function tempFolder(prefix) {
   scratch.push(mkdtempSync(path.join(os.tmpdir(), prefix)));
   return scratch.at(-1);
@@ -321,7 +324,7 @@ async function startSidecar(extraEnv = {}) {
   // QUERITHM_BENCH=1: the engine registers bench.* (bench.synthetic) only for a harness that asks (L10).
   const child = spawn(sidecarBin(), [], { env: { ...process.env, ...extraEnv, QUERITHM_BENCH: "1", QUERITHM_TOKEN: token, QUERITHM_SOCKET: sockName, QUERITHM_PARENT_PID: String(process.pid), QUERITHM_DATA_DIR: dataDir, QUERITHM_LOG: "warn" }, stdio: ["pipe", "pipe", "ignore"] });
   rssMb(child.pid); // Windows: starts the background working-set sampler now, so the idle reading below has samples
-  const { call, until, stop, fail } = rpcClient(child);
+  const { call, until, stop, fail, ended } = rpcClient(child);
   const frames = new Map();
   const folders = [dataDir];
   const kill = () => {
@@ -355,7 +358,7 @@ async function startSidecar(extraEnv = {}) {
       frames.set(exec, e);
     }
   });
-  const sc = { child, call, until, frames, dataDir, folders, kill, onBatch: null };
+  const sc = { child, call, until, ended, frames, dataDir, folders, kill, onBatch: null };
   return sc;
 }
 
@@ -1876,11 +1879,15 @@ async function clickhouseMetrics() {
 async function cassandraMetrics() {
   console.log("cassandra metrics");
   const failed = [];
+  const sessions = new Map(); // open ones → how to close them
   const step = async (ids, work) => {
+    const before = new Set(sessions.keys());
     try {
       await work();
     } catch (e) {
       const why = String(e?.message ?? e);
+      // A read the step left running would weigh on the numbers of the next one.
+      for (const [id, close] of [...sessions]) if (!before.has(id)) await close().catch(() => {});
       ids = ids.filter((id) => !results[id]); // what was measured before it broke off stays
       for (const id of ids) results[id] = { metric: TARGETS[id][0], unit: TARGETS[id][1], target: TARGETS[id][2], value: null, error: why, pass: false };
       failed.push(...(ids.length ? ids : ["a step after its numbers"]));
@@ -1895,12 +1902,19 @@ async function cassandraMetrics() {
   const open = async (name, more = {}) => {
     const profile = await call("profile.save", { id: "", name: `Bench Cassandra ${name}`, engine: "cassandra", host: CASSANDRA.host, port: CASSANDRA.port, auth: "password", username: CASSANDRA.user, environment: "dev", tlsMode: "disable", ...more });
     const { sessionId } = await call("session.open", { profileId: profile.id, secret: CASSANDRA.password() });
-    return { profileId: profile.id, sessionId, close: async () => { await call("session.close", { sessionId, force: true }); await call("profile.delete", { profileId: profile.id }); } };
+    const close = async () => {
+      sessions.delete(sessionId);
+      await call("session.close", { sessionId, force: true });
+      await call("profile.delete", { profileId: profile.id });
+    };
+    sessions.set(sessionId, close);
+    return { profileId: profile.id, sessionId, close };
   };
   /** What is known of a run's frames once the first batch (`firstAt`) or the end (`endAt`) is there. */
   const frame = async (key, what, sql, timeoutMs = 30_000) => {
     for (const from = performance.now(); ; await new Promise((r) => setImmediate(r))) {
       if (frames.get(key)?.[what]) return frames.get(key);
+      if (sc.ended()) throw sc.ended();
       if (performance.now() - from > timeoutMs) throw new Error(`no ${what === "firstAt" ? "rows" : "end of the rows"} within ${timeoutMs / 1000} s: ${sql}`);
     }
   };
@@ -2454,7 +2468,7 @@ async function orphanCheck() {
   const sock = path.join(os.tmpdir(), `qorph-${process.pid}.sock`);
   const parent = spawn(process.execPath, ["-e", `
     const { spawn } = require("node:child_process");
-    const c = spawn(${JSON.stringify(sidecarBin())}, [], { env: { ...process.env, QUERITHM_TOKEN: "${token}", QUERITHM_SOCKET: ${JSON.stringify(sock)}, QUERITHM_PARENT_PID: String(process.pid), QUERITHM_DATA_DIR: ${JSON.stringify(mkdtempSync(path.join(os.tmpdir(), "qorph-")))} }, stdio: ["pipe", "ignore", "ignore"] });
+    const c = spawn(${JSON.stringify(sidecarBin())}, [], { env: { ...process.env, QUERITHM_TOKEN: "${token}", QUERITHM_SOCKET: ${JSON.stringify(sock)}, QUERITHM_PARENT_PID: String(process.pid), QUERITHM_DATA_DIR: ${JSON.stringify(tempFolder("qorph-"))} }, stdio: ["pipe", "ignore", "ignore"] });
     console.log(c.pid);
     setInterval(() => {}, 1000);
   `], { stdio: ["ignore", "pipe", "ignore"] });

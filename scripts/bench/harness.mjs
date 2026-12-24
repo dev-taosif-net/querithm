@@ -61,8 +61,8 @@ export async function removeFolders(dirs) {
 
 /**
  * JSON-RPC with a sidecar over its stdin and stdout. When the sidecar ends, every call and wait that is open fails at once with
- * that reason, and so does each later one: nothing waits for an answer that cannot come. `stop()` drops them without a word,
- * for an end that is wanted; `fail(error)` ends them for another reason.
+ * that reason, and so does each later one: nothing waits for an answer that cannot come. `ended()` is that reason, or null.
+ * `stop()` drops them without a word, for an end that is wanted; `fail(error)` ends them for another reason.
  */
 export function rpcClient(child) {
   let id = 1;
@@ -75,11 +75,13 @@ export function rpcClient(child) {
     if (ended) return;
     ended = error;
     for (const open of [...pending.values(), ...listeners]) {
-      open.promise.catch(() => {}); // a caller that waits for something else hears it there; this one must not end the script
+      quiet(open.promise);
       open.reject(error);
     }
     pending.clear();
   };
+  /** A caller that waits for something else first hears the reason there; a promise it never looks at must not end the script. */
+  const quiet = (promise) => { promise.catch(() => {}); return promise; };
   child.once("error", (e) => fail(new Error(`the sidecar could not be started: ${e.message}`)));
   child.once("exit", (code, signal) => fail(new Error(`the sidecar ended (${signal ? `signal ${signal}` : `exit code ${code}`})`)));
   child.stdin.on("error", () => {}); // a write to a sidecar that has just ended: its exit is told above
@@ -96,7 +98,7 @@ export function rpcClient(child) {
     }
   });
   const call = (method, params) => {
-    if (ended) return Promise.reject(ended);
+    if (ended) return quiet(Promise.reject(ended));
     const open = Promise.withResolvers();
     pending.set(id, open);
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: id++, method, ...(params ? { params } : {}) }) + "\n");
@@ -106,18 +108,20 @@ export function rpcClient(child) {
   const until = (pred, timeout = 120_000, label = pred.toString(), replay = false) => {
     const hit = replay ? recent.find(([m, p]) => pred(m, p)) : undefined;
     if (hit) return Promise.resolve(hit[1]);
+    if (ended) return quiet(Promise.reject(ended));
     const { promise, resolve, reject } = Promise.withResolvers();
-    if (ended) reject(ended);
-    else {
-      const l = { pred, promise, resolve: (p) => { done(); resolve(p); }, reject: (e) => { done(); reject(e); } };
-      const t = setTimeout(() => l.reject(new Error(`timeout after ${timeout} ms waiting for ${label}`)), timeout);
-      const done = () => { clearTimeout(t); listeners.delete(l); };
-      listeners.add(l);
-    }
+    const drop = () => { clearTimeout(t); listeners.delete(l); };
+    const l = { pred, promise, drop, resolve: (p) => { drop(); resolve(p); }, reject: (e) => { drop(); reject(e); } };
+    const t = setTimeout(() => l.reject(new Error(`timeout after ${timeout} ms waiting for ${label}`)), timeout);
+    listeners.add(l);
     return promise;
   };
-  const stop = () => { ended ??= new Error("the sidecar was stopped"); };
-  return { call, until, stop, fail };
+  const stop = () => {
+    ended ??= new Error("the sidecar was stopped");
+    for (const l of [...listeners]) l.drop();
+    pending.clear();
+  };
+  return { call, until, stop, fail, ended: () => ended };
 }
 
 /**

@@ -74,22 +74,22 @@ describe("removeWhenGone", () => {
   });
 });
 
-describe("rpcClient", () => {
-  /** Answers `echo` with its params, `fail` with an error, `start` after the notification that ends its work, `die` not at all. */
-  const sidecar = () => {
-    const c = spawn(process.execPath, ["-e", `
-      const say = (m) => console.log(JSON.stringify(m));
-      require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => {
-        const { id, method, params } = JSON.parse(l);
-        if (method === "echo") say({ id, result: params });
-        if (method === "fail") say({ id, error: { message: "no such thing" } });
-        if (method === "start") { say({ method: "work.done", params: { id: 5 } }); say({ id, result: { id: 5 } }); }
-        if (method === "die") process.exit(7);
-      });`], { stdio: ["pipe", "pipe", "ignore"] });
-    cleanups.push(() => c.kill("SIGKILL"));
-    return c;
-  };
+/** Answers `echo` with its params, `fail` with an error, `start` after the notification that ends its work, `die` not at all. */
+const sidecar = () => {
+  const c = spawn(process.execPath, ["-e", `
+    const say = (m) => console.log(JSON.stringify(m));
+    require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => {
+      const { id, method, params } = JSON.parse(l);
+      if (method === "echo") say({ id, result: params });
+      if (method === "fail") say({ id, error: { message: "no such thing" } });
+      if (method === "start") { say({ method: "work.done", params: { id: 5 } }); say({ id, result: { id: 5 } }); }
+      if (method === "die") process.exit(7);
+    });`], { stdio: ["pipe", "pipe", "ignore"] });
+  cleanups.push(() => c.kill("SIGKILL"));
+  return c;
+};
 
+describe("rpcClient", () => {
   it("brings answers, errors and notifications, one that came before its answer too", async () => {
     const { call, until } = rpcClient(sidecar());
     expect(await Promise.all([call("echo", { a: 1 }), call("echo", { a: 2 })])).toEqual([{ a: 1 }, { a: 2 }]);
@@ -110,7 +110,26 @@ describe("rpcClient", () => {
     await expect(work).rejects.toThrow("the sidecar ended (exit code 7)");
     await expect(call("echo")).rejects.toThrow("the sidecar ended (exit code 7)");
     await expect(until(() => true, 60_000)).rejects.toThrow("the sidecar ended (exit code 7)");
+    until(() => true, 60_000); // these two neither: an unhandled rejection would fail the test run
+    call("echo");
+    await new Promise((r) => setTimeout(r, 20));
     expect(performance.now() - started).toBeLessThan(20_000);
+  });
+});
+
+describe("a sidecar that is stopped on purpose", () => {
+  it("drops what waits, its time limits too", async () => {
+    const c = sidecar();
+    const { call, until, stop, ended } = rpcClient(c);
+    await call("echo");
+    expect(ended()).toBeNull();
+    let heard = "";
+    until(() => false, 50, "a wait").then(() => { heard = "resolved"; }, (e: Error) => { heard = e.message; });
+    stop();
+    c.kill();
+    await new Promise((r) => setTimeout(r, 200));
+    expect(heard).toBe("");
+    await expect(call("echo")).rejects.toThrow("the sidecar was stopped");
   });
 });
 
