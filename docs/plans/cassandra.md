@@ -1,6 +1,6 @@
 # Apache Cassandra support (Phase D8)
 
-Status: **being built** (state after each merge: end of §12). Written 2026-12-22 from six specialist reviews (driver and protocol, sidecar, CQL
+Status: **built and shown to users since 2026-12-25** (what each slice brought, with its evidence: end of §12; each requirement with its test: [completion audit](../AuditReport/cassandra-d8-completion-2026-12.md)). Written 2026-12-22 from six specialist reviews (driver and protocol, sidecar, CQL
 language, UI/UX, security and recovery, tests and release) and a read of the code at `4c029d1`.
 
 Goal: Apache Cassandra as the tenth engine. A user connects over TLS, browses keyspaces, writes CQL with completion and
@@ -300,7 +300,7 @@ An Arrow column has one type, sent before its rows, so a single cell cannot turn
 | `regularIdentifier` | `/^[a-z][a-z0-9_]*$/` | `defaultDatabase` | null |
 | `identifierFold` | `lower` | `actualPlan` | `none` |
 | `stringLiteral` | single quoted | `locations` | `["server"]` |
-| `useStatement` | true | `hidden` | true until S11 |
+| `useStatement` | true | `hidden` | false since S11 |
 | `dollarQuotedBodies` | false: a `$$` body is Java, not CQL | every other flag | false or null |
 
 New traits for every engine: `databaseNoun` ("database" or "keyspace"), `consistency`, `queryTracing`. Plan is greyed by the
@@ -602,9 +602,9 @@ Updated after every merge into `dev`. A new session continues from here alone.
 | S6 | **Merged 2026-12-24** | `cassandra/s6-editor` | On the branch: 3,316 sidecar tests of the touched suites passed, 0 failed, 37 skipped (they need servers); `CassandraEditorIntegrationTests` 5 of 5 on real 5.0.9 and 4.1.12; Vitest 6,747 passed (the committed completion baseline is renewed on `dev`); `tsc` clean. Three review rounds. No completion number of the nine other engines moved, and tier 1 gives them the same lists as before |
 | S9 | **Merged 2026-12-24** | `cassandra/s9-bench` | Every row of §13 but the installer sizes has a measured value, all inside their targets (three runs, quiet machine; `bench/results/2026-12-24-16-13-26-windows.json` and the two after it). UI smoke `--cassandra`: 0 errors on 5.0.9 (TLS) and 4.1.12 (plain), a step of CI's `integration-and-bench` too (not yet run there). The seeding start killed or stopped in five ways, and a table altered from outside: the next start was right each time. On dev after the merge: Vitest `scripts` 304 passed, `check.sh` right on both nodes, `CassandraClientTests` 15 of 15 (4.1 now warns on each CREATE TABLE: "Cluster already contains 670 tables"), the smoke with 0 errors again. Three review rounds: two important findings, both fixed |
 | S10 | **Merged 2026-12-25** | `cassandra/s10-hardening` | Security: 19 findings (5 High, 7 Medium, 7 Low), 15 fixed, each with a test that failed before; the four open ones are Low and older than Cassandra ([report](../AuditReport/security-audit-2026-12-25-cassandra.md)). Stress: 37 stages with no error, every Cancel within 243 ms, five findings fixed, three of them for every engine ([report](../AuditReport/performance-stress-postmortem-2026-12-25-cassandra.md)). Every area is Supported or Refused with evidence (ARCHITECTURE "Cassandra release gate"), so O6 holds. Three review rounds each for the security fixes and the stress fixes. The full gate after the merge stands under **Next**. |
-| S11 | Not started | – | – |
+| S11 | **Merged 2026-12-25** (`8715625`) | `cassandra/s11-expose` | O6 holds: every area of the release gate is Supported or Refused with evidence, and CI's release-smoke passed on every system (run 51681059373). On the branch: Vitest 12,623 passed; 2,271 sidecar tests of the engine list, refusals and security passed, 4 skipped; UI smoke `--cassandra` on a default build with 0 errors on 5.0.9 (TLS) and 4.1.12 (plain). One review: no fault in the code; six sentences of the release note and the README that promised too much, corrected |
 
-**Next:** S11 (prepared on `cassandra/s11-expose`), the completion audit, CI on `dev`. The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 at 8b4f268 (2026-12-24): 13,271 sidecar tests, 759 skipped, 12,558 Vitest tests and `tsc`, with one failure, a limit in seconds that Vitest beside it broke (`TSqlReferenceScaleTests`, since then a comparison of two sizes). CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
+**Next:** nothing of this plan; what may follow is in §16 and OPEN-ITEMS. The full gate after S10 passed on `dev` at 8b4d6cf (2026-12-25): 13,563 sidecar tests, 0 failed, 761 skipped (they need servers or a switch), and 12,623 Vitest tests. Earlier: the full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 at 8b4f268 (2026-12-24): 13,271 sidecar tests, 759 skipped, 12,558 Vitest tests and `tsc`, with one failure, a limit in seconds that Vitest beside it broke (`TSqlReferenceScaleTests`, since then a comparison of two sizes). CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
