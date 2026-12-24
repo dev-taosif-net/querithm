@@ -20,6 +20,9 @@ public static partial class LogScrubber
     /// </summary>
     public const int MinRegisteredLength = 3;
 
+    /// <summary>The characters of a text that are looked through and kept: a server's error may have millions, which nobody reads.</summary>
+    public const int MaxChars = 1_000_000;
+
     // A key that ends in password / passphrase / pwd / secret / token / api key (SslPassword, SSH_PASSPHRASE, AccessToken,
     // x-api-key, ...) with "=" or ":". Quoted and braced values follow the connection-string rules: a doubled quote or "}}"
     // stays in the value; an unclosed one is masked up to the next ";". An unquoted value after "=" runs, spaces and all,
@@ -111,6 +114,18 @@ public static partial class LogScrubber
     public static string Scrub(string? text)
     {
         if (string.IsNullOrEmpty(text)) return text ?? "";
+        if (text.Length > MaxChars)
+        {
+            // Cut only after it was looked through a little further: a secret at the cut is then still whole, or one a pattern knows.
+            var further = KnownSecrets.Keys.Concat(KnownPaths.Keys).Aggregate(1_000, (most, s) => Math.Max(most, s.Length));
+            var start = Whole(text[..Math.Min(text.Length, MaxChars + further)]);
+            return start.Length <= MaxChars ? start : string.Concat(start.AsSpan(0, MaxChars), "…");
+        }
+        return Whole(text);
+    }
+
+    static string Whole(string text)
+    {
         // Known secrets first (PT6-1), longest first: a pattern below could cut a registered secret (one with a space) so
         // it is no longer found whole, and a secret that contains a shorter one ("x-s3cret" and "s3cret") is masked whole.
         // The pattern values are found in the text as given: a short registered secret masked inside a key name
@@ -145,13 +160,14 @@ public static partial class LogScrubber
     internal static string MaskValues(string s, List<string> values)
     {
         var forms = new HashSet<string>(StringComparer.Ordinal);
+        var escapes = s.Contains('%');
         foreach (var value in values)
         {
             // A blank at its end may be the one that parts "--password x" from what follows.
             var v = value.Trim() is { Length: >= MinRegisteredLength } trimmed ? trimmed : value;
             if (v.Length < MinRegisteredLength || v == "***") continue;
             forms.Add(v);
-            if (s.Contains('%') && Uri.EscapeDataString(v) is { } escaped && escaped.Length <= s.Length) forms.Add(escaped);
+            if (escapes && Uri.EscapeDataString(v) is { } escaped && escaped.Length <= s.Length) forms.Add(escaped);
         }
         if (forms.Count == 0) return s;
         var places = new ValueFinder(forms).Places(s);

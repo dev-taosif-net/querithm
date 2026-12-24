@@ -194,6 +194,35 @@ public class LogScrubberShapesTests
     /// 23 s at this length.
     /// </summary>
     [Fact]
+    public void Thousands_of_values_are_masked_in_one_pass()
+    {
+        // S10: whether the text holds a '%' was asked again for each value: 28 s for this one.
+        var values = Enumerable.Range(0, 125_000).Select(i => $"v{i:x6}").ToList();
+        var text = string.Concat(values.Select(v => $"password={v};"));
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.DoesNotContain("v0", LogScrubber.MaskValues(text, values), StringComparison.Ordinal);
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, TestTime.Of(TimeSpan.FromSeconds(6)));
+    }
+
+    [Fact]
+    public void A_message_of_many_million_characters_is_cut_and_a_secret_at_the_cut_is_not_shown()
+    {
+        LogScrubber.RegisterSecret("Tr0ub4dor-at-the-cut");
+        var cut = LogScrubber.MaxChars;
+        foreach (var at in new[] { cut - 1, cut - 5, cut - 12, cut - 40 })
+        {
+            foreach (var secret in new[] { "Tr0ub4dor-at-the-cut", "password=Hunter2-at-the-cut;" })
+            {
+                var shown = LogScrubber.Scrub(new string(' ', at) + secret + new string(' ', 3_000_000));
+                Assert.InRange(shown.Length, 1, cut + 1);
+                Assert.DoesNotContain("Tr0", shown, StringComparison.Ordinal);
+                Assert.DoesNotContain("Hun", shown, StringComparison.Ordinal);
+            }
+        }
+        Assert.Equal(3_000, LogScrubber.Scrub(new string('a', 3_000)).Length);
+    }
+
+    [Fact]
     public void A_long_text_takes_no_longer_than_its_length()
     {
         const int length = 400_000; // a multiple of 4: a quarter of each text is timed when the whole took long

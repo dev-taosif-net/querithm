@@ -55,7 +55,7 @@ public sealed class CassandraKeyspaceTests
         await using var node = new Node();
         await using var h = new TestCassandra.Host();
         var profile = await h.Rpc.ProfileSave(TestCassandra.Fake(node.Server, "shop"));
-        string a = await h.OpenAsync(profile, "right"), b = await h.OpenAsync(profile, "right");
+        string a = await h.OpenAsync(profile, FakeCassandraServer.Password), b = await h.OpenAsync(profile, FakeCassandraServer.Password);
         Assert.Equal(("shop", "shop"), (await At(h, a), await At(h, b)));
         await h.OkAsync(a, "USE audit");
         Assert.Equal("audit", (await h.Rpc.SessionStateGet(new SessionRef { SessionId = a })).Database);
@@ -73,7 +73,7 @@ public sealed class CassandraKeyspaceTests
         await using var node = new Node();
         await using var h = new TestCassandra.Host();
         var profile = await h.Rpc.ProfileSave(TestCassandra.Fake(node.Server));
-        string a = await h.OpenAsync(profile, "right"), b = await h.OpenAsync(profile, "right");
+        string a = await h.OpenAsync(profile, FakeCassandraServer.Password), b = await h.OpenAsync(profile, FakeCassandraServer.Password);
         await h.OkAsync(a, "USE shop");
         Assert.Equal("shop", await At(h, a));
         // The one idle connection is in shop.
@@ -92,7 +92,7 @@ public sealed class CassandraKeyspaceTests
         await using var h = new TestCassandra.Host();
         h.Services.Sessions.MaxPerProfile = 1;
         var profile = await h.Rpc.ProfileSave(TestCassandra.Fake(node.Server));
-        string a = await h.OpenAsync(profile, "right"), b = await h.OpenAsync(profile, "right");
+        string a = await h.OpenAsync(profile, FakeCassandraServer.Password), b = await h.OpenAsync(profile, FakeCassandraServer.Password);
         await h.OkAsync(a, "USE shop");
         Assert.Equal("", await At(h, b));
         Assert.Equal("shop", await At(h, a));
@@ -105,7 +105,7 @@ public sealed class CassandraKeyspaceTests
     {
         await using var node = new Node();
         await using var h = new TestCassandra.Host();
-        var sid = await h.OpenAsync(TestCassandra.Fake(node.Server, "shop"), "right");
+        var sid = await h.OpenAsync(TestCassandra.Fake(node.Server, "shop"), FakeCassandraServer.Password);
         var id = await h.StartAsync(sid, "USE audit;\nSELECT stall FROM t");
         await node.Stalled.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
         await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });

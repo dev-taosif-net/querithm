@@ -1473,7 +1473,7 @@ public sealed class ExecutionService : IAsyncDisposable
             while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
             {
                 if (maxRows > 0 && row >= maxRows) { truncated = true; break; }
-                enc.AppendRow(reader, row++);
+                enc.AppendRow(reader, row++, ct);
                 if (enc.ShouldFlush)
                 {
                     sent += enc.PendingRows;

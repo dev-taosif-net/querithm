@@ -53,6 +53,39 @@ public class EncoderTests
         Assert.Contains(enc.Columns, c => c.Name == "Blob__truncated" && c.Hidden);
     }
 
+    /// <summary>
+    /// Phase D8 S10: a batch is sent when a row is whole, so one row of very many long texts was all in memory, and Cancel waited for its
+    /// end. Past a limit each further text of the row is cut short; its full value is kept for query.cell while there is room.
+    /// </summary>
+    [Fact]
+    public void One_wide_row_has_a_size_and_ends_with_a_Cancel()
+    {
+        const int columns = 60;
+        var text = new string('x', ResultSetEncoder.TextLimitChars);
+        using var t = new DataTable();
+        for (var i = 0; i < columns; i++) t.Columns.Add("c" + i, typeof(string));
+        t.Rows.Add([.. Enumerable.Repeat<object>(text, columns)]);
+        t.Rows.Add([.. Enumerable.Repeat<object>("short", columns)]);
+        using var r = t.CreateDataReader();
+        var enc = new ResultSetEncoder(r, new SqlServerProvider { }, new TruncatedCellStore(), 0);
+        Assert.True(r.Read());
+        enc.AppendRow(r, 0);
+        Assert.InRange(enc.EstimatedBytes, 1, 100_000_000);
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            Assert.Throws<OperationCanceledException>(() => new ResultSetEncoder(r, new SqlServerProvider(), new TruncatedCellStore(), 0).AppendRow(r, 0, cancelled.Token));
+        }
+        Assert.True(r.Read());
+        enc.AppendRow(r, 1);
+        using var batch = enc.Flush();
+        var (first, last) = ((StringArray)batch.Column("c0"), (StringArray)batch.Column($"c{columns - 1}"));
+        Assert.Equal(text.Length, first.GetString(0).Length);
+        Assert.Equal(1_000, last.GetString(0).Length);
+        Assert.Equal((true, false), (((BooleanArray)batch.Column($"c{columns - 1}__truncated")).GetValue(0), ((BooleanArray)batch.Column("c0__truncated")).GetValue(0)));
+        Assert.Equal("short", last.GetString(1)); // the next row starts anew
+    }
+
     [Fact]
     public void Schema_frame_decodes_without_rows()
     {

@@ -306,7 +306,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <param name="command">Whose request it is, for <see cref="Cancel"/>; null for Querithm's own.</param>
     /// <param name="runs">The request runs a statement of the user's: an unknown outcome is then said.</param>
     /// <param name="clock">The command's timer, or null for a request under another limit.</param>
-    internal async Task<CqlFrame> ExchangeAsync(CqlWriter request, CassandraCommand? command, bool runs, CommandClock? clock, CancellationToken ct)
+    internal async Task<CqlFrame> ExchangeAsync(CqlWriter request, CassandraCommand? command, bool runs, CommandClock? clock, CancellationToken ct,
+        int limitBytes = CassandraLimits.MaxFrameBytes)
     {
         // Up to the write below nothing has left, so what goes wrong leaves the connection as it is.
         if (ct.IsCancellationRequested) throw Stopped(false, null, ct);
@@ -324,7 +325,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
                 throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
-            most = _state == ConnectionState.Connecting ? CassandraLimits.MaxSignInFrameBytes : CassandraLimits.MaxFrameBytes;
+            most = _state == ConnectionState.Connecting ? CassandraLimits.MaxSignInFrameBytes : limitBytes;
             _flight = flight;
         }
         var id = request.StreamId;
@@ -434,7 +435,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         var w = Request(CqlOpcode.Query);
         w.LongString(cql + "\n");
         WriteParameters(w, CqlConsistency.LocalOne, null, null, 5_000, null);
-        return Take(await ExchangeAsync(w, null, false, null, ct).ConfigureAwait(false));
+        return Take(await ExchangeAsync(w, null, false, null, ct, CassandraLimits.MaxOwnFrameBytes).ConfigureAwait(false));
     }
 
     // ---------------------------------------------------------------- keyspace, checks

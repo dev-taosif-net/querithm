@@ -64,7 +64,7 @@ public sealed class CassandraSshTests : IDisposable
         var (h, forwards) = Through(server);
         await using var _ = h;
         using var __ = forwards;
-        var sid = await h.OpenAsync(Behind(), "right");
+        var sid = await h.OpenAsync(Behind(), FakeCassandraServer.Password);
         await h.OkAsync(sid, Alive);
         await h.OkAsync(sid, Insert);
         Assert.Equal(("db.internal", 9142), forwards.Last.Target);
@@ -104,7 +104,7 @@ public sealed class CassandraSshTests : IDisposable
         var (h, forwards) = Through(server);
         await using var _ = h;
         using var __ = forwards;
-        Task<ProfileTestResult> Test(Profile p) => h.Rpc.ProfileTest(new ProfileTestParams { Profile = p with { Id = "p" }, Secret = "right" });
+        Task<ProfileTestResult> Test(Profile p) => h.Rpc.ProfileTest(new ProfileTestParams { Profile = p with { Id = "p" }, Secret = FakeCassandraServer.Password });
         var secure = Behind() with { TlsMode = TlsMode.VerifyFull, CaPath = Pem(ca) };
 
         foreach (var (profile, reason) in new[]
@@ -123,7 +123,7 @@ public sealed class CassandraSshTests : IDisposable
         var fine = await Test(secure);
         Assert.True(fine.Ok, fine.Error);
         Assert.Single(server.Requests, q => q.Opcode == AuthResponse);
-        await h.OkAsync(await h.OpenAsync(secure, "right"), Alive);
+        await h.OkAsync(await h.OpenAsync(secure, FakeCassandraServer.Password), Alive);
         Assert.All(forwards.Opened, f => Assert.Equal(0, f.Tunnel.Refused));
     }
 
@@ -134,7 +134,7 @@ public sealed class CassandraSshTests : IDisposable
         var (h, forwards) = Through(server);
         await using var _ = h;
         using var __ = forwards;
-        var refused = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind() with { Id = "p", TlsMode = TlsMode.VerifyFull }, Secret = "right" });
+        var refused = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind() with { Id = "p", TlsMode = TlsMode.VerifyFull }, Secret = FakeCassandraServer.Password });
         // The fake hangs up on a TLS greeting. A real node answers it, and the text is then NoTls (CassandraTunnelTests, 4.1).
         Assert.Equal((false, NoAnswer("db.internal:9142")), (refused.Ok, refused.Error));
         Assert.Equal((1, 0), (server.Connections, server.Requests.Count)); // one attempt, and none in plain text after it
@@ -170,7 +170,7 @@ public sealed class CassandraSshTests : IDisposable
         using var forwards = new FakeForwards(h.Services.Sessions.Tunnels!, nobody);
         async Task<(bool, string?)> Test(Profile p)
         {
-            var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = p with { Id = "p", TlsMode = mode }, Secret = "right" });
+            var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = p with { Id = "p", TlsMode = mode }, Secret = FakeCassandraServer.Password });
             return (r.Ok, r.Error);
         }
         Assert.Equal((false, NoAnswer("db.internal:9142")), await Test(Behind()));
@@ -195,14 +195,14 @@ public sealed class CassandraSshTests : IDisposable
         await using var _ = h;
         using var __ = forwards;
         var profile = await h.Rpc.ProfileSave(Behind());
-        var sid = await h.OpenAsync(profile, "right");
+        var sid = await h.OpenAsync(profile, FakeCassandraServer.Password);
         var id = await h.StartAsync(sid, "SELECT k FROM t");
         await asked.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
         Assert.Equal("profileBusy", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => h.Rpc.ProfileDelete(new ProfileRef { ProfileId = profile.Id }))).Code);
         Assert.True(forwards.Last.Tunnel.Alive);
 
         if (edited) await h.Rpc.ProfileSave(profile with { Host = "db.other" });
-        else await h.OpenAsync(profile, "another");
+        else await h.OpenAsync(profile, "Other-cas-9141");
         var ran = await h.WaitAsync(id);
         Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered." + CassandraFailureTests.OneNode), (ran.Done.State, ran.Done.Error?.Message));
         Assert.Equal([edited ? "The SSH tunnel closed. Reconnect the tab to open it again." : ExecutionService.TunnelClosed], ran.Warnings);
@@ -220,7 +220,7 @@ public sealed class CassandraSshTests : IDisposable
         await using var _ = h;
         using var __ = forwards;
         server.Respond = When(cql, async peer => { forwards.Last.Cut(); await peer.StallAsync(); });
-        var sid = await h.OpenAsync(Behind(), "right");
+        var sid = await h.OpenAsync(Behind(), FakeCassandraServer.Password);
         var ran = await h.RunAsync(sid, cql);
         Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered." + CassandraFailureTests.OneNode), (ran.Done.State, ran.Done.Error?.Message));
         Assert.Equal(told, ran.Warnings);
@@ -246,7 +246,7 @@ public sealed class CassandraSshTests : IDisposable
             await peer.StallAsync();
             return true;
         };
-        var ran = await h.RunAsync(await h.OpenAsync(Behind(), "right"), "SELECT n FROM t");
+        var ran = await h.RunAsync(await h.OpenAsync(Behind(), FakeCassandraServer.Password), "SELECT n FROM t");
         Assert.Equal((ExecState.Failed, "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read." + CassandraFailureTests.OneNode),
             (ran.Done.State, ran.Done.Error?.Message));
         var rows = ran.First();

@@ -303,6 +303,8 @@ public class ProfileModelTests
             Assert.DoesNotContain("Hunter2", pasted.Message, StringComparison.Ordinal);
             Assert.Equal("sshHost", FieldOf(await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, ssh: new SshSettings { Host = address, Username = "u" })))));
         }
+        foreach (var socket in new[] { "/var/run/db@1", "@QuerithmSocket" }) await host.Rpc.ProfileSave(P(null, socket));
+        Assert.Equal("host", FieldOf(await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, "@u:Hunter2!@db")))));
         var sshPort = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, ssh: new SshSettings { Host = "bastion", Port = 99999, Username = "u" })));
         Assert.Equal(("invalidProfile", "sshPort"), (sshPort.Code, FieldOf(sshPort)));
         // The edges, the engine's default (no port) and an empty host (the driver's default) are kept.

@@ -30,7 +30,7 @@ public sealed class CassandraRefusalTests
     {
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
-        var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = await h.OpenAsync(TestCassandra.Fake(server, "ks"), "right") });
+        var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = await h.OpenAsync(TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password) });
         Assert.Equal((false, Transactions), (caps.Transactions.Available, caps.Transactions.Reason));
         Assert.Equal((false, Plan), (caps.EstimatedPlan.Available, caps.EstimatedPlan.Reason));
         Assert.Equal((false, Plan), (caps.ActualPlan.Available, caps.ActualPlan.Reason));
@@ -54,7 +54,7 @@ public sealed class CassandraRefusalTests
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
         var profile = await h.Rpc.ProfileSave(TestCassandra.Fake(server, "ks"));
-        var sid = await h.OpenAsync(profile, "right");
+        var sid = await h.OpenAsync(profile, FakeCassandraServer.Password);
         var session = new SessionRef { SessionId = sid };
         async Task Refused(string reason, Func<Task> call)
         {
@@ -172,7 +172,7 @@ public sealed class CassandraRefusalTests
     {
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
-        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks"), "right");
+        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password);
         var ex = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT k FROM t;\n" + text }));
         Assert.Equal(reason, ex.Message);
         Assert.Empty(server.Statements);

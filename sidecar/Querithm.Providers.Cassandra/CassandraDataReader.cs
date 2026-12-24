@@ -184,8 +184,11 @@ internal sealed class CassandraDataReader : DbDataReader
         if (applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
     }
 
-    /// <summary>What the rows so far cost a caller that keeps them (<see cref="CassandraLimits.MaxCatalogBytes"/>).</summary>
-    internal long Cost => _bytes + _read * _columns.Length * CassandraLimits.CellCost;
+    /// <summary>The characters of the texts read so far.</summary>
+    long _chars;
+
+    /// <summary>What the rows so far cost a caller that keeps them (<see cref="CassandraLimits.MaxCatalogBytes"/>), each row <paramref name="row"/> beside its cells.</summary>
+    internal long Cost(int row) => Math.Max(_bytes, 2 * _chars) + _read * (row + _columns.Length * CassandraLimits.CellCost);
 
     public override int FieldCount => _columns.Length;
     public override bool HasRows { get; }
@@ -380,7 +383,7 @@ internal sealed class CassandraDataReader : DbDataReader
     T Typed<T>(int ordinal, Decoder<T> decode, CqlKind kind, CqlKind orKind)
     {
         var c = _columns[ordinal];
-        if (c.Type.Kind != kind && c.Type.Kind != orKind) throw new InvalidCastException($"A {c.Type} column does not hold {typeof(T).Name}.");
+        if (c.Type.Kind != kind && c.Type.Kind != orKind) throw new InvalidCastException($"A {Shown(c.Type)} column does not hold {typeof(T).Name}.");
         var cell = Cell(ordinal);
         if (cell.IsEmpty)
             throw new CassandraValueException($"The column {Shown(c)} holds an empty value (no bytes, but not null), which a column of type {c.Type} cannot show. Select it as {c.Type}AsBlob({Shown(c)}) to see it.");
@@ -388,6 +391,7 @@ internal sealed class CassandraDataReader : DbDataReader
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
     }
 
+    static string Shown(CqlType t) => CassandraErrors.Shorten(t.ToString(), 200);
     static string Shown(CqlColumn c) => CassandraErrors.Shorten(CassandraValues.Name(c.Name), 100);
 
     public override bool GetBoolean(int ordinal) => Typed(ordinal, CassandraValues.Boolean, CqlKind.Boolean, CqlKind.Boolean);
@@ -424,7 +428,12 @@ internal sealed class CassandraDataReader : DbDataReader
     public override string GetString(int ordinal)
     {
         var c = _columns[ordinal];
-        try { return CassandraValues.Show(c.Type, Cell(ordinal)); }
+        try
+        {
+            var text = CassandraValues.Show(c.Type, Cell(ordinal));
+            _chars += text.Length;
+            return text;
+        }
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
         catch (CassandraValueException ex)
         {
@@ -440,7 +449,7 @@ internal sealed class CassandraDataReader : DbDataReader
     {
         var length = Cell(ordinal).Length;
         return _columns[ordinal].Type.Kind == CqlKind.Blob ? new MemoryStream(_page!.Buffer, _at[ordinal], length, writable: false)
-            : throw new InvalidCastException($"A {_columns[ordinal].Type} column holds no bytes.");
+            : throw new InvalidCastException($"A {Shown(_columns[ordinal].Type)} column holds no bytes.");
     }
 
     public override object GetValue(int ordinal)

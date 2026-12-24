@@ -35,7 +35,7 @@ public sealed class CassandraRunTests
     static async Task<(TestCassandra.Host Host, string Session)> OpenAsync(FakeCassandraServer server, IFrameSink? frames = null, string? keyspace = "ks", int timeoutS = 0)
     {
         var h = new TestCassandra.Host(frames);
-        return (h, await h.OpenAsync(TestCassandra.Fake(server, keyspace, timeoutS), "right"));
+        return (h, await h.OpenAsync(TestCassandra.Fake(server, keyspace, timeoutS), FakeCassandraServer.Password));
     }
 
     static async Task<TestCassandra.Host.Ran> CancelAsync(TestCassandra.Host h, string sid, string cql, Task when)
@@ -282,7 +282,7 @@ public sealed class CassandraRunTests
     {
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
-        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks") with { Options = new() { [CassandraConnections.ConsistencyOption] = "LOCAL_QUORUM" } }, "right");
+        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks") with { Options = new() { [CassandraConnections.ConsistencyOption] = "LOCAL_QUORUM" } }, FakeCassandraServer.Password);
         await h.OkAsync(sid, Insert);
         Assert.Equal((int)CqlConsistency.LocalQuorum, server.Requests.Single(q => q.Text.StartsWith("INSERT", StringComparison.Ordinal)).Consistency);
         Assert.All(server.Requests.Where(q => q.Opcode == Query && !q.Text.StartsWith("INSERT", StringComparison.Ordinal)), q => Assert.Equal((int)CqlConsistency.LocalOne, q.Consistency));

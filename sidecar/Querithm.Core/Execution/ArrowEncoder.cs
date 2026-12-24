@@ -155,10 +155,34 @@ public sealed class ResultSetEncoder
 
     public long EstimatedBytes => _encoders.Sum(e => e.Bytes);
 
-    /// <summary>Appends the reader's current row.</summary>
-    public void AppendRow(DbDataReader reader, long rowIndex)
+    /// <summary>
+    /// A row is whole before its batch goes out, so its size is this process's memory (Phase D8 S10): behind the first 64 MB each
+    /// further large text of the row is cut at <see cref="CutTextChars"/>, and behind 1 MB a Cancel is looked for between two cells.
+    /// </summary>
+    const long LongRowBytes = 1024 * 1024, MaxRowBytes = 64 * 1024 * 1024;
+    const int CutTextChars = 1_000;
+    bool _cut;
+
+    /// <summary>Appends the reader's current row. After an exception the encoder's columns differ in length: nothing of its batch may be sent.</summary>
+    public void AppendRow(DbDataReader reader, long rowIndex, CancellationToken ct = default)
     {
-        foreach (var e in _encoders) e.Append(reader, rowIndex);
+        if (_cut)
+        {
+            foreach (var e in _encoders) e.TextLimit = TextLimitChars;
+            _cut = false;
+        }
+        long row = 0;
+        foreach (var e in _encoders)
+        {
+            if (row > LongRowBytes)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (row > MaxRowBytes) (e.TextLimit, _cut) = (CutTextChars, true);
+            }
+            var before = e.Bytes;
+            e.Append(reader, rowIndex);
+            row += e.Bytes - before;
+        }
         PendingRows++;
     }
 
@@ -359,6 +383,8 @@ abstract class ColumnEncoder(int ordinal)
     /// <summary>Phase D0f: builds a per-cell storage-class sibling (dynamically typed column).</summary>
     public virtual bool HasClass => false;
     public long Bytes { get; protected set; }
+    /// <summary>The characters of a large text that are shown; the rest is for query.cell.</summary>
+    public int TextLimit { get; set; } = ResultSetEncoder.TextLimitChars;
     public abstract void Append(DbDataReader r, long rowIndex);
     public abstract void BuildInto(List<IArrowArray> arrays);
 
@@ -662,8 +688,8 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
         if (read != null)
         {
             var full = read(r);
-            truncated = full.Length > ResultSetEncoder.TextLimitChars;
-            value = truncated ? full[..ResultSetEncoder.TextLimitChars] : full;
+            truncated = full.Length > TextLimit;
+            value = truncated ? full[..TextLimit] : full;
             if (truncated) cells.TryAdd(resultIndex, rowIndex, Ordinal, full, full.Length * 2L);
         }
         else
@@ -675,12 +701,12 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
                 using var tr = open != null ? open(r, Ordinal) : r.GetTextReader(Ordinal);
                 var sb = new StringBuilder();
                 int n;
-                while (sb.Length <= ResultSetEncoder.TextLimitChars && (n = tr.Read(buf, 0, ChunkChars)) > 0)
+                while (sb.Length <= TextLimit && (n = tr.Read(buf, 0, ChunkChars)) > 0)
                 {
                     sb.Append(buf, 0, n);
                     ct.ThrowIfCancellationRequested();
                 }
-                truncated = sb.Length > ResultSetEncoder.TextLimitChars;
+                truncated = sb.Length > TextLimit;
                 if (truncated)
                 {
                     // Keep reading for query.cell while the per-execution budget has room for the whole value. Past that it
@@ -697,9 +723,9 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
                     {
                         var full = sb.ToString();
                         cells.TryAdd(resultIndex, rowIndex, Ordinal, full, full.Length * 2L);
-                        value = full[..ResultSetEncoder.TextLimitChars];
+                        value = full[..TextLimit];
                     }
-                    else value = sb.ToString(0, ResultSetEncoder.TextLimitChars);
+                    else value = sb.ToString(0, TextLimit);
                 }
                 else value = sb.ToString();
             }

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Data.Common;
+using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Cassandra;
@@ -27,8 +28,8 @@ internal sealed class CassandraMetadata : IMetadataProvider
     public async Task<DatabaseInfo[]> KeyspacesAsync(CassandraConnection connection, CancellationToken ct)
     {
         var found = new SortedDictionary<string, bool>(StringComparer.Ordinal);
-        await CassandraCatalog.ReadAsync(connection, "SELECT keyspace_name FROM system_schema.keyspaces", [], r => found[r.GetString(0)] = SystemKeyspaces.Contains(r.GetString(0)), ct).ConfigureAwait(false);
-        await CassandraCatalog.ReadOptionalAsync(connection, "SELECT keyspace_name FROM system_virtual_schema.keyspaces", [], r => found[r.GetString(0)] = true, ct).ConfigureAwait(false);
+        await CassandraCatalog.ReadAsync(connection, "SELECT keyspace_name FROM system_schema.keyspaces", [], r => found[CassandraCatalog.Named(r.GetString(0))] = SystemKeyspaces.Contains(r.GetString(0)), ct).ConfigureAwait(false);
+        await CassandraCatalog.ReadOptionalAsync(connection, "SELECT keyspace_name FROM system_virtual_schema.keyspaces", [], r => found[CassandraCatalog.Named(r.GetString(0))] = true, ct).ConfigureAwait(false);
         return [.. found.Select(k => new DatabaseInfo { Name = k.Key, IsSystem = k.Value })];
     }
 
@@ -76,7 +77,7 @@ internal sealed class CassandraMetadata : IMetadataProvider
     {
         var catalog = await CassandraCatalog.ReadAsync(connection, obj.Schema, ct).ConfigureAwait(false);
         var found = new List<Dependency>();
-        foreach (var (user, used) in catalog.Uses())
+        foreach (var (user, used) in catalog.Uses(ct))
         {
             if (Is(user)) Add(DependencyDirection.Uses, used);
             else if (Is(used)) Add(DependencyDirection.UsedBy, user);
@@ -192,7 +193,13 @@ internal sealed class CassandraMetadata : IMetadataProvider
                 foreach (var kind in (await RoutinesAsync(connection, obj, ct).ConfigureAwait(false)).GroupBy(r => r.Kind))
                 {
                     var described = await DescribeAsync(connection, $"{Noun(kind.Key)} {NameOf(obj)}", ct).ConfigureAwait(false);
-                    texts.AddRange(kind.Select(r => One(described.Find(d => d.Of == Subject.Of(r)).Text)).OfType<string>());
+                    var byRoutine = new Dictionary<Subject, string>();
+                    foreach (var (of, text) in described) byRoutine.TryAdd(of, text);
+                    foreach (var r in kind)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (One(byRoutine.GetValueOrDefault(Subject.Of(r))) is { } text) texts.Add(text);
+                    }
                 }
                 return texts.Count > 0 ? string.Join("\n\n", texts) : null;
             case ObjectKind.Trigger:
@@ -253,10 +260,16 @@ internal sealed class CassandraMetadata : IMetadataProvider
         // Several statements when the reference named every function of the name; a body is one token and is never looked into.
         string Replacing(List<PgToken> tokens)
         {
-            var text = definition;
-            for (var i = tokens.Count - 2; i >= 0; i--)
-                if ((i == 0 || tokens[i - 1].Text == ";") && tokens[i].Text.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) text = text.Insert(tokens[i].Offset + tokens[i].Length, " OR REPLACE");
-            return text;
+            var text = new StringBuilder(definition.Length + 64);
+            var copied = 0;
+            for (var i = 0; i < tokens.Count - 1; i++)
+            {
+                if ((i > 0 && tokens[i - 1].Text != ";") || !tokens[i].Text.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) continue;
+                var end = tokens[i].Offset + tokens[i].Length;
+                text.Append(definition, copied, end - copied).Append(" OR REPLACE");
+                copied = end;
+            }
+            return text.Append(definition, copied, definition.Length - copied).ToString();
         }
     }
 }

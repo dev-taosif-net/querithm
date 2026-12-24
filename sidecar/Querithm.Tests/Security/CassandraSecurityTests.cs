@@ -34,7 +34,7 @@ public sealed class CassandraSecurityTests : IDisposable
         return path;
     }
 
-    static async Task<Exception?> Open(Profile p, string? secret = "right")
+    static async Task<Exception?> Open(Profile p, string? secret = FakeCassandraServer.Password)
     {
         await using var c = CassandraConnections.Create(p, secret, null);
         var ex = await Record.ExceptionAsync(() => c.OpenAsync(Bound()));
@@ -89,7 +89,7 @@ public sealed class CassandraSecurityTests : IDisposable
     {
         var (ca, certificate) = Certificates("localhost");
         var (otherCa, _) = Certificates();
-        await using var server = new FakeCassandraServer { Certificate = certificate, Authenticator = PasswordAuthenticator, Account = ("tester", "right") };
+        await using var server = new FakeCassandraServer { Certificate = certificate, Authenticator = PasswordAuthenticator, Account = ("tester", FakeCassandraServer.Password) };
         async Task Refused(TlsCertReason reason, Func<Profile, Profile> with)
         {
             var before = server.Requests.Count;
@@ -268,7 +268,7 @@ public sealed class CassandraSecurityTests : IDisposable
         await using var server = new FakeCassandraServer { Authenticator = authenticator };
         var ex = Assert.IsType<CassandraSignInException>(await Open(Profile(server, p => p with { TlsMode = TlsMode.Disable })));
         Assert.Equal("This server asks for a sign-in method Querithm does not support. Only user name and password work.", ex.Message);
-        Assert.DoesNotContain(server.Requests, q => q.Opcode == AuthResponse || Encoding.UTF8.GetString(q.Body).Contains("right") || Encoding.UTF8.GetString(q.Body).Contains("tester"));
+        Assert.DoesNotContain(server.Requests, q => q.Opcode == AuthResponse || Encoding.UTF8.GetString(q.Body).Contains(FakeCassandraServer.Password) || Encoding.UTF8.GetString(q.Body).Contains("tester"));
     }
 
     [Fact]
@@ -276,7 +276,7 @@ public sealed class CassandraSecurityTests : IDisposable
     {
         await using var open = new FakeCassandraServer();
         Assert.Null(await Open(Profile(open, p => p with { TlsMode = TlsMode.Disable })));
-        Assert.DoesNotContain(open.Requests, q => Encoding.UTF8.GetString(q.Body).Contains("right"));
+        Assert.DoesNotContain(open.Requests, q => Encoding.UTF8.GetString(q.Body).Contains(FakeCassandraServer.Password));
         // A second question after the password: PLAIN has no second step.
         await using var asking = new FakeCassandraServer { Authenticator = PasswordAuthenticator, Respond = async (q, peer) => { if (q.Opcode != AuthResponse) return false; await peer.SendAsync(AuthChallenge, new Body().Int(1).Raw(0)); return true; } };
         Assert.Equal(CassandraErrors.UnknownSignIn, Assert.IsType<CassandraSignInException>(await Open(Profile(asking, p => p with { TlsMode = TlsMode.Disable }))).Message);
@@ -380,7 +380,7 @@ public sealed class CassandraSecurityTests : IDisposable
     {
         await using var server = new FakeCassandraServer
         {
-            Authenticator = PasswordAuthenticator, Account = ("tester", "right"),
+            Authenticator = PasswordAuthenticator, Account = ("tester", FakeCassandraServer.Password),
             Respond = async (q, peer) =>
             {
                 if (q.Opcode != asked) return false;
@@ -388,7 +388,7 @@ public sealed class CassandraSecurityTests : IDisposable
                 return true;
             },
         };
-        await using var c = new CassandraConnection(Settings(server, "tester", "right"));
+        await using var c = new CassandraConnection(Settings(server, "tester", FakeCassandraServer.Password));
         await Assert.ThrowsAnyAsync<CassandraException>(() => c.OpenAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token)); // at once: it does not wait for the bytes
         Assert.Equal(ConnectionState.Closed, c.State);
     }
@@ -426,6 +426,63 @@ public sealed class CassandraSecurityTests : IDisposable
         // Pages without a row take no memory; the caller's Cancel ends them, and so does the read's own time limit.
         rows = 0;
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Catalog(new CancellationTokenSource(300).Token));
+    }
+
+    static async Task<CassandraConnection> Answering(FakeCassandraServer server, string start, Body body)
+    {
+        server.Respond = async (q, peer) =>
+        {
+            if (!q.Text.StartsWith(start, StringComparison.Ordinal) && q.Opcode != Execute) return false;
+            if (q.Opcode == Prepare) await peer.PreparedAsync([1], [.. q.Text.Where(ch => ch == '?').Select(_ => ("p", "000d"))]);
+            else await peer.RawAsync(Peer.Frame(FakeCassandraServer.Result, q.Stream, body.ToArray()));
+            return true;
+        };
+        return (await OpenAsync(server)).Connection;
+    }
+
+    /// <summary>S10: what counts is what the rows take in this process, not their bytes on the wire: a value of four bytes stands for the names of all fields of its type.</summary>
+    [Fact]
+    public async Task A_catalog_is_measured_by_the_text_it_is_shown_as()
+    {
+        var type = new Body().Hex("0030").String("k").String("n").Short(3);
+        for (var i = 0; i < 3; i++) type.String(new string((char)('a' + i), 60_000)).Short(9);
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT x", OneColumn(Convert.ToHexString(type.ToArray())).Int(1_000).Raw([.. Enumerable.Repeat(new byte[] { 0, 0, 0, 4, 255, 255, 255, 255 }, 1_000).SelectMany(x => x)]));
+        var kept = new List<string?>();
+        var ex = await Assert.ThrowsAsync<CassandraValueException>(() => CassandraCatalog.ReadAsync(c, "SELECT x FROM t", [], r => kept.Add(r.Text(0)), Bound(), most: 20_000_000));
+        Assert.Contains("larger than Querithm reads", ex.Message);
+        Assert.InRange(kept.Count, 1, 100); // 360 KB each
+    }
+
+    /// <summary>S10: a row of one empty cell is four bytes there and 700 here.</summary>
+    [Fact]
+    public async Task A_catalog_of_very_small_rows_is_given_up()
+    {
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT * FROM system_schema.tables", OneColumn("000d").Int(900_000).Raw(new byte[3_600_000]));
+        Assert.Contains("larger than Querithm reads", (await Assert.ThrowsAsync<CassandraValueException>(() => CassandraCatalog.ReadAsync(c, "ks", Bound()))).Message);
+    }
+
+    /// <summary>Querithm's own questions have an answer of a few kilobytes, on an open connection too.</summary>
+    [Fact]
+    public async Task An_answer_to_Querithms_own_question_has_a_size()
+    {
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT release_version", OneColumn("0003").Int(1).Int(2_000_000).Raw(new byte[2_000_000]));
+        await Assert.ThrowsAsync<CassandraProtocolException>(() => c.ValidateAsync(Bound()));
+        Assert.NotEqual(ConnectionState.Open, c.State);
+    }
+
+    /// <summary>What Querithm says of a server's type or name goes into the grid, the log and the history.</summary>
+    [Fact]
+    public async Task An_error_of_Querithms_own_has_a_length()
+    {
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT x", OneColumn(Convert.ToHexString(new Body().Short(0).String("com.example." + new string('x', 60_000)).ToArray())).Int(1).Int(1).Raw(1));
+        await using var r = (CassandraDataReader)await Command(c, "SELECT x FROM t").ExecuteReaderAsync(Bound());
+        Assert.True(await r.ReadAsync(Bound()));
+        foreach (var read in new Action[] { () => r.GetInt32(0), () => r.GetStream(0), () => r.GetBoolean(0) })
+            Assert.InRange(Assert.ThrowsAny<Exception>(read).Message.Length, 1, 1_000);
     }
 
     /// <summary>What a parameter should have been is told by its type, whose names are the server's.</summary>
@@ -501,6 +558,11 @@ public sealed class CassandraSecurityTests : IDisposable
         var type = CqlType.Read(ref r, ref nodes);
         var cell = new Body().Int(20_000).Raw(new byte[4 * 20_000]).ToArray();
         Assert.Throws<CassandraValueException>(() => CassandraValues.Show(type, cell));
+        var list = new CqlReader(new Body().Hex("00200009").ToArray());
+        var ints = CqlType.Read(ref list, ref nodes);
+        // S10: 1,000 of them are 4 KB and would be six million characters; a row can have thousands of such cells. What is long for its bytes too stays.
+        Assert.Throws<CassandraValueException>(() => CassandraValues.Show(type, new Body().Int(1_000).Raw(new byte[4_000]).ToArray()));
+        Assert.Equal(600_000 * 6, CassandraValues.Show(ints, new Body().Int(600_000).Raw(Enumerable.Repeat((byte)255, 2_400_000).ToArray()).ToArray()).Length);
     }
 
     [Fact]

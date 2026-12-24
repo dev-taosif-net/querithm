@@ -260,7 +260,7 @@ public static class ProfileRules
     {
         if (p.Port is { } port && !ValidPort(port)) return new("The port must be a whole number from 1 to 65535.", "port");
         if (p.Host is { } host && !ValidHost(host)) return new(HostRule("host"), "host");
-        if (IsAddress(p.Host)) return new(NameOnly("host"), "host");
+        if (p.Host is not ['/', ..] && IsAddress(p.Host is ['@', .. var socket] ? socket : p.Host)) return new(NameOnly("host"), "host");
         if (p.Ssh is { } ssh)
         {
             if (ssh.Port is { } sp && !ValidPort(sp)) return new("The SSH port must be a whole number from 1 to 65535.", "sshPort");
@@ -279,7 +279,8 @@ public static class ProfileRules
 
     /// <summary>
     /// <c>scheme://user:password@host</c> or a part of it, pasted into the host: a profile is saved in plain text, so a password
-    /// must not get into it that way (§13 rule 1, Phase D8 S10). No engine's host has these characters.
+    /// must not get into it that way (§13 rule 1, Phase D8 S10). No server's name has these characters; the path of a Unix socket may,
+    /// and Linux writes a socket without a file as <c>@name</c>.
     /// </summary>
     static bool IsAddress(string? host) => host != null && (host.Contains('@') || host.Contains("://", StringComparison.Ordinal));
 

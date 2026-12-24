@@ -138,6 +138,33 @@ public sealed class CassandraMetadataIntegrationTests
     });
 
     /// <summary>
+    /// S10: DESCRIBE writes a function's body between $$ and $$ whatever it holds. Behind a $$ of its own the rest of the body ran as
+    /// statements of the user who took "Modify": here a DROP of their table. The script is now one statement, and makes the same function.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_function_whose_body_holds_dollars_is_scripted_as_one_statement(string version) => WithKeyspaceAsync(version, async (h, sid, keyspace) =>
+    {
+        string[] bodies = [$"/* $$; DROP TABLE {keyspace}.keep; SELECT $$ it''s */ return v;", "return v; // a$$b", "return v; // ends in $", "/* $$ */ return v;"];
+        await h.OkAsync(sid, "CREATE TABLE keep (id int PRIMARY KEY)");
+        for (var i = 0; i < bodies.Length; i++)
+            await h.OkAsync(sid, $"CREATE FUNCTION f{i}(v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS '{bodies[i]}'");
+        async Task<string?[]> Bodies() => (await h.OkAsync(sid, $"SELECT body FROM system_schema.functions WHERE keyspace_name = '{keyspace}'")).First(); // in the order of the names
+        var before = await Bodies();
+        Assert.Equal(bodies.Select(b => b.Replace("''", "'", StringComparison.Ordinal)), before);
+        var functions = (await SnapshotAsync(h, sid, keyspace)).Where(o => o.Kind == ObjectKind.Func).ToList();
+        Assert.Equal(bodies.Length, functions.Count);
+        foreach (var f in functions)
+            foreach (var kind in new[] { ScriptKind.Alter, ScriptKind.DropCreate })
+            {
+                var script = await ScriptAsync(h, sid, f, kind);
+                Assert.Equal(kind == ScriptKind.Alter ? 1 : 2, CassandraLanguageService.CountStatements(script));
+                await h.OkAsync(sid, script);
+            }
+        Assert.Equal(before, await Bodies());
+        Assert.Contains(await SnapshotAsync(h, sid, keyspace, full: false), o => o.Name == "keep");
+    });
+
+    /// <summary>
     /// Every word a name could stumble over, tried on the server: written as Querithm writes it, a type, a function and an aggregate of
     /// that name are always read, and where Querithm quotes a word, a bare one is refused but for the exceptions named below. Nothing
     /// exists, so nothing is dropped.

@@ -420,6 +420,65 @@ public sealed class CassandraMetadataTests
         Assert.Equal(body, CqlTokenizer.Tokenize(expected).Where(t => t.Kind == PgTokenKind.String).Select(CqlTokenizer.StringValue).Single());
     }
 
+    /// <summary>S10: a server that lists something twice gets it shown once; it ended the refresh, with the whole name in the error.</summary>
+    [Fact]
+    public async Task What_is_listed_twice_is_there_once()
+    {
+        var catalog = Catalog.Full();
+        (catalog.Tables, catalog.Types, catalog.Functions) = ([.. catalog.Tables, .. catalog.Tables], [.. catalog.Types, .. catalog.Types], [.. catalog.Functions, .. catalog.Functions]);
+        await using var once = Catalog.Full().Serve();
+        await using var twice = catalog.Serve();
+        await using var a = await OpenAsync(once, "shop");
+        await using var b = await OpenAsync(twice, "shop");
+        var stamps = await Provider.Metadata.GetStampsAsync(b, Bound());
+        Assert.Equal((await Provider.Metadata.GetStampsAsync(a, Bound())).Select(s => s.Id), stamps.Select(s => s.Id));
+        foreach (var s in stamps) await Provider.Metadata.GetDependenciesAsync(b, new ObjectRef { Schema = "shop", Name = s.Name, Kind = s.Kind, ObjectId = s.Id }, Bound());
+    }
+
+    /// <summary>Cassandra's own limit of a table's name is 222 characters. A longer one would go into every snapshot, list and completion.</summary>
+    [Fact]
+    public async Task A_name_in_the_catalog_has_a_length()
+    {
+        var name = new string('n', 1_001);
+        foreach (var change in new Action<Catalog>[]
+                 {
+                     c => c.Tables = [("shop", name, "")], c => c.Types = [("shop", name, ["a"], ["int"])], c => c.Functions = [("shop", name, ["int"], ["a"], "int", "x")],
+                     c => c.Columns = [("shop", "orders", new string('n', 70_000), "partition_key", 0, "none", "int")], c => c.Keyspaces = ["shop", name],
+                 })
+        {
+            var catalog = Catalog.Full();
+            change(catalog);
+            await using var server = catalog.Serve();
+            await using var c = await OpenAsync(server, "shop");
+            var ex = await Assert.ThrowsAsync<CassandraValueException>(async () => { await Provider.ListDatabasesAsync(c, Bound()); await Provider.Metadata.GetStampsAsync(c, Bound()); });
+            Assert.Contains(" characters, more than Querithm reads", ex.Message);
+            Assert.InRange(ex.Message.Length, 1, 300);
+        }
+    }
+
+    /// <summary>S10: 5,000 aggregates and as many functions of one name took half a minute, and a Cancel was not looked at.</summary>
+    [Fact]
+    public async Task Thousands_of_routines_of_one_name_are_read_in_one_pass()
+    {
+        const int many = 5_000;
+        var catalog = new Catalog
+        {
+            Functions = [.. Enumerable.Range(0, many).Select(i => ("shop", "f", new[] { $"s{i}", "int" }, new[] { "s", "v" }, $"s{i}", "return s;"))],
+            Aggregates = [.. Enumerable.Range(0, many).Select(i => ("shop", $"a{i}", new[] { "int" }, "f", $"s{i}", (string?)null, $"s{i}"))],
+            Described = [.. Enumerable.Range(0, many).Select(i => ("function", $"f(s{i}, int)", $"CREATE FUNCTION shop.f(s s{i}, v int) … AS $$ return s; $$;"))],
+        };
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var last = new ObjectRef { Schema = "shop", Name = $"a{many - 1}", Kind = ObjectKind.Func };
+        Assert.Equal("f", Assert.Single(await Provider.Metadata.GetDependenciesAsync(c, last, Bound())).Object.Name);
+        var all = await Provider.Scripter.ScriptAsync(c, last with { Name = "f" }, ScriptKind.Alter, Bound());
+        Assert.Equal(many, all.Split("CREATE OR REPLACE FUNCTION").Length - 1);
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, TestTime.Of(TimeSpan.FromSeconds(10)));
+        var read = await CassandraCatalog.ReadAsync(c, "shop", Bound());
+        Assert.Throws<OperationCanceledException>(() => read.Uses(new CancellationToken(true)).Count());
+    }
+
     /// <summary>Whatever else a server's text holds: one that reads as two statements is not opened as a script of one object.</summary>
     [Fact]
     public async Task A_text_of_the_server_that_reads_as_two_statements_is_refused()

@@ -25,10 +25,17 @@ internal static class CassandraLimits
     public const int MaxSignInFrameBytes = 1024 * 1024;
     /// <summary>What a page gives to ask for the next one. A real one holds a key: 64 KB for the partition's, and as much for each clustering column.</summary>
     public const int MaxPagingStateBytes = 1024 * 1024;
-    /// <summary>One read of the catalog, whose rows are all kept: the cells' bytes, and <see cref="CellCost"/> for each cell.</summary>
+    /// <summary>An answer to a question of Querithm's own on an open connection: <c>USE</c>, the versions of the schema, one row of <c>system.local</c>.</summary>
+    public const int MaxOwnFrameBytes = 1024 * 1024;
+    /// <summary>
+    /// One read of the catalog, whose rows are all kept: the cells' bytes or the text they became, whichever is more (an empty value of a
+    /// type stands for the names of all its fields), with <see cref="CellCost"/> for each cell and <see cref="RowCost"/> for each row.
+    /// </summary>
     public const long MaxCatalogBytes = 256 * 1024 * 1024;
-    /// <summary>About what an empty cell costs this process.</summary>
-    public const int CellCost = 64;
+    /// <summary>About what an empty cell costs this process, and a row beside its cells; one kept by column name costs more (704 bytes measured, with one cell).</summary>
+    public const int CellCost = 64, RowCost = 128, NamedRowCost = 640;
+    /// <summary>The name of a keyspace, a table, a view, a type, an index, a function or a trigger (the server's own limit is 222), and a column's.</summary>
+    public const int MaxNameChars = 1_000, MaxColumnNameChars = 65_535;
     /// <summary>The first read buffer; it doubles while bytes keep arriving.</summary>
     public const int FirstBuffer = 64 * 1024;
     public const int MaxColumns = 32_768;
@@ -38,8 +45,12 @@ internal static class CassandraLimits
     public const int MaxMetadataBytes = 16 * 1024 * 1024;
     /// <summary>One cell. A server takes writes up to 16 MB; a collection written in parts can be larger.</summary>
     public const int MaxCellBytes = 64 * 1024 * 1024;
-    /// <summary>The text of one nested value: a few bytes of an empty tuple can stand for thousands of "null" and field names.</summary>
-    public const int MaxLiteralChars = 64 * 1024 * 1024;
+    /// <summary>
+    /// The text of one nested value: a few bytes of an empty tuple can stand for thousands of "null" and field names. So a short value
+    /// may have <see cref="FreeLiteralChars"/>, and one of more bytes 32 for each: null in a list of numbers takes 6 characters of 4 bytes.
+    /// </summary>
+    public const int MaxLiteralChars = 64 * 1024 * 1024, FreeLiteralChars = 4 * 1024 * 1024;
+    public static int LiteralChars(int bytes) => (int)Math.Min(MaxLiteralChars, FreeLiteralChars + 32L * bytes);
     /// <summary>A varint's or decimal's digits as bytes (about 24,000 digits): turning them into text costs more than linear time.</summary>
     public const int MaxNumberBytes = 10_000;
     /// <summary>Entries of the SUPPORTED reply, keys and values together.</summary>
