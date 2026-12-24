@@ -1,4 +1,5 @@
 // Which viewer a result cell gets (Phase C2) and the byte helpers the viewers share. Pure: no DOM, no React.
+import type { Engine } from "../../ipc/contract";
 import type { ColumnModel } from "../model";
 
 export type ViewerKind = "json" | "xml" | "binary" | "text";
@@ -34,13 +35,31 @@ function lastNonSpace(s: string): number {
   return -1;
 }
 
+/** CQL's types that hold text. No other one holds JSON or XML: a list, a map, a tuple, a vector and a type of the user's own travel as CQL literals. */
+const CQL_TEXT = new Set(["text", "varchar", "ascii"]);
+
+/** DuckDB's nested types, as its driver names them. */
+const DUCKDB_NESTED = new Set(["List", "Array", "Struct", "Map"]);
+
+/**
+ * True for a column whose text is the engine's own literal of a nested value: `[1, NULL]`, `{'k': 1}` and `{'k'=1}` have
+ * the shape of JSON and are none. The column's type decides, never the look of the value. An engine that is not named here
+ * keeps the look alone.
+ */
+const NESTED_LITERAL: Partial<Record<Engine, (typeName: string) => boolean>> = {
+  cassandra: (t) => !CQL_TEXT.has(t),
+  duckDb: (t) => DUCKDB_NESTED.has(t),
+};
+
 /**
  * The viewer for a cell: JSON for json/jsonb columns or text shaped like an object/array, XML for xml columns or text
  * that starts with "<", the hex/image viewer for binary columns, else the long-text viewer. Shape is checked on the
  * first and last characters only; the JSON viewer's parse decides (a malformed value is shown raw with the error).
  */
-export function viewerKind(col: Pick<ColumnModel, "kind" | "typeName">, value: string | null): ViewerKind {
+export function viewerKind(col: Pick<ColumnModel, "kind" | "typeName">, value: string | null, engine: Engine): ViewerKind {
   if (col.kind === "binary") return "binary";
+  // Before the names: a CQL type of the user's own may be called xml.
+  if (NESTED_LITERAL[engine]?.(col.typeName)) return "text";
   const type = col.typeName.toLowerCase();
   if (type === "json" || type === "jsonb") return "json";
   if (type === "xml") return "xml";

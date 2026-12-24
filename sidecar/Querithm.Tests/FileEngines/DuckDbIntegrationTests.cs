@@ -91,6 +91,24 @@ public class DuckDbIntegrationTests
         Assert.True(b.Column("n").IsNull(0));
     }
 
+    /// <summary>
+    /// The value viewer knows a literal of DuckDB's from a JSON text by the column's type (src/results/viewers/detect.ts,
+    /// DUCKDB_NESTED), so these names are a contract: a driver that spells them otherwise would bring "Not valid JSON" back.
+    /// </summary>
+    [Fact]
+    public async Task Nested_types_travel_as_literals_under_their_type()
+    {
+        await using var h = new DuckDbHost();
+        var (_, sid) = await h.OpenMemoryAsync();
+        var (done, batches, _) = await h.RunAsync(sid,
+            "SELECT [1, NULL] AS l, [1, 2, 3]::INTEGER[3] AS a, {'a': 1, 'b': 'x'} AS st, MAP {'k': 1} AS mp, '{\"a\": 1}' AS v, '{\"a\": 1}'::JSON AS js");
+        Assert.Null(done.Error);
+        var b = Assert.Single(batches);
+        Assert.Equal(
+            [("l", "List", "[1, NULL]"), ("a", "Array", "[1, 2, 3]"), ("st", "Struct", "{'a': 1, 'b': 'x'}"), ("mp", "Map", "{'k'=1}"), ("v", "Varchar", "{\"a\": 1}"), ("js", "Varchar", "{\"a\": 1}")],
+            b.Schema.FieldsList.Where(f => !f.Metadata.ContainsKey("q:hidden")).Select(f => (f.Name, f.Metadata["q:typeName"], Texts(b, f.Name)[0])));
+    }
+
     [Fact]
     public async Task Values_the_driver_cannot_read_fail_with_a_reason_and_the_session_continues()
     {

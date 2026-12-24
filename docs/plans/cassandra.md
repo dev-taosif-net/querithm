@@ -192,7 +192,7 @@ Members not listed here keep their default, where they have one. These have none
 - **Cancel.** The protocol has no cancel message. Between pages Cancel simply stops asking. When a lightweight transaction was answered before the Cancel, the run says: "The statement had already run when it was cancelled: its condition was met and the write is applied." (or, as always, that it was not applied). In the middle of a page it closes the socket and the pool drops the connection. The run says: "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request." For a write it adds: "The write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again." (S0: a cancelled batch landed up to 310 ms after the socket closed and replaced a newer write in 20 of 20 runs.)
 - **Timeout.** The profile's command timeout, by our own timer, with the same ending as Cancel.
 - **After DDL**, compare `schema_version` across nodes for up to 10 s and warn if they do not agree yet. This reads `system.peers`; it does not dial them.
-- **Lightweight transactions** (`IF …`): the `[applied]` row is a normal result. When it is false, add the warning "Not applied: the condition was not met.", and "The row shows the current values." only when the result has more columns than `[applied]` (it comes alone when the row does not exist). A failed conditional batch gives one row per statement.
+- **Lightweight transactions** (`IF …`): the `[applied]` row is a normal result. When it is false, add the warning "Not applied: the condition was not met.", and "The row shows the current values." only when the result has more columns than `[applied]` (it comes alone when the row does not exist). A failed conditional batch does not give one row per statement. It gives one row for each existing row its conditions look at, also where that row's own condition held: `[applied]`, the primary key and the columns of the conditions (the whole row with `IF [NOT] EXISTS`). Two statements on one row give one row, an unconditional statement gives none, and `[applied]` comes alone when none of the rows exists (measured on 5.0.9 and 4.1.12, `CassandraClientTests.A_failed_conditional_batch_answers_with_the_rows_its_conditions_look_at`).
 
 ### 5.4 Types to Arrow
 
@@ -317,7 +317,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 
 ## 8. Security (§13)
 
-- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle) and Disable. Never fall back to plain text, and never fetch a certificate from an address the server's certificate names (.NET does by default). Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no 'prefer TLS' for Cassandra: choose Verify full, Verify CA, Require or Disable."
+- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle; under Encryption and beside both offers to switch to Require after a refused certificate) and Disable. Never fall back to plain text, and never fetch a certificate from an address the server's certificate names (.NET does by default). Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no 'prefer TLS' for Cassandra: choose Verify full, Verify CA, Require or Disable."
 - **Disable against a TLS-only server.** The server closes the socket without a reply: "The server closed the connection without an answer. It may accept only TLS: choose Verify full."
 - **Password.** Sent only after TLS is settled, only to the profile's endpoint, and only for sign-in methods we know. Otherwise: "This server asks for a sign-in method Querithm does not support. Only user name and password work."
 - **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked: the buffer grows as bytes arrive (a page of 10 rows can rightly reach 160 MB). An error may come on stream 0 instead of the request's. Paging state is opaque, never stored or logged.
@@ -331,7 +331,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 | Failure | The user reads | Connection |
 |---|---|---|
 | Node down at open | Host and port could not be reached | – |
-| Node lost mid-page | The rows so far, and that the rest was not read | Dropped |
+| Node lost mid-page | The rows so far, that the rest was not read, and at the end: "Querithm uses only this node. If it is down, choose another address in the connection's settings." Every lost connection ends with these two sentences; a Cancel, a timeout and a refused statement do not | Dropped |
 | Write timeout, write failure, or connection lost after a write was sent | "The write may or may not have been applied. Check before running it again." For a batch: some of it may be applied. After Cancel or a command timeout: §5.3's text | Kept on a server reply, dropped on a lost socket |
 | Not enough replicas | Refused by the server, with replicas needed and alive. Not retried. A statement or unlogged batch over several partitions may be partly written; the message says so | Kept |
 | Read timeout | Timed out; no data changed | Kept |
@@ -339,7 +339,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 | Nodes disagree after DDL | Done, but not every node has it yet | Kept |
 | No clear answer to `USE`, or one that names another keyspace | The server sent a reply Querithm cannot read; the next run opens in the last keyspace it confirmed | Dropped |
 | Password changed or expired | Sign-in failed | Dropped |
-| SSH tunnel lost | The connection's error, then "The SSH tunnel closed. The next run opens it again." | Dropped |
+| SSH tunnel lost | The connection's error with the sentence about the node, then "The SSH tunnel closed. The next run opens it again." | Dropped |
 | Node not reachable from the SSH server | "The connection closed before host:port answered. The SSH server may not reach that address: …" No advice about encryption | – |
 | Malformed or oversized reply | The server sent a reply Querithm cannot read | Dropped |
 | Sidecar stops or restarts | §4 of the architecture, as for every engine | – |

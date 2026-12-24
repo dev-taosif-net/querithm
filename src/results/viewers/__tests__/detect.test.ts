@@ -1,27 +1,64 @@
 import { describe, expect, it } from "vitest";
+import { ENGINES } from "../../../engines";
+import type { Engine } from "../../../ipc/contract";
 import { base64ToBytes, byteSize, bytesToBase64, hexDump, hexLiteral, hexToBytes, sniffImage, viewerKind } from "../detect";
 
 const text = { kind: "text" as const, typeName: "nvarchar" };
 
 describe("viewerKind", () => {
   it("follows the column type first", () => {
-    expect(viewerKind({ kind: "text", typeName: "json" }, "not json")).toBe("json");
-    expect(viewerKind({ kind: "text", typeName: "jsonb" }, null)).toBe("json");
-    expect(viewerKind({ kind: "text", typeName: "xml" }, "plain")).toBe("xml");
-    expect(viewerKind({ kind: "binary", typeName: "varbinary" }, null)).toBe("binary");
+    expect(viewerKind({ kind: "text", typeName: "json" }, "not json", "mssql")).toBe("json");
+    expect(viewerKind({ kind: "text", typeName: "jsonb" }, null, "mssql")).toBe("json");
+    expect(viewerKind({ kind: "text", typeName: "xml" }, "plain", "mssql")).toBe("xml");
+    expect(viewerKind({ kind: "binary", typeName: "varbinary" }, null, "mssql")).toBe("binary");
   });
   it("sniffs objects, arrays and markup in text columns by their first and last characters", () => {
-    expect(viewerKind(text, '  {"a": 1}\n')).toBe("json");
-    expect(viewerKind(text, "[1, 2]")).toBe("json");
-    expect(viewerKind(text, "﻿<root/>")).toBe("xml");
-    expect(viewerKind(text, "{ unbalanced")).toBe("text");
-    expect(viewerKind(text, "a < b > c")).toBe("text");
-    expect(viewerKind(text, "plain words")).toBe("text");
-    expect(viewerKind(text, null)).toBe("text");
+    expect(viewerKind(text, '  {"a": 1}\n', "mssql")).toBe("json");
+    expect(viewerKind(text, "[1, 2]", "mssql")).toBe("json");
+    expect(viewerKind(text, "﻿<root/>", "mssql")).toBe("xml");
+    expect(viewerKind(text, "{ unbalanced", "mssql")).toBe("text");
+    expect(viewerKind(text, "a < b > c", "mssql")).toBe("text");
+    expect(viewerKind(text, "plain words", "mssql")).toBe("text");
+    expect(viewerKind(text, null, "mssql")).toBe("text");
   });
   it("numbers, dates and flags use the text viewer", () => {
-    expect(viewerKind({ kind: "number", typeName: "int" }, "[1]")).toBe("text");
-    expect(viewerKind({ kind: "temporal", typeName: "datetime2" }, "2026-01-01")).toBe("text");
+    expect(viewerKind({ kind: "number", typeName: "int" }, "[1]", "mssql")).toBe("text");
+    expect(viewerKind({ kind: "temporal", typeName: "datetime2" }, "2026-01-01", "mssql")).toBe("text");
+  });
+
+  const of = (engine: Engine, typeName: string, value: string) => viewerKind({ kind: "text", typeName }, value, engine);
+  it("a nested CQL value is a CQL literal, whatever it looks like: the column's type decides", () => {
+    for (const [typeName, value] of [
+      ["map<text, int>", "{'a': 1, 'b': 2}"], ["map<int, int>", "{1: 2}"], ["set<text>", "{'a', 'it''s'}"], ["list<text>", "['a', 'b']"], ["list<int>", "[3, 1, 1]"],
+      ["tuple<int, text>", "(1, 'a')"], ["vector<float, 3>", "[1, 2.5, 3]"], ["addr", "{street: 'Main', zip: 12}"], ['"Full Address"', "{street: 'Main'}"],
+      ["map<text, int>", "{}"], ["list<int>", "[]"],
+      ['"json"', "{a: 1}"], ['"text"', "{a: 1}"], ["xml", "{a: 1}"], // types of the user's own with these names
+      ["duration", "1mo2d"], ["inet", "::1"], ["'com.example.Own'", "0x0102"],
+    ]) expect(of("cassandra", typeName, value), `${typeName} ${value}`).toBe("text");
+  });
+  it("a CQL text cell that holds JSON or XML still opens as that", () => {
+    for (const typeName of ["text", "varchar", "ascii"]) {
+      expect(of("cassandra", typeName, '{"a": 1}'), typeName).toBe("json");
+      expect(of("cassandra", typeName, "[1, 2]"), typeName).toBe("json");
+      expect(of("cassandra", typeName, "<a/>"), typeName).toBe("xml");
+      expect(of("cassandra", typeName, "plain"), typeName).toBe("text");
+    }
+  });
+  it("a DuckDB struct, map, list or array is a DuckDB literal; a VARCHAR (a JSON column travels as one) keeps its look", () => {
+    // The type names and the texts are the sidecar's: DuckDbIntegrationTests, Nested_types_travel_as_literals_under_their_type.
+    for (const [typeName, value] of [["Struct", "{'a': 1, 'b': 'x'}"], ["Map", "{'k'=1}"], ["List", "[1, NULL]"], ["List", "[1, 2]"], ["Array", "[1, 2, 3]"]])
+      expect(of("duckDb", typeName, value), `${typeName} ${value}`).toBe("text");
+    expect(of("duckDb", "Varchar", '{"a": 1}')).toBe("json");
+    expect(of("duckDb", "Varchar", "<a/>")).toBe("xml");
+  });
+  it("every other engine goes by the look, as before", () => {
+    const others = (Object.keys(ENGINES) as Engine[]).filter((e) => e !== "cassandra" && e !== "duckDb");
+    expect(others).toHaveLength(8);
+    for (const engine of others)
+      for (const typeName of ["text", "Struct", "List", "map<text, int>"]) {
+        expect(of(engine, typeName, "[1, 2]"), `${engine} ${typeName}`).toBe("json");
+        expect(of(engine, typeName, "{'a': 1}"), `${engine} ${typeName}`).toBe("json");
+      }
   });
 });
 

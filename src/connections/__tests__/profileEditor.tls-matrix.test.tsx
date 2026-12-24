@@ -59,14 +59,22 @@ const ROWS: Row[] = [
   ["mySql", "require", false, UNCHECKED, "warn", "unchecked", false],
   ["mySql", "prefer", false, FALLBACK, "warn", "plain", false],
   ["mySql", "disable", false, PLAIN, "warn", "plain", false],
+  // Phase D8. No "prefer": a Cassandra port speaks TLS or it does not. The sidecar checks chain and name by default (CassandraSecurityTests).
+  ["cassandra", "default", false, CHECKED, "ok", null, true],
+  ["cassandra", "verifyCa", false, CHECKED, "ok", null, true],
+  ["cassandra", "require", false, UNCHECKED, "warn", "unchecked", false],
+  ["cassandra", "disable", false, PLAIN, "warn", "plain", false],
 ];
 const RISKY = ROWS.filter((r) => r[5] !== null);
 const SAFE = ROWS.filter((r) => r[5] === null);
-const OFFERED: Record<"mssql" | "pg" | "mySql", TlsMode[]> = {
+const OFFERED: Record<"mssql" | "pg" | "mySql" | "cassandra", TlsMode[]> = {
   mssql: ["default", "strict", "mandatory", "optional"],
   pg: ["default", "verifyFull", "verifyCa", "prefer", "disable"],
   mySql: ["default", "verifyCa", "require", "prefer", "disable"],
+  cassandra: ["default", "verifyCa", "require", "disable"],
 };
+/** Said under Cassandra's Require only (§8 of the plan): its sign-in sends the password itself. */
+const IN_THE_MIDDLE = "With Require, the certificate is not checked, so someone in the middle can read the password and every result.";
 
 const info = (engine: Engine, locations: EngineInfo["locations"] = ["server"]): EngineInfo => ({
   engine, dialect: engine === "mssql" ? "tsql" : engine === "tiDb" ? "mySql" : engine === "cassandra" ? "cql" : engine, name: engine, exposed: true, defaultAuth: "none", authKinds: [], locations,
@@ -107,7 +115,7 @@ const label = (r: Row) => `${r[0]} ${r[1]}${r[0] === "mssql" ? ` trust=${r[2]}` 
 
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
-  m.engines = [info("mssql"), info("pg"), info("mySql"), info("sqlite", ["file", "memory"]), info("duckDb", ["file", "memory"])];
+  m.engines = [info("mssql"), info("pg"), info("mySql"), info("cassandra"), info("sqlite", ["file", "memory"]), info("duckDb", ["file", "memory"])];
   m.rpc.mockReset();
   m.rpc.mockResolvedValue(undefined);
   saveSpy.mockClear();
@@ -129,7 +137,7 @@ describe("TLS matrix: the summary is transportSummary, and transportSummary matc
   });
 
   it("the editor offers exactly these modes per engine, and every one is in the matrix", async () => {
-    for (const engine of ["mssql", "pg", "mySql"] as const) {
+    for (const engine of ["mssql", "pg", "mySql", "cassandra"] as const) {
       render(<ProfileEditor preset={engine} onClose={() => {}} />);
       await openEnc();
       expect([...modeBox().options].map((o) => o.value)).toEqual(OFFERED[engine]);
@@ -148,6 +156,7 @@ describe("TLS matrix: the rendered Encryption row (new profile)", () => {
     expectSummary(text, tone);
     expect(!!caBox()).toBe(ca);
     expect(!!screen.queryByText(/cross the network as plain text/)).toBe(text === PLAIN || text === FALLBACK);
+    expect(!!screen.queryByText(IN_THE_MIDDLE)).toBe(engine === "cassandra" && mode === "require");
     expect(!!screen.queryByText(/server certificate is not validated/)).toBe(engine === "mssql" && trust);
     // Folded, the row still says it.
     await userEvent.click(row());

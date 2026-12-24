@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Providers.Cassandra;
 using Querithm.Providers.ClickHouse;
 using Querithm.Providers.Oracle;
 using Querithm.Providers.SqlServer;
@@ -13,9 +14,13 @@ namespace Querithm.Tests.Integration;
 /// </summary>
 public sealed class TestDatabaseListIntegrationTests
 {
-    static (IDbProvider Provider, Profile Profile, string Secret) Server(string engine) => engine == "clickhouse"
-        ? (new ClickHouseProvider(), TestClickHouse.Http(), TestClickHouse.Password())
-        : RightRowIntegrationTests.Server(engine);
+    static async Task<(IDbProvider Provider, Profile Profile, string Secret)> ServerAsync(string engine) => engine switch
+    {
+        "clickhouse" => (new ClickHouseProvider(), TestClickHouse.Http(), TestClickHouse.Password()),
+        "cassandra50" => (new CassandraProvider(), await TestCassandra.ProfileAsync("5.0", "system"), TestCassandra.Password()),
+        "cassandra41" => (new CassandraProvider(), await TestCassandra.ProfileAsync("4.1", "system"), TestCassandra.Password()),
+        _ => RightRowIntegrationTests.Server(engine),
+    };
 
     [IntegrationTheory]
     [InlineData("mssql")]
@@ -26,9 +31,11 @@ public sealed class TestDatabaseListIntegrationTests
     [InlineData("mariadb")]
     [InlineData("tidb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra50")]
+    [InlineData("cassandra41")]
     public async Task Test_connection_lists_the_databases_the_login_may_open(string engine)
     {
-        var (provider, profile, secret) = Server(engine);
+        var (provider, profile, secret) = await ServerAsync(engine);
         await using var h = new TestHost(provider);
         var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = profile, Secret = secret, ListDatabases = true });
         Assert.True(r.Ok, r.Error);

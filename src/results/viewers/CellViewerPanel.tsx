@@ -23,6 +23,7 @@ export interface CellViewerPanelProps {
   row: number;
   /** Index into rs.columns. */
   col: number;
+  /** The engine the run went to, which is not the tab's when that has moved to another connection since. */
   engine: Engine;
   onClose(): void;
 }
@@ -223,10 +224,10 @@ function BytesValue({ bytes }: { bytes: Uint8Array }) {
 }
 
 /** The side panel for one cell. Esc (focus inside the panel) or ✕ closes it. */
-export function CellViewerPanel({ tabId, executionId, rs, row, col, onClose }: CellViewerPanelProps) {
+export function CellViewerPanel({ tabId, executionId, rs, row, col, engine, onClose }: CellViewerPanelProps) {
   const c = rs.columns[col];
   const loaded = useCellValue(executionId, rs, row, col);
-  const kind: ViewerKind | null = c ? viewerKind(c, loaded.state === "text" ? loaded.text : null) : null;
+  const kind: ViewerKind | null = c ? viewerKind(c, loaded.state === "text" ? loaded.text : null, engine) : null;
   return (
     <aside
       className="q-side-panel-in w-[400px] max-w-[50%] min-w-[260px] shrink-0 border-l border-line bg-panel flex flex-col min-h-0"

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Querithm.Intelligence.Cassandra;
 
 namespace Querithm.Providers.Cassandra;
 
@@ -247,7 +248,7 @@ internal sealed class CqlType
         CqlKind.Map => $"map<{Args[0]}, {Args[1]}>",
         CqlKind.Tuple => $"tuple<{string.Join(", ", (object[])Args)}>",
         CqlKind.Vector => $"vector<{Args[0]}, {Dimensions}>",
-        CqlKind.Udt => CassandraValues.Name(Name!),
+        CqlKind.Udt => CqlKeywords.TypeName(Name!), // a type of the user's own may be called "text"
         _ => Kind.ToString().ToLowerInvariant(),
     };
 }

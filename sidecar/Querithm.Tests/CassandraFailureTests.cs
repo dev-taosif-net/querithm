@@ -2,6 +2,7 @@ using System.Data;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using Querithm.Contract;
 using Querithm.Providers.Cassandra;
 using Querithm.Tests.Fakes;
@@ -17,6 +18,9 @@ namespace Querithm.Tests;
 public sealed class CassandraFailureTests
 {
     const string Write = "INSERT INTO t (k) VALUES (1)";
+
+    /// <summary>What a lost connection's error ends with (§9), written out for every suite that reads one.</summary>
+    internal const string OneNode = " Querithm uses only this node. If it is down, choose another address in the connection's settings.";
 
     static FakeCassandraServer Answering(string start, Func<Request, Peer, Task> answer) => new()
     {
@@ -197,13 +201,14 @@ public sealed class CassandraFailureTests
         var (c, messages) = await OpenAsync(server);
         await using var _c = c;
         var ex = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => ReadAsync(Command(c, Write)));
-        Assert.Equal(("The connection to the server was lost before it answered.", true, true, false), (Text(ex), ex.MayHaveRun, CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex)));
+        Assert.Equal(("The connection to the server was lost before it answered." + OneNode, true, true, false), (Text(ex), ex.MayHaveRun, CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex)));
         Assert.False(CassandraErrors.OutcomeUnknown(ex)); // the server said nothing: Core sees the lost connection
         Assert.Empty(messages);
         await Dropped(c);
         // Nothing left the second time, so its outcome is known.
         var again = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => ReadAsync(Command(c, Write)));
         Assert.Equal((false, true), (CassandraErrors.Unanswered(again), CassandraErrors.OutcomeKnown(again)));
+        Assert.Equal("The connection to the server is closed.", Text(again)); // the loss itself was told, with what to do
         Assert.Equal([Write], server.Statements);
         Assert.Equal(1, server.Connections);
     }
@@ -220,7 +225,7 @@ public sealed class CassandraFailureTests
         var rows = 0;
         var ex = await Assert.ThrowsAsync<CassandraConnectionLostException>(async () => { while (await r.ReadAsync(Bound())) { Assert.Equal(rows, r.GetInt32(0)); rows++; } });
         Assert.Equal(110, rows);
-        Assert.Equal("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", Text(ex));
+        Assert.Equal("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read." + OneNode, Text(ex));
         Assert.Equal((false, true), (CassandraErrors.Unanswered(ex), CassandraErrors.OutcomeKnown(ex)));
         Assert.Same(ex, await Assert.ThrowsAsync<CassandraConnectionLostException>(() => r.ReadAsync(Bound()))); // never "no more rows"
         await Dropped(c);
@@ -352,13 +357,75 @@ public sealed class CassandraFailureTests
         Assert.Equal([Write], server.Statements);
     }
 
+    /// <summary>
+    /// Every text of <see cref="CassandraErrors"/>, written out (§5.3, §8, §9): the other tests compare with the constants, so only
+    /// this one sees a changed word. A new constant without a line here fails it.
+    /// </summary>
     [Fact]
-    public void The_stop_texts_are_the_plans()
+    public void The_texts_are_the_plans()
     {
-        Assert.Equal("Stopped waiting. Cassandra has no cancel command, so the server may still finish this request.", CassandraErrors.Stopped);
-        Assert.Equal("Stopped waiting. Cassandra has no cancel command, so the server may still finish this request. The write may still be applied, also after this message, "
-            + "and it can then replace a change you make now. Wait a moment and check before running it again.", CassandraErrors.StoppedWrite);
-        Assert.Equal("Done, but not every node has it yet. A statement that uses the change may fail until they do.", CassandraErrors.NotAgreed);
+        var texts = new Dictionary<string, string>
+        {
+            [nameof(CassandraErrors.Stopped)] = "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request.",
+            [nameof(CassandraErrors.WriteMayStillLand)] =
+                "The write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again.",
+            [nameof(CassandraErrors.StoppedWrite)] = "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request. "
+                + "The write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again.",
+            [nameof(CassandraErrors.StoppedMayWrite)] = "Stopped waiting. Cassandra has no cancel command, so the server may still finish this request. "
+                + "If it writes, the write may still be applied, also after this message, and it can then replace a change you make now. Wait a moment and check before running it again.",
+            [nameof(CassandraErrors.NoTls)] = "This server did not answer with TLS. Cassandra ships with client encryption off. "
+                + "Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted.",
+            [nameof(CassandraErrors.MayNeedTls)] = "The server closed the connection without an answer. It may accept only TLS: choose Verify full.",
+            [nameof(CassandraErrors.NeedsTls)] = "This server accepts only TLS: choose Verify full.",
+            [nameof(CassandraErrors.NoClientCertificate)] = "Signing in with a client certificate is not available for Cassandra yet.",
+            [nameof(CassandraErrors.UnknownSignIn)] = "This server asks for a sign-in method Querithm does not support. Only user name and password work.",
+            [nameof(CassandraErrors.NoUserName)] = "Sign-in failed: the server asks for a user name and password, and this connection has no user name.",
+            [nameof(CassandraErrors.OtherProtocol)] = "This server does not speak version 4 of the Cassandra protocol. Querithm connects to Cassandra 4.0 and later.",
+            [nameof(CassandraErrors.NotAgreed)] = "Done, but not every node has it yet. A statement that uses the change may fail until they do.",
+            [nameof(CassandraErrors.AgreementUnknown)] = "Done, but Querithm could not check whether every node has it yet.",
+            [nameof(CassandraErrors.PartlyWritten)] = "If the statement writes several partitions, some of them may be written.",
+            [nameof(CassandraErrors.PartOfBatch)] = "Some of the batch may be applied.",
+            [nameof(CassandraErrors.OnlyThisNode)] = "Querithm uses only this node. If it is down, choose another address in the connection's settings.",
+            [nameof(CassandraErrors.AggregateTooLong)] = "The server has one time limit for all the rows an aggregate reads: let it read fewer, for example one partition.",
+            [nameof(CassandraErrors.NotApplied)] = "Not applied: the condition was not met.",
+            [nameof(CassandraErrors.NotAppliedShowsRow)] = "Not applied: the condition was not met. The row shows the current values.",
+            [nameof(CassandraErrors.AppliedAnyway)] = "The statement had already run when it was cancelled: its condition was met and the write is applied.",
+            [nameof(CassandraErrors.AppliedNotShown)] = "The statement ran, although its answer could not be shown: its condition was met and the write is applied.",
+        };
+        var constants = typeof(CassandraErrors).GetFields(BindingFlags.Public | BindingFlags.Static).Where(f => f.IsLiteral).ToDictionary(f => f.Name, f => (string)f.GetRawConstantValue()!);
+        Assert.Equal(constants.Keys.Order(StringComparer.Ordinal), texts.Keys.Order(StringComparer.Ordinal));
+        foreach (var (name, text) in texts) Assert.Equal((name, text), (name, constants[name]));
+    }
+
+    /// <summary>§8: a refused certificate names the two ways on, in the run's error and in the editor's dialog.</summary>
+    [Theory]
+    [InlineData(TlsCertReason.UntrustedRoot, "the certificate is self-signed or issued by an untrusted authority")]
+    [InlineData(TlsCertReason.NameMismatch, "the certificate name does not match the server address")]
+    public void A_refused_certificate_names_the_ways_on(TlsCertReason reason, string why)
+    {
+        const string advice = "Provide the server's CA certificate file under Encryption, or switch Encryption to Require to encrypt without checking the certificate.";
+        var ex = new CassandraTlsException(reason, new System.Security.Authentication.AuthenticationException("refused"));
+        Assert.Equal($"Connected to Cassandra, but its TLS certificate could not be verified ({why}). {advice}", Text(ex));
+        var profile = new Profile { Id = "p", Name = "p", Engine = Engine.Cassandra, Host = "db.example", Auth = AuthKind.Password };
+        Assert.Equal($"Connected to Cassandra at db.example:9042, but its TLS certificate could not be verified ({why}). {advice}", CassandraErrors.CertificateError(ex, profile, Engine.Cassandra)!.Message);
+    }
+
+    /// <summary>§9: the advice to choose another node belongs to a lost connection only, and comes after what the loss means.</summary>
+    [Fact]
+    public void Only_a_lost_connection_is_told_that_no_other_node_is_tried()
+    {
+        const string lost = "The connection to the server was lost before it answered.";
+        Assert.Equal(lost + OneNode, Text(new CassandraConnectionLostException(lost, true)));
+        Assert.Equal(lost + OneNode, Text(new InvalidOperationException("around it", new CassandraConnectionLostException(lost, false))));
+        Exception[] others =
+        [
+            new CassandraStoppedException("Stopped.", true, new IOException("reset"), default), new CassandraTimeoutException(30, true, new IOException("reset")),
+            .. new[] { 0x0000, 0x0100, 0x1000, 0x1001, 0x1003, 0x1100, 0x1200, 0x1300, 0x1500, 0x1700, 0x2000, 0x2100, 0x2200 }.Select(code => new CassandraServerException(code, "refused")),
+            new CassandraConnectionLostException("The connection to the server is closed.", false) { LossWasTold = true },
+            new CassandraConnectException("It could not be reached.", new CassandraConnectionLostException(lost, false)), new CassandraSignInException("Sign-in failed."),
+            new CassandraValueException("No value was given for :a."), new CassandraProtocolException("junk") { MayHaveRun = true, Batch = true },
+        ];
+        foreach (var ex in others) Assert.DoesNotContain("this node", Text(ex), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -532,8 +599,8 @@ public sealed class CassandraFailureTests
 
     /// <summary>§9: part of a batch may stand when its answer never came.</summary>
     [Theory]
-    [InlineData(true, "The connection to the server was lost before it answered. Some of the batch may be applied.")]
-    [InlineData(false, "The connection to the server was lost before it answered.")]
+    [InlineData(true, "The connection to the server was lost before it answered. Some of the batch may be applied." + OneNode)]
+    [InlineData(false, "The connection to the server was lost before it answered." + OneNode)]
     public async Task A_batch_cut_by_a_lost_connection_may_be_half_done(bool batch, string message)
     {
         await using var server = Answering("BEGIN", (_, peer) => { peer.Drop(); return Task.CompletedTask; });
@@ -848,6 +915,7 @@ public sealed class CassandraFailureTests
     [InlineData("error")]
     [InlineData("garbage")]
     [InlineData("cancel")]
+    [InlineData("silence")]
     public async Task A_check_that_fails_does_not_fail_the_schema_change(string how)
     {
         using var cancel = new CancellationTokenSource();
@@ -860,14 +928,25 @@ public sealed class CassandraFailureTests
             if (how == "drop") peer.Drop();
             else if (how == "error") await peer.ErrorAsync(CqlError.ReadTimeout, "x");
             else if (how == "garbage") await peer.RawAsync(Peer.Frame(Result, q.Stream, RowsBody([("schema_version", "000c")], [[new byte[16]]]).ToArray()[..^8]));
-            else { await cancel.CancelAsync(); await peer.StallAsync(); }
+            else
+            {
+                if (how == "cancel") await cancel.CancelAsync();
+                await peer.StallAsync();
+            }
             return true;
         };
         var (c, messages) = await OpenAsync(server);
         await using var _c = c;
+        Assert.Equal(TimeSpan.FromSeconds(5), c.AgreementGrace);
+        if (how == "silence") c.AgreementLimit = c.AgreementGrace = TimeSpan.FromMilliseconds(300);
         await using (var r = await Command(c, "CREATE TABLE t (k int PRIMARY KEY)").ExecuteReaderAsync(cancel.Token)) Assert.Equal(0, r.FieldCount);
         Assert.Equal([CassandraErrors.AgreementUnknown], messages);
         Assert.Single(server.Statements);
         Assert.Equal(how == "error" ? ConnectionState.Open : ConnectionState.Closed, c.State);
+        if (how == "error") return;
+        // The next statement of the run: only a loss (or a server that fell silent), which the warning did not name, is told here, with what to do.
+        var next = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => Command(c, "INSERT INTO t (k) VALUES (1)").ExecuteReaderAsync());
+        Assert.False(next.MayHaveRun);
+        Assert.Equal("The connection to the server is closed." + (how is "drop" or "silence" ? OneNode : ""), Text(next));
     }
 }

@@ -41,6 +41,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     ConnectionState _state = ConnectionState.Closed;
     string _database = "";
     bool _disposed;
+    /// <summary>The connection broke in the check after a schema change, which only says that the check failed: the next request tells the loss.</summary>
+    bool _lossUntold;
 
     internal CassandraSettings Settings => settings;
 
@@ -318,7 +320,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
             if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             if (_state is not (ConnectionState.Open or ConnectionState.Connecting) || _stream == null)
-                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false);
+                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
             _flight = flight;
@@ -456,7 +458,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     /// <summary>How long a schema change waits for the nodes to agree, and between two looks.</summary>
     internal TimeSpan AgreementLimit { get; set; } = TimeSpan.FromSeconds(10);
-    static readonly TimeSpan AgreementPause = TimeSpan.FromMilliseconds(200), AgreementGrace = TimeSpan.FromSeconds(5);
+    /// <summary>How much longer a read of that check may take before it is given up, which closes the connection.</summary>
+    internal TimeSpan AgreementGrace { get; set; } = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan AgreementPause = TimeSpan.FromMilliseconds(200);
 
     /// <summary>
     /// After a schema change: waits until every node reports this node's schema version, at most <see cref="AgreementLimit"/>,
@@ -482,6 +486,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         catch (Exception ex) when (ex is CassandraException or OperationCanceledException)
         {
             if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
+            // The server went away, or did not answer within the limit here; a Cancel or a reply without sense is no loss.
+            _lossUntold = ex is not CassandraProtocolException && State != ConnectionState.Open && !ct.IsCancellationRequested && !command.StopRequested;
             Warn(CassandraErrors.AgreementUnknown);
         }
     }

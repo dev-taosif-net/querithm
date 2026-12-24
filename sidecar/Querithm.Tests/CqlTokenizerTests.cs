@@ -11,13 +11,14 @@ namespace Querithm.Tests;
 /// <summary>
 /// Phase D8: the CQL tokenizer against what Cassandra 4.1 and 5.0 answered to 177 texts (spike S0, cql-probes.json; both
 /// versions accept and refuse the same ones). The rule it must hold: what the server reads as a statement, the tokenizer
-/// never hides, and what the server's lexer refuses, it reports, so the guard asks.
+/// never hides, and what the server's lexer refuses, it reports, so the guard asks. The checks on one probe are shared with
+/// <c>CqlProbesIntegrationTests</c>, which puts them to the answers real servers give today.
 /// </summary>
 public class CqlTokenizerTests
 {
     public sealed record Probe(string Text, bool Accepted, bool Prepare = false, string Answer = "", string Proves = "");
 
-    static readonly Probe[] Probes = Load();
+    internal static readonly Probe[] Probes = Load();
 
     static Probe[] Load([CallerFilePath] string here = "") =>
         JsonSerializer.Deserialize<Probe[]>(File.ReadAllText(Path.Combine(Path.GetDirectoryName(here)!, "cql-probes.json")), JsonSerializerOptions.Web)!;
@@ -58,9 +59,10 @@ public class CqlTokenizerTests
     /// <summary>A text the server runs is never reported as unreadable, or Production would ask about it each time.</summary>
     [Theory]
     [MemberData(nameof(All))]
-    public void What_the_server_reads_has_no_lexical_error(int probe)
+    public void What_the_server_reads_has_no_lexical_error(int probe) => AssertReadsWithoutError(Probes[probe - 1]);
+
+    internal static void AssertReadsWithoutError(Probe p)
     {
-        var p = Probes[probe - 1];
         if (p.Accepted) Assert.Empty(Errors(p.Text));
     }
 
@@ -71,9 +73,10 @@ public class CqlTokenizerTests
 
     [Theory]
     [MemberData(nameof(All))]
-    public void What_the_servers_lexer_refuses_is_reported(int probe)
+    public void What_the_servers_lexer_refuses_is_reported(int probe) => AssertRefusalIsReported(Probes[probe - 1]);
+
+    internal static void AssertRefusalIsReported(Probe p)
     {
-        var p = Probes[probe - 1];
         if (!LexerRefuses(p)) return;
         if (EndsInLineComment(p.Text)) Assert.Empty(Errors(p.Text + "\n"));
         // A byte order mark in front of the text is a file's, not the user's: it stands before the first request, so it is not sent.
@@ -100,9 +103,10 @@ public class CqlTokenizerTests
 
     [Theory]
     [MemberData(nameof(All))]
-    public void Markers_are_the_servers(int probe)
+    public void Markers_are_the_servers(int probe) => AssertMarkers(Probes[probe - 1]);
+
+    internal static void AssertMarkers(Probe p)
     {
-        var p = Probes[probe - 1];
         if (!p.Prepare || !p.Answer.StartsWith("markers: ", StringComparison.Ordinal)) return;
         var names = p.Answer["markers: ".Length..] is "none" ? [] : p.Answer["markers: ".Length..].Split(", ").Select(m => m[..m.IndexOf(' ')]).ToArray();
         var found = CqlMarkers.Find(p.Text);
@@ -111,6 +115,74 @@ public class CqlTokenizerTests
         foreach (var (name, marker) in names.Zip(found))
             if (marker.Name != null) Assert.Equal(name, marker.Name);
             else Assert.Equal("?", p.Text.Substring(marker.Offset, marker.Length));
+    }
+
+    /// <summary>The server takes one statement per request: a text it takes is never cut in two, nor taken for none.</summary>
+    [Theory]
+    [MemberData(nameof(All))]
+    public void What_the_server_takes_is_one_statement(int probe)
+    {
+        if (Probes[probe - 1].Accepted) Assert.NotEmpty(OnlyStatement(Probes[probe - 1].Text));
+    }
+
+    /// <summary>The text of the one statement the splitter finds, as a run would send it (without the line end).</summary>
+    internal static string OnlyStatement(string text)
+    {
+        var cut = CqlClassifier.Classify(text);
+        Assert.Null(cut.Refusal);
+        var only = Assert.Single(cut.Batches);
+        return text.Substring(only.StartOffset, only.Length);
+    }
+
+    /// <summary>A literal is what the server stored: a string by its value, and a UUID, a blob or a duration as one token.</summary>
+    [Fact]
+    public void Literals_are_the_servers() => Assert.Equal((8, 18), CountLiterals(Probes));
+
+    internal static (int Strings, int Constants) CountLiterals(IEnumerable<Probe> probes)
+    {
+        var (strings, constants) = (0, 0);
+        foreach (var p in probes)
+        {
+            if (!p.Answer.StartsWith("stored ", StringComparison.Ordinal)) continue;
+            var code = Code(p.Text);
+            var values = code.FindIndex(t => t.Text == "VALUES");
+            // … (id, column) VALUES (100, literal)
+            var (column, literal) = (code[values - 2].Text, code[(values + 4)..^1]);
+            if (column == "v") { Assert.Equal(p.Answer["stored ".Length..], CqlTokenizer.StringValue(Assert.Single(literal))); strings++; }
+            else if (column is "u" or "b" or "d") { Assert.Equal(PgTokenKind.Number, Assert.Single(literal).Kind); constants++; }
+        }
+        return (strings, constants);
+    }
+
+    /// <summary>A name is the one the server looked for: a result's columns, and the column it says a table does not have.</summary>
+    [Fact]
+    public void Names_are_the_servers() => Assert.Equal((27, 4), CountNames(Probes));
+
+    internal static (int Columns, int Missing) CountNames(IEnumerable<Probe> probes)
+    {
+        const string columns = "columns ", undefined = "0x2200 Undefined column name ";
+        var (found, missing) = (0, 0);
+        foreach (var p in probes)
+        {
+            var code = Code(p.Text);
+            var from = code.FindIndex(t => CqlTokenizer.NameOf(t) == "from");
+            if (p.Prepare || from < 0 || CqlTokenizer.NameOf(code[0]) != "select") continue;
+            // Every second token: a list of names has nothing but commas between them, and "v AS x" goes by its last word.
+            var list = code[1..from] is [_, { Text: "AS" }, var alias] ? [alias] : code[1..from];
+            var names = list.Where((_, i) => i % 2 == 0).ToList();
+            if (!names.TrueForAll(t => t.Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent) || !list.Where((_, i) => i % 2 == 1).All(t => t.Text == ",")) continue;
+            if (p.Answer.StartsWith("rows=", StringComparison.Ordinal))
+            {
+                Assert.Equal(p.Answer[(p.Answer.IndexOf(columns, StringComparison.Ordinal) + columns.Length)..], string.Join(", ", names.Select(CqlTokenizer.NameOf)));
+                found++;
+            }
+            else if (p.Answer.StartsWith(undefined, StringComparison.Ordinal))
+            {
+                Assert.StartsWith(CqlKeywords.Name(CqlTokenizer.NameOf(Assert.Single(names))) + " in table ", p.Answer[undefined.Length..]);
+                missing++;
+            }
+        }
+        return (found, missing);
     }
 
     public static TheoryData<string, string> Shapes => new()

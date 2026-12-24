@@ -227,6 +227,22 @@ describe("ProfileEditor: TLS certificate recovery on Test and Save & Connect", (
     expect((screen.getByLabelText("Encryption") as HTMLSelectElement).value).toBe("require");
   });
 
+  it.each([
+    ["cassandra", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["mySql", null],
+  ] as const)("%s: the offer to switch to Require says who could read the password, before it connects", async (engine, note) => {
+    m.rpc.mockResolvedValue({
+      ok: false, error: "cert not verified", elapsedMs: 10, notes: [],
+      untrustedCertificate: { engine, host: "db.example.com", reason: "untrustedRoot", canTrustCert: false, strictMode: false, canSwitchToRequire: true, supportsCaPath: true, message: "cert not verified" },
+    });
+    render(<ProfileEditor preset={engine} onClose={() => {}} />);
+    await userEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    const banner = await screen.findByTestId("tls-cert-offer");
+    expect(within(banner).getByRole("button", { name: "Switch to Require & test again" })).toBeTruthy();
+    if (note) expect(within(banner).getByText(note)).toBeTruthy();
+    else expect(within(banner).queryByText(/someone in the middle/)).toBeNull();
+  });
+
   it("existing profile with keyring-only password updates setting cleanly instead of hitting EndpointRefusal", async () => {
     useProfiles.setState({ profiles: [base("a", "mssql")] });
     m.rpc.mockResolvedValue({ ok: false, error: mssqlCertErr.message, elapsedMs: 10, notes: [], untrustedCertificate: mssqlCertErr });

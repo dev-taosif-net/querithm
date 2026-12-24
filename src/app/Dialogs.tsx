@@ -14,6 +14,7 @@ import { PresenceList } from "./Presence";
 import { PasswordInput } from "./SecretInput";
 import { escapeForDisplay } from "../monitor/format";
 import { ServerChip } from "./EnvTag";
+import { UNCHECKED_CERTIFICATE_NOTE } from "./engineNotes";
 import { GuardTarget, SafetySettingsButton } from "./GuardTarget";
 import { txAgeLong } from "./txAge";
 import { tabTitleText } from "./tabTitle";
@@ -331,6 +332,7 @@ function TlsCertDialog({ d }: { d: Extract<Dialog, { kind: "tlsCert" }> }) {
               : "Traffic stays encrypted with TLS, but the server's identity is not verified against a trusted CA."}
           </p>
         )}
+        {actionChoice === "switchRequire" && c.canSwitchToRequire && UNCHECKED_CERTIFICATE_NOTE[c.engine] && <p className="text-[12px] text-warn">{UNCHECKED_CERTIFICATE_NOTE[c.engine]}</p>}
       </div>
     </Modal>
   );

@@ -204,7 +204,7 @@ public sealed class CassandraSshTests : IDisposable
         if (edited) await h.Rpc.ProfileSave(profile with { Host = "db.other" });
         else await h.OpenAsync(profile, "another");
         var ran = await h.WaitAsync(id);
-        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered."), (ran.Done.State, ran.Done.Error?.Message));
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered." + CassandraFailureTests.OneNode), (ran.Done.State, ran.Done.Error?.Message));
         Assert.Equal([edited ? "The SSH tunnel closed. Reconnect the tab to open it again." : ExecutionService.TunnelClosed], ran.Warnings);
         var next = await h.RunAsync(sid, Alive);
         Assert.Equal(edited ? (ExecState.Failed, Querithm.Core.Sessions.SessionManager.ProfileChangedMessage) : (ExecState.Done, null), (next.Done.State, next.Done.Error?.Message));
@@ -222,7 +222,7 @@ public sealed class CassandraSshTests : IDisposable
         server.Respond = When(cql, async peer => { forwards.Last.Cut(); await peer.StallAsync(); });
         var sid = await h.OpenAsync(Behind(), "right");
         var ran = await h.RunAsync(sid, cql);
-        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered."), (ran.Done.State, ran.Done.Error?.Message));
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered." + CassandraFailureTests.OneNode), (ran.Done.State, ran.Done.Error?.Message));
         Assert.Equal(told, ran.Warnings);
 
         await h.OkAsync(sid, Alive);
@@ -247,7 +247,7 @@ public sealed class CassandraSshTests : IDisposable
             return true;
         };
         var ran = await h.RunAsync(await h.OpenAsync(Behind(), "right"), "SELECT n FROM t");
-        Assert.Equal((ExecState.Failed, "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read."),
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read." + CassandraFailureTests.OneNode),
             (ran.Done.State, ran.Done.Error?.Message));
         var rows = ran.First();
         Assert.Equal(11_110, rows.Length); // also the last 1,110, which waited for a full batch when the connection went

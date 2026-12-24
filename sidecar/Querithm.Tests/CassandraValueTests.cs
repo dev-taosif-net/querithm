@@ -195,6 +195,18 @@ public sealed class CassandraValueTests
         Assert.Contains(why, ex.Message);
     }
 
+    [Theory] // UserType(keyspace,hexname,hexfield:type)
+    [InlineData("addr", "addr")]
+    [InlineData("Addr", "\"Addr\"")]
+    [InlineData("text", "\"text\"")] // bare it would read as the native type, and the value viewer goes by this name
+    [InlineData("json", "\"json\"")]
+    public void A_type_of_the_users_own_is_named_as_CQL_writes_it(string name, string shown)
+    {
+        var nodes = 0;
+        var t = CqlType.FromClassName($"UserType(ks,{Convert.ToHexStringLower(System.Text.Encoding.UTF8.GetBytes(name))},61:Int32Type)", ref nodes);
+        Assert.Equal((CqlKind.Udt, shown), (t.Kind, t.ToString()));
+    }
+
     [Fact]
     public void A_class_name_that_does_not_parse_stays_an_unknown_type_shown_as_hex()
     {

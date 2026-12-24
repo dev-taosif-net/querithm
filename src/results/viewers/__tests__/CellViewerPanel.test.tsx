@@ -7,6 +7,7 @@ import { Binary, Bool, Field, makeData, RecordBatch, Schema, Struct, Utf8, vecto
 const { rpc } = vi.hoisted(() => ({ rpc: vi.fn() }));
 vi.mock("../../../ipc/client", () => ({ rpc }));
 
+import type { Engine } from "../../../ipc/contract";
 import { ArrowResultSet } from "../../model";
 import { useExecutions } from "../../../store/executions";
 import { useTabs } from "../../../store/tabs";
@@ -38,8 +39,8 @@ const bin = (values: (Uint8Array | null)[], truncated?: boolean[]) => single("va
 const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
 const SHOWPLAN = '<ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan"><BatchSequence/></ShowPlanXML>';
 
-function show(rs: ArrowResultSet, row = 0, onClose = vi.fn()) {
-  const r = render(<CellViewerPanel tabId="tab1" executionId="e1" rs={rs} row={row} col={0} engine="mssql" onClose={onClose} />);
+function show(rs: ArrowResultSet, row = 0, onClose = vi.fn(), engine: Engine = "mssql") {
+  const r = render(<CellViewerPanel tabId="tab1" executionId="e1" rs={rs} row={row} col={0} engine={engine} onClose={onClose} />);
   return { ...r, onClose };
 }
 
@@ -173,6 +174,31 @@ describe("CellViewerPanel: JSON and XML", () => {
     show(text(['[{"plan": 1}]'], "json"));
     await screen.findByRole("region", { name: "Formatted JSON" });
     expect(screen.queryByRole("button", { name: "Open as plan" })).toBeNull();
+  });
+});
+
+describe("CellViewerPanel: nested values of Cassandra and DuckDB", () => {
+  it.each<[Engine, string, string]>([
+    ["cassandra", "map<text, int>", "{'a': 1, 'b': 2}"], ["cassandra", "set<text>", "{'a', 'it''s'}"], ["cassandra", "list<text>", "['a', 'b']"], ["cassandra", "list<int>", "[3, 1, 1]"],
+    ["cassandra", "tuple<int, text>", "(1, 'a')"], ["cassandra", "addr", "{street: 'Main', zip: 12, tags: {'a', 'b'}}"], ["cassandra", "vector<float, 3>", "[1, 2.5, 3]"],
+    ["duckDb", "Struct", "{'a': 1, 'b': 'x'}"], ["duckDb", "Map", "{'k'=1}"], ["duckDb", "List", "['a', NULL]"], ["duckDb", "Array", "[1, 2, 3]"],
+  ])("%s %s opens as the literal it is, without a word about JSON", (engine, typeName, value) => {
+    const { container } = show(text([value], typeName), 0, vi.fn(), engine);
+    expect(container.querySelector("pre")?.textContent).toBe(value);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(container.textContent).not.toContain("JSON");
+  });
+
+  it.each<[Engine, string]>([["cassandra", "text"], ["cassandra", "varchar"], ["duckDb", "Varchar"]])("%s %s: a text cell that holds JSON opens formatted", async (engine, typeName) => {
+    show(text(['{"a":{"b":1}}'], typeName), 0, vi.fn(), engine);
+    expect((await screen.findByRole("region", { name: "Formatted JSON" })).textContent).toContain('"b": 1');
+  });
+
+  it("a truncated literal's full value opens the same way", async () => {
+    rpc.mockResolvedValue({ value: "{'a': 1, 'b': 2}", isBinary: false, unavailable: false });
+    show(text(["{'a': 1…"], "map<text, int>", [true]), 0, vi.fn(), "cassandra");
+    expect(await screen.findByText("{'a': 1, 'b': 2}")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });
 
