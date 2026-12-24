@@ -449,6 +449,12 @@ public class SecretRedactionTests
             Of("INSERT INTO users (id, password) SELECT 1, 'pw-one' FROM dual UNION ALL VALUES (2, 'pw-two'), (3, 'pw-three')"));
         // A bracket behind the table that lists no columns.
         Assert.Equal("INSERT INTO dbo.users WITH (TABLOCK) (id, password) VALUES (1, <redacted>)", Of("INSERT INTO dbo.users WITH (TABLOCK) (id, password) VALUES (1, 'pw-one')"));
+        // Rows whose columns are named behind them, and what a query in brackets gives.
+        Assert.Equal("MERGE INTO users t USING (VALUES (1, <redacted>), (2, <redacted>)) AS s (id, password) ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'ann'",
+            Of("MERGE INTO users t USING (VALUES (1, 'pw-one'), (2, 'pw-two')) AS s (id, password) ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'ann'"));
+        Assert.Equal("INSERT INTO users (id, password) SELECT * FROM (VALUES (1, <redacted>)) v(id, password)", Of("INSERT INTO users (id, password) SELECT * FROM (VALUES (1, 'pw-one')) v(id, password)"));
+        Assert.Equal("INSERT INTO users (id, password) VALUES (1, (SELECT MD5(<redacted>) FROM dual WHERE name = 'ann'))", Of("INSERT INTO users (id, password) VALUES (1, (SELECT MD5('pw-one') FROM dual WHERE name = 'ann'))"));
+        Assert.Equal("INSERT INTO users (id, password) SELECT 1, (SELECT <redacted>)", Of("INSERT INTO users (id, password) SELECT 1, (SELECT 'pw-one')"));
         Assert.Equal("INSERT INTO users PARTITION (p0) (id, password) VALUES (1, <redacted>)", Of("INSERT INTO users PARTITION (p0) (id, password) VALUES (1, 'pw-one')"));
         // The usual upsert.
         Assert.Equal("MERGE INTO users t USING (SELECT 1 AS id, <redacted> AS password) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'ann' WHEN NOT MATCHED THEN INSERT (id, password) VALUES (1, <redacted>)",
@@ -499,7 +505,7 @@ public class SecretRedactionTests
     public async Task What_repeats_itself_is_masked_in_one_pass(Engine engine)
     {
         var slow = new List<string>();
-        foreach (var unit in new[] { "pwd.", "password IN (", "password = f(", "password = (SELECT ", "password = CASE WHEN ", "password = CASE WHEN 1 THEN ", "CASE WHEN 1 THEN ", "@pwd (", "@pwd a ", "password DEFAULT ", "password = 'x' + ", "encrypt('x', ", "SELECT encrypt(", "'x' AS password, ", "('x', ", "sp_addlogin 'x', ", "sp_addlogin 'x' + f(", "password = CASE WHEN 1 THEN (SELECT ", "'x' = password = ", "INSERT INTO t (password) WITH (", "password = ['x', " })
+        foreach (var unit in new[] { "pwd.", "password IN (", "password = f(", "password = (SELECT ", "password = CASE WHEN ", "password = CASE WHEN 1 THEN ", "CASE WHEN 1 THEN ", "@pwd (", "@pwd a ", "password DEFAULT ", "password = 'x' + ", "encrypt('x', ", "SELECT encrypt(", "'x' AS password, ", "('x', ", "sp_addlogin 'x', ", "sp_addlogin 'x' + f(", "password = CASE WHEN 1 THEN (SELECT ", "'x' = password = ", "INSERT INTO t (password) WITH (", "password = ['x', ", "password = CASE THEN(1)+", "THEN(1)+", "_password 'x' + ", "SELECT REPLACE(password, a, b) FROM t UNION ", "SELECT INSERT(password, a, b, c) FROM t UNION ", "password = f((SELECT " })
         {
             var text = "UPDATE t SET password = " + string.Concat(Enumerable.Repeat(unit, 20_000));
             var watch = System.Diagnostics.Stopwatch.StartNew();
@@ -517,6 +523,11 @@ public class SecretRedactionTests
         Assert.DoesNotContain("pw-", Redact(Languages[engine], $"UPDATE users SET password = CASE id{rows} ELSE 'pw-other' END WHERE name = 'ann'"), StringComparison.Ordinal);
         Assert.Equal("UPDATE t SET password = CASE WHEN name = 'ann' THEN <redacted> ELSE CASE WHEN name = 'bob' THEN <redacted> ELSE <redacted> END END, city = 'Paris'",
             Redact(Languages[engine], "UPDATE t SET password = CASE WHEN name = 'ann' THEN 'pw-1' ELSE CASE WHEN name = 'bob' THEN 'pw-2' ELSE 'pw-3' END END, city = 'Paris'"));
+        // What is joined to a CASE that is itself a result.
+        var plus = engine == Engine.Mssql ? "+" : "||";
+        if (engine != Engine.Cassandra) // CQL has no such operator
+            foreach (var before in new[] { "", $"'pw-0' {plus} " })
+                Assert.DoesNotContain("pw-", Redact(Languages[engine], $"UPDATE t SET password = CASE WHEN a = 1 THEN {before}CASE WHEN b = 1 THEN 'pw-1' ELSE 'pw-2' END {plus} 'pw-3' {plus} 'pw-4' ELSE 'pw-5' END"), StringComparison.Ordinal);
         Assert.DoesNotContain("pw-", Redact(Languages[engine], $"SELECT 1 FROM t WHERE password = f(g({string.Join(", ", Enumerable.Range(0, 3_000).Select(i => $"'pw-{i}'"))}))"), StringComparison.Ordinal);
     }
 
@@ -537,9 +548,13 @@ public class SecretRedactionTests
                 Assert.Equal("near '***'", r.Mask("near 'Secret9'"));
                 Assert.Equal($"INSERT INTO t (id, password) VALUES (1, <redacted>{gap}{plus} <redacted>)", Of($"INSERT INTO t (id, password) VALUES (1, 'Hunter2!'{gap}{plus}{gap}'Secret9')").Replace(plus + "<", plus + " <", StringComparison.Ordinal));
             }
+        Assert.Equal("UPDATE t SET password = CONCAT(<redacted>, (SELECT <redacted> FROM u WHERE name = 'ann'))", Of("UPDATE t SET password = CONCAT('Hunter2!', (SELECT 'Secret9' FROM u WHERE name = 'ann'))"));
+        Assert.Equal("UPDATE t SET password = (SELECT h FROM (SELECT MD5(<redacted>) AS h) q)", Of("UPDATE t SET password = (SELECT h FROM (SELECT MD5('Hunter2!') AS h) q)"));
+        Assert.Equal("SELECT 1 FROM t WHERE password IN (SELECT <redacted>) AND name = 'ann'", Of("SELECT 1 FROM t WHERE password IN (SELECT 'Hunter2!') AND name = 'ann'"));
         Assert.Equal("SELECT 1 FROM t WHERE <redacted> = password AND name = 'ann'", Of("SELECT 1 FROM t WHERE 'Hunter2!' = password AND name = 'ann'"));
         // A value that only decides which password: it is none.
-        foreach (var kept in new[] { "UPDATE t SET password = (SELECT p FROM u WHERE name = 'ann')", "UPDATE t SET password = other WHERE name = 'ann'" })
+        foreach (var kept in new[] { "UPDATE t SET password = CONCAT(a, (SELECT p FROM u WHERE name = 'ann'))", "SELECT 1 FROM t WHERE password = @pwd AND created = CONVERT(date, '2024-01-01')",
+            "UPDATE t SET password = (SELECT p FROM u WHERE name = 'ann')", "UPDATE t SET password = other WHERE name = 'ann'" })
             Assert.Equal(kept, Of(kept));
     }
 
@@ -552,6 +567,12 @@ public class SecretRedactionTests
         Is(Engine.Pg, "SELECT 1 FROM t WHERE password ~* <redacted>", "SELECT 1 FROM t WHERE password ~* 'Hunter2!'");
         Is(Engine.Mssql, "UPDATE t SET password = HASHBYTES(<redacted>, <redacted>)", "UPDATE t SET password = HASHBYTES('SHA2_256', 'Hunter2!')");
         Is(Engine.Mssql, "DECLARE @pwd varchar(9) = <redacted> SELECT 'ann'", "DECLARE @pwd varchar(9) = 'Hunter2!' SELECT 'ann'");
+        foreach (var last in new[] { "id = 5", "name = 'ann'" })
+        {
+            Is(Engine.Mssql, $"SELECT 1 FROM t WHERE @pwd IN (<redacted>, <redacted>) AND {last}", $"SELECT 1 FROM t WHERE @pwd IN ('Hunter2!', 'Winter1') AND {last}");
+            Is(Engine.MySql, $"SELECT 1 FROM t WHERE @pwd NOT IN (<redacted>) AND {last}", $"SELECT 1 FROM t WHERE @pwd NOT IN ('Hunter2!') AND {last}");
+            Is(Engine.Oracle, $"SELECT 1 FROM t WHERE :pwd IN (<redacted>) AND {last}", $"SELECT 1 FROM t WHERE :pwd IN ('Hunter2!') AND {last}");
+        }
         Is(Engine.Mssql, "DECLARE @pwd varbinary(64) = HASHBYTES(<redacted>, <redacted>) SELECT 'ann'", "DECLARE @pwd varbinary(64) = HASHBYTES('SHA2_512', 'Hunter2!') SELECT 'ann'");
         Is(Engine.Oracle, "DECLARE l_password VARCHAR2(30) := <redacted>; l_name users.name%TYPE := 'ann'; BEGIN NULL; END;", "DECLARE l_password VARCHAR2(30) := 'Hunter2!'; l_name users.name%TYPE := 'ann'; BEGIN NULL; END;");
         Is(Engine.Oracle, "DECLARE l_password users.password%TYPE := <redacted>; BEGIN NULL; END;", "DECLARE l_password users.password%TYPE := 'Hunter2!'; BEGIN NULL; END;");
@@ -620,6 +641,13 @@ public class SecretRedactionTests
             Assert.DoesNotContain("Hunter2", r.Text, StringComparison.Ordinal);
             Assert.DoesNotContain("Hunter2", r.Mask("syntax error near 's Hunter2!'"), StringComparison.Ordinal);
             Assert.DoesNotContain("Hunter2", r.Mask("no viable alternative (UPDATE t SET password = 'it'[s] Hunter2!...)"), StringComparison.Ordinal);
+        }
+        // A letter that is a literal's prefix elsewhere is a part of the password here.
+        foreach (var password in new[] { "rock'n'roll99", "it's b'roll99", "x'e'roll99" })
+        {
+            var r = Languages[engine].RedactSecrets($"UPDATE t SET password = '{password}'");
+            Assert.DoesNotContain("roll99", r.Text, StringComparison.Ordinal);
+            Assert.DoesNotContain("roll99", r.Mask("near 'roll99'"), StringComparison.Ordinal);
         }
         // Two of them; and a word that stands against a literal but belongs to the statement: the next value keeps its quotes.
         Assert.DoesNotContain("pw-one", Languages[engine].RedactSecrets("UPDATE t SET password = 'it's Bob's pw-one' WHERE id = 1").Text, StringComparison.Ordinal);
