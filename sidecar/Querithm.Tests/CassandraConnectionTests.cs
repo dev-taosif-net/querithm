@@ -474,6 +474,28 @@ public sealed class CassandraConnectionTests
         Assert.Equal(warning == null ? [] : [warning], messages);
     }
 
+    /// <summary>A failed conditional batch can answer with several rows: all of them are shown, and it is said once that nothing was written.</summary>
+    [Fact]
+    public async Task A_conditional_batch_that_was_not_applied_shows_every_row_of_its_answer()
+    {
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (!q.Text.StartsWith("BEGIN", StringComparison.Ordinal)) return false;
+                await peer.RowsAsync([("[applied]", "0004"), ("k", "0009"), ("v", "000d")], [[[0], I32(1), "a"u8.ToArray()], [[0], I32(2), "b"u8.ToArray()]]);
+                return true;
+            },
+        };
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "BEGIN BATCH UPDATE t SET v = 'x' WHERE k = 1 IF v = 'no'; UPDATE t SET v = 'y' WHERE k = 2 IF v = 'no'; APPLY BATCH");
+        (cmd.Writes, cmd.Batch) = (true, true);
+        var rows = await ReadAsync(cmd);
+        Assert.Equal([[false, 1, "a"], [false, 2, "b"]], rows);
+        Assert.Equal(["Not applied: the condition was not met. The row shows the current values."], messages);
+    }
+
     [Fact]
     public async Task A_schema_change_waits_until_the_nodes_agree()
     {

@@ -44,7 +44,7 @@ public sealed class CassandraClientTests
         return roots;
     }
 
-    static async Task WithKeyspaceAsync(string version, Func<CassandraConnection, List<string>, Task> test, CqlConsistency consistency = CqlConsistency.LocalOne, int replicas = 1)
+    internal static async Task WithKeyspaceAsync(string version, Func<CassandraConnection, List<string>, Task> test, CqlConsistency consistency = CqlConsistency.LocalOne, int replicas = 1)
     {
         await using var c = new CassandraConnection(await SettingsAsync(version, consistency));
         var messages = new List<string>();
@@ -77,6 +77,57 @@ public sealed class CassandraClientTests
         }
         return cmd;
     }
+
+    /// <summary>
+    /// §5.3: a batch whose condition failed answers with a row per row of the table its conditions look at, whatever the
+    /// condition on it said, and with <c>[applied]</c> alone where none of them exists: not one per statement.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public async Task A_failed_conditional_batch_answers_with_the_rows_its_conditions_look_at(string version) => await WithKeyspaceAsync(version, async (c, messages) =>
+    {
+        const string shows = "Not applied: the condition was not met. The row shows the current values.", alone = "Not applied: the condition was not met.";
+        await ReadAsync(Command(c, "CREATE TABLE b (p int, k int, v text, w int, PRIMARY KEY (p, k))"));
+        async Task<string[]> Batch(params string[] statements)
+        {
+            foreach (var cql in new[] { "TRUNCATE b", "INSERT INTO b (p, k, v, w) VALUES (1, 1, 'a', 10)", "INSERT INTO b (p, k, v, w) VALUES (1, 2, 'b', 20)" }) await ReadAsync(Command(c, cql));
+            messages.Clear();
+            var cmd = Command(c, $"BEGIN BATCH {string.Join("; ", statements)}; APPLY BATCH");
+            (cmd.Writes, cmd.Batch) = (true, true);
+            await using var r = await cmd.ExecuteReaderAsync(Bound());
+            List<string> rows = [string.Join(" ", Enumerable.Range(0, r.FieldCount).Select(r.GetName))];
+            while (await r.ReadAsync(Bound())) rows.Add(string.Join(" ", Enumerable.Range(0, r.FieldCount).Select(i => r.IsDBNull(i) ? "null" : r.GetValue(i))));
+            Assert.False(await r.NextResultAsync(Bound())); // the whole answer was read
+            return [.. rows];
+        }
+        async Task<string> Stored() => string.Join(" ", (await ReadAsync(Command(c, "SELECT k, v FROM b WHERE p = 1"))).Select(r => $"{r[0]}{r[1]}"));
+        static string Set(int k, string v, string when) => $"UPDATE b SET v = '{v}' WHERE p = 1 AND k = {k} IF {when}";
+
+        // Two statements, two rows: both conditions failed.
+        Assert.Equal(["[applied] p k v", "False 1 1 a", "False 1 2 b"], await Batch(Set(1, "x", "v = 'no'"), Set(2, "y", "v = 'no'")));
+        Assert.Equal([shows], messages); // once for the batch
+        Assert.Equal("1a 2b", await Stored());
+        // One of them held: its row comes too, and nothing was written.
+        Assert.Equal(["[applied] p k v", "False 1 1 a", "False 1 2 b"], await Batch(Set(1, "x", "v = 'a'"), Set(2, "y", "v = 'no'")));
+        Assert.Equal("1a 2b", await Stored());
+        // A statement without a condition has no row, and is not written either.
+        Assert.Equal(["[applied] p k v", "False 1 1 a"], await Batch(Set(1, "x", "v = 'no'"), "UPDATE b SET v = 'y' WHERE p = 1 AND k = 2"));
+        Assert.Equal([shows], messages);
+        Assert.Equal("1a 2b", await Stored());
+        // Two statements on one row: one row, with the columns of both conditions.
+        Assert.Equal(["[applied] p k v w", "False 1 1 a 10"], await Batch(Set(1, "x", "v = 'no'"), "UPDATE b SET w = 11 WHERE p = 1 AND k = 1 IF w = 10"));
+        // A row that does not exist has none.
+        Assert.Equal(["[applied] p k v", "False 1 1 a"], await Batch(Set(1, "x", "v = 'no'"), Set(3, "y", "v = 'no'")));
+        // IF NOT EXISTS shows the whole row, and only of the ones that exist.
+        Assert.Equal(["[applied] p k v w", "False 1 1 a 10"], await Batch("INSERT INTO b (p, k, v) VALUES (1, 1, 'x') IF NOT EXISTS", "INSERT INTO b (p, k, v) VALUES (1, 3, 'y') IF NOT EXISTS"));
+        Assert.Equal("1a 2b", await Stored());
+        // None of them exists: [applied] alone, and nothing is said of values.
+        Assert.Equal(["[applied]", "False"], await Batch(Set(3, "x", "v = 'no'"), Set(4, "y", "v = 'no'")));
+        Assert.Equal([alone], messages);
+        // All of them held: one row, and no word.
+        Assert.Equal(["[applied]", "True"], await Batch(Set(1, "x", "v = 'a'"), Set(2, "y", "v = 'b'")));
+        Assert.Empty(messages);
+        Assert.Equal("1x 2y", await Stored());
+    });
 
     [IntegrationTheory, MemberData(nameof(Servers))]
     public async Task Opens_signs_in_and_knows_the_server(string version)
