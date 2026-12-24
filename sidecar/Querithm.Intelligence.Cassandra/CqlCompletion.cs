@@ -26,8 +26,8 @@ internal static class CqlCompletion
     /// <summary><see cref="Complete"/> without its net, so a test sees what throws.</summary>
     internal static CompletionItem[] Items(CompleteParams p, ISchemaSource source, CancellationToken ct)
     {
-        if (Cursor.At(p.Text ?? "", p.Offset) is not { } cursor) return [];
-        var answer = new Answer(cursor, new Schemas(source, p.ProfileId, p.Database, cursor.Keyspace), ct);
+        if (Cursor.At(p.DocId, p.Text ?? "", p.Offset) is not { } cursor) return [];
+        var answer = new Answer(cursor, new Schemas(source, p.ProfileId, p.Database, cursor.Keyspace), CompletionMatch.WordBefore(p.Text ?? "", p.Offset), ct);
         answer.Fill();
         return answer.ToArray();
     }
@@ -42,7 +42,7 @@ internal static class CqlCompletion
     // ------------------------------------------------------------------------------------------------ the cursor
 
     /// <summary>The statement around the cursor, without the word being typed.</summary>
-    /// <param name="Before">Its code tokens before that word.</param>
+    /// <param name="Before">Its code tokens before that word; only their text and how their lines lie to each other is of use.</param>
     /// <param name="After">Those after it; their offsets count from the cursor, so only their text is of use.</param>
     /// <param name="Keyspace">The last <c>USE</c> before the statement, which may not have run yet; null without one.</param>
     /// <param name="Batch">The cursor is in a BEGIN BATCH that has no APPLY BATCH before it.</param>
@@ -53,10 +53,11 @@ internal static class CqlCompletion
         /// Null where nothing can be offered: in a string, a comment, a number or a bind marker's name. With
         /// <paramref name="call"/> (signature help) only a string or a comment: <c>f(1|</c> is still inside the call.
         /// </summary>
-        public static Cursor? At(string text, int offset, bool call = false)
+        public static Cursor? At(string docId, string text, int offset, bool call = false)
         {
             offset = Math.Clamp(offset, 0, text.Length);
-            var head = CqlTokenizer.Tokenize(text[..offset]);
+            var above = new CqlHead(docId, text, offset);
+            var head = CqlTokenizer.Tokenize(text[above.From.Offset..offset]);
             var quoted = false;
             var typing = default(PgToken);
             if (head.Count > 0)
@@ -69,9 +70,15 @@ internal static class CqlCompletion
             }
             var parts = CqlScript.Split(head);
             var current = parts.Count > 0 && !parts[^1].Closed ? parts[^1] : null;
-            string? keyspace = null;
+            var keyspace = above.From.Keyspace;
+            var ended = new List<CqlHead.Place>();
             foreach (var part in parts)
-                if (part != current && part.Code[0].Is("USE") && CqlStatement.Read(part.Code).Object is { } used) keyspace = used.Name.Name;
+            {
+                if (part == current) break;
+                if (part.Code[0].Is("USE") && CqlStatement.Read(part.Code).Object is { } used) keyspace = used.Name.Name;
+                ended.Add(new CqlHead.Place(above.From.Offset + part.End, above.From.Offset + part.ClosedAt, keyspace));
+            }
+            above.Keep(ended);
             var before = current != null && CqlScript.LastStatement(current) is { Count: > 0 } last ? CqlScript.AtLineStarts(last).Last().ToList() : [];
             // `= :na|`: the name of a marker is the user's own.
             if (!call && before.Count > 0 && before[^1].Text == ":")
@@ -136,6 +143,10 @@ internal static class CqlCompletion
         readonly Dictionary<(CompletionKind, string), CompletionItem> _items = [];
         readonly Schemas _schemas;
         readonly CancellationToken _ct;
+        /// <summary>The word being typed, which the answer is filtered by (CompletionFilter); only a large schema's names are chosen by it here.</summary>
+        readonly string _word;
+        /// <summary>How many words of the grammar were added: they keep the order they come in.</summary>
+        int _words;
         readonly bool _batch, _batchOpened;
         /// <summary>The statement is the query of a CREATE MATERIALIZED VIEW, the only one that takes IS NOT NULL.</summary>
         readonly bool _view;
@@ -146,9 +157,9 @@ internal static class CqlCompletion
         /// <summary>The keyspace typed before a '.', or null. Only what it holds is listed then.</summary>
         readonly string? _qualifier;
 
-        public Answer(Cursor cursor, Schemas schemas, CancellationToken ct)
+        public Answer(Cursor cursor, Schemas schemas, string word, CancellationToken ct)
         {
-            (_schemas, _ct, _batch, _batchOpened) = (schemas, ct, cursor.Batch, cursor.BatchOpened);
+            (_schemas, _word, _ct, _batch, _batchOpened) = (schemas, word, ct, cursor.Batch, cursor.BatchOpened);
             _whole = CqlStatement.Read([.. cursor.Before, .. cursor.After]);
             _b = cursor.Before;
             if (_b.Count > 1 && _b[^1].Text == "." && CqlKeywords.IsName(_b[^2]))
@@ -180,7 +191,7 @@ internal static class CqlCompletion
             if (_qualifier != null) return;
             foreach (var w in words)
                 if (w == "ALLOW FILTERING") Add(w, CompletionKind.Keyword, null, "9", doc: "The server reads every row of the table and throws away those that do not match. It can be very slow on a large table.");
-                else Add(w, CompletionKind.Keyword, null, "5" + (char)('a' + Math.Min(25, _items.Count)));
+                else Add(w, CompletionKind.Keyword, null, "5" + (char)('a' + Math.Min(25, _words++)));
         }
 
         void Keyspaces()
@@ -189,22 +200,23 @@ internal static class CqlCompletion
             foreach (var k in _schemas.Keyspaces()) Add(k, CompletionKind.Schema, "keyspace", "2", CqlKeywords.Name(k));
         }
 
-        void Objects(Func<SnapObject, bool> which, string sort, Func<string, string>? write = null)
+        void Objects(string sort, Func<string, string> write, params ObjectKind[] kinds)
         {
-            var seen = 0;
-            foreach (var o in _schemas.Objects(_qualifier ?? _schemas.Current))
+            if ((_qualifier ?? _schemas.Current) is not { } keyspace || _schemas.Of(keyspace) is not { } schema) return;
+            var (seen, names) = (0, new HashSet<string>(StringComparer.Ordinal));
+            foreach (var o in CqlTables.IsLarge(schema) ? CqlTables.Of(schema).Slot(keyspace, kinds).Best(_word, CompletionNames.Limit, static _ => true, _ct) : CqlTables.Listed(schema, keyspace, kinds))
             {
                 if ((++seen & 255) == 0) _ct.ThrowIfCancellationRequested();
-                if (!which(o)) continue;
+                if (!names.Add(o.Name)) continue; // another overload of a function
                 var kind = o.Kind switch { ObjectKind.View => CompletionKind.View, ObjectKind.Type => CompletionKind.Type, ObjectKind.Func => CompletionKind.Func, _ => CompletionKind.Table };
-                Add(o.Name, kind, o.Note ?? (o.Kind == ObjectKind.Func ? Shown(o) : o.Kind.ToString().ToLowerInvariant()), sort, (write ?? CqlKeywords.Name)(o.Name), o.Comment);
+                Add(o.Name, kind, o.Note ?? (o.Kind == ObjectKind.Func ? Shown(o) : o.Kind.ToString().ToLowerInvariant()), sort, write(o.Name), o.Comment);
             }
         }
 
         /// <summary>Tables and, where they can be read, views; and the keyspaces to name one of another keyspace.</summary>
         void Tables(bool views = false)
         {
-            Objects(o => o.Kind == ObjectKind.Table || (views && o.Kind == ObjectKind.View), "1");
+            Objects("1", CqlKeywords.Name, views ? [ObjectKind.Table, ObjectKind.View] : [ObjectKind.Table]);
             Keyspaces();
         }
 
@@ -320,7 +332,7 @@ internal static class CqlCompletion
             if (_qualifier is null or "system")
                 foreach (var f in CqlBuiltins.For(_schemas.Version))
                     if (!CqlBuiltins.IsDeprecated(f) && (selection || !SelectionOnly.Contains(f.Name))) Add(f.Name, CompletionKind.Func, Shown(f), "3", doc: f.ReturnType);
-            Objects(o => o.Kind == ObjectKind.Func, "3", CqlKeywords.RoutineName);
+            Objects("3", CqlKeywords.RoutineName, ObjectKind.Func);
         }
 
         void Types()
@@ -328,7 +340,7 @@ internal static class CqlCompletion
             if (_qualifier == null)
                 foreach (var t in CqlKeywords.Types)
                     if (t != "vector" || CqlBuiltins.HasVectors(_schemas.Version)) Add(t, CompletionKind.Type, null, "0");
-            Objects(o => o.Kind == ObjectKind.Type, "1", CqlKeywords.TypeName);
+            Objects("1", CqlKeywords.TypeName, ObjectKind.Type);
         }
 
         void Values()
@@ -607,7 +619,7 @@ internal static class CqlCompletion
             var select = _b.FindIndex(t => t.Is("SELECT"));
             if (_head.ObjectType == "VIEW" && select >= 0)
             {
-                var inner = new Answer(new Cursor(_b.GetRange(select, _b.Count - select), [], null, false), _schemas, _ct, _whole.Query ?? _whole, _qualifier);
+                var inner = new Answer(new Cursor(_b.GetRange(select, _b.Count - select), [], null, false), _schemas, _word, _ct, _whole.Query ?? _whole, _qualifier);
                 inner.Fill();
                 foreach (var i in inner._items) _items.TryAdd(i.Key, i.Value);
                 return;
@@ -723,17 +735,18 @@ internal static class CqlCompletion
                     Tables();
                     return;
                 case "VIEW":
-                    Objects(o => o.Kind == ObjectKind.View, "1");
+                    Objects("1", CqlKeywords.Name, ObjectKind.View);
                     break;
                 case "TYPE":
-                    Objects(o => o.Kind == ObjectKind.Type, "1", CqlKeywords.TypeName);
+                    Objects("1", CqlKeywords.TypeName, ObjectKind.Type);
                     break;
                 case "FUNCTION" or "AGGREGATE":
-                    Objects(o => o.Kind == ObjectKind.Func, "1", CqlKeywords.RoutineName);
+                    Objects("1", CqlKeywords.RoutineName, ObjectKind.Func);
                     break;
                 case "INDEX":
-                    foreach (var i in _schemas.Objects(_qualifier ?? _schemas.Current).Where(o => o.Indexes != null).SelectMany(o => o.Indexes!.Where(i => !i.IsPrimary).Select(i => (Index: i, Table: o.Name))))
-                        Add(i.Index.Name, CompletionKind.Index, "index of " + i.Table, "1", CqlKeywords.Name(i.Index.Name));
+                    if ((_qualifier ?? _schemas.Current) is { } keyspace && _schemas.Of(keyspace) is { } schema)
+                        foreach (var (name, table) in CqlTables.IsLarge(schema) ? CqlTables.Of(schema).Indexes(keyspace).Best(_word, CompletionNames.Limit, static _ => true, _ct) : CqlTables.IndexesOf(schema, keyspace))
+                            Add(name, CompletionKind.Index, "index of " + table, "1", CqlKeywords.Name(name));
                     break;
                 default:
                     return; // roles and users are not in the snapshot
@@ -753,16 +766,16 @@ internal static class CqlCompletion
             {
                 if (type == "KEYSPACE") Keyspaces();
                 else if (type == "TABLE") Tables();
-                else if (type == "FUNCTION") Objects(o => o.Kind == ObjectKind.Func, "1", CqlKeywords.RoutineName);
+                else if (type == "FUNCTION") Objects("1", CqlKeywords.RoutineName, ObjectKind.Func);
             }
             else if (!_b.Exists(t => t.Is("ON"))) Keywords("ON");
             else if (!After("TO") && !After("FROM") && !_b.Skip(1).Any(t => t.Is("TO") || t.Is("FROM"))) Keywords(_head.Verb == "GRANT" ? "TO" : "FROM");
         }
 
         /// <summary>The query of a CREATE MATERIALIZED VIEW: its own tokens before the cursor, the whole one as already read.</summary>
-        Answer(Cursor cursor, Schemas schemas, CancellationToken ct, CqlStatement whole, string? qualifier)
+        Answer(Cursor cursor, Schemas schemas, string word, CancellationToken ct, CqlStatement whole, string? qualifier)
         {
-            (_schemas, _ct, _view, _b, _whole, _qualifier) = (schemas, ct, true, cursor.Before, whole, qualifier);
+            (_schemas, _word, _ct, _view, _b, _whole, _qualifier) = (schemas, word, ct, true, cursor.Before, whole, qualifier);
             _head = CqlStatement.Read(_b);
         }
     }
@@ -784,7 +797,7 @@ internal static class CqlCompletion
     internal static SignatureHelp Call(SignatureParams p, ISchemaSource source, CancellationToken ct)
     {
         var none = new SignatureHelp { Signatures = [] };
-        if (Cursor.At(p.Text ?? "", p.Offset, call: true) is not { } cursor) return none;
+        if (Cursor.At(p.DocId, p.Text ?? "", p.Offset, call: true) is not { } cursor) return none;
         var schemas = new Schemas(source, p.ProfileId, p.Database, cursor.Keyspace);
         var b = cursor.Before;
         var depth = 0;

@@ -60,6 +60,8 @@ public class CqlCheckTests
         public bool SessionMayDiffer => true; // a CQL session has no names of its own
     }
 
+    internal static ISchemaSource Source() => new Schemas(Shop(), Logs(), Views());
+
     static CheckResult Check(string text, int? offset = null, string? database = "shop", string? docId = null, params SchemaSnapshot[] schemas) =>
         CqlChecks.Run(new CheckParams { DocId = docId ?? Guid.NewGuid().ToString(), ProfileId = "p1", Database = database, Text = text, Offset = offset }, new Schemas(schemas.Length > 0 ? schemas : [Shop(), Logs(), Views()]), default);
 
@@ -157,6 +159,10 @@ public class CqlCheckTests
     [InlineData("SELECT similarity_cosine(shape, [1, 2, 3]) FROM readings")]
     [InlineData("INSERT INTO readings (sensor, \"Day\", taken_at, seq, place, labels) VALUES (?, ?, ?, 1, {street: 'a', city: 'b'}, {'k': 'v'})")]
     [InlineData("INSERT INTO readings JSON '{\"nothere\": 1}'")]
+    // The words of a type are no columns, nor are JSON and DISTINCT before the first one.
+    [InlineData("SELECT (map<text, int>) {'a': 1}, (set<text>) {'b'}, (frozen<address>) {street: 'x'} FROM readings")]
+    [InlineData("SELECT similarity_cosine(shape, (vector<float, 3>) [1, 2, 3]), (list<frozen<set<int>>>) [] FROM readings")]
+    [InlineData("SELECT JSON DISTINCT sensor, \"Day\" FROM readings")]
     [InlineData("UPDATE readings SET labels['a'] = 'b', place.city = 'x', tags = tags + {'x'} WHERE sensor = ? AND \"Day\" = ? AND taken_at = ? AND seq = ?")]
     [InlineData("UPDATE readings SET value = 1 WHERE sensor = ? AND \"Day\" = ? IF EXISTS")]
     [InlineData("UPDATE readings SET value = 1 WHERE sensor = ? AND \"Day\" = ? IF place.city = 'x' AND labels['a'] = 'b' AND value != null")]
@@ -208,6 +214,10 @@ public class CqlCheckTests
     public void Nothing_that_is_not_certain(string cql) => Assert.Equal("", Found(cql));
 
     [Fact]
+    public void A_wrong_column_beside_a_type_is_still_reported() =>
+        Assert.Equal("unknown-column: vale", Found("SELECT (map<text, int>) {'a': 1}, vale FROM readings"));
+
+    [Fact]
     public void Without_a_whole_and_fresh_schema_nothing_is_checked()
     {
         const string cql = "SELECT * FROM readngs";
@@ -241,6 +251,13 @@ public class CqlCheckTests
         Assert.Equal("partial-partition-key: WHERE", Show(open, Check(open)));
         const string closed = "SELECT value FROM readings WHERE sensor = 1;";
         Assert.Equal("partial-partition-key: WHERE", Show(closed, Check(closed, offset: 20)));
+        // Also when the next statement stands there already, or the end of the batch, and no ';' between.
+        const string above = "SELECT value FROM readings WHERE sensor = 1 \nSELECT value FROM readings;";
+        Assert.Equal("", Show(above, Check(above, offset: open.Length)));
+        Assert.Equal("partial-partition-key: WHERE", Show(above, Check(above, offset: above.Length)));
+        const string batch = "BEGIN BATCH\nUPDATE readings SET value = 1 WHERE sensor = 1 \nAPPLY BATCH;";
+        Assert.Equal("", Show(batch, Check(batch, offset: batch.IndexOf("\nAPPLY", StringComparison.Ordinal))));
+        Assert.Equal("partial-partition-key: WHERE", Show(batch, Check(batch, offset: batch.Length)));
         // What was typed wrong is still said, marked as at the cursor.
         const string wrong = "SELECT vale FROM readings WHERE sensor = 1 ";
         var only = Assert.Single(Check(wrong, offset: wrong.Length).Diagnostics);

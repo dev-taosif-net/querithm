@@ -218,8 +218,14 @@ internal sealed class CqlStatement
                 }
                 break;
             case CqlClause.Selection:
+                // (map<text, int>) {…}, (vector<float, 3>) […]: a select list compares nothing, so what stands in < > is a type.
+                var inType = 0;
                 for (var i = c.From + 1; i < c.To; i++)
-                    if (IsSelected(i, c.From, c.To)) Add(i, c.Clause);
+                {
+                    if (Code[i].Kind == PgTokenKind.Operator)
+                        foreach (var sign in Code[i].Text) inType = sign == '<' ? inType + 1 : sign == '>' ? Math.Max(0, inType - 1) : inType;
+                    else if (inType == 0 && IsSelected(i, c.From, c.To)) Add(i, c.Clause);
+                }
                 break;
         }
     }
@@ -234,8 +240,8 @@ internal sealed class CqlStatement
         var before = Code[i - 1];
         if (IsPunct(i - 1, "(") && !(i - 2 > from && (CqlKeywords.IsName(Code[i - 2]) || Code[i - 2].Is("TOKEN")))) return false; // a cast's type
         if (before.Kind != PgTokenKind.Operator && !IsPunct(i - 1, ",") && !IsPunct(i - 1, "(") && !(i - 1 == from) && !before.Is("DISTINCT") && !before.Is("JSON")) return false;
-        // SELECT json FROM t: the column, not SELECT JSON …
-        if ((Code[i].Is("DISTINCT") || Code[i].Is("JSON")) && i - 1 == from && i + 1 < to && !IsPunct(i + 1, ",") && !Code[i + 1].Is("AS")) return false;
+        // SELECT json FROM t: the column, not SELECT JSON …; SELECT JSON DISTINCT a has both words.
+        if ((Code[i].Is("DISTINCT") || Code[i].Is("JSON")) && (i - 1 == from || (i - 2 == from && Code[i].Is("DISTINCT") && before.Is("JSON"))) && i + 1 < to && !IsPunct(i + 1, ",") && !Code[i + 1].Is("AS")) return false;
         return i + 1 >= to || !(IsPunct(i + 1, "(") || (IsPunct(i + 1, ".") && i + 3 < to && IsPunct(i + 3, "(")));
     }
 

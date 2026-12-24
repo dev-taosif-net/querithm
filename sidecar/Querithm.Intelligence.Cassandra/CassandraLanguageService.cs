@@ -62,5 +62,10 @@ public sealed class CassandraLanguageService : IDialectService
         return CqlScript.Split(CqlTokenizer.Tokenize(batchText, errors)) is [{ Batch: false } only] && errors.Count == 0 && only.Code[0].Is("SELECT");
     }
 
-    public void Forget(string docId) => DocumentCaches.Forget(docId); // the live checks' answers; a CQL document itself is read on each request
+    public void Forget(string docId)
+    {
+        DocumentCaches.Forget(docId); // the live checks' answers
+        CqlHead.Forget(docId);
+        CqlOutline.Forget(docId);
+    }
 }

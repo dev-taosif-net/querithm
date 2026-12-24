@@ -10,6 +10,12 @@ namespace Querithm.Intelligence.Cassandra;
 internal sealed record CqlPart(IReadOnlyList<PgToken> Code, int End, bool Batch, bool Closed)
 {
     public int Start => Code[0].Offset;
+
+    /// <summary>
+    /// Behind what closes it: its ';', or the character after its <c>APPLY BATCH</c>, which shows that the word ends there.
+    /// While the text before this is the same, the request is; 0 when it is not closed.
+    /// </summary>
+    public int ClosedAt { get; init; }
 }
 
 /// <summary>
@@ -25,9 +31,9 @@ internal static class CqlScript
         var parts = new List<CqlPart>();
         var code = new List<PgToken>();
         var batch = false;
-        void Finish(bool closed)
+        void Finish(int closedAt)
         {
-            if (code.Count > 0) parts.Add(new CqlPart(code, code[^1].Offset + code[^1].Length, batch, closed));
+            if (code.Count > 0) parts.Add(new CqlPart(code, code[^1].Offset + code[^1].Length, batch, closedAt > 0) { ClosedAt = closedAt });
             code = [];
             batch = false;
         }
@@ -48,16 +54,16 @@ internal static class CqlScript
             }
             if (t is { Kind: PgTokenKind.Punct, Text: ";" } && !batch)
             {
-                Finish(true); // nothing after an APPLY BATCH: that ended its request already
+                Finish(t.Offset + 1); // nothing after an APPLY BATCH: that ended its request already
                 continue;
             }
             code.Add(t);
             if (!t.Is("BATCH") || code.Count < 2) continue;
-            if (batch && code[^2].Is("APPLY")) Finish(true);
+            if (batch && code[^2].Is("APPLY")) Finish(t.Offset + t.Length + 1);
             // Wherever the BEGIN stands: after a statement without its ';' the batch's own statements must not go out one by one.
             else if (code[^2].Is("BEGIN") || (code.Count > 2 && code[^3].Is("BEGIN") && code[^2].Kind == PgTokenKind.Word)) batch = true;
         }
-        Finish(false);
+        Finish(0);
         return parts;
     }
 

@@ -41,8 +41,17 @@ internal static class CqlChecks
         ct.ThrowIfCancellationRequested();
         if (p.Database is not { Length: > 0 } database || source.Get(p.ProfileId, database) is not { Status: SnapshotStatus.Fresh } snapshot) return NotReady;
         var (from, to) = CheckWindow.Of(p.Text.Length, p.From, p.To);
-        var errors = new List<CqlLexError>();
-        var statements = Statements(CqlTokenizer.Tokenize(p.Text, errors), database, out var touched, out var qualifiers);
+        var requests = CqlOutline.Of(p.DocId, p.Text).Requests;
+        // Every name the script's own DDL mentions, also further down: a script is often run in parts, and again. A keyspace's too.
+        var touched = new HashSet<string>(StringComparer.Ordinal);
+        // The keyspaces its statements may read from: those a USE or a qualified name gives.
+        var qualifiers = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var r in requests)
+        {
+            foreach (var name in r.Made) touched.Add(name);
+            foreach (var name in r.Keyspaces) qualifiers.Add(name);
+            foreach (var s in r.Pieces) if (s.Uses != null) qualifiers.Add(s.Uses);
+        }
 
         // Another keyspace's schema is read only when it is in memory already.
         var schemas = new Dictionary<string, SchemaSnapshot?>(StringComparer.Ordinal) { [database] = snapshot };
@@ -61,28 +70,30 @@ internal static class CqlChecks
         var typing = false;
         try
         {
-            var error = 0;
-            for (var k = 0; k < statements.Count && statements[k].Start < to && !checks.Full; k++)
+            var (offset, keyspace) = (0, database);
+            for (var k = 0; k < requests.Count && offset < to && !checks.Full; offset += requests[k++].Length)
             {
                 Tier2Cancellation.Check(k);
-                var s = statements[k];
-                var next = k + 1 < statements.Count ? statements[k + 1].Start : p.Text.Length;
-                while (error < errors.Count && errors[error].Offset < s.Start) error++;
-                if (error < errors.Count && errors[error].Offset < next || errors.Count >= CqlTokenizer.MaxErrors && s.Start > errors[^1].Offset) continue;
-                if (s.End <= from || s.End - s.Start > CheckWindow.MaxStatement || !IsChecked(s.Code)) continue;
-                ct.ThrowIfCancellationRequested();
-                checks.Statement(cache, s.Start, s.End, () =>
+                foreach (var s in requests[k].Pieces)
                 {
-                    // One statement the reader stumbles over is not checked; the others still are.
-                    try { Statement(s, checks, p.Text, schemas, touched); }
-                    catch (Exception e) when (e is not OperationCanceledException) { CqlCompletion.Report(e); }
-                    return true;
-                }, _ =>
-                {
-                    var here = p.Offset is { } at && at >= s.Start && at <= (s.Closed ? s.End : next == p.Text.Length ? next : next - 1);
-                    typing |= here && !s.Closed;
-                    return here;
-                }, s.Keyspace);
+                    var (start, end, used) = (offset + s.Start, offset + s.End, keyspace);
+                    if (start >= to || checks.Full) break;
+                    keyspace = s.Uses ?? keyspace;
+                    if (s.Refused || !s.Rows || end <= from || end - start > CheckWindow.MaxStatement) continue;
+                    ct.ThrowIfCancellationRequested();
+                    checks.Statement(cache, start, end, () =>
+                    {
+                        // One statement the reader stumbles over is not checked; the others still are.
+                        try { Statement(Code(p.Text, start, end), used, checks, p.Text, schemas, touched); }
+                        catch (Exception e) when (e is not OperationCanceledException) { CqlCompletion.Report(e); }
+                        return true;
+                    }, _ =>
+                    {
+                        var here = p.Offset is { } at && at >= start && at <= offset + s.Reach;
+                        typing |= here && !s.Closed;
+                        return here;
+                    }, used);
+                }
             }
         }
         catch (OperationCanceledException)
@@ -96,64 +107,24 @@ internal static class CqlChecks
         return new CheckResult { Ready = true, Diagnostics = typing ? [.. found.Where(d => d.AtCursor != true || d.Code != PartialPartitionKey)] : found, From = from, To = to };
     }
 
-    // ------------------------------------------------------------------------------------------------ the script
-
-    /// <summary>One statement of the script, a batch's included, and the keyspace a name without one is looked up in.</summary>
-    /// <param name="Closed">Something ends it: its ';', the next statement or the batch.</param>
-    readonly record struct Piece(IReadOnlyList<PgToken> Code, bool Closed, string Keyspace)
-    {
-        public int Start => Code[0].Offset;
-        public int End => Code[^1].Offset + Code[^1].Length;
-    }
-
-    /// <param name="touched">Every name the script's own DDL mentions, also further down: a script is often run in parts, and again. A keyspace's too.</param>
-    /// <param name="keyspaces">The keyspaces its statements may read from: those a USE or a qualified name gives.</param>
-    static List<Piece> Statements(List<PgToken> tokens, string database, out HashSet<string> touched, out HashSet<string> keyspaces)
-    {
-        var pieces = new List<Piece>();
-        touched = new HashSet<string>(StringComparer.Ordinal);
-        keyspaces = new HashSet<string>(StringComparer.Ordinal);
-        var keyspace = database;
-        foreach (var part in CqlScript.Split(tokens))
-        {
-            var cut = CqlScript.Statements(part).SelectMany(CqlScript.AtLineStarts).ToList();
-            for (var i = 0; i < cut.Count; i++)
-            {
-                var code = cut[i];
-                pieces.Add(new Piece(code, part.Closed || i < cut.Count - 1, keyspace));
-                if (code[0].Is("USE") && CqlStatement.Read(code).Object is { } used) keyspaces.Add(keyspace = used.Name.Name);
-                else if (code[0].Is("CREATE") || code[0].Is("ALTER") || code[0].Is("DROP"))
-                {
-                    var made = CqlStatement.Read(code);
-                    foreach (var name in new[] { made.Object?.Name, made.Table?.Name })
-                        if (name is { } n) touched.Add(n.Name);
-                }
-                else
-                    for (var k = 1; k + 1 < code.Count; k++)
-                        if (code[k + 1].Text == "." && CqlKeywords.IsName(code[k]) && (code[k - 1].Is("FROM") || code[k - 1].Is("INTO") || code[k - 1].Is("UPDATE") || code[k - 1].Is("TRUNCATE") || code[k - 1].Is("TABLE")))
-                            keyspaces.Add(CqlTokenizer.NameOf(code[k]));
-            }
-        }
-        return pieces;
-    }
-
-    /// <summary>A statement about the rows of one table, with no other statement run into it.</summary>
-    static bool IsChecked(IReadOnlyList<PgToken> code)
-    {
-        if (!(code[0].Is("SELECT") || code[0].Is("INSERT") || code[0].Is("UPDATE") || code[0].Is("DELETE") || code[0].Is("TRUNCATE"))) return false;
-        for (var i = 1; i < code.Count; i++)
-            if (CqlScript.StartsStatement(code[i])) return false;
-        return true;
-    }
-
     // ------------------------------------------------------------------------------------------------ one statement
 
-    static void Statement(Piece piece, NameChecks checks, string text, Dictionary<string, SchemaSnapshot?> schemas, HashSet<string> touched)
+    /// <summary>Its tokens without blanks and comments, at their place in the script.</summary>
+    static List<PgToken> Code(string text, int start, int end)
     {
-        var s = CqlStatement.Read(piece.Code);
+        var code = new List<PgToken>();
+        foreach (var t in CqlTokenizer.Tokenize(text[start..end]))
+            if (!t.IsTrivia) code.Add(t with { Offset = t.Offset + start });
+        return code;
+    }
+
+    /// <param name="keyspace">Where a name without one is looked up: the tab's, or that of the last USE above.</param>
+    static void Statement(List<PgToken> tokens, string keyspace, NameChecks checks, string text, Dictionary<string, SchemaSnapshot?> schemas, HashSet<string> touched)
+    {
+        var s = CqlStatement.Read(tokens);
         if (s.Table is not { } name) return;
         var code = s.Code;
-        var keyspace = name.Keyspace?.Name ?? piece.Keyspace;
+        keyspace = name.Keyspace?.Name ?? keyspace;
         // `FROM shop.`: the table is still to come.
         var at = 0;
         while (code[at].Offset != name.Name.Offset) at++;
@@ -167,9 +138,10 @@ internal static class CqlChecks
                 checks.Check(new MissingTable(text[(name.Keyspace ?? name.Name).Offset..(name.Name.Offset + name.Name.Length)], name.Name.Name, Span(name.Name), schema, () => tables.Names));
             return;
         }
-        if (table.Columns is not { Length: > 0 } columns) return;
+        if (table.Columns is not { Length: > 0 }) return;
 
-        var source = new CheckSource { Label = table.Name, LabelText = CqlKeywords.Name(table.Name), TableName = table.Name, Table = table, Columns = columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal) };
+        var key = CqlKey.Of(table);
+        var source = new CheckSource { Label = table.Name, LabelText = CqlKeywords.Name(table.Name), TableName = table.Name, Table = table, Columns = key.Names };
         var braces = InBraces(code);
         checks.Check(new CheckQuery
         {
@@ -190,8 +162,7 @@ internal static class CqlChecks
             ],
         });
 
-        var key = CqlKey.Of(table);
-        SnapColumn? Column(CqlName n) => columns.FirstOrDefault(c => c.Name == n.Name);
+        SnapColumn? Column(CqlName n) => key.Columns.GetValueOrDefault(n.Name);
         foreach (var c in s.Columns)
             if (c.Clause == CqlClause.Set && Column(c.Name) is { Pk: true })
                 checks.Say(KeyColumnSet, Span(c.Name), $"{CqlKeywords.Name(c.Name.Name)} is part of the primary key of {source.LabelText}, which no UPDATE can change.");

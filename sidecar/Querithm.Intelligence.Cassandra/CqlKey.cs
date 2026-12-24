@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Querithm.Contract;
 using Querithm.Intelligence.PgSql;
 
@@ -19,18 +20,27 @@ internal sealed class CqlKey
     public IReadOnlySet<string> Indexed { get; }
     /// <summary>It has an index beside its key, whatever that covers.</summary>
     public bool HasIndex { get; }
+    /// <summary>All of its columns by name, as the server keeps it.</summary>
+    public IReadOnlyDictionary<string, SnapColumn> Columns { get; }
+    public IReadOnlySet<string> Names { get; }
 
     CqlKey(SnapObject table)
     {
         var columns = table.Columns ?? [];
+        var byName = new Dictionary<string, SnapColumn>(columns.Length, StringComparer.Ordinal);
+        foreach (var c in columns) byName.TryAdd(c.Name, c);
+        (Columns, Names) = (byName, byName.Keys.ToHashSet(StringComparer.Ordinal));
         Partition = [.. columns.Where(c => c.KeyRole == KeyRole.Partition).OrderBy(c => c.KeyPosition ?? c.Ordinal)];
         Clustering = [.. columns.Where(c => c.KeyRole == KeyRole.Clustering).OrderBy(c => c.KeyPosition ?? c.Ordinal)];
         var targets = (table.Indexes ?? []).Where(i => !i.IsPrimary).SelectMany(i => i.Columns).ToList();
         HasIndex = (table.Indexes ?? []).Any(i => !i.IsPrimary);
-        Indexed = targets.Select(t => columns.Any(c => c.Name == t) ? t : InnerName(t)).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        Indexed = targets.Select(t => byName.ContainsKey(t) ? t : InnerName(t)).OfType<string>().ToHashSet(StringComparer.Ordinal);
     }
 
-    public static CqlKey Of(SnapObject table) => new(table);
+    static readonly ConditionalWeakTable<SnapObject, CqlKey> Kept = new();
+
+    /// <summary>Read once per table of a snapshot, which never changes: the checks ask for every statement of a script.</summary>
+    public static CqlKey Of(SnapObject table) => Kept.GetValue(table, static t => new CqlKey(t));
 
     /// <summary>The column in <c>keys(m)</c>, <c>values(tags)</c>, <c>entries(m)</c> or <c>full(l)</c>.</summary>
     static string? InnerName(string target) =>
