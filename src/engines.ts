@@ -347,8 +347,12 @@ export interface EngineTraits {
   queryTracing: boolean;
   /** How many rows the sidecar's "Select top" statement asks for (IObjectScripter): the menu names the same number. */
   selectTopRows: number;
-  /** Why the Explorer does not count a table's rows, or null where it does. */
+  /** Why neither the Explorer nor the ER diagram counts a table's rows, or null where they do. */
   countRowsRefusal: string | null;
+  /** What the ER diagram says instead of links on an engine without foreign keys, or null where it has them. */
+  foreignKeysRefusal: string | null;
+  /** A user-defined type's fields are listed under it in the Object Explorer. */
+  typeFields: boolean;
   /**
    * Where the engine's databases live: on a server, or on this computer (a granted file, or memory). The sidecar's
    * `system.engines` says the same; this is the fallback when it cannot be asked.
@@ -398,6 +402,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 1000,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -436,6 +442,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 1000,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -473,6 +481,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 100,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["file", "memory"],
     hidden: false,
   },
@@ -510,6 +520,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 100,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -549,6 +561,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 100,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["file", "memory"],
     hidden: false,
   },
@@ -596,6 +610,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 1000,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -639,6 +655,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 1000,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -682,6 +700,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 100,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -723,6 +743,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: false,
     selectTopRows: 100,
     countRowsRefusal: null,
+    foreignKeysRefusal: null,
+    typeFields: false,
     locations: ["server"],
     hidden: false,
   },
@@ -763,6 +785,8 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     queryTracing: true,
     selectTopRows: 100,
     countRowsRefusal: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.",
+    foreignKeysRefusal: "Cassandra has no foreign keys, so no links are drawn.",
+    typeFields: true,
     locations: ["server"],
     hidden: true,
   },
