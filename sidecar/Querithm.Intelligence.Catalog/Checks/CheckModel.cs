@@ -131,7 +131,9 @@ public sealed class CheckQuery
 /// <param name="Written">As the statement writes it, its schema included.</param>
 /// <param name="Name">Its last part, as the engine reads it.</param>
 /// <param name="Span">Where the last part stands.</param>
-public sealed record MissingTable(string Written, string Name, (int Start, int End) Span);
+/// <param name="In">The schema it was looked for in, when that is not the request's own (a CQL name of another keyspace).</param>
+/// <param name="Names">The names of <paramref name="In"/> it may be a slip of.</param>
+public sealed record MissingTable(string Written, string Name, (int Start, int End) Span, SchemaSnapshot? In = null, Func<IEnumerable<string>>? Names = null);
 
 /// <summary>What the rules know about the engine and the schema of one request.</summary>
 public sealed class CheckFacts

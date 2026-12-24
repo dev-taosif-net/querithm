@@ -40,17 +40,21 @@ public sealed class CheckCache
     public static CheckCache For(string docId, SchemaSnapshot snapshot, string context) =>
         new(docId, snapshot, context, Documents.GetValueOrDefault(docId));
 
-    static UInt128 Key(ReadOnlySpan<char> statement, bool nearest)
+    static UInt128 Key(ReadOnlySpan<char> statement, bool nearest, string? under)
     {
         Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
         SHA256.HashData(MemoryMarshal.AsBytes(statement), hash);
-        return MemoryMarshal.Read<UInt128>(hash) ^ (nearest ? UInt128.One : UInt128.Zero);
+        var key = MemoryMarshal.Read<UInt128>(hash) ^ (nearest ? UInt128.One : UInt128.Zero);
+        if (under == null) return key;
+        SHA256.HashData(MemoryMarshal.AsBytes(under.AsSpan()), hash);
+        return key ^ UInt128.RotateLeft(MemoryMarshal.Read<UInt128>(hash), 1);
     }
 
     /// <param name="nearest">Nearest names may be looked for: an answer without them is another one.</param>
-    public Kept Get(ReadOnlySpan<char> statement, bool nearest, Func<Kept> read)
+    /// <param name="under">What else the answer depends on, besides the text and the cache's own context; null: nothing.</param>
+    public Kept Get(ReadOnlySpan<char> statement, bool nearest, Func<Kept> read, string? under = null)
     {
-        var key = Key(statement, nearest);
+        var key = Key(statement, nearest, under);
         if (_next.TryGetValue(key, out var kept)) return kept; // the same statement twice in the script
         if (!_known.TryGetValue(key, out kept)) kept = read();
         return _next[key] = kept;
