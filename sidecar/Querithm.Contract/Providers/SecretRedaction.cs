@@ -26,7 +26,7 @@ public readonly record struct Redaction(string Text, IReadOnlyList<string> Secre
     /// <paramref name="message"/> with every secret this redaction found replaced by <c>***</c>. Also its start (PT6-9): an
     /// engine error may quote a window of the statement that cuts the secret short (MySQL 1064's <c>near '%.80s'</c>), so as
     /// much of its start as stands somewhere goes too, when that is at least <see cref="TruncatedPrefix"/> characters and runs
-    /// to a quote or to the end of the message.
+    /// to a quote, to the bracket or the dots a server puts behind what it cut (Cassandra), or to the end of the message.
     /// </summary>
     public string? Mask(string? message)
     {
@@ -49,7 +49,7 @@ public readonly record struct Redaction(string Text, IReadOnlyList<string> Secre
                 var n = at < right ? Math.Min(right - at, own[at - left]) : 0;
                 while (n < s.Length && at + n < message.Length && s[n] == message[at + n]) n++;
                 if (at + n > right) (left, right) = (at, at + n);
-                if (n == s.Length || (n >= TruncatedPrefix && (at + n == message.Length || message[at + n] is '\'' or '"' or '`')))
+                if (n == s.Length || (n >= TruncatedPrefix && (at + n == message.Length || message[at + n] is '\'' or '"' or '`' or ']' or '…' || message.AsSpan(at + n).StartsWith("..."))))
                     (ends ??= new int[message.Length])[at] = Math.Max(ends[at], at + n);
             }
         }
@@ -140,24 +140,48 @@ public static class SecretRedaction
     /// Every rule fires on a token whose text contains one of these (case-insensitive), so a text with none of them has
     /// nothing to mask and is not tokenized at all — an exact shortcut, not a match: the decision is still made on tokens.
     /// </summary>
-    static readonly string[] Triggers = ["PASS", "PWD", "SECRET", "PHRASE", "IDENTIFIED", "CRYPT", "PGP", "LOGIN", "APPROLE"];
+    static readonly System.Buffers.SearchValues<string> Triggers = System.Buffers.SearchValues.Create(
+        ["PASS", "PWD", "SECRET", "PHRASE", "IDENTIFIED", "CRYPT", "PGP", "LOGIN", "APPROLE", "TOKEN", "JWT", "PWHASH", "SALTED",
+            "API_KEY", "API-KEY", "APIKEY", "ACCESS_KEY", "ACCESS-KEY", "ACCESSKEY", "PRIVATE_KEY", "PRIVATE-KEY", "PRIVATEKEY",
+            "ENCRYPTION_KEY", "ENCRYPTIONKEY", "SIGNING_KEY", "SIGNINGKEY", "SSH_KEY", "SSHKEY"], StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Quick check before tokenizing: false means no rule can fire.</summary>
     public static bool MayContainSecrets(string text, SecretRules rules)
     {
-        foreach (var t in Triggers) if (text.Contains(t, StringComparison.OrdinalIgnoreCase)) return true;
+        if (text.AsSpan().ContainsAny(Triggers)) return true;
         foreach (var t in rules.Triggers) if (text.Contains(t, StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
+        return HoldsUriPassword(text);
     }
 
-    /// <summary>A name that holds a secret: PASSWORD, OLD_PASSWORD, MEDIAPASSWORD, @rmtpassword, @passwd, SECRET, PASSPHRASE, PWD …</summary>
+    /// <summary>
+    /// A name that holds a secret: PASSWORD, OLD_PASSWORD, MEDIAPASSWORD, @rmtpassword, @passwd, SECRET, PASSPHRASE, PWD, and the
+    /// usual ones of a user table: userpass, pass_hash, api_key, refreshToken. A bare token or key stays: it is a page's or a
+    /// map's as often.
+    /// </summary>
     public static bool NamesSecret(string name, SecretRules rules)
     {
         var n = name.TrimStart('@').ToUpperInvariant();
         return n.Contains("PASSWORD", StringComparison.Ordinal) || n.Contains("PASSWD", StringComparison.Ordinal)
             || n.Contains("PASSPHRASE", StringComparison.Ordinal) || n.Contains("SECRET", StringComparison.Ordinal)
             || n is "PWD" || n.StartsWith("PWD_", StringComparison.Ordinal) || n.EndsWith("_PWD", StringComparison.Ordinal)
-            || rules.SecretNames.Contains(n);
+            || rules.SecretNames.Contains(n) || IsCompound(n);
+    }
+
+    static readonly string[] Endings =
+        ["APIKEY", "ACCESSKEY", "PRIVATEKEY", "ENCRYPTIONKEY", "SIGNINGKEY", "SSHKEY", "ACCESSTOKEN", "REFRESHTOKEN", "SESSIONTOKEN", "APITOKEN", "AUTHTOKEN", "BEARERTOKEN",
+            "PASSCODE", "PASSHASH", "PASSKEY", "PWHASH", "SALTEDHASH", "JWT", "PWD"];
+
+    /// <summary>Words that end in "pass" and mean no password.</summary>
+    static readonly string[] OtherPasses = ["BYPASS", "COMPASS", "TRESPASS", "SURPASS", "OVERPASS", "UNDERPASS"];
+
+    /// <summary>pass_hash, userPass2, api-key, db_pwd_old: the name's words, or how it ends without what parts them.</summary>
+    static bool IsCompound(string upper)
+    {
+        var words = upper.Split('_', '-', ' ', '.');
+        foreach (var w in words) if (w is "PASS" or "PWD" or "JWT") return true;
+        var name = string.Concat(words).TrimEnd('0', '1', '2', '3', '4', '5', '6', '7', '8', '9');
+        foreach (var e in Endings) if (name.EndsWith(e, StringComparison.Ordinal)) return true;
+        return name.EndsWith("PASS", StringComparison.Ordinal) && !OtherPasses.Any(o => name.EndsWith(o, StringComparison.Ordinal));
     }
 
     public static Redaction Apply(string text, IReadOnlyList<RedactToken> tokens, SecretRules rules)
@@ -166,7 +190,9 @@ public static class SecretRedaction
         for (var i = 0; i < tokens.Count; i++)
         {
             var t = tokens[i];
-            if (t.Named && NamesSecret(t.Name, rules) && ValueAfterName(tokens, i) is var v and >= 0) AddRun(tokens, v, secret);
+            if (t.Named && NamesSecret(t.Name, rules)) ValuesAfterName(tokens, i, secret);
+            if (t.Kind == RedactTokenKind.String && (HoldsUriPassword(t.Text) || HoldsJsonSecret(t.Text, rules))) AddRun(tokens, i, secret);
+            if (t.Is("INTO") || t.Is("INSERT") || t.Is("REPLACE")) Inserted(tokens, i, rules, secret);
             if (t.Kind == RedactTokenKind.Word && i + 1 < tokens.Count && tokens[i + 1].IsP("(")
                 && rules.SecretArguments.TryGetValue(t.Name.ToUpperInvariant(), out var positions))
             {
@@ -197,14 +223,39 @@ public static class SecretRedaction
         foreach (var k in secret)
         {
             var t = tokens[k];
-            if (t.Kind != RedactTokenKind.String) continue;
+            if (t.Kind != RedactTokenKind.String || t.Offset < copied) continue;
             values.AddRange(Inner(t.Text));
             // The whole token goes, a prefix too (N'…', E'…', X'…', $$…$$): what is left must not be a literal.
             sb.Append(text, copied, t.Offset - copied).Append(t.Offset > 0 && OperatorChars.Contains(text[t.Offset - 1]) ? " " + Mask : Mask);
             copied = t.Offset + t.Length;
+            if (RestEnd(text, tokens, k) is var rest && rest > copied)
+            {
+                // Each part between two quotes: the server quotes the token it stopped at, or the text around it.
+                values.Add(text[(t.Offset + 1)..rest].TrimEnd('\''));
+                values.AddRange(text[copied..rest].Split('\''));
+                foreach (var part in text[copied..rest].Split(' ', '\'')) values.Add(part);
+                copied = rest;
+            }
         }
         sb.Append(text, copied, text.Length - copied);
-        return new Redaction(sb.ToString(), values.Where(v => v.Length >= 3).Distinct().OrderByDescending(v => v.Length).ToArray());
+        return new Redaction(sb.ToString(), values.SelectMany(AsQuoted).Where(v => v.Length >= 3).Distinct().OrderByDescending(v => v.Length).ToArray());
+    }
+
+    /// <summary>A secret as it stands, and as a server quotes one with a line break in it: without the break, or with a blank for it.</summary>
+    static IEnumerable<string> AsQuoted(string value) =>
+        value.AsSpan().IndexOfAny('\r', '\n') < 0 ? [value]
+            : [value, value.Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal), value.Replace("\r\n", " ", StringComparison.Ordinal).Replace('\n', ' ').Replace('\r', ' ')];
+
+    /// <summary>
+    /// Where a secret ends whose apostrophe was not doubled (<c>'it's Hunter2'</c>): a word stands right against the literal, and the
+    /// rest runs to the next quote, the line's end or a ';', whichever comes first. The literal's own end when nothing does.
+    /// </summary>
+    static int RestEnd(string text, IReadOnlyList<RedactToken> tokens, int k)
+    {
+        var end = tokens[k].Offset + tokens[k].Length;
+        if (text[end - 1] != '\'' || k + 1 >= tokens.Count || tokens[k + 1].Offset != end || tokens[k + 1].Kind is not (RedactTokenKind.Word or RedactTokenKind.Number or RedactTokenKind.Other)) return end;
+        var stop = text.AsSpan(end).IndexOfAny("'\r\n;");
+        return stop < 0 ? text.Length : text[end + stop] == '\'' ? end + stop + 1 : end + stop;
     }
 
     /// <summary>
@@ -214,6 +265,99 @@ public static class SecretRedaction
     public static bool HoldsCredential(string literal) =>
         literal.Contains("PASSWORD", StringComparison.OrdinalIgnoreCase) || literal.Contains("PWD", StringComparison.OrdinalIgnoreCase)
         || (literal.Contains("://", StringComparison.Ordinal) && literal.Contains('@'));
+
+    /// <summary>An address with a user's password in it, <c>scheme://user:password@host</c>, anywhere in a text.</summary>
+    static bool HoldsUriPassword(string text)
+    {
+        for (var at = 0; (at = text.IndexOf("://", at, StringComparison.Ordinal)) >= 0;)
+        {
+            at += 3;
+            var rest = text.AsSpan(at);
+            var end = rest.IndexOfAny("/?#'\" \t\r\n");
+            var authority = end < 0 ? rest : rest[..end];
+            var user = authority.LastIndexOf('@');
+            if (user > 0 && authority[..user].Contains(':')) return true;
+        }
+        return false;
+    }
+
+    /// <summary>A literal that is a JSON document with a secret's name in it: <c>'{"password": "x"}'</c>. A function's body that only writes one is none.</summary>
+    static bool HoldsJsonSecret(string literal, SecretRules rules)
+    {
+        var start = literal.AsSpan().IndexOfAnyExcept("'$ \t\r\n");
+        if (start < 0 || literal[start] is not ('{' or '[')) return false;
+        for (var open = literal.IndexOf('"', start); open >= 0;)
+        {
+            var close = literal.IndexOf('"', open + 1);
+            while (close > 0 && IsEscaped(literal, close)) close = literal.IndexOf('"', close + 1);
+            if (close < 0) return false;
+            var next = close + 1;
+            while (next < literal.Length && char.IsWhiteSpace(literal[next])) next++;
+            if (next < literal.Length && literal[next] == ':' && close - open <= 128 && NamesSecret(literal[(open + 1)..close], rules)) return true;
+            open = literal.IndexOf('"', close + 1);
+        }
+        return false;
+    }
+
+    static bool IsEscaped(string s, int at)
+    {
+        var slashes = 0;
+        while (at - slashes > 0 && s[at - slashes - 1] == '\\') slashes++;
+        return slashes % 2 == 1;
+    }
+
+    /// <summary>
+    /// The values of an INSERT whose column names a secret: <c>INTO t (id, password) VALUES (1, 'x'), (2, 'y')</c>, or
+    /// <c>SELECT 1, 'x' FROM …</c>. Read once per list, from the word before the table; every literal of the value goes.
+    /// </summary>
+    static void Inserted(IReadOnlyList<RedactToken> tokens, int i, SecretRules rules, SortedSet<int> secret)
+    {
+        // The table's name, its alias and hints. INSERT INTO is read from its INTO.
+        var open = i + 1;
+        while (open < tokens.Count && open <= i + 16 && !tokens[open].IsP("("))
+        {
+            if (tokens[open].IsP(";") || tokens[open].Is("INTO") || tokens[open].Is("VALUES") || tokens[open].Is("SELECT")) return;
+            open++;
+        }
+        if (open >= tokens.Count || !tokens[open].IsP("(")) return;
+        HashSet<int>? columns = null;
+        var k = open + 1;
+        for (var column = 0; k < tokens.Count && !tokens[k].IsP(")"); k++)
+        {
+            if (tokens[k].IsP(",")) column++;
+            else if (!(tokens[k].Named || tokens[k].IsP(".")) || tokens[k - 1].Named) return; // no list of names: a call, a routine's parameters
+            else if (tokens[k].Named && NamesSecret(tokens[k].Name, rules)) (columns ??= []).Add(column);
+        }
+        if (columns == null) return;
+        // OVERRIDING SYSTEM VALUE, OUTPUT inserted.id, FORMAT stand before the values.
+        var last = k + 32;
+        for (k++; k < tokens.Count && !tokens[k].Is("SELECT"); k++)
+        {
+            if (k > last || tokens[k].IsP(";")) return;
+            if ((tokens[k].Is("VALUES") || tokens[k].Is("VALUE")) && k + 1 < tokens.Count && tokens[k + 1].IsP("(")) break;
+        }
+        if (k >= tokens.Count) return;
+        if (tokens[k].Is("SELECT")) { Items(tokens, k + 1, columns, secret); return; }
+        do k = Items(tokens, k + 2, columns, secret) + 1; // behind the ')'
+        while (k + 1 < tokens.Count && tokens[k].IsP(",") && tokens[k + 1].IsP("("));
+    }
+
+    /// <summary>Adds the literals of the items at the places <paramref name="wanted"/>; returns where the list ends: its ')', a ';', a FROM or the end.</summary>
+    static int Items(IReadOnlyList<RedactToken> tokens, int k, HashSet<int> wanted, SortedSet<int> secret)
+    {
+        var (item, depth) = (0, 0);
+        for (; k < tokens.Count && !tokens[k].IsP(";"); k++)
+        {
+            var t = tokens[k];
+            if (t.IsP("(") || t.IsP("[") || t.IsP("{")) depth++;
+            else if (t.IsP(")") || t.IsP("]") || t.IsP("}")) { if (depth-- == 0) return k; }
+            else if (depth == 0 && t.IsP(",")) item++;
+            else if (depth == 0 && t.Is("FROM")) return k;
+            else if (depth == 0 && t.Is("SELECT")) item = 0; // behind a UNION
+            else if (t.Kind == RedactTokenKind.String && wanted.Contains(item)) secret.Add(k);
+        }
+        return k;
+    }
 
     /// <summary>
     /// PT6-11: a literal and the ones right after it, which the engine joins into one value (MySQL <c>'a' 'b'</c>,
@@ -240,6 +384,28 @@ public static class SecretRedaction
             && tokens[j + 1].Kind == RedactTokenKind.String)
             j++;
         return j < tokens.Count && tokens[j].Kind == RedactTokenKind.String ? j : -1;
+    }
+
+    /// <summary>Adds the string or strings a secret's name is given or compared with: <c>name = 'x'</c>, <c>name != 'x'</c>, <c>name NOT IN ('x', 'y')</c>.</summary>
+    static void ValuesAfterName(IReadOnlyList<RedactToken> tokens, int i, SortedSet<int> secret)
+    {
+        if (ValueAfterName(tokens, i) is var v and >= 0) { AddRun(tokens, v, secret); return; }
+        // Up to three operators: a lexer may give != as two, and an engine that refuses <> or == still has its text kept.
+        var j = i + 1;
+        while (j < tokens.Count && j <= i + 3 && tokens[j] is { Kind: RedactTokenKind.Punct, Text: "=" or "!" or "!=" or "<" or ">" or "<>" or "<=" or ">=" or "==" or "<=>" }) j++;
+        if (j == i + 1)
+        {
+            if (j < tokens.Count && tokens[j].Is("NOT")) j++;
+            if (j < tokens.Count && (tokens[j].Is("LIKE") || tokens[j].Is("ILIKE"))) j++;
+            else if (j + 1 < tokens.Count && tokens[j].Is("IN") && tokens[j + 1].IsP("("))
+            {
+                for (j += 2; j < tokens.Count && !tokens[j].IsP(")") && !tokens[j].IsP(";"); j++)
+                    if (tokens[j].Kind == RedactTokenKind.String) secret.Add(j);
+                return;
+            }
+            else return;
+        }
+        if (LiteralAt(tokens, j) is var compared and >= 0) AddRun(tokens, compared, secret);
     }
 
     /// <summary>

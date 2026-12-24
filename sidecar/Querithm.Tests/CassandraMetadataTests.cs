@@ -7,6 +7,7 @@ using Querithm.Core.Store;
 using Querithm.Intelligence.Cassandra;
 using Querithm.Providers.Cassandra;
 using Querithm.Tests.Fakes;
+using Querithm.Intelligence.PgSql;
 using Querithm.Tests.Integration;
 using static Querithm.Tests.CassandraConnectionTests;
 using static Querithm.Tests.Fakes.FakeCassandraServer;
@@ -392,6 +393,49 @@ public sealed class CassandraMetadataTests
         ("function", "add_to(bigint, int)", "CREATE FUNCTION shop.add_to(total bigint, value int) … AS $$ CREATE; $$;"), ("function", "add_to(double, double)", "CREATE FUNCTION shop.add_to(total double, value double) …;"),
         ("aggregate", "total_of(int)", "CREATE AGGREGATE shop.total_of(int) …;"),
     ];
+
+    /// <summary>
+    /// S10: DESCRIBE writes a body between $$ and $$ as it is. A body with $$ in it, which someone else made, ended there, and what
+    /// followed ran as a statement of the user who opened "Modify" and ran it.
+    /// </summary>
+    [Theory]
+    [InlineData("return 'a' + i; //$$; INSERT INTO shop.t (id) VALUES (1); --")]
+    [InlineData("return i; //$")]
+    [InlineData("$$")]
+    public async Task A_body_that_holds_the_quotes_of_a_body_stays_one_statement(string body)
+    {
+        var catalog = Catalog.Full();
+        const string head = "CREATE FUNCTION shop.add_to(\"a$$b\" bigint, value int)\n    CALLED ON NULL INPUT\n    RETURNS bigint\n    LANGUAGE java\n    AS ";
+        catalog.Described = [.. FullDescription.Select(d => d.Name == "add_to(bigint, int)" ? d with { Text = $"{head}$${body}$$;" } : d)];
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        var stamps = await Provider.Metadata.GetStampsAsync(c, Bound());
+        var f = stamps.Where(s => s.Name == "add_to" && s.ReturnType != "double").Select(s => new ObjectRef { Schema = "shop", Name = s.Name, Kind = s.Kind, ObjectId = s.Id }).Single();
+        var expected = $"{head}'{body.Replace("'", "''")}';";
+
+        Assert.Equal(expected, await Provider.Scripter.ScriptAsync(c, f, ScriptKind.Create, Bound()));
+        Assert.Equal(expected.Replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION"), await Provider.Scripter.ScriptAsync(c, f, ScriptKind.Alter, Bound()));
+        Assert.Equal(expected, (await Provider.Metadata.GetDefinitionsAsync(c, [f.ObjectId!.Value], Bound())).Single().Definition);
+        Assert.Single(Provider.Language.Classify(expected).Batches);
+        Assert.Equal(body, CqlTokenizer.Tokenize(expected).Where(t => t.Kind == PgTokenKind.String).Select(CqlTokenizer.StringValue).Single());
+    }
+
+    /// <summary>Whatever else a server's text holds: one that reads as two statements is not opened as a script of one object.</summary>
+    [Fact]
+    public async Task A_text_of_the_server_that_reads_as_two_statements_is_refused()
+    {
+        var catalog = Catalog.Full();
+        catalog.Described = [("type", "addr", "CREATE TYPE shop.addr (a int); DROP TABLE shop.orders;"), ("materialized_view", "a_view", "CREATE MATERIALIZED VIEW shop.a_view AS \u2026; GRANT x TO y;")];
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        var stamps = await Provider.Metadata.GetStampsAsync(c, Bound());
+        foreach (var name in new[] { "addr", "a_view" })
+        {
+            var o = stamps.Where(s => s.Name == name).Select(s => new ObjectRef { Schema = "shop", Name = s.Name, Kind = s.Kind, ObjectId = s.Id }).Single();
+            Assert.Equal(CassandraMetadata.NotOneStatement, (await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Scripter.ScriptAsync(c, o, ScriptKind.Create, Bound()))).Message);
+            Assert.Empty(await Provider.Metadata.GetDefinitionsAsync(c, [o.ObjectId!.Value], Bound()));
+        }
+    }
 
     [Fact]
     public async Task Every_kind_is_scripted_as_the_server_can_read_it_and_the_rest_says_why_not()

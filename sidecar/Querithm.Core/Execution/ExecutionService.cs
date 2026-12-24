@@ -976,7 +976,7 @@ public sealed class ExecutionService : IAsyncDisposable
             if (!exec.Options.NoHistory)
                 try
                 {
-                    AddHistory(session, exec.Sql, sw.Elapsed.TotalMilliseconds, affected, EnumText.Of(exec.State), firstError?.Message);
+                    AddHistory(session, exec.Sql, sw.Elapsed.TotalMilliseconds, affected, EnumText.Of(exec.State), firstError?.Message, exec.Options.Parameters);
                 }
                 catch (Exception ex) { _log.LogWarning("History write failed: {Message}", ex.Message); }
             // After the run let go of its connection and the tab's lock: a session-owned session reads its catalog on that
@@ -1856,12 +1856,16 @@ public sealed class ExecutionService : IAsyncDisposable
 
     /// <summary>
     /// L4: history keeps the statement with its secret literals masked on the engine's tokens (a password typed in ALTER
-    /// LOGIN, IDENTIFIED BY, CREATE SECRET …), and the error without those literals (a syntax error may quote them).
+    /// LOGIN, IDENTIFIED BY, CREATE SECRET …), and the error without those literals (a syntax error may quote them). An error
+    /// also goes without the bound values, which the history does not keep either, and without the secrets Querithm itself
+    /// holds: a server can send back the password it was given (Phase D8 S10).
     /// </summary>
-    void AddHistory(Session session, string sql, double elapsedMs, long? rows, string status, string? error)
+    void AddHistory(Session session, string sql, double elapsedMs, long? rows, string status, string? error, IReadOnlyList<QueryParameter>? parameters = null)
     {
         var redacted = session.Provider.Language.RedactSecrets(sql);
-        _history.Add(session.Profile.Id, session.Database, redacted.Text, elapsedMs, rows, status, redacted.Mask(error));
+        if (error != null && parameters != null)
+            error = new Contract.Providers.Redaction("", [.. parameters.Where(p => !p.IsNull && p.Value is { Length: >= Logging.LogScrubber.MinRegisteredLength }).Select(p => p.Value!).Distinct().OrderByDescending(v => v.Length)]).Mask(error);
+        _history.Add(session.Profile.Id, session.Database, redacted.Text, elapsedMs, rows, status, error == null ? null : Logging.LogScrubber.MaskRegistered(redacted.Mask(error)!));
     }
 
     /// <summary>

@@ -119,10 +119,7 @@ public static partial class LogScrubber
         Patterns(text, values);
         // URL-encoded pairs (PT6-6: password%3Dx): find the values in a decoded copy, then mask them as they stand here.
         if (text.Contains('%')) Patterns(Unescape(text), values);
-        var s = text;
-        foreach (var secret in KnownSecrets.Keys.OrderByDescending(x => x.Length))
-            if (s.Contains(secret, StringComparison.Ordinal)) s = s.Replace(secret, "***", StringComparison.Ordinal);
-        s = MaskValues(s, values);
+        var s = MaskValues(MaskRegistered(text), values);
         s = KeyInWord().Replace(Patterns(s, null), m => MaskPair(m, null));
         foreach (var path in KnownPaths.Keys)
         {
@@ -130,6 +127,14 @@ public static partial class LogScrubber
             var dir = System.IO.Path.GetDirectoryName(path);
             if (dir is { Length: > 1 } && s.Contains(dir, StringComparison.Ordinal)) s = s.Replace(dir, "<folder>", StringComparison.Ordinal);
         }
+        return s;
+    }
+
+    /// <summary>The secrets the sidecar was given (<see cref="RegisterSecret"/>) wherever they stand, longest first; the rest stays as it is.</summary>
+    public static string MaskRegistered(string s)
+    {
+        foreach (var secret in KnownSecrets.Keys.OrderByDescending(x => x.Length))
+            if (s.Contains(secret, StringComparison.Ordinal)) s = s.Replace(secret, "***", StringComparison.Ordinal);
         return s;
     }
 

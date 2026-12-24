@@ -68,7 +68,7 @@ static class TSqlRedaction
                 TSqlTokenType.QuotedIdentifier => RedactTokenKind.QuotedName,
                 TSqlTokenType.Variable => RedactTokenKind.Variable,
                 TSqlTokenType.Integer or TSqlTokenType.Numeric or TSqlTokenType.Real or TSqlTokenType.Money => RedactTokenKind.Number,
-                TSqlTokenType.EqualsSign or TSqlTokenType.Comma or TSqlTokenType.LeftParenthesis or TSqlTokenType.RightParenthesis or TSqlTokenType.Semicolon or TSqlTokenType.Dot => RedactTokenKind.Punct,
+                TSqlTokenType.EqualsSign or TSqlTokenType.Bang or TSqlTokenType.LessThan or TSqlTokenType.GreaterThan or TSqlTokenType.Comma or TSqlTokenType.LeftParenthesis or TSqlTokenType.RightParenthesis or TSqlTokenType.Semicolon or TSqlTokenType.Dot => RedactTokenKind.Punct,
                 // Identifiers and keywords alike: PASSWORD and SECRET are not reserved, BY and WITH are.
                 _ when t.Text is { Length: > 0 } w && (char.IsLetter(w[0]) || w[0] == '_') => RedactTokenKind.Word,
                 _ => RedactTokenKind.Other,

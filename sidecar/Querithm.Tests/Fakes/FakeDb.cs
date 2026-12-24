@@ -435,7 +435,12 @@ public sealed class FakeDbProvider : IDbProvider
     public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
     public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
     public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);
-    public void AddParameter(DbCommand command, QueryParameter parameter) => throw new NotSupportedException();
+    public void AddParameter(DbCommand command, QueryParameter parameter)
+    {
+        var p = command.CreateParameter();
+        (p.ParameterName, p.Value) = (parameter.Name, parameter.IsNull ? DBNull.Value : parameter.Value);
+        command.Parameters.Add(p);
+    }
     /// <summary>Phase D0f tests: which columns the fake engine does not trust (Dynamic).</summary>
     public Func<DbColumn, ColumnHint> Hint { get; set; } = _ => ColumnHint.Default;
     public ColumnHint GetColumnHint(DbColumn column) => Hint(column);

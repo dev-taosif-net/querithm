@@ -14,7 +14,10 @@ namespace Querithm.Intelligence.Cassandra;
 /// </summary>
 internal static class CqlRedaction
 {
-    static readonly SecretRules Rules = new() { Extra = ExtraSecret, Triggers = ["TOKEN", "CREDENTIAL", "KEY", "LOGIN", "PASS"] };
+    static readonly SecretRules Rules = new()
+    {
+        SecretNames = new HashSet<string> { "CREDENTIAL", "CREDENTIALS" }, IdentifiedBy = true, Extra = ExtraSecret, Triggers = ["TOKEN", "CREDENTIAL", "KEY", "LOGIN", "PASS"],
+    };
 
     /// <summary>What <see cref="RedactToken.Name"/> of a string holds when <see cref="Tokens"/> knows it for a secret: what <see cref="Secret"/> added, and a string of an IN list.</summary>
     const string Known = "secret";
@@ -46,7 +49,11 @@ internal static class CqlRedaction
             if ((isString || t.IsTrivia) && HoldsSecret(t.Text)) return true;
             if (t.IsTrivia) continue;
             value |= isString || t.Kind is PgTokenKind.Param or PgTokenKind.Number || t.Text == ":";
-            named |= HoldsSecretName(Token(t)) && !(t.Is("TOKEN") && IsCall(tokens, i, before));
+            if (HoldsSecretName(Token(t)) && !(t.Is("TOKEN") && IsCall(tokens, i, before)))
+            {
+                named = true;
+                value |= NextText(tokens, i) == "="; // SET password = x: the server refuses it, and the trace has its text
+            }
             before = t;
         }
         return (named && value) || Apply(text).Text != text;
@@ -62,14 +69,21 @@ internal static class CqlRedaction
         return words.Contains("PASS") || name.TrimEnd("0123456789".ToCharArray()).EndsWith("PASS", StringComparison.Ordinal) || InName.Any(n => name.Contains(n, StringComparison.Ordinal));
     }
 
-    static readonly string[] InName = ["TOKEN", "CREDENTIAL", "APIKEY", "ACCESSKEY", "PRIVATEKEY", "PWD", "PASSCODE", "PASSHASH", "PASSKEY"];
+    static readonly string[] InName =
+        ["TOKEN", "CREDENTIAL", "APIKEY", "ACCESSKEY", "PRIVATEKEY", "ENCRYPTIONKEY", "SIGNINGKEY", "SSHKEY", "CLIENTKEY", "PWD", "PASSCODE", "PASSHASH", "PASSKEY", "PWHASH", "SALTEDHASH", "JWT"];
 
     /// <summary>token(id): the function, and not a table: INSERT INTO [ks.]token (id, …).</summary>
     static bool IsCall(List<PgToken> tokens, int i, PgToken? before)
     {
         if (before is { } b && (b.Is("INTO") || b.Text == ".")) return false;
+        return NextText(tokens, i) == "(";
+    }
+
+    /// <summary>The text of the next token that is no blank and no comment.</summary>
+    static string NextText(List<PgToken> tokens, int i)
+    {
         do i++; while (i < tokens.Count && tokens[i].IsTrivia);
-        return i < tokens.Count && tokens[i].Text == "(";
+        return i < tokens.Count ? tokens[i].Text : "";
     }
 
     /// <summary>
@@ -95,7 +109,9 @@ internal static class CqlRedaction
         return false;
     }
 
-    static readonly string[] InText = ["PASS", "SECRET", "TOKEN", "CREDENTIAL", "API_KEY", "API-KEY", "APIKEY", "ACCESS_KEY", "ACCESS-KEY", "ACCESSKEY", "PRIVATE_KEY", "PRIVATE-KEY", "PRIVATEKEY"];
+    static readonly string[] InText =
+        ["PASS", "SECRET", "TOKEN", "CREDENTIAL", "API_KEY", "API-KEY", "APIKEY", "ACCESS_KEY", "ACCESS-KEY", "ACCESSKEY", "PRIVATE_KEY", "PRIVATE-KEY", "PRIVATEKEY",
+            "ENCRYPTION_KEY", "ENCRYPTIONKEY", "SIGNING_KEY", "SIGNINGKEY", "SSH_KEY", "SSHKEY", "PWHASH", "PW_HASH", "SALTED_HASH", "SALTEDHASH", "JWT"];
 
     /// <summary>The words that can stand between a table, column or role called login and a string.</summary>
     static readonly HashSet<string> AfterName = new(["LIKE", "CONTAINS", "BETWEEN", "AS", "USING", "TO", "FROM", "OF"], StringComparer.OrdinalIgnoreCase);
@@ -280,23 +296,33 @@ internal static class CqlRedaction
     }
 
     /// <summary>
-    /// The value of a role's PASSWORD option comes next: WITH, AND or HASHED stands before the word (a role can be called
-    /// password, and GENERATED PASSWORD has no value), the '=' after it may be missing.
+    /// The value of a role's PASSWORD option comes next, or of PostgreSQL's IDENTIFIED BY, which the server refuses. A role can be
+    /// called password, and GENERATED PASSWORD has no value; the '=' after the word may be missing, and WITH or AND before it.
     /// </summary>
     static bool IsRolePassword(List<RedactToken> before)
     {
         var at = before.Count - (before.Count > 0 && before[^1].IsP("=") ? 2 : 1);
-        return at > 0 && before[at].Is("PASSWORD") && (before[at - 1].Is("WITH") || before[at - 1].Is("AND") || before[at - 1].Is("HASHED"));
+        if (at < 1) return false;
+        var word = before[at - 1];
+        return before[at].Is("PASSWORD") ? !(word.Is("ROLE") || word.Is("USER") || word.Is("EXISTS") || word.Is("GENERATED")) : before[at].Is("BY") && word.Is("IDENTIFIED");
     }
 
-    /// <summary>The end of a password typed without single quotes: up to the next blank or ';'. -1 for a string, a marker and the '=' before the value.</summary>
+    /// <summary>
+    /// The end of a password typed without single quotes: up to the next option (AND, SUPERUSER), the line's end or a ';', since it
+    /// may hold blanks. -1 for a string, a marker, a word that begins what follows, and the '=' before the value.
+    /// </summary>
     static int RolePasswordEnd(List<PgToken> tokens, int i)
     {
-        if (tokens[i].Kind is PgTokenKind.String or PgTokenKind.DollarString or PgTokenKind.Param || tokens[i].Text is "=" or ":" or ";") return -1;
+        if (tokens[i].Kind is PgTokenKind.String or PgTokenKind.DollarString or PgTokenKind.Param || tokens[i].Text is "=" or ":" or ";" || EndsRolePassword(tokens[i])) return -1;
+        // Masked already: what follows may stay. "<redacted>" and '=' before it can be one token, "=<".
+        if (tokens[i].Text.EndsWith('<') ? i + 1 < tokens.Count && tokens[i + 1].Is("redacted") : tokens[i].Is("redacted") && i > 0 && tokens[i - 1].Text.EndsWith('<')) return -1;
         var end = i + 1;
-        while (end < tokens.Count && tokens[end].Kind != PgTokenKind.Whitespace && tokens[end].Text != ";") end++;
+        for (var k = end; k < tokens.Count && tokens[k].Text != ";" && !EndsLine(tokens[k]) && !(tokens[k - 1].Kind == PgTokenKind.Whitespace && EndsRolePassword(tokens[k])); k++)
+            if (tokens[k].Kind != PgTokenKind.Whitespace) end = k + 1;
         return end;
     }
+
+    static bool EndsRolePassword(PgToken t) => t.Is("AND") || t.Is("WITH") || t.Is("SUPERUSER") || t.Is("NOSUPERUSER");
 
     // ---- LOGIN user password, a line of its own to cqlsh ----
 
