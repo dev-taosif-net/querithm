@@ -307,7 +307,7 @@ internal sealed class CassandraCatalog
         for (var i = 0; i < code.Count; i++)
         {
             if (i + 1 < code.Count && code[i + 1].Text == "<") continue;
-            if (code[i].Kind == PgTokenKind.QuotedIdent || (code[i].Kind == PgTokenKind.Word && CqlKeywords.TypeName(code[i].Text) == code[i].Text)) yield return CqlTokenizer.NameOf(code[i]);
+            if (code[i].Kind == PgTokenKind.QuotedIdent || (code[i].Kind == PgTokenKind.Word && !CqlKeywords.IsType(code[i].Text))) yield return CqlTokenizer.NameOf(code[i]);
         }
     }
 }

@@ -201,7 +201,12 @@ internal sealed class CassandraMetadata : IMetadataProvider
     /// <summary>The object's kind in a statement: <c>DROP MATERIALIZED VIEW</c>.</summary>
     internal static string Noun(CassandraKind kind) => kind == CassandraKind.View ? "MATERIALIZED VIEW" : kind.ToString().ToUpperInvariant();
 
-    internal static string NameOf(ObjectRef obj) => CqlKeywords.Name(obj.Schema) + "." + (obj.Kind == ObjectKind.Type ? CqlKeywords.TypeName(obj.Name) : CqlKeywords.Name(obj.Name));
+    internal static string NameOf(ObjectRef obj) => CqlKeywords.Name(obj.Schema) + "." + obj.Kind switch
+    {
+        ObjectKind.Type => CqlKeywords.TypeName(obj.Name),
+        ObjectKind.Func => CqlKeywords.RoutineName(obj.Name),
+        _ => CqlKeywords.Name(obj.Name),
+    };
 
     /// <summary>A function or an aggregate can be replaced as it stands. For the others CQL has no such statement, which the script says first.</summary>
     public string ToEditableScript(string definition, Capabilities caps) => Editable(definition);

@@ -505,6 +505,31 @@ public sealed class CassandraMetadataTests
     [InlineData("tuple<int>, int", "tuple<int, int>")]
     public void Two_types_stay_two(string one, string other) => Assert.NotEqual(CassandraCatalog.Plain(one), CassandraCatalog.Plain(other));
 
+    /// <summary>The server writes a type's name bare unless the word is reserved, so it can be one that generated CQL has to quote.</summary>
+    [Fact]
+    public async Task A_type_or_function_with_a_word_for_a_name_is_quoted_and_still_found_where_it_is_used()
+    {
+        var catalog = new Catalog
+        {
+            Types = [("shop", "complex", ["re"], ["double"]), ("shop", "json", ["raw"], ["text"])],
+            Functions = [("shop", "json", ["complex"], ["c"], "text", "return null;")],
+            Described = [("type", "complex", "CREATE TYPE shop.complex (re double);"), ("function", "json(complex)", "CREATE FUNCTION shop.json(c complex) …;")],
+        };
+        catalog.Columns.Add(("shop", "orders", "z", "regular", -1, "none", "frozen<complex>"));
+        catalog.Columns.Add(("shop", "orders", "raw", "regular", -1, "none", "frozen<json>"));
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        ObjectRef type = new() { Schema = "shop", Name = "complex", Kind = ObjectKind.Type }, function = new() { Schema = "shop", Name = "json", Kind = ObjectKind.Func };
+        Assert.Equal("DROP TYPE shop.\"complex\";", await Provider.Scripter.ScriptAsync(c, type, ScriptKind.Drop, Bound()));
+        Assert.Equal("CREATE TYPE shop.complex (re double);", await Provider.Scripter.ScriptAsync(c, type, ScriptKind.Create, Bound()));
+        Assert.Equal("DESCRIBE TYPE shop.\"complex\"", server.Requests.Last().Text.Trim());
+        Assert.Equal("DROP FUNCTION shop.\"json\"(complex);", await Provider.Scripter.ScriptAsync(c, function, ScriptKind.Drop, Bound()));
+        Assert.Equal("CREATE FUNCTION shop.json(c complex) …;", await Provider.Scripter.ScriptAsync(c, function, ScriptKind.Create, Bound()));
+        Assert.Equal("DESCRIBE FUNCTION shop.\"json\"", server.Requests.Last().Text.Trim());
+        var used = await Provider.Metadata.GetDependenciesAsync(c, new ObjectRef { Schema = "shop", Name = "orders", Kind = ObjectKind.Table }, Bound());
+        Assert.Equal(["complex", "json"], used.Select(d => d.Object.Name).Order(StringComparer.Ordinal));
+    }
+
     /// <summary>Tables and views are read one after the other: a table dropped and a view of its name made in between must not end the refresh.</summary>
     [Fact]
     public async Task A_view_made_with_the_name_of_a_table_read_before_does_not_end_the_refresh()
@@ -622,5 +647,42 @@ public sealed class CassandraMetadataTests
         Assert.False(metadata.IsAggregate(c, null, "add_to"));
         Assert.Equal(asked, server.Requests.Count);
         Assert.Equal((null, "orders"), CqlRequest.Read("SELECT total_of(seq) FROM orders", (keyspace, name) => metadata.IsAggregate(c, keyspace, name)).Aggregate);
+    }
+
+    /// <summary>
+    /// The server reads all of an aggregate's input in steps of the page size, so a user's own needs the size its table asks for, as
+    /// count(*) does. The provider hands the run what the last read of the catalog found.
+    /// </summary>
+    [Fact]
+    public async Task A_users_own_aggregate_gets_an_aggregates_page_size_through_the_provider()
+    {
+        static byte[] Bigint(long v) => [.. I32((int)(v >> 32)), .. I32((int)v)];
+        await using var server = Catalog.Full().Serve();
+        var catalog = server.Respond;
+        server.Respond = async (q, peer) =>
+        {
+            if (q.Text.Contains("size_estimates", StringComparison.Ordinal)) await peer.RowsAsync([("mean_partition_size", "0002"), ("partitions_count", "0002")], [[Bigint(8_192), Bigint(1_000)]]);
+            else if (q.Text.StartsWith("SELECT", StringComparison.Ordinal) && q.Text.TrimEnd().EndsWith("orders", StringComparison.Ordinal)) await peer.RowsAsync([("n", "0009")], [[I32(5)]]);
+            else return await catalog!(q, peer);
+            return true;
+        };
+        var provider = new CassandraProvider();
+        await using var c = await OpenAsync(server, "shop");
+        async Task<(int Page, int Estimates)> Run(string cql)
+        {
+            var before = server.Requests.Count;
+            await using var command = c.CreateCommand();
+            command.CommandText = cql;
+            provider.PrepareCommand(command, new ExecuteOptions(), 0);
+            await using (var reader = await command.ExecuteReaderAsync(Bound())) while (await reader.ReadAsync(Bound())) { }
+            var sent = server.Requests.Skip(before).ToArray();
+            return (sent.Single(q => q.Text.TrimEnd() == cql).PageSize, sent.Count(q => q.Text.Contains("size_estimates", StringComparison.Ordinal)));
+        }
+        const string total = "SELECT total_of(seq) FROM orders", plain = "SELECT add_to(seq, seq) FROM orders";
+        Assert.Equal(0, (await Run(total)).Estimates); // its keyspace was not read yet: it runs as a function does
+        await provider.Metadata.GetStampsAsync(c, Bound());
+        Assert.Equal((4_096, 1), await Run(total));
+        Assert.Equal((4_096, 1), await Run("SELECT total_of(seq) FROM shop.orders"));
+        Assert.Equal(0, (await Run(plain)).Estimates);
     }
 }
