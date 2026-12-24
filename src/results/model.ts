@@ -829,14 +829,28 @@ export class ExecutionData {
   }
 
   get(resultIndex: number): ArrowResultSet {
-    let rs = this.resultSets.find((r) => r.index === resultIndex);
-    if (!rs) {
+    const at = this.place(resultIndex);
+    let rs: ArrowResultSet | undefined = this.resultSets[at];
+    if (rs?.index !== resultIndex) {
       rs = new ArrowResultSet(resultIndex);
-      this.resultSets.push(rs);
-      this.resultSets.sort((a, b) => a.index - b.index);
+      this.resultSets.splice(at, 0, rs);
       this.notify();
     }
     return rs;
+  }
+
+  /** Where the set with this index is, or belongs: `resultSets` stays in the order of the indexes. */
+  private place(resultIndex: number): number {
+    let lo = 0;
+    let hi = this.resultSets.length;
+    // A frame nearly always belongs to the newest set, or begins the next one.
+    if (hi && this.resultSets[hi - 1].index <= resultIndex) lo = this.resultSets[hi - 1].index === resultIndex ? hi - 1 : hi;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (this.resultSets[mid].index < resultIndex) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
   }
 
   /**
@@ -844,7 +858,8 @@ export class ExecutionData {
    * aborted sets, so positions shift and would show one set's rows under another set's chip and edit rule.
    */
   byIndex(resultIndex: number): ArrowResultSet | undefined {
-    return this.resultSets.find((r) => r.index === resultIndex);
+    const rs = this.resultSets[this.place(resultIndex)];
+    return rs?.index === resultIndex ? rs : undefined;
   }
 
   finishStream() {

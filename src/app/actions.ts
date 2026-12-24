@@ -1,7 +1,7 @@
 // User actions that span stores, the sidecar and the editor. UI components call these; they never call rpc for
 // executions directly, so guards (§6), transaction prompts (§6 rule 5) and lazy sessions (§6 rule 1) live in one place.
 import { stopMonitorsFor } from "../monitor/monitorActions";
-import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
+import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ResultEditInfo, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
 import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect, knownEngine } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
@@ -36,17 +36,12 @@ import { engineGone } from "../store/engine";
 import { resolvePendingEdits } from "../results/gridEdit";
 import { keptPins } from "../results/resultLayout";
 import { budgetText, RESULT_BUDGET_BYTES, runsToRelease, type HeldRun } from "../results/budget";
+import { CHROME_UPDATE_MS } from "../results/useThrottledVersion";
 import { notebookHooks } from "../notebook/hooks";
 import { applyBusyKey, busyKey, busySource, changeDatabaseBusyKey, compareBusyKey, dropBusyFrom, isBusy, trackBusy, txBusyKey, TX_BUSY, whenDone } from "./busy";
 import { abortable, cancellableRpc, isCancelled } from "../ipc/cancellable";
 
 const KEEP_EXECUTIONS = 3;
-
-function withoutKey<V>(rec: Record<number, V>, key: number): Record<number, V> {
-  const out = { ...rec };
-  delete out[key];
-  return out;
-}
 
 function tab(id: string): TabState | undefined {
   return useTabs.getState().tabs[id];
@@ -355,6 +350,7 @@ export function disposeExecution(executionId: string) {
   // A view the webview wrote itself (a refusal, a lost database, a plan) has nothing in the sidecar to release.
   if (!isLocalView(executionId)) void rpc("query.close", { executionId }).catch(() => {});
   executionData.delete(executionId);
+  dropResultSets(executionId);
   useExecutions.getState().drop(executionId);
 }
 
@@ -1132,7 +1128,7 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
   register?.();
   const t0 = performance.now();
   let first = true;
-  let budgetChecked = 0;
+  let unchecked = 0; // bytes that arrived since the budget was last looked at
   const stream = streamExecution(executionId, {
     onSchema: (ri, schema) => data.get(ri).setSchema(schema),
     onBatch: (ri, batch) => {
@@ -1140,10 +1136,13 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
         first = false;
         if (benchMarks.on) benchMarks.firstBatch.push(performance.now() - t0);
       }
-      data.get(ri).append(batch);
+      const rs = data.get(ri);
+      const before = rs.bytes;
+      rs.append(batch);
       data.notify();
-      if (data.bytes - budgetChecked >= BUDGET_CHECK_BYTES) {
-        budgetChecked = data.bytes;
+      unchecked += rs.bytes - before;
+      if (unchecked >= BUDGET_CHECK_BYTES) {
+        unchecked = 0;
         enforceResultBudget();
       }
     },
@@ -1164,6 +1163,7 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
     if (executionData.get(executionId) !== data) return; // disposed meanwhile
     data.finishStream();
     const message = e instanceof ResultsDroppedError ? e.message : `The results could not be read: ${(e as Error)?.message ?? e}`;
+    flushResultSets(executionId);
     useExecutions.getState().patch(executionId, (v) => ({
       resultSetCount: data.resultSets.length,
       messages: [...v.messages, { executionId, severity: "error" as const, message, batchIndex: 0, ts: Date.now() }],
@@ -1289,21 +1289,28 @@ export const MESSAGE_LIMIT = 21_200;
 
 // Message arrays this module made: a batch is pushed onto them in place, so appending costs O(batch), not a copy of the
 // whole log per message (O(n²) over a PRINT flood). An array made elsewhere (a view's first lines, a spread) is copied
-// once and owned from then on; the view object is new on every append, so every subscriber still re-renders.
+// once and owned from then on; the view object is new on every append that shows (appendMessages), so every subscriber
+// still re-renders.
 const ownedMessages = new WeakSet<ServerMessage[]>();
 
-/** Appends one batch of a run's messages (query.messages, or a lone query.message); false when nothing was kept. */
+/**
+ * Appends one batch of a run's messages (query.messages, or a lone query.message); false when nothing was kept. While
+ * result sets of the run wait, the messages show with them: a statement that sends both would else draw the panel for
+ * each. Never an error: it is shown at once.
+ */
 function appendMessages(executionId: string, batch: readonly ServerMessage[]): boolean {
+  if (batch.some((m) => m.severity === "error")) flushResultSets(executionId);
   const v = useExecutions.getState().views[executionId];
   if (!v || batch.length === 0 || v.messages.length >= MESSAGE_LIMIT) return false;
   let list = v.messages;
+  const wait = ownedMessages.has(list) && waitingSets.has(executionId);
   if (!ownedMessages.has(list)) {
     list = list.slice();
     ownedMessages.add(list);
   }
   const room = MESSAGE_LIMIT - list.length;
   for (let i = 0; i < batch.length && i < room; i++) list.push(batch[i]);
-  useExecutions.getState().patch(executionId, { messages: list });
+  if (!wait) useExecutions.getState().patch(executionId, { messages: list });
   return true;
 }
 
@@ -1316,6 +1323,74 @@ function receiveMessages(executionId: string, batch: readonly ServerMessage[]) {
   if (!appendMessages(executionId, batch) || !batch.some((m) => m.severity === "error")) return;
   const v = useExecutions.getState().views[executionId];
   if (v) markErrors(v.tabId, v.messages);
+}
+
+/**
+ * A run's first result sets reach its view one by one; past this many they are applied together, at most every
+ * CHROME_UPDATE_MS and always before an error, a plan or the end of the run. Each view change draws the panel again and
+ * copies the run's per-set records, so 10,000 sets applied one by one held the window for minutes (performance stress
+ * 2026-12-25).
+ */
+export const SETS_ONE_BY_ONE = 100;
+/** `after`: the messages that had arrived when the set began. */
+type SetBegan = { resultIndex: number; after: number; edit?: ResultEditInfo | null };
+/** What waits for a run: the sets that began, and final verdicts (query.resultEdit), which come after their set. */
+type Waiting = { sets: SetBegan[]; verdicts: Map<number, ResultEditInfo> };
+const waitingSets = new Map<string, Waiting & { timer: ReturnType<typeof setTimeout> }>();
+
+function waitingFor(executionId: string): Waiting {
+  let waiting = waitingSets.get(executionId);
+  if (!waiting) waitingSets.set(executionId, (waiting = { sets: [], verdicts: new Map(), timer: setTimeout(() => flushResultSets(executionId), CHROME_UPDATE_MS) }));
+  return waiting;
+}
+
+function receiveResultSet(executionId: string, resultIndex: number, edit: ResultEditInfo | null | undefined) {
+  const set = { resultIndex, edit, after: useExecutions.getState().views[executionId]?.messages.length ?? 0 };
+  if (resultIndex < SETS_ONE_BY_ONE && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [set], verdicts: new Map() });
+  else waitingFor(executionId).sets.push(set);
+}
+
+/**
+ * The final verdict of a result set whose first one was `rechecking`. The sidecar sends one per set, right after each
+ * other: every set of a run on a database whose metadata was not read yet. Those of a long ledger are applied together.
+ */
+function receiveResultEdit(executionId: string, resultIndex: number, edit: ResultEditInfo) {
+  const few = (useExecutions.getState().views[executionId]?.resultSetCount ?? 0) <= SETS_ONE_BY_ONE;
+  if (few && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [], verdicts: new Map([[resultIndex, edit]]) });
+  else waitingFor(executionId).verdicts.set(resultIndex, edit);
+}
+
+/** Applies the sets and verdicts of a run that still wait. Call it before the run's view takes what replaces or ends them. */
+function flushResultSets(executionId: string) {
+  const waiting = waitingSets.get(executionId);
+  if (!waiting) return;
+  dropResultSets(executionId);
+  applyResultSets(executionId, waiting);
+}
+
+function dropResultSets(executionId: string) {
+  clearTimeout(waitingSets.get(executionId)?.timer);
+  waitingSets.delete(executionId);
+}
+
+function applyResultSets(executionId: string, { sets, verdicts }: Waiting) {
+  useExecutions.getState().patch(executionId, (v) => {
+    const setAfter = { ...v.setAfter };
+    let count = v.resultSetCount;
+    let edits = v.edits;
+    for (const { resultIndex, edit, after } of sets) {
+      setAfter[resultIndex] = Math.min(after, v.messages.length); // fewer when the user cleared the log meanwhile
+      count = Math.max(count, resultIndex + 1);
+      // Always (re)written: a set that arrives without edit info must never inherit an earlier set's at its index.
+      if (!edit && !edits?.[resultIndex]) continue;
+      if (edits === v.edits) edits = { ...v.edits };
+      if (edit) edits![resultIndex] = edit;
+      else delete edits![resultIndex];
+    }
+    if (verdicts.size) edits = { ...edits, ...Object.fromEntries(verdicts) };
+    // A verdict alone may come after the end of the run: it is no new result set.
+    return { ...(sets.length ? { state: "streaming", resultSetCount: count, setAfter } : {}), ...(edits !== v.edits ? { edits } : {}) };
+  });
 }
 
 /** Where an error's marker starts on its line: the server's column (Oracle names one), never past the line's end. */
@@ -1347,27 +1422,20 @@ export function installExecutionListeners() {
     // M13: the sidecar sends a run's messages coalesced; the single-message form stays readable during the transition.
     onNotify("query.messages", (e) => whenView(e.executionId, () => receiveMessages(e.executionId, e.messages))),
     onNotify("query.message", (m) => whenView(m.executionId, () => receiveMessages(m.executionId, [m]))),
-    onNotify("query.resultSet", (e) =>
-      whenView(e.executionId, () =>
-        ex().patch(e.executionId, (v) => ({
-          state: "streaming", resultSetCount: Math.max(v.resultSetCount, e.resultIndex + 1),
-          setAfter: { ...v.setAfter, [e.resultIndex]: v.messages.length },
-          // Always (re)written: a set that arrives without edit info must never inherit an earlier set's at its index.
-          ...(e.edit ? { edits: { ...v.edits, [e.resultIndex]: e.edit } } : v.edits?.[e.resultIndex] ? { edits: withoutKey(v.edits, e.resultIndex) } : {}),
-        })),
-      ),
-    ),
+    onNotify("query.resultSet", (e) => whenView(e.executionId, () => receiveResultSet(e.executionId, e.resultIndex, e.edit))),
     // The final verdict of a result set whose first one was `rechecking`: the sidecar read the metadata again after the
     // run (a table created or altered since the cache was read) and decided once more. It may arrive after query.done.
-    onNotify("query.resultEdit", (e) =>
-      whenView(e.executionId, () => ex().patch(e.executionId, (v) => ({ edits: { ...v.edits, [e.resultIndex]: e.edit } }))),
-    ),
+    onNotify("query.resultEdit", (e) => whenView(e.executionId, () => receiveResultEdit(e.executionId, e.resultIndex, e.edit))),
     onNotify("query.plan", (e) =>
-      whenView(e.executionId, () => ex().patch(e.executionId, (v) => ({ plans: [...v.plans, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw }] }))),
+      whenView(e.executionId, () => {
+        flushResultSets(e.executionId);
+        ex().patch(e.executionId, (v) => ({ plans: [...v.plans, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw }] }));
+      }),
     ),
     onNotify("query.done", (e) =>
       whenView(e.executionId, () => {
         unwatchCancel(e.executionId);
+        flushResultSets(e.executionId);
         lingerStream(e.executionId);
         lingerRecheck(e.executionId);
         const v = ex().views[e.executionId];
@@ -2150,6 +2218,7 @@ function interruptRuns(reason: string): string[] {
   for (const v of Object.values(useExecutions.getState().views)) {
     if (ended(v.state)) continue;
     unwatchCancel(v.id);
+    flushResultSets(v.id);
     const data = executionData.get(v.id);
     if (data && !data.streamEnded) data.finishStream();
     useExecutions.getState().patch(v.id, (cur) => ({

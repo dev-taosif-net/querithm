@@ -35,6 +35,11 @@ public sealed class ProviderOutcomeTests
         Assert.False(p.OutcomeKnown(SqlServerCatalogLockTests.SqlError(10054, "A transport-level error has occurred", severity: 20)));
         Assert.False(p.OutcomeKnown(SqlServerCatalogLockTests.SqlError(0, "A severe error occurred on the current command", severity: 11)));
         Assert.False(p.OutcomeKnown(SqlServerCatalogLockTests.SqlError(-2, "Execution Timeout Expired", severity: 11)));
+        // From severity 20 on the connection is gone, whatever its state still reads.
+        Assert.True(p.ConnectionGone(SqlServerCatalogLockTests.SqlError(10054, "A transport-level error has occurred", severity: 20)));
+        Assert.True(p.ConnectionGone(new InvalidOperationException("wrapped", SqlServerCatalogLockTests.SqlError(596, "the session is in the kill state", severity: 21))));
+        Assert.False(p.ConnectionGone(SqlServerCatalogLockTests.SqlError(2627, "duplicate key")));
+        Assert.False(p.ConnectionGone(SqlServerCatalogLockTests.SqlError(-2, "Execution Timeout Expired", severity: 11)));
         Assert.False(p.OutcomeKnown(new IOException("reset")));
     }
 

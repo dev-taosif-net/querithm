@@ -483,7 +483,7 @@ public class CancelRecoveryTests
         };
         await using var h = new Integration.TestCassandra.Host();
         h.Services.Executions.CancelGrace = TimeSpan.FromMinutes(5); // the escalation would hide a client that does not stop by itself
-        var sid = await h.OpenAsync(Integration.TestCassandra.Fake(server, "ks"), "right");
+        var sid = await h.OpenAsync(Integration.TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password);
         var id = await h.StartAsync(sid, "SELECT n FROM t");
         await stalled.Task.WaitAsync(Wait);
         await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });

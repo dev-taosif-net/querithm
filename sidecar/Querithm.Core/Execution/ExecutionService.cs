@@ -637,7 +637,9 @@ public sealed class ExecutionService : IAsyncDisposable
         // After the error itself is reported: what of the run may stand although it failed, or its connection went (§7).
         void TellOutcome(Exception? ex, bool closed = false)
         {
-            if (conn == null || lossTold) return;
+            if (conn == null) return;
+            if (ex != null) conn.OpenAfter(ex); // a dead connection is lost now, not when its state says so
+            if (lossTold) return;
             var at = progress.Cut();
             var cut = at.Batch;
             var lost = closed || !conn.IsOpen || exec.Aborting;
@@ -808,7 +810,7 @@ public sealed class ExecutionService : IAsyncDisposable
                             hadError = true;
                             // Read once: a driver may close the connection a moment after it threw, and an error that was cut as one of
                             // too many server messages must not count as told then.
-                            var lost = !conn.IsOpen;
+                            var lost = !conn.OpenAfter(ex);
                             foreach (var m in session.Provider.TranslateException(ex, text))
                             {
                                 int? editorLine = m.Line is > 0 ? batch.StartLine + m.Line.Value - 1 + lineOffset : null;
@@ -864,7 +866,7 @@ public sealed class ExecutionService : IAsyncDisposable
                         using var cleanup = Contract.Providers.Cleanup.Start();
                         await ExecuteNonQueryAsync(conn.Db, after, cleanup.Token).ConfigureAwait(false);
                     }
-                    catch { /* best effort */ }
+                    catch (Exception ex) { conn.OpenAfter(ex); /* best effort; a connection it says is gone is not kept */ }
             }
             sw.Stop(); // the statements' time, without what is read about them now
             if (conn.IsOpen) await AfterRunAsync(exec, session, conn.Db, Math.Clamp(batchIndex, 0, Math.Max(0, batches.Length - 1)), ct).ConfigureAwait(false);
@@ -976,7 +978,7 @@ public sealed class ExecutionService : IAsyncDisposable
             if (!exec.Options.NoHistory)
                 try
                 {
-                    AddHistory(session, exec.Sql, sw.Elapsed.TotalMilliseconds, affected, EnumText.Of(exec.State), firstError?.Message);
+                    AddHistory(session, exec.Sql, sw.Elapsed.TotalMilliseconds, affected, EnumText.Of(exec.State), firstError?.Message, exec.Options.Parameters);
                 }
                 catch (Exception ex) { _log.LogWarning("History write failed: {Message}", ex.Message); }
             // After the run let go of its connection and the tab's lock: a session-owned session reads its catalog on that
@@ -1467,13 +1469,18 @@ public sealed class ExecutionService : IAsyncDisposable
         FlushMessages(exec);
         _notifier.Notify("query.resultSet", new QueryResultSetEvent { ExecutionId = exec.IdText, ResultIndex = resultIndex, Schema = enc.Columns, BatchIndex = batchIndex, Edit = edit });
         long row = 0, sent = 0; // rows begun, rows taken for a frame
-        var truncated = false;
+        var (truncated, large) = (false, false);
         try
         {
             while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
             {
                 if (maxRows > 0 && row >= maxRows) { truncated = true; break; }
-                enc.AppendRow(reader, row++);
+                enc.AppendRow(reader, row++, ct);
+                if (enc.RowTooLarge && !large)
+                {
+                    large = true;
+                    Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, BatchIndex = batchIndex, Ts = Time.NowMs(), Message = LargeRowMessage(row) }, server: false);
+                }
                 if (enc.ShouldFlush)
                 {
                     sent += enc.PendingRows;
@@ -1795,6 +1802,7 @@ public sealed class ExecutionService : IAsyncDisposable
         {
             exec.State = ct.IsCancellationRequested ? ExecState.Cancelled : ExecState.Failed;
             error = session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+            conn?.OpenAfter(ex);
             throw;
         }
         finally
@@ -1854,14 +1862,25 @@ public sealed class ExecutionService : IAsyncDisposable
         }
     }
 
+    static string LargeRowMessage(long row) => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"Row {row:N0} of this result holds more than 64 MB. Behind that, each further text is cut at 1,000 characters and each binary value at 1,000 bytes. Select fewer columns to see them whole.");
+
     /// <summary>
     /// L4: history keeps the statement with its secret literals masked on the engine's tokens (a password typed in ALTER
-    /// LOGIN, IDENTIFIED BY, CREATE SECRET …), and the error without those literals (a syntax error may quote them).
+    /// LOGIN, IDENTIFIED BY, CREATE SECRET …), and the error without those literals (a syntax error may quote them). An error
+    /// also goes without the bound values, which the history does not keep either, and without the secrets Querithm itself
+    /// holds: a server can send back the password it was given (Phase D8 S10).
     /// </summary>
-    void AddHistory(Session session, string sql, double elapsedMs, long? rows, string status, string? error)
+    void AddHistory(Session session, string sql, double elapsedMs, long? rows, string status, string? error, IReadOnlyList<QueryParameter>? parameters = null)
     {
         var redacted = session.Provider.Language.RedactSecrets(sql);
-        _history.Add(session.Profile.Id, session.Database, redacted.Text, elapsedMs, rows, status, redacted.Mask(error));
+        if (error != null)
+        {
+            // All in one pass: masked one kind after the other, a bound value that is the start of a password would leave its rest.
+            var bound = parameters?.Where(p => !p.IsNull && p.Value is { Length: >= Logging.LogScrubber.MinRegisteredLength }).Select(p => p.Value!) ?? [];
+            error = new Contract.Providers.Redaction("", [.. bound.Concat(redacted.Secrets).Concat(Logging.LogScrubber.Registered).Distinct()]).Mask(error);
+        }
+        _history.Add(session.Profile.Id, session.Database, redacted.Text, elapsedMs, rows, status, error);
     }
 
     /// <summary>

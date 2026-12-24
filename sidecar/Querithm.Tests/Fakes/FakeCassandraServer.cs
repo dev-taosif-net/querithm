@@ -38,7 +38,9 @@ public sealed class FakeCassandraServer : IAsyncDisposable
 
     /// <summary>The sign-in the server asks for; null lets everyone in.</summary>
     public string? Authenticator { get; set; }
-    public (string User, string Password) Account { get; set; } = ("tester", "right");
+    /// <summary>What the tests sign in with. No plain word: Querithm registers it as a secret, and the log scrubber of the whole test process then masks it everywhere.</summary>
+    public const string Password = "Fake-cas-9141";
+    public (string User, string Password) Account { get; set; } = ("tester", Password);
 
     public Dictionary<string, string[]> Supports { get; } = new() { ["CQL_VERSION"] = ["3.4.7"], ["COMPRESSION"] = ["snappy", "lz4"], ["PROTOCOL_VERSIONS"] = ["3/v3", "4/v4", "5/v5"] };
     public Dictionary<string, string?> Local { get; } = new() { ["key"] = "local", ["cluster_name"] = "Fake", ["data_center"] = "dc1", ["release_version"] = "5.0.9" };

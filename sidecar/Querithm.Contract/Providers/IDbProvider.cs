@@ -235,6 +235,12 @@ public interface IDbProvider
     bool OutcomeUnknown(Exception ex) => ex is CommitOutcomeUnknownException;
 
     /// <summary>
+    /// The error says that its connection is gone, whatever the connection's state reads: SqlClient closes a broken one a moment later,
+    /// on another thread, and refuses every command until then. Core then treats the connection as lost at once. Default: the state tells.
+    /// </summary>
+    bool ConnectionGone(Exception ex) => false;
+
+    /// <summary>
     /// The error settles what became of the statement although its connection is gone: it is the server's own answer (a killed
     /// session: the server rolled the statement back), or the statement never left. Core then claims no unknown outcome.
     /// Default: an SQLSTATE, which only a server's answer carries, except class 08 (a proxy or the server saying a connection failed).

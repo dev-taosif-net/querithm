@@ -6,6 +6,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Providers.Cassandra;
 using Querithm.Tests.Fakes;
 using static Querithm.Tests.CassandraConnectionTests;
@@ -24,7 +25,7 @@ public sealed class CassandraSecurityTests : IDisposable
     public void Dispose() => Directory.Delete(_dir, true);
 
     static Profile Profile(FakeCassandraServer server, Func<Profile, Profile>? with = null) => (with ?? (p => p))(new Profile
-    { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "localhost", Port = server.Port, Auth = AuthKind.Password, Username = "tester", TimeoutS = 20 });
+    { Id = "p", Name = "p", Engine = Engine.Cassandra, Host = "localhost", Port = server.Port, Auth = AuthKind.Password, Username = "tester", TimeoutS = 20 });
 
     string Pem(X509Certificate2 ca)
     {
@@ -33,7 +34,7 @@ public sealed class CassandraSecurityTests : IDisposable
         return path;
     }
 
-    static async Task<Exception?> Open(Profile p, string? secret = "right")
+    static async Task<Exception?> Open(Profile p, string? secret = FakeCassandraServer.Password)
     {
         await using var c = CassandraConnections.Create(p, secret, null);
         var ex = await Record.ExceptionAsync(() => c.OpenAsync(Bound()));
@@ -72,7 +73,7 @@ public sealed class CassandraSecurityTests : IDisposable
     public void Tls_is_on_and_checked_unless_the_profile_says_otherwise()
     {
         CassandraEndpoint Of(TlsMode mode, Dictionary<string, string>? options = null) => CassandraConnections.SettingsOf(new Profile
-        { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "db.example.com", Auth = AuthKind.Password, TlsMode = mode, Options = options }, null, null).Endpoint;
+        { Id = "p", Name = "p", Engine = Engine.Cassandra, Host = "db.example.com", Auth = AuthKind.Password, TlsMode = mode, Options = options }, null, null).Endpoint;
         Assert.Equal((true, CertificateRule.ChainAndName), (new CassandraEndpoint { Host = "h" }.Tls, new CassandraEndpoint { Host = "h" }.Rule));
         Assert.All(new[] { TlsMode.Default, TlsMode.Strict, TlsMode.VerifyFull, TlsMode.Prefer, TlsMode.Optional }, m => Assert.Equal((true, CertificateRule.ChainAndName), (Of(m).Tls, Of(m).Rule)));
         Assert.Equal((true, CertificateRule.Chain), (Of(TlsMode.VerifyCa).Tls, Of(TlsMode.VerifyCa).Rule));
@@ -88,14 +89,14 @@ public sealed class CassandraSecurityTests : IDisposable
     {
         var (ca, certificate) = Certificates("localhost");
         var (otherCa, _) = Certificates();
-        await using var server = new FakeCassandraServer { Certificate = certificate, Authenticator = PasswordAuthenticator, Account = ("tester", "right") };
+        await using var server = new FakeCassandraServer { Certificate = certificate, Authenticator = PasswordAuthenticator, Account = ("tester", FakeCassandraServer.Password) };
         async Task Refused(TlsCertReason reason, Func<Profile, Profile> with)
         {
             var before = server.Requests.Count;
             var ex = await Open(Profile(server, with));
             Assert.Equal(reason, Assert.IsType<CassandraTlsException>(ex).Reason);
             Assert.Equal(before, server.Requests.Count); // not even OPTIONS
-            var error = CassandraErrors.CertificateError(ex, Profile(server, with), Engine.ClickHouse)!;
+            var error = CassandraErrors.CertificateError(ex, Profile(server, with), Engine.Cassandra)!;
             Assert.Equal((reason, true, false, true), (error.Reason, error.CanSwitchToRequire, error.CanTrustCert, error.SupportsCaPath));
             Assert.Contains("certificate could not be verified", Assert.Single(CassandraErrors.Translate(ex)).Message);
         }
@@ -108,7 +109,7 @@ public sealed class CassandraSecurityTests : IDisposable
         await Fine(p => p with { CaPath = Pem(ca) });
         await Fine(p => p with { TlsMode = TlsMode.VerifyCa, CaPath = Pem(ca), Host = "127.0.0.1" });
         await Fine(p => p with { TlsMode = TlsMode.Require });
-        Assert.Null(CassandraErrors.CertificateError(new InvalidOperationException(), Profile(server), Engine.ClickHouse));
+        Assert.Null(CassandraErrors.CertificateError(new InvalidOperationException(), Profile(server), Engine.Cassandra));
     }
 
     /// <summary>
@@ -128,7 +129,7 @@ public sealed class CassandraSecurityTests : IDisposable
         var (_, certificate) = Certificates(issuerUrl: $"http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/{Guid.NewGuid():N}.crt");
         var refused = new List<TlsCertReason>();
         var options = CassandraTls.Options(CassandraConnections.SettingsOf(new Profile
-        { Id = "p", Name = "p", Engine = Engine.ClickHouse, Host = "localhost", Auth = AuthKind.Password, TlsMode = mode, CaPath = caFile ? Pem(Certificates(caName: "Another CA").Ca) : null }, null, null).Endpoint, refused.Add);
+        { Id = "p", Name = "p", Engine = Engine.Cassandra, Host = "localhost", Auth = AuthKind.Password, TlsMode = mode, CaPath = caFile ? Pem(Certificates(caName: "Another CA").Ca) : null }, null, null).Endpoint, refused.Add);
         // As SslStream does it: the chain with the policy it was given, and then the callback.
         using var chain = new X509Chain { ChainPolicy = options.CertificateChainPolicy! };
         Assert.False(chain.Build(certificate));
@@ -267,7 +268,7 @@ public sealed class CassandraSecurityTests : IDisposable
         await using var server = new FakeCassandraServer { Authenticator = authenticator };
         var ex = Assert.IsType<CassandraSignInException>(await Open(Profile(server, p => p with { TlsMode = TlsMode.Disable })));
         Assert.Equal("This server asks for a sign-in method Querithm does not support. Only user name and password work.", ex.Message);
-        Assert.DoesNotContain(server.Requests, q => q.Opcode == AuthResponse || Encoding.UTF8.GetString(q.Body).Contains("right") || Encoding.UTF8.GetString(q.Body).Contains("tester"));
+        Assert.DoesNotContain(server.Requests, q => q.Opcode == AuthResponse || Encoding.UTF8.GetString(q.Body).Contains(FakeCassandraServer.Password) || Encoding.UTF8.GetString(q.Body).Contains("tester"));
     }
 
     [Fact]
@@ -275,7 +276,7 @@ public sealed class CassandraSecurityTests : IDisposable
     {
         await using var open = new FakeCassandraServer();
         Assert.Null(await Open(Profile(open, p => p with { TlsMode = TlsMode.Disable })));
-        Assert.DoesNotContain(open.Requests, q => Encoding.UTF8.GetString(q.Body).Contains("right"));
+        Assert.DoesNotContain(open.Requests, q => Encoding.UTF8.GetString(q.Body).Contains(FakeCassandraServer.Password));
         // A second question after the password: PLAIN has no second step.
         await using var asking = new FakeCassandraServer { Authenticator = PasswordAuthenticator, Respond = async (q, peer) => { if (q.Opcode != AuthResponse) return false; await peer.SendAsync(AuthChallenge, new Body().Int(1).Raw(0)); return true; } };
         Assert.Equal(CassandraErrors.UnknownSignIn, Assert.IsType<CassandraSignInException>(await Open(Profile(asking, p => p with { TlsMode = TlsMode.Disable }))).Message);
@@ -370,6 +371,129 @@ public sealed class CassandraSecurityTests : IDisposable
         Assert.True(GC.GetAllocatedBytesForCurrentThread() - before < 1024 * 1024);
     }
 
+    /// <summary>Until the sign-in is done nobody knows who answers: what comes then is a few kilobytes, and a frame that says more is not read.</summary>
+    [Theory]
+    [InlineData(Options)]
+    [InlineData(Startup)]
+    [InlineData(AuthResponse)]
+    public async Task Before_the_sign_in_a_frame_has_a_smaller_limit(byte asked)
+    {
+        await using var server = new FakeCassandraServer
+        {
+            Authenticator = PasswordAuthenticator, Account = ("tester", FakeCassandraServer.Password),
+            Respond = async (q, peer) =>
+            {
+                if (q.Opcode != asked) return false;
+                await peer.RawAsync(Peer.Frame(Error, q.Stream, [], length: CassandraLimits.MaxSignInFrameBytes + 1));
+                return true;
+            },
+        };
+        await using var c = new CassandraConnection(Settings(server, "tester", FakeCassandraServer.Password));
+        await Assert.ThrowsAnyAsync<CassandraException>(() => c.OpenAsync(new CancellationTokenSource(TimeSpan.FromSeconds(5)).Token)); // at once: it does not wait for the bytes
+        Assert.Equal(ConnectionState.Closed, c.State);
+    }
+
+    /// <summary>The state of a page is sent back with the next request, so its size is a limit too.</summary>
+    [Fact]
+    public void A_paging_state_has_a_size()
+    {
+        Body Page(int state) => new Body().Int(2).Int(3).Int(1).Int(state).Raw(new byte[state]).String("k").String("t").String("c").Short(9).Int(0);
+        Assert.Equal(CassandraLimits.MaxPagingStateBytes, Result(Page(CassandraLimits.MaxPagingStateBytes)).PagingState!.Length);
+        Assert.Contains("paging state", Assert.Throws<CassandraProtocolException>(() => Result(Page(CassandraLimits.MaxPagingStateBytes + 1))).Message);
+    }
+
+    /// <summary>Querithm keeps every row of the catalog it reads. A server whose catalog never ends is not followed for ever, with rows or without.</summary>
+    [Fact]
+    public async Task A_catalog_without_an_end_is_given_up()
+    {
+        var rows = 1_000;
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (!q.Text.StartsWith("SELECT table_name", StringComparison.Ordinal)) return false;
+                await peer.RowsAsync([("table_name", "000d")], [.. Enumerable.Repeat(new byte[]?[] { new byte[100] }, rows)], [1]);
+                return true;
+            },
+        };
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        var kept = 0;
+        Task Catalog(CancellationToken ct) => CassandraCatalog.ReadAsync(c, "SELECT table_name FROM system_schema.tables", [], _ => kept++, ct, most: 1_000_000);
+        Assert.Contains("larger than Querithm reads", (await Assert.ThrowsAsync<CassandraValueException>(() => Catalog(Bound()))).Message);
+        Assert.InRange(kept, 1_000, 10_000);
+        Assert.Equal(ConnectionState.Open, c.State); // each page is asked for, so nothing is left on its way
+        // Pages without a row take no memory; the caller's Cancel ends them, and so does the read's own time limit.
+        rows = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Catalog(new CancellationTokenSource(300).Token));
+    }
+
+    static async Task<CassandraConnection> Answering(FakeCassandraServer server, string start, Body body)
+    {
+        server.Respond = async (q, peer) =>
+        {
+            if (!q.Text.StartsWith(start, StringComparison.Ordinal) && q.Opcode != Execute) return false;
+            if (q.Opcode == Prepare) await peer.PreparedAsync([1], [.. q.Text.Where(ch => ch == '?').Select(_ => ("p", "000d"))]);
+            else await peer.RawAsync(Peer.Frame(FakeCassandraServer.Result, q.Stream, body.ToArray()));
+            return true;
+        };
+        return (await OpenAsync(server)).Connection;
+    }
+
+    /// <summary>S10: what counts is what the rows take in this process, not their bytes on the wire: a value of four bytes stands for the names of all fields of its type.</summary>
+    [Fact]
+    public async Task A_catalog_is_measured_by_the_text_it_is_shown_as()
+    {
+        var type = new Body().Hex("0030").String("k").String("n").Short(3);
+        for (var i = 0; i < 3; i++) type.String(new string((char)('a' + i), 60_000)).Short(9);
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT x", OneColumn(Convert.ToHexString(type.ToArray())).Int(1_000).Raw([.. Enumerable.Repeat(new byte[] { 0, 0, 0, 4, 255, 255, 255, 255 }, 1_000).SelectMany(x => x)]));
+        var kept = new List<string?>();
+        var ex = await Assert.ThrowsAsync<CassandraValueException>(() => CassandraCatalog.ReadAsync(c, "SELECT x FROM t", [], r => kept.Add(r.Text(0)), Bound(), most: 20_000_000));
+        Assert.Contains("larger than Querithm reads", ex.Message);
+        Assert.InRange(kept.Count, 1, 100); // 360 KB each
+    }
+
+    /// <summary>S10: a row of one empty cell is four bytes there and 700 here.</summary>
+    [Fact]
+    public async Task A_catalog_of_very_small_rows_is_given_up()
+    {
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT * FROM system_schema.tables", OneColumn("000d").Int(900_000).Raw(new byte[3_600_000]));
+        Assert.Contains("larger than Querithm reads", (await Assert.ThrowsAsync<CassandraValueException>(() => CassandraCatalog.ReadAsync(c, "ks", Bound()))).Message);
+    }
+
+    /// <summary>Querithm's own questions have an answer of a few kilobytes, on an open connection too.</summary>
+    [Fact]
+    public async Task An_answer_to_Querithms_own_question_has_a_size()
+    {
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT release_version", OneColumn("0003").Int(1).Int(2_000_000).Raw(new byte[2_000_000]));
+        await Assert.ThrowsAsync<CassandraProtocolException>(() => c.ValidateAsync(Bound()));
+        Assert.NotEqual(ConnectionState.Open, c.State);
+    }
+
+    /// <summary>What Querithm says of a server's type or name goes into the grid, the log and the history.</summary>
+    [Fact]
+    public async Task An_error_of_Querithms_own_has_a_length()
+    {
+        await using var server = new FakeCassandraServer();
+        await using var c = await Answering(server, "SELECT x", OneColumn(Convert.ToHexString(new Body().Short(0).String("com.example." + new string('x', 60_000)).ToArray())).Int(1).Int(1).Raw(1));
+        await using var r = (CassandraDataReader)await Command(c, "SELECT x FROM t").ExecuteReaderAsync(Bound());
+        Assert.True(await r.ReadAsync(Bound()));
+        foreach (var read in new Action[] { () => r.GetInt32(0), () => r.GetStream(0), () => r.GetBoolean(0) })
+            Assert.InRange(Assert.ThrowsAny<Exception>(read).Message.Length, 1, 1_000);
+    }
+
+    /// <summary>What a parameter should have been is told by its type, whose names are the server's.</summary>
+    [Fact]
+    public void A_type_in_an_error_has_a_length()
+    {
+        var nodes = 0;
+        var type = CqlType.FromClassName("com.example." + new string('x', 50_000), ref nodes);
+        Assert.InRange(Assert.Throws<CassandraValueException>(() => CassandraValues.Encode(type, "'no blob", ":p")).Message.Length, 1, 1_000);
+    }
+
     [Fact]
     public void Types_have_a_depth_and_a_number()
     {
@@ -434,6 +558,11 @@ public sealed class CassandraSecurityTests : IDisposable
         var type = CqlType.Read(ref r, ref nodes);
         var cell = new Body().Int(20_000).Raw(new byte[4 * 20_000]).ToArray();
         Assert.Throws<CassandraValueException>(() => CassandraValues.Show(type, cell));
+        var list = new CqlReader(new Body().Hex("00200009").ToArray());
+        var ints = CqlType.Read(ref list, ref nodes);
+        // S10: 1,000 of them are 4 KB and would be six million characters; a row can have thousands of such cells. What is long for its bytes too stays.
+        Assert.Throws<CassandraValueException>(() => CassandraValues.Show(type, new Body().Int(1_000).Raw(new byte[4_000]).ToArray()));
+        Assert.Equal(600_000 * 6, CassandraValues.Show(ints, new Body().Int(600_000).Raw(Enumerable.Repeat((byte)255, 2_400_000).ToArray()).ToArray()).Length);
     }
 
     [Fact]
@@ -459,4 +588,70 @@ public sealed class CassandraSecurityTests : IDisposable
         Assert.All(messages, m => Assert.Equal(CassandraLimits.MaxMessageChars + 1, m.Length));
         Assert.Equal(CassandraLimits.MaxMessageChars + 1, (await Assert.ThrowsAsync<CassandraServerException>(() => ReadAsync(Command(open, "SELECT e")))).Message.Length);
     }
+
+    // ---------------------------------------------------------------- traces
+
+    /// <summary>
+    /// What a trace may not keep (rule 2; that it is not asked for: CassandraTraceTests). Wider than what the history masks: a trace
+    /// that is not made costs little, and one with a password in it cannot be taken back.
+    /// </summary>
+    [Theory]
+    [InlineData("ALTER ROLE r WITH PASSWORD = 'x'", true)]
+    [InlineData("CREATE ROLE r WITH OPTIONS = {'password': 5}", true)]
+    [InlineData("INSERT INTO users (id, password) VALUES (1, 'x')", true)]
+    [InlineData("INSERT INTO users (id, \"apiToken\") VALUES (1, $$x$$)", true)]
+    [InlineData("INSERT INTO app.secrets(name, value) VALUES ('stripe', 'x')", true)]
+    [InlineData("INSERT INTO api_tokens(id, v) VALUES (?, ?)", true)]
+    [InlineData("INSERT INTO ks.token(id, v) VALUES (1, 'x')", true)]
+    [InlineData("SELECT * FROM t WHERE \"apiKeys\" CONTAINS 'x'", true)]
+    [InlineData("INSERT INTO users JSON '{\"password\": \"x\"}'", true)]
+    [InlineData("INSERT INTO users JSON '{\"accessToken\": \"x\"}'", true)]
+    [InlineData("SELECT * FROM users WHERE password IN ('x')", true)]
+    [InlineData("SELECT * FROM users WHERE password != 'x' ALLOW FILTERING", true)]
+    [InlineData("UPDATE users SET api_token = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE users SET api_token = 550e8400-e29b-41d4-a716-446655440000 WHERE id = :id", true)]
+    [InlineData("SELECT * FROM t WHERE password_hash = 0xdeadbeef", true)]
+    [InlineData("SELECT * FROM t WHERE password = 123456", true)]
+    [InlineData("UPDATE users SET password = ? WHERE id = 1", true)]
+    [InlineData("UPDATE users SET p = :password WHERE id = 1", true)]
+    [InlineData("UPDATE users SET settings['secret'] = :p WHERE id = 1", true)]
+    [InlineData("SELECT * FROM t WHERE id = 1 /* password: x */", true)]
+    [InlineData("SELECT * FROM t WHERE link = 'https://app:x@host/'", true)]
+    [InlineData("INSERT INTO users JSON ?", true, "{\"password\": \"x\"}")]
+    [InlineData("SELECT * FROM t WHERE link = :l", true, "https://app:x@host/")]
+    // A map or a type's value is typed as CQL, not as JSON.
+    [InlineData("UPDATE t SET m = :m WHERE id = 1", true, "{'api_token': 'x', 'client_secret': 'y'}")]
+    [InlineData("UPDATE t SET m = :m WHERE id = 1", true, "{'secret': 'x'}")]
+    [InlineData("UPDATE t SET m = :m WHERE id = 1", true, "{api_token: 'x', name: 'y'}")]
+    [InlineData("UPDATE t SET m = :m WHERE id = 1", true, "{\"apiKey\" : 'x'}")]
+    [InlineData("UPDATE t SET m = :m WHERE id = 1", false, "{'kind': 'token', 'name': 'secret'}")]
+    [InlineData("UPDATE t SET userpass = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET \"userPwd\" = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET dbpwd = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET db_pwd_old = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET pass_hash = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET old_pass_1 = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET pass2 = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET passcode = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET \"api-key-v2\" = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET passenger = 'x', passed = 1 WHERE id = 1", false)]
+    [InlineData("UPDATE system_auth.roles SET salted_hash = '$2a$10$x' WHERE role = 'r'", true)]
+    [InlineData("UPDATE t SET encryption_key = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET client_key = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET jwt = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET pwhash = 'x' WHERE id = 1", true)]
+    [InlineData("UPDATE t SET password = x WHERE id = y", true)]
+    [InlineData("UPDATE t SET m = :m WHERE id = 1", true, "{\"jwt\": \"x\"}")]
+    [InlineData("SELECT * FROM t WHERE id = 1 -- api_key=abc", true)]
+    [InlineData("SELECT * FROM t WHERE id = 1 -- token: abc", true)]
+    [InlineData("SELECT * FROM t WHERE link = 'token=abc'", true)]
+    [InlineData("SELECT * FROM t WHERE token(id) > 5 -- by token, the first part", false)]
+    [InlineData("INSERT INTO t JSON ?", false, "{\"name\": \"x\"}")]
+    [InlineData("SELECT * FROM t WHERE id = ?", false, "1")]
+    [InlineData("SELECT id, password FROM users", false)]
+    [InlineData("SELECT * FROM t WHERE token(id) > ? AND name = 'x'", false)]
+    [InlineData("SELECT * FROM t WHERE token /* of */ (id) > ? AND name = 'x'", false)]
+    [InlineData("SELECT key, sort_key FROM t WHERE key = 'x'", false)]
+    [InlineData("UPDATE t SET m = {'class': 'x'} WHERE id = :id", false)]
+    public void What_a_trace_may_not_keep(string cql, bool secret, params string?[] values) => Assert.Equal(secret, CqlRedaction.MayCarrySecret(cql, values));
 }

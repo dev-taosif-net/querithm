@@ -1291,6 +1291,107 @@ describe("execution notifications", () => {
     fire("query.resultSet", { executionId: "e1", resultIndex: 1 });
     expect(useExecutions.getState().views.e1.setAfter).toEqual({ 0: 2, 1: 3 });
   });
+  // Performance stress 2026-12-25: each set drew the panel again and copied the run's records; 10,000 sets took minutes.
+  it("a run's first result sets show one by one, thousands more together, with the messages between them, and all before its end", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    const stop = useExecutions.subscribe(() => void changes++);
+    try {
+      const set = (i: number) => fire("query.resultSet", { executionId: "e1", resultIndex: i, edit: i % 2 ? { editable: true, table: `t${i}` } : null });
+      for (let i = 0; i < A.SETS_ONE_BY_ONE; i++) set(i);
+      expect(changes).toBe(A.SETS_ONE_BY_ONE);
+      for (let i = A.SETS_ONE_BY_ONE; i < 20_000; i++) set(i);
+      expect(changes).toBe(A.SETS_ONE_BY_ONE);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(A.SETS_ONE_BY_ONE + 1);
+      expect(useExecutions.getState().views.e1).toMatchObject({ state: "streaming", resultSetCount: 20_000 });
+      set(20_000);
+      set(20_001);
+      fire("query.messages", { executionId: "e1", messages: [{ executionId: "e1", severity: "info", message: "after both" }] });
+      set(20_002);
+      fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 20_003 });
+      const v = useExecutions.getState().views.e1;
+      expect(v).toMatchObject({ state: "done", resultSetCount: 20_003 });
+      expect([19_999, 20_000, 20_001, 20_002].map((i) => v.setAfter![i])).toEqual([0, 0, 0, 1]);
+      expect(Object.keys(v.edits!)).toHaveLength(10_001);
+      expect(v.edits![20_001]).toEqual({ editable: true, table: "t20001" });
+      vi.advanceTimersByTime(1_000);
+      expect(useExecutions.getState().views.e1.state).toBe("done");
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+  it("a statement that sends a message with its result set does not draw the panel for each of them; an error shows at once", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    try {
+      const say = (i: number, severity = "info") => fire("query.messages", { executionId: "e1", messages: [{ executionId: "e1", severity, message: `m${i}` }] });
+      const view = () => useExecutions.getState().views.e1;
+      say(-1);
+      for (let i = 0; i < A.SETS_ONE_BY_ONE; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
+      const stop = useExecutions.subscribe(() => void changes++);
+      for (let i = A.SETS_ONE_BY_ONE; i < 5_000; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
+      expect(changes).toBe(0);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(1);
+      expect(view().messages).toHaveLength(5_001);
+      expect([0, 99, 100, 101, 4_999].map((i) => view().setAfter![i])).toEqual([1, 100, 101, 102, 5_000]);
+      fire("query.resultSet", { executionId: "e1", resultIndex: 5_000 });
+      say(5_000);
+      say(5_001, "error");
+      expect(view()).toMatchObject({ resultSetCount: 5_001 });
+      expect(view().setAfter![5_000]).toBe(5_001);
+      expect(view().messages.at(-1)!.message).toBe("m5001");
+      // The user clears the log while a set waits: the set begins at the log's start.
+      fire("query.resultSet", { executionId: "e1", resultIndex: 5_001 });
+      useExecutions.getState().patch("e1", { messages: [] });
+      fire("query.plan", { executionId: "e1", batchIndex: 0, plan: { root: 1 }, raw: "<x/>" });
+      expect(view().setAfter![5_001]).toBe(0);
+      expect(view().plans).toHaveLength(1);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("the final verdicts of thousands of result sets, one notification each after the run, are applied together", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    const stop = useExecutions.subscribe(() => void changes++);
+    try {
+      const view = () => useExecutions.getState().views.e1;
+      const n = 10_000;
+      for (let i = 0; i < n; i++) fire("query.resultSet", { executionId: "e1", resultIndex: i, edit: { editable: false, rechecking: true, reason: "x" } });
+      // While sets still wait (SQL Server decides again at each batch's end): the verdict comes after its set.
+      fire("query.resultEdit", { executionId: "e1", resultIndex: n - 1, edit: { editable: true, rechecking: false, table: "last" } });
+      fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: n });
+      expect(view().edits![n - 1]).toEqual({ editable: true, rechecking: false, table: "last" });
+      changes = 0;
+      for (let i = 0; i < n; i++) fire("query.resultEdit", { executionId: "e1", resultIndex: i, edit: { editable: true, rechecking: false, table: `t${i}` } });
+      expect(changes).toBe(0);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(1);
+      expect(view()).toMatchObject({ state: "done", resultSetCount: n });
+      expect(Object.values(view().edits!).filter((e) => e.editable)).toHaveLength(n);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+  it("result sets that still wait when their run is closed bring nothing back", () => {
+    vi.useFakeTimers();
+    try {
+      fire("query.resultSet", { executionId: "e1", resultIndex: A.SETS_ONE_BY_ONE });
+      expect(vi.getTimerCount()).toBe(1);
+      h.rpc.mockResolvedValue({});
+      A.disposeExecution("e1");
+      expect(vi.getTimerCount()).toBe(0);
+      vi.advanceTimersByTime(1_000);
+      expect(useExecutions.getState().views.e1).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("records how many messages had arrived when each result set began (the ledger's order)", () => {
     fire("query.message", { executionId: "e1", severity: "info", message: "(3 rows affected)" });
     fire("query.resultSet", { executionId: "e1", resultIndex: 0 });

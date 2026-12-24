@@ -20,7 +20,18 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
     public DbConnection Db { get; } = db;
     public Pool Pool { get; } = pool;
     public long LastUsedMs { get; set; } = Time.NowMs();
-    public bool IsOpen => Db.State == ConnectionState.Open;
+    public bool IsOpen => !_gone && Db.State == ConnectionState.Open;
+
+    volatile bool _gone;
+    /// <summary>
+    /// Whether it is still open after an error on it. When the error says that it is gone, it counts as closed from here on, although the
+    /// driver closes it a moment later (<see cref="IDbProvider.ConnectionGone"/>). Every error of a connection somebody keeps goes through here.
+    /// </summary>
+    internal bool OpenAfter(Exception ex)
+    {
+        if (Pool.Provider.ConnectionGone(ex)) _gone = true;
+        return IsOpen;
+    }
     public ConnLifecycle State => (ConnLifecycle)Volatile.Read(ref _state);
 
     /// <summary>The session leasing (or pinning) this connection; display only (monitor badges), never used for ownership.</summary>
@@ -289,9 +300,10 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 !string.Equals(Provider.CurrentDatabase(conn.Db), db, StringComparison.Ordinal)))
                 await Provider.ChangeDatabaseAsync(conn.Db, db, ct).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             // Cancelled or failed while probing: an open connection goes back for the next borrower, a broken one is dropped.
+            conn.OpenAfter(ex);
             if (conn.Move(ConnLifecycle.Probing, ConnLifecycle.Leased)) Return(conn);
             throw;
         }

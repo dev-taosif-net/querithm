@@ -7,6 +7,7 @@ using Querithm.Core.Store;
 using Querithm.Intelligence.Cassandra;
 using Querithm.Providers.Cassandra;
 using Querithm.Tests.Fakes;
+using Querithm.Intelligence.PgSql;
 using Querithm.Tests.Integration;
 using static Querithm.Tests.CassandraConnectionTests;
 using static Querithm.Tests.Fakes.FakeCassandraServer;
@@ -392,6 +393,108 @@ public sealed class CassandraMetadataTests
         ("function", "add_to(bigint, int)", "CREATE FUNCTION shop.add_to(total bigint, value int) … AS $$ CREATE; $$;"), ("function", "add_to(double, double)", "CREATE FUNCTION shop.add_to(total double, value double) …;"),
         ("aggregate", "total_of(int)", "CREATE AGGREGATE shop.total_of(int) …;"),
     ];
+
+    /// <summary>
+    /// S10: DESCRIBE writes a body between $$ and $$ as it is. A body with $$ in it, which someone else made, ended there, and what
+    /// followed ran as a statement of the user who opened "Modify" and ran it.
+    /// </summary>
+    [Theory]
+    [InlineData("return 'a' + i; //$$; INSERT INTO shop.t (id) VALUES (1); --")]
+    [InlineData("return i; //$")]
+    [InlineData("$$")]
+    public async Task A_body_that_holds_the_quotes_of_a_body_stays_one_statement(string body)
+    {
+        var catalog = Catalog.Full();
+        const string head = "CREATE FUNCTION shop.add_to(\"a$$b\" bigint, value int)\n    CALLED ON NULL INPUT\n    RETURNS bigint\n    LANGUAGE java\n    AS ";
+        catalog.Described = [.. FullDescription.Select(d => d.Name == "add_to(bigint, int)" ? d with { Text = $"{head}$${body}$$;" } : d)];
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        var stamps = await Provider.Metadata.GetStampsAsync(c, Bound());
+        var f = stamps.Where(s => s.Name == "add_to" && s.ReturnType != "double").Select(s => new ObjectRef { Schema = "shop", Name = s.Name, Kind = s.Kind, ObjectId = s.Id }).Single();
+        var expected = $"{head}'{body.Replace("'", "''")}';";
+
+        Assert.Equal(expected, await Provider.Scripter.ScriptAsync(c, f, ScriptKind.Create, Bound()));
+        Assert.Equal(expected.Replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION"), await Provider.Scripter.ScriptAsync(c, f, ScriptKind.Alter, Bound()));
+        Assert.Equal(expected, (await Provider.Metadata.GetDefinitionsAsync(c, [f.ObjectId!.Value], Bound())).Single().Definition);
+        Assert.Single(Provider.Language.Classify(expected).Batches);
+        Assert.Equal(body, CqlTokenizer.Tokenize(expected).Where(t => t.Kind == PgTokenKind.String).Select(CqlTokenizer.StringValue).Single());
+    }
+
+    /// <summary>S10: a server that lists something twice gets it shown once; it ended the refresh, with the whole name in the error.</summary>
+    [Fact]
+    public async Task What_is_listed_twice_is_there_once()
+    {
+        var catalog = Catalog.Full();
+        (catalog.Tables, catalog.Types, catalog.Functions) = ([.. catalog.Tables, .. catalog.Tables], [.. catalog.Types, .. catalog.Types], [.. catalog.Functions, .. catalog.Functions]);
+        await using var once = Catalog.Full().Serve();
+        await using var twice = catalog.Serve();
+        await using var a = await OpenAsync(once, "shop");
+        await using var b = await OpenAsync(twice, "shop");
+        var stamps = await Provider.Metadata.GetStampsAsync(b, Bound());
+        Assert.Equal((await Provider.Metadata.GetStampsAsync(a, Bound())).Select(s => s.Id), stamps.Select(s => s.Id));
+        foreach (var s in stamps) await Provider.Metadata.GetDependenciesAsync(b, new ObjectRef { Schema = "shop", Name = s.Name, Kind = s.Kind, ObjectId = s.Id }, Bound());
+    }
+
+    /// <summary>Cassandra's own limit of a table's name is 222 characters. A longer one would go into every snapshot, list and completion.</summary>
+    [Fact]
+    public async Task A_name_in_the_catalog_has_a_length()
+    {
+        var name = new string('n', 1_001);
+        foreach (var change in new Action<Catalog>[]
+                 {
+                     c => c.Tables = [("shop", name, "")], c => c.Types = [("shop", name, ["a"], ["int"])], c => c.Functions = [("shop", name, ["int"], ["a"], "int", "x")],
+                     c => c.Columns = [("shop", "orders", new string('n', 70_000), "partition_key", 0, "none", "int")], c => c.Keyspaces = ["shop", name],
+                 })
+        {
+            var catalog = Catalog.Full();
+            change(catalog);
+            await using var server = catalog.Serve();
+            await using var c = await OpenAsync(server, "shop");
+            var ex = await Assert.ThrowsAsync<CassandraValueException>(async () => { await Provider.ListDatabasesAsync(c, Bound()); await Provider.Metadata.GetStampsAsync(c, Bound()); });
+            Assert.Contains(" characters, more than Querithm reads", ex.Message);
+            Assert.InRange(ex.Message.Length, 1, 300);
+        }
+    }
+
+    /// <summary>S10: 5,000 aggregates and as many functions of one name took half a minute, and a Cancel was not looked at.</summary>
+    [Fact]
+    public async Task Thousands_of_routines_of_one_name_are_read_in_one_pass()
+    {
+        const int many = 5_000;
+        var catalog = new Catalog
+        {
+            Functions = [.. Enumerable.Range(0, many).Select(i => ("shop", "f", new[] { $"s{i}", "int" }, new[] { "s", "v" }, $"s{i}", "return s;"))],
+            Aggregates = [.. Enumerable.Range(0, many).Select(i => ("shop", $"a{i}", new[] { "int" }, "f", $"s{i}", (string?)null, $"s{i}"))],
+            Described = [.. Enumerable.Range(0, many).Select(i => ("function", $"f(s{i}, int)", $"CREATE FUNCTION shop.f(s s{i}, v int) … AS $$ return s; $$;"))],
+        };
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var last = new ObjectRef { Schema = "shop", Name = $"a{many - 1}", Kind = ObjectKind.Func };
+        Assert.Equal("f", Assert.Single(await Provider.Metadata.GetDependenciesAsync(c, last, Bound())).Object.Name);
+        var all = await Provider.Scripter.ScriptAsync(c, last with { Name = "f" }, ScriptKind.Alter, Bound());
+        Assert.Equal(many, all.Split("CREATE OR REPLACE FUNCTION").Length - 1);
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, TestTime.Of(TimeSpan.FromSeconds(10)));
+        var read = await CassandraCatalog.ReadAsync(c, "shop", Bound());
+        Assert.Throws<OperationCanceledException>(() => read.Uses(new CancellationToken(true)).Count());
+    }
+
+    /// <summary>Whatever else a server's text holds: one that reads as two statements is not opened as a script of one object.</summary>
+    [Fact]
+    public async Task A_text_of_the_server_that_reads_as_two_statements_is_refused()
+    {
+        var catalog = Catalog.Full();
+        catalog.Described = [("type", "addr", "CREATE TYPE shop.addr (a int); DROP TABLE shop.orders;"), ("materialized_view", "a_view", "CREATE MATERIALIZED VIEW shop.a_view AS \u2026; GRANT x TO y;")];
+        await using var server = catalog.Serve();
+        await using var c = await OpenAsync(server, "shop");
+        var stamps = await Provider.Metadata.GetStampsAsync(c, Bound());
+        foreach (var name in new[] { "addr", "a_view" })
+        {
+            var o = stamps.Where(s => s.Name == name).Select(s => new ObjectRef { Schema = "shop", Name = s.Name, Kind = s.Kind, ObjectId = s.Id }).Single();
+            Assert.Equal(CassandraMetadata.NotOneStatement, (await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Scripter.ScriptAsync(c, o, ScriptKind.Create, Bound()))).Message);
+            Assert.Empty(await Provider.Metadata.GetDefinitionsAsync(c, [o.ObjectId!.Value], Bound()));
+        }
+    }
 
     [Fact]
     public async Task Every_kind_is_scripted_as_the_server_can_read_it_and_the_rest_says_why_not()

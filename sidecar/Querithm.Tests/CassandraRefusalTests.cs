@@ -30,7 +30,7 @@ public sealed class CassandraRefusalTests
     {
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
-        var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = await h.OpenAsync(TestCassandra.Fake(server, "ks"), "right") });
+        var caps = await h.Rpc.SessionCapabilities(new SessionRef { SessionId = await h.OpenAsync(TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password) });
         Assert.Equal((false, Transactions), (caps.Transactions.Available, caps.Transactions.Reason));
         Assert.Equal((false, Plan), (caps.EstimatedPlan.Available, caps.EstimatedPlan.Reason));
         Assert.Equal((false, Plan), (caps.ActualPlan.Available, caps.ActualPlan.Reason));
@@ -54,7 +54,7 @@ public sealed class CassandraRefusalTests
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
         var profile = await h.Rpc.ProfileSave(TestCassandra.Fake(server, "ks"));
-        var sid = await h.OpenAsync(profile, "right");
+        var sid = await h.OpenAsync(profile, FakeCassandraServer.Password);
         var session = new SessionRef { SessionId = sid };
         async Task Refused(string reason, Func<Task> call)
         {
@@ -143,6 +143,25 @@ public sealed class CassandraRefusalTests
             Assert.NotNull(ProfileRules.Check(With(level), p));
     }
 
+    /// <summary>What Core asks an engine once and builds on (plan §5.2).</summary>
+    [Fact]
+    public async Task What_the_provider_says_of_itself()
+    {
+        IDbProvider p = new CassandraProvider();
+        Assert.True(p.StopOnBatchError);
+        Assert.True(p.CloseAbortsCommand);
+        Assert.Equal(ConnectionLifetime.Pooled, p.LifetimeFor(new Profile { Id = "p", Name = "c", Engine = Engine.Cassandra, Host = "h", Auth = AuthKind.Password }));
+        Assert.False(p.DatabaseScopedConnections);
+        Assert.Null(p.LinkedServers);
+        Assert.Null(p.RenameScripts);
+        Assert.Null(p.Traits.DefaultDatabase);
+        Assert.Null(p.Traits.DefaultSchema);
+        Assert.False(p.Traits.ReadsRemainingRows);
+        await using var none = new CassandraConnection(CassandraConnections.SettingsOf(new Profile { Id = "p", Name = "c", Engine = Engine.Cassandra, Host = "h", Auth = AuthKind.Password }, null, null));
+        Assert.Null(await p.GetSpidAsync(none, CancellationToken.None));
+        Assert.Null(p.CurrentDatabase(none));
+    }
+
     /// <summary>cqlsh commands never reach the server, and say what to do instead.</summary>
     [Theory]
     [InlineData("COPY t TO 'x.csv'", CqlRefusals.Copy)]
@@ -153,7 +172,7 @@ public sealed class CassandraRefusalTests
     {
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
-        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks"), "right");
+        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password);
         var ex = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT k FROM t;\n" + text }));
         Assert.Equal(reason, ex.Message);
         Assert.Empty(server.Statements);

@@ -15,12 +15,16 @@ namespace Querithm.Providers.Cassandra;
 /// server with 1 GB of heap out of memory (spike S0 row 6), and the size of the first rows cannot be known beforehand.
 /// An aggregate has the size its table asks for (<see cref="CassandraCommand.AggregatePage"/>): what it reads cannot be seen here.
 /// A read of Querithm's own starts with the largest page (<see cref="CassandraCommand.FullPages"/>).
+/// Large rows may stand behind thousands of small ones, and then a page is more than the server can put together in its time: it is
+/// asked for once more with a fiftieth of the rows, which is safe for a read (stress test of S10).
 /// </summary>
 internal sealed class CassandraPages(CassandraCommand command, CqlStatement statement)
 {
     public const int FirstPage = 10, LargestPage = 5_000, PageBytes = 4 * 1024 * 1024;
 
     int _next = command.FullPages ? LargestPage : FirstPage;
+    /// <summary>The most rows a page is asked for from here on: a fifth of a size the server could not read, so that happens four times at most.</summary>
+    int _most = LargestPage;
     int _page = 1;
     long _rows;
     byte[]? _state;
@@ -47,6 +51,14 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         var ask = command.AggregatePage > 0 ? command.AggregatePage : (int)Math.Min(_next, Room);
         CqlResult page;
         try { page = await SendAsync(ask, ct).ConfigureAwait(false); }
+        catch (CassandraServerException ex) when (ex.Code is CqlError.ReadTimeout or CqlError.ReadFailure && ask > FirstPage && command.AggregatePage == 0
+            && (_started || command.Writes == false) && !command.StopRequested && !ct.IsCancellationRequested)
+        {
+            var fewer = Math.Max(FirstPage, ask / 50);
+            command.Owner.Warn(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"The server could not read {ask:N0} rows at a time, so Querithm asked for {fewer:N0}. Rows of very different sizes, or many deleted ones, can cause this."));
+            (_next, _most) = (fewer, Math.Max(FirstPage, ask / 5));
+            return await NextAsync(ct).ConfigureAwait(false);
+        }
         catch (CassandraServerException ex) when (ex.Code == CqlError.Unprepared && statement.PreparedId != null)
         {
             // The server forgot the statement (its cache is full, the schema changed), so it ran nothing: preparing it again and
@@ -63,7 +75,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         _columns ??= page.Columns;
         _state = page.PagingState;
         _rows += page.RowCount;
-        _next = NextSize(ask, page.RowCount, page.Bytes);
+        _next = Math.Min(_most, NextSize(ask, page.RowCount, page.Bytes));
         return page;
     }
 
@@ -71,7 +83,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
     {
         var connection = command.Owner;
         var w = connection.Request(statement.PreparedId != null ? CqlOpcode.Execute : CqlOpcode.Query,
-            command.Tracing && connection.Traces.Ask(this) ? CqlFrameFlags.Tracing : CqlFrameFlags.None);
+            command.Tracing && connection.Traces.Ask(this, command.HoldsSecret) ? CqlFrameFlags.Tracing : CqlFrameFlags.None);
         if (statement.PreparedId is { } id) w.ShortBytes(id);
         else w.LongString(statement.Text);
         CassandraConnection.WriteParameters(w, command.Consistency, command.SerialConsistency, statement.Values, pageSize, _state);
@@ -152,7 +164,7 @@ internal sealed class CassandraDataReader : DbDataReader
     Exception? _failed;
     int _row = -1;
     int _next;
-    long _read;
+    long _read, _bytes;
     bool _closed;
 
     public CassandraDataReader(CassandraCommand command, CassandraPages pages, CqlResult first, CancellationToken run)
@@ -183,6 +195,12 @@ internal sealed class CassandraDataReader : DbDataReader
         _applied = applied is [1];
         if (applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
     }
+
+    /// <summary>The characters of the texts read so far.</summary>
+    long _chars;
+
+    /// <summary>What the rows so far cost a caller that keeps them (<see cref="CassandraLimits.MaxCatalogBytes"/>), each row <paramref name="row"/> beside its cells.</summary>
+    internal long Cost(int row) => Math.Max(_bytes, 2 * _chars) + _read * (row + _columns.Length * CassandraLimits.CellCost);
 
     public override int FieldCount => _columns.Length;
     public override bool HasRows { get; }
@@ -250,6 +268,7 @@ internal sealed class CassandraDataReader : DbDataReader
         }
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
         _next += r.Position;
+        _bytes += r.Position;
         _row++;
         _read++;
     }
@@ -376,7 +395,7 @@ internal sealed class CassandraDataReader : DbDataReader
     T Typed<T>(int ordinal, Decoder<T> decode, CqlKind kind, CqlKind orKind)
     {
         var c = _columns[ordinal];
-        if (c.Type.Kind != kind && c.Type.Kind != orKind) throw new InvalidCastException($"A {c.Type} column does not hold {typeof(T).Name}.");
+        if (c.Type.Kind != kind && c.Type.Kind != orKind) throw new InvalidCastException($"A {Shown(c.Type)} column does not hold {typeof(T).Name}.");
         var cell = Cell(ordinal);
         if (cell.IsEmpty)
             throw new CassandraValueException($"The column {Shown(c)} holds an empty value (no bytes, but not null), which a column of type {c.Type} cannot show. Select it as {c.Type}AsBlob({Shown(c)}) to see it.");
@@ -384,6 +403,7 @@ internal sealed class CassandraDataReader : DbDataReader
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
     }
 
+    static string Shown(CqlType t) => CassandraErrors.Shorten(t.ToString(), 200);
     static string Shown(CqlColumn c) => CassandraErrors.Shorten(CassandraValues.Name(c.Name), 100);
 
     public override bool GetBoolean(int ordinal) => Typed(ordinal, CassandraValues.Boolean, CqlKind.Boolean, CqlKind.Boolean);
@@ -420,7 +440,12 @@ internal sealed class CassandraDataReader : DbDataReader
     public override string GetString(int ordinal)
     {
         var c = _columns[ordinal];
-        try { return CassandraValues.Show(c.Type, Cell(ordinal)); }
+        try
+        {
+            var text = CassandraValues.Show(c.Type, Cell(ordinal));
+            _chars += text.Length;
+            return text;
+        }
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
         catch (CassandraValueException ex)
         {
@@ -436,7 +461,7 @@ internal sealed class CassandraDataReader : DbDataReader
     {
         var length = Cell(ordinal).Length;
         return _columns[ordinal].Type.Kind == CqlKind.Blob ? new MemoryStream(_page!.Buffer, _at[ordinal], length, writable: false)
-            : throw new InvalidCastException($"A {_columns[ordinal].Type} column holds no bytes.");
+            : throw new InvalidCastException($"A {Shown(_columns[ordinal].Type)} column holds no bytes.");
     }
 
     public override object GetValue(int ordinal)

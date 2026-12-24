@@ -295,6 +295,16 @@ public class ProfileModelTests
         Assert.Equal(("invalidProfile", "host"), (badHost.Code, FieldOf(badHost)));
         var longHost = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, new string('h', ProfileRules.MaxHostLength + 1))));
         Assert.Equal("host", FieldOf(longHost));
+        // S10: a pasted address with a password in it was saved as the host, in plain text.
+        foreach (var address in new[] { "scheme://u:Hunter2!@db", "u:Hunter2!@db", "https://db", "//u:Hunter2!@db:5432/shop" })
+        {
+            var pasted = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, address)));
+            Assert.Equal(("invalidProfile", "host"), (pasted.Code, FieldOf(pasted)));
+            Assert.DoesNotContain("Hunter2", pasted.Message, StringComparison.Ordinal);
+            Assert.Equal("sshHost", FieldOf(await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, ssh: new SshSettings { Host = address, Username = "u" })))));
+        }
+        foreach (var socket in new[] { "/var/run/db@1", "@QuerithmSocket" }) await host.Rpc.ProfileSave(P(null, socket));
+        Assert.Equal("host", FieldOf(await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, "@u:Hunter2!@db")))));
         var sshPort = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, ssh: new SshSettings { Host = "bastion", Port = 99999, Username = "u" })));
         Assert.Equal(("invalidProfile", "sshPort"), (sshPort.Code, FieldOf(sshPort)));
         // The edges, the engine's default (no port) and an empty host (the driver's default) are kept.

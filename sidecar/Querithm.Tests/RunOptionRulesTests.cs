@@ -72,7 +72,7 @@ public sealed class RunOptionRulesTests
     {
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
-        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks") with { Environment = EnvironmentKind.Prod }, "right");
+        var sid = await h.OpenAsync(TestCassandra.Fake(server, "ks") with { Environment = EnvironmentKind.Prod }, FakeCassandraServer.Password);
         var ex = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "TRUNCATE t", Options = new() { Consistency = "MOST" } }));
         Assert.Equal("invalid", ex.Code);
         Assert.Empty(server.Statements);

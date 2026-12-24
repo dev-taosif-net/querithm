@@ -17,6 +17,7 @@ internal sealed class CassandraTraces(CassandraConnection connection)
     internal const int MaxRequests = 20;
     internal const int MaxEvents = 1_000;
     const int MaxActivityChars = 1_000;
+    internal const string Withheld = "A statement that may hold a password or another secret is not traced: the server would keep its text and parameters with the trace for a day, where other roles may read them.";
 
     /// <summary>One traced request: the statement's place in the run and its page, both from 1.</summary>
     readonly record struct Traced(Guid Id, int Statement, int Page);
@@ -24,7 +25,7 @@ internal sealed class CassandraTraces(CassandraConnection connection)
     readonly List<Traced> _traced = [];
     CassandraPages? _last;
     int _statement, _asked;
-    bool _more;
+    bool _more, _withheld;
 
     /// <summary>How long a run waits for the server to finish writing its traces. Settable for tests.</summary>
     internal TimeSpan Limit { get; set; } = TimeSpan.FromSeconds(5);
@@ -32,10 +33,11 @@ internal sealed class CassandraTraces(CassandraConnection connection)
     internal TimeSpan Grace { get; set; } = TimeSpan.FromSeconds(5);
     static readonly TimeSpan FirstPause = TimeSpan.FromMilliseconds(10), LongestPause = TimeSpan.FromMilliseconds(250);
 
-    /// <summary>Whether the next request of a traced statement asks for a trace.</summary>
-    public bool Ask(CassandraPages pages)
+    /// <summary>Whether the next request of a traced statement asks for a trace. One that holds a secret does not (<see cref="Withheld"/>).</summary>
+    public bool Ask(CassandraPages pages, bool holdsSecret)
     {
         if (_last != pages) (_last, _statement) = (pages, _statement + 1);
+        if (holdsSecret) { _withheld = true; return false; }
         if (_asked == MaxRequests) { _more = true; return false; }
         _asked++;
         return true;
@@ -51,7 +53,7 @@ internal sealed class CassandraTraces(CassandraConnection connection)
     public void Clear()
     {
         _traced.Clear();
-        (_last, _statement, _asked, _more) = (null, 0, 0, false);
+        (_last, _statement, _asked, _more, _withheld) = (null, 0, 0, false, false);
     }
 
     /// <summary>
@@ -60,11 +62,12 @@ internal sealed class CassandraTraces(CassandraConnection connection)
     /// </summary>
     public async Task<IReadOnlyList<ProviderMessage>> ReadAsync(CancellationToken ct)
     {
-        if (_asked == 0) return [];
-        var (traced, more) = (_traced.ToArray(), _more);
-        Clear();
-        if (traced.Length == 0) return [new(Severity.Warning, "Tracing was on, but the server sent no trace.")];
         var said = new List<ProviderMessage>();
+        if (_withheld) said.Add(new(Severity.Info, Withheld));
+        var (traced, asked, statements, more) = (_traced.ToArray(), _asked, _statement, _more);
+        Clear();
+        if (asked == 0) return said;
+        if (traced.Length == 0) return [.. said, new(Severity.Warning, "Tracing was on, but the server sent no trace.")];
         var waited = Stopwatch.StartNew();
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(Limit + Grace);
@@ -81,7 +84,7 @@ internal sealed class CassandraTraces(CassandraConnection connection)
                     said.Add(new(Severity.Info, $"{left} more of this run's traces {(left == 1 ? "is" : "are")} not shown: {why}."));
                     break;
                 }
-                var name = traced.Length == 1 && !more ? "Trace" : $"Trace of statement {traced[i].Statement}, page {traced[i].Page}";
+                var name = statements == 1 && traced.Length == 1 && !more ? "Trace" : $"Trace of statement {traced[i].Statement}, page {traced[i].Page}";
                 room -= await ReadAsync(traced[i].Id, name, room, waited, said, limit.Token).ConfigureAwait(false);
             }
             if (more) said.Add(new(Severity.Info, $"Only the first {MaxRequests} requests of a run are traced; the later ones ran without."));

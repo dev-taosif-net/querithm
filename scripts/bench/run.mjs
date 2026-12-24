@@ -13,6 +13,7 @@
 //   pnpm bench -- --tidb       # TiDB per-engine metrics only (the tidb fixture, --profile tidb)
 //   pnpm bench -- --cockroach  # CockroachDB per-engine metrics only (Phase D6; the fixture's --profile cockroach)
 //   pnpm bench -- --clickhouse # ClickHouse per-engine metrics only (the clickhouse fixture, --profile clickhouse)
+//   pnpm bench -- --no-cassandra  # everything but Cassandra (its nodes are not up)
 //   pnpm bench -- --cassandra  # Cassandra per-engine metrics only (Phase D8; the fixture's 4.1 and 5.0 nodes, --profile cassandra)
 //   pnpm bench -- --tier1      # tier-1 completion metrics only (4b: the completion engine under node, no Docker, no sidecar)
 //   pnpm bench -- --completion # completion accuracy, keys saved and latency on the corpus of scripts/bench/completion (#43: no Docker, no sidecar)
@@ -38,6 +39,8 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", ".
 const args = process.argv.slice(2);
 const only = args.includes("--engine") ? "engine" : args.includes("--ui") ? "ui" : args.includes("--editor-ui") ? "editorui" : args.includes("--sqlite") ? "sqlite" : args.includes("--mysql") ? "mysql" : args.includes("--duckdb") ? "duckdb" : args.includes("--oracle") ? "oracle" : args.includes("--tidb") ? "tidb" : args.includes("--cockroach") ? "cockroach" : args.includes("--clickhouse") ? "clickhouse" : args.includes("--cassandra") ? "cassandra" : args.includes("--tier1") ? "tier1" : args.includes("--completion") ? "completion" : "all";
 const appBin = args.includes("--app") ? args[args.indexOf("--app") + 1] : null;
+/** For a machine where Cassandra's nodes are not up: CI measures it in a job of its own. */
+const withoutCassandra = args.includes("--no-cassandra");
 const RUNS = 5;
 
 const MSSQL = { host: process.env.QUERITHM_IT_MSSQL_HOST || "localhost", port: Number(process.env.QUERITHM_IT_MSSQL_PORT || 14333), user: "sa", password: fixturePassword("mssql"), db: "SalesDB" };
@@ -2887,7 +2890,7 @@ if (only === "cockroach") await cockroachMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.
 const stepErrors = [];
 if ((only === "all" || only === "engine" || only === "clickhouse") && (await clickhouseMetrics())) stepErrors.push("clickhouse");
-if ((only === "all" || only === "engine" || only === "cassandra") && (await cassandraMetrics()).length) stepErrors.push("cassandra");
+if (((only === "all" || only === "engine") && !withoutCassandra || only === "cassandra") && (await cassandraMetrics()).length) stepErrors.push("cassandra");
 if (only === "engine" || only === "all") await capAndIdleMetrics().catch((e) => {
   stepErrors.push("row limit / idle memory");
   for (const k of ["11cap", "2b"]) if (!results[k]) results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };

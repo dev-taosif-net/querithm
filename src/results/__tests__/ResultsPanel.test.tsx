@@ -133,7 +133,7 @@ describe("ResultsPanel: runs without result sets show their summary in place (th
     ["running", {}, /Executing/],
     ["streaming", {}, /Executing/],
     ["done", { affectedRows: 5000 }, /5,000 rows affected/],
-    ["done", {}, /returned no result set/],
+    ["done", {}, /^The statement returned no result set\.$/],
     ["cancelled", {}, /Cancelled before any result set/],
   ])("state %s", (state, extra, re) => {
     useExecutions.setState({ views: { e1: view("e1", { state: state as never, ...extra }) } });

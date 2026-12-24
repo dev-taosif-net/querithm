@@ -123,7 +123,12 @@ internal sealed class CqlResult : IDisposable
     {
         var flags = r.Int();
         var n = ColumnCount(r.Int());
-        if ((flags & MorePages) != 0) PagingState = r.Bytes(out var state) ? state.ToArray() : throw new CassandraProtocolException("more pages without a paging state");
+        if ((flags & MorePages) != 0)
+        {
+            if (!r.Bytes(out var state)) throw new CassandraProtocolException("more pages without a paging state");
+            if (state.Length > CassandraLimits.MaxPagingStateBytes) throw new CassandraProtocolException($"a paging state of {state.Length:N0} bytes");
+            PagingState = state.ToArray();
+        }
         if ((flags & NoMetadata) != 0) throw new CassandraProtocolException("rows without their columns");
         Columns = Specs(ref r, (flags & GlobalTable) != 0, n);
         if (known != null && !Same(known, Columns)) throw new CassandraValueException("The table's columns changed while its rows were being read, so the rest was not read. Run it again.");

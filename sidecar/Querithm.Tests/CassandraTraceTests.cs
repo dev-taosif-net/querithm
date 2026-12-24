@@ -21,7 +21,7 @@ public sealed class CassandraTraceTests
     static async Task<(TestCassandra.Host Host, string Session)> OpenAsync(FakeCassandraServer server)
     {
         var h = new TestCassandra.Host();
-        return (h, await h.OpenAsync(TestCassandra.Fake(server, "ks"), "right"));
+        return (h, await h.OpenAsync(TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password));
     }
 
     static string[] Infos(TestCassandra.Host.Ran ran) => [.. ran.Messages.Where(m => m.Severity == Severity.Info).Select(m => m.Message)];
@@ -48,7 +48,7 @@ public sealed class CassandraTraceTests
         await using var server = new FakeCassandraServer();
         await using var h = new TestCassandra.Host();
         var profile = await h.Rpc.ProfileSave(TestCassandra.Fake(server, "ks") with { Options = new() { [CassandraConnections.ConsistencyOption] = "LOCAL_QUORUM" } });
-        string first = await h.OpenAsync(profile, "right"), second = await h.OpenAsync(profile, "right");
+        string first = await h.OpenAsync(profile, FakeCassandraServer.Password), second = await h.OpenAsync(profile, FakeCassandraServer.Password);
         Assert.Equal(Header, Infos(await h.OkAsync(first, Insert, new ExecuteOptions { Consistency = "ALL", SerialConsistency = "LOCAL_SERIAL", Tracing = true }))[0]);
         Assert.Empty((await h.OkAsync(second, Insert)).Messages);
         Assert.Empty((await h.OkAsync(first, Insert)).Messages);
@@ -99,6 +99,41 @@ public sealed class CassandraTraceTests
         await using var _ = h;
         Assert.Empty((await h.OkAsync(sid, Select, new ExecuteOptions { Tracing = tracing })).Messages);
         Assert.DoesNotContain(server.Requests, q => TraceFlag(q) || IsTraceRead(q));
+    }
+
+    /// <summary>The server keeps a trace for a day, with the statement's text in it, and other roles may read it.</summary>
+    [Fact]
+    public async Task A_statement_with_a_password_is_not_traced()
+    {
+        await using var server = new FakeCassandraServer();
+        var (h, sid) = await OpenAsync(server);
+        await using var _ = h;
+        var ran = await h.OkAsync(sid, "ALTER ROLE r WITH PASSWORD = 'hunter2-secret';\n" + Select, Traced);
+        Assert.Equal([Select], server.Requests.Where(TraceFlag).Select(q => q.Text.TrimEnd()));
+        Assert.Equal([CassandraTraces.Withheld, Header.Replace("Trace:", "Trace of statement 2, page 1:", StringComparison.Ordinal)], Infos(ran).Take(2));
+        // Alone, it is told as well: nothing else says why there is no trace.
+        Assert.Equal([CassandraTraces.Withheld], Infos(await h.OkAsync(sid, "CREATE ROLE r WITH PASSWORD = 'x' AND LOGIN = true", Traced)));
+        Assert.Empty(ran.Warnings);
+    }
+
+    /// <summary>A trace keeps the values of the parameters too.</summary>
+    [Fact]
+    public async Task A_password_given_as_a_parameter_is_not_traced()
+    {
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (q.Opcode != Prepare) return false;
+                await peer.PreparedAsync([1], ("p", "000D"));
+                return true;
+            },
+        };
+        var (h, sid) = await OpenAsync(server);
+        await using var _ = h;
+        var ran = await h.OkAsync(sid, "UPDATE t SET password = :p WHERE k = 1", Traced with { Parameters = [new() { Name = ":p", Value = "hunter2" }] });
+        Assert.False(TraceFlag(Assert.Single(server.Requests, q => q.Opcode == Execute)));
+        Assert.Equal([CassandraTraces.Withheld], Infos(ran));
     }
 
     /// <summary>Statements and pages are told apart, a prepared one included; PREPARE itself is not traced.</summary>
@@ -343,7 +378,7 @@ public sealed class CassandraTraceTests
 
     static async Task<CassandraConnection> ClientAsync(FakeCassandraServer server)
     {
-        var c = CassandraConnections.Create(TestCassandra.Fake(server, "ks"), "right", null);
+        var c = CassandraConnections.Create(TestCassandra.Fake(server, "ks"), FakeCassandraServer.Password, null);
         await c.OpenAsync(CancellationToken.None).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
         return c;
     }

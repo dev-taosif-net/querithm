@@ -400,11 +400,13 @@ public sealed class OracleLanguageService : IDialectService
         if (!SecretRedaction.MayContainSecrets(text, SecretSyntax)) return new Redaction(text, []);
         var significant = OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
         var list = new List<RedactToken>(significant.Count);
+        var identified = false; // an IDENTIFIED stands before
         for (var i = 0; i < significant.Count; i++)
         {
             var t = significant[i];
+            identified |= i > 0 && significant[i - 1].Is("IDENTIFIED");
             var password = i >= 2 && significant[i - 1].Is("BY") && significant[i - 2].Is("IDENTIFIED") && !t.Is("VALUES")
-                || i >= 1 && significant[i - 1].Is("REPLACE") && significant.Take(i).Any(x => x.Is("IDENTIFIED"))
+                || i >= 1 && identified && significant[i - 1].Is("REPLACE")
                 || i >= 2 && significant[i - 1].IsP("/") && (significant[0].Is("CONNECT") || significant[0].Is("CONN"));
             if (password && t.Kind is OracleTokenKind.Word or OracleTokenKind.QuotedIdent or OracleTokenKind.Number)
             {

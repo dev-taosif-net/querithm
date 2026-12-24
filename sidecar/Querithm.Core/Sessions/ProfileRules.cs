@@ -260,11 +260,13 @@ public static class ProfileRules
     {
         if (p.Port is { } port && !ValidPort(port)) return new("The port must be a whole number from 1 to 65535.", "port");
         if (p.Host is { } host && !ValidHost(host)) return new(HostRule("host"), "host");
+        if (p.Host is not (['/'] or ['/', not '/', ..]) && IsAddress(p.Host is ['@', .. var socket] ? socket : p.Host)) return new(NameOnly("host"), "host");
         if (p.Ssh is { } ssh)
         {
             if (ssh.Port is { } sp && !ValidPort(sp)) return new("The SSH port must be a whole number from 1 to 65535.", "sshPort");
             if (string.IsNullOrWhiteSpace(ssh.Host)) return new("Enter the SSH server's host name.", "sshHost");
             if (!ValidHost(ssh.Host)) return new(HostRule("SSH host"), "sshHost");
+            if (IsAddress(ssh.Host)) return new(NameOnly("SSH host"), "sshHost");
             if (string.IsNullOrWhiteSpace(ssh.Username)) return new("Enter the user name for the SSH server.", "sshUsername");
             if (!string.IsNullOrEmpty(ssh.KeyPath) && !LocalPath(ssh.KeyPath))
                 return new("The SSH key must be a file on this computer, named by its full path (not a network share, device path or URL).", "sshKeyPath");
@@ -274,6 +276,15 @@ public static class ProfileRules
 
     static string HostRule(string what) =>
         $"The {what} must be at most {MaxHostLength} characters, without line breaks, control characters or invisible formatting characters.";
+
+    /// <summary>
+    /// <c>scheme://user:password@host</c> or a part of it, pasted into the host: a profile is saved in plain text, so a password
+    /// must not get into it that way (§13 rule 1, Phase D8 S10). No server's name has these characters; the path of a Unix socket may,
+    /// and Linux writes a socket without a file as <c>@name</c>.
+    /// </summary>
+    static bool IsAddress(string? host) => host != null && (host.Contains('@') || host.Contains("://", StringComparison.Ordinal));
+
+    static string NameOnly(string what) => $"The {what} is a name or an address alone, without \"://\" or \"@\". Put the user name and the password in their own fields.";
 
     static bool ValidPort(int port) => port is >= 1 and <= 65535;
 

@@ -885,7 +885,15 @@ public sealed class SessionManager : IAsyncDisposable
             {
                 if (s.Pinned is { } pinned) // else its transaction ended meanwhile: switched as a tab without one, below
                 {
-                    await s.Provider.ChangeDatabaseAsync(pinned.Db, p.Database, linked.Token).ConfigureAwait(false);
+                    try { await s.Provider.ChangeDatabaseAsync(pinned.Db, p.Database, linked.Token).ConfigureAwait(false); }
+                    catch (Exception ex) when (!pinned.OpenAfter(ex))
+                    {
+                        var hadTransaction = s.TxState != TxState.None;
+                        await ConnectionLostAsync(s, pinned).ConfigureAwait(false);
+                        _notifier.Notify("session.stateChanged", s.State());
+                        if (hadTransaction) throw new QuerithmException("txLost", "The connection broke: the transaction that was open on this tab is gone (the server rolled it back).");
+                        throw;
+                    }
                     s.Database = s.Provider.CurrentDatabase(pinned.Db) ?? p.Database;
                     switched = true;
                 }
@@ -1022,8 +1030,9 @@ public sealed class SessionManager : IAsyncDisposable
                 if (s.TxState == TxState.Open) return s.State();
                 var (conn, borrowed) = await AcquireAsync(s, null, token).ConfigureAwait(false);
                 try { await s.Provider.Transactions.BeginAsync(conn.Db, token).ConfigureAwait(false); }
-                catch
+                catch (Exception ex)
                 {
+                    conn.OpenAfter(ex);
                     // A failed BEGIN may still have left something open: the pool reads the state before reusing it.
                     await ReleaseAsync(s, conn, borrowed).ConfigureAwait(false);
                     throw;
@@ -1080,7 +1089,7 @@ public sealed class SessionManager : IAsyncDisposable
                 catch (Exception ex)
                 {
                     var what = commit ? "COMMIT" : "ROLLBACK";
-                    if (!pinned.IsOpen)
+                    if (!pinned.OpenAfter(ex))
                     {
                         // The connection went with it: nothing is open any more, but a COMMIT may or may not have reached
                         // the server before it did.
@@ -1185,10 +1194,11 @@ public sealed class SessionManager : IAsyncDisposable
             // The tab is closing and takes the connection, and what is open on it, with it: nothing to undo or read.
             if (s.Closed) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
-            if (!guarded && !cancelled) throw;
+            var open = conn.OpenAfter(ex);
+            if (open && !guarded && !cancelled) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
-            if (guarded && conn.IsOpen)
+            if (open && guarded)
                 try
                 {
                     await tx.RollbackToSavepointAsync(conn.Db, ReadSavepoint, limit.Token).ConfigureAwait(false);
@@ -1235,7 +1245,7 @@ public sealed class SessionManager : IAsyncDisposable
         {
             _log.LogWarning("Could not read transaction state: {Message}", ex.Message);
             said = false;
-            state = conn.IsOpen ? TxState.Unknown : TxState.None;
+            state = conn.OpenAfter(ex) ? TxState.Unknown : TxState.None;
         }
         if (s.Closed && state != TxState.None)
         {

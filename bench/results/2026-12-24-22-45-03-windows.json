@@ -1,0 +1,134 @@
+{
+  "date": "2026-12-24T22:45:03.540Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11cold.duckdb": {
+      "metric": "DuckDB: execute → first batch on a new tab's own connection (new file, open + policy + SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 90.59,
+      "pass": true,
+      "samples": [
+        599.7,
+        91.8,
+        89,
+        84.4,
+        71.7,
+        94.6,
+        91.9,
+        87.7,
+        67,
+        86.6,
+        97.7,
+        90.8,
+        96,
+        89.6,
+        90.6
+      ]
+    },
+    "9.duckdb": {
+      "metric": "DuckDB: metadata snapshot load from SQLite (600 tables, 150 views)",
+      "unit": "ms",
+      "target": 80,
+      "value": 12.44,
+      "pass": true,
+      "objects": 750,
+      "samples": [
+        82.36340000000018,
+        14.257800000000316,
+        11.719300000000658,
+        12.44000000000051,
+        12.264499999999316
+      ]
+    },
+    "10.duckdb": {
+      "metric": "DuckDB: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 47.62,
+      "pass": true,
+      "samples": [
+        47.18069999999989,
+        56.90390000000025,
+        52.47479999999996,
+        45.293900000000576,
+        47.61989999999969
+      ]
+    },
+    "15.duckdb": {
+      "metric": "DuckDB: cancel latency (duckdb_interrupt)",
+      "unit": "ms",
+      "target": 500,
+      "value": 2.54,
+      "pass": true,
+      "samples": [
+        5.076600000000326,
+        2.6026999999994587,
+        1.6595000000015716,
+        2.01010000000133,
+        2.5415000000011787
+      ]
+    },
+    "23.duckdb": {
+      "metric": "DuckDB: import 100k × 10 CSV into a new table (appender, median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 860.77,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        861,
+        976,
+        706
+      ]
+    },
+    "5.duckdb": {
+      "metric": "DuckDB: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 21.04,
+      "pass": true,
+      "p95": 21.040799999998853,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "24.duckdb": {
+      "metric": "DuckDB: find usages of a column a view reads + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 10.73,
+      "pass": true,
+      "objectsScanned": 1,
+      "hits": 126,
+      "samples": [
+        9.1,
+        19.4,
+        9.2,
+        24,
+        6.1,
+        28.9,
+        10.7
+      ]
+    },
+    "20.duckdb": {
+      "metric": "DuckDB: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 1.38,
+      "pass": true,
+      "samples": [
+        15.822199999998702,
+        1.8786000000000058,
+        1.3836000000010245,
+        1.3191999999999098,
+        6.615499999999884,
+        1.6540999999997439,
+        1.3586000000013883
+      ]
+    }
+  }
+}
