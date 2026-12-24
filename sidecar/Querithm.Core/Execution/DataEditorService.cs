@@ -286,7 +286,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                         // Stopped before the savepoint existed (TiDB's KILL ends it with an error): nothing to undo.
                         throw new QuerithmException("cancelled", "The grid changes were cancelled: nothing was written.");
                     }
-                    catch (DbException ex) when (tx.Traits.FailedStatementAbortsTransaction && ctx.Connection.IsOpen)
+                    catch (DbException ex) when (tx.Traits.FailedStatementAbortsTransaction && ctx.Connection.OpenAfter(ex))
                     {
                         // PostgreSQL / CockroachDB: a statement of the user's transaction already failed (25P02), so the
                         // server refuses every statement, this SAVEPOINT too, until the transaction is rolled back. Nothing
@@ -350,7 +350,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                     }
                 }
                 // A cancel, a lost connection or anything else unexpected ends the patch through the catch below.
-                catch (Exception ex) when (ex is DbException or InvalidOperationException && !ctx.Ct.IsCancellationRequested && ctx.Connection.IsOpen)
+                catch (Exception ex) when (ex is DbException or InvalidOperationException && !ctx.Ct.IsCancellationRequested && ctx.Connection.OpenAfter(ex))
                 {
                     lock (errors) errors.Add(session.Provider.TranslateException(ex, s.Sql).FirstOrDefault()?.Message ?? ex.Message);
                 }
@@ -437,7 +437,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             log.LogWarning("Finishing the grid changes failed: {Error}", Logging.LogScrubber.Describe(ex));
             // The server answered with an error on a working connection: it refused the COMMIT, so nothing was committed.
             // So did one that found its transaction gone and sent nothing (SQLite / DuckDB, NoTransactionOpenException).
-            var refused = ex is DbException or NoTransactionOpenException && ctx.Connection.IsOpen;
+            var refused = ex is DbException or NoTransactionOpenException && ctx.Connection.OpenAfter(ex);
             await UndoAsync(ctx, inTx).ConfigureAwait(false);
             if (inTx || refused)
                 throw new QuerithmException("applyFailed",

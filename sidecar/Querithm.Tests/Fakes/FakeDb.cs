@@ -432,6 +432,8 @@ public sealed class FakeDbProvider : IDbProvider
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => [new ProviderMessage(Severity.Error, ex.Message)];
 
     /// <summary>Which errors say the write's outcome is unknown (CockroachDB's 40003); null = the interface's default.</summary>
+    public Func<Exception, bool>? ConnectionGoneImpl { get; set; }
+    public bool ConnectionGone(Exception ex) => ConnectionGoneImpl?.Invoke(ex) ?? false;
     public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
     public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
     public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);

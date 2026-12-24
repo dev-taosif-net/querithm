@@ -637,7 +637,9 @@ public sealed class ExecutionService : IAsyncDisposable
         // After the error itself is reported: what of the run may stand although it failed, or its connection went (§7).
         void TellOutcome(Exception? ex, bool closed = false)
         {
-            if (conn == null || lossTold) return;
+            if (conn == null) return;
+            if (ex != null) conn.OpenAfter(ex); // a dead connection is lost now, not when its state says so
+            if (lossTold) return;
             var at = progress.Cut();
             var cut = at.Batch;
             var lost = closed || !conn.IsOpen || exec.Aborting;
@@ -808,7 +810,7 @@ public sealed class ExecutionService : IAsyncDisposable
                             hadError = true;
                             // Read once: a driver may close the connection a moment after it threw, and an error that was cut as one of
                             // too many server messages must not count as told then.
-                            var lost = !conn.IsOpen;
+                            var lost = !conn.OpenAfter(ex);
                             foreach (var m in session.Provider.TranslateException(ex, text))
                             {
                                 int? editorLine = m.Line is > 0 ? batch.StartLine + m.Line.Value - 1 + lineOffset : null;
@@ -1795,6 +1797,7 @@ public sealed class ExecutionService : IAsyncDisposable
         {
             exec.State = ct.IsCancellationRequested ? ExecState.Cancelled : ExecState.Failed;
             error = session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+            conn?.OpenAfter(ex);
             throw;
         }
         finally

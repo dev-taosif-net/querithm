@@ -779,6 +779,14 @@ public sealed partial class SqlServerProvider : IDbProvider
     /// </summary>
     public bool IsCancelError(Exception error) => error is SqlException e && e.Errors.Cast<SqlError>().Any(x => x.Number == 0 && x.Class == 11);
 
+    /// <summary>From severity 20 on the connection is closed, by the server or by the driver, which does it on another thread.</summary>
+    public bool ConnectionGone(Exception ex)
+    {
+        for (var e = ex; e != null; e = e.InnerException)
+            if (e is SqlException sql && sql.Errors.Cast<SqlError>().Any(x => x.Class >= 20)) return true;
+        return false;
+    }
+
     /// <summary>
     /// SqlClient gives no SQLSTATE. The server's own answers are 596 (the session was killed: it rolls back) and errors below
     /// class 20; the driver reports a lost transport as class 20, after the errors of a batch's earlier statements.

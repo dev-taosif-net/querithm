@@ -158,6 +158,34 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         static async Task<(ExecState, int)> Count(Task<(ExecState State, string[] Warnings)> run) => ((await run).State, (await run).Warnings.Length);
     }
 
+    /// <summary>
+    /// SqlClient closes a broken connection a moment later, on another thread. Until then its state reads open and it refuses each
+    /// command: the tab was left in "transaction unknown" on it, and its next BEGIN failed (CI, 2026-12-24). The error says enough.
+    /// </summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task An_error_that_says_the_connection_is_gone_ends_it_though_its_state_still_reads_open(Engine engine)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        rig.Provider.ConnectionGoneImpl = ex => ReferenceEquals(ex, Broken);
+        var refused = 0;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.Connection == rig.Provider.Opened.First() && refused > 0) refused++;
+            if (refused == 0 && !cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            if (refused == 0) { refused = 1; return Task.FromException<FakeResult>(Broken); }
+            return cmd.Connection == rig.Provider.Opened.First() ? Task.FromException<FakeResult>(new InvalidOperationException("The connection's current state is open.")) : Task.FromResult(FakeResult.None);
+        };
+        Assert.Equal([Unknown], (await rig.Run(Insert)).Warnings); // told once
+        Assert.Equal((TxState.None, null, 1), (rig.Session.TxState, rig.Session.Pinned, refused)); // and no command was sent on it again
+        Assert.Equal(System.Data.ConnectionState.Closed, rig.Provider.Opened.First().State);
+        Assert.Equal((ExecState.Done, 0), await Ended(rig.Run(Select)));
+        Assert.Equal(2, rig.Provider.Opened.Count);
+
+        static async Task<(ExecState, int)> Ended(Task<(ExecState State, string[] Warnings)> run) => ((await run).State, (await run).Warnings.Length);
+    }
+
+    static readonly Exception Broken = new FakeDbException("A transport-level error has occurred.");
+
     [Theory, MemberData(nameof(Engines))]
     public async Task A_write_the_server_refused_or_ended_itself_has_a_known_outcome(Engine engine)
     {

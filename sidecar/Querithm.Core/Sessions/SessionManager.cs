@@ -1022,8 +1022,9 @@ public sealed class SessionManager : IAsyncDisposable
                 if (s.TxState == TxState.Open) return s.State();
                 var (conn, borrowed) = await AcquireAsync(s, null, token).ConfigureAwait(false);
                 try { await s.Provider.Transactions.BeginAsync(conn.Db, token).ConfigureAwait(false); }
-                catch
+                catch (Exception ex)
                 {
+                    conn.OpenAfter(ex);
                     // A failed BEGIN may still have left something open: the pool reads the state before reusing it.
                     await ReleaseAsync(s, conn, borrowed).ConfigureAwait(false);
                     throw;
@@ -1080,7 +1081,7 @@ public sealed class SessionManager : IAsyncDisposable
                 catch (Exception ex)
                 {
                     var what = commit ? "COMMIT" : "ROLLBACK";
-                    if (!pinned.IsOpen)
+                    if (!pinned.OpenAfter(ex))
                     {
                         // The connection went with it: nothing is open any more, but a COMMIT may or may not have reached
                         // the server before it did.
@@ -1188,7 +1189,7 @@ public sealed class SessionManager : IAsyncDisposable
             if (!guarded && !cancelled) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
-            if (guarded && conn.IsOpen)
+            if (conn.OpenAfter(ex) && guarded)
                 try
                 {
                     await tx.RollbackToSavepointAsync(conn.Db, ReadSavepoint, limit.Token).ConfigureAwait(false);
@@ -1235,7 +1236,7 @@ public sealed class SessionManager : IAsyncDisposable
         {
             _log.LogWarning("Could not read transaction state: {Message}", ex.Message);
             said = false;
-            state = conn.IsOpen ? TxState.Unknown : TxState.None;
+            state = conn.OpenAfter(ex) ? TxState.Unknown : TxState.None;
         }
         if (s.Closed && state != TxState.None)
         {

@@ -385,7 +385,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
                     : $"{why} {rows.CommittedRows:N0} row(s) are committed, and whether the batch after them was written is unknown. Check {target.Schema}.{target.Table} before you resume.";
                 log.LogWarning("Import {JobId}: the server could not tell whether the write took effect; the outcome is unknown", jobId);
             }
-            else if (tx.InCommit && !gone && !(ex is DbException && !cancelled && ctx.Connection.IsOpen))
+            else if (tx.InCommit && !gone && !(ex is DbException && !cancelled && ctx.Connection.OpenAfter(ex)))
             {
                 errorCode = "outcomeUnknown";
                 cancelled = false;
