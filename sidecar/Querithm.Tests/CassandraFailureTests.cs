@@ -388,7 +388,7 @@ public sealed class CassandraFailureTests
             [nameof(CassandraErrors.OnlyThisNode)] = "Querithm uses only this node. If it is down, choose another address in the connection's settings.",
             [nameof(CassandraErrors.AggregateTooLong)] = "The server has one time limit for all the rows an aggregate reads: let it read fewer, for example one partition.",
             [nameof(CassandraErrors.NotApplied)] = "Not applied: the condition was not met.",
-            [nameof(CassandraErrors.NotAppliedShowsRow)] = "Not applied: the condition was not met. The row shows the current values.",
+            [nameof(CassandraErrors.NotAppliedShowsRow)] = "Not applied: the condition was not met. The result shows the current values.",
             [nameof(CassandraErrors.AppliedAnyway)] = "The statement had already run when it was cancelled: its condition was met and the write is applied.",
             [nameof(CassandraErrors.AppliedNotShown)] = "The statement ran, although its answer could not be shown: its condition was met and the write is applied.",
         };

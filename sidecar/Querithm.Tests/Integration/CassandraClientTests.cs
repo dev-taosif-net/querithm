@@ -85,7 +85,7 @@ public sealed class CassandraClientTests
     [IntegrationTheory, MemberData(nameof(Servers))]
     public async Task A_failed_conditional_batch_answers_with_the_rows_its_conditions_look_at(string version) => await WithKeyspaceAsync(version, async (c, messages) =>
     {
-        const string shows = "Not applied: the condition was not met. The row shows the current values.", alone = "Not applied: the condition was not met.";
+        const string shows = "Not applied: the condition was not met. The result shows the current values.", alone = "Not applied: the condition was not met.";
         await ReadAsync(Command(c, "CREATE TABLE b (p int, k int, v text, w int, PRIMARY KEY (p, k))"));
         async Task<string[]> Batch(params string[] statements)
         {

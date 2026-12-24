@@ -170,7 +170,7 @@ internal static class CassandraErrors
     public const string AggregateTooLong = "The server has one time limit for all the rows an aggregate reads: let it read fewer, for example one partition.";
 
     public const string NotApplied = "Not applied: the condition was not met.";
-    public const string NotAppliedShowsRow = NotApplied + " The row shows the current values.";
+    public const string NotAppliedShowsRow = NotApplied + " The result shows the current values.";
     /// <summary>A Cancel that came after a lightweight transaction's answer.</summary>
     public const string AppliedAnyway = "The statement had already run when it was cancelled: its condition was met and the write is applied.";
     /// <summary>The same without a Cancel, when its row could not be shown: the run's own error then asks to run it again.</summary>

@@ -456,7 +456,7 @@ public sealed class CassandraConnectionTests
     [Theory]
     [InlineData(true, false, null)]
     [InlineData(false, false, "Not applied: the condition was not met.")]
-    [InlineData(false, true, "Not applied: the condition was not met. The row shows the current values.")]
+    [InlineData(false, true, "Not applied: the condition was not met. The result shows the current values.")]
     public async Task A_condition_that_was_not_met_is_said(bool applied, bool withRow, string? warning)
     {
         await using var server = new FakeCassandraServer
@@ -493,7 +493,7 @@ public sealed class CassandraConnectionTests
         (cmd.Writes, cmd.Batch) = (true, true);
         var rows = await ReadAsync(cmd);
         Assert.Equal([[false, 1, "a"], [false, 2, "b"]], rows);
-        Assert.Equal(["Not applied: the condition was not met. The row shows the current values."], messages);
+        Assert.Equal(["Not applied: the condition was not met. The result shows the current values."], messages);
     }
 
     [Fact]
