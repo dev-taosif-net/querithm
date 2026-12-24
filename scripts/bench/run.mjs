@@ -1906,8 +1906,8 @@ async function cassandraMetrics() {
       const why = String(e?.message ?? e);
       ids = ids.filter((id) => !results[id]); // what was measured before it broke off stays
       for (const id of ids) results[id] = { metric: TARGETS[id][0], unit: TARGETS[id][1], target: TARGETS[id][2], value: null, error: why, pass: false };
-      failed.push(...ids);
-      if (ids.length) console.log(`  ${ids.map((id) => `#${id}`).join(", ")} FAILED: ${why}`);
+      failed.push(...(ids.length ? ids : ["a step after its numbers"]));
+      console.log(`  ${ids.map((id) => `#${id}`).join(", ") || "a step whose numbers stand above"} FAILED: ${why}`);
     }
   };
   const round = (list) => list.map((x) => Math.round(x * 10) / 10);
