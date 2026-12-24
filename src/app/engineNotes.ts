@@ -12,7 +12,7 @@ export const FETCH_ALL_NOTE: Partial<Record<Engine, string>> = { cassandra: "Run
 
 /**
  * Shown in the connection dialog while the connection is encrypted but the server's certificate is not checked (Phase D8 §8),
- * and beside every button that switches to that after a refused certificate, since those connect at once.
+ * and beside every button that switches to that after a refused certificate, since most of those connect at once.
  * Cassandra's sign-in sends the password itself, so whoever stands in for the server has it.
  */
 export const UNCHECKED_CERTIFICATE_NOTE: Partial<Record<Engine, string>> = {

@@ -915,6 +915,7 @@ public sealed class CassandraFailureTests
     [InlineData("error")]
     [InlineData("garbage")]
     [InlineData("cancel")]
+    [InlineData("silence")]
     public async Task A_check_that_fails_does_not_fail_the_schema_change(string how)
     {
         using var cancel = new CancellationTokenSource();
@@ -927,19 +928,25 @@ public sealed class CassandraFailureTests
             if (how == "drop") peer.Drop();
             else if (how == "error") await peer.ErrorAsync(CqlError.ReadTimeout, "x");
             else if (how == "garbage") await peer.RawAsync(Peer.Frame(Result, q.Stream, RowsBody([("schema_version", "000c")], [[new byte[16]]]).ToArray()[..^8]));
-            else { await cancel.CancelAsync(); await peer.StallAsync(); }
+            else
+            {
+                if (how == "cancel") await cancel.CancelAsync();
+                await peer.StallAsync();
+            }
             return true;
         };
         var (c, messages) = await OpenAsync(server);
         await using var _c = c;
+        Assert.Equal(TimeSpan.FromSeconds(5), c.AgreementGrace);
+        if (how == "silence") c.AgreementLimit = c.AgreementGrace = TimeSpan.FromMilliseconds(300);
         await using (var r = await Command(c, "CREATE TABLE t (k int PRIMARY KEY)").ExecuteReaderAsync(cancel.Token)) Assert.Equal(0, r.FieldCount);
         Assert.Equal([CassandraErrors.AgreementUnknown], messages);
         Assert.Single(server.Statements);
         Assert.Equal(how == "error" ? ConnectionState.Open : ConnectionState.Closed, c.State);
         if (how == "error") return;
-        // The next statement of the run: only a loss that the warning did not name is told here, with what to do.
+        // The next statement of the run: only a loss (or a server that fell silent), which the warning did not name, is told here, with what to do.
         var next = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => Command(c, "INSERT INTO t (k) VALUES (1)").ExecuteReaderAsync());
         Assert.False(next.MayHaveRun);
-        Assert.Equal("The connection to the server is closed." + (how == "drop" ? OneNode : ""), Text(next));
+        Assert.Equal("The connection to the server is closed." + (how is "drop" or "silence" ? OneNode : ""), Text(next));
     }
 }

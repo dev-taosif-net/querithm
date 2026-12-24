@@ -458,7 +458,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     /// <summary>How long a schema change waits for the nodes to agree, and between two looks.</summary>
     internal TimeSpan AgreementLimit { get; set; } = TimeSpan.FromSeconds(10);
-    static readonly TimeSpan AgreementPause = TimeSpan.FromMilliseconds(200), AgreementGrace = TimeSpan.FromSeconds(5);
+    /// <summary>How much longer a read of that check may take before it is given up, which closes the connection.</summary>
+    internal TimeSpan AgreementGrace { get; set; } = TimeSpan.FromSeconds(5);
+    static readonly TimeSpan AgreementPause = TimeSpan.FromMilliseconds(200);
 
     /// <summary>
     /// After a schema change: waits until every node reports this node's schema version, at most <see cref="AgreementLimit"/>,
@@ -484,7 +486,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         catch (Exception ex) when (ex is CassandraException or OperationCanceledException)
         {
             if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
-            _lossUntold = ex is CassandraConnectionLostException;
+            // The server went away, or did not answer within the limit here; a Cancel or a reply without sense is no loss.
+            _lossUntold = ex is not CassandraProtocolException && State != ConnectionState.Open && !ct.IsCancellationRequested && !command.StopRequested;
             Warn(CassandraErrors.AgreementUnknown);
         }
     }
