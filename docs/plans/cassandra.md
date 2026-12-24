@@ -635,7 +635,7 @@ Targets copied from the existing metrics. **Nothing is measured.**
 | S5–S8 | ARCHITECTURE §8, §9, §10, §12, §13.4 |
 | S9 | ARCHITECTURE §14 rows |
 | S10 | ARCHITECTURE "Cassandra release gate", in the shape of TiDB's |
-| S11 | CLAUDE.md §2 engine list, README, the descriptions in `package.json`, `Cargo.toml` and `tauri.conf.json`, the engine lists in `.claude/skills`, OPEN-ITEMS (one entry per refused feature), the release note, and this plan's row removed from [README](README.md) |
+| S11 | CLAUDE.md §2 engine list, README, the descriptions in `package.json`, `Cargo.toml` and `tauri.conf.json`, the engine lists in `.claude/skills` and `.github/ISSUE_TEMPLATE/bug_report.yml`, OPEN-ITEMS (one entry per refused feature), the release note, and this plan's row removed from [README](README.md) |
 
 Release note, first draft: "**Cassandra:** connect over TLS, browse your keyspaces and run CQL. Editing rows and importing
 files are not available yet; Querithm tells you why."
