@@ -911,22 +911,33 @@ function inOneSentence(message: string): string {
 
 const warn = async (reason: string) => (await import("../store/ui")).toast("warn", reason);
 
+const STARTS_INSIDE = "The selection starts inside a comment or a string. Select whole statements to format them.";
+
 /**
  * Why the text from `from` to `to` cannot be laid out alone, or undefined. When it leaves the start of a comment behind, the rest
  * of the comment would be code, and between two strings the quotes would pair up the wrong way round.
  *
  * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none (a SQL*Plus PROMPT with an
- * apostrophe, the rows after FORMAT TSV, a `$$` body it does not know), so there it counts on the selection's own line only.
+ * apostrophe, the rows after FORMAT TSV, a `$$` body it does not know). So a selection that starts in the body of a `$$`, or on a
+ * later line of a string, is no reason to refuse; the comments in there still are, and they are found by reading it as code.
  */
 function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
-  const region = sqlRegionAtOffset(text, from, dialect), { code, comments } = getStream(region.text, dialect), start = region.offset, end = to - from + start;
-  const c = comments[lastStartingBefore(comments, start)], t = code[lastStartingBefore(code, start)];
-  const string = !!t && start < t.end && (t.kind === "string" || t.kind === "qident")
-    && (dialect === "cql" || (region.text[t.start] !== "$" && !region.text.slice(t.start, start).includes("\n")));
-  if (string || (c && (start < c.end || (start === c.end && !!(c.line || c.open))))) return "The selection starts inside a comment or a string. Select whole statements to format them.";
-  const last = comments[lastStartingBefore(comments, end)];
-  // The end of a `--` comment may be left out: what is there of it is still a comment.
-  return last && !last.line && end < last.end ? "The selection ends inside a comment. Select whole statements to format them." : undefined;
+  const region = sqlRegionAtOffset(text, from, dialect);
+  let code = region.text, start = region.offset, end = to - from + start;
+  for (;;) {
+    const s = getStream(code, dialect), t = s.code[lastStartingBefore(s.code, start)];
+    if (!t || start >= t.end || (t.kind !== "string" && t.kind !== "qident")) {
+      const c = s.comments[lastStartingBefore(s.comments, start)], last = s.comments[lastStartingBefore(s.comments, end)];
+      if (c && (start < c.end || (start === c.end && !!(c.line || c.open)))) return STARTS_INSIDE;
+      // The end of a `--` comment may be left out: what is there of it is still a comment.
+      return last && !last.line && end < last.end ? "The selection ends inside a comment. Select whole statements to format them." : undefined;
+    }
+    const body = dialect === "cql" ? 0 : (code[t.start] === "$" ? code.indexOf("$", t.start + 1) : code.indexOf("\n", t.start)) + 1;
+    if (body <= t.start || body > start) return STARTS_INSIDE;
+    code = code.slice(body);
+    start -= body;
+    end -= body;
+  }
 }
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
@@ -1029,6 +1040,7 @@ export function installProviders() {
         const ctx = docContext(model);
         if (!ctx) return [];
         const offset = (lineNumber: number, column: number) => model.getOffsetAt({ lineNumber, column }), selected = model.getValueInRange(range);
+        if (selected.trim() === "") return [];
         const cut = cutBySelection(model.getValue(), offset(range.startLineNumber, range.startColumn), offset(range.endLineNumber, range.endColumn), ctx.dialect);
         if (cut) {
           await warn(cut);
@@ -1039,9 +1051,9 @@ export function installProviders() {
           await warn(r.error);
           return [];
         }
-        // Most formatters drop the line break that ends the selection; the next statement would join the line, even behind a `--`.
-        const lineBreak = /\r?\n[ \t]*$/.exec(selected)?.[0] ?? "";
-        return [{ range, text: r.text.endsWith("\n") ? r.text : r.text + lineBreak }];
+        // Most formatters drop the blanks around the text. Without them two words would join, or the next statement the line, even behind a `--`.
+        const before = selected.slice(0, selected.length - selected.trimStart().length), after = selected.slice(selected.trimEnd().length);
+        return [{ range, text: before + r.text.trim() + after }];
       },
     });
     monaco.languages.registerDocumentHighlightProvider(lang, {

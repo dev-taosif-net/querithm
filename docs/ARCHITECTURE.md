@@ -1775,8 +1775,9 @@ another column than the clustering ones, and a SET of a key column. Format is th
 SELECT, INSERT, UPDATE, DELETE, batches, tables and views with sql-formatter's `formatDialect`, leaves every other statement's
 lines alone, and gives a script back unchanged, with the reason, when its tokens would not be the same afterwards. What the
 server's lexer reads as one counts as one there: `(int)-5` and `(double)-NaN` are values, `(int) - 5` the column `int` less 5,
-and `. .` no range. Format Selection (every engine) refuses a selection that starts inside a comment or a string, or ends inside a
-comment, and keeps the line break that ends it.
+and `. .` no range. Format Selection (every engine) refuses a selection that starts or ends inside a comment, or starts inside a
+string (but for CQL not on a later line of it or in a `$$` body: the lexer may see a string where there is none), and keeps the
+blanks around it.
 
 ## 10. Stored procedure workflows and object explorer
 
