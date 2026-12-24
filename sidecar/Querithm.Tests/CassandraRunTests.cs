@@ -298,6 +298,29 @@ public sealed class CassandraRunTests
         Assert.Single(server.Requests, q => q.Text.StartsWith("UPDATE", StringComparison.Ordinal));
     }
 
+    /// <summary>A statement that writes, or of which nobody knows, is sent once, also where its first page is a large one.</summary>
+    [Theory]
+    [InlineData(false, new[] { 5_000, 100, 10 })]
+    [InlineData(true, new[] { 5_000 })]
+    [InlineData(null, new[] { 5_000 })]
+    public async Task Only_a_read_is_asked_for_again(bool? writes, int[] pages)
+    {
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (!q.Text.StartsWith("SELECT n", StringComparison.Ordinal)) return false;
+                await peer.ErrorAsync(0x1200, "Operation timed out", b => b.Short(1).Int(0).Int(1).Raw([0]));
+                return true;
+            },
+        };
+        var (connection, _) = await CassandraConnectionTests.OpenAsync(server);
+        await using var _c = connection;
+        await using var command = new CassandraCommand(connection) { CommandText = "SELECT n FROM t", Writes = writes, FullPages = true };
+        await Assert.ThrowsAnyAsync<System.Data.Common.DbException>(async () => await command.ExecuteReaderAsync());
+        Assert.Equal(pages, server.Requests.Where(q => q.Text.StartsWith("SELECT n", StringComparison.Ordinal)).Select(q => q.PageSize));
+    }
+
     [Fact]
     public async Task An_aggregate_asks_its_tables_size_and_other_reads_do_not()
     {

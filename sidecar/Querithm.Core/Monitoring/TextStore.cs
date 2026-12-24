@@ -80,11 +80,16 @@ public sealed class TextStore
 
     public static bool IsValidId(string id) => id.Length == 32 && id.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
+    /// <summary>Shown for a text whose secrets could not be looked for: such a text is not kept.</summary>
+    public const string Unreadable = "(Querithm could not read this statement, so it is not shown)";
+
     /// <summary>Adds a text (not yet referenced) and returns its id.</summary>
     public string Intern(string text)
     {
         var preview = Preview(text);
-        if (Redact != null) preview = Redact(preview);
+        if (Redact != null)
+            try { preview = Redact(preview); }
+            catch (Exception) { preview = Unreadable; } // it stands for another session's text: one of them must not end every tick
         HashCount++;
         var id = IdOf(preview);
         Add(id, preview);

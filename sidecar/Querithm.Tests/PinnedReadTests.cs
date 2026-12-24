@@ -184,7 +184,8 @@ public class PinnedReadTests
         h.Provider.ConnectionGoneImpl = ex => ex is FakeDbException;
         h.Provider.ChangeDatabaseError = new FakeDbException("A transport-level error has occurred.");
 
-        await Assert.ThrowsAnyAsync<Exception>(() => h.Rpc.SessionChangeDatabase(new ChangeDatabaseParams { SessionId = sid, Database = "other" }));
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => h.Rpc.SessionChangeDatabase(new ChangeDatabaseParams { SessionId = sid, Database = "other" }));
+        Assert.Equal(open ? "txLost" : null, (ex as QuerithmException)?.Code); // what was not committed is gone: that is said
         var s = h.Services.Sessions.Get(sid);
         Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
         for (var i = 0; i < 200 && h.Provider.Opened.First().State != System.Data.ConnectionState.Closed; i++) await Task.Delay(10);

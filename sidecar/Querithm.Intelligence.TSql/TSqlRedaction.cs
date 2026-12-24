@@ -111,7 +111,8 @@ static class TSqlRedaction
                 continue;
             // The arguments of a secret procedure called without parentheses, up to ';' or the next statement's word.
             var position = 0;
-            for (var k = i + 1; k < t.Count && !t[k].IsP(";");)
+            var last = Math.Min(t.Count, i + 1_000); // a procedure takes values and variables, no expressions: no call is that long
+            for (var k = i + 1; k < last && !t[k].IsP(";");)
             {
                 var named = k + 2 < t.Count && t[k].Kind == RedactTokenKind.Variable && t[k + 1].IsP("=");
                 var v = named ? k + 2 : k;
@@ -124,7 +125,7 @@ static class TSqlRedaction
                     t[v] = AsValue(t[v]);
                 // On to the next argument at this level.
                 var depth = 0;
-                for (k = v; k < t.Count; k++)
+                for (k = v; k < last; k++)
                 {
                     if (t[k].IsP("(")) depth++;
                     else if (t[k].IsP(")")) depth--;
@@ -132,7 +133,7 @@ static class TSqlRedaction
                     // A word after a value starts the next statement (T-SQL needs no ';').
                     else if (depth == 0 && k > v && t[k].Kind == RedactTokenKind.Word && !t[k].Is("OUTPUT") && !t[k].Is("OUT") && !t[k - 1].IsP("=")) break;
                 }
-                if (k >= t.Count || !t[k].IsP(",")) break;
+                if (k >= last || !t[k].IsP(",")) break;
                 k++;
                 position++;
             }

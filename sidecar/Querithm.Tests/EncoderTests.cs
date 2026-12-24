@@ -86,6 +86,32 @@ public class EncoderTests
         Assert.Equal("short", last.GetString(1)); // the next row starts anew
     }
 
+    /// <summary>Numbers behind the first 64 MB are whole: no warning. A list the grid shows as text has no mark of its own, so its text says it.</summary>
+    [Fact]
+    public void Only_a_value_that_was_cut_makes_a_row_too_large()
+    {
+        var text = new string('x', ResultSetEncoder.TextLimitChars);
+        (bool Large, string Last) Of(Type type, object value, Querithm.Contract.Providers.IDbProvider provider, int columns = 32)
+        {
+            using var t = new DataTable();
+            for (var i = 0; i < columns; i++) t.Columns.Add("c" + i, typeof(string));
+            t.Columns.Add("last", type);
+            t.Rows.Add([.. Enumerable.Repeat<object>(text, columns), value]);
+            using var r = t.CreateDataReader();
+            var enc = new ResultSetEncoder(r, provider, new TruncatedCellStore(), 0);
+            Assert.True(r.Read());
+            enc.AppendRow(r, 0);
+            using var batch = enc.Flush();
+            return (enc.RowTooLarge, batch.Column("last") is StringArray s ? s.GetString(0) : "");
+        }
+        Assert.False(Of(typeof(int), 7, new SqlServerProvider()).Large);
+        Assert.False(Of(typeof(string), "short", new SqlServerProvider()).Large);
+        Assert.True(Of(typeof(string), text, new SqlServerProvider()).Large);
+        var list = Of(typeof(string[]), new[] { text }, new Querithm.Providers.ClickHouse.ClickHouseProvider(), 70); // its texts count a byte for each character
+        Assert.True(list.Large);
+        Assert.EndsWith("x…", list.Last, StringComparison.Ordinal);
+    }
+
     /// <summary>The encoder of a column whose cells may be of any type (every one of SQLite, ClickHouse's String), and bytes.</summary>
     [Theory]
     [InlineData("sqlite", false)]

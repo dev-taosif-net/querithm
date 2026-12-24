@@ -888,8 +888,10 @@ public sealed class SessionManager : IAsyncDisposable
                     try { await s.Provider.ChangeDatabaseAsync(pinned.Db, p.Database, linked.Token).ConfigureAwait(false); }
                     catch (Exception ex) when (!pinned.OpenAfter(ex))
                     {
+                        var hadTransaction = s.TxState != TxState.None;
                         await ConnectionLostAsync(s, pinned).ConfigureAwait(false);
                         _notifier.Notify("session.stateChanged", s.State());
+                        if (hadTransaction) throw new QuerithmException("txLost", "The connection broke: the transaction that was open on this tab is gone (the server rolled it back).");
                         throw;
                     }
                     s.Database = s.Provider.CurrentDatabase(pinned.Db) ?? p.Database;

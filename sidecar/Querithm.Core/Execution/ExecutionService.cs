@@ -1863,7 +1863,7 @@ public sealed class ExecutionService : IAsyncDisposable
     }
 
     static string LargeRowMessage(long row) => string.Create(System.Globalization.CultureInfo.InvariantCulture,
-        $"Row {row:N0} of this result holds more than 64 MB. Behind that, each further value of the row is cut at 1,000 characters. Select fewer columns to see them whole.");
+        $"Row {row:N0} of this result holds more than 64 MB. Behind that, each further text is cut at 1,000 characters and each binary value at 1,000 bytes. Select fewer columns to see them whole.");
 
     /// <summary>
     /// L4: history keeps the statement with its secret literals masked on the engine's tokens (a password typed in ALTER

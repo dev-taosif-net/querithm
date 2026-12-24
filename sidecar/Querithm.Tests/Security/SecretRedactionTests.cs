@@ -206,7 +206,7 @@ public class SecretRedactionTests
         { "SELECT * FROM t LOGIN json 'pw1'", "SELECT * FROM t LOGIN json <redacted>" },
         { "CREATE TRIGGER a ON shop.login USING 'org.Audit'", "CREATE TRIGGER a ON shop.login USING 'org.Audit'" },
         { "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'", "GRANT SELECT ON login TO 'reader'; REVOKE SELECT ON login FROM 'reader'" },
-        { "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1", "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1" },
+        { "UPDATE vault SET \"Secrets\" = \"Secrets\" + ['x'] WHERE id = 1", "UPDATE vault SET \"Secrets\" = \"Secrets\" + [<redacted>] WHERE id = 1" },
         { "CREATE TABLE u (id int PRIMARY KEY, password \"HashType\", secret_count int)", "CREATE TABLE u (id int PRIMARY KEY, password \"HashType\", secret_count int)" },
         { "SELECT * FROM t WHERE secret_count = 5", "SELECT * FROM t WHERE secret_count = 5" },
         { "ALTER TABLE users ADD IF NOT EXISTS\n  login text static", "ALTER TABLE users ADD IF NOT EXISTS\n  login text static" },
@@ -364,7 +364,7 @@ public class SecretRedactionTests
 
     // ---------------------------------------------------------------------------------------------- what every engine shares
 
-    static readonly Dictionary<Engine, IDialectService> Languages = new()
+    internal static readonly Dictionary<Engine, IDialectService> Languages = new()
     {
         [Engine.Mssql] = new TSqlLanguageService(), [Engine.Pg] = new PgLanguageService(), [Engine.MySql] = new MySqlLanguageService(), [Engine.Sqlite] = new SqliteLanguageService(),
         [Engine.DuckDb] = new DuckDbLanguageService(), [Engine.Oracle] = new Querithm.Intelligence.Oracle.OracleLanguageService(), [Engine.ClickHouse] = new Querithm.Intelligence.ClickHouse.ClickHouseLanguageService(),
@@ -443,17 +443,81 @@ public class SecretRedactionTests
         // No ';' between two statements: T-SQL needs none, and a forgotten one takes no plain value of the next with it.
         Assert.Equal("INSERT INTO users (id, password) SELECT 1, <redacted>\nUPDATE city SET name = 'Paris'", Of("INSERT INTO users (id, password) SELECT 1, 'pw-one'\nUPDATE city SET name = 'Paris'"));
         Assert.Equal("INSERT INTO users (id, password) SELECT 1, <redacted> FROM a\nSELECT 1, 'Paris'", Of("INSERT INTO users (id, password) SELECT 1, 'pw-one' FROM a\nSELECT 1, 'Paris'"));
+        // Each SELECT in brackets of its own, and VALUES behind a UNION.
+        Assert.Equal("INSERT INTO users (id, password) (SELECT 1, <redacted>) UNION ALL (SELECT 2, <redacted>)", Of("INSERT INTO users (id, password) (SELECT 1, 'pw-one') UNION ALL (SELECT 2, 'pw-two')"));
+        Assert.Equal("INSERT INTO users (id, password) SELECT 1, <redacted> FROM dual UNION ALL VALUES (2, <redacted>), (3, <redacted>)",
+            Of("INSERT INTO users (id, password) SELECT 1, 'pw-one' FROM dual UNION ALL VALUES (2, 'pw-two'), (3, 'pw-three')"));
+        // A bracket behind the table that lists no columns.
+        Assert.Equal("INSERT INTO dbo.users WITH (TABLOCK) (id, password) VALUES (1, <redacted>)", Of("INSERT INTO dbo.users WITH (TABLOCK) (id, password) VALUES (1, 'pw-one')"));
+        Assert.Equal("INSERT INTO users PARTITION (p0) (id, password) VALUES (1, <redacted>)", Of("INSERT INTO users PARTITION (p0) (id, password) VALUES (1, 'pw-one')"));
+        // The usual upsert.
+        Assert.Equal("MERGE INTO users t USING (SELECT 1 AS id, <redacted> AS password) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'ann' WHEN NOT MATCHED THEN INSERT (id, password) VALUES (1, <redacted>)",
+            Of("MERGE INTO users t USING (SELECT 1 AS id, 'pw-one' AS password) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'ann' WHEN NOT MATCHED THEN INSERT (id, password) VALUES (1, 'pw-two')"));
+    }
+
+    /// <summary>
+    /// The history, the monitor and the store's upgrade read texts of any kind: one that ends anywhere, or makes no sense, must not
+    /// throw. <c>password = ""</c> at the end did, and the history entry was lost.
+    /// </summary>
+    [Theory, MemberData(nameof(Engines))]
+    public void Any_text_is_read_to_its_end(Engine engine)
+    {
+        void Read(string text)
+        {
+            try { Languages[engine].RedactSecrets(text); }
+            catch (Exception ex) { Assert.Fail($"{ex.GetType().Name} at {text}"); }
+        }
+        foreach (var text in new[] { "SELECT * FROM users WHERE password = \"\"", "SELECT 1 FROM t WHERE password <> \"\"", "SELECT 1 FROM t WHERE password = ``", "SELECT 1 FROM t WHERE password = \"", "password", "= password", ". password", "AS password", "'x' AS password" }) Read(text);
+        string[] whole =
+        [
+            "INSERT INTO a.users WITH (TABLOCK) (id, password) OVERRIDING SYSTEM VALUE VALUES (1, 'x' || MD5('y')), (2, _utf8mb4'z');", "INSERT INTO t (id, password) (SELECT 1, ('a')) UNION ALL (SELECT 2, N'b') UNION VALUES (3, 'c')",
+            "UPDATE t SET a.b.password = CASE id WHEN 1 THEN 'a' + f('b', (1)) ELSE CASE WHEN password = 'c' THEN g('d') END END + 'e'::text || 'f' WHERE password NOT IN ('g', ('h'))",
+            "DECLARE @pwd varbinary(64) = HASHBYTES('SHA2_512', 'x') SET @pwd = 'y'; v_password VARCHAR2(30) := 'z'", "ALTER USER u IDENTIFIED WITH p BY 'x' REPLACE 'y'; SET PASSWORD FOR u = 'z'",
+            "SELECT ENCRYPT('a', ENCRYPT('b', 'c')), '{\"password\": \"x\"}', 'cassandra://u:p@h' AS password",
+        ];
+        foreach (var text in whole) for (var n = 0; n <= text.Length; n++) Read(text[..n]);
+        var random = new Random(9);
+        string[] parts = ["password", "pwd", ".", "=", "!=", ":=", "::", "(", ")", "[", "]", "{", "}", ",", ";", "'x'", "\"\"", "\"", "``", "'", "CASE", "WHEN", "THEN", "ELSE", "END", "IN", "NOT", "LIKE", "AS", "INSERT", "INTO", "REPLACE", "VALUES", "SELECT", "FROM", "UNION",
+            "ALL", "WITH", "PARTITION", "t", "f(", "MD5(", "ENCRYPT(", "||", "+", "&", "1", "@pwd", "DEFAULT", "IDENTIFIED", "BY", "SET", "PASSWORD", "$$", "_utf8mb4", "BINARY", "--", "\n"];
+        for (var i = 0; i < 20_000; i++) Read(string.Join(random.Next(4) == 0 ? "" : " ", Enumerable.Range(0, random.Next(1, 14)).Select(_ => parts[random.Next(parts.Length)])));
     }
 
     [Theory, MemberData(nameof(Engines))]
     public async Task Thousands_of_INSERTs_without_a_semicolon_are_masked_in_one_pass(Engine engine)
     {
-        foreach (var line in new[] { "INSERT INTO users (id, password) SELECT 1, 'pw-one'\n", "INSERT INTO users (id, password) SELECT 1, ('pw-one'\n", "INSERT INTO users (id, password) VALUES (1, 'pw-one'\n" })
+        foreach (var line in new[] { "INSERT INTO users (id, password) SELECT 1, 'pw-one'\n", "INSERT INTO users (id, password) SELECT 1, ('pw-one'\n", "INSERT INTO users (id, password) VALUES (1, 'pw-one'\n",
+            "REPLACE t (id, password) VALUES (1, 'pw-one'\n", "REPLACE t (id, password) SELECT 1, ('pw-one'\n", "INSERT (id, password) VALUES (1, 'pw-one'\n" })
         {
             var text = string.Concat(Enumerable.Repeat(line, 20_000));
             var r = await Task.Run(() => Languages[engine].RedactSecrets(text)).WaitAsync(TimeSpan.FromSeconds(20)); // took minutes: each list was read to the end of the text
             Assert.DoesNotContain("pw-one", r.Text, StringComparison.Ordinal);
         }
+    }
+
+    /// <summary>A name in a value that names a secret again, twenty thousand times: nothing is read twice.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task What_repeats_itself_is_masked_in_one_pass(Engine engine)
+    {
+        var slow = new List<string>();
+        foreach (var unit in new[] { "pwd.", "password IN (", "password = f(", "password = (SELECT ", "password = CASE WHEN ", "password = CASE WHEN 1 THEN ", "CASE WHEN 1 THEN ", "@pwd (", "@pwd a ", "password DEFAULT ", "password = 'x' + ", "encrypt('x', ", "SELECT encrypt(", "'x' AS password, ", "('x', ", "sp_addlogin 'x', ", "sp_addlogin 'x' + f(", "password = CASE WHEN 1 THEN (SELECT ", "'x' = password = ", "INSERT INTO t (password) WITH (", "password = ['x', " })
+        {
+            var text = "UPDATE t SET password = " + string.Concat(Enumerable.Repeat(unit, 20_000));
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await Task.Run(() => Languages[engine].RedactSecrets(text)).WaitAsync(TimeSpan.FromSeconds(60));
+            if (watch.Elapsed.TotalSeconds > 10) slow.Add($"{unit} {watch.Elapsed.TotalSeconds:F1} s");
+        }
+        Assert.Empty(slow);
+    }
+
+    /// <summary>A CASE for each user of a bulk update: the 501st password stayed readable.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public void Every_result_of_a_long_CASE_is_masked(Engine engine)
+    {
+        var rows = string.Concat(Enumerable.Range(0, 3_000).Select(i => $" WHEN {i} THEN {(i % 3 == 0 ? $"MD5('pw-{i}')" : i % 3 == 1 ? $"'pw-{i}'" : $"CONCAT('pw-', 'pw-{i}')")}"));
+        Assert.DoesNotContain("pw-", Redact(Languages[engine], $"UPDATE users SET password = CASE id{rows} ELSE 'pw-other' END WHERE name = 'ann'"), StringComparison.Ordinal);
+        Assert.Equal("UPDATE t SET password = CASE WHEN name = 'ann' THEN <redacted> ELSE CASE WHEN name = 'bob' THEN <redacted> ELSE <redacted> END END, city = 'Paris'",
+            Redact(Languages[engine], "UPDATE t SET password = CASE WHEN name = 'ann' THEN 'pw-1' ELSE CASE WHEN name = 'bob' THEN 'pw-2' ELSE 'pw-3' END END, city = 'Paris'"));
+        Assert.DoesNotContain("pw-", Redact(Languages[engine], $"SELECT 1 FROM t WHERE password = f(g({string.Join(", ", Enumerable.Range(0, 3_000).Select(i => $"'pw-{i}'"))}))"), StringComparison.Ordinal);
     }
 
     /// <summary>What a password is made of: a hash of it, or its parts.</summary>
@@ -488,6 +552,14 @@ public class SecretRedactionTests
         Is(Engine.Pg, "SELECT 1 FROM t WHERE password ~* <redacted>", "SELECT 1 FROM t WHERE password ~* 'Hunter2!'");
         Is(Engine.Mssql, "UPDATE t SET password = HASHBYTES(<redacted>, <redacted>)", "UPDATE t SET password = HASHBYTES('SHA2_256', 'Hunter2!')");
         Is(Engine.Mssql, "DECLARE @pwd varchar(9) = <redacted> SELECT 'ann'", "DECLARE @pwd varchar(9) = 'Hunter2!' SELECT 'ann'");
+        Is(Engine.Mssql, "DECLARE @pwd varbinary(64) = HASHBYTES(<redacted>, <redacted>) SELECT 'ann'", "DECLARE @pwd varbinary(64) = HASHBYTES('SHA2_512', 'Hunter2!') SELECT 'ann'");
+        Is(Engine.Oracle, "DECLARE l_password VARCHAR2(30) := <redacted>; l_name users.name%TYPE := 'ann'; BEGIN NULL; END;", "DECLARE l_password VARCHAR2(30) := 'Hunter2!'; l_name users.name%TYPE := 'ann'; BEGIN NULL; END;");
+        Is(Engine.Oracle, "DECLARE l_password users.password%TYPE := <redacted>; BEGIN NULL; END;", "DECLARE l_password users.password%TYPE := 'Hunter2!'; BEGIN NULL; END;");
+        foreach (var engine in new[] { Engine.Pg, Engine.CockroachDb, Engine.DuckDb })
+            Is(engine, "SELECT 1 FROM t WHERE password = <redacted>::text || <redacted>::character varying(9) AND name = 'ann'", "SELECT 1 FROM t WHERE password = 'Hunter2!'::text || 'Secret9'::character varying(9) AND name = 'ann'");
+        Is(Engine.MySql, "CREATE TABLE t (id int, password varchar(30) NOT NULL DEFAULT <redacted>, city varchar(9) DEFAULT 'Paris')", "CREATE TABLE t (id int, password varchar(30) NOT NULL DEFAULT 'Hunter2!', city varchar(9) DEFAULT 'Paris')");
+        // A literal's prefix is no word that an apostrophe stands in.
+        Is(Engine.Mssql, "UPDATE t SET a = 1 WHERE password = <redacted>N'ann'", "UPDATE t SET a = 1 WHERE password = 'Hunter2!'AND name=N'ann'");
     }
 
     /// <summary>What stands before the document in a literal, and how its own quotes are written there.</summary>
@@ -640,6 +712,9 @@ public class SecretRedactionTests
         var store = new TextStore { Redact = t => new PgLanguageService().RedactSecrets(t).Text };
         var id = store.Intern("ALTER ROLE other_user PASSWORD 'Hunter2!'");
         Assert.Equal("ALTER ROLE other_user PASSWORD <redacted>", store.TryGet(id));
+        // One text that cannot be read must not end the monitor's tick, nor be kept as it came.
+        store.Redact = _ => throw new InvalidOperationException("Hunter2!");
+        Assert.Equal(TextStore.Unreadable, store.TryGet(store.Intern("ALTER ROLE other_user PASSWORD 'Hunter2!'")));
     }
 
     // ---------------------------------------------------------------------------------------------- permissions (Unix)

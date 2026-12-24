@@ -194,16 +194,17 @@ public static class SecretRedaction
     public static Redaction Apply(string text, IReadOnlyList<RedactToken> tokens, SecretRules rules)
     {
         var secret = new SortedSet<int>();
+        var values = new Values(tokens, rules, secret);
         for (var i = 0; i < tokens.Count; i++)
         {
             var t = tokens[i];
-            if (t.Named && NamesSecret(t.Name, rules)) ValuesOfName(tokens, i, rules, secret);
+            if (t.Named && NamesSecret(t.Name, rules)) values.OfName(i);
             if (t.Kind == RedactTokenKind.String && (HoldsUriPassword(t.Text) || HoldsJsonSecret(t.Text, rules))) AddRun(tokens, i, secret);
-            if (t.Is("INTO") || t.Is("INSERT") || t.Is("REPLACE")) Inserted(tokens, i, rules, secret);
+            if (t.Is("INTO") || t.Is("INSERT") || t.Is("REPLACE")) values.OfInsert(i);
             if (t.Kind == RedactTokenKind.Word && i + 1 < tokens.Count && tokens[i + 1].IsP("(")
                 && rules.SecretArguments.TryGetValue(t.Name.ToUpperInvariant(), out var positions))
             {
-                var arguments = Arguments(tokens, i + 2, ")").ToList();
+                var arguments = Arguments(tokens, i + 2, ")", values.CloseOf).ToList();
                 if (rules.SecretPositions?.Invoke(t.Name.ToUpperInvariant(), arguments.Select(a => new CallArgument(
                         a.Single is { } lit ? tokens[lit].Text : null, tokens[a.Start] is { Kind: RedactTokenKind.Word } w ? w.Name : null,
                         tokens[a.Start].Kind == RedactTokenKind.Number)).ToList()) is { } own)
@@ -212,11 +213,11 @@ public static class SecretRedaction
             }
             if (t.Kind == RedactTokenKind.Word && i + 1 < tokens.Count && tokens[i + 1].IsP("(")
                 && rules.ConnectionArguments.TryGetValue(t.Name.ToUpperInvariant(), out var connections))
-                foreach (var a in Arguments(tokens, i + 2, ")"))
+                foreach (var a in Arguments(tokens, i + 2, ")", values.CloseOf))
                     if (connections.Contains(a.Position) && a.Single is { } s && Run(tokens, s).Any(k => HoldsCredential(tokens[k].Text))) AddRun(tokens, s, secret);
             if (t.Kind is RedactTokenKind.Word or RedactTokenKind.QuotedName && rules.SecretProcedures.TryGetValue(t.Name.ToUpperInvariant(), out var proc)
                 && !(i + 1 < tokens.Count && (tokens[i + 1].IsP("(") || tokens[i + 1].IsP("."))))
-                foreach (var a in Arguments(tokens, i + 1, null))
+                foreach (var a in Arguments(tokens, i + 1, null, values.CloseOf))
                     if ((a.Parameter == null ? proc.Positions.Contains(a.Position) : proc.Parameters.Contains(a.Parameter.TrimStart('@').ToUpperInvariant())) && a.Single is { } s)
                         AddRun(tokens, s, secret);
             if (rules.IdentifiedBy) Identified(tokens, i, secret);
@@ -225,27 +226,27 @@ public static class SecretRedaction
         if (secret.Count == 0) return new Redaction(text, []);
         // Written once from the front: a script can hold tens of thousands of secrets (an import of INSERTs with a password column).
         var sb = new StringBuilder(text.Length);
-        var values = new List<string>();
+        var texts = new List<string>();
         var copied = 0;
         foreach (var k in secret)
         {
             var t = tokens[k];
             if (t.Kind != RedactTokenKind.String || t.Offset < copied) continue;
-            values.AddRange(Inner(t.Text));
+            texts.AddRange(Inner(t.Text));
             // The whole token goes, a prefix too (N'…', E'…', X'…', $$…$$): what is left must not be a literal.
             sb.Append(text, copied, t.Offset - copied).Append(t.Offset > 0 && OperatorChars.Contains(text[t.Offset - 1]) ? " " + Mask : Mask);
             copied = t.Offset + t.Length;
             if (RestEnd(text, tokens, k) is var rest && rest > copied)
             {
                 // Each part between two quotes: the server quotes the token it stopped at, or the text around it.
-                values.Add(text[(t.Offset + 1)..rest].TrimEnd('\''));
-                values.AddRange(text[copied..rest].Split('\''));
-                foreach (var part in text[copied..rest].Split(' ', '\'')) values.Add(part);
+                texts.Add(text[(t.Offset + 1)..rest].TrimEnd('\''));
+                texts.AddRange(text[copied..rest].Split('\''));
+                foreach (var part in text[copied..rest].Split(' ', '\'')) texts.Add(part);
                 copied = rest;
             }
         }
         sb.Append(text, copied, text.Length - copied);
-        return new Redaction(sb.ToString(), values.SelectMany(AsQuoted).Where(v => v.Length >= 3).Distinct().OrderByDescending(v => v.Length).ToArray());
+        return new Redaction(sb.ToString(), texts.SelectMany(AsQuoted).Where(v => v.Length >= 3).Distinct().OrderByDescending(v => v.Length).ToArray());
     }
 
     /// <summary>A secret as it stands, and as a server quotes one with a line break in it: without the break, or with a blank for it.</summary>
@@ -270,6 +271,7 @@ public static class SecretRedaction
             if (text[at] != '\'') return at;
             if (at + 1 >= text.Length || !char.IsLetterOrDigit(text[at + 1])) return at + 1;
             if (!char.IsLetterOrDigit(text[at - 1])) return at;
+            if (text[at - 1] is 'N' or 'E' or 'X' or 'B' or 'n' or 'e' or 'x' or 'b' && !char.IsLetterOrDigit(text[at - 2])) return at - 1; // the prefix of the next literal
         }
     }
 
@@ -348,120 +350,6 @@ public static class SecretRedaction
     }
 
     /// <summary>
-    /// The values of an INSERT whose column names a secret: <c>INTO t (id, password) VALUES (1, 'x'), (2, 'y')</c>, or
-    /// <c>SELECT 1, 'x' FROM …</c>. Read once per list, from the word before the table; every literal of the value goes.
-    /// </summary>
-    static void Inserted(IReadOnlyList<RedactToken> tokens, int i, SecretRules rules, SortedSet<int> secret)
-    {
-        // The table's name, its alias and hints. INSERT INTO is read from its INTO.
-        var open = i + 1;
-        while (open < tokens.Count && open <= i + 16 && !tokens[open].IsP("("))
-        {
-            if (tokens[open].IsP(";") || tokens[open].Is("INTO") || tokens[open].Is("VALUES") || tokens[open].Is("SELECT")) return;
-            open++;
-        }
-        if (open >= tokens.Count || !tokens[open].IsP("(")) return;
-        HashSet<int>? columns = null;
-        var k = open + 1;
-        for (var column = 0; k < tokens.Count && !tokens[k].IsP(")"); k++)
-        {
-            if (tokens[k].IsP(",")) column++;
-            else if (!(tokens[k].Named || tokens[k].IsP(".")) || tokens[k - 1].Named) return; // no list of names: a call, a routine's parameters
-            else if (tokens[k].Named && NamesSecret(tokens[k].Name, rules)) (columns ??= []).Add(column);
-        }
-        if (columns == null) return;
-        // OVERRIDING SYSTEM VALUE, OUTPUT inserted.id, FORMAT stand before the values.
-        var last = k + 32;
-        for (k++; k < tokens.Count && !tokens[k].Is("SELECT"); k++)
-        {
-            if (k > last || tokens[k].IsP(";")) return;
-            if ((tokens[k].Is("VALUES") || tokens[k].Is("VALUE")) && k + 1 < tokens.Count && tokens[k + 1].IsP("(")) break;
-            if (tokens[k].Is("WITH")) { k = SelectOf(tokens, k + 1); break; }
-        }
-        if (k >= tokens.Count) return;
-        if (tokens[k].Is("SELECT")) { Selected(tokens, k + 1, columns, secret); return; }
-        do k = Items(tokens, k + 2, columns, secret) + 1; // behind the ')'
-        while (k + 1 < tokens.Count && tokens[k].IsP(",") && tokens[k + 1].IsP("("));
-    }
-
-    /// <summary>Adds the literals of the items at the places <paramref name="wanted"/>; returns where the list ends: its ')', a ';', the next INSERT or the end.</summary>
-    static int Items(IReadOnlyList<RedactToken> tokens, int k, HashSet<int> wanted, SortedSet<int> secret)
-    {
-        var (item, depth) = (0, 0);
-        for (; k < tokens.Count && !tokens[k].IsP(";") && !IsInsert(tokens, k); k++)
-        {
-            var t = tokens[k];
-            if (Opens(t)) depth++;
-            else if (Closes(t)) { if (depth-- == 0) return k; }
-            else if (depth == 0 && t.IsP(",")) item++;
-            else if (t.Kind == RedactTokenKind.String && wanted.Contains(item)) secret.Add(k);
-        }
-        return k;
-    }
-
-    /// <summary>
-    /// The same for a SELECT's list, from behind its SELECT. The rows' source holds no value of a column, and a UNION starts the
-    /// next list. T-SQL parts two statements without a ';', so one ends where the next one's word stands.
-    /// </summary>
-    static void Selected(IReadOnlyList<RedactToken> tokens, int k, HashSet<int> wanted, SortedSet<int> secret)
-    {
-        var (item, depth, groups, list) = (0, 0, 0, true);
-        for (; k < tokens.Count && !tokens[k].IsP(";") && !IsInsert(tokens, k); k++)
-        {
-            var t = tokens[k];
-            if (depth > 0)
-            {
-                if (Opens(t)) depth++;
-                else if (Closes(t)) depth--;
-                else if (list && t.Kind == RedactTokenKind.String && wanted.Contains(item)) secret.Add(k);
-            }
-            else if (t.IsP("(") && k + 1 < tokens.Count && tokens[k + 1].Is("SELECT") && Joins(tokens[k - 1])) groups++; // UNION ALL (SELECT …)
-            else if (Opens(t)) depth++;
-            else if (Closes(t)) { if (groups-- == 0) return; list = false; }
-            else if (t.IsP(",")) item++;
-            else if (t.Is("FROM") && !tokens[k - 1].Is("DISTINCT")) list = false; // a IS DISTINCT FROM b
-            else if (t.Is("SELECT"))
-            {
-                if (!Joins(tokens[k - 1]) && !tokens[k - 1].IsP("(")) return;
-                (item, list) = (0, true);
-            }
-            else if (StartsStatement(tokens, k)) return;
-            else if (list && t.Kind == RedactTokenKind.String && wanted.Contains(item)) secret.Add(k);
-        }
-    }
-
-    static bool Opens(RedactToken t) => t.IsP("(") || t.IsP("[") || t.IsP("{");
-    static bool Closes(RedactToken t) => t.IsP(")") || t.IsP("]") || t.IsP("}");
-
-    /// <summary>The word before a further SELECT: UNION, UNION ALL, EXCEPT DISTINCT, UNION BY NAME.</summary>
-    static bool Joins(RedactToken t) => t.Is("UNION") || t.Is("ALL") || t.Is("DISTINCT") || t.Is("EXCEPT") || t.Is("INTERSECT") || t.Is("MINUS") || t.Is("NAME");
-
-    /// <summary>The next INSERT, in whatever bracket was left open before it: each list is then read once. INSERT( and REPLACE( are functions.</summary>
-    static bool IsInsert(IReadOnlyList<RedactToken> tokens, int k) =>
-        (tokens[k].Is("INSERT") || tokens[k].Is("INTO")) && !(k + 1 < tokens.Count && tokens[k + 1].IsP("("));
-
-    static readonly HashSet<string> StatementWords = new(
-        ["UPDATE", "DELETE", "MERGE", "REPLACE", "EXEC", "EXECUTE", "CALL", "DECLARE", "SET", "PRINT", "IF", "WHILE", "BEGIN", "COMMIT", "ROLLBACK", "RETURN", "THROW", "GO", "USE", "CREATE",
-            "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "DENY"], StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>A word that starts a statement, behind something that can end one: not <c>IF(</c>, not a column of that name.</summary>
-    static bool StartsStatement(IReadOnlyList<RedactToken> tokens, int k) =>
-        tokens[k].Kind == RedactTokenKind.Word && StatementWords.Contains(tokens[k].Name) && !(k + 1 < tokens.Count && (tokens[k + 1].IsP("(") || tokens[k + 1].IsP(",")))
-        && tokens[k - 1].Kind is not (RedactTokenKind.Punct or RedactTokenKind.Other) | tokens[k - 1].IsP(")") && !tokens[k - 1].Is("AS") && !tokens[k - 1].Is("SELECT");
-
-    /// <summary>The SELECT behind a WITH's queries, or the end when there is none.</summary>
-    static int SelectOf(IReadOnlyList<RedactToken> tokens, int k)
-    {
-        for (var depth = 0; k < tokens.Count && !tokens[k].IsP(";") && !IsInsert(tokens, k); k++)
-        {
-            if (Opens(tokens[k])) depth++;
-            else if (Closes(tokens[k])) { if (depth-- == 0) break; }
-            else if (depth == 0 && tokens[k].Is("SELECT")) return k;
-        }
-        return tokens.Count;
-    }
-
-    /// <summary>
     /// PT6-11: a literal and the ones right after it, which the engine joins into one value (MySQL <c>'a' 'b'</c>,
     /// PostgreSQL <c>'a'</c> newline <c>'b'</c>): all of them are the secret.
     /// </summary>
@@ -488,100 +376,290 @@ public static class SecretRedaction
         return j < tokens.Count && tokens[j].Kind == RedactTokenKind.String ? j : -1;
     }
 
-    /// <summary>
-    /// Adds what a secret's name is given or compared with: <c>name = 'x'</c>, <c>name = MD5('x')</c>, <c>name = 'x' + 'y'</c>,
-    /// <c>name != 'x'</c>, <c>'x' = name</c>, <c>name NOT IN ('x', 'y')</c>.
-    /// </summary>
-    static void ValuesOfName(IReadOnlyList<RedactToken> tokens, int i, SecretRules rules, SortedSet<int> secret)
-    {
-        var name = i;
-        while (name >= 2 && tokens[name - 1].IsP(".") && tokens[name - 2].Named) name -= 2;
-        if (name >= 2 && tokens[name - 1].IsP("=") && tokens[name - 2].Kind == RedactTokenKind.String) secret.Add(name - 2);
-        if (ValueAfterName(tokens, i) is var v and >= 0) { Expression(tokens, v, rules, secret); return; }
-        // Up to three operators: a lexer may give != as two, and an engine that refuses <> or == still has its text kept.
-        var j = i + 1;
-        while (j < tokens.Count && j <= i + 3 && tokens[j] is { Kind: RedactTokenKind.Punct or RedactTokenKind.Other, Text: "=" or "!" or "!=" or "<" or ">" or "<>" or "<=" or ">=" or "==" or "<=>" or ":=" or "=>" or "~" or "~*" or "!~" or "!~*" }) j++;
-        if (j == i + 1)
-        {
-            if (j < tokens.Count && tokens[j].Is("NOT")) j++;
-            if (j < tokens.Count && (tokens[j].Is("LIKE") || tokens[j].Is("ILIKE") || tokens[j].Is("REGEXP") || tokens[j].Is("RLIKE") || tokens[j].Is("GLOB"))) j++;
-            else if (j + 1 < tokens.Count && tokens[j].Is("IN") && tokens[j + 1].IsP("("))
-            {
-                for (j += 2; j < tokens.Count && !tokens[j].IsP(")") && !tokens[j].IsP(";"); j++)
-                    if (tokens[j].Kind == RedactTokenKind.String) secret.Add(j);
-                return;
-            }
-            else return;
-        }
-        Expression(tokens, j, rules, secret);
-    }
+    static bool Opens(RedactToken t) => t.IsP("(") || t.IsP("[") || t.IsP("{");
+    static bool Closes(RedactToken t) => t.IsP(")") || t.IsP("]") || t.IsP("}");
 
-    /// <summary>The most tokens of one call or CASE that are looked through for a secret: calls in calls would be read again and again.</summary>
-    const int MostTokens = 2_000;
-
-    /// <summary>The literals a value is made of: one, a call's, the results of a CASE, and what is joined to it with <c>+</c>, <c>||</c> or <c>&amp;</c>.</summary>
-    static void Expression(IReadOnlyList<RedactToken> tokens, int j, SecretRules rules, SortedSet<int> secret)
-    {
-        for (; j < tokens.Count; j++)
-        {
-            if (LiteralAt(tokens, j) is var literal and >= 0)
-            {
-                AddRun(tokens, literal, secret);
-                for (j = literal; j < tokens.Count && tokens[j].Kind == RedactTokenKind.String;) j++;
-            }
-            else if (tokens[j].Is("CASE"))
-            {
-                for (var to = Math.Min(tokens.Count, j + MostTokens); j < to && !tokens[j].Is("END"); j++)
-                    if ((tokens[j].Is("THEN") || tokens[j].Is("ELSE")) && LiteralAt(tokens, j + 1) is var result and >= 0) AddRun(tokens, result, secret);
-                j++;
-            }
-            else if (tokens[j].Named || tokens[j].Kind == RedactTokenKind.Number || tokens[j].IsP("("))
-            {
-                while (j + 2 < tokens.Count && tokens[j + 1].IsP(".") && tokens[j + 2].Named) j += 2;
-                var function = tokens[j].Named ? tokens[j++].Name.ToUpperInvariant() : "";
-                if (function.Length == 0 && tokens[j].Kind == RedactTokenKind.Number) j++;
-                if (j < tokens.Count && tokens[j].IsP("(")) j = Call(tokens, j, rules.SecretArguments.GetValueOrDefault(function), secret);
-            }
-            else return;
-            if (j >= tokens.Count || tokens[j] is not { Kind: RedactTokenKind.Punct or RedactTokenKind.Other, Text: "+" or "||" or "&" }) return;
-        }
-    }
-
-    /// <summary>The literals between two brackets, or only those of the arguments <paramref name="positions"/>; a query in them gives none. Returns the place behind.</summary>
-    static int Call(IReadOnlyList<RedactToken> tokens, int open, int[]? positions, SortedSet<int> secret)
-    {
-        var query = open + 1 < tokens.Count && (tokens[open + 1].Is("SELECT") || tokens[open + 1].Is("WITH"));
-        var (depth, position) = (0, 0);
-        for (var k = open; k < tokens.Count && k < open + MostTokens && !tokens[k].IsP(";"); k++)
-        {
-            if (Opens(tokens[k])) depth++;
-            else if (Closes(tokens[k])) { if (--depth == 0) return k + 1; }
-            else if (depth == 1 && tokens[k].IsP(",")) position++;
-            else if (!query && tokens[k].Kind == RedactTokenKind.String && positions?.Contains(position) != false) secret.Add(k);
-        }
-        return tokens.Count;
-    }
+    static readonly HashSet<string> StatementWords = new(
+        ["UPDATE", "DELETE", "MERGE", "REPLACE", "EXEC", "EXECUTE", "CALL", "DECLARE", "SET", "PRINT", "IF", "WHILE", "BEGIN", "COMMIT", "ROLLBACK", "RETURN", "THROW", "GO", "USE", "CREATE",
+            "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "DENY"], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The string after a secret's name: <c>name 'x'</c>, <c>name = 'x'</c>, <c>name := 'x'</c>, a named argument
-    /// <c>name =&gt; 'x'</c> (PL/SQL, PostgreSQL), or (a declared variable) <c>@v type(n) = 'x'</c>.
+    /// The literals that belong to a secret's name: what it is given or compared with, and its column's values in an INSERT.
+    /// Every bracket is matched once for the whole text and stepped over, and what was masked whole is not read again, so a text
+    /// that names a secret a hundred thousand times inside the value of another costs one pass.
     /// </summary>
-    static int ValueAfterName(IReadOnlyList<RedactToken> tokens, int i)
+    sealed class Values(IReadOnlyList<RedactToken> tokens, SecretRules rules, SortedSet<int> secret)
     {
-        var j = i + 1;
-        if (j < tokens.Count && (tokens[j].IsP("=") || tokens[j].IsP(":=") || tokens[j].IsP("=>"))) j++;
-        else if (tokens[i].Kind == RedactTokenKind.Variable)
+        int[]? _closes;
+        bool[]? _whole;
+        int _caseRead;
+
+        /// <summary>Where the bracket that opens at <paramref name="open"/> closes: its ')', a ';' that comes before one, or the end of the text.</summary>
+        public int CloseOf(int open)
         {
-            // DECLARE @pwd [AS] nvarchar(100) = N'…': skip the type (words and one parenthesized size) up to "=".
-            var k = j;
-            for (var steps = 0; k < tokens.Count && steps < 8; steps++, k++)
+            if (_closes == null)
             {
-                if (tokens[k].IsP("=")) { j = k + 1; break; }
-                if (tokens[k].IsP("(")) { while (k < tokens.Count && !tokens[k].IsP(")")) k++; continue; }
-                if (tokens[k].Kind != RedactTokenKind.Word) break;
+                _closes = new int[tokens.Count];
+                var stack = new Stack<int>();
+                for (var k = 0; k < tokens.Count; k++)
+                {
+                    if (Opens(tokens[k])) stack.Push(k);
+                    else if (Closes(tokens[k])) { if (stack.Count > 0) _closes[stack.Pop()] = k; }
+                    else if (tokens[k].IsP(";")) while (stack.Count > 0) _closes[stack.Pop()] = k;
+                }
+                while (stack.Count > 0) _closes[stack.Pop()] = tokens.Count;
+            }
+            return _closes[open];
+        }
+
+        /// <summary>The place behind a bracket.</summary>
+        int Behind(int open) => Math.Min(tokens.Count, CloseOf(open) + (CloseOf(open) < tokens.Count && !tokens[CloseOf(open)].IsP(";") ? 1 : 0));
+
+        /// <summary>A query in brackets: its literals only decide which value it gives.</summary>
+        bool IsQuery(int open) => Is(open + 1, "SELECT") || Is(open + 1, "WITH");
+
+        /// <summary>Every literal of a bracket is the secret's, but for a query's.</summary>
+        void Whole(int open)
+        {
+            if (IsQuery(open)) return;
+            _whole ??= new bool[tokens.Count];
+            if (_whole[open]) return; // with the bracket it stands in
+            for (int k = open, close = CloseOf(open); k < close; k++)
+            {
+                if (Opens(tokens[k]) && IsQuery(k)) { k = CloseOf(k); continue; }
+                _whole[k] = true;
+                if (tokens[k].Kind == RedactTokenKind.String) secret.Add(k);
             }
         }
-        return LiteralAt(tokens, j);
+
+        bool Is(int k, string word) => k >= 0 && k < tokens.Count && tokens[k].Is(word);
+        bool IsP(int k, string punct) => k >= 0 && k < tokens.Count && tokens[k].IsP(punct);
+        bool IsString(int k) => k >= 0 && k < tokens.Count && tokens[k].Kind == RedactTokenKind.String;
+        bool IsNamed(int k) => k >= 0 && k < tokens.Count && tokens[k].Named;
+
+        // ---------------------------------------------------------------- an INSERT's lists
+
+        /// <summary>
+        /// The values of an INSERT whose column names a secret: <c>INTO t (id, password) VALUES (1, 'x'), (2, 'y')</c>, or
+        /// <c>SELECT 1, 'x' FROM …</c>, from the word before the table on.
+        /// </summary>
+        public void OfInsert(int i)
+        {
+            // The table's name, its alias and hints. INSERT INTO is read from its INTO.
+            var open = i + 1;
+            for (var steps = 0; open < tokens.Count && steps < 16; steps++, open++)
+            {
+                if (IsP(open, "("))
+                {
+                    if (!Is(open - 1, "WITH") && !Is(open - 1, "PARTITION")) break; // WITH (TABLOCK), PARTITION (p0)
+                    open = CloseOf(open);
+                    if (IsP(open, ";")) return;
+                }
+                else if (IsP(open, ";") || Is(open, "INTO") || Is(open, "VALUES") || Is(open, "SELECT")) return;
+            }
+            if (!IsP(open, "(")) return;
+            HashSet<int>? columns = null;
+            var k = open + 1;
+            for (var column = 0; k < tokens.Count && !IsP(k, ")"); k++)
+            {
+                if (IsP(k, ",")) column++;
+                else if (!IsNamed(k) && !IsP(k, ".") || IsNamed(k) && IsNamed(k - 1)) return; // no list of names: a call, a routine's parameters
+                else if (IsNamed(k) && NamesSecret(tokens[k].Name, rules)) (columns ??= []).Add(column);
+            }
+            if (columns == null) return;
+            // OVERRIDING SYSTEM VALUE, OUTPUT inserted.id, FORMAT stand before the values, and a '(' before a SELECT in brackets.
+            var groups = 0;
+            var last = k + 32;
+            for (k++; k < tokens.Count && !Is(k, "SELECT"); k++)
+            {
+                if (k > last || IsP(k, ";")) return;
+                if ((Is(k, "VALUES") || Is(k, "VALUE")) && RowAt(k + 1) is var row and >= 0) { Rows(row, columns); return; }
+                if (Is(k, "WITH")) { k = SelectOf(k + 1); break; }
+                if (IsP(k, "(")) groups++;
+                else if (IsP(k, ")")) groups--;
+            }
+            if (k < tokens.Count) Selected(k + 1, columns, Math.Max(0, groups));
+        }
+
+        /// <summary>The '(' of a row, also of MySQL's <c>ROW(1, 'x')</c>, or −1.</summary>
+        int RowAt(int k) => Is(k, "ROW") && IsP(k + 1, "(") ? k + 1 : IsP(k, "(") ? k : -1;
+
+        /// <summary><c>(1, 'x'), (2, 'y')</c>, from its first '('; returns the place behind the last ')'.</summary>
+        int Rows(int open, HashSet<int> wanted)
+        {
+            for (; ; )
+            {
+                var (item, close) = (0, CloseOf(open));
+                for (var k = open + 1; k < close; k++)
+                {
+                    if (IsP(k, ",")) item++;
+                    else if (wanted.Contains(item) && IsString(k)) secret.Add(k);
+                    else if (Opens(tokens[k])) { if (wanted.Contains(item)) Whole(k); k = CloseOf(k); }
+                }
+                if (!IsP(close, ")") || !IsP(close + 1, ",") || RowAt(close + 2) is not (>= 0 and var next)) return Behind(open);
+                open = next;
+            }
+        }
+
+        /// <summary>
+        /// The same for a SELECT's list, from behind its SELECT. The rows' source holds no value of a column, and a UNION starts the
+        /// next list. T-SQL parts two statements without a ';', so one ends where the next one's word stands.
+        /// </summary>
+        void Selected(int k, HashSet<int> wanted, int groups)
+        {
+            var (item, list) = (0, true);
+            for (; k < tokens.Count && !IsP(k, ";") && !IsInsert(k); k++)
+            {
+                if (IsP(k, "(") && Is(k + 1, "SELECT") && Joins(k - 1)) groups++; // UNION ALL (SELECT …)
+                else if (Opens(tokens[k]))
+                {
+                    if (list && wanted.Contains(item)) Whole(k);
+                    k = CloseOf(k);
+                    if (IsP(k, ";")) return;
+                }
+                else if (Closes(tokens[k])) { if (groups-- == 0) return; list = false; }
+                else if (IsP(k, ",")) item++;
+                else if (Is(k, "FROM") && !Is(k - 1, "DISTINCT")) list = false; // a IS DISTINCT FROM b
+                else if (Is(k, "VALUES") && Joins(k - 1) && RowAt(k + 1) is var row and >= 0) { k = Rows(row, wanted) - 1; list = false; }
+                else if (Is(k, "SELECT"))
+                {
+                    if (!Joins(k - 1) && !IsP(k - 1, "(")) return;
+                    (item, list) = (0, true);
+                }
+                else if (StartsStatement(k)) return;
+                else if (list && IsString(k) && wanted.Contains(item)) secret.Add(k);
+            }
+        }
+
+        /// <summary>The word before a further SELECT: UNION, UNION ALL, EXCEPT DISTINCT, UNION BY NAME.</summary>
+        bool Joins(int k) => Is(k, "UNION") || Is(k, "ALL") || Is(k, "DISTINCT") || Is(k, "EXCEPT") || Is(k, "INTERSECT") || Is(k, "MINUS") || Is(k, "NAME");
+
+        /// <summary>The next INSERT. INSERT( and REPLACE( are functions.</summary>
+        bool IsInsert(int k) => (Is(k, "INSERT") || Is(k, "INTO")) && !IsP(k + 1, "(");
+
+        /// <summary>A word that starts a statement, behind something that can end one: not <c>IF(</c>, not a column of that name.</summary>
+        bool StartsStatement(int k) =>
+            tokens[k].Kind == RedactTokenKind.Word && StatementWords.Contains(tokens[k].Name) && !IsP(k + 1, "(") && !IsP(k + 1, ",")
+            && (tokens[k - 1].Kind is not (RedactTokenKind.Punct or RedactTokenKind.Other) || IsP(k - 1, ")")) && !Is(k - 1, "AS") && !Is(k - 1, "SELECT");
+
+        /// <summary>The SELECT behind a WITH's queries, or the end when there is none.</summary>
+        int SelectOf(int k)
+        {
+            for (; k < tokens.Count && !IsP(k, ";") && !IsInsert(k) && !Closes(tokens[k]) && !StartsStatement(k); k++)
+            {
+                if (Is(k, "SELECT")) return k;
+                if (Opens(tokens[k])) k = CloseOf(k);
+                if (IsP(k, ";")) break;
+            }
+            return tokens.Count;
+        }
+
+        // ---------------------------------------------------------------- what stands beside a secret's name
+
+        /// <summary>
+        /// What a secret's name is given or compared with: <c>name 'x'</c>, <c>name = 'x'</c>, <c>name = MD5('x')</c>, <c>name = 'x' + 'y'</c>,
+        /// <c>name != 'x'</c>, <c>'x' = name</c>, <c>'x' AS name</c>, <c>name NOT IN ('x', 'y')</c>, and a variable's or a column's first value
+        /// behind its type.
+        /// </summary>
+        public void OfName(int i)
+        {
+            if (_whole?[i] == true) return; // everything around it is masked
+            var name = i;
+            for (var parts = 0; parts < 4 && IsP(name - 1, ".") && IsNamed(name - 2); parts++) name -= 2; // server.db.schema.t.password
+            if (IsP(name - 1, "=")) for (var k = name - 2; IsString(k); k--) secret.Add(k);
+            if (Is(i - 1, "AS")) for (var k = i - 2; IsString(k); k--) secret.Add(k);
+
+            // Up to three operators: a lexer may give != as two, and an engine that refuses <> or == still has its text kept. => is a named
+            // argument's (PL/SQL, PostgreSQL).
+            var j = i + 1;
+            while (j < tokens.Count && j <= i + 3 && tokens[j] is { Kind: RedactTokenKind.Punct or RedactTokenKind.Other, Text: "=" or "!" or "!=" or "<" or ">" or "<>" or "<=" or ">=" or "==" or "<=>" or ":=" or "=>" or "~" or "~*" or "!~" or "!~*" }) j++;
+            if (j > i + 1 || LiteralAt(tokens, j) >= 0) { Value(j, cases: true); return; }
+            if (BehindType(i) is var typed and >= 0) { Value(typed, cases: true); return; }
+            if (Is(j, "NOT")) j++;
+            if (Is(j, "LIKE") || Is(j, "ILIKE") || Is(j, "REGEXP") || Is(j, "RLIKE") || Is(j, "GLOB")) Value(j + 1, cases: true);
+            else if (Is(j, "IN") && IsP(j + 1, "(")) Call(j + 1, null);
+        }
+
+        /// <summary>
+        /// The first value of what is declared with a type: <c>DECLARE @pwd [AS] nvarchar(100) = N'x'</c>, PL/SQL's
+        /// <c>l_password users.password%TYPE := 'x'</c>, a column's <c>password varchar(30) NOT NULL DEFAULT 'x'</c>. −1 when there is none.
+        /// </summary>
+        int BehindType(int i)
+        {
+            for (var (k, steps) = (i + 1, 0); k < tokens.Count && steps < 10; k++, steps++)
+            {
+                if (IsP(k, ":=") || Is(k, "DEFAULT") || IsP(k, "=") && tokens[i].Kind == RedactTokenKind.Variable) return k + 1;
+                if (IsP(k, "(")) k = CloseOf(k);
+                else if (tokens[k].Kind != RedactTokenKind.Word && tokens[k].Text is not ("." or "%") || Is(k, "THEN") || Is(k, "IS")) return -1; // IF l_password IS NULL THEN name := 'x'
+                if (IsP(k, ";")) return -1;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// The literals a value is made of: one, a call's, the results of a CASE, and what is joined to it with <c>+</c>, <c>||</c> or <c>&amp;</c>.
+        /// Returns the place behind, or that of a CASE when <paramref name="cases"/> says to leave it.
+        /// </summary>
+        int Value(int j, bool cases)
+        {
+            for (; j < tokens.Count; j++)
+            {
+                if (LiteralAt(tokens, j) is var literal and >= 0)
+                {
+                    AddRun(tokens, literal, secret);
+                    for (j = literal; IsString(j);) j++;
+                }
+                else if (Is(j, "CASE"))
+                {
+                    if (!cases) return j;
+                    j = Case(j);
+                }
+                else if (Opens(tokens[j])) j = Call(j, null);
+                else if (IsNamed(j))
+                {
+                    while (IsP(j + 1, ".") && IsNamed(j + 2)) j += 2;
+                    j = j + 1 < tokens.Count && Opens(tokens[j + 1]) ? Call(j + 1, rules.SecretArguments.GetValueOrDefault(tokens[j].Name.ToUpperInvariant())) : j + 1; // ARRAY['x'] too
+                }
+                else if (tokens[j].Kind == RedactTokenKind.Number) j++;
+                else return j;
+                if (IsP(j, "::")) // PostgreSQL's 'x'::character varying(9)
+                {
+                    var type = j;
+                    for (j++; j < type + 5 && j < tokens.Count && tokens[j].Kind == RedactTokenKind.Word;) j++;
+                    if (IsP(j, "(")) j = Behind(j);
+                }
+                if (j >= tokens.Count || tokens[j] is not { Kind: RedactTokenKind.Punct or RedactTokenKind.Other, Text: "+" or "||" or "&" }) return j;
+            }
+            return j;
+        }
+
+        /// <summary>The results of a CASE, and of each CASE in it; returns the place behind its END. What only decides which result it is stays.</summary>
+        int Case(int j)
+        {
+            if (j < _caseRead) return tokens.Count; // read with the CASE it stands in
+            for (var depth = 0; j < tokens.Count && !IsP(j, ";"); j++) // every token, so that nothing in front of _caseRead was stepped over
+            {
+                if (Is(j, "CASE")) depth++;
+                else if (Is(j, "END")) { if (--depth == 0) break; }
+                else if (Is(j, "THEN") || Is(j, "ELSE")) Value(j + 1, cases: false);
+            }
+            _caseRead = j;
+            return Is(j, "END") ? j + 1 : j;
+        }
+
+        /// <summary>The literals between two brackets, or only those of the arguments <paramref name="positions"/>; a query in them gives none. Returns the place behind.</summary>
+        int Call(int open, int[]? positions)
+        {
+            if (positions == null || !IsP(open, "(")) Whole(open);
+            else if (!IsQuery(open))
+                for (var (k, position) = (open + 1, 0); k < CloseOf(open); k++)
+                {
+                    if (IsP(k, ",")) position++;
+                    else if (IsString(k)) { if (positions.Contains(position)) secret.Add(k); }
+                    else if (Opens(tokens[k])) { if (positions.Contains(position)) Whole(k); k = CloseOf(k); }
+                }
+            return Behind(open);
+        }
     }
 
     /// <summary>MySQL / MariaDB account syntax: the string after BY / AS / USING / REPLACE within the IDENTIFIED clause, and SET PASSWORD [FOR u] = 'x'.</summary>
@@ -618,17 +696,16 @@ public static class SecretRedaction
     /// for a procedure called without parentheses, up to ";" or a word where no argument can continue. An argument that is
     /// string literal (possibly after <c>@name =</c>), or adjacent literals the engine joins, carries the first one's index.
     /// </summary>
-    static IEnumerable<Argument> Arguments(IReadOnlyList<RedactToken> tokens, int start, string? close)
+    static IEnumerable<Argument> Arguments(IReadOnlyList<RedactToken> tokens, int start, string? close, Func<int, int> closeOf)
     {
         var position = 0;
         var begin = start;
-        var depth = 0;
         for (var k = start; k <= tokens.Count; k++)
         {
-            var end = k == tokens.Count || (depth == 0 && (close != null ? tokens[k].IsP(close) : tokens[k].IsP(";")));
-            if (!end && close == null && depth == 0 && k > begin && tokens[k].Kind == RedactTokenKind.Word && !tokens[k].Is("OUTPUT") && !tokens[k].Is("OUT")
+            var end = k == tokens.Count || tokens[k].IsP(";") || close != null && tokens[k].IsP(close);
+            if (!end && close == null && k > begin && tokens[k].Kind == RedactTokenKind.Word && !tokens[k].Is("OUTPUT") && !tokens[k].Is("OUT")
                 && !tokens[k - 1].IsP("=") && !tokens[k - 1].IsP(",")) end = true; // the next statement starts
-            if (end || (depth == 0 && tokens[k].IsP(",")))
+            if (end || tokens[k].IsP(","))
             {
                 string? parameter = null;
                 var from = begin;
@@ -636,13 +713,12 @@ public static class SecretRedaction
                 var literals = k > from;
                 for (var m = from; m < k && literals; m++) literals = tokens[m].Kind == RedactTokenKind.String;
                 yield return new Argument(position++, parameter, literals ? from : null, Math.Min(from, tokens.Count - 1));
-                if (end) yield break;
+                if (end || close == null && position > 64) yield break; // no known procedure has as many
                 begin = k + 1;
                 continue;
             }
-            if (tokens[k].IsP("(")) depth++;
-            else if (tokens[k].IsP(")")) depth--;
-            if (depth < 0) yield break;
+            if (Opens(tokens[k])) k = closeOf(k) is var c && c < tokens.Count && !tokens[c].IsP(";") ? c : c - 1; // a ';' ends the call too
+            else if (tokens[k].IsP(")")) yield break;
         }
     }
 
