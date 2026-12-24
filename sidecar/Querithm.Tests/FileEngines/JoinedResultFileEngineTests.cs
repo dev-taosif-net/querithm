@@ -27,12 +27,16 @@ public sealed class JoinedResultFileEngineTests
     sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, CapturingNotifier notifier,
         Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, string sid, string path) : IAsyncDisposable
     {
-        public async Task<(string Id, ResultEditInfo Edit)> Run(string sql, bool waitForEdit = false)
+        /// <summary>
+        /// The run's final edit verdict: after a CREATE the first one may say "checking", until the metadata was read again.
+        /// With <paramref name="first"/>, the one that came with the rows.
+        /// </summary>
+        public async Task<(string Id, ResultEditInfo Edit)> Run(string sql, bool first = false)
         {
             var (done, id) = await run(sql);
             Assert.Null(done.Error);
             var edit = notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == id).Edit!;
-            if (waitForEdit && edit.Rechecking) edit = await notifier.WaitEdit(id);
+            if (!first && edit.Rechecking) edit = await notifier.WaitEdit(id);
             return (id, edit);
         }
 
@@ -192,7 +196,7 @@ public sealed class JoinedResultFileEngineTests
         // Regression: temp.emp's rows traced to main.emp by the name alone.
         await tab.Do("CREATE TEMP TABLE emp (id INTEGER PRIMARY KEY, name TEXT NOT NULL, mgr INTEGER); INSERT INTO temp.emp VALUES (1, 'shadow', 2)");
         // The first verdict may still be checking. Apply uses the final one after temp.emp is discovered.
-        var (id, edit) = await tab.Run("SELECT id, name FROM emp", waitForEdit: true);
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp");
         Assert.False(edit.Rechecking);
         if (edit.Editable) Assert.Equal("temp", edit.Schema); // the tab's own metadata may list it: then Apply writes temp.emp
         else await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "shadow", "x"));
@@ -344,7 +348,7 @@ public sealed class JoinedResultFileEngineTests
         foreach (var sql in new[] { "SELECT e.id, boss FROM emp e JOIN made v ON v.emp_id = e.id", "SELECT * FROM emp e JOIN made v ON v.emp_id = e.id", "SELECT e.id, v.boss FROM emp e JOIN made v ON v.emp_id = e.id" })
         {
             await using var tab = await Open("sqlite");
-            var (id, edit) = await tab.Run($"CREATE VIEW made AS SELECT a.id AS emp_id, b.name AS boss FROM emp a JOIN emp b ON b.id = a.mgr; {sql}");
+            var (id, edit) = await tab.Run($"CREATE VIEW made AS SELECT a.id AS emp_id, b.name AS boss FROM emp a JOIN emp b ON b.id = a.mgr; {sql}", first: true);
             Assert.False(edit.Editable, sql);
             await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "2", "name", "boss", "x"));
             Assert.Equal("1:boss,2:ann,3:bob", tab.Employees());
