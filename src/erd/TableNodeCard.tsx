@@ -66,7 +66,7 @@ export const TableNodeCard = memo(function TableNodeCard({ data }: NodeProps<Nod
             {c.fk && <Handle id={handleId("out", c.name)} type="source" position={Position.Right} style={{ opacity: 0 }} />}
             <span className={`w-4 text-[9px] font-bold ${c.pk ? "text-warn" : "text-accent"}`}>{c.pk ? "PK" : c.fk ? "FK" : ""}</span>
             <span className={`q-mono truncate flex-1 ${c.notNull ? "text-fg font-semibold" : "text-fg/90"}`} title={c.notNull ? "NOT NULL" : "NULL allowed"}>{c.name}</span>
-            <span className="q-mono text-[10px] text-muted truncate max-w-[45%]">{c.type}</span>
+            <span className="q-mono text-[10px] text-muted truncate max-w-[45%]" title={c.type}>{c.type}</span>
           </div>
         );
       })}

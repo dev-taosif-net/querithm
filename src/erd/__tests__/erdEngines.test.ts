@@ -167,6 +167,15 @@ describe("Oracle (D4 S12)", () => {
 });
 
 describe("Cassandra", () => {
+  it("a card's column says its part in the key; other engines' cards keep the bare type", () => {
+    const column = (name: string, type: string, over: object = {}) => ({ name, type, nullable: false, pk: false, identity: false, computed: false, ordinal: 1, ...over });
+    const table = (columns: object[]) => ({ ...mySqlSnapshot(), objects: [{ id: 1, schema: "shop", name: "orders", kind: "table", columns }], fks: [] }) as unknown as SchemaSnapshot;
+    const types = (columns: object[]) => buildGraph(table(columns), new Set([1]), false).nodes[0].columns.map((c) => c.type);
+    expect(types([column("id", "uuid", { pk: true, keyRole: "partition", keyPosition: 1 }), column("at", "timestamp", { pk: true, keyRole: "clustering", keyPosition: 1, keyDescending: true }), column("site", "text", { keyRole: "static" }), column("v", "int")]))
+      .toEqual(["uuid · partition key 1", "timestamp · clustering ↓", "text · static", "int"]);
+    expect(types([column("id", "int", { pk: true, keyRole: null, keyPosition: null })])).toEqual(["int"]);
+  });
+
   it("the current statement's tables: of the write at the cursor inside a batch, though the batch runs whole", () => {
     const table = (id: number, name: string) => ({ id, schema: "shop", name, kind: "table", columns: [{ name: "id", type: "uuid", nullable: false, pk: true, identity: false, computed: false, ordinal: 1 }] });
     const snap = { ...mySqlSnapshot(), objects: [table(1, "orders"), table(2, "items")], fks: [] } as unknown as SchemaSnapshot;

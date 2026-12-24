@@ -5,10 +5,12 @@ import type { Dialect, FkColumnPair, SchemaSnapshot, SnapFk, SnapObject } from "
 import { reservedWords } from "../editor/completion/keywords";
 import { quoteIdentifier } from "../editor/completion/quoteIdentifier";
 import { DIALECTS } from "../engines";
+import { typeWithRole } from "../explorer/keyRole";
 export { statementTables } from "./erdScope";
 
 export interface ErdColumn {
   name: string;
+  /** With the column's part in the key where the engine has one ("uuid · partition key 1"). */
   type: string;
   pk: boolean;
   fk: boolean;
@@ -137,7 +139,7 @@ export function buildGraph(snap: SchemaSnapshot, ids: Set<number>, compact: bool
     const o = tables.get(id);
     if (!o) continue;
     const fks = fkCols.get(id) ?? new Set<string>();
-    const all: ErdColumn[] = (o.columns ?? []).map((c) => ({ name: c.name, type: c.type, pk: c.pk, fk: fks.has(c.name.toLowerCase()), notNull: !c.nullable }));
+    const all: ErdColumn[] = (o.columns ?? []).map((c) => ({ name: c.name, type: typeWithRole(c), pk: c.pk, fk: fks.has(c.name.toLowerCase()), notNull: !c.nullable }));
     const columns = compact ? all.filter((c) => c.pk || c.fk) : all;
     const hidden = [...(adj.get(id) ?? [])].filter((n) => !ids.has(n) && tables.has(n)).length;
     nodes.push({ id, schema: o.schema, name: o.name, columns, columnCount: all.length, hidden, ...nodeSize(`${o.schema}.${o.name}`, columns) });

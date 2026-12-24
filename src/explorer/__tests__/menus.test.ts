@@ -119,6 +119,32 @@ describe("object menus (Cassandra)", () => {
   it("Count rows is off: it would read every partition of the cluster", () => {
     expect(find(objectMenu(objRow(obj("table"))), "Count rows").unavailable).toBe("Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.");
   });
+
+  const scriptAs = (o: SnapObject) => Object.fromEntries(items(find(objectMenu(objRow(o)), "Script as").sub!).map((i) => [i.label, i.unavailable]));
+
+  it("a table's templates are all on; a counter table has UPDATE only, and the others say why", () => {
+    expect(scriptAs(obj("table"))).toEqual({ CREATE: undefined, "DROP and CREATE": undefined, DROP: undefined, INSERT: undefined, UPDATE: undefined, DELETE: undefined });
+    const counters = obj("table", { columns: [{ name: "page", type: "text", nullable: false, pk: true, identity: false, computed: false, ordinal: 1 }, { name: "hits", type: "counter", nullable: true, pk: false, identity: false, computed: false, ordinal: 2 }] });
+    expect(scriptAs(counters)).toEqual({
+      CREATE: undefined, "DROP and CREATE": undefined, DROP: undefined, UPDATE: undefined,
+      INSERT: "A counter is only added to: Cassandra takes no INSERT here, use UPDATE",
+      DELETE: "A deleted counter cannot be used again safely; add a negative number with UPDATE to bring it back to zero",
+    });
+    // Only Cassandra has counters: another engine's type of that name is an ordinary one.
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "pg", environment: "dev" } as never] });
+    expect(scriptAs(counters).INSERT).toBeUndefined();
+  });
+
+  it("ALTER is on for what CQL can replace, and says what to do for the rest", () => {
+    expect(scriptAs(obj("func", { params: [] })).ALTER).toBeUndefined();
+    expect(scriptAs(obj("view")).ALTER).toBe("CQL can change only a view's options; use DROP and CREATE");
+    expect(scriptAs(obj("type")).ALTER).toBe("Change a type with ALTER TYPE … ADD or RENAME");
+    const trigger = scriptAs(obj("trigger", { parentObjectId: 7 }));
+    expect(trigger.ALTER).toBe("Cassandra has no ALTER TRIGGER; drop and create it instead");
+    expect(trigger.ENABLE).toBe("Cassandra cannot disable a trigger; drop and create it instead");
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "mssql", environment: "dev" } as never] });
+    expect(scriptAs(obj("view")).ALTER).toBeUndefined();
+  });
 });
 
 // The menu names the number of rows the sidecar's script really asks for (the provider's SelectTopScript).

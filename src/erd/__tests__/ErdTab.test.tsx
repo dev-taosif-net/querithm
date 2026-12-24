@@ -30,7 +30,7 @@ vi.mock("../../store/connections", () => ({ useConnections: { getState: () => ({
 
 const { ErdTab, erdColors, erdBench, MAX_READ_TABLES } = await import("../ErdTab");
 
-function setup(params: Record<string, unknown>, engine: "mssql" | "pg" = "mssql", snapshot = erdSnapshot()) {
+function setup(params: Record<string, unknown>, engine: "mssql" | "pg" | "clickHouse" | "cassandra" = "mssql", snapshot = erdSnapshot()) {
   useProfiles.setState({ profiles: [{ id: "p", name: "Prod", engine } as never] });
   useSnapshots.setState({ entries: { [snapKey("p", "db")]: { key: snapKey("p", "db"), profileId: "p", database: "db", status: "fresh", snapshot, version: 1 } as never } });
   const tool: ToolTab = { id: "tool1", kind: "erd", title: "ERD", profileId: "p", database: "db", params };
@@ -55,6 +55,31 @@ describe("ErdTab", () => {
     useSnapshots.setState({ entries: { [snapKey("p", "db")]: { key: snapKey("p", "db"), profileId: "p", database: "db", status: "error", error: "boom", version: 1 } as never } });
     render(<ErdTab tool={tool} />);
     expect(screen.getByText("Metadata could not be loaded: boom")).toBeTruthy();
+  });
+
+  it("an engine without foreign keys says that no links are drawn, also around one table, and its row counts are off with the reason", async () => {
+    const shop = { ...erdSnapshot(), fks: [] };
+    const { unmount } = setup({ mode: "neighbourhood", rootId: 2 }, "cassandra", shop);
+    await waitFor(() => expect(nodes()).toHaveLength(1));
+    expect(screen.getByText("Cassandra has no foreign keys, so no links are drawn.")).toBeTruthy();
+    const count = screen.getByRole("button", { name: "Load row counts" });
+    expect(count.getAttribute("aria-disabled")).toBe("true");
+    expect(count.title).toBe("Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.");
+    fireEvent.click(count);
+    await Promise.resolve();
+    expect(m.sessionFor).not.toHaveBeenCalled();
+    expect(m.rpc).not.toHaveBeenCalled();
+    unmount();
+
+    // The other engines as before: nothing beside a single table, and the count is on.
+    const one = setup({ mode: "neighbourhood", rootId: 2 }, "pg", shop);
+    await waitFor(() => expect(nodes()).toHaveLength(1));
+    expect(screen.queryByText(/foreign keys/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Load row counts" }).getAttribute("aria-disabled")).toBeNull();
+    one.unmount();
+    setup({ mode: "schema" }, "clickHouse", shop);
+    await waitFor(() => expect(nodes().length).toBeGreaterThan(1));
+    expect(screen.getByText("No foreign keys in this schema")).toBeTruthy();
   });
 
   it("neighbourhood mode lays out the root with its direct neighbours and names the tab after the root", async () => {

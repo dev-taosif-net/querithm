@@ -1218,6 +1218,35 @@ describe("generateDmlTemplate", () => {
     expect(generateDmlTemplate(onlyIdentity, "oracle", "insert")).toBe("INSERT INTO APP.ORDERS (ID)\nVALUES (DEFAULT);\n");
   });
 
+  describe("Cassandra (Phase D8 S5)", () => {
+    const col = (name: string, type: string, keyRole: "partition" | "clustering" | "static" | null = null) =>
+      ({ name, type, keyRole, pk: keyRole === "partition" || keyRole === "clustering", identity: false, computed: false, nullable: false, ordinal: 1 });
+    const cql = (...columns: ReturnType<typeof col>[]): SnapObject => ({ id: 1, schema: "shop", name: "Orders", kind: "table", columns });
+
+    it("INSERT says that it replaces a row, after the statement", () => {
+      expect(generateDmlTemplate(cql(col("id", "uuid", "partition"), col("v", "map<text, int>")), "cassandra", "insert")).toBe(
+        'INSERT INTO shop."Orders" (id, v)\nVALUES (/* id (uuid) */ <value>, /* v (map<text, int>) */ <value>);\n-- INSERT replaces an existing row with the same primary key.\n');
+    });
+
+    it("UPDATE and DELETE name the whole key; a write of static columns only names the partition alone", () => {
+      const key = [col("id", "uuid", "partition"), col("at", "timestamp", "clustering")];
+      const where = "WHERE id = /* uuid */ <value> AND at = /* timestamp */ <value>;\n";
+      expect(generateDmlTemplate(cql(...key, col("site", "text", "static"), col("v", "int")), "cassandra", "update")).toBe(
+        `UPDATE shop."Orders"\nSET\n    site = /* text */ <value>,\n    v = /* int */ <value>\n${where}`);
+      expect(generateDmlTemplate(cql(...key, col("v", "int")), "cassandra", "delete")).toBe(`DELETE FROM shop."Orders"\n${where}`);
+      expect(generateDmlTemplate(cql(...key, col("site", "text", "static")), "cassandra", "update")).toBe(
+        'UPDATE shop."Orders"\nSET\n    site = /* text */ <value>\nWHERE id = /* uuid */ <value>;\n');
+    });
+
+    it("a counter table has only its UPDATE; the others say why above it", () => {
+      const hits = cql(col("page", "text", "partition"), col("hits", "counter"), col("Views", "counter"));
+      const update = 'UPDATE shop."Orders"\nSET\n    hits = hits + 1,\n    "Views" = "Views" + 1\nWHERE page = /* text */ <value>;\n';
+      expect(generateDmlTemplate(hits, "cassandra", "update")).toBe(update);
+      expect(generateDmlTemplate(hits, "cassandra", "insert")).toBe(`-- A counter is only added to: Cassandra takes no INSERT here, use UPDATE\n${update}`);
+      expect(generateDmlTemplate(hits, "cassandra", "delete")).toBe(`-- A deleted counter cannot be used again safely; add a negative number with UPDATE to bring it back to zero\n${update}`);
+    });
+  });
+
   it("handles tables without columns gracefully", () => {
     const empty: SnapObject = { id: 2, schema: "dbo", name: "Empty", kind: "table", columns: [] };
     expect(generateDmlTemplate(empty, "mssql", "insert")).toContain("/* columns */");

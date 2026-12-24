@@ -1489,7 +1489,7 @@ function RowBusy({ source, compact }: { source: string; compact: boolean }) {
   );
 }
 
-const SUB_TEXT = { columns: "Columns", keys: "Keys", indexes: "Indexes", params: "Parameters", triggers: "Triggers", members: "Members" } as const;
+const SUB_TEXT = { columns: "Columns", fields: "Fields", keys: "Keys", indexes: "Indexes", params: "Parameters", triggers: "Triggers", members: "Members" } as const;
 
 function clock(ms: number) {
   const d = new Date(ms);
