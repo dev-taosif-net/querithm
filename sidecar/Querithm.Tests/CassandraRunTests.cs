@@ -252,6 +252,52 @@ public sealed class CassandraRunTests
 
     const int FirstPageOf50000 = CassandraPages.FirstPage;
 
+    /// <summary>
+    /// S10 stress: behind thousands of tiny rows a page asks for 5,000, and when those are of 1 MB the server gives up on it (one of 1 GB
+    /// of heap died). The same rows are asked for again, fewer at a time: a page is a read, and the paging state says where it goes on.
+    /// </summary>
+    [Theory]
+    [InlineData(0x1200)]
+    [InlineData(0x1300)]
+    public async Task A_page_the_server_gives_up_on_is_asked_for_again_with_fewer_rows(int code)
+    {
+        await using var server = new FakeCassandraServer();
+        server.Respond = async (q, peer) =>
+        {
+            if (!q.Text.StartsWith("SELECT n", StringComparison.Ordinal) || q.PageSize <= 100) return await CassandraConnectionTests.Numbers(3_000)(q, peer);
+            await peer.ErrorAsync(code, "Operation timed out", b => { b.Short(1).Int(0).Int(1); if (code == 0x1300) b.Int(1); b.Raw([0]); });
+            return true;
+        };
+        var (h, sid) = await OpenAsync(server);
+        await using var _ = h;
+        var ran = await h.OkAsync(sid, "SELECT n FROM t");
+        Assert.Equal(Enumerable.Range(0, 3_000).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)), ran.First());
+        Assert.Equal([10, 100, 1_000, 20, 200, 10, 40, 40], server.Requests.Where(q => q.Text.StartsWith("SELECT n", StringComparison.Ordinal)).Select(q => q.PageSize).Take(8));
+        Assert.Equal(2, ran.Warnings.Length); // the size stays below the ones that failed
+        Assert.Contains("could not read 1,000 rows at a time, so Querithm asked for 20.", ran.Warnings[0], StringComparison.Ordinal);
+    }
+
+    /// <summary>Where the smallest page fails too, the error is the server's. A write's own error is no page's.</summary>
+    [Fact]
+    public async Task A_page_is_not_asked_for_again_without_end()
+    {
+        await using var server = new FakeCassandraServer();
+        server.Respond = async (q, peer) =>
+        {
+            if (!q.Text.StartsWith("SELECT n", StringComparison.Ordinal) && !q.Text.StartsWith("UPDATE", StringComparison.Ordinal)) return false;
+            if (q.PageSize == 10 && !server.Requests.Any(r => r.PageSize == 100)) return await CassandraConnectionTests.Numbers(3_000)(q, peer);
+            await peer.ErrorAsync(0x1200, "Operation timed out", b => b.Short(1).Int(0).Int(1).Raw([0]));
+            return true;
+        };
+        var (h, sid) = await OpenAsync(server);
+        await using var _ = h;
+        var ran = await h.RunAsync(sid, "SELECT n FROM t");
+        Assert.Equal(ExecState.Failed, ran.Done.State);
+        Assert.Equal([10, 100, 10], server.Requests.Where(q => q.Text.StartsWith("SELECT n", StringComparison.Ordinal)).Select(q => q.PageSize));
+        Assert.Equal(ExecState.Failed, (await h.RunAsync(sid, "UPDATE t SET v = 1 WHERE k = 1")).Done.State);
+        Assert.Single(server.Requests, q => q.Text.StartsWith("UPDATE", StringComparison.Ordinal));
+    }
+
     [Fact]
     public async Task An_aggregate_asks_its_tables_size_and_other_reads_do_not()
     {

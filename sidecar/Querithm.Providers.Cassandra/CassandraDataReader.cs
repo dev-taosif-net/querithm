@@ -15,12 +15,16 @@ namespace Querithm.Providers.Cassandra;
 /// server with 1 GB of heap out of memory (spike S0 row 6), and the size of the first rows cannot be known beforehand.
 /// An aggregate has the size its table asks for (<see cref="CassandraCommand.AggregatePage"/>): what it reads cannot be seen here.
 /// A read of Querithm's own starts with the largest page (<see cref="CassandraCommand.FullPages"/>).
+/// Large rows may stand behind thousands of small ones, and then a page is more than the server can put together in its time: it is
+/// asked for once more with a fiftieth of the rows, which is safe for a read (stress test of S10).
 /// </summary>
 internal sealed class CassandraPages(CassandraCommand command, CqlStatement statement)
 {
     public const int FirstPage = 10, LargestPage = 5_000, PageBytes = 4 * 1024 * 1024;
 
     int _next = command.FullPages ? LargestPage : FirstPage;
+    /// <summary>The most rows a page is asked for from here on: a fifth of a size the server could not read, so that happens four times at most.</summary>
+    int _most = LargestPage;
     int _page = 1;
     long _rows;
     byte[]? _state;
@@ -47,6 +51,14 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         var ask = command.AggregatePage > 0 ? command.AggregatePage : (int)Math.Min(_next, Room);
         CqlResult page;
         try { page = await SendAsync(ask, ct).ConfigureAwait(false); }
+        catch (CassandraServerException ex) when (ex.Code is CqlError.ReadTimeout or CqlError.ReadFailure && ask > FirstPage && command.AggregatePage == 0
+            && (_started || command.Writes == false) && !command.StopRequested && !ct.IsCancellationRequested)
+        {
+            var fewer = Math.Max(FirstPage, ask / 50);
+            command.Owner.Warn(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"The server could not read {ask:N0} rows at a time, so Querithm asked for {fewer:N0}. Rows of very different sizes, or many deleted ones, can cause this."));
+            (_next, _most) = (fewer, Math.Max(FirstPage, ask / 5));
+            return await NextAsync(ct).ConfigureAwait(false);
+        }
         catch (CassandraServerException ex) when (ex.Code == CqlError.Unprepared && statement.PreparedId != null)
         {
             // The server forgot the statement (its cache is full, the schema changed), so it ran nothing: preparing it again and
@@ -63,7 +75,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         _columns ??= page.Columns;
         _state = page.PagingState;
         _rows += page.RowCount;
-        _next = NextSize(ask, page.RowCount, page.Bytes);
+        _next = Math.Min(_most, NextSize(ask, page.RowCount, page.Bytes));
         return page;
     }
 
