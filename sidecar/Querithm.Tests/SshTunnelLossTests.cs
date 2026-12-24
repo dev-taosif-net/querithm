@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Execution;
 using Querithm.Core.Sessions;
@@ -104,6 +105,9 @@ public sealed class SshTunnelLossTests
 
         public Task<(ExecState State, string[] Warnings)> Run(string sql) => End(Start(sql));
 
+        /// <summary>All that an ended run said, in its order.</summary>
+        public (Severity Severity, string Message)[] Told(string id) => [.. _notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id).Select(m => (m.Severity, m.Message))];
+
         public async ValueTask DisposeAsync()
         {
             await _executions.DisposeAsync();
@@ -137,6 +141,40 @@ public sealed class SshTunnelLossTests
         Assert.Equal(ExecState.Done, state);
         Assert.Empty(warnings);
         Assert.Equal(3, rig.Forwards.Opened.Count);
+    }
+
+    /// <summary>The error was sent with its batch and again at the run's end, the second one after the tunnel's line.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_lost_connections_error_is_told_once_before_what_it_means(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            rig.Forwards.Last.Cut();
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var id = rig.Start(Insert);
+        await rig.End(id);
+        Assert.Equal([(Severity.Error, "The connection was reset."), (Severity.Warning, ExecutionService.TunnelClosed), (Severity.Warning, ExecutionService.WriteOutcomeUnknown)], rig.Told(id));
+    }
+
+    /// <summary>A run forwards the server's first 20,000 messages; a lost connection's error is none of them.</summary>
+    [Fact]
+    public async Task A_lost_connections_error_is_told_after_a_flood_of_messages_too()
+    {
+        await using var rig = new Rig(Engine.Pg);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            for (var i = 0; i < MessageBatcher.MaxMessages + 5; i++) rig.Provider.Emit!(new ProviderMessage(Severity.Info, "n"));
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var id = rig.Start(Select);
+        await rig.End(id);
+        Assert.Single(rig.Told(id), m => m == (Severity.Error, "The connection was reset."));
     }
 
     [Theory, MemberData(nameof(WithTransactions))]

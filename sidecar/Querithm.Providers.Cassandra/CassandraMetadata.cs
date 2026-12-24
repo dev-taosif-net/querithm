@@ -94,14 +94,19 @@ internal sealed class CassandraMetadata : IMetadataProvider
 
     // ---------------------------------------------------------------- aggregates a user made
 
-    /// <summary>The names of the aggregates in each keyspace read so far, by server. Names only: a function may share one, and then counts as an aggregate too.</summary>
-    readonly ConcurrentDictionary<(string Server, string Keyspace), FrozenSet<string>> _aggregates = new();
+    /// <summary>
+    /// The names of the aggregates in each keyspace read so far, by profile and server: the address alone does not tell two servers
+    /// apart that are reached through two bastions. Names only: a function may share one, and then counts as an aggregate too.
+    /// </summary>
+    readonly ConcurrentDictionary<(string Profile, string Server, string Keyspace), FrozenSet<string>> _aggregates = new();
     const int MostKeyspaces = 1000;
+
+    static (string, string, string) KeyOf(DbConnection connection, string keyspace) => ((connection as CassandraConnection)?.ProfileId ?? "", connection.DataSource, keyspace);
 
     void Remember(DbConnection connection, CassandraCatalog catalog)
     {
         if (_aggregates.Count >= MostKeyspaces) _aggregates.Clear(); // read again with the next refresh
-        _aggregates[(connection.DataSource, catalog.Keyspace)] = catalog.Objects.Where(o => o.Kind == CassandraKind.Aggregate).Select(o => o.Name).ToFrozenSet(StringComparer.Ordinal);
+        _aggregates[KeyOf(connection, catalog.Keyspace)] = catalog.Objects.Where(o => o.Kind == CassandraKind.Aggregate).Select(o => o.Name).ToFrozenSet(StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -109,7 +114,7 @@ internal sealed class CassandraMetadata : IMetadataProvider
     /// for a keyspace that was not read since the start, which costs the run nothing but the page size an aggregate gets.
     /// </summary>
     public bool IsAggregate(DbConnection connection, string? keyspace, string name) =>
-        _aggregates.TryGetValue((connection.DataSource, keyspace ?? connection.Database), out var names) && names.Contains(name);
+        _aggregates.TryGetValue(KeyOf(connection, keyspace ?? connection.Database), out var names) && names.Contains(name);
 
     // ---------------------------------------------------------------- definitions
 

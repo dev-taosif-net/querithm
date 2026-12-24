@@ -649,6 +649,30 @@ public sealed class CassandraMetadataTests
         Assert.Equal((null, "orders"), CqlRequest.Read("SELECT total_of(seq) FROM orders", (keyspace, name) => metadata.IsAggregate(c, keyspace, name)).Aggregate);
     }
 
+    /// <summary>Two profiles, each through its own bastion to a server of its own at the same private address: one's aggregates say nothing about the other's names.</summary>
+    [Fact]
+    public async Task An_aggregate_behind_one_bastion_is_not_one_behind_another()
+    {
+        async Task<CassandraConnection> Through(FakeCassandraServer server, string profile)
+        {
+            var p = new Profile { Id = profile, Name = profile, Engine = Engine.Cassandra, Host = "10.0.0.5", Port = 9042, Auth = AuthKind.None, TlsMode = TlsMode.Disable };
+            var c = CassandraConnections.Create(CassandraConnections.RouteThrough(p, "127.0.0.1", server.Port), null, "shop");
+            await c.OpenAsync(Bound());
+            return c;
+        }
+        await using var one = Catalog.Full().Serve();
+        await using var other = new Catalog().Serve();
+        await using var a = await Through(one, "a");
+        await using var b = await Through(other, "b");
+        Assert.Equal(a.DataSource, b.DataSource);
+        var metadata = new CassandraMetadata();
+        await metadata.GetStampsAsync(a, Bound());
+        Assert.True(metadata.IsAggregate(a, null, "total_of"));
+        Assert.False(metadata.IsAggregate(b, null, "total_of"));
+        await metadata.GetStampsAsync(b, Bound());
+        Assert.True(metadata.IsAggregate(a, null, "total_of")); // and reading the other's does not take it away
+    }
+
     /// <summary>
     /// The server reads all of an aggregate's input in steps of the page size, so a user's own needs the size its table asks for, as
     /// count(*) does. The provider hands the run what the last read of the catalog found.

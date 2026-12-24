@@ -644,22 +644,20 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     /// transaction or a running query (the tab-close Commit / Roll back / Cancel prompt handles those first, §6 rule 5).
     /// Each session's execution lock is taken before anything closes, so no query starts in between.
     /// </summary>
-    static readonly TimeSpan BusyGrace = TimeSpan.FromMilliseconds(500);
-
     async Task<int> CloseProfileSessionsAsync(string profileId, Func<QuerithmException> busy)
     {
-        var affected = s.Sessions.All.Where(x => x.Profile.Id == profileId && !x.Closed).ToList();
         var locked = new List<Core.Sessions.Session>();
+        var waited = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            foreach (var x in affected)
+            // Looked up again after each wait: a tab opened meanwhile uses the profile too.
+            while (s.Sessions.All.FirstOrDefault(t => t.Profile.Id == profileId && !t.Closed && !locked.Contains(t)) is { } x)
             {
-                // A run that just reported done may still be releasing the lock: wait briefly (bounded), never for a running query.
-                if (!await x.ExecLock.WaitAsync(BusyGrace)) throw busy();
+                if (!await TakeIdleAsync(x, waited)) throw busy();
                 locked.Add(x);
                 if (x.ActiveExecutionId != null || x.TxState != TxState.None) throw busy();
             }
-            foreach (var x in affected)
+            foreach (var x in locked)
             {
                 await s.Trace.StopForSessionAsync(x.Id);
                 await s.Sessions.CloseAsync(new SessionCloseParams { SessionId = x.Id, Force = true }, lockHeld: true);
@@ -670,7 +668,26 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
         {
             foreach (var x in locked) x.ExecLock.Release();
         }
-        return affected.Count;
+        return locked.Count;
+    }
+
+    static readonly TimeSpan BusyGrace = TimeSpan.FromMilliseconds(500);
+
+    /// <summary>How long closing a profile's tabs waits in all for Querithm's own work on them. Settable for tests.</summary>
+    internal TimeSpan OwnWorkLimit { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The tab's execution lock, or false for a running query or an open transaction: neither is waited for longer than a run that
+    /// just reported done needs to let go. Querithm's own read of the catalog holds the lock too, on a tab with one connection
+    /// (SQLite, DuckDB): the user sees nothing running then, so that one is waited for.
+    /// </summary>
+    async Task<bool> TakeIdleAsync(Core.Sessions.Session x, System.Diagnostics.Stopwatch waited)
+    {
+        while (true)
+        {
+            if (await x.ExecLock.WaitAsync(BusyGrace)) return true;
+            if (x.ActiveExecutionId != null || x.TxState != TxState.None || waited.Elapsed >= OwnWorkLimit) return false;
+        }
     }
 
     public async Task SessionClose(SessionCloseParams p)

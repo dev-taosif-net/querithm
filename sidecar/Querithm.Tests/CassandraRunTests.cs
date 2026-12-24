@@ -195,7 +195,8 @@ public sealed class CassandraRunTests
         stuck.Release.TrySetResult();
         var ran = await h.WaitAsync(id);
         Assert.Equal(ExecState.Cancelled, ran.Done.State);
-        Assert.Equal([told], ran.Warnings.Where(w => !w.StartsWith("The query did not stop within", StringComparison.Ordinal)));
+        // Core's own lines about the wait: on a loaded machine the run ends after the second grace too, and there are two of them.
+        Assert.Equal([told], ran.Warnings.Where(w => !w.StartsWith("The query did not stop within", StringComparison.Ordinal) && !w.StartsWith("The query has not stopped", StringComparison.Ordinal)));
     }
 
     /// <summary>The error of a row that could not reach the window asks to run the statement again.</summary>

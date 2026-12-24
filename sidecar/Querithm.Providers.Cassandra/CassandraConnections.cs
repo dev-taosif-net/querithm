@@ -29,6 +29,8 @@ internal sealed class CassandraEndpoint
 internal sealed class CassandraSettings
 {
     public required CassandraEndpoint Endpoint { get; init; }
+    /// <summary>The profile it was made from: two bastions may each have another server behind the same private address.</summary>
+    public string ProfileId { get; init; } = "";
     /// <summary>Empty: no sign-in (D9). A server that asks for one then refuses the connection.</summary>
     public string? Username { get; init; }
     public string? Password { get; init; }
@@ -84,7 +86,7 @@ internal static class CassandraConnections
                 Host = real?.Host ?? dial.Host, Port = real?.Port ?? dial.Port, Dial = real != null ? dial : null,
                 Tls = tls, Rule = rule, Roots = rule == CertificateRule.None ? null : ServerCertificate.Roots(p.CaPath),
             },
-            Username = p.Username, Password = secret,
+            ProfileId = p.Id, Username = p.Username, Password = secret,
             Keyspace = string.IsNullOrEmpty(keyspace) ? p.DatabaseDefault : keyspace,
             ConnectTimeout = TimeSpan.FromSeconds(p.TimeoutS is > 0 and var s ? s : 15),
             Consistency = string.IsNullOrEmpty(level) ? CqlConsistency.LocalOne

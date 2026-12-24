@@ -611,6 +611,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var truncatedAny = false;
         var hadError = false;
         ErrorInfo? firstError = null;
+        Exception? told = null; // the failure whose messages the run has already sent
         var batchIndex = 0;
         var batches = classification.Batches;
         var lineOffset = (exec.Options.LineOffset ?? 1) - 1;
@@ -805,6 +806,9 @@ public sealed class ExecutionService : IAsyncDisposable
                         catch (Exception ex) when (!ct.IsCancellationRequested && ex is not OperationCanceledException and not DataPlaneUnavailableException and not DataPlaneBrokenException)
                         {
                             hadError = true;
+                            // Read once: a driver may close the connection a moment after it threw, and an error that was cut as one of
+                            // too many server messages must not count as told then.
+                            var lost = !conn.IsOpen;
                             foreach (var m in session.Provider.TranslateException(ex, text))
                             {
                                 int? editorLine = m.Line is > 0 ? batch.StartLine + m.Line.Value - 1 + lineOffset : null;
@@ -814,10 +818,11 @@ public sealed class ExecutionService : IAsyncDisposable
                                 {
                                     ExecutionId = exec.IdText, Severity = Severity.Error, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn,
                                     Procedure = m.Procedure, Number = m.Number, State = m.State, Class = m.Class, BatchIndex = batchIndex, Ts = Time.NowMs(),
-                                });
+                                }, server: !lost); // a lost connection is told also after a flood of the server's messages
+                                if (lost) told = ex;
                             }
                             TellOutcome(ex);
-                            if (!conn.IsOpen) throw; // connection-level failure: stop
+                            if (lost || !conn.IsOpen) throw; // connection-level failure: stop
                             // Phase D4: what the failed batch printed before it raised (Oracle DBMS_OUTPUT), shown with its error.
                             try
                             {
@@ -886,7 +891,8 @@ public sealed class ExecutionService : IAsyncDisposable
             IReadOnlyList<Contract.Providers.ProviderMessage> msgs = ex is DataPlaneUnavailableException or DataPlaneBrokenException ? [] : session.Provider.TranslateException(ex);
             var first = msgs.FirstOrDefault() ?? new Contract.Providers.ProviderMessage(Severity.Error, ex.Message);
             firstError ??= new ErrorInfo { Message = first.Message, Number = first.Number, Line = first.Line, Procedure = first.Procedure, BatchIndex = batchIndex };
-            Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Error, Message = first.Message, Number = first.Number, BatchIndex = batchIndex, Ts = Time.NowMs() }, server: false);
+            if (!ReferenceEquals(ex, told)) // a lost connection's was sent with its batch: a second one stood after what TellOutcome added
+                Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Error, Message = first.Message, Number = first.Number, BatchIndex = batchIndex, Ts = Time.NowMs() }, server: false);
             TellOutcome(ex);
         }
         finally

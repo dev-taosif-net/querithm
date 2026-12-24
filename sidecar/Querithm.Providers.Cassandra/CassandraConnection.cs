@@ -60,6 +60,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// </summary>
     public override string Database => Volatile.Read(ref _database);
     public override string DataSource => settings.Endpoint.ToString();
+    internal string ProfileId => settings.ProfileId;
     public override string ServerVersion => Product.Version;
     public override ConnectionState State { get { lock (_gate) return _state; } }
 

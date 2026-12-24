@@ -101,4 +101,58 @@ public class ProfileDeleteTests
         Assert.Null(host.Services.Profiles.Get(p.Id));
         Assert.Throws<QuerithmException>(() => host.Services.Sessions.Get(sid));
     }
+
+    /// <summary>
+    /// Regression: Querithm's own catalog read holds the lock of a tab with one connection, and on a loaded machine it took longer than
+    /// the 500 ms a run gets to let go: the delete was refused for "a running query" where nothing ran.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(TestEngines.All), MemberType = typeof(TestEngines))]
+    public async Task Deleting_waits_for_querithms_own_read_on_the_tabs_connection(Engine engine)
+    {
+        var (host, p) = await Rig(engine);
+        await using var _ = host;
+        var session = host.Services.Sessions.Get(await Open(host, p));
+        await session.ExecLock.WaitAsync();
+        var release = Task.Factory.StartNew(() => { Thread.Sleep(1_200); session.ExecLock.Release(); }, TaskCreationOptions.LongRunning);
+        await host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id });
+        await release;
+        Assert.Null(host.Services.Profiles.Get(p.Id));
+    }
+
+    /// <summary>The delete waits, and a tab is opened meanwhile: it is closed with the others, not left on a profile that is gone.</summary>
+    [Theory]
+    [MemberData(nameof(TestEngines.All), MemberType = typeof(TestEngines))]
+    public async Task Deleting_closes_a_tab_opened_while_it_waited(Engine engine)
+    {
+        var (host, p) = await Rig(engine);
+        await using var _ = host;
+        var first = host.Services.Sessions.Get(await Open(host, p));
+        await first.ExecLock.WaitAsync();
+        var deleting = host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id }); // it runs up to its wait for the lock before it returns
+        Assert.False(deleting.IsCompleted);
+        var second = await Open(host, p);
+        first.ExecLock.Release();
+        await deleting;
+        Assert.Throws<QuerithmException>(() => host.Services.Sessions.Get(second));
+        Assert.DoesNotContain(host.Services.Sessions.All, x => x.Profile.Id == p.Id);
+    }
+
+    /// <summary>Work of Querithm's own that does not end within the limit: refused, and nothing changed.</summary>
+    [Fact]
+    public async Task Deleting_does_not_wait_for_querithms_own_work_without_end()
+    {
+        var (host, p) = await Rig(Engine.Mssql);
+        await using var _ = host;
+        host.Rpc.OwnWorkLimit = TimeSpan.Zero;
+        var sid = await Open(host, p);
+        var session = host.Services.Sessions.Get(sid);
+        await session.ExecLock.WaitAsync();
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id }));
+        Assert.Equal("profileBusy", ex.Code);
+        Assert.NotNull(host.Services.Profiles.Get(p.Id));
+        session.ExecLock.Release();
+        await host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id });
+        Assert.Null(host.Services.Profiles.Get(p.Id));
+    }
 }
