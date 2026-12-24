@@ -1072,6 +1072,12 @@ describe("formatting providers", () => {
     // The lexer is right here, and the text alone would be read wrongly.
     ["pg", "pgsql", "select 'a\n@b' /* it's old; delete from b@ */ from t;"], ["pg", "pgsql", "select 'a\n@b' from t; -- don't; delete from b\nselect 2;@"], ["mySql", "mysql", "select 'a\n@b' from t; -- don't; delete from b\nselect 2;@"],
     ["pg", "pgsql", "do language sql $$ select @1; $$; -- don't; delete from b\nselect 2;@"],
+    // The apostrophe in the comment ends the lexer's string: what follows looks like code.
+    ["oracle", "oracle", "PROMPT Let's go\n-- it's @delete from a; delete from b\nselect 1 from dual@;"], ["pg", "pgsql", "\\echo it's\n-- it's @delete from a; delete from b\nselect 1@;"],
+    ["mySql", "mysql", "\\! echo it's\n-- it's @delete from a; delete from b\nselect 1@;"], ["sqlite", "sqlite", ".print it's\n-- it's @delete from a; delete from b\nselect 1@;"],
+    ["duckDb", "duckdb", ".print it's\n/* it's @delete from a; delete from b */ select 1@;"], ["clickHouse", "clickhouse", "select $$it's$$;\n-- it's @delete from a; delete from b\nselect 1@;"],
+    // Out of the body of a function or of a DO block, into what stands behind it.
+    ["pg", "pgsql", "create function f() returns int as $$\n@select 1;\n$$ language sql;\nselect 2 /* old; delete@ from t */;"], ["cockroachDb", "cockroachdb", "DO $$ begin select @1; end $$; -- see $$; delete from b@"],
     ["oracle", "oracle", "PROMPT Let's go\n-- @delete from a; delete from b\n@select 1 from dual;"], ["clickHouse", "clickhouse", "select $$it's$$;\n-- @delete from a; delete from b\n@select 1;"],
   ] as const)("does not format out of a comment that stands in what looks like a string: %s %s", async (dialect, lang, marked) => {
     const mark = marked.includes("~") ? "~" : "@", [before, selected, after] = marked.split(mark), m = doc(dialect, before + selected + after);
@@ -1082,6 +1088,15 @@ describe("formatting providers", () => {
     expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The selection (starts inside a comment or a string|ends inside a comment)\. /));
     expect(rpc).not.toHaveBeenCalled();
   });
+
+  // What stands before the selection on its line is the end of a block comment, though alone it reads as a `--` or a `#`.
+  it.each([["tsql", "tsql", "--"], ["pg", "pgsql", "--"], ["cockroachDb", "cockroachdb", "--"], ["sqlite", "sqlite", "--"], ["mySql", "mysql", "#"], ["duckDb", "duckdb", "--"], ["oracle", "oracle", "--"], ["clickHouse", "clickhouse", "--"], ["cql", "cql", "--"]] as const)(
+    "lays out what stands behind a block comment that ends on the line: %s", async (dialect, lang, sign) => {
+      const before = `/* a note\n ${sign} old ${sign}*/ `, m = doc(dialect, `${before}select a from t;`);
+      rpc.mockResolvedValue({ text: "SELECT a\nFROM t;" });
+      const [edit] = await range(lang)(m, new fake.monaco.Range(2, before.length - before.indexOf("\n"), 2, before.length - before.indexOf("\n") + 16));
+      expect(edit.text.replace(/\s+/g, " ")).toMatch(/^select a from t;$/i);
+    });
 
   // Each row turns the lexer's reading round once more.
   it("is quick below thousands of rows with a quote in each", async () => {

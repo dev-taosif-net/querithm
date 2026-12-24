@@ -2049,7 +2049,7 @@ A text the library cannot read stays as it is, with the first line of its messag
 refuses, on every engine, a selection that starts inside a comment or a string or ends inside a comment: laid out alone, the rest of
 a comment would be code. Outside CQL the lexer may see a string where there is none, so there a selection is laid out that starts in
 the body of a `$$`, or on a later line of a string and has no comment in it. The blanks around a selection stay, but for the
-indentation of its first line.
+indentation of its first line. A text whose last comment has no end is not laid out (Oracle: the comment stays as it is).
 Format on save is off by default.
 
 **Local scripts.** Tabs autosave to `app-data/scripts/<tabId>.sql` every 2 s after a change and

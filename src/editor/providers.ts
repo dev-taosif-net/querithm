@@ -10,7 +10,7 @@ import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf } from "./completion/complete";
 import { escapeSnippetText } from "./completion/surround";
-import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
+import { getStream, isNameChar, retainTokenStreams, tokenize, withLexOptions } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
   GUESSES_ROW, guessesOnTop, offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, tableColumns, triggerCharacters, wordEndAt, wordRange, type ListRow,
@@ -919,10 +919,19 @@ const STARTS_INSIDE = "The selection starts inside a comment or a string. Select
  *
  * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none: a SQL*Plus PROMPT with an apostrophe,
  * the rows after FORMAT TSV, a `$$` body it does not know. So a selection that starts in the body of a `$$`, or on a later line of
- * a string, is read again from there. Which of the two readings of a string is right is not known, so a comment in either refuses.
+ * a string, is read again from there. Which of the two readings of a string is right is not known, so a comment in either refuses,
+ * and so does a line that is a comment before the selection when it is read alone.
  */
 function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
   const region = sqlRegionAtOffset(text, from, dialect);
+  if (to - region.base > region.text.length) return STARTS_INSIDE; // out of a `$$` body
+  if (dialect !== "cql" && !/[\r\n]/.test(text[from] ?? "\n")) {
+    const comments = getStream(region.text, dialect).comments, last = comments[lastStartingBefore(comments, region.offset)];
+    // From the start of the line, or from the end of a block comment that ends on it.
+    const line = Math.max(region.text.lastIndexOf("\n", region.offset - 1) + 1, last && !last.line && last.end <= region.offset ? last.end : 0);
+    const before = tokenize(region.text.slice(line, region.offset), dialect).at(-1);
+    if (before?.kind === "comment" && (before.line || before.open)) return STARTS_INSIDE;
+  }
   let code = region.text, start = region.offset, end = to - from + start, doubt = false, comment = false;
   // Few rounds: thousands of rows with a quote in each would take one each.
   for (let round = 0; round < 4; round++) {
@@ -946,6 +955,11 @@ function cutBySelection(text: string, from: number, to: number, dialect: Dialect
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
+  // sql-formatter takes a comment without an end for code. The other three say it themselves or leave the comment as it is.
+  if (dialect !== "tsql" && dialect !== "oracle" && dialect !== "cql") {
+    const last = getStream(text, dialect).comments.at(-1);
+    if (last?.open && !last.line) return { text, error: "The last comment has no end. Close it with */ to format the text." };
+  }
   switch (dialect) {
     case "pg":
     case "cockroachDb":

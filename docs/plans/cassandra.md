@@ -148,7 +148,8 @@ engines. A server that then asks for a password gets the normal sign-in error.
 | `CassandraConnections.cs` | Profile to settings, tunnel, connection strings |
 | `CassandraTls.cs`, `CassandraErrors.cs`, `CassandraProduct.cs` | Certificate checks, error mapping, product detection |
 | `CassandraProvider.cs` | `IDbProvider` |
-| `CassandraMetadata.cs`, `CassandraScripter.cs` | S5 |
+| `CassandraCatalog.cs`, `CassandraMetadata.cs`, `CassandraScripter.cs` | Reading `system_schema`, the object tree, CREATE scripts (S5) |
+| `CassandraTraces.cs` | Query tracing: what the server wrote about a run (S7) |
 | `CassandraUnavailable.cs`, `CassandraSelfTest.cs` | Refusals (one place, as ClickHouse); `cassandra ok` in the trimmed build |
 
 Requests needed: OPTIONS, STARTUP, AUTH_RESPONSE, QUERY, PREPARE, EXECUTE. A user's batch travels as text in QUERY.
@@ -324,7 +325,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 - **Redaction.** `PASSWORD = '…'` and `HASHED PASSWORD = '…'` should already be covered; test it. Add `OPTIONS = {'password': '…'}`, `LOGIN user 'pw'`, `$$…$$` values and `//` comments.
 - **Logs.** No query text and no row values.
 - **SSH (S8, done).** One socket per open and none to cancel, so the forward admits it on macOS too, as for PostgreSQL. Verify full checks the server's own name.
-- **Not in the first version:** client certificates ("Signing in with a client certificate is not available for Cassandra yet."), Astra bundles ("Querithm cannot open an Astra secure connect bundle yet."), Kerberos, AWS SigV4.
+- **Not in the first version:** client certificates ("Client certificate: signing in with a client certificate is not available for Cassandra yet."), Astra bundles ("Querithm cannot open an Astra secure connect bundle yet."), Kerberos, AWS SigV4.
 
 ## 9. When things fail
 
@@ -531,7 +532,7 @@ A batch works as one QUERY text, with or without `;` between its statements, and
 | `CqlTokenizerTests`, `CqlClassifierTests`, `CqlCompletionTests`, `CqlCheckTests` | §6 |
 | `Security/CassandraSecurityTests` | A peer the server advertises gets **zero** connections; TLS defaults and no downgrade; comment, `$$` and batch bypasses; redaction; hostile sizes and type depth |
 | `Integration/Cassandra*Tests` | Runs, metadata, built-ins, tokenizer parity, tunnel, timings, on 5.0 and 4.1 |
-| Vitest `cqlStatements`, `cqlParams`, `cqlFormat`, `cassandraProfile`, `cassandraTree`, `ConsistencyChip` | §6, §7 |
+| Vitest `cqlStatements`, `cqlParams`, `cqlFormat`, `ProfileEditor.cassandra`, `cassandraTree`, `ConsistencyChip` | §6, §7 |
 
 **Existing suites.** Add a case to `CancelRecoveryTests`, `EngineRegistryTests`, `ConnectionStringPasteMatrixTests`,
 `SecretRedactionTests`, `SecretAtRestMatrixTests`, `ProviderTlsHardeningTests`, `LexicalParityTests`, `IdentifierIdentityTests`,
@@ -596,7 +597,7 @@ Updated after every merge into `dev`. A new session continues from here alone.
 | S6 | **Merged 2026-12-24** | `cassandra/s6-editor` | On the branch: 3,316 sidecar tests of the touched suites passed, 0 failed, 37 skipped (they need servers); `CassandraEditorIntegrationTests` 5 of 5 on real 5.0.9 and 4.1.12; Vitest 6,747 passed (the committed completion baseline is renewed on `dev`); `tsc` clean. Three review rounds. No completion number of the nine other engines moved, and tier 1 gives them the same lists as before |
 | S9–S11 | Not started | – | – |
 
-**Next:** S9 (`cassandra/s9-bench`, being written since 2026-12-24), then S10 (security and stress), then S11. The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 it is still to run on `dev`. CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
+**Next:** S9 (`cassandra/s9-bench`, being written since 2026-12-24), then S10 (security and stress), then S11. The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 at 8b4f268 (2026-12-24): 13,271 sidecar tests, 759 skipped, 12,558 Vitest tests and `tsc`, with one failure, a limit in seconds that Vitest beside it broke (`TSqlReferenceScaleTests`, since then a comparison of two sizes). CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
