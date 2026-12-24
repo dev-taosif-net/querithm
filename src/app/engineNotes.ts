@@ -9,3 +9,11 @@ export const WRITE_NOTE: Partial<Record<Engine, string>> = { cassandra: "Each wr
 
 /** What "Fetch all rows" does on a server that sends a result in pages. */
 export const FETCH_ALL_NOTE: Partial<Record<Engine, string>> = { cassandra: "Runs the query again and reads every page." };
+
+/**
+ * Shown in the connection dialog while the connection is encrypted but the server's certificate is not checked (Phase D8 §8).
+ * Cassandra's sign-in sends the password itself, so whoever stands in for the server has it.
+ */
+export const UNCHECKED_CERTIFICATE_NOTE: Partial<Record<Engine, string>> = {
+  cassandra: "The certificate is not checked, so someone in the middle can read the password and every result.",
+};

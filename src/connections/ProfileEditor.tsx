@@ -31,6 +31,7 @@ import { EngineLogo } from "./EngineLogo";
 import { DatabaseField, type DatabaseChoices } from "./DatabasePicker";
 import { DEFAULT_ENGINE, ENGINES as ENGINE_TRAITS, engineTraits, knownEngine } from "../engines";
 import { ANY_WARNING, CONSISTENCY_LEVELS, CONSISTENCY_OPTION, DEFAULT_CONSISTENCY } from "../app/consistency";
+import { UNCHECKED_CERTIFICATE_NOTE } from "../app/engineNotes";
 
 /** Profile fields only some engines' drivers take. */
 interface EngineFields {
@@ -119,7 +120,8 @@ function locationsOf(info: readonly EngineInfo[] | null, engine: Engine): Locati
 
 /**
  * Sign-ins an engine has that this build cannot use yet, each with the reason (shown under Sign in, never selectable).
- * The sidecar refuses them too (OracleConnectionStrings.Validate).
+ * The sidecar refuses Oracle's too (OracleConnectionStrings.Validate). A profile has no field for Cassandra's: a server that
+ * asks for a client certificate is told of when it is opened, and nothing takes an Astra bundle.
  */
 export const AUTH_UNAVAILABLE: Record<Engine, { label: string; reason: string }[]> = {
   mssql: [], pg: [], sqlite: [], mySql: [], duckDb: [], tiDb: [], clickHouse: [],
@@ -1759,6 +1761,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                       </Row>
                     )}
                     {transport.risk === "plain" && <p className="q-profile-reveal pl-[148px] text-[11px] text-warn">The password and every result cross the network as plain text.</p>}
+                    {transport.risk === "unchecked" && UNCHECKED_CERTIFICATE_NOTE[knownEngine(p.engine)] && <p className="q-profile-reveal pl-[148px] text-[11px] text-warn">{UNCHECKED_CERTIFICATE_NOTE[knownEngine(p.engine)]}</p>}
                     {needsTransportAck(p) && (
                       <div className="q-profile-reveal pl-[148px]">
                         <label className="flex items-center gap-2 px-2.5 py-2 rounded-md border text-[12px] font-semibold cursor-pointer" style={{ color: "var(--q-env-prod)", borderColor: "var(--q-env-prod)", background: "color-mix(in srgb, var(--q-env-prod) 7%, transparent)" }}>

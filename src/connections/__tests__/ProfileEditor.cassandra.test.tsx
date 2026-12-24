@@ -189,7 +189,9 @@ describe("ProfileEditor: Cassandra", () => {
     m.engines = CASSANDRA();
     const { container } = render(<ProfileEditor preset="cassandra" onClose={() => {}} />);
     const list = container.querySelector("[data-q-auth-unavailable]")!;
+    // The plan's words (§8), written out: compared with the table itself, any text would pass.
     expect(AUTH_UNAVAILABLE.cassandra).toHaveLength(2);
-    for (const a of AUTH_UNAVAILABLE.cassandra) expect(list.textContent).toContain(`${a.label}: ${a.reason}`);
+    expect(list.textContent).toContain("Client certificate: signing in with a client certificate is not available for Cassandra yet.");
+    expect(list.textContent).toContain("Astra secure connect bundle: Querithm cannot open an Astra secure connect bundle yet.");
   });
 });
