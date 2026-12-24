@@ -37,8 +37,9 @@ from their source and docs (§18). A line marked **[S0]** was decided by the spi
 | Find usages, rename | Refused | "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type." |
 | Activity monitor | Refused | "The activity monitor is not available for Cassandra yet: each node reports only its own activity." |
 
-Not claimed at all, because no fixture proves them: ScyllaDB, DataStax Enterprise / HCD, Astra DB, Amazon Keyspaces,
+Not claimed at all, because no fixture proves them: ScyllaDB, DataStax Enterprise, Astra DB, Amazon Keyspaces,
 Azure Cosmos DB for Cassandra. If one is detected, the connection opens with a notice that Querithm is not tested with it.
+DataStax HCD is not detected: nothing it says of itself is documented (looked up 2026-12-24), so it opens as Apache Cassandra.
 
 ## 3. Owner decisions
 
