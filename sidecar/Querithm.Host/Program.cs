@@ -211,7 +211,7 @@ if (args is ["--self-test"])
     }
     catch (Exception ex) { Console.Error.WriteLine($"clickhouse self-test error: {ex.GetType().Name}: {ex.Message}"); }
     Console.Error.WriteLine($"clickhouse {(clickhouseOk ? "ok" : "FAILED")}");
-    // Phase D8 (hidden): the trimmed build opens a Cassandra connection and reads its values (nested ones too) from canned
+    // Phase D8: the trimmed build opens a Cassandra connection and reads its values (nested ones too) from canned
     // frames through an in-memory transport (no server, no socket); its classifier marks a DROP and refuses a cqlsh command,
     // and the bundled catalog has its functions.
     var cassandraOk = false;

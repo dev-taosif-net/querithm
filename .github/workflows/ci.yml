@@ -167,7 +167,7 @@ jobs:
       - if: ${{ !cancelled() }}
         name: UI smoke, ClickHouse workflow
         run: node scripts/bench/smoke-ui.mjs smoke-screens-clickhouse --clickhouse --no-build
-      # Phase D8: Cassandra is still a hidden engine; the run sets its flag itself. Both nodes, one after the other.
+      # Phase D8: a default build, both nodes, one after the other.
       - if: ${{ !cancelled() }}
         name: UI smoke, Cassandra workflow
         run: node scripts/bench/smoke-ui.mjs smoke-screens-cassandra --cassandra --no-build

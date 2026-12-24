@@ -65,7 +65,7 @@ plan):
 | A*.6 | Close all tabs but one |
 | A2–A5 | Repeat the A cycle (≥ 3, default 5) to separate leaks from one-off growth |
 | B* | Row cap raised to 1M: 6 tabs × 1M × 40, scroll 300 frames, chart toggle, close, 60 s idle |
-| C* | Same key stages on **each active engine** (SqlServer, Postgres, MySql/MariaDB, Oracle, Sqlite, DuckDb) where the fixture allows |
+| C* | Same key stages on **each active engine** (SqlServer, Postgres, MySql/MariaDB, Oracle, Sqlite, DuckDb, ClickHouse, CockroachDb, TiDb, Cassandra) where the fixture allows |
 
 Sample **once a second**: private bytes + working set of the sidecar and every Chrome process (renderer, GPU). Per
 stage: JS heap, DOM nodes, listeners (natural and after a forced `gc()`), every animation-frame interval and long task,

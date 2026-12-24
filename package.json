@@ -2,7 +2,7 @@
   "name": "querithm",
   "private": true,
   "version": "0.1.10",
-  "description": "Querithm — a cross-platform SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, SQLite and DuckDB",
+  "description": "Querithm — a cross-platform SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, Cassandra, SQLite and DuckDB",
   "type": "module",
   "license": "GPL-3.0-only",
   "scripts": {

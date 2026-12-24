@@ -7,8 +7,7 @@
 // --tidb (Phase D7): only the TiDB workflow, on the TiDB single server alone (docker compose --profile tidb up -d --wait tidb).
 // --clickhouse (Phase D5): only the ClickHouse workflow, on the ClickHouse fixture alone.
 // --cassandra (Phase D8): only the Cassandra workflow (smoke-cassandra.mjs), on the 4.1 and 5.0 nodes alone (--profile cassandra).
-// Cassandra is still behind the hidden-engine flag, so that run sets it.
-// Every other run is a default build: CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14.
+// Every run is a default build: CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14, Cassandra on 2026-12-25.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -135,10 +134,10 @@ if (!process.argv.includes("--no-build") || !existsSync(path.join(root, "dist", 
 const dataDir = mkdtempSync(path.join(os.tmpdir(), "qsmoke-"));
 const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], {
   // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). QUERITHM_DEV_ENGINES is
-  // cleared (but for --cassandra, whose engine is still hidden), so every run is a default build: the engine picker must offer SQLite, MySQL and DuckDB (they left the
-  // hidden-engine flag in 0.2.0), Oracle (2026-11-15) and CockroachDB, TiDB and ClickHouse (2026-12-14); the default run
-  // and the --oracle run check that it does.
-  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cassandraOnly ? "cassandra" : "", QUERITHM_DATA_DIR: dataDir }, stdio: ["ignore", "inherit", "inherit"],
+  // cleared, so every run is a default build: the engine picker must offer SQLite, MySQL and DuckDB (they left the
+  // hidden-engine flag in 0.2.0), Oracle (2026-11-15), CockroachDB, TiDB and ClickHouse (2026-12-14) and Cassandra (2026-12-25);
+  // the default run and the --oracle and --cassandra runs check that it does.
+  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: "", QUERITHM_DATA_DIR: dataDir }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
 const errors = [];
@@ -360,7 +359,7 @@ try {
   // Welcome screen (no tab open): close the start tab, audit, then open a query tab from its primary button.
   // The start tab is untitled: it reads "Query1" (stored SQLQuery1.sql, §16 2026-11-19).
   await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => /^Close (SQL)?Query ?\d+$/.test(b.getAttribute("aria-label") ?? ""))?.click());
-  await page.waitForFunction(() => document.body.innerText.replace(/\u00a0/g, " ").includes("A SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, SQLite and DuckDB."), { timeout: 5_000 }).catch(() => errors.push("welcome screen did not appear after closing the last tab"));
+  await page.waitForFunction(() => document.body.innerText.replace(/\u00a0/g, " ").includes("A SQL IDE for SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, Cassandra, SQLite and DuckDB."), { timeout: 5_000 }).catch(() => errors.push("welcome screen did not appear after closing the last tab"));
   await sleep(300);
   await shot("00-welcome");
   await page.evaluate(() => [...document.querySelectorAll(".q-btn-primary")].find((b) => b.textContent?.startsWith("+ New Query"))?.click());
@@ -3352,8 +3351,8 @@ try {
     await page.click('[role="dialog"] button[role="combobox"][aria-label="Server type"]');
     const offered = await page.waitForFunction((label) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim() === label), { timeout: 5_000 }, e.label).then(() => true, () => false);
     if (!offered) errors.push(`${e.key}: the engine picker does not offer ${e.label} in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
-    // CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14: a default build offers them.
-    for (const name of ["CockroachDB", "TiDB", "ClickHouse"])
+    // CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14, Cassandra on 2026-12-25: a default build offers them.
+    for (const name of ["CockroachDB", "TiDB", "ClickHouse", "Cassandra"])
       if (!(await page.evaluate((n) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith(n)), name))) errors.push(`${e.key}: the picker does not offer ${name} in a default build`);
     if (!(await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("Oracle Database"))))) errors.push(`${e.key}: the picker does not offer Oracle in a default build`);
     await page.evaluate((label) => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim() === label)?.click(), e.label);

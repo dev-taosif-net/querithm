@@ -1897,7 +1897,7 @@ async function cassandraMetrics() {
   };
   const round = (list) => list.map((x) => Math.round(x * 10) / 10);
   const ALL_ROWS = "SELECT * FROM querithm_bench.rows_1m";
-  const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "cassandra" });
+  const sc = await startSidecar();
   const { call, until, frames } = sc;
 
   const open = async (name, more = {}) => {

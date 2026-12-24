@@ -8,9 +8,9 @@
 </p>
 
 A cross-platform SQL IDE for **SQL Server**, **PostgreSQL**, **MySQL / MariaDB**, **Oracle Database**, **CockroachDB**, **TiDB**,
-**ClickHouse**, **SQLite** and **DuckDB**:
+**ClickHouse**, **Apache Cassandra**, **SQLite** and **DuckDB**:
 Tauri v2 shell, .NET 10 engine (ScriptDom, Microsoft.Data.SqlClient, Npgsql, MySqlConnector, ODP.NET Core,
-Microsoft.Data.Sqlite, DuckDB.NET, ClickHouse.Driver),
+Microsoft.Data.Sqlite, DuckDB.NET, ClickHouse.Driver, and Querithm's own client for Cassandra),
 React + Monaco + Glide Data Grid, Apache Arrow over IPC.
 The architecture and every decision live in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 See the [development backlog](docs/plans/README.md) for open work and where to start.
@@ -41,14 +41,17 @@ The data in these pictures is made up.
 - Engines: SQL Server, PostgreSQL, MySQL / MariaDB and Oracle Database servers; SQLite and DuckDB files (read-only until
   you allow writes) or in-memory databases. A feature an engine lacks stays in place and says why. Oracle connects over
   TCPS by default with a password; its driver has no Intel macOS build, so there it is listed but disabled with the reason.
-- Also CockroachDB, TiDB (8.5 and later) and ClickHouse servers. A MySQL connection pointed at TiDB 8.5 or later, or a
+- Also CockroachDB, TiDB (8.5 and later), ClickHouse and Apache Cassandra (4.0 and later) servers. A MySQL connection pointed at TiDB 8.5 or later, or a
   PostgreSQL connection pointed at CockroachDB, is refused with the connection type to use instead.
   - CockroachDB signs in with a user name and password; there is no trace or debugger.
   - TiDB has no stored routines, triggers or events, so none are offered.
   - ClickHouse connects over HTTPS. It has no transactions, so grid edits, import and schema / data compare say why
     they are off, and plans are estimated only.
+  - Cassandra connects over TLS to the one server you name. You browse keyspaces, run CQL with a consistency level for
+    each tab, and can read the server's trace. It has no transactions, plans or joins; grid edits, import, compare,
+    find usages and the activity monitor say why they are off.
 - Multi-tab SQL editor (Monaco): highlighting, folding and formatting in each engine's dialect (T-SQL, PostgreSQL,
-  MySQL, Oracle SQL and PL/SQL, SQLite, DuckDB, CockroachDB, ClickHouse SQL); syntax diagnostics for T-SQL.
+  MySQL, Oracle SQL and PL/SQL, SQLite, DuckDB, CockroachDB, ClickHouse SQL, CQL); syntax diagnostics for T-SQL.
 - Two-tier autocomplete: a tolerant tokenizer answers in ~1–3 ms from the cached schema; each engine's own parser
   refines it (ScriptDom for T-SQL: CTE/derived-table columns, temp tables, table variables, OUTPUT, MERGE, EXEC
   parameters, signatures).
@@ -126,7 +129,7 @@ commits carry only the owner's name. The skills live in [`.claude/skills/`](.cla
 src-tauri/   Rust shell: window, keyring, sidecar supervision, IPC relay (no SQL)
 src/         React webview: editor, completion (tier 1), results, explorer, plans, trace, debugger
 sidecar/     .NET 10 engine: contract, host, core, providers (SQL Server, PostgreSQL, MySQL, Oracle, SQLite, DuckDB, TiDB,
-             ClickHouse, CockroachDB), intelligence
+             ClickHouse, CockroachDB, Cassandra), intelligence
 scripts/     build, contract generation, dev bridge, bench, notices
 docs/        Architecture spec, release notes, audits and plans/ (the open backlog)
 ```

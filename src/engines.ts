@@ -269,7 +269,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     sharedSnippets: true,
     singleTableQueries: false,
   },
-  // Phase D8 (hidden engine). A keyspace is the schema level; an unquoted name folds to lower case, a quoted one is exact.
+  // Phase D8. A keyspace is the schema level; an unquoted name folds to lower case, a quoted one is exact.
   // Apostrophes and double quotes are doubled inside, and a backslash is itself.
   cql: {
     label: "CQL",
@@ -779,7 +779,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     locations: ["server"],
     hidden: false,
   },
-  // Phase D8, hidden engine (the picker offers only what the sidecar exposes). One node over Cassandra's own protocol; the
+  // Phase D8. One node over Cassandra's own protocol; the
   // sidecar refuses transactions, plans, grid edits, import, compare, find usages and the monitor, each with its reason.
   cassandra: {
     label: "Apache Cassandra",
@@ -820,7 +820,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     foreignKeysRefusal: "Cassandra has no foreign keys, so no links are drawn.",
     typeFields: true,
     locations: ["server"],
-    hidden: true,
+    hidden: false,
   },
 };
 

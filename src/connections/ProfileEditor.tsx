@@ -103,7 +103,7 @@ const FIELDS: Record<Engine, EngineFields> = {
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "cockroachdb cockroach crdb",
   },
-  // Phase D8 (hidden engine): the keywords of DataStax's C# driver, read by the sidecar's CassandraConnections.
+  // Phase D8: the keywords of DataStax's C# driver, read by the sidecar's CassandraConnections.
   cassandra: {
     connectionStringExample: "Contact Points=localhost;Port=9042;Default Keyspace=…;Username=cassandra;Password=…",
     instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: true, certNotChecked: ["require"],

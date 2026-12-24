@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// D8 S4: the profile dialog for Cassandra (hidden engine): offered only when the sidecar exposes it, TLS checked by default
+// D8 S4: the profile dialog for Cassandra: offered only when the sidecar exposes it, TLS checked by default
 // with no "Prefer", one node, the consistency level, the password only through the keyring, and the sign-ins it does not
 // have shown with their reason. Mocks as in ProfileEditor.oracle.test.tsx.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
