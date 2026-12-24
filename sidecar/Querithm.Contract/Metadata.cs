@@ -23,6 +23,9 @@ public sealed record SnapshotParams
     public bool? Own { get; init; }
 }
 
+/// <summary>Phase D8 (Cassandra): what a column is for its table's rows, beside being an ordinary one.</summary>
+public enum KeyRole { Partition, Clustering, Static }
+
 public sealed record SnapColumn
 {
     public required string Name { get; init; }
@@ -40,6 +43,15 @@ public sealed record SnapColumn
     /// COLUMN_COMMENT), at most <c>MetadataStore.MaxCommentLength</c> characters; null when it has none (always on SQLite).
     /// </summary>
     public string? Comment { get; init; }
+    /// <summary>
+    /// Phase D8 (Cassandra): in the partition key, a clustering column, or static (one value per partition); null for every other
+    /// column and on every other engine.
+    /// </summary>
+    public KeyRole? KeyRole { get; init; }
+    /// <summary>A partition key or clustering column's place in that part of the key, from 1; null for every other column.</summary>
+    public int? KeyPosition { get; init; }
+    /// <summary>A clustering column kept in descending order (CLUSTERING ORDER BY … DESC): true or false; null for every other column.</summary>
+    public bool? KeyDescending { get; init; }
 }
 
 public sealed record SnapParam

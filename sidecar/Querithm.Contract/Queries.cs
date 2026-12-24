@@ -30,6 +30,15 @@ public sealed record ExecuteOptions
     /// on; null keeps the session's (off until turned on here or by <c>SET SERVEROUTPUT ON</c> in a script).
     /// </summary>
     public bool? ServerOutput { get; init; }
+    /// <summary>
+    /// Phase D8 (Cassandra): the consistency level of the run's statements, a name of the profile option <c>cassandraConsistency</c>;
+    /// null takes the profile's, then LOCAL_ONE. Any other engine refuses a value.
+    /// </summary>
+    public string? Consistency { get; init; }
+    /// <summary>Phase D8 (Cassandra): SERIAL or LOCAL_SERIAL for the condition of a lightweight transaction; null leaves the server's default.</summary>
+    public string? SerialConsistency { get; init; }
+    /// <summary>Phase D8 (Cassandra): ask the server to trace each statement and show the trace after the run; null = no. It costs work on the cluster.</summary>
+    public bool? Tracing { get; init; }
 }
 
 public sealed record QueryExecuteParams
