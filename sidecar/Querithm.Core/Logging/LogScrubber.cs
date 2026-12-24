@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Collections.Concurrent;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -31,7 +30,7 @@ public static partial class LogScrubber
     // after "=" without quotes the rest of its line: looked for to the end, from every key, it took time with the square of the text.
     // MySQL's "(using password: YES)" says whether a password was sent, not what it was, so it is kept (group "keep"):
     // only with "(using " before the key, ":" as the separator and the ")" ending the word (PT6-3).
-    const string KeyAndValue = @"(?<key>[a-z_\-]*?(?:password|passphrase|pwd|secret|token|api[_\-]?key))\s*(?<sep>(?<eq>=)|:)(?>\s*)(?<value>(?<keep>(?<=\(using\s+password\s*:\s*)(?:yes|no)\)(?![^\s.,;]))|""(?:[^""]|"""")*""|'(?:[^']|'')*'|\{(?>(?:[^}]|\}\}){0,1000})\}|\{(?:[^}]|\}\}){1001}[\s\S]*|\{(?:[^}]|\}\})*\}|[""'{][^;]*|(?(eq)(?:(?>[^;\r\n]{1,1000})(?=;)|[^;\r\n]{1001,}|(?<=\s)(?=;))|(?!))|[^;""' \t\r\n\f\v]+)";
+    const string KeyAndValue = @"(?<key>[a-z_\-]*?(?:password|passphrase|pwd|secret|token|api[_\-]?key))\s*(?<sep>(?<eq>=)|:)(?>\s*)(?<value>(?<keep>(?<=\(using\s+password\s*:\s*)(?:yes|no)\)(?![^\s.,;]))|""(?:[^""]|"""")*""|'(?:[^']|'')*'|\{(?>(?:[^}]|\}\}){0,1000})\}(?!\})|\{(?:[^}]|\}\}){1001}[\s\S]*|\{(?:[^}]|\}\})*\}|[""'{][^;]*|(?(eq)(?:(?>[^;\r\n]{1,1000})(?=;)|[^;\r\n]{1001,}|(?<=\s)(?=;))|(?!))|[^;""' \t\r\n\f\v]+)";
 
     // A key starts where a run of its characters starts, not at every word in it: tried at each, a server's error "-_-_-_…"
     // of 20,000 characters took 39 s (Phase D8 S10). Behind a digit or a letter of another alphabet the run's first word is no
@@ -135,41 +134,31 @@ public static partial class LogScrubber
     }
 
     /// <summary>
-    /// Each of <paramref name="values"/> wherever it stands, URL-encoded too. All of them in one pass: a text can hold thousands
-    /// (<c>password=v1 password=v2 …</c>), and a pass for each took 7 s for 200,000 characters.
+    /// Each of <paramref name="values"/> wherever it stands, URL-encoded too; places that overlap become one ***. All of them in one
+    /// pass (<see cref="ValueFinder"/>): a text can hold thousands (<c>password=v1;password=v2;…</c>).
     /// </summary>
-    static string MaskValues(string s, List<string> values)
+    internal static string MaskValues(string s, List<string> values)
     {
-        var forms = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var v in values)
-            if (v.Length >= MinRegisteredLength && v != "***") { forms.Add(v); forms.Add(Uri.EscapeDataString(v)); }
-        if (forms.Count == 0) return s;
-        // The longest first. By their first characters: a text can hold thousands of them.
-        var byStart = forms.GroupBy(f => f[..MinRegisteredLength], StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.OrderByDescending(f => f.Length).ToArray(), StringComparer.OrdinalIgnoreCase)
-            .GetAlternateLookup<ReadOnlySpan<char>>();
-        var search = SearchValues.Create([.. forms], StringComparison.OrdinalIgnoreCase);
-        StringBuilder? sb = null;
-        int copied = 0, end = 0; // the end of what the last *** stands for; one that begins inside it only moves the end
-        for (var at = 0; at < s.Length; at++)
+        var forms = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var value in values)
         {
-            var next = s.AsSpan(at).IndexOfAny(search);
-            if (next < 0) break;
-            at += next;
-            var length = 0;
-            if (byStart.TryGetValue(s.AsSpan(at, MinRegisteredLength), out var candidates))
-                foreach (var f in candidates)
-                    if (s.AsSpan(at).StartsWith(f, StringComparison.OrdinalIgnoreCase)) { length = f.Length; break; }
-            if (length == 0) continue;
-            if (at >= end)
-            {
-                (sb ??= new StringBuilder(s.Length)).Append(s, copied, at - copied).Append("***");
-                end = at + length;
-            }
-            else end = Math.Max(end, at + length);
-            copied = end;
+            // A blank at its end may be the one that parts "--password x" from what follows.
+            var v = value.Trim() is { Length: >= MinRegisteredLength } trimmed ? trimmed : value;
+            if (v.Length < MinRegisteredLength || v == "***") continue;
+            forms.Add(v);
+            if (s.Contains('%') && Uri.EscapeDataString(v) is { } escaped && escaped.Length <= s.Length) forms.Add(escaped);
         }
-        return sb == null ? s : sb.Append(s, copied, s.Length - copied).ToString();
+        if (forms.Count == 0) return s;
+        var places = new ValueFinder(forms).Places(s);
+        if (places.Count == 0) return s;
+        var sb = new StringBuilder(s.Length);
+        var copied = 0;
+        foreach (var (from, to) in places)
+        {
+            sb.Append(s, copied, from - copied).Append("***");
+            copied = to;
+        }
+        return sb.Append(s, copied, s.Length - copied).ToString();
     }
 
     static string Unescape(string s)

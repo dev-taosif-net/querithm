@@ -137,6 +137,8 @@ public class LogScrubberShapesTests
         Assert.Equal("Password=***", LogScrubber.Scrub($"Password={{{x};hidden-tail}};Port=1"));
         Assert.Equal("Password=***", LogScrubber.Scrub($"Password={{a{pairs}{x};hidden-tail}};Port=1"));
         Assert.Equal("Password=***;Port=1", LogScrubber.Scrub($"Password={{{x[..900]};hidden-tail}};Port=1"));
+        foreach (var n in new[] { 998, 999, 1_000, 1_001 })
+            Assert.DoesNotContain("hidden", LogScrubber.Scrub($"Password={{{x[..n]}}}}};hidden;tail}};Port=1"));
         Assert.Equal("Password=***;Port=1", LogScrubber.Scrub($"Password=a {x} hidden-tail;Port=1"));
         Assert.Equal("Password=***\nnext", LogScrubber.Scrub($"Password=a {x} hidden-tail\nnext"));
         Assert.Equal("Password=*** failed", LogScrubber.Scrub("Password=hidden-one failed"));
@@ -150,6 +152,40 @@ public class LogScrubberShapesTests
     {
         Assert.Equal("password=*** token=*** and ***, ***, x***y", LogScrubber.Scrub("password=hidden-one token=den-one-two and hidden-one-two, HIDDEN-ONE, xhidden-oney"));
         Assert.Equal("token: *** in ?t=***&u=***", LogScrubber.Scrub("token: hid/den in ?t=hid%2Fden&u=hid/den"));
+        // The blank at a value's end is no part of what is looked for: it parts "--password x" from the next key.
+        Assert.DoesNotContain("x9", LogScrubber.Scrub("--password hidden2 'password': 'x9' \"token\":\"den2 \""));
+    }
+
+    /// <summary>
+    /// The values are found in one pass; this is the rule it must keep, written the slow way: each value's every place is hidden, and
+    /// places that overlap become one ***.
+    /// </summary>
+    [Fact]
+    public void Masking_in_one_pass_hides_every_place_of_every_value()
+    {
+        var random = new Random(8);
+        string Text(string letters, int max) => new([.. Enumerable.Range(0, random.Next(max + 1)).Select(_ => letters[random.Next(letters.Length)])]);
+        for (var round = 0; round < 40_000; round++)
+        {
+            // Few letters, so that values overlap and hold one another; the Kelvin sign and the dotless i have a case of their own.
+            var letters = round % 2 == 0 ? "ab" : "aAbB/% \u212Ak\u0131I\uD83D\uDE00";
+            var text = Text(letters, 40);
+            var values = Enumerable.Range(0, random.Next(1, 6)).Select(_ => Text(letters, 7)).ToList();
+            var hidden = new bool[text.Length + 1];
+            var starts = new bool[text.Length + 1];
+            var places = values.Select(v => v.Trim() is { Length: >= LogScrubber.MinRegisteredLength } t ? t : v).Where(v => v.Length >= LogScrubber.MinRegisteredLength)
+                .SelectMany(v => new[] { v, Uri.EscapeDataString(v) }).Distinct()
+                .SelectMany(f => Enumerable.Range(0, Math.Max(0, text.Length - f.Length + 1)).Where(i => string.Compare(text, i, f, 0, f.Length, StringComparison.OrdinalIgnoreCase) == 0).Select(i => (From: i, To: i + f.Length)))
+                .Order().ToList();
+            var expected = new System.Text.StringBuilder();
+            int copied = 0, end = 0;
+            foreach (var (from, to) in places)
+            {
+                if (from >= end) expected.Append(text, copied, from - copied).Append("***");
+                copied = end = Math.Max(end, to);
+            }
+            Assert.Equal(expected.Append(text, copied, text.Length - copied).ToString(), LogScrubber.MaskValues(text, values));
+        }
     }
 
     /// <summary>
@@ -186,8 +222,12 @@ public class LogScrubberShapesTests
         }
         foreach (var unit in units) Time(unit, string.Concat(Enumerable.Repeat(unit, length / unit.Length)));
         foreach (var (start, fill) in tails) Time(start + fill, start + new string(fill, length));
-        Time("different passwords", string.Concat(Enumerable.Range(0, length / 16).Select(i => $"password=v{i:x5} ")));
+        // Thousands of values: with other first characters and with the same ones, short ones all along a long one.
+        Time("different passwords", string.Concat(Enumerable.Range(0, length / 16).Select(i => $"password=v{i:x5};")));
         Time("different tokens", string.Concat(Enumerable.Range(0, length / 14).Select(i => $"token: v{i:x5}\n")));
+        Time("tokens that begin alike", string.Concat(Enumerable.Range(0, length / 16).Select(i => $"token: abc{i:x5}\n")));
+        Time("a token of tokens", string.Concat(Enumerable.Range(0, 100).Select(i => $"token: zq{i:000} ")) + "token: bcab token: " + string.Concat(Enumerable.Repeat("abc", length / 3)));
+        Time("a token in itself", "token: " + new string('a', length / 2) + "b token: " + new string('a', length / 2));
         Assert.Empty(slow);
     }
 

@@ -43,7 +43,7 @@ internal static class CqlRedaction
         {
             var t = tokens[i];
             var isString = t.Kind is PgTokenKind.String or PgTokenKind.DollarString;
-            if (isString ? HoldsSecret(t.Text) : t.IsTrivia && SecretRedaction.HoldsCredential(t.Text)) return true;
+            if ((isString || t.IsTrivia) && HoldsSecret(t.Text)) return true;
             if (t.IsTrivia) continue;
             value |= isString || t.Kind is PgTokenKind.Param or PgTokenKind.Number || t.Text == ":";
             named |= HoldsSecretName(Token(t)) && !(t.Is("TOKEN") && IsCall(tokens, i, before));
@@ -52,8 +52,17 @@ internal static class CqlRedaction
         return (named && value) || Apply(text).Text != text;
     }
 
-    /// <summary>A secret's name, also inside a longer one: api_tokens, "apiKeys".</summary>
-    static bool HoldsSecretName(RedactToken t) => IsSecretKey(t) || (t.Named && t.Name.Replace("_", "", StringComparison.Ordinal) is var name && SecretEndings.Any(e => name.Contains(e, StringComparison.OrdinalIgnoreCase)));
+    /// <summary>A secret's name, also inside a longer one: api_tokens, "apiKeys", userpass, db_pwd_old. Not passenger or passed.</summary>
+    static bool HoldsSecretName(RedactToken t)
+    {
+        if (IsSecretKey(t)) return true;
+        if (!t.Named) return false;
+        var words = t.Name.ToUpperInvariant().Split('_', '-');
+        var name = string.Concat(words);
+        return words.Contains("PASS") || name.TrimEnd("0123456789".ToCharArray()).EndsWith("PASS", StringComparison.Ordinal) || InName.Any(n => name.Contains(n, StringComparison.Ordinal));
+    }
+
+    static readonly string[] InName = ["TOKEN", "CREDENTIAL", "APIKEY", "ACCESSKEY", "PRIVATEKEY", "PWD", "PASSCODE", "PASSHASH", "PASSKEY"];
 
     /// <summary>token(id): the function, and not a table: INSERT INTO [ks.]token (id, …).</summary>
     static bool IsCall(List<PgToken> tokens, int i, PgToken? before)
@@ -63,10 +72,30 @@ internal static class CqlRedaction
         return i < tokens.Count && tokens[i].Text == "(";
     }
 
-    /// <summary>A string with a credential in it, or JSON with a secret's name: '{"apiToken": "x"}'.</summary>
-    static bool HoldsSecret(string text) => SecretRedaction.HoldsCredential(text) || (text.Contains('"') && InJson.Any(n => text.Contains(n, StringComparison.OrdinalIgnoreCase)));
+    /// <summary>
+    /// A text with a credential in it, JSON with a secret's name ('{"apiToken": "x"}'), or such a name and its value: the map
+    /// {'api_token': 'x'} of a parameter, token=x in a comment.
+    /// </summary>
+    static bool HoldsSecret(string text)
+    {
+        var json = text.Contains('"');
+        return SecretRedaction.HoldsCredential(text) || InText.Any(n => json ? text.Contains(n, StringComparison.OrdinalIgnoreCase) : HasValue(text, n));
+    }
 
-    static readonly string[] InJson = ["PASS", "SECRET", "TOKEN", "CREDENTIAL", "API_KEY", "APIKEY", "ACCESS_KEY", "ACCESSKEY", "PRIVATE_KEY", "PRIVATEKEY"];
+    /// <summary>Whether a name that holds <paramref name="name"/> stands before = or : in the text.</summary>
+    static bool HasValue(string text, string name)
+    {
+        for (var at = 0; (at = text.IndexOf(name, at, StringComparison.OrdinalIgnoreCase)) >= 0;)
+        {
+            // The rest of the name, the quote that closes it, then = or :.
+            for (at += name.Length; at < text.Length && (char.IsLetterOrDigit(text[at]) || text[at] is '_' or '-');) at++;
+            while (at < text.Length && (char.IsWhiteSpace(text[at]) || text[at] is '\'' or '\\')) at++;
+            if (at < text.Length && text[at] is '=' or ':') return true;
+        }
+        return false;
+    }
+
+    static readonly string[] InText = ["PASS", "SECRET", "TOKEN", "CREDENTIAL", "API_KEY", "API-KEY", "APIKEY", "ACCESS_KEY", "ACCESS-KEY", "ACCESSKEY", "PRIVATE_KEY", "PRIVATE-KEY", "PRIVATEKEY"];
 
     /// <summary>The words that can stand between a table, column or role called login and a string.</summary>
     static readonly HashSet<string> AfterName = new(["LIKE", "CONTAINS", "BETWEEN", "AS", "USING", "TO", "FROM", "OF"], StringComparer.OrdinalIgnoreCase);
