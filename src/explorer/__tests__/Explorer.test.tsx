@@ -1020,6 +1020,15 @@ describe("Explorer drag and drop", () => {
   });
 });
 
+it("a Cassandra type's fields are no column list: Alt-drag and Ctrl+Alt+Enter give its name, as for a table they give the columns", async () => {
+  const { columnList } = await import("../objectActions");
+  const columns = [{ name: "street", type: "text", nullable: true, pk: false, identity: false, computed: false, ordinal: 1 }];
+  const o = (kind: "type" | "table") => ({ id: 1, schema: "shop", name: "addr", kind, columns }) as never;
+  expect(columnList(o("type"), "cassandra")).toBe("shop.addr");
+  expect(columnList(o("table"), "cassandra")).toBe("street");
+  expect(columnList(o("type"), "mssql")).toBe("[street]");
+});
+
 describe("Explorer lifecycle", () => {
   it("a server that leaves and comes back opens one level again; another server keeps its expansion", () => {
     seed("mssql", { id: "p1" });

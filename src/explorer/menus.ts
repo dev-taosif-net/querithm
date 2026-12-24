@@ -28,7 +28,7 @@ import { useLinkedServers } from "../store/linkedServers";
 import { toast } from "../store/ui";
 import {
   bindActiveTab, columnName, connectFromExplorer, copyText, dbLinkRef, insertName, insertText,
-  COUNTER_REFUSAL, isCounterTable, linkedFourPartName, modifyTrigger, openObject, qualified, ref, scriptDml, scriptLinkedOpenQuery,
+  COUNTER_REFUSAL, hasFields, isCounterTable, linkedFourPartName, modifyTrigger, openObject, qualified, ref, scriptDml, scriptLinkedOpenQuery,
   scriptLinkedSelect, testLinkedServer,
 } from "./objectActions";
 import { CATEGORIES, type Engine, type RowOf, type TreeRow } from "./tree";
@@ -225,8 +225,7 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
     out.push(item("Copy name", () => void copyText(o.name)));
   } else {
     out.push(item("Insert name", () => insertName(o, profileId, db), { hint: "Ctrl+Enter" }));
-    const fields = o.kind === "type" && engineTraits(engine).typeFields; // a type's fields are no column list
-    if (!fields && (detailsPending(o) ? !routine && o.detailCount : o.columns?.length)) out.push(item("Insert column list", () => insertName(o, profileId, db, true), { hint: "Ctrl+Alt+Enter" }));
+    if (!hasFields(o, engine) && (detailsPending(o) ? !routine && o.detailCount : o.columns?.length)) out.push(item("Insert column list", () => insertName(o, profileId, db, true), { hint: "Ctrl+Alt+Enter" }));
     out.push(item("Copy name", () => void copyText(qualified(o, engine)), { hint: "Ctrl+C" }));
   }
   out.push("sep");

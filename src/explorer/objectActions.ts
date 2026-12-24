@@ -89,8 +89,12 @@ export function columnName(name: string, engine: Engine | undefined) {
   }
 }
 
-/** A column list for an INSERT or SELECT (Alt-drag, Ctrl+Alt+Enter). */
+/** Whether an object's "columns" are the fields of a type (trait `typeFields`): nothing selects them, so they are no column list. */
+export const hasFields = (o: SnapObject, engine: Engine | undefined) => o.kind === "type" && !!engineTraits(engine).typeFields;
+
+/** A column list for an INSERT or SELECT (Alt-drag, Ctrl+Alt+Enter); the name of a type with fields. */
 export function columnList(o: SnapObject, engine: Engine | undefined) {
+  if (hasFields(o, engine)) return qualified(o, engine);
   return (o.columns ?? []).map((c) => columnName(c.name, engine)).join(", ");
 }
 
