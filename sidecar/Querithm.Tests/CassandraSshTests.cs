@@ -1,0 +1,189 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Querithm.Contract;
+using Querithm.Core.Execution;
+using Querithm.Providers.Cassandra;
+using Querithm.Tests.Fakes;
+using Querithm.Tests.Integration;
+using static Querithm.Tests.Fakes.FakeCassandraServer;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// Phase D8: Cassandra through an SSH tunnel, from the RPC to the node, without Docker: the bastion is <see cref="FakeForwards"/>,
+/// which admits by the connect window alone. That is all macOS has, so what passes here holds there too: Cassandra opens one
+/// socket for each connection and none besides it, not even to cancel. Through the fixture's bastion: <c>CassandraTunnelTests</c>.
+/// </summary>
+public sealed class CassandraSshTests : IDisposable
+{
+    const string Insert = "INSERT INTO t (k) VALUES (1)", Alive = "SELECT release_version FROM system.local";
+
+    readonly string _dir = Directory.CreateTempSubdirectory("qcas-ssh-").FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, true); } catch { /* temp */ }
+    }
+
+    string Pem(X509Certificate2 ca)
+    {
+        var path = Path.Combine(_dir, $"{Guid.NewGuid():N}.pem");
+        File.WriteAllText(path, ca.ExportCertificatePem());
+        return path;
+    }
+
+    /// <summary>The node as the bastion knows it, not as this computer does.</summary>
+    static Profile Behind(string host = "db.internal") => new()
+    {
+        Id = "", Name = "cas-ssh", Engine = Engine.Cassandra, Host = host, Port = 9142, Auth = AuthKind.Password, Username = "tester",
+        DatabaseDefault = "ks", TlsMode = TlsMode.Disable, TimeoutS = 15, Ssh = FakeForwards.Bastion,
+    };
+
+    static (TestCassandra.Host Host, FakeForwards Forwards) Through(FakeCassandraServer server)
+    {
+        var h = new TestCassandra.Host();
+        return (h, new FakeForwards(h.Services.Sessions.Tunnels!, server.Port));
+    }
+
+    static Func<Request, Peer, Task<bool>> When(string start, Func<Peer, Task> answer) => async (q, peer) =>
+    {
+        if (!q.Text.StartsWith(start, StringComparison.Ordinal)) return false;
+        await answer(peer);
+        return true;
+    };
+
+    // ---------------------------------------------------------------- who may use the forward
+
+    [Fact]
+    public async Task Every_socket_comes_in_its_own_connect_window_and_a_cancel_needs_none()
+    {
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new FakeCassandraServer { Respond = When("SELECT k", async peer => { asked.TrySetResult(); await peer.StallAsync(); }) };
+        var (h, forwards) = Through(server);
+        await using var _ = h;
+        using var __ = forwards;
+        var sid = await h.OpenAsync(Behind(), "right");
+        await h.OkAsync(sid, Alive);
+        await h.OkAsync(sid, Insert);
+        Assert.Equal(("db.internal", 9142), forwards.Last.Target);
+        Assert.Equal(1, server.Connections);
+
+        var id = await h.StartAsync(sid, "SELECT k FROM t");
+        await asked.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });
+        var ran = await h.WaitAsync(id);
+        Assert.Equal(ExecState.Cancelled, ran.Done.State);
+        Assert.Equal([CassandraErrors.Stopped], ran.Warnings);
+        Assert.Equal(1, server.Connections);
+
+        // The cancelled connection is gone; the next run has one of its own, through the same tunnel and in the same keyspace.
+        await h.OkAsync(sid, Alive);
+        Assert.Equal(2, server.Connections);
+        Assert.Equal(2, server.Requests.Count(q => q.Text.StartsWith("USE \"ks\"", StringComparison.Ordinal)));
+        var forward = Assert.Single(forwards.Opened);
+        Assert.Equal((2, 0L), (forward.Admitted, forward.Tunnel.Refused));
+
+        // No window is open now: another program is dropped before the node hears of it.
+        using var other = new TcpClient();
+        await other.ConnectAsync(forward.Tunnel.Local);
+        using var limit = new CancellationTokenSource(TestTime.Of(TimeSpan.FromSeconds(30)));
+        try { Assert.Equal(0, await other.GetStream().ReadAsync(new byte[1], limit.Token)); }
+        catch (IOException) { /* reset instead of closed */ }
+        Assert.Equal((2, 1L, 2), (forward.Admitted, forward.Tunnel.Refused, server.Connections));
+    }
+
+    // ---------------------------------------------------------------- TLS
+
+    [Fact]
+    public async Task The_certificate_is_checked_against_the_servers_own_name_and_the_password_waits_for_it()
+    {
+        var (ca, certificate) = Certificates("db.internal");
+        await using var server = new FakeCassandraServer { Certificate = certificate, Authenticator = PasswordAuthenticator };
+        var (h, forwards) = Through(server);
+        await using var _ = h;
+        using var __ = forwards;
+        Task<ProfileTestResult> Test(Profile p) => h.Rpc.ProfileTest(new ProfileTestParams { Profile = p with { Id = "p" }, Secret = "right" });
+        var secure = Behind() with { TlsMode = TlsMode.VerifyFull, CaPath = Pem(ca) };
+
+        foreach (var (profile, reason) in new[]
+        {
+            (secure with { Host = "db.other" }, TlsCertReason.NameMismatch),
+            (secure with { Host = "127.0.0.1" }, TlsCertReason.NameMismatch), // the forward's own address is no server name
+            (secure with { CaPath = Pem(Certificates(caName: "Another CA").Ca) }, TlsCertReason.UntrustedRoot),
+        })
+        {
+            var refused = await Test(profile);
+            Assert.False(refused.Ok);
+            Assert.Equal(reason, refused.UntrustedCertificate?.Reason);
+        }
+        Assert.Empty(server.Requests); // no greeting, no user name, no password
+
+        var fine = await Test(secure);
+        Assert.True(fine.Ok, fine.Error);
+        Assert.Single(server.Requests, q => q.Opcode == AuthResponse);
+        await h.OkAsync(await h.OpenAsync(secure, "right"), Alive);
+        Assert.All(forwards.Opened, f => Assert.Equal(0, f.Tunnel.Refused));
+    }
+
+    [Fact]
+    public async Task A_node_without_tls_gets_neither_name_nor_password()
+    {
+        await using var server = new FakeCassandraServer { Authenticator = PasswordAuthenticator };
+        var (h, forwards) = Through(server);
+        await using var _ = h;
+        using var __ = forwards;
+        var refused = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind() with { Id = "p", TlsMode = TlsMode.VerifyFull }, Secret = "right" });
+        Assert.Equal((false, CassandraErrors.NoTls), (refused.Ok, refused.Error));
+        Assert.Equal((1, 0), (server.Connections, server.Requests.Count)); // one attempt, and none in plain text after it
+    }
+
+    // ---------------------------------------------------------------- a lost tunnel
+
+    [Theory]
+    [InlineData(Insert, new[] { ExecutionService.TunnelClosed, ExecutionService.WriteOutcomeUnknown })]
+    [InlineData("SELECT k FROM t", new[] { ExecutionService.TunnelClosed })]
+    public async Task A_lost_tunnel_is_named_and_the_next_run_opens_another(string cql, string[] told)
+    {
+        await using var server = new FakeCassandraServer();
+        var (h, forwards) = Through(server);
+        await using var _ = h;
+        using var __ = forwards;
+        server.Respond = When(cql, async peer => { forwards.Last.Cut(); await peer.StallAsync(); });
+        var sid = await h.OpenAsync(Behind(), "right");
+        var ran = await h.RunAsync(sid, cql);
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered."), (ran.Done.State, ran.Done.Error?.Message));
+        Assert.Equal(told, ran.Warnings);
+
+        await h.OkAsync(sid, Alive);
+        Assert.Equal(2, forwards.Opened.Count);
+        Assert.Single(server.Statements, s => s.StartsWith(cql, StringComparison.Ordinal)); // nobody sent it again
+    }
+
+    [Fact]
+    public async Task A_tunnel_lost_between_two_pages_keeps_the_rows_and_says_the_rest_was_not_read()
+    {
+        await using var server = new FakeCassandraServer();
+        var (h, forwards) = Through(server);
+        await using var _ = h;
+        using var __ = forwards;
+        var numbers = CassandraConnectionTests.Numbers(50_000);
+        server.Respond = async (q, peer) =>
+        {
+            // The pages have 10, 100, 1,000 and then 5,000 rows; the window gets its rows 10,000 at a time.
+            if (q.PagingState is not { } next || Encoding.ASCII.GetString(next) != "11110") return await numbers(q, peer);
+            forwards.Last.Cut();
+            await peer.StallAsync();
+            return true;
+        };
+        var ran = await h.RunAsync(await h.OpenAsync(Behind(), "right"), "SELECT n FROM t");
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read."),
+            (ran.Done.State, ran.Done.Error?.Message));
+        var rows = ran.First();
+        // Exactly 11,110 once Core also sends the rows it had read but not sent when the connection went (slice S7).
+        Assert.InRange(rows.Length, 10_000, 11_110);
+        Assert.Equal(Enumerable.Range(0, rows.Length).Select(n => $"{n}"), rows);
+        Assert.Equal([ExecutionService.TunnelClosed], ran.Warnings);
+    }
+}
