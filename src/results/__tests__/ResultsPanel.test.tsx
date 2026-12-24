@@ -28,8 +28,8 @@ vi.mock("../ResultGrid", async (orig) => {
   };
 });
 vi.mock("../viewers/CellViewerPanel", () => ({
-  CellViewerPanel: (props: { row: number; col: number; onClose: () => void }) => (
-    <aside data-testid="viewer">
+  CellViewerPanel: (props: { row: number; col: number; engine: string; onClose: () => void }) => (
+    <aside data-testid="viewer" data-engine={props.engine}>
       row {props.row} col {props.col}
       <button onClick={props.onClose}>close viewer</button>
     </aside>
@@ -385,6 +385,21 @@ describe("ResultsPanel with data", () => {
     expect(screen.queryByTestId("chart")).toBeNull();
     rerender(at(true));
     await screen.findByTestId("chart");
+  });
+
+  it("the side viewer reads a value as the engine the run went to, also when the tab has moved to another connection or its profile is gone", async () => {
+    setup();
+    useExecutions.getState().patch("e1", { engine: "cassandra" });
+    useProfiles.setState({ profiles: [{ id: "p1", engine: "cassandra", environment: "dev" }, { id: "p2", engine: "pg", environment: "dev" }] as never });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    act(() => (grid.props!.onViewCell as (r: number, c: number) => void)(2, 1));
+    const engine = async () => (await screen.findByTestId("viewer")).dataset.engine;
+    expect(await engine()).toBe("cassandra");
+    act(() => useTabs.getState().update("tab1", { profileId: "p2", sessionId: undefined }));
+    expect(await engine()).toBe("cassandra");
+    act(() => useProfiles.setState({ profiles: [] }));
+    expect(await engine()).toBe("cassandra");
   });
 
   it("activating a cell opens the side viewer for it; re-sorting or closing removes it", async () => {

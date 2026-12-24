@@ -2,7 +2,7 @@
 // executions directly, so guards (§6), transaction prompts (§6 rule 5) and lazy sessions (§6 rule 1) live in one place.
 import { stopMonitorsFor } from "../monitor/monitorActions";
 import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect, knownEngine } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData, type RunSource } from "../results/model";
@@ -1126,7 +1126,7 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
   executionData.set(executionId, data);
   const ts = Date.now();
   useExecutions.getState().put({
-    id: executionId, tabId, sessionId, state: "queued", startedAt: ts, resultSetCount: 0, truncated: false, statistics: [], plans: [], sql, lineOffset,
+    id: executionId, tabId, sessionId, engine: knownEngine(useProfiles.getState().byId(tab(tabId)?.profileId)?.engine), state: "queued", startedAt: ts, resultSetCount: 0, truncated: false, statistics: [], plans: [], sql, lineOffset,
     messages: notes.map((message) => ({ executionId, severity: "info" as const, message, batchIndex: 0, ts })),
   });
   register?.();

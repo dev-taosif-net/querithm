@@ -32,7 +32,7 @@ describe("viewerKind", () => {
       ["map<text, int>", "{'a': 1, 'b': 2}"], ["map<int, int>", "{1: 2}"], ["set<text>", "{'a', 'it''s'}"], ["list<text>", "['a', 'b']"], ["list<int>", "[3, 1, 1]"],
       ["tuple<int, text>", "(1, 'a')"], ["vector<float, 3>", "[1, 2.5, 3]"], ["addr", "{street: 'Main', zip: 12}"], ['"Full Address"', "{street: 'Main'}"],
       ["map<text, int>", "{}"], ["list<int>", "[]"],
-      ["json", "{a: 1}"], ["xml", "{a: 1}"], // types of the user's own with these names
+      ['"json"', "{a: 1}"], ['"text"', "{a: 1}"], ["xml", "{a: 1}"], // types of the user's own with these names
       ["duration", "1mo2d"], ["inet", "::1"], ["'com.example.Own'", "0x0102"],
     ]) expect(of("cassandra", typeName, value), `${typeName} ${value}`).toBe("text");
   });

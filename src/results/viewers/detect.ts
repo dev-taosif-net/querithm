@@ -58,7 +58,7 @@ const NESTED_LITERAL: Partial<Record<Engine, (typeName: string) => boolean>> = {
  */
 export function viewerKind(col: Pick<ColumnModel, "kind" | "typeName">, value: string | null, engine: Engine): ViewerKind {
   if (col.kind === "binary") return "binary";
-  // Before the names: a CQL type of the user's own may be called json or xml.
+  // Before the names: a CQL type of the user's own may be called xml.
   if (NESTED_LITERAL[engine]?.(col.typeName)) return "text";
   const type = col.typeName.toLowerCase();
   if (type === "json" || type === "jsonb") return "json";

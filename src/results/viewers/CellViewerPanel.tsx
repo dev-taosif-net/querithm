@@ -23,6 +23,7 @@ export interface CellViewerPanelProps {
   row: number;
   /** Index into rs.columns. */
   col: number;
+  /** The engine the run went to, which is not the tab's when that has moved to another connection since. */
   engine: Engine;
   onClose(): void;
 }

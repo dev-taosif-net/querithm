@@ -616,7 +616,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         )}
         {shown && rs && !chartOn && !comparing && viewer?.key === key && viewer.order === rs.viewVersion && viewer.col < rs.columns.length && (
           <Suspense fallback={null}>
-            <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={engine} onClose={() => setViewer(null)} />
+            <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={view?.engine ?? engine} onClose={() => setViewer(null)} />
           </Suspense>
         )}
       </div>

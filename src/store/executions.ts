@@ -1,11 +1,13 @@
 import { create } from "zustand";
-import type { ErrorInfo, ExecState, PlanTree, ResultEditInfo, ServerMessage, StatementStats, StatisticsTotals } from "../ipc/contract";
+import type { Engine, ErrorInfo, ExecState, PlanTree, ResultEditInfo, ServerMessage, StatementStats, StatisticsTotals } from "../ipc/contract";
 
 /** One execution as the UI sees it (§12 ExecutionView). Row data lives in results/model.ts, not here. */
 export interface ExecutionView {
   id: string;
   tabId: string;
   sessionId: string;
+  /** The engine the run went to: its values stay that engine's when the tab moves to another connection or the profile goes. */
+  engine?: Engine;
   state: ExecState;
   startedAt: number;
   elapsedMs?: number;

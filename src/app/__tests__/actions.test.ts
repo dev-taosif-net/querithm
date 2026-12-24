@@ -1017,6 +1017,15 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
     warn.mockRestore();
   });
 
+  it("a run remembers the engine it went to when its tab moves to another connection", async () => {
+    const id = A.newQueryTab({ profileId: "pg1" });
+    A.trackExecution(id, "s1", "e12", "select 1", 1);
+    expect(useExecutions.getState().views.e12.engine).toBe("pg");
+    await A.changeConnection(id, "ms1");
+    expect(useTabs.getState().tabs[id].profileId).toBe("ms1");
+    expect(useExecutions.getState().views.e12.engine).toBe("pg");
+  });
+
   it("a query.done that arrived before the view still arms the linger timer: the stream starts first (W3)", () => {
     vi.useFakeTimers();
     try {
