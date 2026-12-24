@@ -23,9 +23,6 @@ namespace Querithm.Intelligence.Cassandra;
 /// </summary>
 internal static class CqlChecks
 {
-    /// <summary>The codes only CQL has, beside <see cref="CheckCodes"/>.</summary>
-    public const string PartialPartitionKey = "partial-partition-key", OrderByColumn = "order-by-column", KeyColumnSet = "key-column-set";
-
     static readonly CheckResult NotReady = new() { Ready = false, Diagnostics = [] };
 
     public static CheckResult Check(CheckParams p, ISchemaSource source, CancellationToken ct)
@@ -104,7 +101,7 @@ internal static class CqlChecks
         cache.Save();
         // `… WHERE sensor = 1` with the cursor behind it: the rest of the key may be what is typed next.
         var found = checks.Result();
-        return new CheckResult { Ready = true, Diagnostics = typing ? [.. found.Where(d => d.AtCursor != true || d.Code != PartialPartitionKey)] : found, From = from, To = to };
+        return new CheckResult { Ready = true, Diagnostics = typing ? [.. found.Where(d => d.AtCursor != true || d.Code != CheckCodes.PartialPartitionKey)] : found, From = from, To = to };
     }
 
     // ------------------------------------------------------------------------------------------------ one statement
@@ -165,7 +162,7 @@ internal static class CqlChecks
         SnapColumn? Column(CqlName n) => key.Columns.GetValueOrDefault(n.Name);
         foreach (var c in s.Columns)
             if (c.Clause == CqlClause.Set && Column(c.Name) is { Pk: true })
-                checks.Say(KeyColumnSet, Span(c.Name), $"{CqlKeywords.Name(c.Name.Name)} is part of the primary key of {source.LabelText}, which no UPDATE can change.");
+                checks.Say(CheckCodes.KeyColumnSet, Span(c.Name), $"{CqlKeywords.Name(c.Name.Name)} is part of the primary key of {source.LabelText}, which no UPDATE can change.");
         if (!key.Known || table.Note == CqlTables.VirtualNote || CqlTables.IsVirtualKeyspace(keyspace)) return;
         Order(s, checks, key, source.LabelText, Column);
         Filter(s, checks, key, source, Column);
@@ -179,7 +176,7 @@ internal static class CqlChecks
             if (c.Clause != CqlClause.OrderBy || column(c.Name) is not { } of || of.KeyRole == KeyRole.Clustering) continue;
             // ORDER BY embedding ANN OF [ … ] (5.0), and whatever else an index may order by one day.
             if (key.Indexed.Contains(of.Name) || CqlKey.TypeWord(of.Type) == "vector") continue;
-            checks.Say(OrderByColumn, Span(c.Name), key.Clustering.Count > 0
+            checks.Say(CheckCodes.OrderByColumn, Span(c.Name), key.Clustering.Count > 0
                 ? $"ORDER BY takes the clustering columns of {table}, which its rows are kept in order of: {string.Join(", ", key.Clustering.Select(k => CqlKeywords.Name(k.Name)))}."
                 : $"ORDER BY takes clustering columns, and {table} has none.");
         }
@@ -201,7 +198,7 @@ internal static class CqlChecks
         var missing = key.Partition.Where(k => !named.Exists(c => c.Name.Name == k.Name)).Select(k => CqlKeywords.Name(k.Name)).ToList();
         if (missing.Count == 0) return;
         var word = s.Code[where.From];
-        checks.Say(PartialPartitionKey, (word.Offset, word.Offset + word.Length), select
+        checks.Say(CheckCodes.PartialPartitionKey, (word.Offset, word.Offset + word.Length), select
             ? $"This WHERE leaves out {string.Join(" and ", missing)} of the partition key of {table.LabelText}, and the table has no index. The server refuses it, because it would have to read every partition."
             : $"{(s.Verb == "UPDATE" ? "An UPDATE" : "A DELETE")} needs the whole partition key of {table.LabelText}: {string.Join(" and ", missing)} is missing.");
     }

@@ -135,6 +135,12 @@ public static class CheckCodes
     public const string QualifiedSetTarget = "qualified-set-target";
     public const string NotGrouped = "not-grouped";
     public const string MissingJoin = "missing-join";
+    /// <summary>CQL: a WHERE that leaves out part of the partition key where nothing else finds the rows.</summary>
+    public const string PartialPartitionKey = "partial-partition-key";
+    /// <summary>CQL: an ORDER BY on a column the rows are not kept in order of.</summary>
+    public const string OrderByColumn = "order-by-column";
+    /// <summary>CQL: a SET of a column of the primary key.</summary>
+    public const string KeyColumnSet = "key-column-set";
 }
 
 /// <summary>

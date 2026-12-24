@@ -139,19 +139,19 @@ public sealed class CassandraEditorIntegrationTests
             ($"UPDATE readings SET value = 1 WHERE {key} AND taken_at = 1 AND seq = 1 IF vlue = 2", CheckCodes.UnknownColumn), ($"DELETE vlue FROM readings WHERE {key} AND taken_at = 1 AND seq = 1", CheckCodes.UnknownColumn),
             ($"SELECT * FROM readings WHERE {key} ORDER BY tkn", CheckCodes.UnknownColumn), ("SELECT sensor FROM readings GROUP BY sensr", CheckCodes.UnknownColumn),
 
-            ("SELECT * FROM readings WHERE sensor = 1", CqlChecks.PartialPartitionKey), ("SELECT * FROM readings WHERE value > 5", CqlChecks.PartialPartitionKey),
-            ("SELECT * FROM readings WHERE value = 5", CqlChecks.PartialPartitionKey), ("SELECT * FROM readings WHERE site = 'x'", CqlChecks.PartialPartitionKey),
-            ("SELECT * FROM readings WHERE taken_at > 5 AND \"Day\" = '2026-01-01' LIMIT 5", CqlChecks.PartialPartitionKey), ("SELECT * FROM readings WHERE tags CONTAINS 'x'", CqlChecks.PartialPartitionKey),
-            ("SELECT * FROM readings_by_sensor WHERE seq = 1", CqlChecks.PartialPartitionKey), ("SELECT * FROM \"Orders\" WHERE total = 1", CqlChecks.PartialPartitionKey),
-            ("UPDATE readings SET value = 1 WHERE sensor = 1", CqlChecks.PartialPartitionKey), ("DELETE FROM readings WHERE \"Day\" = '2026-01-01'", CqlChecks.PartialPartitionKey),
+            ("SELECT * FROM readings WHERE sensor = 1", CheckCodes.PartialPartitionKey), ("SELECT * FROM readings WHERE value > 5", CheckCodes.PartialPartitionKey),
+            ("SELECT * FROM readings WHERE value = 5", CheckCodes.PartialPartitionKey), ("SELECT * FROM readings WHERE site = 'x'", CheckCodes.PartialPartitionKey),
+            ("SELECT * FROM readings WHERE taken_at > 5 AND \"Day\" = '2026-01-01' LIMIT 5", CheckCodes.PartialPartitionKey), ("SELECT * FROM readings WHERE tags CONTAINS 'x'", CheckCodes.PartialPartitionKey),
+            ("SELECT * FROM readings_by_sensor WHERE seq = 1", CheckCodes.PartialPartitionKey), ("SELECT * FROM \"Orders\" WHERE total = 1", CheckCodes.PartialPartitionKey),
+            ("UPDATE readings SET value = 1 WHERE sensor = 1", CheckCodes.PartialPartitionKey), ("DELETE FROM readings WHERE \"Day\" = '2026-01-01'", CheckCodes.PartialPartitionKey),
             // No index helps a write.
-            ("DELETE FROM indexed WHERE sensor = 1", CqlChecks.PartialPartitionKey), ("DELETE FROM indexed WHERE tags CONTAINS 'x'", CqlChecks.PartialPartitionKey),
-            ("UPDATE indexed SET value = 1 WHERE sensor = 1 AND taken_at = 1", CqlChecks.PartialPartitionKey),
+            ("DELETE FROM indexed WHERE sensor = 1", CheckCodes.PartialPartitionKey), ("DELETE FROM indexed WHERE tags CONTAINS 'x'", CheckCodes.PartialPartitionKey),
+            ("UPDATE indexed SET value = 1 WHERE sensor = 1 AND taken_at = 1", CheckCodes.PartialPartitionKey),
 
-            ($"SELECT * FROM readings WHERE {key} ORDER BY value", CqlChecks.OrderByColumn), ($"SELECT * FROM readings WHERE {key} ORDER BY sensor DESC", CqlChecks.OrderByColumn),
-            ($"SELECT * FROM readings WHERE {key} ORDER BY taken_at, site", CqlChecks.OrderByColumn), ("SELECT * FROM \"Orders\" WHERE \"Id\" = 1 ORDER BY total", CqlChecks.OrderByColumn),
+            ($"SELECT * FROM readings WHERE {key} ORDER BY value", CheckCodes.OrderByColumn), ($"SELECT * FROM readings WHERE {key} ORDER BY sensor DESC", CheckCodes.OrderByColumn),
+            ($"SELECT * FROM readings WHERE {key} ORDER BY taken_at, site", CheckCodes.OrderByColumn), ("SELECT * FROM \"Orders\" WHERE \"Id\" = 1 ORDER BY total", CheckCodes.OrderByColumn),
 
-            ($"UPDATE readings SET \"Day\" = '2026-01-02' WHERE {key} AND taken_at = 1 AND seq = 1", CqlChecks.KeyColumnSet), ($"UPDATE readings SET value = 1, seq = 2 WHERE {key} AND taken_at = 1 AND seq = 1", CqlChecks.KeyColumnSet),
+            ($"UPDATE readings SET \"Day\" = '2026-01-02' WHERE {key} AND taken_at = 1 AND seq = 1", CheckCodes.KeyColumnSet), ($"UPDATE readings SET value = 1, seq = 2 WHERE {key} AND taken_at = 1 AND seq = 1", CheckCodes.KeyColumnSet),
         ];
         string[] taken =
         [
