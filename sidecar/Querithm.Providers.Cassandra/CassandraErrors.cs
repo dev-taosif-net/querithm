@@ -87,11 +87,13 @@ internal sealed class CassandraServerException(int code, string message) : Cassa
     public bool Aggregates { get; set; }
     /// <summary>0x1400: <c>keyspace.name(types)</c>.</summary>
     public string? Function { get; private set; }
+    /// <summary>The trace of the failed request, when one was asked for.</summary>
+    public Guid? TraceId { get; init; }
 
     /// <summary>Reads an ERROR body after its flags' parts. What follows the message is optional: an unlisted product may leave it out.</summary>
-    public static CassandraServerException Read(ref CqlReader r)
+    public static CassandraServerException Read(ref CqlReader r, Guid? traceId = null)
     {
-        var error = new CassandraServerException(r.Int(), CassandraErrors.Shorten(r.String()));
+        var error = new CassandraServerException(r.Int(), CassandraErrors.Shorten(r.String())) { TraceId = traceId };
         try { error.ReadDetails(ref r); }
         catch (CassandraProtocolException) { /* the code and the message are enough */ }
         return error;

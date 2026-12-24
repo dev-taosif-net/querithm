@@ -8,7 +8,7 @@ using System.Text;
 namespace Querithm.Providers.Cassandra;
 
 /// <summary>
-/// One statement. Without parameters its text goes as it is (QUERY). With parameters it is prepared first, because only the
+/// One statement. Without parameters or markers its text goes as it is (QUERY). With both it is prepared first, because only the
 /// server knows the type of each bind marker, and each value is converted from its text to that type (EXECUTE).
 /// Nothing is ever sent twice (D7), with one exception that ran nothing: a server that forgot a prepared statement.
 /// </summary>
@@ -77,6 +77,21 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     /// therefore refused while this is null (nobody has looked): a mistake of the caller, not of the user.
     /// </summary>
     public bool? HasQuestionMarks { get; set; }
+
+    /// <summary>
+    /// The statement has a bind marker of either kind, told by the caller, who can read CQL. False saves the round trip that asks
+    /// the server: a run hands each of its statements all of its parameters, also the ones that use none. Null: nobody has looked.
+    /// </summary>
+    public bool? HasMarkers { get; set; }
+
+    /// <summary>The server is asked to trace the statement's requests (<see cref="CassandraTraces"/>); never Querithm's own around them.</summary>
+    public bool Tracing { get; set; }
+
+    /// <summary>
+    /// The first page asks for as many rows as a page may have, for a read of Querithm's own: rows of the catalog are small, so nothing
+    /// is learned from the 10 rows a user's statement starts with.
+    /// </summary>
+    internal bool FullPages { get; init; }
 
     public CqlConsistency Consistency { get; set; } = CqlConsistency.LocalOne;
     /// <summary>For the condition of a lightweight transaction: SERIAL (the server's default) or LOCAL_SERIAL.</summary>
@@ -167,9 +182,9 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     {
         // A comment at the very end would swallow the end of the text (measured: a syntax error), so every text ends its line.
         var text = CommandText + "\n";
-        if (_parameters.Count == 0) return new(text, null, [], null);
+        if (_parameters.Count == 0 || HasMarkers == false) return new(text, null, [], null);
         var (id, markers) = await PrepareAsync(text, ct).ConfigureAwait(false);
-        // A run hands each of its statements all of its parameters: one without markers runs as plain text.
+        // Nobody had looked, and the server found no marker: it runs as plain text.
         return markers.Length == 0 ? new(text, null, [], null) : new(text, id, markers, _parameters.Bind(markers, HasQuestionMarks));
     }
 

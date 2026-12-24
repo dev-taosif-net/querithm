@@ -22,10 +22,9 @@ public static class CqlRefusals
     public const string Capture = "CAPTURE is a cqlsh command. Export the results from the grid instead.";
     public const string Login = "LOGIN is a cqlsh command. Use another connection profile to sign in as a different role.";
 
-    // The four with a Querithm setting name it. S7 adds the setting for the serial level, and the Tracing switch.
-    public const string Consistency = "CONSISTENCY is a cqlsh command. Choose the consistency level in the connection's settings instead.";
-    public const string SerialConsistency =
-        "SERIAL CONSISTENCY is a cqlsh command. Querithm has no setting for it yet: IF conditions run with the server's default, SERIAL.";
+    // The four with a Querithm setting name it.
+    public const string Consistency = "CONSISTENCY is a cqlsh command. Choose the consistency level in the toolbar instead, or in the connection's settings.";
+    public const string SerialConsistency = "SERIAL CONSISTENCY is a cqlsh command. Choose the serial level in the toolbar's consistency menu instead.";
     public const string Tracing = "TRACING is a cqlsh command. Turn on Tracing in Messages instead.";
     public const string Paging = "PAGING is a cqlsh command. Querithm reads a result page by page by itself; the row limit in the toolbar sets how many rows it reads.";
 

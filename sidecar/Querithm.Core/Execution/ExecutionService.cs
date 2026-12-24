@@ -405,6 +405,7 @@ public sealed class ExecutionService : IAsyncDisposable
         // RPC input is untrusted: a negative row limit used to mean "unlimited" by accident (§7 Row fetch limits).
         if (options.MaxRows is < 0) throw QuerithmException.Invalid("The row limit must be 0 (no limit) or a positive number of rows.");
         var session = _sessions.Get(p.SessionId);
+        RunOptionRules.Check(options, session.Provider.Traits);
         var lostBefore = session.LostTransactions; // before the classification: a large script takes a moment
         var classification = session.Provider.Language.Classify(p.Sql);
         // §13 rule 7: the sidecar enforces the guards, not only the UI (the same check as plan.get and debug.attach).
@@ -848,6 +849,8 @@ public sealed class ExecutionService : IAsyncDisposable
                     }
                     catch { /* best effort */ }
             }
+            sw.Stop(); // the statements' time, without what is read about them now
+            if (conn.IsOpen) await AfterRunAsync(exec, session, conn.Db, Math.Clamp(batchIndex, 0, Math.Max(0, batches.Length - 1)), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException || ct.IsCancellationRequested)
         {
@@ -977,6 +980,26 @@ public sealed class ExecutionService : IAsyncDisposable
             }
             exec.ReleaseRunState();
         }
+    }
+
+    /// <summary>
+    /// What the provider has to say of the whole run (Cassandra's trace). The statements have ended: whatever goes wrong here is
+    /// said and changes nothing else. The log gets no text of it, which may hold parts of the statement.
+    /// </summary>
+    async Task AfterRunAsync(Execution exec, Session session, DbConnection db, int batchIndex, CancellationToken ct)
+    {
+        IReadOnlyList<Contract.Providers.ProviderMessage> messages;
+        try { messages = await session.Provider.AfterRunMessagesAsync(db, ct).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            _log.LogWarning("Execution {Id}: reading the messages about the run failed ({Kind})", exec.IdText, ex.GetType().Name);
+            messages = [new(Severity.Warning, "What the server recorded about this run could not be read.")];
+        }
+        foreach (var m in messages)
+            Message(exec, new ServerMessage
+            {
+                ExecutionId = exec.IdText, Severity = m.Severity == Severity.Error ? Severity.Warning : m.Severity, Message = m.Message, Number = m.Number, BatchIndex = batchIndex, Ts = Time.NowMs(),
+            });
     }
 
     /// <param name="answered">Called once the server answered the batch, where that settles it (<see cref="Contract.Providers.EngineTraits.AnswerSettlesStatement"/>).</param>

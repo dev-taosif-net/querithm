@@ -72,9 +72,13 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     // ---------------------------------------------------------------- messages
 
-    /// <summary>A run's message listener (<c>IDbProvider.SubscribeMessages</c>): disposing it stops the messages.</summary>
+    /// <summary>The traces of the run that is listening (<see cref="CassandraCommand.Tracing"/>).</summary>
+    internal CassandraTraces Traces => field ??= new(this);
+
+    /// <summary>A run's message listener (<c>IDbProvider.SubscribeMessages</c>): disposing it stops the messages, and the traces nobody read go with it.</summary>
     public IDisposable Listen(Action<ProviderMessage> onMessage)
     {
+        Traces.Clear();
         var subscription = new Subscription(this);
         _listeners[subscription] = onMessage;
         return subscription;
@@ -82,7 +86,10 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     sealed class Subscription(CassandraConnection owner) : IDisposable
     {
-        public void Dispose() => owner._listeners.TryRemove(this, out _);
+        public void Dispose()
+        {
+            if (owner._listeners.TryRemove(this, out _)) owner.Traces.Clear();
+        }
     }
 
     internal void Warn(string text)
@@ -382,8 +389,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     static CassandraServerException ErrorOf(CqlFrame reply)
     {
         var r = new CqlReader(reply.Body);
-        CqlPrefix.Read(ref r, reply.Flags);
-        return CassandraServerException.Read(ref r);
+        var prefix = CqlPrefix.Read(ref r, reply.Flags);
+        return CassandraServerException.Read(ref r, prefix.TraceId);
     }
 
     /// <summary>A result, with the connection's own part of it kept: the keyspace a <c>USE</c> chose.</summary>
@@ -582,9 +589,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
 
     /// <summary>
     /// A command for a read of Querithm's own (metadata, lists): at LOCAL_ONE whatever the profile's level is, because a server
-    /// refuses a read of its system tables at a level meant for writes.
+    /// refuses a read of its system tables at a level meant for writes. Never traced, and in full pages from the first one.
     /// </summary>
-    public CassandraCommand OwnCommand(string cql) => new(this) { CommandText = cql, Consistency = CqlConsistency.LocalOne, Writes = false };
+    public CassandraCommand OwnCommand(string cql) => new(this) { CommandText = cql, Consistency = CqlConsistency.LocalOne, Writes = false, FullPages = true };
 
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException("Cassandra has no transactions.");
     public override void Open() => throw new NotSupportedException("Open a Cassandra connection with OpenAsync.");
