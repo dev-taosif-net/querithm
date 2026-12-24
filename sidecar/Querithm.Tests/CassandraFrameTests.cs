@@ -151,6 +151,22 @@ public sealed class CassandraFrameTests
         Assert.True(frame.Body.SequenceEqual(body));
     }
 
+    /// <summary>S10 stress: a page of 100 MB left 430 MB in the array pool, where the idle clean-up does not reach it.</summary>
+    [Fact]
+    public async Task A_buffer_far_larger_than_a_page_goes_with_its_frame()
+    {
+        static async Task<List<WeakReference>> Used()
+        {
+            var body = new byte[20 * 1024 * 1024];
+            using var frame = await Read(Frame(8, body), 1024 * 1024);
+            Assert.Equal(body.Length, frame.Length);
+            return [new(frame.Buffer)];
+        }
+        var buffer = Assert.Single(await Task.Run(Used));
+        for (var i = 0; i < 50 && buffer.IsAlive; i++) { GC.Collect(); await Task.Delay(10); }
+        Assert.False(buffer.IsAlive);
+    }
+
     static CassandraProtocolException Refused(FakeCassandraServer.Body body, byte opcode = FakeCassandraServer.Result, byte flags = 0) =>
         Assert.Throws<CassandraProtocolException>(() => CqlResult.Read(Read(Frame(opcode, body.ToArray(), flags)).AsTask().GetAwaiter().GetResult()));
 

@@ -38,6 +38,11 @@ internal static class CassandraLimits
     public const int MaxNameChars = 1_000, MaxColumnNameChars = 65_535;
     /// <summary>The first read buffer; it doubles while bytes keep arriving.</summary>
     public const int FirstBuffer = 64 * 1024;
+    /// <summary>
+    /// The largest buffer kept for the next reply; a page aims at 4 MB. What the array pool holds is out of reach of the idle
+    /// clean-up: one page of 100 MB left 430 MB there.
+    /// </summary>
+    public const int MaxKeptBuffer = 8 * 1024 * 1024;
     public const int MaxColumns = 32_768;
     public const int MaxTypeDepth = 32;
     /// <summary>All types of one result, nested ones included: a type costs the server two bytes and this process a hundred.</summary>
@@ -73,7 +78,7 @@ internal sealed class CqlFrame(CqlOpcode opcode, CqlFrameFlags flags, short stre
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _buffer, null) is { } b) ArrayPool<byte>.Shared.Return(b);
+        if (Interlocked.Exchange(ref _buffer, null) is { } b) CqlFrameIO.GiveBack(b);
     }
 }
 
@@ -81,6 +86,13 @@ internal static class CqlFrameIO
 {
     public const int HeaderBytes = 9;
     public const byte RequestV4 = 0x04, ResponseV4 = 0x84;
+
+    static byte[] Take(long bytes) => bytes <= CassandraLimits.MaxKeptBuffer ? ArrayPool<byte>.Shared.Rent((int)bytes) : GC.AllocateUninitializedArray<byte>((int)bytes);
+
+    internal static void GiveBack(byte[] buffer)
+    {
+        if (buffer.Length <= CassandraLimits.MaxKeptBuffer) ArrayPool<byte>.Shared.Return(buffer);
+    }
 
     /// <summary>
     /// Reads one frame. Throws <see cref="EndOfStreamException"/> when the server closed the connection and
@@ -97,7 +109,7 @@ internal static class CqlFrameIO
         if (length < 0 || length > most) throw new CassandraProtocolException($"frame length {length}");
         var flags = (CqlFrameFlags)header[1];
         if ((flags & CqlFrameFlags.Compressed) != 0) throw new CassandraProtocolException("a compressed frame, which was not asked for");
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Clamp(length, 1, CassandraLimits.FirstBuffer));
+        var buffer = Take(Math.Clamp(length, 1, CassandraLimits.FirstBuffer));
         try
         {
             var read = 0;
@@ -105,9 +117,9 @@ internal static class CqlFrameIO
             {
                 if (read == buffer.Length)
                 {
-                    var bigger = ArrayPool<byte>.Shared.Rent((int)Math.Min(buffer.Length * 2L, length));
+                    var bigger = Take(Math.Min(buffer.Length * 2L, length));
                     buffer.AsSpan(0, read).CopyTo(bigger);
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    GiveBack(buffer);
                     buffer = bigger;
                 }
                 var n = await stream.ReadAsync(buffer.AsMemory(read, Math.Min(buffer.Length, length) - read), ct).ConfigureAwait(false);
@@ -118,7 +130,7 @@ internal static class CqlFrameIO
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            GiveBack(buffer);
             throw;
         }
     }
