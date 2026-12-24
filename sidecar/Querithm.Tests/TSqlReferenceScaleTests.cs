@@ -22,18 +22,32 @@ public class TSqlReferenceScaleTests(ITestOutputHelper output)
     [Fact]
     public void Find_usages_over_50000_joins_reads_every_qualified_column_in_time()
     {
-        var sql = Joins(50_000);
         var finder = new TSqlReferenceFinder();
         var target = new RefTarget(RefKind.Column, "dbo", "t", "a");
-        finder.Find(Joins(100), target, Ctx); // warm-up (JIT)
-        var sw = Stopwatch.StartNew();
-        var scan = finder.Find(sql, target, Ctx);
-        sw.Stop();
-        output.WriteLine($"find usages, 50,000 JOINs ({sql.Length / 1024} KB): {sw.Elapsed.TotalMilliseconds:F0} ms, {scan.Hits.Count} hits");
-        Assert.Equal(100_001, scan.Hits.Count);
-        Assert.All(scan.Hits, h => Assert.Equal(RefConfidence.Exact, h.Confidence));
-        // Before: 16 s in Release with ON 1 = 1 (no qualifier lookups at all). A generous bound for a loaded Debug run.
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(30), $"{sw.Elapsed.TotalSeconds:F1} s");
+        double Time(string sql, int hits)
+        {
+            var sw = Stopwatch.StartNew();
+            var scan = finder.Find(sql, target, Ctx);
+            sw.Stop();
+            Assert.Equal(hits, scan.Hits.Count);
+            Assert.All(scan.Hits, h => Assert.Equal(RefConfidence.Exact, h.Confidence));
+            return sw.Elapsed.TotalMilliseconds;
+        }
+        string tenth = Joins(5_000), sql = Joins(50_000);
+        Time(Joins(100), 201); // warm-up (JIT)
+        // Not a number of seconds: beside other work on the machine the same scan took 3 s, 30 s and 72 s. Ten times the text takes
+        // about ten times as long, and up to a hundred times when each JOIN looks through those before it. The short scans before
+        // and after a long one meet the same load; one round of three that fits is enough.
+        var rounds = new List<string>();
+        var fits = false;
+        for (var round = 0; round < 3 && !fits; round++)
+        {
+            double before = Time(tenth, 10_001), large = Time(sql, 100_001), after = Time(tenth, 10_001);
+            fits = large <= 25 * Math.Max(before, after);
+            rounds.Add($"5,000 JOINs {before:F0} and {after:F0} ms, 50,000 ({sql.Length / 1024} KB) {large:F0} ms");
+        }
+        output.WriteLine(string.Join("; ", rounds));
+        Assert.True(fits, string.Join("; ", rounds));
     }
 
     [Fact]
