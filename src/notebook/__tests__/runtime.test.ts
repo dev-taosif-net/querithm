@@ -159,7 +159,7 @@ describe("running cells", () => {
     expect(notebookOf(id)!.running).toBeUndefined();
   });
 
-  it.each(["mssql", "pg", "cockroachDb", "sqlite", "mySql", "tiDb", "oracle", "duckDb", "clickHouse"])(
+  it.each(["mssql", "pg", "cockroachDb", "sqlite", "mySql", "tiDb", "oracle", "duckDb", "clickHouse", "cassandra"])(
     "%s: a cell of comments only is not sent; it says why and the queue goes on (S0)",
     async (engine) => {
       useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });

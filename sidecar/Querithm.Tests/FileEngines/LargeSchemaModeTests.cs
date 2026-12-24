@@ -5,6 +5,7 @@ using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Metadata;
 using Querithm.Core.Store;
+using Querithm.Providers.Cassandra;
 using Querithm.Providers.ClickHouse;
 using Querithm.Providers.DuckDb;
 using Querithm.Providers.MySql;
@@ -25,12 +26,15 @@ namespace Querithm.Tests.FileEngines;
 public class LargeSchemaModeTests(ITestOutputHelper output)
 {
     static IDbProvider[] Every() =>
-        [new SqlServerProvider(), new PostgresProvider(), new CockroachDbProvider(), new MySqlProvider(), new TiDbProvider(), new OracleProvider(), new SqliteProvider(), new DuckDbProvider(), new ClickHouseProvider()];
+        [new SqlServerProvider(), new PostgresProvider(), new CockroachDbProvider(), new MySqlProvider(), new TiDbProvider(), new OracleProvider(), new SqliteProvider(), new DuckDbProvider(), new ClickHouseProvider(), new CassandraProvider()];
 
     public static TheoryData<Engine> Engines => new(Every().Select(p => p.Engine));
 
-    /// <summary>One of each shape of details: columns, columns and parameters, parameters, indexes alone, a comment alone, members, nothing.</summary>
-    static (List<ObjectStamp> Stamps, MetadataBundle Details) Shapes()
+    /// <summary>
+    /// One of each shape of details: columns, columns and parameters, parameters, indexes alone, a comment alone, members, nothing.
+    /// Cassandra's tables also say what each column is in the key, and have a static one.
+    /// </summary>
+    static (List<ObjectStamp> Stamps, MetadataBundle Details) Shapes(bool keyRoles)
     {
         List<ObjectStamp> stamps =
         [
@@ -40,8 +44,11 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
             new(10, "s", "old", ObjectKind.View, 7, null, Note: "invalid"),
         ];
         ColumnRow C(long id, int n, string name) => new(id, n, name, "int", null, null, null, n > 1, n == 1, false, null, "what it is");
+        ColumnRow[] orders = keyRoles
+            ? [C(1, 1, "id") with { KeyRole = KeyRole.Partition, KeyPosition = 1 }, C(1, 2, "customer_id") with { KeyRole = KeyRole.Clustering, KeyPosition = 1, KeyDescending = true }, C(1, 3, "region") with { KeyRole = KeyRole.Static }]
+            : [C(1, 1, "id"), C(1, 2, "customer_id")];
         return (stamps, new MetadataBundle(
-            [C(1, 1, "id"), C(1, 2, "customer_id"), C(2, 1, "id")], [new ParamRow(2, 1, "n", "int", null, false, false), new ParamRow(3, 1, "a", "int", null, false, false), new ParamRow(3, 2, "b", "int", null, true, false)],
+            [.. orders, C(2, 1, "id")], [new ParamRow(2, 1, "n", "int", null, false, false), new ParamRow(3, 1, "a", "int", null, false, false), new ParamRow(3, 2, "b", "int", null, true, false)],
             [new IndexRow(1, "pk", true, true, ["id"]), new IndexRow(4, "ix", false, false, ["x"])], [new FkRow("fk", 1, 1, [new FkColumnPair { Parent = "customer_id", Referenced = "id" }])],
             Members: [new MemberRow(6, 1, "P(A IN NUMBER)")], Comments: [new ObjectNote(5, "numbers the orders"), new ObjectNote(1, "every order")]));
     }
@@ -50,15 +57,18 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
     public async Task A_schema_past_the_limit_is_sent_by_name_and_its_details_by_id(Engine engine)
     {
         await using var h = new TestHost(Every());
-        var (stamps, details) = Shapes();
-        h.Services.Metadata.Store.ApplyRefresh("big", "db", true, stamps, [], details, "16", ["a note"], ["s"]);
-        Task<SchemaSnapshot> Ask() => h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = "big", Database = "db" });
+        var cassandra = engine == Engine.Cassandra;
+        var (stamps, details) = Shapes(cassandra);
+        var columns = cassandra ? 3 : 2;
+        var database = cassandra ? "s" : "db"; // a keyspace is the database and the schema in one
+        h.Services.Metadata.Store.ApplyRefresh("big", database, true, stamps, [], details, "16", ["a note"], ["s"]);
+        Task<SchemaSnapshot> Ask() => h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = "big", Database = database });
 
         // Under the limit nothing changed: whole, and no flag.
         var whole = await Ask();
         Assert.Null(whole.NamesOnly);
         Assert.All(whole.Objects, o => Assert.Null(o.DetailCount));
-        Assert.Equal(2, whole.Objects.Single(o => o.Name == "orders").Columns!.Length);
+        Assert.Equal(columns, whole.Objects.Single(o => o.Name == "orders").Columns!.Length);
 
         h.Services.Metadata.SentDetails = 4; // eight columns, parameters and indexes are stored
         var names = await Ask();
@@ -66,20 +76,25 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
         Assert.Equal(whole.Objects.Select(o => (o.Id, o.Schema, o.Name, o.Kind, o.ReturnType, o.ParentObjectId, o.TargetObjectId, o.Note)), names.Objects.Select(o => (o.Id, o.Schema, o.Name, o.Kind, o.ReturnType, o.ParentObjectId, o.TargetObjectId, o.Note)));
         Assert.All(names.Objects, o => Assert.True(o is { Columns: null, Params: null, Indexes: null, Members: null, Comment: null }));
         var counts = names.Objects.ToDictionary(o => o.Name, o => o.DetailCount);
-        Assert.Equal((2, 1, 2, 0, 0, 0), (counts["orders"], counts["top_orders"], counts["pay"], counts["bare"], counts["seq"], counts["pkg"]));
+        Assert.Equal((columns, 1, 2, 0, 0, 0), (counts["orders"], counts["top_orders"], counts["pay"], counts["bare"], counts["seq"], counts["pkg"]));
         Assert.All(new[] { "total", "tr", "syn", "old" }, n => Assert.Null(counts[n])); // nothing was left out
         Assert.Equal((whole.Fks.Length, "a note", "s", whole.Status, whole.ServerVersion), (names.Fks.Length, names.Notes![0], names.SearchPath![0], names.Status, names.ServerVersion));
 
         // The details of the ones asked for are the whole snapshot's, an id nobody has is left out, and too many are refused.
-        var asked = await h.Rpc.MetaObjects(new ObjectsParams { ProfileId = "big", Database = "db", Ids = [1, 3, 6, 99] });
+        var asked = await h.Rpc.MetaObjects(new ObjectsParams { ProfileId = "big", Database = database, Ids = [1, 3, 6, 99] });
         string Text(IEnumerable<SnapObject> objects) => JsonSerializer.Serialize(objects.OrderBy(o => o.Id), Json.CreateRpc());
         Assert.Equal(Text(whole.Objects.Where(o => o.Id is 1 or 3 or 6)), Text(asked));
-        var refused = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.MetaObjects(new ObjectsParams { ProfileId = "big", Database = "db", Ids = new long[MetadataService.MaxDetailIds + 1] }));
+        (string, bool, KeyRole?, int?, bool?)[] roles = cassandra
+            ? [("id", true, KeyRole.Partition, 1, null), ("customer_id", true, KeyRole.Clustering, 1, true), ("region", false, KeyRole.Static, null, null)]
+            : [("id", true, null, null, null), ("customer_id", false, null, null, null)];
+        Assert.Equal(roles, asked.Single(o => o.Id == 1).Columns!.Select(c => (c.Name, c.Pk, c.KeyRole, c.KeyPosition, c.KeyDescending)));
+        var refused = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.MetaObjects(new ObjectsParams { ProfileId = "big", Database = database, Ids = new long[MetadataService.MaxDetailIds + 1] }));
         Assert.Equal("invalid", refused.Code);
-        Assert.Equal("invalid", (await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.MetaForeignKeys(new ForeignKeysParams { ProfileId = "big", Database = "db", Ids = new long[MetadataService.MaxDetailIds + 1] }))).Code);
+        Assert.Equal("invalid", (await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.MetaForeignKeys(new ForeignKeysParams { ProfileId = "big", Database = database, Ids = new long[MetadataService.MaxDetailIds + 1] }))).Code);
 
-        // Tier 2 keeps full knowledge: the sidecar's own snapshot has the columns.
-        var items = await h.Rpc.LangComplete(new CompleteParams { DocId = "t", Text = engine == Engine.Oracle ? "SELECT o. FROM \"s\".\"orders\" o" : "SELECT o. FROM s.orders o", Offset = 9, Dialect = Every().Single(p => p.Engine == engine).Dialect, ProfileId = "big", Database = "db" });
+        // Tier 2 keeps full knowledge: the sidecar's own snapshot has the columns. CQL has no aliases, so its columns stand alone.
+        var (text, offset) = engine switch { Engine.Oracle => ("SELECT o. FROM \"s\".\"orders\" o", 9), Engine.Cassandra => ("SELECT  FROM s.orders", 7), _ => ("SELECT o. FROM s.orders o", 9) };
+        var items = await h.Rpc.LangComplete(new CompleteParams { DocId = "t", Text = text, Offset = offset, Dialect = Every().Single(p => p.Engine == engine).Dialect, ProfileId = "big", Database = database });
         Assert.Contains(items, i => i.Label == "customer_id");
     }
 
@@ -99,7 +114,7 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
             (1, 1, "id"), (1, 2, "order_no"), (1, 3, "customer_id"), (2, 1, "id"), (2, 2, "full_name"), (2, 3, "customer_no"),
             (3, 1, "order_no"), (3, 2, "total"), (5, 1, "id"), (5, 2, "order_no"), (5, 3, "tracking_no"),
         ];
-        h.Services.Metadata.Store.ApplyRefresh("big", "db", true, stamps, [], new MetadataBundle(columns.Select(c => new ColumnRow(c.Table, c.N, N(c.Name), "int", null, null, null, true, c.N == 1, false, null, null)).ToList(), [new ParamRow(4, 1, N("order_id"), "int", null, false, false)], [], []), "16", [], ["s"]);
+        h.Services.Metadata.Store.ApplyRefresh("big", "db", true, stamps, [], new MetadataBundle(columns.Select(c => new ColumnRow(c.Table, c.N, N(c.Name), "int", null, null, null, true, c.N == 1, false, null, null, KeyRole: engine == Engine.Cassandra && c.N == 1 ? KeyRole.Partition : null, KeyPosition: engine == Engine.Cassandra && c.N == 1 ? 1 : null)).ToList(), [new ParamRow(4, 1, N("order_id"), "int", null, false, false)], [], []), "16", [], ["s"]);
         Task<ColumnMatch[]> Ask(string prefix, string? alias = null, long[]? ids = null, string[]? having = null, int? limit = null) =>
             h.Rpc.MetaColumns(new ColumnsParams { ProfileId = "big", Database = "db", Prefix = prefix, Alias = alias, Ids = ids, Having = having, Limit = limit });
         static IEnumerable<(long, string, int)> Rows(ColumnMatch[] m) => m.Select(x => (x.ObjectId, x.Column.Name.ToLowerInvariant(), x.Tables));
@@ -115,6 +130,9 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
         var with = await Ask("ord", having: [N("tracking_no"), "nobody"]);
         Assert.Equal((5, 1), (with[0].ObjectId, with[0].Having));
         Assert.Equal([(5, "id", 3), (5, "order_no", 3), (5, "tracking_no", 1)], Rows(await Ask("", alias: "sh")).Order());
+        // A column found by its letters says what it is in the key, where the engine has such parts.
+        Assert.Equal(engine == Engine.Cassandra ? [(KeyRole.Partition, 1), (null, null), (null, null)] : new (KeyRole?, int?)[] { (null, null), (null, null), (null, null) },
+            (await Ask("", alias: "sh")).OrderBy(m => m.Column.Ordinal).Select(m => (m.Column.KeyRole, m.Column.KeyPosition)));
         Assert.Empty(await Ask("zz"));
         Assert.Empty(await h.Rpc.MetaColumns(new ColumnsParams { ProfileId = "other", Database = "db", Prefix = "fu" }));
     }
