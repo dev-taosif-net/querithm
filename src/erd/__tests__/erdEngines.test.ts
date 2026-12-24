@@ -174,5 +174,7 @@ describe("Cassandra", () => {
     const text = "SELECT * FROM shop.items; BEGIN BATCH INSERT INTO shop.orders (id) VALUES (1); UPDATE shop.items SET v = 1 WHERE id = 1; APPLY BATCH";
     const at = (s: string) => statementTables(idx, text, text.indexOf(s) + 2, "cql");
     expect([at("SELECT"), at("BEGIN"), at("shop.orders"), at("UPDATE")]).toEqual([[2], [1], [1], [2]]);
+    // In CQL the words before a DELETE's FROM are columns, also one with a table's name.
+    expect(statementTables(idx, "DELETE items FROM shop.orders WHERE id = 1", 20, "cql")).toEqual([1]);
   });
 });

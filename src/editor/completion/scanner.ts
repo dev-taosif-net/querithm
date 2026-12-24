@@ -1658,7 +1658,8 @@ class Analyzer {
         case "DELETE": {
           if (!this.updateOk(i)) break;
           const j = this.skipTop(i + 1);
-          if (W(T[j]) !== "FROM") this.parseRef(j, "delete");
+          // T-SQL and MySQL name a table or an alias before FROM; CQL names the columns whose cells go (DELETE a FROM t).
+          if (W(T[j]) !== "FROM" && this.dialect !== "cql") this.parseRef(j, "delete");
           break;
         }
         case "REPLACE":
