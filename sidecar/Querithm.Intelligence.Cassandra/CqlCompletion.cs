@@ -75,26 +75,31 @@ internal static class CqlCompletion
             foreach (var part in parts)
             {
                 if (part == current) break;
-                if (!part.Batch && part.Code.Any(t => t.Is("USE"))) keyspace = Used(CqlScript.AtLineStarts(part.Code), keyspace);
+                keyspace = Used(part, 0, keyspace);
                 ended.Add(new CqlHead.Place(above.From.Offset + part.End, above.From.Offset + part.ClosedAt, keyspace));
             }
             above.Keep(ended);
             List<IReadOnlyList<PgToken>> open = current != null && CqlScript.LastStatement(current) is { Count: > 0 } last ? [.. CqlScript.AtLineStarts(last)] : [];
-            if (open.Count > 1 && current is { Batch: false }) keyspace = Used(open.SkipLast(1), keyspace);
+            if (current != null) keyspace = Used(current, current.Batch ? 0 : 1, keyspace);
             var before = open.Count > 0 ? open[^1].ToList() : [];
-            // `= :na|`: the name of a marker is the user's own.
-            if (!call && before.Count > 0 && before[^1].Text == ":")
+            // `= :na|`: the name of a marker is the user's own. In a batch it can stand before its first statement (USING TIMESTAMP :ts).
+            var typed = before.Count > 0 ? before : current?.Code ?? [];
+            if (!call && typed.Count > 0 && typed[^1].Text == ":")
             {
-                var named = before.Append(new PgToken(PgTokenKind.Word, before[^1].Offset + 1, 1, before[^1].Line, "x")).ToList();
-                if (CqlMarkers.Find(named) is { Count: > 0 } markers && markers[^1].Offset == before[^1].Offset) return null;
+                var named = typed.Append(new PgToken(PgTokenKind.Word, typed[^1].Offset + 1, 1, typed[^1].Line, "x")).ToList();
+                if (CqlMarkers.Find(named) is { Count: > 0 } markers && markers[^1].Offset == typed[^1].Offset) return null;
             }
             return new Cursor(before, Rest(text, offset, quoted), keyspace, current is { Batch: true }, current is { Batch: true } && current.Code[^1].Is("BATCH"));
         }
 
-        /// <summary>The keyspace in force after these statements; one that a line starts counts without the ';' before it, as in the webview and the live checks.</summary>
-        static string? Used(IEnumerable<IReadOnlyList<PgToken>> statements, string? keyspace)
+        /// <summary>
+        /// The keyspace in force after the statements of a request but its <paramref name="last"/> ones; a USE that a line starts
+        /// counts without the ';' behind it, before a batch too, as in the webview and the live checks.
+        /// </summary>
+        static string? Used(CqlPart part, int last, string? keyspace)
         {
-            foreach (var s in statements)
+            if (!part.Code.Any(t => t.Is("USE"))) return keyspace;
+            foreach (var s in CqlScript.Statements(part).SelectMany(CqlScript.AtLineStarts).SkipLast(last))
                 if (s[0].Is("USE") && CqlStatement.Read(s).Object is { } used) keyspace = used.Name.Name;
             return keyspace;
         }

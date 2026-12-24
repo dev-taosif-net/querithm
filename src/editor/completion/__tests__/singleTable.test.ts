@@ -102,6 +102,9 @@ describe("the order of a list", () => {
     // A map or a list ends a statement as a bracket or a name does.
     for (const end of ["CREATE KEYSPACE k WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}", "UPDATE readings SET tags = tags + {'x'} WHERE sensor = 1 AND labels = {}", "SELECT labels['a'] FROM readings WHERE shape = [1, 2, 3]"])
       expect(at(`${end}\nSEL|`, keyed()).map((i) => i.label), end).toContain("SELECT");
+    // Inside one that is still open the next line goes on with it.
+    for (const open of ["UPDATE readings SET labels = {'a': [1, 2]", "INSERT INTO readings (shape) VALUES ([(1, 2)", "UPDATE readings SET tags = {'a', 'b'"])
+      expect(at(`${open}\nSEL|`, keyed()).map((i) => i.label), open).not.toContain("SELECT");
     // Half a BEGIN is no statement that another could follow: COUNTER is a plain word to the lexer.
     for (const half of ["BEGIN COUNTER ", "BEGIN UNLOGGED ", "APPLY "]) for (const typed of ["", "B", "BAT"]) expect(at(`SELECT 1;\n\n${half}${typed}|`).map((i) => i.label), half + typed).toEqual(["BATCH"]);
   });
@@ -252,6 +255,7 @@ describe("where nothing is offered, and what is never offered", () => {
   it.each([
     "SELECT * FROM orders WHERE status = 'or|", "SELECT * FROM orders WHERE status = $$or|", "-- FROM |", "SELECT 1 // FROM |", "/* FROM |", "SELECT 12|",
     "SELECT * FROM orders WHERE customer_id = :na|", "SELECT * FROM orders LIMIT |", "SELECT * FROM orders WHERE customer_id = 123e4567-e89b-12d3-a456-4266141740|", "SELECT status AS |",
+    "BEGIN BATCH USING TIMESTAMP :ts|", "BEGIN UNLOGGED BATCH USING TIMESTAMP :i|", "INSERT INTO orders (status) VALUES (:i|", "BEGIN BATCH INSERT INTO orders (status) VALUES (:i|",
   ])("nothing: %s", (marked) => expect(at(marked).map((i) => i.label)).toEqual([]));
 
   const LACKING = /\b(JOIN|UNION|EXCEPT|INTERSECT|HAVING|CASE|WHEN|OR|BETWEEN|OVER|OFFSET|FETCH|RETURNING|MERGE|EXPLAIN)\b|\bWITH\b(?! REPLICATION)|NOT EXISTS \(/;

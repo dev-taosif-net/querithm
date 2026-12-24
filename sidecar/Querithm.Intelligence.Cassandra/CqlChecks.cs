@@ -165,7 +165,7 @@ internal static class CqlChecks
                 checks.Say(CheckCodes.KeyColumnSet, Span(c.Name), $"{CqlKeywords.Name(c.Name.Name)} is part of the primary key of {source.LabelText}, which no UPDATE can change.");
         if (!key.Known || table.Note == CqlTables.VirtualNote || CqlTables.IsVirtualKeyspace(keyspace)) return;
         Order(s, checks, key, source.LabelText, Column);
-        Filter(s, checks, key, source, Column);
+        Filter(s, checks, key, source, Column, whole: schema.Notes is not { Length: > 0 });
     }
 
     /// <summary>The rows of a partition are kept in the order of its clustering columns; no other order can be asked for.</summary>
@@ -183,12 +183,12 @@ internal static class CqlChecks
     }
 
     /// <summary>Without its whole partition key a row can only be looked for in every partition, which the server refuses unless it is told to.</summary>
-    static void Filter(CqlStatement s, NameChecks checks, CqlKey key, CheckSource table, Func<CqlName, SnapColumn?> column)
+    static void Filter(CqlStatement s, NameChecks checks, CqlKey key, CheckSource table, Func<CqlName, SnapColumn?> column, bool whole)
     {
         var where = s.Clauses.FirstOrDefault(c => c.Clause == CqlClause.Where);
         if (where.Clause != CqlClause.Where || s.Clauses.Any(c => c.Clause == CqlClause.Filtering)) return;
         var select = s.Verb == "SELECT";
-        if (select && key.HasIndex) return;
+        if (select && (key.HasIndex || !whole)) return; // a refresh that could not read everything may have missed an index
         var named = s.Columns.Where(c => c.Clause == CqlClause.Where).ToList();
         // A name the table does not have may be the key column, misspelt: that is said already.
         if (named.Count == 0 || named.Any(c => column(c.Name) == null)) return;

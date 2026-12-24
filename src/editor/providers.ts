@@ -890,11 +890,32 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
       logicalOperatorNewline: "before",
     });
     // Oracle: statement by statement, so / lines, PL/SQL units and SQL*Plus lines survive (oracleFormat.ts).
-    if (language === "plsql") return formatOracleScript(text, one);
+    if (language === "plsql") {
+      const r = formatOracleScript(text, one);
+      return r.error ? { ...r, error: inOneSentence(r.error) } : r;
+    }
     return { text: one(text) };
   } catch (e) {
-    return { text, error: e instanceof Error ? e.message : String(e) };
+    return { text, error: inOneSentence(e instanceof Error ? e.message : String(e)) };
   }
+}
+
+/** The first line of sql-formatter's message names the place; after it comes its whole grammar, about 75,000 characters. */
+function inOneSentence(message: string): string {
+  const [first] = message.split("\n", 1);
+  return first.length > 160 ? `${first.slice(0, 159)}…` : first;
+}
+
+const warn = async (reason: string) => (await import("../store/ui")).toast("warn", reason);
+
+/**
+ * Whether a selection from `offset` on leaves the start of a comment, a string or a quoted name behind: laid out alone, the
+ * rest of the comment would be code, and between two strings the quotes would pair up the wrong way round.
+ */
+function startsInside(text: string, offset: number, dialect: Dialect): boolean {
+  const region = sqlRegionAtOffset(text, offset, dialect), { code, comments } = getStream(region.text, dialect);
+  const c = comments[lastStartingBefore(comments, region.offset)], t = code[lastStartingBefore(code, region.offset)];
+  return (!!c && (region.offset < c.end || (region.offset === c.end && !!(c.line || c.open)))) || (!!t && region.offset < t.end && (t.kind === "string" || t.kind === "qident"));
 }
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
@@ -986,8 +1007,7 @@ export function installProviders() {
         if (!ctx) return [];
         const r = await formatText(model.getValue(), ctx.dialect);
         if (r.error) {
-          const { toast } = await import("../store/ui");
-          toast("warn", r.error);
+          await warn(r.error);
           return [];
         }
         return [{ range: model.getFullModelRange(), text: r.text }];
@@ -997,8 +1017,16 @@ export function installProviders() {
       async provideDocumentRangeFormattingEdits(model, range) {
         const ctx = docContext(model);
         if (!ctx) return [];
+        if (startsInside(model.getValue(), model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), ctx.dialect)) {
+          await warn("The selection starts inside a comment or a string. Select whole statements to format them.");
+          return [];
+        }
         const r = await formatText(model.getValueInRange(range), ctx.dialect);
-        return r.error ? [] : [{ range, text: r.text }];
+        if (r.error) {
+          await warn(r.error);
+          return [];
+        }
+        return [{ range, text: r.text }];
       },
     });
     monaco.languages.registerDocumentHighlightProvider(lang, {

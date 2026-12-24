@@ -78,11 +78,16 @@ internal sealed class CqlOutline
         // Then the first request that starts behind the edit stays, and all after it, when nothing is left open before it: a
         // quote typed takes the next requests in, so the end is looked for further down, twice as far each time.
         var start = at;
-        void Skip() => start += old[k++].Length;
+        var close = 1;
+        void Skip()
+        {
+            close = old[k].ClosedAt - old[k].Length;
+            start += old[k++].Length;
+        }
         do Skip(); while (k < old.Count && start < before.Length - tail);
         for (var by = 1; k < old.Count; by *= 2)
         {
-            if (Read(text, at, start + text.Length - before.Length, requests, more: true))
+            if (Read(text, at, start + text.Length - before.Length, requests, close))
             {
                 requests.AddRange(old.Skip(k));
                 return requests;
@@ -104,18 +109,23 @@ internal sealed class CqlOutline
     static bool IsCut(string text, int at) => text[at] == ';' || CqlTokenizer.IsSpace(text[at]);
 
     /// <summary>
-    /// Adds the requests of the text from <paramref name="from"/> to <paramref name="to"/>. With <paramref name="more"/> the
+    /// Adds the requests of the text from <paramref name="from"/> to <paramref name="to"/>. With <paramref name="close"/> the
     /// next one starts at <paramref name="to"/>: nothing is added, and false returned, when something is still open there.
     /// </summary>
-    static bool Read(string text, int from, int to, List<Request> into, bool more = false)
+    /// <param name="close">
+    /// How far behind <paramref name="to"/> what closed the request before it ended. When that was a ';', only blanks and
+    /// comments stand before it, and it closes the last statement read here as well.
+    /// </param>
+    static bool Read(string text, int from, int to, List<Request> into, int close = 0)
     {
+        var more = close > 0;
         var errors = new List<CqlLexError>();
         var tokens = CqlTokenizer.Tokenize(text[from..to], errors);
         var parts = CqlScript.Split(tokens);
         if (more)
         {
             if (tokens.Count > 0 && (CqlTokenizer.IsUnclosed(tokens[^1]) || tokens[^1] is { Kind: PgTokenKind.Comment } t && t.Text[1] != '*')) return false;
-            if (parts.Count > 0 && !parts[^1].Closed && (parts[^1].Batch || text[to] != ';')) return false;
+            if (parts.Count > 0 && !parts[^1].Closed && (parts[^1].Batch || text[to + close - 1] != ';')) return false;
         }
         var (start, error) = (0, 0);
         var (pieces, made, keyspaces) = (new List<Piece>(), new List<string>(), new List<string>());
@@ -129,8 +139,8 @@ internal sealed class CqlOutline
         {
             Tier2Cancellation.Check(i);
             var (part, k) = (parts[i], 0);
-            // With `more`, the ';' of a last one without its own is the character at `to`.
-            var closedAt = part.Closed ? part.ClosedAt : more ? to - from + 1 : 0;
+            // With `more`, the ';' of a last one without its own stands behind `to`.
+            var closedAt = part.Closed ? part.ClosedAt : more ? to - from + close : 0;
             foreach (var code in CqlScript.Statements(part).SelectMany(CqlScript.AtLineStarts))
             {
                 var (offset, end) = (code[0].Offset, code[^1].Offset + code[^1].Length);
@@ -146,7 +156,7 @@ internal sealed class CqlOutline
             }
             if (closedAt > 0 && from + part.End < text.Length && IsCut(text, from + part.End)) Finish(part.End, closedAt);
         }
-        if (!more || start < to - from) Finish(to - from, to - from + 1);
+        if (!more || start < to - from) Finish(to - from, to - from + Math.Max(close, 1));
         return true;
     }
 

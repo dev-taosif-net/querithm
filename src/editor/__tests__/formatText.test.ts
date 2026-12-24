@@ -31,6 +31,13 @@ describe("formatText per engine", () => {
     expect(r.text).toBe("select 'unterminated");
     expect(r.error).toBeTruthy();
   });
+  // sql-formatter's own message goes on with its whole grammar: about 75,000 characters.
+  it.each(["pg", "cockroachDb", "sqlite", "mySql", "duckDb", "oracle", "clickHouse", "cql"] as const)("%s says in a sentence what it cannot read", async (dialect) => {
+    const r = await formatText("select (1 from t;", dialect);
+    expect(r.text).toBe("select (1 from t;");
+    expect(r.error).toMatch(/line 1\b/);
+    expect(r.error!.length).toBeLessThan(200);
+  });
   it("tsql formats in the sidecar (ScriptDom)", async () => {
     rpc.mockResolvedValueOnce({ text: "SELECT 1;" });
     expect(await formatText("select 1;", "tsql")).toEqual({ text: "SELECT 1;" });

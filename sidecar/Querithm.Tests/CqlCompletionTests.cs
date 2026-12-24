@@ -185,7 +185,8 @@ public class CqlCompletionTests
         Assert.Contains(At("USE other; SELECT * FROM |"), i => i.Label == "hidden");
         Assert.DoesNotContain(At("USE other; SELECT * FROM |"), i => i.Label == "orders");
         // Without its ';' too, as in the webview (sqlText.ts useBefore) and in the live checks.
-        foreach (var script in new[] { "USE other\nSELECT * FROM |", "SELECT 1\nUSE other;\nSELECT * FROM |", "SELECT 1\nUSE other\nSELECT 2;\nSELECT * FROM |" })
+        foreach (var script in new[] { "USE other\nSELECT * FROM |", "SELECT 1\nUSE other;\nSELECT * FROM |", "SELECT 1\nUSE other\nSELECT 2;\nSELECT * FROM |",
+            "USE other\nBEGIN BATCH INSERT INTO orders (status) VALUES ('x'); APPLY BATCH;\nSELECT * FROM |", "USE other\nBEGIN BATCH\nINSERT INTO |" })
         {
             Assert.Contains(At(script), i => i.Label == "hidden");
             Assert.DoesNotContain(At(script), i => i.Label == "orders");
@@ -332,6 +333,9 @@ public class CqlCompletionTests
     [InlineData("SELECT * FROM orders WHERE customer_id = :na|")]
     [InlineData("SELECT * FROM orders WHERE customer_id = : |")]
     [InlineData("SELECT * FROM orders LIMIT |")]
+    [InlineData("BEGIN BATCH USING TIMESTAMP :i|")]
+    [InlineData("BEGIN UNLOGGED BATCH USING TIMESTAMP :|")]
+    [InlineData("BEGIN BATCH INSERT INTO orders (status) VALUES (:i|")]
     public void Nothing_in_a_string_a_comment_a_number_or_a_markers_name(string cql) => Assert.Empty(At(cql));
 
     [Fact]

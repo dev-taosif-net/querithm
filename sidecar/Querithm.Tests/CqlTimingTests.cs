@@ -128,6 +128,9 @@ public class CqlTimingTests(Xunit.Abstractions.ITestOutputHelper output)
             Bounded("effect", s, () => service.ReadEffect(s, new BatchEffect(inTransaction: false)));
             Bounded("markers", s, () => CqlMarkers.Find(s));
             Bounded("complete", s, () => CqlCompletion.Items(new CompleteParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default));
+            Bounded("check", s, () => CqlChecks.Run(new CheckParams { DocId = "d", ProfileId = "p1", Database = "shop", Text = s, Dialect = Dialect.Cql, Offset = s.Length }, CqlCheckTests.Source(), default));
+            Bounded("check after an edit", s, () => CqlChecks.Run(new CheckParams { DocId = "d", ProfileId = "p1", Database = "shop", Text = "x " + s, Dialect = Dialect.Cql, Offset = 1 }, CqlCheckTests.Source(), default));
+            CqlOutline.Forget("d");
             Bounded("signature", s, () => CqlCompletion.Call(new SignatureParams { DocId = "d", Text = s, Offset = s.Length }, new FakeSchema(null), default));
         }
     }

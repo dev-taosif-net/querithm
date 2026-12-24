@@ -238,12 +238,17 @@ internal sealed class CqlStatement
     {
         if (!CqlKeywords.IsName(Code[i])) return false;
         var before = Code[i - 1];
-        if (IsPunct(i - 1, "(") && !(i - 2 > from && (CqlKeywords.IsName(Code[i - 2]) || Code[i - 2].Is("TOKEN")))) return false; // a cast's type
+        // What a '(' opens is a cast's type, unless a function's name stands before it: the JSON of SELECT JSON (int) 5 is none.
+        if (IsPunct(i - 1, "(") && !(i - 2 > from && !IsSelectWord(i - 2, from, to) && (CqlKeywords.IsName(Code[i - 2]) || Code[i - 2].Is("TOKEN")))) return false;
         if (before.Kind != PgTokenKind.Operator && !IsPunct(i - 1, ",") && !IsPunct(i - 1, "(") && !(i - 1 == from) && !before.Is("DISTINCT") && !before.Is("JSON")) return false;
-        // SELECT json FROM t: the column, not SELECT JSON …; SELECT JSON DISTINCT a has both words.
-        if ((Code[i].Is("DISTINCT") || Code[i].Is("JSON")) && (i - 1 == from || (i - 2 == from && Code[i].Is("DISTINCT") && before.Is("JSON"))) && i + 1 < to && !IsPunct(i + 1, ",") && !Code[i + 1].Is("AS")) return false;
+        if (IsSelectWord(i, from, to)) return false;
         return i + 1 >= to || !(IsPunct(i + 1, "(") || (IsPunct(i + 1, ".") && i + 3 < to && IsPunct(i + 3, "(")));
     }
+
+    /// <summary>The JSON or DISTINCT of SELECT itself, or both (<c>SELECT JSON DISTINCT a</c>); in <c>SELECT json FROM t</c> it is a column.</summary>
+    bool IsSelectWord(int i, int from, int to) =>
+        (Code[i].Is("DISTINCT") || Code[i].Is("JSON")) && (i - 1 == from || (i - 2 == from && Code[i].Is("DISTINCT") && Code[i - 1].Is("JSON")))
+        && i + 1 < to && !IsPunct(i + 1, ",") && !Code[i + 1].Is("AS");
 
     void Add(int i, CqlClause clause) => _columns.Add(new CqlColumn(Name(Code[i]), clause));
 

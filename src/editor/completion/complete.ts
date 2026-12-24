@@ -715,6 +715,10 @@ class Builder {
       if (t.start < statementStart) continue;
       if (t.kind === "punct" && t.value === "(") depth++;
       else if (t.kind === "punct" && t.value === ")") depth = Math.max(0, depth - 1);
+      else if (this.dialect === "cql" && t.kind === "operator") { // {'a': [1, 2] ⏎: the map is still open
+        if (t.value === "{" || t.value === "[") depth++;
+        else if (t.value === "}" || t.value === "]") depth = Math.max(0, depth - 1);
+      }
       prev = t;
     }
     if (!prev || depth > 0) return false;

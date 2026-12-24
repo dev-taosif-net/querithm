@@ -80,7 +80,7 @@ function isSyntax(T: readonly Token[], i: number, using: boolean): boolean {
     // SELECT [JSON] [DISTINCT], in this order.
     case "DISTINCT": case "JSON": return is(prev, "SELECT") || (is(t, "DISTINCT") && is(prev, "JSON") && is(T[i - 2], "SELECT")) ? !!next && ![",", "("].includes(sign(next)) && !is(next, "FROM") : is(T[0], "INSERT") && next?.kind === "string";
     case "VALUES": return is(T[0], "INSERT") && sign(next) === "(";
-    case "CONTAINS": case "LIKE": return !!prev && (isWord(prev) || prev.kind === "qident") && !is(prev, "WHERE", "AND", "SELECT", "IF") && !!next && sign(next) === "";
+    case "CONTAINS": case "LIKE": return !!prev && (isWord(prev) || prev.kind === "qident") && !is(prev, "WHERE", "AND", "SELECT", "IF") && !!next && ["", "-"].includes(sign(next));
     case "STATIC": return is(T[0], "CREATE") && (sign(next) === "," || sign(next) === ")");
     case "TTL": case "TIMESTAMP": return using;
     case "DEFAULT": return is(T[0], "INSERT") && is(next, "UNSET", "NULL");
@@ -103,16 +103,19 @@ function typeEnd(T: readonly Token[], i: number): number {
   return i;
 }
 
-/** The end of `m['a'..'c']` that starts at `i`, or `i` itself: the library has no `..`, and the lexer gives it as dots and numbers. */
+/**
+ * The end of what stands in the brackets of `m['a'..'c']`, when that starts at `i`, or `i` itself: the library has no `..`,
+ * and the lexer gives `1..3` as the numbers `1.` and `.3`.
+ */
 function sliceEnd(src: string, T: readonly Token[], i: number): number {
-  if (T[i].kind === "string" || sign(T[i]) !== "" || sign(T[i + 1]) !== "[" || T[i + 1].start !== T[i].end) return i;
+  if (sign(T[i - 1]) !== "[") return i;
   let slice = false;
-  for (let k = i + 2, depth = 1; k < T.length; k++) {
+  for (let k = i, depth = 0; k < T.length; k++) {
     const s = sign(T[k]);
-    if (s === "[") depth++;
-    else if (s === "]" && --depth === 0) return slice ? k : i;
-    else if (s === ";") return i;
-    if (depth === 1 && T[k].kind !== "string") slice ||= src[T[k].start] === "." || src[T[k].end - 1] === ".";
+    if (s === "(" || s === "[" || s === "{") depth++;
+    else if (closes(T[k]) && depth-- === 0) return slice ? k - 1 : i;
+    else if (s === ";" || (s === "," && depth === 0)) return i;
+    if (depth === 0 && T[k].kind !== "string") slice ||= src[T[k].start] === "." || src[T[k].end - 1] === ".";
   }
   return i;
 }
@@ -148,9 +151,9 @@ function piecesOf(src: string, tokens: readonly Token[], cased: (word: string) =
     const prev = T[i - 1], next = T[i + 1], touches = !!next && next.start === t.end;
     if (is(t, "USING")) using = true;
     else if (is(t, "SET", "WHERE")) using = false;
-    // -5 and -1h30m: a minus that is part of the number. `::v`: a marker right after a map's colon. `list<text>`: a type.
-    const operand = !!prev && prev.kind !== "keyword" && (sign(prev) === "" || closes(prev));
-    const to = touches && ((sign(t) === "-" && next.kind === "number" && !operand) || (sign(t) === ":" && sign(prev) === ":" && isWord(next))) ? i + 1 : Math.max(typeEnd(T, i), sliceEnd(src, T, i));
+    // -5 and -1h30m: the server takes a minus that touches the digits into the number, whatever stands before it (`(int)-5`).
+    // `::v`: a marker right after a map's colon. `list<text>`: a type.
+    const to = touches && ((sign(t) === "-" && next.kind === "number") || (sign(t) === ":" && sign(prev) === ":" && isWord(next))) ? i + 1 : Math.max(typeEnd(T, i), sliceEnd(src, T, i));
     if (to > i) {
       const { end } = T[to];
       out.push({ start: t.start, end, shown: standIn("q", end - t.start), text: src.slice(t.start, end) });
@@ -200,10 +203,14 @@ const CHANGED = "This script stays as it is: formatting it would change more tha
 const unread = (line: number) => `This script stays as it is: the statement on line ${line} has a mistake, or is written in a way Format does not know.`;
 const OPEN = "This script stays as it is: a string, a quoted name or a comment in it is not closed.";
 
-/** What a text says apart from its layout: every token as written, unquoted words in one case (`: :v` is `::v`). */
+/**
+ * What a text says apart from its layout: every token as written, unquoted words in one case (`: :v` is `::v`). The server's
+ * lexer reads `-5`, `..` and `1..3` as one where the editor's gives two, so there it counts that nothing stands between them.
+ */
 function meaning(text: string): string[] {
-  return lex(text).flatMap((t) => {
-    const s = text.slice(t.start, t.end);
+  return lex(text).flatMap((t, i, all) => {
+    const s = text.slice(t.start, t.end), before = all[i - 1]?.end === t.start ? text[t.start - 1] : "";
+    if ((t.kind === "number" && (before === "-" || before === ".")) || (s === "." && before === ".")) return ["", s];
     if (t.kind === "param" && s.length > 1 && s[0] === ":") return [":", s.slice(1).toUpperCase()];
     return [isWord(t) ? s.toUpperCase() : s];
   });

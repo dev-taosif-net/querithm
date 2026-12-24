@@ -866,7 +866,8 @@ export function scanSingleTable(text: string, offset: number, dialect: Dialect):
       ctx.prefixStart = cur.kind === "qident" ? cur.start + 1 : cur.start;
     } else if (cur.kind === "param" && cur.value.startsWith(":")) {
       word = cur;
-      const from = locate(text, stream, k).from;
+      // In a batch it can stand where no statement has begun: BEGIN BATCH USING TIMESTAMP :ts|.
+      const from = Math.min(locate(text, stream, k).from, k);
       // The name of a marker is the user's own; `{'k':no|` is a value after the map's ':'.
       if (endsInMarker(T.slice(from, k + 1))) ctx.slot = "name";
       ctx.prefixStart = ctx.slot ? cur.start : cur.start + 1;

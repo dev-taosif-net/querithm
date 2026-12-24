@@ -153,6 +153,9 @@ public class CqlCheckTests
     [InlineData("SELECT count(*), count(1), ttl(value), writetime(value), cast(value AS int), (int) value, now() FROM readings")]
     [InlineData("SELECT value AS v, max(value) AS top FROM readings")]
     [InlineData("SELECT JSON value FROM readings")]
+    [InlineData("SELECT JSON (int)5 AS n, value FROM readings")]
+    [InlineData("SELECT JSON (map<text, int>){'a': 1} FROM readings")]
+    [InlineData("SELECT DISTINCT (int)5, sensor, \"Day\" FROM readings")]
     [InlineData("SELECT DISTINCT sensor, \"Day\" FROM readings")]
     [InlineData("SELECT value - 1, :named, ?, 'text', $$body$$, 0xff, 1h30m, NaN, true, null FROM readings")]
     [InlineData("SELECT shop.f(value), f({street: 'a', city: 'b'}) FROM readings")]
@@ -228,6 +231,9 @@ public class CqlCheckTests
         Assert.Equal("", Found(cql, Shop() with { Objects = [] })); // a keyspace just made, or one that could not be read
         Assert.Equal("", Found(cql, Shop() with { Notes = ["Not everything could be read."] }));
         Assert.Equal("unknown-column: vale", Found("SELECT vale FROM readings", Shop() with { Notes = ["Not everything could be read."] })); // what was read still counts
+        // An index it could not read may answer this SELECT; an UPDATE needs its key whatever there is.
+        Assert.Equal("", Found("SELECT * FROM readings WHERE value = 1", Shop() with { Notes = ["Not everything could be read."] }));
+        Assert.Equal("partial-partition-key: WHERE", Found("UPDATE readings SET value = 1 WHERE sensor = ?", Shop() with { Notes = ["Not everything could be read."] }));
         Assert.Equal("", Found("SELECT * FROM logs.evnts", Shop())); // that keyspace is not in memory
         Assert.Equal("", Found("SELECT * FROM logs.evnts", Shop(), Logs() with { Status = SnapshotStatus.Stale }));
     }

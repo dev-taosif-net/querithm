@@ -91,13 +91,16 @@ public class CqlOutlineTests
         Assert.False(CqlOutline.Holds("refused"));
     }
 
-    [Fact]
-    public void An_edit_reads_its_own_request_and_keeps_the_others()
+    [Theory]
+    [InlineData(";\n")]
+    [InlineData("\n;\n")]
+    [InlineData(" ;\n")]
+    public void An_edit_reads_its_own_request_and_keeps_the_others(string end)
     {
-        var script = string.Concat(Enumerable.Range(0, 5_000).Select(i => $"INSERT INTO readings (sensor, value) VALUES ({i}, 1);\n"));
+        var script = string.Concat(Enumerable.Range(0, 5_000).Select(i => $"INSERT INTO readings (sensor, value) VALUES ({i}, 1){end}"));
         var id = "outline-" + Guid.NewGuid();
         var known = CqlOutline.Of(id, script).Requests.ToHashSet(ReferenceEqualityComparer.Instance);
-        var middle = script.IndexOf('\n', script.Length / 2) + 1;
+        var middle = script.IndexOf(end, script.Length / 2, StringComparison.Ordinal) + end.Length;
         foreach (var typed in new[] { "x", "-- x\n", "SELECT value FROM readings;\n" })
             Assert.InRange(CqlOutline.Of(id, script[..middle] + typed + script[middle..]).Requests.Count(r => !known.Contains(r)), 1, 5);
         CqlOutline.Forget(id);

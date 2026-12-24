@@ -50,10 +50,13 @@ vi.mock("../rowCounts", () => ({ rowCountsFor: () => undefined, onRowCounts: () 
 
 const P = await import("../providers");
 
-type Engine = "tsql" | "pg";
+type Engine = "tsql" | "pg" | "mySql" | "cql";
 const CONF: Record<Engine, { lang: string; idx: typeof IDX; profile: string; db: string }> = {
   tsql: { lang: "tsql", idx: IDX, profile: "p1", db: "SalesDB" },
   pg: { lang: "pgsql", idx: PG_IDX, profile: "p2", db: "shop" },
+  // Only for what the language alone decides (Format).
+  mySql: { lang: "mysql", idx: PG_IDX, profile: "p2", db: "shop" },
+  cql: { lang: "cql", idx: PG_IDX, profile: "p2", db: "shop" },
 };
 let seq = 0;
 function doc(engine: Engine, text: string, tabId = `pt${++seq}`) {
@@ -1006,6 +1009,32 @@ describe("formatting providers", () => {
     expect(rpc).toHaveBeenCalledWith("lang.format", expect.objectContaining({ text: "select 2" }));
     rpc.mockResolvedValue({ text: "select 2", error: "parse error" });
     expect(await range("tsql")(m, r)).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", "parse error");
+  });
+
+  // `-- delete a; delete b` from behind the dashes on: laid out alone, the second statement would stand on a line of its own.
+  it.each([
+    ["tsql", "tsql", "-- delete from a; delete from b\nselect 1", 4], ["pg", "pgsql", "-- delete from a; delete from b\nselect 1", 4], ["cql", "cql", "// delete from a; delete from b\nselect 1", 4],
+    ["mySql", "mysql", "/* delete from a; delete from b */ select 1", 4], ["pg", "pgsql", "create function f() returns int as $$\n-- delete from a; delete from b\n$$ language sql", 42],
+    // Its line break is part of the selection: without it the statement would join the comment.
+    ["cql", "cql", "-- a note\nselect 1", 9],
+    // From one string into another the quotes still pair up, and what stands inside them would be laid out.
+    ["tsql", "tsql", "select 'a  b' , 'c  d'", 10, 19], ["pg", "pgsql", "select 'a  b' , 'c  d'", 10, 19], ["mySql", "mysql", "select `a  b` , `c  d`", 10, 19], ["cql", "cql", "select \"a  b\" , \"c  d\" from t", 10, 19],
+  ] as const)("does not format a selection that starts inside a comment or a string: %s %s", async (dialect, lang, text, from, to: number = text.length) => {
+    const m = doc(dialect, text), a = m.getPositionAt(from), b = m.getPositionAt(to);
+    toast.mockClear();
+    rpc.mockClear();
+    expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", "The selection starts inside a comment or a string. Select whole statements to format them.");
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  it("formats a selection that starts with a comment, or in a function's body", async () => {
+    const body = "create function f() returns int as $$ select a from t $$ language sql", at = body.indexOf("select");
+    for (const [text, from, to] of [["-- why\nselect a from t", 0, 22], [body, at, at + 15], ["select 'x'; select 'a b' from t", 11, 31], ["select 'x' select 'a b' from t", 10, 30]] as const) {
+      const m = doc("pg", text), a = m.getPositionAt(from), b = m.getPositionAt(to);
+      expect((await range("pgsql")(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)))[0].text).toContain("SELECT\n");
+    }
   });
 
   it("returns no edits for unmapped models", async () => {

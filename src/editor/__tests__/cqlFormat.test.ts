@@ -11,9 +11,13 @@ import statements from "../completion/__tests__/fixtures/cql-statements.json";
 
 const run = (text: string, keywordCase: "upper" | "lower" | "preserve" = "upper", tabWidth = 2) => formatCqlScript(text, { keywordCase, tabWidth }, formatDialect);
 const formatted = (text: string) => { const r = run(text); expect(r.error, text).toBeFalsy(); return r.text; };
-/** Every token as it is written, a word in one case unless `exact`. `: :v` and `::v` are the same tokens. */
-const tokens = (text: string, exact = false) => tokenize(text, "cql", { longNames: true }).flatMap((t) => {
-  const s = text.slice(t.start, t.end);
+/**
+ * Every token as it is written, a word in one case unless `exact`. `: :v` and `::v` are the same tokens. What the server's
+ * lexer reads as one, a number's minus and the dots of a slice, is marked: `(int)-5` is a value and `(int) - 5` an error.
+ */
+const tokens = (text: string, exact = false) => tokenize(text, "cql", { longNames: true }).flatMap((t, i, all) => {
+  const s = text.slice(t.start, t.end), before = all[i - 1]?.end === t.start ? text[t.start - 1] : "";
+  if ((t.kind === "number" && (before === "-" || before === ".")) || (s === "." && before === ".")) return ["touches", s];
   if (t.kind === "param" && s.length > 1 && s[0] === ":") return [":", exact ? s.slice(1) : s.slice(1).toLowerCase()];
   return [!exact && (t.kind === "keyword" || t.kind === "ident") ? s.toLowerCase() : s];
 });
@@ -57,6 +61,10 @@ describe("the layout", () => {
     ["select a from t where a=?and b=?;", "SELECT\n  a\nFROM\n  t\nWHERE\n  a = ?\n  AND b = ?;"],
     // A slice of a collection.
     ["select m['a'..'c'], s[1..3], m['a'..] from t;", "SELECT\n  m['a'..'c'],\n  s[1..3],\n  m['a'..]\nFROM\n  t;"],
+    ["select m['a'][1..3], f(x)[1..], m['a' .. 'c'] from t;", "SELECT\n  m['a'] [1..3],\n  f(x) [1..],\n  m['a' .. 'c']\nFROM\n  t;"],
+    // The server takes a minus that touches the digits into the number: `(int) - 5` is no value.
+    ["insert into t (a, b) values ((int)-5, -1h30m);", "INSERT INTO t (a, b)\nVALUES\n  ((int) -5, -1h30m);"],
+    ["select a from t where token(id)>(bigint)-5 and s contains -5 and m contains key -5;", "SELECT\n  a\nFROM\n  t\nWHERE\n  token(id) > (bigint) -5\n  AND s CONTAINS -5\n  AND m CONTAINS KEY -5;"],
     ["select a from t order by v ann of [0.1,0.2] limit 3;", "SELECT\n  a\nFROM\n  t\nORDER BY\n  v ANN OF [0.1, 0.2]\nLIMIT\n  3;"],
     ["describe orders;", "DESCRIBE orders;"],
     ["describe tables;", "DESCRIBE TABLES;"],
@@ -95,6 +103,7 @@ const HOSTILE = [
   "select * from t where a < 1 and b > 2 and list < 3 and map > 4", "select a from t where a in ('x') and (b,c) in ((1,2),(3,4)) and d contains key 'k' and e contains 1 and f like '%x%'",
   "begin batch insert into t (a) values (1) insert into t (a) values (2); ; -- one\n /* two */ -- three\n apply batch; begin counter batch update c set n+=1 where id=1;apply batch",
   "begin batch apply batch", "begin batch -- only a comment\n apply batch;", "begin batch; insert into t (a) values (1)", "apply batch", ";;; select 1 ;; -- x\n ;", "", "   \n\t", "-- only", "select", "from where and", "select * from t where a = ? and b = :b and c in ? and d in :ds",
+  "select s [1..3], m['a'] [1..3], f(x)[1..3], m ['a'..'c'], l[..3], l[1 .. 3], [1., 2.5, -3.] from t", "select (int)-5, (int) -5, (int) - 5, (bigint)-1h30m, -P1Y2M, 5-3, a -1, a- 1 from t where a>-5 and b=-5 and c in (-1,-2)",
   "select 1\r\nfrom t -- c\r\nwhere a = 'x\r\ny';\r\nselect 2", "USE \"Shop\"; use shop", "drop table if exists t; truncate t; describe tables; list roles", "select /* sql-formatter-disable */ a,b /* sql-formatter-enable */ from t",
   "select q, qq, f(a), ff(q), \"q\" from q where f = 'q' and qq = 1", "insert into t json '{\"a\": 1}' default unset", "insert into t json :j using ttl :t and timestamp :ts", "select ünï, \"日本\", '日本語', $$ß$$ from t", "select a from t where b = 'x' order by v ann of [0.1, -0.2] limit 5",
 ];
