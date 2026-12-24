@@ -130,6 +130,10 @@ interface LexRules {
    * with their partner), `:1` / `:"name"` binds, `#` inside names, and no fraction in `1..10` (a PL/SQL range).
    */
   oracle: boolean;
+  /** A uuid and a duration (`1h30m`, `P1Y2M`) are one constant each (CQL, cqlConstantEnd). */
+  cqlConstants?: true;
+  /** A quoted name runs over line ends to its closing quote. Only for cutting a finished script (LexOptions.longNames). */
+  longNames?: true;
 }
 
 const LEXING: Record<Dialect, LexRules> = pgFamily({
@@ -182,15 +186,22 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     tsql: false, ops: OPS_CQL, prefixes: "", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: "strings", at: null, colonParams: true, questionParams: true, hashComments: false,
     dashNeedsSpace: false, slashComments: true, nestedComments: false, hexLiterals: true, go: false, dollarStart: false, oracle: false,
+    cqlConstants: true,
   },
 });
 
 /** MySQL under the server's ANSI_QUOTES sql_mode: `"…"` is a name, as in the other dialects (SchemaSnapshot.nameRules). */
 const LEXING_MYSQL_ANSI: LexRules = { ...LEXING.mySql, doubleQuoteStrings: false };
+const LEXING_CQL_LONG_NAMES: LexRules = { ...LEXING.cql, longNames: true };
 
 /** Per-call lexer options: the server's name rules where they change the tokens (MySQL ANSI_QUOTES). */
 export interface LexOptions {
   ansiQuotes?: boolean;
+  /**
+   * CQL, tokenize only: a quoted name goes on over line ends, as the server reads it. Everywhere else one that is not
+   * closed ends with its line, so the name being typed does not swallow the statements below it.
+   */
+  longNames?: boolean;
 }
 
 /**
@@ -229,6 +240,81 @@ export function ansiQuotesNow(dialect: Dialect): boolean {
 }
 
 const rulesOf = (dialect: Dialect, ansi: boolean): LexRules => (ansi ? LEXING_MYSQL_ANSI : LEXING[dialect]);
+
+// ---- CQL constants: the sidecar's CqlTokenizer (UuidEnd, DurationEnd, IsoDurationEnd), rule for rule ----
+
+const isHexDigit = (c: number): boolean => isDigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+
+function digitsEnd(s: string, i: number): number {
+  while (i < s.length && isDigit(s.charCodeAt(i))) i++;
+  return i;
+}
+
+function uuidEnd(s: string, i: number): number {
+  if (i + 36 > s.length || !isHexDigit(s.charCodeAt(i))) return -1;
+  for (let k = 0; k < 36; k++) {
+    const c = s.charCodeAt(i + k);
+    if (k === 8 || k === 13 || k === 18 || k === 23 ? c !== 45 : !isHexDigit(c)) return -1;
+  }
+  return i + 36;
+}
+
+/** The end of a duration's unit (y mo w d h m s ms us µs ns, any case), or -1. */
+function unitEnd(s: string, i: number): number {
+  const next = (s[i + 1] ?? "").toLowerCase();
+  switch ((s[i] ?? "").toLowerCase()) {
+    case "m": return next === "o" || next === "s" ? i + 2 : i + 1;
+    case "y": case "w": case "d": case "h": case "s": return i + 1;
+    case "u": case "n": case "\u00b5": return next === "s" ? i + 2 : -1;
+    default: return -1;
+  }
+}
+
+/** Digits and one of `designators`, each at most once and in their order; -1 without any. */
+function isoParts(s: string, i: number, designators: string): number {
+  let end = -1;
+  for (const d of designators) {
+    const at = digitsEnd(s, i);
+    if (at === i || s[at] !== d) continue;
+    end = i = at + 1;
+  }
+  return end;
+}
+
+const ISO_DATED = "P0000-00-00T00:00:00";
+
+/** ISO 8601 from the `P`, capitals only: `P1Y2M10DT2H30M`, `PT1H`, `P1W`, `P0001-02-03T04:05:06`; -1 when it is none. */
+function isoDurationEnd(s: string, i: number): number {
+  let k = 0;
+  while (k < ISO_DATED.length && (ISO_DATED[k] === "0" ? isDigit(s.charCodeAt(i + k)) : s[i + k] === ISO_DATED[k])) k++;
+  if (k === ISO_DATED.length) return i + k;
+  i++;
+  const weeks = digitsEnd(s, i);
+  if (weeks > i && s[weeks] === "W") return weeks + 1;
+  const end = isoParts(s, i, "YMD");
+  const from = end < 0 ? i : end;
+  const time = s[from] === "T" ? isoParts(s, from + 1, "HMS") : -1;
+  return time > 0 ? time : end;
+}
+
+/** The end of the uuid or the duration that starts at `i`, or -1: `P1` is a name, `1` a number. */
+function cqlConstantEnd(s: string, i: number): number {
+  const c = s.charCodeAt(i);
+  if (c === 80) {
+    const iso = isoDurationEnd(s, i);
+    // P1Y2M is a duration, P1Yx a name: the longer reading wins.
+    return iso > 0 && !(iso < s.length && isIdentPart(s.charCodeAt(iso), false, false, false)) ? iso : -1;
+  }
+  if (!isHexDigit(c)) return -1;
+  const uuid = uuidEnd(s, i);
+  if (uuid > 0 || !isDigit(c)) return uuid;
+  let end = -1;
+  for (let at = i; ;) {
+    const unit = digitsEnd(s, at), after = unit === at ? -1 : unitEnd(s, unit);
+    if (after < 0) return end;
+    end = at = after;
+  }
+}
 
 interface SyncState {
   min: number;
@@ -357,7 +443,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
           closed = true;
           break;
         }
-        if (d === C_NL || d === C_CR) break; // unterminated: stop at end of line
+        if ((d === C_NL || d === C_CR) && !rules.longNames) break; // unterminated: stop at end of line
         pos++;
       }
       if (!closed) val += text.slice(segStart, pos);
@@ -448,8 +534,18 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
       code.push({ kind: "param", start, end: pos, upper: "", value: text.slice(start, pos) });
       continue;
     }
-    // :name parameters (not :: casts)
-    if (c === 58 && rules.colonParams && c1 !== 58 && isIdentStart(c1, false) && (start === 0 || text.charCodeAt(start - 1) !== 58)) {
+    // CQL: a uuid, a duration
+    if (rules.cqlConstants) {
+      const end = cqlConstantEnd(text, pos);
+      if (end > 0) {
+        code.push({ kind: "number", start, end, upper: "", value: text.slice(start, end) });
+        pos = end;
+        continue;
+      }
+    }
+    // :name parameters (not :: casts). In a CQL map the ':' may stand before a constant that starts with a letter instead.
+    if (c === 58 && rules.colonParams && c1 !== 58 && isIdentStart(c1, false) && (start === 0 || text.charCodeAt(start - 1) !== 58)
+      && !(rules.cqlConstants && cqlConstantEnd(text, pos + 1) > 0)) {
       pos += 2;
       while (pos < n && isIdentPart(text.charCodeAt(pos), false, rules.oracle, rules.dollar !== "strings")) pos++;
       code.push({ kind: "param", start, end: pos, upper: "", value: text.slice(start, pos) });
@@ -548,7 +644,7 @@ export function tokenize(text: string, dialect: Dialect, opts?: LexOptions): Tok
   const code: Token[] = [];
   const comments: Token[] = [];
   try {
-    lexFrom(text ?? "", 0, dialect, code, comments, undefined, rulesOf(dialect, ansiOf(dialect, opts)));
+    lexFrom(text ?? "", 0, dialect, code, comments, undefined, opts?.longNames && dialect === "cql" ? LEXING_CQL_LONG_NAMES : rulesOf(dialect, ansiOf(dialect, opts)));
   } catch {
     /* tolerant: return what we have */
   }

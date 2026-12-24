@@ -41,6 +41,22 @@ describe("lexer: CQL", () => {
     expect(kt("$$ it's -- $$ x", "cql")).toEqual(["string:$$ it's -- $$", "ident:x"]);
     expect(one('"My ""T"""', "cql")).toMatchObject({ kind: "qident", value: 'My "T"' });
   });
+  it("a uuid and a duration are one constant each; what only looks like one is not", () => {
+    for (const c of ["50e84000-e29b-41d4-a716-446655440000", "a50e8400-e29b-41d4-a716-446655440000", "A50E8400-E29B-41D4-A716-44665544000F", "1h", "1h30m", "2MO", "15us", "15\u00b5s", "3ns", "1y2mo3w4d", "P1Y2M10DT2H30M", "PT1H", "P1W", "P0001-02-03T04:05:06"])
+      expect(kt(c, "cql"), c).toEqual([`number:${c}`]);
+    expect(kt("P1", "cql")).toEqual(["ident:P1"]);
+    expect(kt("P1Yx", "cql")).toEqual(["ident:P1Yx"]);
+    expect(kt("PT", "cql")).toEqual(["ident:PT"]);
+    expect(kt("1e5", "cql")).toEqual(["number:1e5"]);
+    expect(kt("0x1d", "cql")).toEqual(["number:0x1d"]);
+    expect(kt("a50e8400-e29b-41d4-a716-44665544000", "cql").length).toBeGreaterThan(1); // one digit short
+    expect(kt("{'a':P1Y,'b':a50e8400-e29b-41d4-a716-446655440000,'c'::v}", "cql")).toEqual(["operator:{", "string:'a'", "operator::", "number:P1Y", "punct:,", "string:'b'", "operator::", "number:a50e8400-e29b-41d4-a716-446655440000", "punct:,", "string:'c'", "operator::", "operator::", "ident:v", "operator:}"]);
+    for (const d of DIALECT_LIST.filter((x) => x !== "cql")) expect(tokenize("1h30m", d).length, d).toBeGreaterThan(1);
+  });
+  it("a quoted name ends with its line, but for a reader that asks for the server's reading", () => {
+    expect(kt('"a\nb" c', "cql")).toHaveLength(3);
+    expect(tokenize('"a\nb" c', "cql", { longNames: true }).map((t) => t.kind)).toEqual(["qident", "ident"]);
+  });
 });
 
 describe("lexer: strings", () => {
@@ -232,7 +248,7 @@ describe("lexer: token stream cache", () => {
   // The re-lex restarts at the run of non-space characters holding an edit, not at its line (completion audit M16):
   // random edits on one long line and on GO lines, every dialect, must still give a fresh tokenization's tokens.
   it("incremental re-lex mid-line matches a fresh tokenization (random edits, every dialect)", () => {
-    const pieces = ["'", '"', "`", "[", "]", "--", "/*", "*/", "$$", "$1", ":x", "::", "q'[", "N'", "E'\\'", "#", " ", "\n", "GO", "\nGO\n", "GO 2", "x", "1.5", "-", "(", ")", ";", "@v", "\r\n"];
+    const pieces = ["'", '"', "`", "[", "]", "--", "/*", "*/", "$$", "$1", ":x", "::", "q'[", "N'", "E'\\'", "#", " ", "\n", "GO", "\nGO\n", "GO 2", "x", "1.5", "-", "(", ")", ";", "@v", "\r\n", "1h", "P1Y", "a50e8400-e29b-41d4-a716-446655440000"];
     let seed = 7;
     const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
     for (const d of ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle", "clickHouse", "cql"] as const) {
