@@ -138,7 +138,8 @@ public sealed class CassandraProvider : IDbProvider
     public void PrepareCommand(DbCommand command, ExecuteOptions options, int maxRows)
     {
         if (command is not CassandraCommand c) return;
-        var request = CqlRequest.Read(c.CommandText);
+        // An aggregate a user made is known from the last read of the catalog; no request is sent for it.
+        var request = CqlRequest.Read(c.CommandText, (keyspace, name) => _metadata.IsAggregate(c.Connection!, keyspace, name));
         c.MaxRows = maxRows;
         c.Writes = request.Writes;
         c.Batch = request.Batch;
