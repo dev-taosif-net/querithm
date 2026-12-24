@@ -4,8 +4,9 @@
 #   querithm      superuser: the integration tests' sign-in. The image's default superuser is dropped.
 #   querithm_ro   SELECT on the keyspaces querithm, querithm_bench and "QuerithmMixed", and on nothing else: not on
 #                 querithm_private, no EXECUTE on functions.
-# The seed has two parts, each loaded once per data volume and again when it is not complete (`due` below). The ready marker
-# is written last (compose.yml's health check).
+# The seed has three parts, each loaded once per data volume and again when it is not complete (`due` below): the 600 tables of
+# the benchmarks, in a start of their own (QUERITHM_SEEDING, see start.sh), then the objects and the 1,000,000 rows. The ready
+# marker is written last (compose.yml's health check), never in that first start.
 #
 # In the three-node cluster (QUERITHM_CLUSTER) there is no seed, only the roles. The first node makes them while it is alone and
 # then gives system_auth three replicas; the others copy them when they join, and just wait until the sign-in works.
@@ -65,8 +66,10 @@ if [ -n "${QUERITHM_CLUSTER:-}" ]; then
   say "ready"
   exit 0
 fi
-cql admin -f "$work/roles.cql"
-say "roles ready"
+if [ -z "${QUERITHM_SEEDING:-}" ]; then
+  cql admin -f "$work/roles.cql"
+  say "roles ready"
+fi
 
 # What a part left in the database, as text: the schema, and the rows or what tells of a change in them.
 schema() {
@@ -83,6 +86,11 @@ objects_state() {
     [[ $CASSANDRA_VERSION == 4.* ]] || echo "SELECT JSON * FROM querithm.vector_types;"
   } > "$work/objects_state.cql"
   cql admin -f "$work/objects_state.cql"
+}
+# 9,225 columns: cqlsh reads 100 rows at a time unless told otherwise.
+tables_state() {
+  { echo 'PAGING 5000;'; schema "'querithm_15', 'querithm_600'"; } > "$work/tables_state.cql"
+  cql admin -f "$work/tables_state.cql"
 }
 rows_state() {
   schema "'querithm_bench'" > "$work/rows_state.cql"
@@ -129,6 +137,18 @@ loaded() {
   mark "$1" > "$marks/$1.new"
   mv "$marks/$1.new" "$marks/$1"
 }
+
+if due tables "$seed/tables.sh"; then
+  if [ -n "${QUERITHM_SEEDING:-}" ]; then
+    bash "$work/tables/tables.sh" > "$work/tables.cql"
+    cql admin -f "$work/tables.cql"
+    nodetool flush
+    loaded tables
+    say "600 tables made"
+  fi
+  # Made here they would take 5 minutes: `due` has removed the mark, so the next start is the one that makes them.
+  exit 75
+fi
 
 objects=("$seed/objects.cql")
 [[ $CASSANDRA_VERSION == 4.* ]] || objects+=("$seed/objects-5.0.cql")
