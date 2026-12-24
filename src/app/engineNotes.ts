@@ -1,4 +1,4 @@
-// Sentences a shared dialog or button adds for one engine only, because they are true of no other.
+// Sentences a shared dialog or button adds for the engines named here.
 import type { Engine } from "../ipc/contract";
 
 /**

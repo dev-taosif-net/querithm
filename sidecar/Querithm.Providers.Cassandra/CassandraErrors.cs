@@ -38,8 +38,11 @@ internal sealed class CassandraSignInException(string message, Exception? inner 
 internal sealed class CassandraConnectionLostException(string message, bool mayHaveRun, Exception? inner = null) : CassandraException(message, inner)
 {
     public bool MayHaveRun { get; } = mayHaveRun;
-    /// <summary>It had gone before this request, which therefore never left: the one that lost it has said so.</summary>
-    public bool WasClosed { get; init; }
+    /// <summary>
+    /// The connection had gone before this request, which therefore never left, and no loss is left to tell: the user has read of it, or
+    /// Querithm closed the connection itself (a Cancel, a timeout, a reply it cannot read).
+    /// </summary>
+    public bool LossWasTold { get; init; }
 }
 
 /// <summary>
@@ -239,7 +242,7 @@ internal static class CassandraErrors
         var own = Find<CassandraException>(ex);
         if (own is CassandraServerException server) return [Translate(server)];
         // Last, after what the loss means for the rows or the batch; Core's line about an SSH tunnel follows it.
-        var more = own is CassandraConnectionLostException { WasClosed: false } ? " " + OnlyThisNode : "";
+        var more = own is CassandraConnectionLostException { LossWasTold: false } ? " " + OnlyThisNode : "";
         return [new(Severity.Error, (own ?? ex).Message + more)];
     }
 

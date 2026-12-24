@@ -41,6 +41,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     ConnectionState _state = ConnectionState.Closed;
     string _database = "";
     bool _disposed;
+    /// <summary>The connection broke in the check after a schema change, which only says that the check failed: the next request tells the loss.</summary>
+    bool _lossUntold;
 
     internal CassandraSettings Settings => settings;
 
@@ -318,7 +320,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
             if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             if (_state is not (ConnectionState.Open or ConnectionState.Connecting) || _stream == null)
-                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { WasClosed = true };
+                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
             _flight = flight;
@@ -482,6 +484,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         catch (Exception ex) when (ex is CassandraException or OperationCanceledException)
         {
             if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
+            _lossUntold = ex is CassandraConnectionLostException;
             Warn(CassandraErrors.AgreementUnknown);
         }
     }

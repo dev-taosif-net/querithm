@@ -421,7 +421,7 @@ public sealed class CassandraFailureTests
         [
             new CassandraStoppedException("Stopped.", true, new IOException("reset"), default), new CassandraTimeoutException(30, true, new IOException("reset")),
             .. new[] { 0x0000, 0x0100, 0x1000, 0x1001, 0x1003, 0x1100, 0x1200, 0x1300, 0x1500, 0x1700, 0x2000, 0x2100, 0x2200 }.Select(code => new CassandraServerException(code, "refused")),
-            new CassandraConnectionLostException("The connection to the server is closed.", false) { WasClosed = true },
+            new CassandraConnectionLostException("The connection to the server is closed.", false) { LossWasTold = true },
             new CassandraConnectException("It could not be reached.", new CassandraConnectionLostException(lost, false)), new CassandraSignInException("Sign-in failed."),
             new CassandraValueException("No value was given for :a."), new CassandraProtocolException("junk") { MayHaveRun = true, Batch = true },
         ];
@@ -936,5 +936,10 @@ public sealed class CassandraFailureTests
         Assert.Equal([CassandraErrors.AgreementUnknown], messages);
         Assert.Single(server.Statements);
         Assert.Equal(how == "error" ? ConnectionState.Open : ConnectionState.Closed, c.State);
+        if (how == "error") return;
+        // The next statement of the run: only a loss that the warning did not name is told here, with what to do.
+        var next = await Assert.ThrowsAsync<CassandraConnectionLostException>(() => Command(c, "INSERT INTO t (k) VALUES (1)").ExecuteReaderAsync());
+        Assert.False(next.MayHaveRun);
+        Assert.Equal("The connection to the server is closed." + (how == "drop" ? OneNode : ""), Text(next));
     }
 }
