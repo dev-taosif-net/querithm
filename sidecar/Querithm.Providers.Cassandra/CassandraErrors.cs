@@ -20,6 +20,9 @@ internal sealed class CassandraProtocolException(string detail, Exception? inner
     public byte? FirstByte { get; init; }
     /// <summary>It was the reply to a statement, so the server ran that statement.</summary>
     public bool MayHaveRun { get; set; }
+    /// <summary>It was the reply to a batch, of which a part may stand.</summary>
+    public bool Batch { get; set; }
+    public override string Message => Batch ? $"{base.Message} {CassandraErrors.PartOfBatch}" : base.Message;
 }
 
 /// <summary>A value that cannot be shown or sent as asked. The connection is fine.</summary>

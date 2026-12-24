@@ -34,10 +34,10 @@ public class CqlRequestTests
     public void It_writes_or_reads_or_nobody_knows(string cql, bool? writes) => Assert.Equal(writes, CqlRequest.Read(cql).Writes);
 
     /// <summary>The client and Core say what a cut statement may have done from one reading: they must never differ.</summary>
-    [Theory, MemberData(nameof(CqlClassifierTests.Splits), MemberType = typeof(CqlClassifierTests))]
-    public void It_is_the_guards_own_reading(string cql, string[] requests)
+    [Theory, MemberData(nameof(CqlClassifierTests.CaseNames), MemberType = typeof(CqlClassifierTests))]
+    public void It_is_the_guards_own_reading(string name)
     {
-        _ = requests;
+        var cql = CqlClassifierTests.Text(name);
         var effect = new BatchEffect(false);
         CqlClassifier.ReadEffect(cql, effect);
         var empty = CqlScript.Split(CqlTokenizer.Tokenize(cql)).Count == 0;

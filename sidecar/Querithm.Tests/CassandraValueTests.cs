@@ -175,6 +175,12 @@ public sealed class CassandraValueTests
         Assert.Equal("\"select\"", CassandraValues.Name("select"));
         Assert.Equal("\"true\"", CassandraValues.Name("true"));
         Assert.Equal("key", CassandraValues.Name("key"));
+        // The server's 59 reserved words, each quoted: a word missing in the list would go out bare. The webview's list is compared with it (cqlStatements.test.ts).
+        string[] reserved = [.. ("add allow alter and apply asc authorize batch begin by columnfamily create delete desc describe drop entries execute false from full grant if in index "
+            + "infinity insert into is keyspace limit materialized modify nan norecursive not null of on or order primary rename revoke schema select set table to token true truncate "
+            + "unlogged update use using view where with").Split(' ')];
+        Assert.Equal(59, reserved.Length);
+        Assert.All(reserved, w => Assert.Equal("\"" + w + "\"", CassandraValues.Name(w)));
     }
 
     [Theory]

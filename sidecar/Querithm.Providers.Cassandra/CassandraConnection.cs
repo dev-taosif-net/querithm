@@ -325,7 +325,12 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             {
                 var reply = await CqlFrameIO.ReadAsync(stream, _header, token).ConfigureAwait(false);
                 // An error may come on stream 0 instead of the request's, when the server could not read the request.
-                if (reply.Opcode == CqlOpcode.Error) using (reply) throw ErrorOf(reply);
+                if (reply.Opcode == CqlOpcode.Error)
+                    using (reply)
+                    {
+                        AnswerRead?.Invoke();
+                        throw ErrorOf(reply);
+                    }
                 if (reply.StreamId == id)
                 {
                     AnswerRead?.Invoke();

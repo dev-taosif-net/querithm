@@ -82,6 +82,8 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         {
             ex.MayWrite = !_started && command.Writes != false;
             ex.Aggregates = command.AggregatePage > 0;
+            // A Cancel at the same moment: the run then says "cancelled" and nothing of its error, so what the server said of the write is said here.
+            if (ex.MayWrite && ex.Code != CqlError.Unprepared && (command.StopRequested || ct.IsCancellationRequested)) connection.Warn(CassandraErrors.Translate(ex)[0].Message);
             throw;
         }
         catch (CassandraConnectionLostException ex) when (_started)
@@ -93,7 +95,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
             throw new CassandraConnectionLostException($"{ex.Message} {CassandraErrors.PartOfBatch}", true, ex);
         }
         // A reply came, so the statement ran, whatever the reply says. A later page belongs to a read.
-        catch (CassandraProtocolException ex) { ex.MayHaveRun = !_started; throw; }
+        catch (CassandraProtocolException ex) { (ex.MayHaveRun, ex.Batch) = (!_started, command.Batch && !_started); throw; }
     }
 }
 

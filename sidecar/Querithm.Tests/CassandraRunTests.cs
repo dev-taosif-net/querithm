@@ -169,6 +169,12 @@ public sealed class CassandraRunTests
         Assert.Equal(ExecState.Cancelled, ran.Done.State);
         Assert.Equal([told], ran.Warnings);
         Assert.Single(server.Requests, q => q.Text.StartsWith("INSERT", StringComparison.Ordinal));
+        // The tab's next run is on the same connection, which chose its keyspace once.
+        var connections = server.Connections;
+        h.Frames.OnFrame = null;
+        await h.OkAsync(sid, "SELECT release_version FROM system.local");
+        Assert.Equal(connections, server.Connections);
+        Assert.Single(server.Requests, q => q.Text.StartsWith("USE \"ks\"", StringComparison.Ordinal));
     }
 
     /// <summary>The window takes no more rows, so the cancelled run does not end and Core closes its connection: "applied" is still all that is said of the write.</summary>
@@ -301,7 +307,14 @@ public sealed class CassandraRunTests
         try
         {
             Type[] signature = [typeof(System.Data.Common.DbCommand), typeof(ExecuteOptions), typeof(int)];
-            Assert.Equal([Engine.Cassandra], EngineSetup.Providers(dir).Where(p => p.GetType().GetMethod(nameof(IDbProvider.PrepareCommand), signature) != null).Select(p => p.Engine));
+            var hook = typeof(IDbProvider).GetMethod(nameof(IDbProvider.PrepareCommand), signature)!;
+            // By the interface's map, which holds an explicit implementation too.
+            bool Overrides(IDbProvider p)
+            {
+                var map = p.GetType().GetInterfaceMap(typeof(IDbProvider));
+                return map.TargetMethods[Array.IndexOf(map.InterfaceMethods, hook)]?.DeclaringType is { IsInterface: false };
+            }
+            Assert.Equal([Engine.Cassandra], EngineSetup.Providers(dir).Where(Overrides).Select(p => p.Engine));
         }
         finally { Directory.Delete(dir, true); }
         var fake = new FakeDbProvider();

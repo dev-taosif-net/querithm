@@ -143,6 +143,7 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
             return AggregatePageOf(estimates);
         }
         catch (CassandraServerException ex) when (ex.Code != CqlError.Protocol) { return SmallestAggregatePage; } // no right to read it, or no such table
+        catch (CassandraProtocolException) { connection.Break(); throw; } // rows that make no sense: as after any other reply of that kind
     }
 
     /// <summary>The estimates come per token range; only a page of them is read, and a server's numbers are not trusted to be sizes.</summary>

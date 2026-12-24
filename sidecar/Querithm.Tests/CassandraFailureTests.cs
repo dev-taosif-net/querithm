@@ -474,6 +474,62 @@ public sealed class CassandraFailureTests
         Assert.Equal(told, messages);
     }
 
+    /// <summary>
+    /// The server's error and the Cancel at the same moment: the run says "cancelled" and drops the error, so what it says of the
+    /// write is told as a message. A read has nothing to tell.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task A_refusal_that_meets_a_cancel_still_says_what_may_stand(bool writes, bool token)
+    {
+        await using var server = Answering("X", (_, peer) => peer.ErrorAsync(CqlError.Overloaded, "Too many requests."));
+        var (c, messages) = await OpenAsync(server);
+        await using var _c = c;
+        using var cancel = new CancellationTokenSource();
+        var cmd = Command(c, "X");
+        cmd.Writes = writes;
+        c.AnswerRead = token ? cancel.Cancel : cmd.Cancel;
+        var ex = await Assert.ThrowsAsync<CassandraServerException>(() => cmd.ExecuteReaderAsync(cancel.Token));
+        Assert.Equal(writes ? ["Too many requests. " + CassandraErrors.PartlyWritten] : [], messages);
+        Assert.True(CassandraErrors.OutcomeKnown(ex));
+    }
+
+    /// <summary>The sizes for an aggregate's page end early: as after any other reply that makes no sense, the connection is dropped, and nothing of the user's was sent.</summary>
+    [Fact]
+    public async Task Estimates_that_end_early_drop_the_connection()
+    {
+        await using var server = Answering("SELECT mean_partition_size", (_, peer) =>
+            peer.SendAsync(Result, new Body().Int(2).Int(1).Int(2).String("system").String("size_estimates").String("mean_partition_size").Hex("0002").String("partitions_count").Hex("0002").Int(3)));
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "SELECT count(*) FROM ks.t");
+        cmd.AggregateOf = ("ks", "t");
+        var ex = await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(cmd));
+        Assert.False(ex.MayHaveRun);
+        Assert.Empty(server.Statements);
+        await Dropped(c);
+    }
+
+    /// <summary>§9: an answer that makes no sense says no more about a batch than none.</summary>
+    [Theory]
+    [InlineData(true, " Some of the batch may be applied.")]
+    [InlineData(false, "")]
+    public async Task An_unreadable_reply_to_a_batch_says_that_part_of_it_may_stand(bool batch, string more)
+    {
+        await using var server = Answering("BEGIN", (_, peer) => peer.SendAsync(Result, new Body().Int(99)));
+        var (c, _) = await OpenAsync(server);
+        await using var _c = c;
+        var cmd = Command(c, "BEGIN BATCH INSERT INTO t (k) VALUES (1) APPLY BATCH");
+        (cmd.Writes, cmd.Batch) = (true, batch);
+        var ex = await Assert.ThrowsAsync<CassandraProtocolException>(() => ReadAsync(cmd));
+        Assert.StartsWith("The server sent a reply Querithm cannot read (", Text(ex));
+        Assert.EndsWith(")." + more, Text(ex));
+        Assert.True(CassandraErrors.Unanswered(ex));
+        await Dropped(c);
+    }
+
     /// <summary>§9: part of a batch may stand when its answer never came.</summary>
     [Theory]
     [InlineData(true, "The connection to the server was lost before it answered. Some of the batch may be applied.")]
