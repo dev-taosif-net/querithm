@@ -57,8 +57,8 @@ function isAlpha(c: number): boolean { return (c >= 65 && c <= 90) || (c >= 97 &
 function isIdentStart(c: number, tsql: boolean, dollarStart = false): boolean {
   return isAlpha(c) || c === 95 || (tsql && c === 35) || (dollarStart && c === 36) || (c > 127 && !isSpace(c));
 }
-function isIdentPart(c: number, tsql: boolean, hash = false): boolean {
-  return isAlpha(c) || isDigit(c) || c === 95 || c === 36 || (tsql && (c === 64 || c === 35)) || (hash && c === 35) || (c > 127 && !isSpace(c));
+function isIdentPart(c: number, tsql: boolean, hash = false, dollar = true): boolean {
+  return isAlpha(c) || isDigit(c) || c === 95 || (dollar && c === 36) || (tsql && (c === 64 || c === 35)) || (hash && c === 35) || (c > 127 && !isSpace(c));
 }
 /** Whether a UTF-16 unit can be part of an unquoted name or variable in some dialect (`$ # @`, any letter or mark above 127). */
 export function isNameChar(c: number): boolean {
@@ -102,8 +102,11 @@ interface LexRules {
   /** [bracketed] and `backtick` names. */
   brackets: boolean;
   backticks: boolean;
-  /** `$n` parameters and `$tag$` bodies (PostgreSQL), `$name` parameters (SQLite), or all three (DuckDB). */
-  dollar: "numberedAndBodies" | "named" | "all" | null;
+  /**
+   * `$n` parameters and `$tag$` bodies (PostgreSQL), `$name` parameters (SQLite), all three (DuckDB), or only `$$ … $$` strings,
+   * with no `$` inside a name, so `AS$$` is AS and a string (CQL).
+   */
+  dollar: "numberedAndBodies" | "named" | "all" | "strings" | null;
   /** `@x` / `@@x`: a variable (T-SQL, MySQL) or a parameter (SQLite). */
   at: "variable" | "param" | null;
   /** `:name` parameters, and `?` / `?NNN` parameters. */
@@ -177,7 +180,7 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
   // the text around it says (cqlParams.ts). [ ] and { } are lists, sets and maps, never names.
   cql: {
     tsql: false, ops: OPS_CQL, prefixes: "", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false,
-    brackets: false, backticks: false, dollar: "numberedAndBodies", at: null, colonParams: true, questionParams: true, hashComments: false,
+    brackets: false, backticks: false, dollar: "strings", at: null, colonParams: true, questionParams: true, hashComments: false,
     dashNeedsSpace: false, slashComments: true, nestedComments: false, hexLiterals: true, go: false, dollarStart: false, oracle: false,
   },
 });
@@ -370,6 +373,15 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
       code.push({ kind: "param", start, end: pos, upper: "", value: text.slice(start, pos) });
       continue;
     }
+    // CQL: $$ … $$ strings
+    if (c === 36 && c1 === 36 && rules.dollar === "strings") {
+      const close = text.indexOf("$$", pos + 2);
+      const tok: Token = { kind: "string", start, end: close < 0 ? n : close + 2, upper: "", value: "", tag: 2 };
+      if (close < 0) tok.open = true;
+      code.push(tok);
+      pos = tok.end;
+      continue;
+    }
     // pg: $n params and $tag$ dollar-quoted strings
     if (c === 36 && (rules.dollar === "numberedAndBodies" || rules.dollar === "all")) {
       if (isDigit(c1)) {
@@ -439,7 +451,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
     // :name parameters (not :: casts)
     if (c === 58 && rules.colonParams && c1 !== 58 && isIdentStart(c1, false) && (start === 0 || text.charCodeAt(start - 1) !== 58)) {
       pos += 2;
-      while (pos < n && isIdentPart(text.charCodeAt(pos), false, rules.oracle)) pos++;
+      while (pos < n && isIdentPart(text.charCodeAt(pos), false, rules.oracle, rules.dollar !== "strings")) pos++;
       code.push({ kind: "param", start, end: pos, upper: "", value: text.slice(start, pos) });
       continue;
     }
@@ -475,7 +487,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
     // words
     if (isIdentStart(c, tsql, rules.dollarStart)) {
       pos++;
-      while (pos < n && isIdentPart(text.charCodeAt(pos), tsql, rules.oracle)) pos++;
+      while (pos < n && isIdentPart(text.charCodeAt(pos), tsql, rules.oracle, rules.dollar !== "strings")) pos++;
       const word = text.slice(start, pos);
       const upper = word.toUpperCase();
       if (rules.go && upper === "GO" && isGoLine(text, start, pos)) {

@@ -27,6 +27,10 @@ describe("CQL bind markers", () => {
     expect(markers("SELECT {street:x, city: :c} FROM t")).toEqual([":c"]);
   });
 
+  it("none in a function's body, also when it stands right after AS", () => {
+    expect(markers("CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS$$ return x > 0 ? 1 : 2; $$")).toEqual([]);
+  });
+
   it("a tuple whose first value is a uuid is a value, whatever character it starts with", () => {
     expect(markers("SELECT {(50e84000-e29b-41d4-a716-446655440000, 1): :v} FROM t")).toEqual([":v"]);
     expect(markers("SELECT {(a50e8400-e29b-41d4-a716-446655440000, 1): :v} FROM t")).toEqual([":v"]);

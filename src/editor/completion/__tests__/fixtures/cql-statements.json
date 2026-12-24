@@ -200,5 +200,30 @@
     "requests": [
       "SELECT 'a; b"
     ]
+  },
+  {
+    "name": "a function body right after AS",
+    "text": "CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS$$ int y = x; return y > 0 ? 1 : 2; $$; SELECT 1; SELECT 2",
+    "requests": [
+      "CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS$$ int y = x; return y > 0 ? 1 : 2; $$",
+      "SELECT 1",
+      "SELECT 2"
+    ]
+  },
+  {
+    "name": "a $ that opens no string",
+    "text": "SELECT $a$; SELECT $1; SELECT a$b",
+    "requests": [
+      "SELECT $a$",
+      "SELECT $1",
+      "SELECT a$b"
+    ]
+  },
+  {
+    "name": "an open $$ string",
+    "text": "SELECT $$ a; b",
+    "requests": [
+      "SELECT $$ a; b"
+    ]
   }
 ]

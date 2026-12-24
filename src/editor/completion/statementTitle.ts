@@ -79,7 +79,7 @@ const SKIP = new Set(["BEGIN", "SET", "USE", "DECLARE", "PRINT", "COMMIT", "ROLL
 const KINDS = new Set(["TABLE", "VIEW", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "INDEX", "SCHEMA", "SEQUENCE", "TYPE", "SYNONYM", "MATERIALIZED", "DATABASE"]);
 
 /** The object a statement acts on, from its verb's grammar; undefined when it names none (SELECT 1). */
-function target(ts: Token[], verb: string, src: string): string[] | undefined {
+function target(ts: Token[], verb: string, src: string, dialect: Dialect): string[] | undefined {
   let i = 1;
   const skipWords = (...ws: string[]) => {
     while (ws.includes(word(ts[i]))) i++;
@@ -99,6 +99,8 @@ function target(ts: Token[], verb: string, src: string): string[] | undefined {
       skipWords("INTO");
       return nameAt(ts, i, src)?.parts;
     case "DELETE":
+      // CQL: DELETE a, m['k'] FROM t deletes those cells.
+      if (norm(dialect) === "cql") i = Math.max(1, ts.findIndex((t) => word(t) === "FROM"));
       skipWords("FROM");
       return nameAt(ts, i, src)?.parts;
     case "UPDATE":
@@ -132,8 +134,14 @@ export function statementTitle(text: string, dialect: Dialect): string | undefin
   const src = text.slice(0, STATEMENT_SCAN_CHARS);
   for (const ts of statements(codeTokens(text, dialect))) {
     let verb = word(ts[0]);
-    if (SKIP.has(verb)) continue;
     let body = ts;
+    if (verb === "BEGIN" && norm(dialect) === "cql") {
+      // BEGIN BATCH: the batch's first write stands before the first ";".
+      const k = ts.findIndex((t) => ["INSERT", "UPDATE", "DELETE"].includes(word(t)));
+      if (k > 0) body = ts.slice(k);
+      verb = word(body[0]);
+    }
+    if (SKIP.has(verb)) continue;
     if (verb === "WITH") {
       // The main statement follows the CTE definitions: the first top-level DML word.
       let depth = 0;
@@ -146,7 +154,7 @@ export function statementTitle(text: string, dialect: Dialect): string | undefin
       body = ts.slice(k);
       verb = word(body[0]);
     }
-    const parts = target(body, verb, src);
+    const parts = target(body, verb, src, dialect);
     if (!parts) return undefined;
     return `${verb === "EXECUTE" ? "EXEC" : verb} ${label(parts, dialect)}`;
   }

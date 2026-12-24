@@ -41,3 +41,22 @@ export function cqlStatements(text: string): { start: number; end: number }[] {
 
 /** The request Execute current statement sends for the cursor at `offset`; null without any. */
 export const cqlStatementAt = (text: string, offset: number) => statementHolding(cqlStatements(text), text, offset);
+
+const WRITES = new Set(["INSERT", "UPDATE", "DELETE"]);
+
+/**
+ * Where the statement at `offset` starts, for what reads one statement and not a request (its tables): inside a batch the
+ * write there, or the first one when the cursor stands before it. INSERT, UPDATE and DELETE are reserved, so none is a name.
+ */
+export function cqlStatementStart(text: string, offset: number): number {
+  const at = cqlStatementAt(text, offset);
+  if (!at) return offset;
+  let found = -1;
+  for (const t of getStream(text, "cql").code) {
+    if (t.start < at.start) continue;
+    if (t.start >= at.end || (t.start > offset && found >= 0)) break;
+    if (found < 0 && t.start === at.start && !isWord(t, "BEGIN")) return at.start;
+    if (t.kind === "keyword" && WRITES.has(t.upper)) found = t.start;
+  }
+  return found < 0 ? at.start : found;
+}

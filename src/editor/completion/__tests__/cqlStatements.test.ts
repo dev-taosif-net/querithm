@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
-import { cqlStatements } from "../cqlStatements";
+import { cqlStatements, cqlStatementStart } from "../cqlStatements";
 import { reservedWords } from "../keywords";
 import { clearTokenCache } from "../lexer";
 import { statementBoundsAt } from "../sqlText";
@@ -50,6 +50,17 @@ describe("CQL: Execute current statement", () => {
     expect(sent("SELECT 1;\n|\nSELECT 2")).toBe("SELECT 1");
     expect(sent("|\nSELECT 1")).toBe("");
     expect(sent("-- a|")).toBe("");
+  });
+});
+
+describe("CQL: the statement a reader of tables starts from", () => {
+  it("is the write at the cursor inside a batch, the first one before it, and the statement itself elsewhere", () => {
+    const text = "SELECT 1; BEGIN BATCH INSERT INTO a (id) VALUES (1); UPDATE b SET v = 1 WHERE id = 1; APPLY BATCH; SELECT 2";
+    const start = (word: string) => text.slice(cqlStatementStart(text, text.indexOf(word) + 1)).split(" ")[0];
+    expect(["SELECT 1", "BEGIN", "INTO a", "b SET", "APPLY"].map(start)).toEqual(["SELECT", "INSERT", "INSERT", "UPDATE", "UPDATE"]);
+    expect(cqlStatementStart(text, text.length)).toBe(text.indexOf("SELECT 2"));
+    expect(cqlStatementStart("BEGIN BATCH APPLY BATCH", 3)).toBe(0);
+    expect(cqlStatementStart("", 0)).toBe(0);
   });
 });
 
