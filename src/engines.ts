@@ -341,9 +341,9 @@ export interface EngineTraits {
   serverOutput: boolean;
   /** What the thing a connection picks to work in is called: a database, or Cassandra's keyspace. */
   databaseNoun: "database" | "keyspace";
-  /** Each statement goes with a consistency level (Cassandra): the connection dialog offers one for the profile. */
+  /** Each statement goes with a consistency level (Cassandra): the connection dialog offers one for the profile, the toolbar one per tab. */
   consistency: boolean;
-  /** The server traces a single statement when asked (Cassandra's query tracing; its switch comes with Phase D8 S7). */
+  /** The server traces a single statement when asked (Cassandra's query tracing): Messages has a switch per tab. */
   queryTracing: boolean;
   /** How many rows the sidecar's "Select top" statement asks for (IObjectScripter): the menu names the same number. */
   selectTopRows: number;
