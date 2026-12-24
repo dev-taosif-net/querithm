@@ -116,12 +116,18 @@ public sealed class CassandraTunnelTests
         Assert.True((await TestAsync(h, p with { Host = "querithm-fixture-cassandra50-1", TlsMode = TlsMode.VerifyCa })).Ok);
         // Without the CA file nothing vouches for the node.
         Assert.Equal(TlsCertReason.UntrustedRoot, (await TestAsync(h, p with { CaPath = null })).UntrustedCertificate?.Reason);
+        // Nobody listens there: SSH accepts the connection all the same, and the text must not send the user to the encryption settings.
+        foreach (var mode in new[] { TlsMode.VerifyFull, TlsMode.Disable })
+        {
+            var nobody = await Outcome(p with { Port = 9999, TlsMode = mode });
+            Assert.Equal((false, CassandraSshTests.NoAnswer("cassandra50:9999")), nobody);
+        }
         // 4.1 has no TLS here: refused before a user name or a password leaves.
         Assert.Equal((false, CassandraErrors.NoTls), await Outcome((await ViaSshAsync("4.1")) with { TlsMode = TlsMode.VerifyFull }));
-        // And 5.0 takes nothing else.
+        // And 5.0 takes nothing else. A server that hangs up without a word cannot be told from an address SSH does not reach.
         var plain = await Outcome(p with { TlsMode = TlsMode.Disable });
         Assert.False(plain.Ok);
-        Assert.Contains(plain.Error, new[] { CassandraErrors.NeedsTls, CassandraErrors.MayNeedTls });
+        Assert.Contains(plain.Error, new[] { CassandraErrors.NeedsTls, CassandraSshTests.NoAnswer("cassandra50:9042") });
 
         async Task<(bool Ok, string? Error)> Outcome(Profile q) { var r = await TestAsync(h, q); return (r.Ok, r.Error); }
     }

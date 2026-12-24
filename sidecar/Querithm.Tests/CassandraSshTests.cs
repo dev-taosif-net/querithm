@@ -135,8 +135,46 @@ public sealed class CassandraSshTests : IDisposable
         await using var _ = h;
         using var __ = forwards;
         var refused = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind() with { Id = "p", TlsMode = TlsMode.VerifyFull }, Secret = "right" });
-        Assert.Equal((false, CassandraErrors.NoTls), (refused.Ok, refused.Error));
+        // The fake hangs up on a TLS greeting. A real node answers it, and the text is then NoTls (CassandraTunnelTests, 4.1).
+        Assert.Equal((false, NoAnswer("db.internal:9142")), (refused.Ok, refused.Error));
         Assert.Equal((1, 0), (server.Connections, server.Requests.Count)); // one attempt, and none in plain text after it
+    }
+
+    /// <summary>What an address that the SSH server cannot reach is told as, whatever the encryption mode.</summary>
+    public static string NoAnswer(string address) =>
+        $"The connection closed before {address} answered. The SSH server may not reach that address: check the host and the port as the SSH server knows them, and that the server is running.";
+
+    /// <summary>
+    /// A forward accepts and hangs up when the bastion cannot reach the node. Before, that read as a server without TLS, and the
+    /// advice was Disable, which sends the password unencrypted, because of an outage. Without a tunnel the old texts stay.
+    /// </summary>
+    [Theory]
+    [InlineData(TlsMode.VerifyFull, CassandraErrors.NoTls)]
+    [InlineData(TlsMode.Require, CassandraErrors.NoTls)]
+    [InlineData(TlsMode.Disable, CassandraErrors.MayNeedTls)]
+    public async Task An_address_the_SSH_server_cannot_reach_is_named_and_no_encryption_mode_is_advised(TlsMode mode, string direct)
+    {
+        using var hangsUp = new TcpListener(IPAddress.Loopback, 0);
+        hangsUp.Start();
+        _ = Task.Run(async () =>
+        {
+            try { while (true) (await hangsUp.AcceptSocketAsync()).Dispose(); }
+            catch { /* stopped */ }
+        });
+        var free = new TcpListener(IPAddress.Loopback, 0);
+        free.Start();
+        var nobody = ((IPEndPoint)free.LocalEndpoint).Port;
+        free.Stop();
+
+        await using var h = new TestCassandra.Host();
+        using var forwards = new FakeForwards(h.Services.Sessions.Tunnels!, nobody);
+        async Task<(bool, string?)> Test(Profile p)
+        {
+            var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = p with { Id = "p", TlsMode = mode }, Secret = "right" });
+            return (r.Ok, r.Error);
+        }
+        Assert.Equal((false, NoAnswer("db.internal:9142")), await Test(Behind()));
+        Assert.Equal((false, direct), await Test(Behind("127.0.0.1") with { Port = ((IPEndPoint)hangsUp.LocalEndpoint).Port, Ssh = null }));
     }
 
     // ---------------------------------------------------------------- a lost tunnel
