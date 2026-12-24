@@ -141,6 +141,37 @@ public sealed class CassandraSshTests : IDisposable
 
     // ---------------------------------------------------------------- a lost tunnel
 
+    /// <summary>
+    /// An edit of the connection closes its tunnels, also under a running statement, and the tab's next run is refused: so that
+    /// run is not promised. After a new password the next run does open the tunnel again. A profile with a running statement
+    /// cannot be deleted at all.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_tunnel_that_Querithm_closed_itself_promises_only_what_the_next_run_does(bool edited)
+    {
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new FakeCassandraServer { Respond = When("SELECT k", async peer => { asked.TrySetResult(); await peer.StallAsync(); }) };
+        var (h, forwards) = Through(server);
+        await using var _ = h;
+        using var __ = forwards;
+        var profile = await h.Rpc.ProfileSave(Behind());
+        var sid = await h.OpenAsync(profile, "right");
+        var id = await h.StartAsync(sid, "SELECT k FROM t");
+        await asked.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
+        Assert.Equal("profileBusy", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => h.Rpc.ProfileDelete(new ProfileRef { ProfileId = profile.Id }))).Code);
+        Assert.True(forwards.Last.Tunnel.Alive);
+
+        if (edited) await h.Rpc.ProfileSave(profile with { Host = "db.other" });
+        else await h.OpenAsync(profile, "another");
+        var ran = await h.WaitAsync(id);
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered."), (ran.Done.State, ran.Done.Error?.Message));
+        Assert.Equal([edited ? "The SSH tunnel closed. Reconnect the tab to open it again." : ExecutionService.TunnelClosed], ran.Warnings);
+        var next = await h.RunAsync(sid, Alive);
+        Assert.Equal(edited ? (ExecState.Failed, Querithm.Core.Sessions.SessionManager.ProfileChangedMessage) : (ExecState.Done, null), (next.Done.State, next.Done.Error?.Message));
+    }
+
     [Theory]
     [InlineData(Insert, new[] { ExecutionService.TunnelClosed, ExecutionService.WriteOutcomeUnknown })]
     [InlineData("SELECT k FROM t", new[] { ExecutionService.TunnelClosed })]

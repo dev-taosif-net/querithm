@@ -600,6 +600,13 @@ public sealed class SessionManager : IAsyncDisposable
     static QuerithmException ProfileChanged() => new("profileChanged", ProfileChangedMessage);
 
     /// <summary>
+    /// Whether the tab's next run may open a connection (<see cref="AcquireAsync"/>): not once its profile was edited or deleted,
+    /// nor without its credentials. An edit drops those first, then closes the tunnels, and is stored last.
+    /// </summary>
+    internal bool MayReconnect(Session s) =>
+        HasCredentials(s.Profile.Id) && Stored(s.Profile.Id) is { } stored && SameConnectionSettings(s.Profile, stored);
+
+    /// <summary>
     /// The settings a connection is built from — where it goes, as whom and how (engine, location, file, host, port, sign-in,
     /// user, TLS, SSH, options). Not the name, colour, environment, retention, timeouts or default database: those never send
     /// a connection somewhere else.

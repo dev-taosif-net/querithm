@@ -593,6 +593,8 @@ public sealed class ExecutionService : IAsyncDisposable
 
     /// <summary>§7: the connection went because its SSH tunnel did. Exact text (tests, docs).</summary>
     public const string TunnelClosed = "The SSH tunnel closed. The next run opens it again.";
+    /// <summary>The same where the next run is refused: the profile was edited (which closes its tunnels) or its credentials are gone.</summary>
+    public const string TunnelClosedReconnect = "The SSH tunnel closed. Reconnect the tab to open it again.";
 
     /// <summary>Added when the statement would also have committed the transaction that was open (DDL on MySQL and Oracle).</summary>
     public const string AlsoCommitsOutcomeUnknown =
@@ -643,7 +645,7 @@ public sealed class ExecutionService : IAsyncDisposable
             if (!tunnelTold && !_sessions.TransportAlive(conn.Db))
             {
                 tunnelTold = true;
-                Tell(TunnelClosed);
+                Tell(_sessions.MayReconnect(session) ? TunnelClosed : TunnelClosedReconnect);
             }
             // The rows a write returned could not be sent to the window: that says nothing about the write (and its error
             // asks for the query to be run again).
