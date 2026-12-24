@@ -96,8 +96,17 @@ public sealed class CqlProbesIntegrationTests
         foreach (var part in parts) Assert.Equal((true, "rows=0, columns v"), await AskAsync(c, two.Text.Substring(part.StartOffset, part.Length) + "\n", false));
 
         // A line comment at the very end is refused as it stands and taken with the line end every request gets.
-        foreach (var p in live.Where(p => !p.Accepted && p.Text.StartsWith("SELECT v FROM t --", StringComparison.Ordinal)))
-            Assert.Equal((true, "rows=0, columns v"), await AskAsync(c, p.Text + "\n", false));
+        foreach (var text in (string[])["SELECT v FROM t -- x", "SELECT v FROM t // x", "SELECT v FROM t --", "SELECT v FROM t; -- x"])
+        {
+            Assert.False(Assert.Single(live, p => p.Text == text).Accepted);
+            Assert.Equal((text, true, "rows=0, columns v"), await Taken(text + "\n"));
+        }
+
+        async Task<(string, bool, string)> Taken(string text)
+        {
+            var (accepted, answer) = await AskAsync(c, text, false);
+            return (text[..^1], accepted, answer);
+        }
     });
 
     /// <summary>What a probe may have made: rows with these two keys, and one function (made again as it stands, the server answers that nothing changed).</summary>
