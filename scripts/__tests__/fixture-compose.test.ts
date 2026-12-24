@@ -48,4 +48,22 @@ describe("Docker fixture compose file", () => {
       expect(lines, name).toContain("mem_limit: 2g");
     }
   });
+
+  // The cluster needs up to 4.5 GB, so it has a profile of its own: `--profile cassandra` must never start it. It keeps no data:
+  // a named volume would outlive it.
+  it("runs the three-node Cassandra cluster only when asked for by its own name, with small nodes and nothing kept", () => {
+    const value = (name: string, key: string) => service(name).find((l) => l.startsWith(`${key}:`));
+    for (const [name, port] of [["cassandra-n1", 19044], ["cassandra-n2", 19045], ["cassandra-n3", 19046]] as const) {
+      const lines = service(name);
+      expect(value(name, "image"), name).toBe(value("cassandra50", "image"));
+      expect(lines, name).toContain('profiles: ["cassandra-cluster"]');
+      expect(lines, name).toContain(`ports: ["127.0.0.1:${port}:9042"]`);
+      expect(lines, name).toContain('CASSANDRA_SEEDS: "cassandra-n1"');
+      expect(lines, name).toContain("mem_limit: 1536m");
+      expect(lines, name).toContain('volumes: ["./cassandra:/opt/querithm:ro"]');
+      // The tests read the password of the single nodes for all of them.
+      for (const key of ["CASSANDRA_PASSWORD", "QUERITHM_RO_PASSWORD"]) expect(value(name, key), name).toBe(value("cassandra50", key));
+    }
+    expect(["cassandra-n1", "cassandra-n2", "cassandra-n3"].map((n) => value(n, "QUERITHM_CLUSTER"))).toEqual(['QUERITHM_CLUSTER: "first"', 'QUERITHM_CLUSTER: "next"', 'QUERITHM_CLUSTER: "next"']);
+  });
 });

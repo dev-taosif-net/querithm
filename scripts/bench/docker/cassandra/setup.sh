@@ -6,6 +6,9 @@
 #                 querithm_private, no EXECUTE on functions.
 # The seed has two parts, each loaded once per data volume and again when it is not complete (`due` below). The ready marker
 # is written last (compose.yml's health check).
+#
+# In the three-node cluster (QUERITHM_CLUSTER) there is no seed, only the roles. The first node makes them while it is alone and
+# then gives system_auth three replicas; the others copy them when they join, and just wait until the sign-in works.
 set -euo pipefail
 umask 077
 seed=/opt/querithm/seed
@@ -42,13 +45,23 @@ until signs_in admin; do
     cat "$work/admin.error" >&2
     fail "no sign-in works. If the password in compose.yml changed, remove this service's data volume"
   fi
-  { signs_in default && cql default -f "$work/admin.cql"; } || sleep 1
+  { [ "${QUERITHM_CLUSTER:-first}" = first ] && signs_in default && cql default -f "$work/admin.cql"; } || sleep 1
 done
 cat > "$work/roles.cql" <<CQL
 DROP ROLE IF EXISTS cassandra;
 DROP ROLE IF EXISTS querithm_ro; -- made again, so a right that a test gave it and left behind is gone
 CREATE ROLE querithm_ro WITH PASSWORD = '$(quoted "$QUERITHM_RO_PASSWORD")' AND LOGIN = true;
 CQL
+if [ -n "${QUERITHM_CLUSTER:-}" ]; then
+  # Once: a node that starts again may be the only one up, and a role is written only when two replicas of three take it.
+  if [ "$QUERITHM_CLUSTER" = first ] && ! cql admin -e "DESCRIBE KEYSPACE system_auth" | grep "^CREATE KEYSPACE" | grep -q NetworkTopologyStrategy; then
+    cql admin -f "$work/roles.cql"
+    cql admin -e "ALTER KEYSPACE system_auth WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 3}"
+  fi
+  touch /tmp/querithm-ready
+  say "ready"
+  exit 0
+fi
 cql admin -f "$work/roles.cql"
 say "roles ready"
 
