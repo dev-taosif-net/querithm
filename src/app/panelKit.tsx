@@ -2,6 +2,7 @@
 // row at narrow widths, segmented controls, menu buttons and the statement chips. Sizes come from here only, so the
 // views cannot drift apart again (28/30/32 px rows before the redesign).
 import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { flushSync } from "react-dom";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { Icon, type IconName } from "./icons";
 import { useLedgerStrip } from "./ledgerStrip";
@@ -303,14 +304,35 @@ export interface ChipModel {
 /**
  * The list of every chip, as the "≡ N" button and the narrow fold open it: `n · text`, the chip's detail, "Error" on an
  * error chip whose text does not say so and "compared" on the compared one, a check on the selected one. A pick only
- * selects (a menu pick has no Ctrl state: Compare stays on the chip, its menu and the palette).
+ * selects (a menu pick has no Ctrl state: Compare stays on the chip, its menu and the palette). A ledger that draws only
+ * a part of its chips (`drawn`) lists that part, and the others as groups; a pick on a group goes to its first chip.
  */
-export function ledgerListItems(chips: readonly ChipModel[], selected: string | undefined, compared: string | undefined, pick: (key: string, index: number) => void): MenuEntry[] {
-  return chips.map((c, i) => {
-    const detail = [c.meta, c.error && !/^error\b/i.test(c.text) ? "Error" : undefined, c.key === compared ? "compared" : undefined].filter(Boolean).join(" · ");
-    return { label: `${c.n} · ${c.text}`, detail: detail || undefined, title: c.title, checked: c.key === selected, run: () => pick(c.key, i) };
-  });
+export function ledgerListItems(chips: readonly ChipModel[], selected: string | undefined, compared: string | undefined, pick: (key: string, index: number) => void, drawn = { from: 0, to: chips.length }): MenuEntry[] {
+  const groups = (from: number, to: number): MenuEntry[] => {
+    const out: MenuEntry[] = [];
+    for (let i = from; i < to; i += CHIPS_DRAWN) {
+      const last = Math.min(to, i + CHIPS_DRAWN);
+      out.push({ label: `${(i + 1).toLocaleString()} to ${last.toLocaleString()} of ${chips.length.toLocaleString()}`, detail: "go to the first of them", run: () => pick(chips[i].key, i) });
+    }
+    return out;
+  };
+  return [
+    ...groups(0, drawn.from),
+    ...chips.slice(drawn.from, drawn.to).map((c, n): MenuEntry => {
+      const detail = [c.meta, c.error && !/^error\b/i.test(c.text) ? "Error" : undefined, c.key === compared ? "compared" : undefined].filter(Boolean).join(" · ");
+      return { label: `${c.n} · ${c.text}`, detail: detail || undefined, title: c.title, checked: c.key === selected, run: () => pick(c.key, drawn.from + n) };
+    }),
+    ...groups(drawn.to, chips.length),
+  ];
 }
+
+/**
+ * A ledger of more chips than CHIPS_ALL draws CHIPS_DRAWN of them, the ones around the view, and moves on as the strip
+ * scrolls or another chip is selected. 20,000 result sets were 200,000 elements, drawn again with every change
+ * (performance stress 2026-12-25); up to CHIPS_ALL every chip is drawn (§14 #37ledger measures 500).
+ */
+export const CHIPS_ALL = 500;
+export const CHIPS_DRAWN = 200;
 
 /**
  * The statement ledger (§12 bottom panel): a tablist of chips, one Tab stop, ←/→/Home/End move and select. Ctrl+click
@@ -320,7 +342,7 @@ export function ledgerListItems(chips: readonly ChipModel[], selected: string | 
  * tablist: "≡ N", which counts the chips out of view and lists every chip (then `listFooter`), and, while error chips
  * are out of view, a red pin that shows the first of them, so an error never leaves the screen. Below 760 px it folds
  * into one chip that opens the same list, with the first error chip pinned beside it. While `locked` (staged edits) the
- * chips say why and do nothing. Callers key it by run (`key={executionId}`): a new run gets a new strip, at its start.
+ * chips say why and do nothing. A ledger of more than CHIPS_ALL chips draws only a part. Callers key it by run (`key={executionId}`): a new run gets a new strip, at its start.
  */
 export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked, listFooter }: {
   label: string;
@@ -350,6 +372,26 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     if (c.error) errors.push(i);
     if (c.key === compared) comparedIndex = i;
   });
+  const many = chips.length > CHIPS_ALL;
+  const drawFrom = (at: number) => Math.max(0, Math.min(chips.length - CHIPS_DRAWN, at - CHIPS_DRAWN / 2));
+  // The first chip drawn, and the selection it was chosen for.
+  const [part, setPart] = useState<{ from: number; sel?: string }>({ from: 0 });
+  const inView = useRef<number | undefined>(undefined);
+  let from = many ? Math.min(part.from, chips.length - CHIPS_DRAWN) : 0;
+  const selKey = chips[curIndex]?.key;
+  if (many && part.sel !== selKey) {
+    // Selected elsewhere (Alt+PageDown, F4, the palette), or the first draw as a part: the chips around the selected one,
+    // or, when only the number of chips grew, around what the strip shows.
+    if (part.sel !== undefined || inView.current === undefined) {
+      if (curIndex < from || curIndex >= from + CHIPS_DRAWN) from = drawFrom(curIndex);
+    } else from = drawFrom(inView.current);
+    setPart({ from, sel: selKey });
+  }
+  const to = many ? from + CHIPS_DRAWN : chips.length;
+  /** Draws the chips around chip `i` unless it is drawn, at once: the caller focuses or reveals it next. */
+  const bring = (i: number) => {
+    if (many && (i < from || i >= to)) flushSync(() => setPart({ from: drawFrom(i), sel: selKey }));
+  };
   const { fit, reveal } = useLedgerStrip({
     on: !!chips.length && !locked && width !== "narrow",
     scroller, frame, tablist,
@@ -358,19 +400,35 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     selectedIndex: curIndex,
     errors,
     compared: comparedIndex,
+    from,
+    inView,
+    onEdge: (i) => {
+      const next = drawFrom(i);
+      if (many && next !== from) setPart({ from: next, sel: selKey });
+    },
   });
   // A list left open while it cannot be drawn (a new run empties the ledger, edits lock it) must not pop up again later.
   if (listOpen && (locked || chips.length < (width === "narrow" ? 1 : 2))) setListOpen(false);
+  // The Tab stop: the selected chip, or, scrolled so far away that it is not drawn, one in the middle of the drawn ones.
+  const stop = curIndex >= from && curIndex < to ? curIndex : from + CHIPS_DRAWN / 2;
+  // A chip with the focus that is drawn no more hands it to the Tab stop: the keyboard stays in the ledger.
+  const focused = useRef(false);
+  const stopKey = chips[stop]?.key;
+  useLayoutEffect(() => {
+    if (focused.current && document.activeElement === document.body) refs.current[stopKey]?.focus({ preventScroll: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [from]);
   if (!chips.length) return null;
   const cur = chips[curIndex];
   /** Select and reveal from the list or the pin; focus goes to the chip (the menu item or the pin is about to go). */
   const pick = (key: string, i: number) => {
+    bring(i);
     reveal(i);
     refs.current[key]?.focus({ preventScroll: true });
     onSelect(key, { ctrl: false });
   };
   const list = () => {
-    const items = ledgerListItems(chips, cur.key, compared, pick);
+    const items = ledgerListItems(chips, cur.key, compared, pick, { from, to });
     return listFooter?.length ? [...items, "sep" as const, ...listFooter] : items;
   };
 
@@ -429,6 +487,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     e.preventDefault();
     const at = Math.max(0, Math.min(chips.length - 1, to));
     const c = chips[at];
+    bring(at);
     // Without preventScroll the browser would scroll the panel row too (it clips) and push the tools off.
     refs.current[c.key]?.focus({ preventScroll: true });
     reveal(at);
@@ -449,18 +508,21 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     <div className="flex items-center gap-1 min-w-0" data-q-ledger>
       <div ref={frame} className="q-ledger-frame">
         <div ref={scroller} className="q-ledger-scroller">
-          <div ref={tablist} role="tablist" aria-label={label} className="flex items-center gap-1 w-max">
-            {chips.map((c, i) => {
+          <div ref={tablist} role="tablist" aria-label={label} className="flex items-center gap-1 w-max" onFocus={() => void (focused.current = true)} onBlur={() => void (focused.current = false)}>
+            {(many ? chips.slice(from, to) : chips).map((c, n) => {
+              const i = from + n;
               const on = c.key === cur.key;
               const cmp = c.key === compared;
               return (
                 <button
                   key={c.key}
-                  ref={(el) => void (refs.current[c.key] = el)}
+                  ref={(el) => { if (el) refs.current[c.key] = el; else delete refs.current[c.key]; }}
                   type="button"
                   role="tab"
                   aria-selected={on}
-                  tabIndex={on ? 0 : -1}
+                  tabIndex={i === stop ? 0 : -1}
+                  aria-setsize={many ? chips.length : undefined}
+                  aria-posinset={many ? i + 1 : undefined}
                   aria-label={c.aria + (cmp ? ", compared" : "")}
                   title={c.title}
                   data-q-chip={c.key}

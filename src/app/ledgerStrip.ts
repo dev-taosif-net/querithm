@@ -108,7 +108,16 @@ export interface LedgerStripInput {
   errors: readonly number[];
   /** Index of the compared chip, -1 if none. */
   compared: number;
+  /** The first chip drawn: 0 unless the ledger draws only a part of its chips (`panelKit.tsx` CHIPS_ALL). */
+  from?: number;
+  /** Takes the index of the first chip in view after each measure. */
+  inView?: { current: number | undefined };
+  /** The strip shows chips near an end of the drawn part, and there are more that way; the chip in the middle of the view. */
+  onEdge?: (index: number) => void;
 }
+
+/** How near to the end of the drawn part the view may come before the part moves on. */
+const EDGE = 40;
 
 /**
  * Lays out one ledger strip and returns what is out of view, plus `reveal(i)`, which scrolls chip i entirely into view
@@ -134,7 +143,9 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
   const keep = useRef(true);
   // Schedules a measure without a reveal, while the strip is set up.
   const remeasure = useRef<(() => void) | null>(null);
-  const chipAt = (i: number) => latest.current.tablist.current?.children[i] as HTMLElement | undefined;
+  const chipAt = (i: number) => latest.current.tablist.current?.children[i - (latest.current.from ?? 0)] as HTMLElement | undefined;
+  // The first chip in view and its distance from the strip's edge, at the last measure: it stays there when the drawn part moves.
+  const anchor = useRef<{ index: number; x: number } | undefined>(undefined);
   const reveal = useCallback((i: number) => {
     const s = latest.current.scroller.current;
     const el = i >= 0 ? chipAt(i) : undefined;
@@ -157,7 +168,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     let revealPending = false;
     const measure = () => {
       const t0 = ledgerBench.on ? performance.now() : 0;
-      const { count, errors, compared } = latest.current;
+      const { count, errors, compared, from = 0, inView, onEdge } = latest.current;
       const view = s.clientWidth;
       // Hidden (a background tab, a collapsed panel): nothing to measure; the list still lists every chip.
       if (view <= 0) return;
@@ -168,7 +179,12 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       };
       const sl = s.scrollLeft;
       const range = visibleRange(n, box, sl, view);
-      const sel = latest.current.selectedIndex;
+      const lead = Math.min(range.first, n - 1);
+      if (lead >= 0) {
+        anchor.current = { index: from + lead, x: box(lead).left - sl };
+        if (inView) inView.current = from + lead;
+      }
+      const sel = latest.current.selectedIndex - from;
       keep.current = sel >= range.first && sel <= range.last;
       // A fade only over a chip the edge cuts, never over one entirely in view (as the tab strip, D14).
       const f = frame.current;
@@ -188,9 +204,12 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
         f.toggleAttribute("data-q-fade-l", fadeL);
         f.toggleAttribute("data-q-fade-r", fadeR);
       }
-      const next = fitOf(n, range, errors, compared);
+      const next = fitOf(count, { first: from + range.first, last: from + range.last }, errors, compared);
       setFit(next);
       if (ledgerBench.on) ledgerBench.passes.push(performance.now() - t0);
+      if (n < count && ((from > 0 && range.first < EDGE) || (from + n < count && range.last >= n - EDGE))) {
+        onEdge?.(from + ((lead + Math.max(lead, range.last)) >> 1));
+      }
     };
     const run = () => {
       raf = 0;
@@ -234,6 +253,19 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       s.removeEventListener("wheel", onWheel);
     };
   }, [input.on, reveal, setFit]);
+
+  // The drawn part moved: what the strip showed stays where it was (before the reveal below, which may then scroll on).
+  const part = input.from ?? 0;
+  const drawnFrom = useRef(part);
+  useLayoutEffect(() => {
+    if (drawnFrom.current === part) return;
+    drawnFrom.current = part;
+    const s = latest.current.scroller.current;
+    const at = anchor.current;
+    const el = at && at.index >= part ? chipAt(at.index) : undefined;
+    if (s && el) s.scrollLeft = el.offsetLeft - at!.x;
+    remeasure.current?.();
+  }, [part]);
 
   // A new selection shows the selected chip; other error chips or another compared chip (same widths: no observer
   // fires) are measured again. Compared with the last commit, so a render that changes neither (a batch, a count that

@@ -91,8 +91,12 @@ export function chipOf(item: LedgerItem): ChipModel {
     const state = item.interrupted ? " · stopped" : item.truncated ? " · limit" : item.complete ? "" : "…";
     const delta = item.delta ? (item.delta > 0 ? `+${fmt(item.delta)}` : `−${fmt(-item.delta)}`) : undefined;
     return {
-      key: item.key, n: String(item.resultIndex + 1), icon: "results", text: `${rowsText(item.rows)}${state}`, delta,
-      aria: `Result set ${item.resultIndex + 1}, ${rowsText(item.rows)}${item.truncated ? ", row limit reached" : item.complete ? "" : ", still loading"}${delta ? `, ${delta} since the previous run` : ""}`,
+      key: item.key, n: String(item.resultIndex + 1), icon: "results", delta,
+      // Written when the chip is drawn or listed: a ledger of thousands draws only the chips around the view.
+      get text() { return `${rowsText(item.rows)}${state}`; },
+      get aria() {
+        return `Result set ${item.resultIndex + 1}, ${rowsText(item.rows)}${item.truncated ? ", row limit reached" : item.complete ? "" : ", still loading"}${delta ? `, ${delta} since the previous run` : ""}`;
+      },
     };
   }
   const line = lineOf(item.message);

@@ -83,7 +83,13 @@ export class MessageLogIndex {
     this.entries.length = this.body;
     this.offsets.length = this.body + 1;
     const starts = new Map<number, number[]>();
-    for (const [at, index] of placed) if (at >= this.consumed && at <= n) starts.set(at, [...(starts.get(at) ?? []), index]);
+    for (const [at, index] of placed) {
+      if (at < this.consumed || at > n) continue;
+      const list = starts.get(at);
+      // Pushed, never copied: every set of a run without messages begins at the same place.
+      if (list) list.push(index);
+      else starts.set(at, [index]);
+    }
     for (let i = this.consumed; i < n; i++) {
       this.placeSets(starts.get(i));
       const m = messages[i];

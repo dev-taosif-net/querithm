@@ -1291,6 +1291,49 @@ describe("execution notifications", () => {
     fire("query.resultSet", { executionId: "e1", resultIndex: 1 });
     expect(useExecutions.getState().views.e1.setAfter).toEqual({ 0: 2, 1: 3 });
   });
+  // Performance stress 2026-12-25: each set drew the panel again and copied the run's records; 10,000 sets took minutes.
+  it("a run's first result sets show one by one, thousands more together, and before anything the run sends after them", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    const stop = useExecutions.subscribe(() => void changes++);
+    try {
+      const set = (i: number) => fire("query.resultSet", { executionId: "e1", resultIndex: i, edit: i % 2 ? { editable: true, table: `t${i}` } : null });
+      for (let i = 0; i < A.SETS_ONE_BY_ONE; i++) set(i);
+      expect(changes).toBe(A.SETS_ONE_BY_ONE);
+      for (let i = A.SETS_ONE_BY_ONE; i < 20_000; i++) set(i);
+      expect(changes).toBe(A.SETS_ONE_BY_ONE);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(A.SETS_ONE_BY_ONE + 1);
+      expect(useExecutions.getState().views.e1).toMatchObject({ state: "streaming", resultSetCount: 20_000 });
+      set(20_000);
+      set(20_001);
+      fire("query.messages", { executionId: "e1", messages: [{ executionId: "e1", severity: "info", message: "after both" }] });
+      set(20_002);
+      fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 20_003 });
+      const v = useExecutions.getState().views.e1;
+      expect(v).toMatchObject({ state: "done", resultSetCount: 20_003 });
+      expect([19_999, 20_000, 20_001, 20_002].map((i) => v.setAfter![i])).toEqual([0, 0, 0, 1]);
+      expect(Object.keys(v.edits!)).toHaveLength(10_001);
+      expect(v.edits![20_001]).toEqual({ editable: true, table: "t20001" });
+      vi.advanceTimersByTime(1_000);
+      expect(useExecutions.getState().views.e1.state).toBe("done");
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+  it("result sets that still wait when their run is closed bring nothing back", () => {
+    vi.useFakeTimers();
+    try {
+      fire("query.resultSet", { executionId: "e1", resultIndex: A.SETS_ONE_BY_ONE });
+      h.rpc.mockResolvedValue({});
+      A.disposeExecution("e1");
+      vi.advanceTimersByTime(1_000);
+      expect(useExecutions.getState().views.e1).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("records how many messages had arrived when each result set began (the ledger's order)", () => {
     fire("query.message", { executionId: "e1", severity: "info", message: "(3 rows affected)" });
     fire("query.resultSet", { executionId: "e1", resultIndex: 0 });
