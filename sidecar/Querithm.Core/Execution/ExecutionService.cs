@@ -591,6 +591,9 @@ public sealed class ExecutionService : IAsyncDisposable
     /// <summary>The same for a statement whose text does not show whether it writes (EXEC, CALL, DO, a block).</summary>
     public const string MayWriteOutcomeUnknown = "If this statement writes, its changes may or may not have been applied. Check before running it again.";
 
+    /// <summary>§7: the connection went because its SSH tunnel did. Exact text (tests, docs).</summary>
+    public const string TunnelClosed = "The SSH tunnel closed. The next run opens it again.";
+
     /// <summary>Added when the statement would also have committed the transaction that was open (DDL on MySQL and Oracle).</summary>
     public const string AlsoCommitsOutcomeUnknown =
         "This statement also commits the open transaction, so whether the work done in it before was committed is unknown: the server may have rolled it back. Check the data before running that work again.";
@@ -635,6 +638,7 @@ public sealed class ExecutionService : IAsyncDisposable
             var lost = closed || !conn.IsOpen || exec.Aborting;
             lossTold = lost;
             if (lost && session.InMemory) return; // the database is gone with its connection, and the run says so
+            if (lost && !_sessions.TransportAlive(conn.Db)) Tell(TunnelClosed);
             // The rows a write returned could not be sent to the window: that says nothing about the write (and its error
             // asks for the query to be run again).
             var undelivered = cut != null && ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException;
