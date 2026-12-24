@@ -6,7 +6,8 @@ namespace Querithm.Tests;
 
 /// <summary>
 /// Phase D8, S2: basic CQL completion — words, keyspaces, tables, columns, functions and types where each can stand, and
-/// never an alias or a join. '|' is the cursor. What a key column is good for is S6's.
+/// never an alias or a join. '|' is the cursor. <see cref="Shop"/> is a snapshot from before key roles were kept: its columns
+/// come in the table's order. <see cref="Keyed"/> has them (S6): the key decides which columns can stand where, and their order.
 /// </summary>
 public class CqlCompletionTests
 {
@@ -35,6 +36,37 @@ public class CqlCompletionTests
         Indexes = name == "orders" ? [new IndexInfo { Name = "orders_status_idx", Columns = ["status"] }] : null,
     };
 
+    /// <summary>A table with everything a key can have, and what an index of each kind lists as its column.</summary>
+    internal static SchemaSnapshot Keyed(string version = "5.0.9")
+    {
+        SnapColumn Column(int at, string name, string type, KeyRole? role = null, int? place = null, bool? descending = null) =>
+            new() { Name = name, Type = type, Ordinal = at, KeyRole = role, KeyPosition = place, KeyDescending = descending, Pk = role is KeyRole.Partition or KeyRole.Clustering, Nullable = role is not (KeyRole.Partition or KeyRole.Clustering) };
+        return new()
+        {
+            ProfileId = "p1", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [], ServerVersion = version,
+            Objects =
+            [
+                new SnapObject
+                {
+                    Id = 1, Schema = "shop", Name = "readings", Kind = ObjectKind.Table,
+                    // The table's own order is another one than the key's.
+                    Columns =
+                    [
+                        Column(1, "note", "text"), Column(2, "taken_at", "timestamp", KeyRole.Clustering, 1, true), Column(3, "Day", "date", KeyRole.Partition, 2),
+                        Column(4, "sensor", "uuid", KeyRole.Partition, 1), Column(5, "seq", "int", KeyRole.Clustering, 2, false), Column(6, "site", "text", KeyRole.Static),
+                        Column(7, "tags", "set<text>"), Column(8, "labels", "frozen<map<text, text>>"), Column(9, "shape", "vector<float, 3>"), Column(10, "kind", "text"),
+                    ],
+                    Indexes =
+                    [
+                        new IndexInfo { Name = "PRIMARY KEY", IsPrimary = true, IsUnique = true, Columns = ["sensor", "Day", "taken_at", "seq"] },
+                        new IndexInfo { Name = "by_kind", Columns = ["kind"] }, new IndexInfo { Name = "by_tag", Columns = ["values(tags)"] }, new IndexInfo { Name = "by_shape", Columns = ["shape"] },
+                    ],
+                },
+                new SnapObject { Id = 2, Schema = "shop", Name = "json", Kind = ObjectKind.Func, ReturnType = "int" },
+            ],
+        };
+    }
+
     static CompletionItem[] At(string marked, string? database = "shop", SchemaSnapshot? schema = null)
     {
         var offset = marked.IndexOf('|');
@@ -44,47 +76,31 @@ public class CqlCompletionTests
 
     static string[] Labels(string marked, CompletionKind kind) => At(marked).Where(i => i.Kind == kind).Select(i => i.Label).ToArray();
 
+    // ---- the places both tiers read (the webview's singleTable.ts is held to the same file by singleTable.test.ts) ----
+
+    sealed record Places(string[][] Words, string[][] Columns, string[][] Keys);
+
+    static readonly Lazy<Places> Shared = new(() =>
+    {
+        for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
+            if (Path.Combine(d.FullName, "src", "editor", "completion", "__tests__", "fixtures", "cql-places.json") is var file && File.Exists(file))
+                return System.Text.Json.JsonSerializer.Deserialize<Places>(File.ReadAllText(file), System.Text.Json.JsonSerializerOptions.Web)!;
+        throw new DirectoryNotFoundException("repository root");
+    });
+
+    static TheoryData<string, string> Rows(string[][] rows) { var data = new TheoryData<string, string>(); foreach (var r in rows) data.Add(r[0], r[1]); return data; }
+
+    public static TheoryData<string, string> WordsFixture => Rows(Shared.Value.Words);
+    public static TheoryData<string, string> ColumnsFixture => Rows(Shared.Value.Columns);
+    public static TheoryData<string, string> KeysFixture => Rows(Shared.Value.Keys);
+
     // ---- words ----
 
     [Theory]
+    [MemberData(nameof(WordsFixture))]
     [InlineData("|", "SELECT, INSERT INTO, UPDATE, DELETE, USE, DESCRIBE, BEGIN BATCH, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, LIST")]
     [InlineData("SELECT 1; sel|", "SELECT, INSERT INTO, UPDATE, DELETE, USE, DESCRIBE, BEGIN BATCH, CREATE, ALTER, DROP, TRUNCATE, GRANT, REVOKE, LIST")]
-    [InlineData("SELECT |", "DISTINCT, JSON")]
-    [InlineData("SELECT status |", "FROM, AS")]
-    [InlineData("SELECT * |", "FROM, AS")]
-    [InlineData("SELECT count(*) |", "FROM, AS")]
-    [InlineData("SELECT * FROM orders |", "WHERE, GROUP BY, ORDER BY, PER PARTITION LIMIT, LIMIT, ALLOW FILTERING")]
-    [InlineData("SELECT * FROM orders WHERE status |", "IN, CONTAINS, CONTAINS KEY, LIKE, IS NOT NULL")]
-    [InlineData("SELECT * FROM orders WHERE status = 'x' |", "AND, GROUP BY, ORDER BY, PER PARTITION LIMIT, LIMIT, ALLOW FILTERING")]
-    [InlineData("SELECT * FROM orders WHERE status IN ('x') |", "AND, GROUP BY, ORDER BY, PER PARTITION LIMIT, LIMIT, ALLOW FILTERING")]
-    [InlineData("SELECT * FROM orders ORDER |", "BY")]
-    [InlineData("SELECT * FROM orders ORDER BY placed_at |", "ASC, DESC, PER PARTITION LIMIT, LIMIT, ALLOW FILTERING")]
-    [InlineData("SELECT * FROM orders PER PARTITION LIMIT 1 |", "LIMIT, ALLOW FILTERING")]
-    [InlineData("SELECT * FROM orders LIMIT 1 |", "ALLOW FILTERING")]
-    [InlineData("SELECT * FROM orders ALLOW |", "FILTERING")]
-    [InlineData("INSERT |", "INTO")]
-    [InlineData("INSERT INTO orders (status) |", "VALUES")]
-    [InlineData("INSERT INTO orders (status) VALUES ('x') |", "IF NOT EXISTS, USING TTL, USING TIMESTAMP")]
-    [InlineData("INSERT INTO orders (status) VALUES ('x') USING |", "TTL, TIMESTAMP")]
-    [InlineData("UPDATE orders |", "SET, USING TTL, USING TIMESTAMP")]
-    [InlineData("UPDATE orders SET status = 'x' |", "WHERE")]
-    [InlineData("UPDATE orders SET status = 'x' WHERE customer_id = 1 |", "AND, IF, IF EXISTS")]
-    [InlineData("DELETE FROM orders |", "WHERE, USING TIMESTAMP")]
-    [InlineData("BEGIN |", "BATCH, UNLOGGED BATCH, COUNTER BATCH")]
-    [InlineData("BEGIN BATCH |", "INSERT INTO, UPDATE, DELETE, USING TIMESTAMP, APPLY BATCH")]
-    [InlineData("BEGIN BATCH INSERT INTO orders (status) VALUES ('x'); |", "INSERT INTO, UPDATE, DELETE, USING TIMESTAMP, APPLY BATCH")]
-    [InlineData("BEGIN BATCH INSERT INTO orders (status) VALUES ('x'); APPLY |", "BATCH")]
-    [InlineData("BEGIN BATCH\nDELETE FROM orders WHERE customer_id = 1\nAPPLY |", "BATCH")]
-    [InlineData("BEGIN BATCH USING |", "TIMESTAMP")]
-    [InlineData("BEGIN BATCH USING TIMESTAMP 1 |", "INSERT INTO, UPDATE, DELETE, USING TIMESTAMP, APPLY BATCH")]
-    [InlineData("BEGIN BATCH DELETE FROM orders USING |", "TIMESTAMP")]
-    [InlineData("ALTER TABLE orders |", "ADD, DROP, RENAME, WITH")]
-    [InlineData("DROP TABLE |", "IF EXISTS")]
-    [InlineData("CREATE TABLE |", "IF NOT EXISTS")]
-    [InlineData("CREATE KEYSPACE x |", "WITH REPLICATION =")]
-    [InlineData("GRANT SELECT |", "ON")]
-    [InlineData("GRANT SELECT ON orders |", "TO")]
-    [InlineData("LIST |", "ROLES, USERS, ALL PERMISSIONS")]
+    [InlineData("BEGIN UNLOGGED BATCH ins|", "INSERT INTO, UPDATE, DELETE, USING TIMESTAMP, APPLY BATCH")]
     public void The_words_that_can_follow_in_the_order_of_the_grammar(string cql, string words) =>
         Assert.Equal(words, string.Join(", ", Labels(cql, CompletionKind.Keyword)));
 
@@ -160,35 +176,57 @@ public class CqlCompletionTests
     }
 
     [Theory]
-    [InlineData("SELECT | FROM orders", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT status, | FROM shop.orders", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT max(| FROM orders", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT max(|) FROM orders", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT * FROM orders WHERE |", "customer_id, placed_at, Total, status, order")]
+    [MemberData(nameof(ColumnsFixture))]
     [InlineData("SELECT * FROM orders WHERE customer_id = 1 AND pl|", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT * FROM orders WHERE (|", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT * FROM orders ORDER BY |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("INSERT INTO orders (|", "customer_id, placed_at, Total, status, order")]
-    [InlineData("INSERT INTO orders (customer_id, \"Total\", |) VALUES (1)", "placed_at, status, order")]
-    [InlineData("UPDATE orders SET |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("UPDATE orders SET status = 'x', |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("UPDATE orders SET status = 'x' WHERE |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("DELETE | FROM orders", "customer_id, placed_at, Total, status, order")]
-    [InlineData("DELETE FROM orders WHERE |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("DELETE FROM orders WHERE customer_id = 1 IF |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("CREATE INDEX ON orders (|", "customer_id, placed_at, Total, status, order")]
-    [InlineData("ALTER TABLE orders DROP |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("CREATE MATERIALIZED VIEW v AS SELECT | FROM orders", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT * FROM \"LineItems\" WHERE |", "id, qty")]
-    [InlineData("SELECT * FROM lineitems WHERE |", "")] // folded: another table, and none
-    [InlineData("SELECT * FROM orders |", "")]
-    [InlineData("SELECT * FROM orders WHERE status |", "")]
-    [InlineData("SELECT status AS |", "")]
-    [InlineData("INSERT INTO orders (status) VALUES (|", "")]
-    // A missing ';' above does not take the statement over.
-    [InlineData("SELECT * FROM \"LineItems\"\nSELECT * FROM orders WHERE |", "customer_id, placed_at, Total, status, order")]
-    [InlineData("SELECT | \nSELECT * FROM orders", "")]
     public void Columns_of_the_statements_one_table(string cql, string expected) => Assert.Equal(expected, string.Join(", ", Labels(cql, CompletionKind.Column)));
+
+    static string[] Keys(string marked) => At(marked, schema: Keyed()).Where(i => i.Kind == CompletionKind.Column).Select(i => i.Label).ToArray();
+
+    /// <summary>A partition is found by its whole key, its rows by the clustering columns in their order; nothing else finds rows without an index.</summary>
+    [Theory]
+    [MemberData(nameof(KeysFixture))]
+    [InlineData("SELECT | FROM readings", "note, taken_at, Day, sensor, seq, site, tags, labels, shape, kind")]
+    [InlineData("CREATE INDEX ON readings (|", "note, taken_at, Day, sensor, seq, site, tags, labels, shape, kind")]
+    public void The_key_decides_which_columns_come_and_in_what_order(string cql, string expected) => Assert.Equal(expected, string.Join(", ", Keys(cql)));
+
+    [Theory]
+    [InlineData("tags", "CONTAINS")]
+    [InlineData("labels", "CONTAINS, CONTAINS KEY")]
+    [InlineData("taken_at", "IN")]
+    [InlineData("note", "IN, LIKE")]
+    [InlineData("labels['a']", "")]
+    public void What_can_compare_a_column_goes_by_its_type(string column, string words) =>
+        Assert.Equal(words, string.Join(", ", At($"SELECT * FROM readings WHERE {column} |", schema: Keyed()).Where(i => i.Kind == CompletionKind.Keyword).Select(i => i.Label)));
+
+    /// <summary>The words the explorer has for it, and no NULL or PK beside them.</summary>
+    [Fact]
+    public void A_key_column_says_its_part_in_the_key()
+    {
+        var items = At("SELECT | FROM readings", schema: Keyed());
+        string? Detail(string name) => items.Single(i => i.Label == name).Detail;
+        Assert.Equal("uuid · partition key 1 · shop.readings", Detail("sensor"));
+        Assert.Equal("date · partition key 2 · shop.readings", Detail("Day"));
+        Assert.Equal("timestamp · clustering ↓ · shop.readings", Detail("taken_at"));
+        Assert.Equal("int · clustering ↑ · shop.readings", Detail("seq"));
+        Assert.Equal("text · static · shop.readings", Detail("site"));
+        Assert.Equal("text NULL · shop.readings", Detail("note"));
+        Assert.Equal((true, null), (items.Single(i => i.Label == "sensor").Pk, items.Single(i => i.Label == "site").Pk));
+    }
+
+    /// <summary>A routine may not have some names bare that a table may; before, all were written as a table's.</summary>
+    [Theory]
+    [InlineData("SELECT | FROM readings")]
+    [InlineData("DROP FUNCTION |")]
+    [InlineData("GRANT EXECUTE ON FUNCTION |")]
+    public void A_functions_name_is_quoted_where_a_function_needs_it(string cql) =>
+        Assert.Equal("\"json\"", At(cql, schema: Keyed()).Single(i => i.Kind == CompletionKind.Func && i.Label == "json").InsertText);
+
+    [Fact]
+    public void Only_a_select_asks_by_token()
+    {
+        Assert.Contains(At("SELECT * FROM readings WHERE |", schema: Keyed()), i => i.Label == "token");
+        Assert.DoesNotContain(At("DELETE FROM readings WHERE |", schema: Keyed()), i => i.Label == "token");
+    }
 
     [Fact]
     public void A_column_says_its_type_and_table_and_a_key_column_that_it_is_one()

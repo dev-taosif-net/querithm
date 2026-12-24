@@ -6,10 +6,10 @@ using Querithm.Intelligence.PgSql.Completion;
 namespace Querithm.Intelligence.Cassandra;
 
 /// <summary>
-/// Tier-2 completion and signature help for CQL, the basic set (S2): the words that can follow, keyspaces, tables, columns,
-/// functions and types. There is one table per statement and no alias, join or subquery, so the place of the cursor in the
-/// flat statement decides alone. What a key column is good for (partition key first in WHERE, only clustering columns in
-/// ORDER BY, no key column in SET) is slice S6's: it changes the order in <see cref="Answer.Columns"/>, which knows the clause.
+/// Tier-2 completion and signature help for CQL: the words that can follow, keyspaces, tables, columns, functions and types.
+/// There is one table per statement and no alias, join or subquery, so the place of the cursor in the flat statement decides
+/// alone. The table's key (<see cref="CqlKey"/>) decides which of its columns can stand there and which comes first: the
+/// partition key in WHERE, only clustering columns in ORDER BY, no key column in SET.
 /// </summary>
 internal static class CqlCompletion
 {
@@ -33,7 +33,7 @@ internal static class CqlCompletion
     }
 
     /// <summary>To the host's log, through the hook every dialect on the shared engine reports to; it never throws.</summary>
-    static void Report(Exception e)
+    internal static void Report(Exception e)
     {
         try { PgTier2Completion.OnError?.Invoke(e); }
         catch (Exception) { /* a logging failure must not break typing */ }
@@ -46,7 +46,8 @@ internal static class CqlCompletion
     /// <param name="After">Those after it; their offsets count from the cursor, so only their text is of use.</param>
     /// <param name="Keyspace">The last <c>USE</c> before the statement, which may not have run yet; null without one.</param>
     /// <param name="Batch">The cursor is in a BEGIN BATCH that has no APPLY BATCH before it.</param>
-    internal sealed record Cursor(List<PgToken> Before, List<PgToken> After, string? Keyspace, bool Batch)
+    /// <param name="BatchOpened">It stands right after that BATCH, where the batch's own USING TIMESTAMP goes.</param>
+    internal sealed record Cursor(List<PgToken> Before, List<PgToken> After, string? Keyspace, bool Batch, bool BatchOpened = false)
     {
         /// <summary>
         /// Null where nothing can be offered: in a string, a comment, a number or a bind marker's name. With
@@ -71,30 +72,14 @@ internal static class CqlCompletion
             string? keyspace = null;
             foreach (var part in parts)
                 if (part != current && part.Code[0].Is("USE") && CqlStatement.Read(part.Code).Object is { } used) keyspace = used.Name.Name;
-            var before = current == null ? [] : SinceLineStart(CqlScript.LastStatement(current));
+            var before = current != null && CqlScript.LastStatement(current) is { Count: > 0 } last ? CqlScript.AtLineStarts(last).Last().ToList() : [];
             // `= :na|`: the name of a marker is the user's own.
             if (!call && before.Count > 0 && before[^1].Text == ":")
             {
                 var named = before.Append(new PgToken(PgTokenKind.Word, before[^1].Offset + 1, 1, before[^1].Line, "x")).ToList();
                 if (CqlMarkers.Find(named) is { Count: > 0 } markers && markers[^1].Offset == before[^1].Offset) return null;
             }
-            return new Cursor(before, Rest(text, offset, quoted), keyspace, current is { Batch: true });
-        }
-
-        /// <summary>The words a statement starts with, where one at the start of a line begins the next statement although the ';' is missing.</summary>
-        static readonly HashSet<string> Starts = new(
-            ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "CREATE", "ALTER", "DROP", "USE", "GRANT", "REVOKE", "LIST", "DESCRIBE", "DESC", "BEGIN", "APPLY"], StringComparer.OrdinalIgnoreCase);
-
-        /// <summary>LIST and DESC are plain words too (a column, ORDER BY a DESC), and ALTER TABLE t has DROP and ALTER of its own: these start nothing here.</summary>
-        static bool StartsLine(PgToken t, int previousLine, PgToken previous) =>
-            t.Kind == PgTokenKind.Word && t.Line > previousLine && Starts.Contains(t.Text) && !t.Is("LIST") && !t.Is("DESC") && !t.Is("ALTER") && !t.Is("DROP") && !previous.Is("AS") && !previous.Is("GRANT") && !previous.Is("REVOKE") && previous.Text != ",";
-
-        static List<PgToken> SinceLineStart(IReadOnlyList<PgToken> code)
-        {
-            var from = 0;
-            for (var i = 1; i < code.Count; i++)
-                if (StartsLine(code[i], code[i - 1].Line, code[i - 1])) from = i;
-            return code.Skip(from).ToList();
+            return new Cursor(before, Rest(text, offset, quoted), keyspace, current is { Batch: true }, current is { Batch: true } && current.Code[^1].Is("BATCH"));
         }
 
         static List<PgToken> Rest(string text, int offset, bool quoted)
@@ -107,7 +92,7 @@ internal static class CqlCompletion
             foreach (var t in CqlTokenizer.Tokenize(text.Substring(offset, Math.Min(MaxTail, text.Length - offset))))
             {
                 if (t.IsTrivia) continue;
-                if (t is { Kind: PgTokenKind.Punct, Text: ";" } || t.Is("APPLY") || StartsLine(t, previous.Line, previous)) break;
+                if (t is { Kind: PgTokenKind.Punct, Text: ";" } || t.Is("APPLY") || CqlScript.StartsLine(t, previous.Line, previous)) break;
                 rest.Add(previous = t);
             }
             return rest;
@@ -151,7 +136,9 @@ internal static class CqlCompletion
         readonly Dictionary<(CompletionKind, string), CompletionItem> _items = [];
         readonly Schemas _schemas;
         readonly CancellationToken _ct;
-        readonly bool _batch;
+        readonly bool _batch, _batchOpened;
+        /// <summary>The statement is the query of a CREATE MATERIALIZED VIEW, the only one that takes IS NOT NULL.</summary>
+        readonly bool _view;
         /// <summary>The tokens before the cursor, without a qualifier.</summary>
         readonly List<PgToken> _b;
         /// <summary>The same read as a statement, and with what follows the cursor.</summary>
@@ -161,7 +148,7 @@ internal static class CqlCompletion
 
         public Answer(Cursor cursor, Schemas schemas, CancellationToken ct)
         {
-            (_schemas, _ct, _batch) = (schemas, ct, cursor.Batch);
+            (_schemas, _ct, _batch, _batchOpened) = (schemas, ct, cursor.Batch, cursor.BatchOpened);
             _whole = CqlStatement.Read([.. cursor.Before, .. cursor.After]);
             _b = cursor.Before;
             if (_b.Count > 1 && _b[^1].Text == "." && CqlKeywords.IsName(_b[^2]))
@@ -221,18 +208,107 @@ internal static class CqlCompletion
             Keyspaces();
         }
 
+        /// <summary>The statement's one table or view, when a snapshot has it.</summary>
+        SnapObject? Table => _whole.Table is { } name && (name.Keyspace?.Name ?? _schemas.Current) is { } keyspace && _schemas.Of(keyspace) is { } s ? CqlTables.Of(s).Find(keyspace, name.Name.Name) : null;
+
         /// <summary>
-        /// The columns of the statement's table, in the table's order. <paramref name="listed"/>: those already written are
-        /// left out. S6 orders them by <paramref name="clause"/> and key role.
+        /// The columns of the statement's table that can stand here, the likeliest first (<see cref="Place"/>); in the table's
+        /// order while its key is not known. <paramref name="listed"/>: the clause whose columns are left out once written.
         /// </summary>
-        void Columns(CqlClause clause, bool listed = false)
+        void Columns(ColumnUse use, CqlClause? listed = null)
         {
-            if (_qualifier != null || _whole.Table is not { } name) return;
-            var keyspace = name.Keyspace?.Name ?? _schemas.Current;
-            if (_schemas.Objects(keyspace).FirstOrDefault(o => o.Name == name.Name.Name && o.Kind is ObjectKind.Table or ObjectKind.View) is not { Columns: { } columns } table) return;
-            var written = listed ? _whole.Columns.Where(c => c.Clause == clause).Select(c => c.Name.Name).ToHashSet(StringComparer.Ordinal) : [];
+            if (_qualifier != null || Table is not { Columns: { } columns } table) return;
+            var written = listed is { } clause ? _whole.Columns.Where(c => c.Clause == clause).Select(c => c.Name.Name).ToHashSet(StringComparer.Ordinal) : [];
+            // token( … ) takes the partition key, in its order, wherever it stands. Neither it nor a tuple has a column twice.
+            var open = OpenBracket();
+            if (open > 0 && _b[open - 1].Is("TOKEN")) use = ColumnUse.Token;
+            if (use is ColumnUse.Token or ColumnUse.Tuple)
+            {
+                written = _b.Skip(open + 1).Where(CqlKeywords.IsName).Select(CqlTokenizer.NameOf).ToHashSet(StringComparer.Ordinal);
+            }
+            var key = CqlKey.Of(table);
+            var named = use is ColumnUse.Filter or ColumnUse.KeyFilter ? Restricted() : [];
             foreach (var c in columns.Where(c => !written.Contains(c.Name)))
-                Add(c.Name, CompletionKind.Column, ColumnDetail.Text(c.Type, c.Nullable, c.Pk, table.Name), $"0{Math.Min(c.Ordinal, 9999):D4}", CqlKeywords.Name(c.Name), c.Comment, c.Pk);
+            {
+                if (!key.Known) { Column(c, table, $"0{Math.Min(c.Ordinal, 9999):D4}"); continue; }
+                if (Place(use, key, c, named) is not { } place) continue;
+                Column(c, table, $"0{place}{Math.Min(place is 0 or 1 or 2 && c.KeyPosition is { } p ? p : c.Ordinal, 9999):D4}");
+            }
+        }
+
+        void Column(SnapColumn c, SnapObject table, string sort) =>
+            Add(c.Name, CompletionKind.Column,
+                CqlKey.RoleText(c) is { } role ? ColumnDetail.Text($"{c.Type} · {role}", null, false, $"{table.Schema}.{table.Name}") : ColumnDetail.Text(c.Type, c.Nullable, c.Pk, $"{table.Schema}.{table.Name}"),
+                sort, CqlKeywords.Name(c.Name), c.Comment, c.Pk);
+
+        /// <summary>What a column would be used for, which is what the key decides on.</summary>
+        enum ColumnUse
+        {
+            /// <summary>Any column does: a select list, an index.</summary>
+            Any,
+            /// <summary>SELECT DISTINCT: the partition key and what is kept once per partition.</summary>
+            Distinct,
+            /// <summary>The WHERE of a SELECT: the key first, since it is what finds rows.</summary>
+            Filter,
+            /// <summary>The WHERE of an UPDATE or DELETE, which takes nothing but the key.</summary>
+            KeyFilter,
+            /// <summary><c>(c1, c2) &gt; (…)</c>: clustering columns.</summary>
+            Tuple,
+            Token,
+            /// <summary>What a statement sets, clears, drops or puts a condition on: never the key.</summary>
+            Value,
+            GroupBy,
+            OrderBy,
+            Insert,
+            /// <summary>ALTER TABLE … RENAME: only the key's columns.</summary>
+            Rename,
+        }
+
+        /// <summary>
+        /// Which group of the list a column belongs to, or null when it cannot stand there. A key column is ordered by its
+        /// place in the key, so it is only ever in the groups 0, 1 and 2; the others go by the table's order.
+        /// </summary>
+        int? Place(ColumnUse use, CqlKey key, SnapColumn c, Dictionary<string, Bounds> named)
+        {
+            var part = c.KeyRole;
+            var inKey = part is KeyRole.Partition or KeyRole.Clustering;
+            switch (use)
+            {
+                case ColumnUse.Distinct: return part switch { KeyRole.Partition => 0, KeyRole.Static => 3, _ => null };
+                case ColumnUse.Filter or ColumnUse.KeyFilter:
+                    if (!inKey && use == ColumnUse.KeyFilter) return null;
+                    var bounds = named.GetValueOrDefault(c.Name);
+                    if (bounds == Bounds.Both) return 5;
+                    // x > 1 AND …: the other end of the range is what is written most.
+                    if (bounds == Bounds.One) return part == KeyRole.Clustering ? 1 : 5;
+                    return part switch { KeyRole.Partition => 0, KeyRole.Clustering => 2, _ => key.Indexed.Contains(c.Name) ? 3 : 4 };
+                case ColumnUse.Tuple: return part == KeyRole.Clustering ? 0 : null;
+                case ColumnUse.Token: return part == KeyRole.Partition ? 0 : null;
+                case ColumnUse.Value: return inKey ? null : 3;
+                case ColumnUse.GroupBy or ColumnUse.Rename: return part switch { KeyRole.Partition => 0, KeyRole.Clustering => 1, _ => null };
+                // … ORDER BY embedding ANN OF [ … ] (5.0): a vector with an index.
+                case ColumnUse.OrderBy: return part == KeyRole.Clustering ? 0 : key.Indexed.Contains(c.Name) && CqlKey.TypeWord(c.Type) == "vector" ? 3 : null;
+                case ColumnUse.Insert: return part switch { KeyRole.Partition => 0, KeyRole.Clustering => 1, _ => 3 };
+                default: return 3;
+            }
+        }
+
+        /// <summary>What a WHERE already says about a column: one end of a range, or all there is to say.</summary>
+        enum Bounds { None, One, Both }
+
+        Dictionary<string, Bounds> Restricted()
+        {
+            var named = new Dictionary<string, Bounds>(StringComparer.Ordinal);
+            var code = _whole.Code;
+            foreach (var where in _whole.Clauses.Where(c => c.Clause == CqlClause.Where))
+                foreach (var r in CqlStatement.Relations(code, where.From + 1, where.To))
+                {
+                    if (r.Operator == null) continue;
+                    for (var i = r.From; i < r.OperatorAt && code[i].Text != "["; i++)
+                        if (CqlKeywords.IsName(code[i]) && CqlTokenizer.NameOf(code[i]) is var name)
+                            named[name] = !r.Token && r.Operator is "<" or ">" or "<=" or ">=" && !named.ContainsKey(name) ? Bounds.One : Bounds.Both;
+                }
+            return named;
         }
 
         /// <summary>Functions only a select list can hold: aggregates, and what is known about a stored value.</summary>
@@ -244,7 +320,7 @@ internal static class CqlCompletion
             if (_qualifier is null or "system")
                 foreach (var f in CqlBuiltins.For(_schemas.Version))
                     if (!CqlBuiltins.IsDeprecated(f) && (selection || !SelectionOnly.Contains(f.Name))) Add(f.Name, CompletionKind.Func, Shown(f), "3", doc: f.ReturnType);
-            Objects(o => o.Kind == ObjectKind.Func, "3");
+            Objects(o => o.Kind == ObjectKind.Func, "3", CqlKeywords.RoutineName);
         }
 
         void Types()
@@ -287,7 +363,8 @@ internal static class CqlCompletion
         {
             if (_b.Count == 0)
             {
-                if (_batch) Keywords("INSERT INTO", "UPDATE", "DELETE", "USING TIMESTAMP", "APPLY BATCH");
+                if (_batchOpened) Keywords("INSERT INTO", "UPDATE", "DELETE", "USING TIMESTAMP", "APPLY BATCH");
+                else if (_batch) Keywords("INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH");
                 else Keywords("SELECT", "INSERT INTO", "UPDATE", "DELETE", "USE", "DESCRIBE", "BEGIN BATCH", "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "LIST");
                 return;
             }
@@ -339,7 +416,8 @@ internal static class CqlCompletion
                     }
                     else if (After("SELECT") || After("DISTINCT") || (After("JSON") && _b.Count == 2) || (Expects && !AllColumns()))
                     {
-                        Columns(clause);
+                        // SELECT DISTINCT …, not a column of that name (SELECT distinct, id).
+                        Columns(_b.Count > 1 && _b[1].Is("DISTINCT") && !(_b.Count > 2 && _b[2].Text == ",") ? ColumnUse.Distinct : ColumnUse.Any);
                         Functions(selection: true);
                         if (After("SELECT")) Keywords("DISTINCT", "JSON");
                     }
@@ -355,12 +433,12 @@ internal static class CqlCompletion
                     break;
                 case CqlClause.GroupBy:
                     if (After("GROUP")) Keywords("BY");
-                    else if (After("BY") || AfterP(",")) { Columns(clause, listed: true); Functions(selection: false); }
+                    else if (After("BY") || AfterP(",")) { Columns(ColumnUse.GroupBy, listed: clause); Functions(selection: false); }
                     else if (OpenBracket() < 0) Keywords(rest[1..]);
                     break;
                 case CqlClause.OrderBy:
                     if (After("ORDER")) Keywords("BY");
-                    else if (After("BY") || AfterP(",")) Columns(clause, listed: true);
+                    else if (After("BY") || AfterP(",")) Columns(ColumnUse.OrderBy, listed: clause);
                     else if (After("ASC") || After("DESC")) Keywords(rest[2..]);
                     else if (OpenBracket() < 0) Keywords(["ASC", "DESC", .. rest[2..]]);
                     break;
@@ -390,7 +468,7 @@ internal static class CqlCompletion
                     else Keywords("JSON");
                     break;
                 case CqlClause.InsertColumns:
-                    if (AfterP("(") || AfterP(",")) Columns(clause, listed: true);
+                    if (AfterP("(") || AfterP(",")) Columns(ColumnUse.Insert, listed: clause);
                     else if (AfterP(")")) Keywords("VALUES");
                     break;
                 case CqlClause.Values:
@@ -421,11 +499,11 @@ internal static class CqlCompletion
                     break;
                 case CqlClause.Set:
                     var bracket = OpenBracket(_head.Clauses[^1].From);
-                    if (After("SET") || (AfterP(",") && bracket < 0)) Columns(clause);
+                    if (After("SET") || (AfterP(",") && bracket < 0)) Columns(ColumnUse.Value);
                     else if (Expects)
                     {
                         // c = c + 1, l = l + ['x']: a counter and a collection change by their own value.
-                        if (bracket < 0) Columns(clause);
+                        if (bracket < 0) Columns(ColumnUse.Value);
                         Values();
                     }
                     else if (bracket < 0) Keywords("WHERE");
@@ -444,8 +522,8 @@ internal static class CqlCompletion
             switch (clause)
             {
                 case CqlClause.Selection:
-                    if (After("DELETE")) { Keywords("FROM"); Columns(clause); }
-                    else if (AfterP(",")) Columns(clause);
+                    if (After("DELETE")) { Keywords("FROM"); Columns(ColumnUse.Value); }
+                    else if (AfterP(",")) Columns(ColumnUse.Value);
                     else if (AfterP("[")) Values();
                     else if (OpenBracket() < 0) Keywords("FROM");
                     break;
@@ -489,16 +567,36 @@ internal static class CqlCompletion
             {
                 if (_b.Count == from || AfterP("(") || AfterP(","))
                 {
-                    Columns(clause);
-                    if (clause == CqlClause.Where && _qualifier == null && _b.Count == from) Add("token", CompletionKind.Func, "token(partition key columns…)", "3");
+                    Columns(clause != CqlClause.Where ? ColumnUse.Value : AfterP(",") ? ColumnUse.Tuple : _head.Verb == "SELECT" ? ColumnUse.Filter : ColumnUse.KeyFilter);
+                    // Only a SELECT may ask by token.
+                    if (_head.Verb == "SELECT" && _qualifier == null && _b.Count == from) Add("token", CompletionKind.Func, "token(partition key columns…)", "3");
                 }
                 else if (AfterP("[")) Values();
-                else if (bracket < 0) Keywords(_head.Verb == "SELECT" ? ["IN", "CONTAINS", "CONTAINS KEY", "LIKE", "IS NOT NULL"] : ["IN"]);
+                else if (bracket < 0) Keywords(Operators(from));
             }
             else if (After("IS")) Keywords("NOT NULL");
             else if (After("NOT")) Keywords(r.Operator == "IS" ? "NULL" : "IN");
             else if (r.OperatorAt == _b.Count - 1 || Expects || (After("KEY") && r.OperatorAt == _b.Count - 2)) Values();
             else if (bracket < 0) Keywords(after);
+        }
+
+        /// <summary>The words that can compare what stands from <paramref name="from"/> on, by its type where the schema has it.</summary>
+        string[] Operators(int from)
+        {
+            if (_head.Verb != "SELECT") return ["IN"];
+            // m['k'] and token(…) are compared with an operator only; a tuple can be one of several.
+            if (AfterP("]") || _b[from].Is("TOKEN")) return [];
+            if (_b.Count - from != 1) return ["IN"];
+            var name = CqlTokenizer.NameOf(_b[from]);
+            var column = Table?.Columns?.FirstOrDefault(c => c.Name == name);
+            string[] words = column == null ? ["IN", "CONTAINS", "CONTAINS KEY", "LIKE"] : CqlKey.TypeWord(column.Type) switch
+            {
+                "map" => ["CONTAINS", "CONTAINS KEY"],
+                "list" or "set" => ["CONTAINS"],
+                "text" or "varchar" or "ascii" => ["IN", "LIKE"],
+                _ => ["IN"],
+            };
+            return _view ? ["IS NOT NULL", .. words] : words;
         }
 
         // ---- CREATE, ALTER, DROP, DESCRIBE, GRANT ----
@@ -523,7 +621,7 @@ internal static class CqlCompletion
             else if (_head.ObjectType is "INDEX" or "TRIGGER")
             {
                 if (After("ON")) Tables();
-                else if (_head.ObjectType == "INDEX" && _head.Table != null && (AfterP("(") || AfterP(","))) Columns(CqlClause.Head);
+                else if (_head.ObjectType == "INDEX" && _head.Table != null && (AfterP("(") || AfterP(","))) Columns(ColumnUse.Any);
                 else if (_head.Table == null && _head.Object != null) Keywords("ON");
                 else if (_head is { ObjectType: "INDEX", Table: not null } && AfterP(")")) Keywords("USING");
             }
@@ -586,7 +684,9 @@ internal static class CqlCompletion
                     _ => ["WITH"],
                 });
             else if (TypePlace()) Types();
-            else if (_head.ObjectType == "TABLE" && (After("DROP") || After("RENAME") || (AfterP(",") && Action() is "DROP"))) Columns(CqlClause.Head);
+            else if (_head.ObjectType == "TABLE" && (After("DROP") || (AfterP(",") && Action() is "DROP"))) Columns(ColumnUse.Value);
+            else if (_head.ObjectType == "TABLE" && After("RENAME")) Columns(ColumnUse.Rename);
+            else if (_b.Count > 1 && _b[^2].Is("RENAME")) Keywords("TO");
         }
 
         void Drop()
@@ -629,7 +729,7 @@ internal static class CqlCompletion
                     Objects(o => o.Kind == ObjectKind.Type, "1", CqlKeywords.TypeName);
                     break;
                 case "FUNCTION" or "AGGREGATE":
-                    Objects(o => o.Kind == ObjectKind.Func, "1");
+                    Objects(o => o.Kind == ObjectKind.Func, "1", CqlKeywords.RoutineName);
                     break;
                 case "INDEX":
                     foreach (var i in _schemas.Objects(_qualifier ?? _schemas.Current).Where(o => o.Indexes != null).SelectMany(o => o.Indexes!.Where(i => !i.IsPrimary).Select(i => (Index: i, Table: o.Name))))
@@ -653,7 +753,7 @@ internal static class CqlCompletion
             {
                 if (type == "KEYSPACE") Keyspaces();
                 else if (type == "TABLE") Tables();
-                else if (type == "FUNCTION") Objects(o => o.Kind == ObjectKind.Func, "1");
+                else if (type == "FUNCTION") Objects(o => o.Kind == ObjectKind.Func, "1", CqlKeywords.RoutineName);
             }
             else if (!_b.Exists(t => t.Is("ON"))) Keywords("ON");
             else if (!After("TO") && !After("FROM") && !_b.Skip(1).Any(t => t.Is("TO") || t.Is("FROM"))) Keywords(_head.Verb == "GRANT" ? "TO" : "FROM");
@@ -662,7 +762,7 @@ internal static class CqlCompletion
         /// <summary>The query of a CREATE MATERIALIZED VIEW: its own tokens before the cursor, the whole one as already read.</summary>
         Answer(Cursor cursor, Schemas schemas, CancellationToken ct, CqlStatement whole, string? qualifier)
         {
-            (_schemas, _ct, _batch, _b, _whole, _qualifier) = (schemas, ct, false, cursor.Before, whole, qualifier);
+            (_schemas, _ct, _view, _b, _whole, _qualifier) = (schemas, ct, true, cursor.Before, whole, qualifier);
             _head = CqlStatement.Read(_b);
         }
     }

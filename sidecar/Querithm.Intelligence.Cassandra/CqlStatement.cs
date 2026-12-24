@@ -195,11 +195,12 @@ internal sealed class CqlStatement
     {
         switch (c.Clause)
         {
-            case CqlClause.Where:
+            case CqlClause.Where or CqlClause.Conditions: // IF EXISTS has no operator, so no name is read from it
                 foreach (var r in Relations(Code, c.From + 1, c.To))
                     for (var i = r.From; i < (r.OperatorAt < 0 ? r.From : r.OperatorAt); i++)
                     {
-                        if (Code[i].Text == "[") break; // m['key']: the key is a value
+                        // m['key']: the key is a value; addr.city: a field of the column; f(…): no column at all.
+                        if (Code[i].Text is "[" or "." || (IsPunct(i + 1, "(") && CqlKeywords.IsName(Code[i]))) break;
                         if (CqlKeywords.IsName(Code[i])) Add(i, c.Clause);
                     }
                 break;

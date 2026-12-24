@@ -319,7 +319,8 @@ public class CqlClassifierTests
     [Theory]
     [InlineData("SELECT a, count(*), \"B\" AS x, CAST(c AS int), addr.city, m['k'], token(id) FROM t WHERE id = 1 AND token(k) > 5 ORDER BY ck DESC", "a B c addr m id | id k | ck")]
     [InlineData("INSERT INTO t (a, \"B\") VALUES (c, 1) IF NOT EXISTS", "a B")]
-    [InlineData("UPDATE t SET a = b, m['k'] = 1 WHERE id = 1 IF v = 2", "a m | id")]
+    [InlineData("UPDATE t SET a = b, m['k'] = 1 WHERE id = 1 IF v = 2 AND addr.city = 'x' AND n['k'] = 3", "a m | id | v addr n")]
+    [InlineData("DELETE FROM t WHERE id = 1 IF EXISTS", "id")]
     [InlineData("DELETE a, m['k'] FROM t WHERE (c1, c2) = (1, 2)", "a m | c1 c2")]
     [InlineData("SELECT json, key FROM t GROUP BY id, ck", "json key | id ck")]
     public void The_reader_lists_the_columns_each_clause_names(string cql, string expected)
