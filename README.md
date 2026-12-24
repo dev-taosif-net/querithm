@@ -41,13 +41,14 @@ The data in these pictures is made up.
 - Engines: SQL Server, PostgreSQL, MySQL / MariaDB and Oracle Database servers; SQLite and DuckDB files (read-only until
   you allow writes) or in-memory databases. A feature an engine lacks stays in place and says why. Oracle connects over
   TCPS by default with a password; its driver has no Intel macOS build, so there it is listed but disabled with the reason.
-- Also CockroachDB, TiDB (8.5 and later), ClickHouse and Apache Cassandra (4.0 and later) servers. A MySQL connection pointed at TiDB 8.5 or later, or a
-  PostgreSQL connection pointed at CockroachDB, is refused with the connection type to use instead.
+- Also CockroachDB, TiDB (8.5 and later), ClickHouse and Apache Cassandra (4.0 and later) servers. A MySQL connection
+  pointed at TiDB 8.5 or later, or a PostgreSQL connection pointed at CockroachDB, is refused with the connection type to
+  use instead.
   - CockroachDB signs in with a user name and password; there is no trace or debugger.
   - TiDB has no stored routines, triggers or events, so none are offered.
   - ClickHouse connects over HTTPS. It has no transactions, so grid edits, import and schema / data compare say why
     they are off, and plans are estimated only.
-  - Cassandra connects over TLS to the one server you name. You browse keyspaces, run CQL with a consistency level for
+  - Cassandra connects to the one server you name, over TLS unless you turn it off. You browse keyspaces, run CQL with a consistency level for
     each tab, and can read the server's trace. It has no transactions, plans or joins; grid edits, import, compare,
     find usages and the activity monitor say why they are off.
 - Multi-tab SQL editor (Monaco): highlighting, folding and formatting in each engine's dialect (T-SQL, PostgreSQL,
@@ -59,7 +60,7 @@ The data in these pictures is made up.
 - Streaming results (Arrow, 10k-row batches) in a canvas grid: 1M rows, sort, filter, copy, CSV/TSV/JSON export.
 - Stored procedures: Modify (CREATE OR ALTER), Apply with server-side change detection and a diff, Compare,
   Execute with a parameter form, Script as CREATE/ALTER/DROP/EXEC, dependencies.
-- Plans: estimated on every engine; actual on SQL Server (ShowPlanXML), PostgreSQL and DuckDB (EXPLAIN ANALYZE) and
+- Plans: estimated on every engine but Cassandra, which has none; actual on SQL Server (ShowPlanXML), PostgreSQL and DuckDB (EXPLAIN ANALYZE) and
   Oracle (run statistics), drawn as a DAG with costs and warnings where the engine reports them. SQL Server adds
   missing-index suggestions and STATISTICS IO/TIME tables.
 - SQL Server **Trace** (Extended Events timeline). PostgreSQL **step debugger** (pldebugger: breakpoints,

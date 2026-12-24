@@ -5,7 +5,7 @@
 import type { MenuEntry } from "../app/ToolbarMenu";
 import type { NamespaceModel, ObjectKind, ScriptKind, SnapObject } from "../ipc/contract";
 import { detailsPending } from "../ipc/snapObject";
-import { engineTraits, ENGINE_LIST, ENGINES, knownEngine } from "../engines";
+import { DIALECTS, engineTraits, ENGINE_LIST, ENGINES, knownEngine } from "../engines";
 import { capabilityRefusal, MEMORY_NOTE, useConnections, type CapabilityFeature } from "../store/connections";
 import { useProfiles } from "../store/profiles";
 import { schemaGroupKey, useSettings } from "../store/settings";
@@ -247,7 +247,8 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
   if (o.kind === "table" || o.kind === "view") {
     out.push("sep");
     if (o.kind === "table") out.push(item("View ER diagram", () => openErdForTable(profileId, db, o.id, o.name), { unavailable: waiting }));
-    out.push(item("Remembered joins…", () => useUi.getState().openDialog({ kind: "userJoins", profileId, database: db, table: { schema: o.schema, name: o.name } })));
+    // A dialect whose queries read one table (CQL) has no join to remember.
+    if (!DIALECTS[engineTraits(engine).dialect].singleTableQueries) out.push(item("Remembered joins…", () => useUi.getState().openDialog({ kind: "userJoins", profileId, database: db, table: { schema: o.schema, name: o.name } })));
     out.push(item("Compare data…", () => openDataCompare({ profileId, database: db, table: `${o.schema}.${o.name}` }), { unavailable: waiting ?? refused(profileId, "dataCompare") }));
     if (o.kind === "table") out.push(item("Import data into this table…", () => importInto(profileId, db, { schema: o.schema, table: o.name }), { unavailable: waiting ?? toolRefused(profileId, "import") }));
   }
