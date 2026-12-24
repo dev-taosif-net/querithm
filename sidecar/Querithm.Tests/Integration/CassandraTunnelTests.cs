@@ -94,7 +94,7 @@ public sealed class CassandraTunnelTests
         line.Cut();
         var lost = await h.WaitAsync(id);
         Assert.True(lost.Done.State == ExecState.Failed, lost.Why);
-        Assert.Equal("The connection to the server was lost before it answered.", lost.Done.Error?.Message);
+        Assert.Equal("The connection to the server was lost before it answered." + CassandraFailureTests.OneNode, lost.Done.Error?.Message);
         Assert.Equal([ExecutionService.TunnelClosed], lost.Warnings);
         Assert.True(clock.Elapsed < TestTime.Of(TimeSpan.FromSeconds(10)), $"{clock.Elapsed}");
 

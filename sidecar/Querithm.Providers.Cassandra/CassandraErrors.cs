@@ -38,6 +38,8 @@ internal sealed class CassandraSignInException(string message, Exception? inner 
 internal sealed class CassandraConnectionLostException(string message, bool mayHaveRun, Exception? inner = null) : CassandraException(message, inner)
 {
     public bool MayHaveRun { get; } = mayHaveRun;
+    /// <summary>It had gone before this request, which therefore never left: the one that lost it has said so.</summary>
+    public bool WasClosed { get; init; }
 }
 
 /// <summary>
@@ -158,6 +160,9 @@ internal static class CassandraErrors
     /// <summary>Added to every error after which part of a batch may stand; Core says the rest ("may or may not").</summary>
     public const string PartOfBatch = "Some of the batch may be applied.";
 
+    /// <summary>Added to a lost connection's error, in the words of the connection dialog: no other node of the cluster is tried (D7).</summary>
+    public const string OnlyThisNode = "Querithm uses only this node. If it is down, choose another address in the connection's settings.";
+
     /// <summary>Added when an aggregate ran into the server's read timeout.</summary>
     public const string AggregateTooLong = "The server has one time limit for all the rows an aggregate reads: let it read fewer, for example one partition.";
 
@@ -232,7 +237,10 @@ internal static class CassandraErrors
             return [new(Severity.Error, $"Connected to Cassandra, but its TLS certificate could not be verified ({TlsCertificateClassifier.ReasonPhrase(tls.Reason)}). {CertificateAdvice}")];
         // The outermost of this client's errors speaks: where it wraps the server's, its text was written for the user.
         var own = Find<CassandraException>(ex);
-        return own is CassandraServerException server ? [Translate(server)] : [new(Severity.Error, (own ?? ex).Message)];
+        if (own is CassandraServerException server) return [Translate(server)];
+        // Last, after what the loss means for the rows or the batch; Core's line about an SSH tunnel follows it.
+        var more = own is CassandraConnectionLostException { WasClosed: false } ? " " + OnlyThisNode : "";
+        return [new(Severity.Error, (own ?? ex).Message + more)];
     }
 
     static ProviderMessage Translate(CassandraServerException e)

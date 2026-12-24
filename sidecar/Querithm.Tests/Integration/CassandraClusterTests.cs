@@ -244,7 +244,7 @@ public sealed class CassandraClusterTests
         };
         var ran = await h.RunAsync(sid, "SELECT n, body FROM pages WHERE p = 1");
         h.Frames.OnFrame = null;
-        Assert.Equal((ExecState.Failed, "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read."),
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read." + CassandraFailureTests.OneNode),
             (ran.Done.State, ran.Done.Error?.Message));
         Assert.Empty(ran.Warnings);
         var rows = ran.First();
@@ -305,7 +305,7 @@ public sealed class CassandraClusterTests
         foreach (var id in ids)
         {
             var ran = await h.WaitAsync(id);
-            Assert.True((ran.Done.State, ran.Done.Error?.Message) == (ExecState.Failed, "The connection to the server was lost before it answered."), ran.Why);
+            Assert.True((ran.Done.State, ran.Done.Error?.Message) == (ExecState.Failed, "The connection to the server was lost before it answered." + CassandraFailureTests.OneNode), ran.Why);
             Assert.Equal([ExecutionService.WriteOutcomeUnknown], ran.Warnings);
         }
         await DockerAsync("unpause", Container(2));

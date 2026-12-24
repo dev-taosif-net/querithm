@@ -583,7 +583,7 @@ public sealed class CassandraMetadataTests
         var clients = new ObjectRef { Schema = "system_views", Name = "clients", Kind = ObjectKind.Table };
         Assert.StartsWith("/*\nWarning", await Provider.Scripter.ScriptAsync(c, clients, ScriptKind.Create, Bound()));
         foreach (var kind in new[] { ScriptKind.Drop, ScriptKind.DropCreate })
-            Assert.Equal(CassandraScripter.VirtualTable, (await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Scripter.ScriptAsync(c, clients, kind, Bound()))).Message);
+            Assert.Equal("A virtual table belongs to the node itself: no statement can drop or create it.", (await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Scripter.ScriptAsync(c, clients, kind, Bound()))).Message);
     }
 
     [Fact]
@@ -592,7 +592,7 @@ public sealed class CassandraMetadataTests
         await using var server = new Catalog { DescribeError = CqlError.Syntax }.Serve();
         await using var c = await OpenAsync(server, "shop");
         var orders = new ObjectRef { Schema = "shop", Name = "orders", Kind = ObjectKind.Table };
-        Assert.Equal(CassandraMetadata.NoDescribe, (await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Scripter.ScriptAsync(c, orders, ScriptKind.Create, Bound()))).Message);
+        Assert.Equal("This server has no DESCRIBE statement, which Apache Cassandra has since 4.0, so it cannot say how the object was made.", (await Assert.ThrowsAsync<NotSupportedException>(() => Provider.Scripter.ScriptAsync(c, orders, ScriptKind.Create, Bound()))).Message);
         Assert.Equal("DROP TABLE shop.orders;", await Provider.Scripter.ScriptAsync(c, orders, ScriptKind.Drop, Bound()));
     }
 

@@ -86,7 +86,7 @@ public sealed class CassandraRunTests
         var (h, sid) = await OpenAsync(server);
         await using var _ = h;
         var ran = await h.RunAsync(sid, cql);
-        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered." + more), (ran.Done.State, ran.Done.Error?.Message));
+        Assert.Equal((ExecState.Failed, "The connection to the server was lost before it answered." + more + CassandraFailureTests.OneNode), (ran.Done.State, ran.Done.Error?.Message));
         Assert.Equal(told, ran.Warnings);
     }
 
@@ -349,7 +349,8 @@ public sealed class CassandraRunTests
         await using var _ = h;
         var ran = await h.RunAsync(sid, "SELECT n FROM t");
         Assert.Equal(ExecState.Failed, ran.Done.State);
-        Assert.StartsWith(lost ? "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before;" : "the third page fails", ran.Done.Error!.Message);
+        Assert.Equal(lost ? "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read." + CassandraFailureTests.OneNode
+            : "the third page fails", ran.Done.Error?.Message);
         Assert.Equal(Enumerable.Range(0, 110).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)), ran.First());
     }
 

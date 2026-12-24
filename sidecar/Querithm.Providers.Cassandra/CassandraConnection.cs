@@ -318,7 +318,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
             if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             if (_state is not (ConnectionState.Open or ConnectionState.Connecting) || _stream == null)
-                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false);
+                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { WasClosed = true };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
             _flight = flight;

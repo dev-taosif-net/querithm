@@ -241,6 +241,17 @@ public sealed class CassandraSecurityTests : IDisposable
         Assert.Empty(server.Requests);
     }
 
+    /// <summary>A server that hangs up on the first request over TLS: most often it wanted a certificate and says so in no other way.</summary>
+    [Fact]
+    public async Task A_server_that_hangs_up_after_the_handshake_may_want_a_client_certificate()
+    {
+        var (_, certificate) = Certificates();
+        await using var server = new FakeCassandraServer { Certificate = certificate, Respond = (_, peer) => { peer.Drop(); return Task.FromResult(true); } };
+        var ex = Assert.IsType<CassandraConnectException>(await Open(Profile(server, p => p with { TlsMode = TlsMode.Require })));
+        Assert.Equal("The server closed the connection right after the TLS handshake. It may ask for a client certificate. Signing in with a client certificate is not available for Cassandra yet.",
+            Assert.Single(CassandraErrors.Translate(ex)).Message);
+    }
+
     // ---------------------------------------------------------------- the password
 
     [Theory]

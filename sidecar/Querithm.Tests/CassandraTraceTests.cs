@@ -257,7 +257,7 @@ public sealed class CassandraTraceTests
 
     [Theory]
     [InlineData("error", "The trace could not be read: User ro has no SELECT permission")]
-    [InlineData("drop", "The trace could not be read: The connection to the server was lost before it answered.")]
+    [InlineData("drop", "The trace could not be read: The connection to the server was lost before it answered." + CassandraFailureTests.OneNode)]
     [InlineData("other", "The trace could not be read: the server's trace tables are not the ones Cassandra has.")]
     [InlineData("junk", "The trace could not be read: The server sent a reply Querithm cannot read")]
     [InlineData("none", "Tracing was on, but the server sent no trace.")]
