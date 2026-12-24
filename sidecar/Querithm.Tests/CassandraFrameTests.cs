@@ -205,6 +205,24 @@ public sealed class CassandraFrameTests
             Assert.Equal(1, frame.StreamId);
             Assert.True(frame.Body.SequenceEqual(body), $"in pieces of {size}");
         }
+        foreach (var size in new[] { 1, 2, 4, 8 })
+        {
+            using var frame = await CqlFrameIO.ReadAsync(new SlowEnd(Frame(8, body), size), new byte[CqlFrameIO.HeaderBytes], TestContextToken);
+            Assert.True(frame.Body.SequenceEqual(body), $"the end in pieces of {size}");
+        }
+        // The server is gone in the middle of the last bytes.
+        await Assert.ThrowsAsync<EndOfStreamException>(async () => await CqlFrameIO.ReadAsync(
+            new SlowEnd(Frame(8, body[..^3], length: body.Length), 4), new byte[CqlFrameIO.HeaderBytes], TestContextToken));
+    }
+
+    /// <summary>Gives its last 30 bytes in pieces of a chosen size.</summary>
+    sealed class SlowEnd(byte[] bytes, int size) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var far = (int)(Length - Position) - 30;
+            return base.ReadAsync(buffer[..Math.Min(buffer.Length, far > 0 ? far : size)], cancellationToken);
+        }
     }
 
     static CassandraProtocolException Refused(FakeCassandraServer.Body body, byte opcode = FakeCassandraServer.Result, byte flags = 0) =>

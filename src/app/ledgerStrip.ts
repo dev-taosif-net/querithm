@@ -110,7 +110,7 @@ export interface LedgerStripInput {
   compared: number;
   /** The first chip drawn: 0 unless the ledger draws only a part of its chips (`panelKit.tsx` CHIPS_ALL). */
   from?: number;
-  /** Takes the index of the first chip in view after each measure. */
+  /** Takes the index of the first chip in view after each measure, and of a chip just revealed. */
   inView?: { current: number | undefined };
   /** The strip shows chips near an end of the drawn part, and there are more that way; the chip in the middle of the view. */
   onEdge?: (index: number) => void;
@@ -144,16 +144,18 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
   // Schedules a measure without a reveal, while the strip is set up.
   const remeasure = useRef<(() => void) | null>(null);
   const chipAt = (i: number) => latest.current.tablist.current?.children[i - (latest.current.from ?? 0)] as HTMLElement | undefined;
-  // The first chip in view and its distance from the strip's edge, at the last measure: it stays there when the drawn part moves.
+  // The first chip in view at the last measure (or the one revealed since) and its distance from the strip's edge: it stays there when the drawn part moves.
   const anchor = useRef<{ index: number; x: number } | undefined>(undefined);
   const reveal = useCallback((i: number) => {
     const s = latest.current.scroller.current;
     const el = i >= 0 ? chipAt(i) : undefined;
     if (i === latest.current.selectedIndex) keep.current = true;
     if (!s || !el || s.clientWidth <= 0) return;
-    if (latest.current.inView) latest.current.inView.current = i; // the next measure says it exactly; chips may arrive before it
     const to = revealLeft(el.offsetLeft, el.offsetWidth, s.scrollLeft, s.clientWidth, s.scrollWidth - s.clientWidth);
     if (Math.abs(to - s.scrollLeft) >= 1) s.scrollLeft = to;
+    // The next measure says both exactly; chips may arrive, and the drawn part may move, before it.
+    if (latest.current.inView) latest.current.inView.current = i;
+    anchor.current = { index: i, x: el.offsetLeft - s.scrollLeft };
   }, []);
 
   // Observers, listeners and the measure: set up while the strip is drawn.

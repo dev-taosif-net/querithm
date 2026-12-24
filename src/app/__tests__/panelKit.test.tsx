@@ -742,6 +742,8 @@ describe("Chips: a ledger of thousands draws the chips around the view", () => {
     between.rerender(wrap(500, "s499"));
     between.rerender(wrap(560, "s499"));
     expect(drawn()).toContain("s499");
+    lay.flush();
+    expect(lay.inView()).toContain("s499");
     between.unmount();
 
     const next = render(wrap(500, "s300"));
