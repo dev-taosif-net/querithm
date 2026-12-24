@@ -249,10 +249,14 @@ public sealed class TruncatedCellBudget(long limitBytes)
     internal readonly object Gate = new();
     readonly List<TruncatedCellStore> _holders = [];
     long _bytes;
+    long _released;
     long _clock;
 
     public long LimitBytes { get; } = limitBytes;
     public long Bytes { get { lock (Gate) return _bytes; } }
+
+    /// <summary>All bytes given back so far (closed runs, evictions, the idle sweep): it only grows.</summary>
+    public long ReleasedBytes { get { lock (Gate) return _released; } }
 
     internal long Tick() => ++_clock;
 
@@ -282,6 +286,7 @@ public sealed class TruncatedCellBudget(long limitBytes)
     internal void Release(TruncatedCellStore owner, long bytes)
     {
         _bytes -= bytes;
+        _released += bytes;
         _holders.Remove(owner);
     }
 }

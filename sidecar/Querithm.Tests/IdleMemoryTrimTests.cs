@@ -89,6 +89,43 @@ public class IdleMemoryTrimTests
     }
 
     [Fact]
+    public void Kept_values_let_go_while_idle_are_given_back_too()
+    {
+        // The full cells of a large result (query.cell): alive through the trim after the run, dead once its tab closes.
+        var r = new Rig { Live = 300 * MB };
+        long released = 0;
+        var trim = new IdleMemoryTrim(Log.Null, () => r.Allocated, () => r.Committed, () => { r.Collections++; r.Committed = r.Live; }, start: false, released: () => released);
+        r.Allocated += 400 * MB;
+        r.Committed = 430 * MB;
+        for (var i = 0; i < 5; i++) trim.Tick();
+        Assert.Equal((1, 300 * MB), (r.Collections, r.Committed));
+        // Closing the tab allocates nothing.
+        r.Live = 35 * MB;
+        released += 256 * MB;
+        Assert.False(trim.Tick()); // the user may be closing more of them
+        Assert.True(trim.Tick());
+        Assert.Equal((2, 35 * MB), (r.Collections, r.Committed));
+        for (var i = 0; i < 5; i++) Assert.False(trim.Tick()); // once
+        released += 5 * MB; // little: not worth a collection
+        for (var i = 0; i < 5; i++) Assert.False(trim.Tick());
+        Assert.Equal(2, r.Collections);
+    }
+
+    [Fact]
+    public void The_budget_of_kept_cells_says_what_it_let_go()
+    {
+        var budget = new Querithm.Core.Execution.TruncatedCellBudget(100);
+        Querithm.Core.Execution.TruncatedCellStore a = new(budget), b = new(budget);
+        Assert.True(a.TryAdd(0, 0, 0, "a", 60));
+        Assert.Equal((60, 0), (budget.Bytes, budget.ReleasedBytes));
+        Assert.True(b.TryAdd(0, 0, 0, "b", 50)); // a gives way
+        Assert.Equal((50, 60), (budget.Bytes, budget.ReleasedBytes));
+        b.Close();
+        b.Close();
+        Assert.Equal((0, 110), (budget.Bytes, budget.ReleasedBytes));
+    }
+
+    [Fact]
     public void Small_allocations_between_ticks_count_as_quiet()
     {
         var r = new Rig();

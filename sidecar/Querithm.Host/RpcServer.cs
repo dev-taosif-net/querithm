@@ -106,7 +106,7 @@ public sealed class Services : IAsyncDisposable
             Monitors = monitors,
             Banner = banner,
             Diagnostics = diagnostics,
-            MemoryTrim = new IdleMemoryTrim(logs.CreateLogger("memory"), () => executions.AnyActive),
+            MemoryTrim = new IdleMemoryTrim(logs.CreateLogger("memory"), () => executions.AnyActive, () => TruncatedCellBudget.Shared.ReleasedBytes),
         };
     }
 
