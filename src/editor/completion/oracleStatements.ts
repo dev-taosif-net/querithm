@@ -150,14 +150,16 @@ export function oracleBinds(text: string): string[] {
   return out;
 }
 
+/** The statement Execute current statement runs for the cursor at `offset`. */
+export const oracleStatementAt = (text: string, offset: number) => statementHolding(oracleStatements(text), text, offset);
+
 /**
- * The statement Execute current statement runs for the cursor at `offset`: the one holding it (or right after its `;`);
- * in the space between statements, one starting later on the cursor's line, else the one before.
+ * Of a script's statements in order, the one holding `offset` (or right after its `;`); in the space between statements, one
+ * starting later on the cursor's line, else the one before. Null for an empty list.
  */
-export function oracleStatementAt(text: string, offset: number): { start: number; end: number } | null {
-  const list = oracleStatements(text);
+export function statementHolding(list: readonly { start: number; end: number }[], text: string, offset: number): { start: number; end: number } | null {
   const src = typeof text === "string" ? text : "";
-  let before: OracleStatement | null = null;
+  let before: { start: number; end: number } | null = null;
   for (const st of list) {
     // Right after its ; still belongs to the statement it ends (as on the other engines).
     if (offset >= st.start && (offset <= st.end || src.slice(st.end, offset) === ";")) return { start: st.start, end: st.end };

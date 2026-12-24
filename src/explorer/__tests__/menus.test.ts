@@ -114,17 +114,7 @@ describe.each<[Engine, SnapObject["kind"], string | undefined]>([
 });
 
 describe("object menus (Cassandra)", () => {
-  const reason = "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type.";
   beforeEach(() => useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "cassandra", environment: "dev" } as never] }));
-
-  it("Rename and Find usages say why they are off, on a table and on its columns", () => {
-    const menu = objectMenu(objRow(obj("table")));
-    expect(find(menu, "Rename…").unavailable).toBe(reason);
-    expect(find(menu, "Find usages").unavailable).toBe(reason);
-    const leaf = leafMenu({ ...base, t: "leaf", key: "k", text: "id", icon: "column", tone: "muted", obj: obj("table"), profileId: "p", db: "AppDb", column: "id" } as never);
-    expect(find(leaf, "Rename…").unavailable).toBe(reason);
-    expect(find(leaf, "Find usages").unavailable).toBe(reason);
-  });
 
   it("Count rows is off: it would read every partition of the cluster", () => {
     expect(find(objectMenu(objRow(obj("table"))), "Count rows").unavailable).toBe("Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.");
@@ -529,6 +519,15 @@ describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the 
     expect(find(table, "Import data into this table…").unavailable).toBe(reason(caps.import));
     expect(find(table, "Compare data…").unavailable).toBe(reason(caps.dataCompare));
     expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(reason(caps.monitor));
+  });
+
+  it("Find usages and Rename, on a table and on its columns", () => {
+    expect(caps.references.available).toBe(engine !== "cassandra");
+    const leaf = leafMenu({ ...base, t: "leaf", key: "k", text: "id", icon: "column", tone: "muted", obj: obj("table"), profileId: "p", db: "AppDb", column: "id" } as never);
+    for (const menu of [objectMenu(objRow(obj("table"))), leaf]) {
+      expect(find(menu, "Rename…").unavailable).toBe(reason(caps.references));
+      expect(find(menu, "Find usages").unavailable).toBe(reason(caps.references));
+    }
   });
 
   it("before the server reports its capabilities the monitor follows the engine's traits; the others open", () => {

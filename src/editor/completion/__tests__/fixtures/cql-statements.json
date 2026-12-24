@@ -1,0 +1,204 @@
+[
+  {
+    "name": "empty",
+    "text": "",
+    "requests": []
+  },
+  {
+    "name": "semicolons only",
+    "text": " ;; \n;",
+    "requests": []
+  },
+  {
+    "name": "comments only",
+    "text": "-- only a comment\n/* and one more */",
+    "requests": []
+  },
+  {
+    "name": "a byte order mark",
+    "text": "\ufeff",
+    "requests": []
+  },
+  {
+    "name": "a byte order mark before a statement",
+    "text": "\ufeffSELECT 1",
+    "requests": [
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "one statement",
+    "text": "SELECT 1",
+    "requests": [
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "one statement with its semicolon",
+    "text": "SELECT 1;",
+    "requests": [
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "an empty statement between two",
+    "text": "SELECT 1;;SELECT 2 ; ",
+    "requests": [
+      "SELECT 1",
+      "SELECT 2"
+    ]
+  },
+  {
+    "name": "comments between statements",
+    "text": "-- a\nSELECT 1 -- b;\n; // c;\nSELECT 2",
+    "requests": [
+      "SELECT 1",
+      "SELECT 2"
+    ]
+  },
+  {
+    "name": "semicolons in a string and a quoted name",
+    "text": "SELECT ';' FROM t; SELECT \";\" FROM t",
+    "requests": [
+      "SELECT ';' FROM t",
+      "SELECT \";\" FROM t"
+    ]
+  },
+  {
+    "name": "semicolons in a comment and a $$ string",
+    "text": "SELECT /* ; */ 1; SELECT $$;$$ FROM t",
+    "requests": [
+      "SELECT /* ; */ 1",
+      "SELECT $$;$$ FROM t"
+    ]
+  },
+  {
+    "name": "a function body",
+    "text": "CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS $$ int y = x; return y; $$; SELECT 1",
+    "requests": [
+      "CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS $$ int y = x; return y; $$",
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "a batch is one request",
+    "text": "BEGIN BATCH INSERT INTO t (id) VALUES (1); UPDATE t SET v = 'a' WHERE id = 1; APPLY BATCH; SELECT 1",
+    "requests": [
+      "BEGIN BATCH INSERT INTO t (id) VALUES (1); UPDATE t SET v = 'a' WHERE id = 1; APPLY BATCH",
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "a batch without semicolons, and what follows its end",
+    "text": "begin unlogged batch insert into t (id) values (1) apply batch select 1",
+    "requests": [
+      "begin unlogged batch insert into t (id) values (1) apply batch",
+      "select 1"
+    ]
+  },
+  {
+    "name": "a counter batch",
+    "text": "BEGIN COUNTER BATCH UPDATE c SET n = n + 1 WHERE id = 1; APPLY BATCH",
+    "requests": [
+      "BEGIN COUNTER BATCH UPDATE c SET n = n + 1 WHERE id = 1; APPLY BATCH"
+    ]
+  },
+  {
+    "name": "comments inside a batch's words",
+    "text": "BEGIN/**/BATCH USING TIMESTAMP 1 INSERT INTO t (id) VALUES (1); APPLY -- x\n BATCH",
+    "requests": [
+      "BEGIN/**/BATCH USING TIMESTAMP 1 INSERT INTO t (id) VALUES (1); APPLY -- x\n BATCH"
+    ]
+  },
+  {
+    "name": "APPLY BATCH in a string",
+    "text": "BEGIN BATCH UPDATE t SET v = 'APPLY BATCH' WHERE id = 1; APPLY BATCH;",
+    "requests": [
+      "BEGIN BATCH UPDATE t SET v = 'APPLY BATCH' WHERE id = 1; APPLY BATCH"
+    ]
+  },
+  {
+    "name": "a batch behind a statement without its semicolon: its writes must not go out one by one",
+    "text": "SELECT 1 BEGIN BATCH DELETE FROM t WHERE id = 1; APPLY BATCH",
+    "requests": [
+      "SELECT 1 BEGIN BATCH DELETE FROM t WHERE id = 1; APPLY BATCH"
+    ]
+  },
+  {
+    "name": "a batch after a statement",
+    "text": "SELECT * FROM t; BEGIN UNLOGGED BATCH USING TIMESTAMP 5\nUPDATE t SET a = 1 WHERE id = 1;\nDELETE FROM t WHERE id = 2;\nAPPLY BATCH;",
+    "requests": [
+      "SELECT * FROM t",
+      "BEGIN UNLOGGED BATCH USING TIMESTAMP 5\nUPDATE t SET a = 1 WHERE id = 1;\nDELETE FROM t WHERE id = 2;\nAPPLY BATCH"
+    ]
+  },
+  {
+    "name": "a batch without its APPLY BATCH runs to the end",
+    "text": "BEGIN BATCH INSERT INTO t (id) VALUES (1); INSERT INTO t (id) VALUES (2); SELECT 1",
+    "requests": [
+      "BEGIN BATCH INSERT INTO t (id) VALUES (1); INSERT INTO t (id) VALUES (2); SELECT 1"
+    ]
+  },
+  {
+    "name": "two batches",
+    "text": "BEGIN BATCH DELETE FROM t WHERE id = 1; APPLY BATCH BEGIN BATCH DELETE FROM t WHERE id = 2; APPLY BATCH",
+    "requests": [
+      "BEGIN BATCH DELETE FROM t WHERE id = 1; APPLY BATCH",
+      "BEGIN BATCH DELETE FROM t WHERE id = 2; APPLY BATCH"
+    ]
+  },
+  {
+    "name": "BEGIN and BATCH on two sides of a semicolon",
+    "text": "BEGIN; BATCH; SELECT 1",
+    "requests": [
+      "BEGIN",
+      "BATCH",
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "BATCH as a quoted name",
+    "text": "SELECT begin, \"batch\" FROM t; SELECT 1",
+    "requests": [
+      "SELECT begin, \"batch\" FROM t",
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "conditions and other words that start a statement in SQL",
+    "text": "INSERT INTO t (id) VALUES (1) IF NOT EXISTS; UPDATE t SET a = 1 WHERE id = 1 IF a = 2; ALTER TABLE t DROP c",
+    "requests": [
+      "INSERT INTO t (id) VALUES (1) IF NOT EXISTS",
+      "UPDATE t SET a = 1 WHERE id = 1 IF a = 2",
+      "ALTER TABLE t DROP c"
+    ]
+  },
+  {
+    "name": "an open comment goes along: without it the DELETE is wider than what is read",
+    "text": "DELETE FROM t WHERE id = 1 /* AND ck = 2",
+    "requests": [
+      "DELETE FROM t WHERE id = 1 /* AND ck = 2"
+    ]
+  },
+  {
+    "name": "an open comment inside a batch",
+    "text": "BEGIN BATCH DELETE FROM t WHERE id = 1; /* x",
+    "requests": [
+      "BEGIN BATCH DELETE FROM t WHERE id = 1; /* x"
+    ]
+  },
+  {
+    "name": "an open comment after the last statement",
+    "text": "SELECT 1; /* open",
+    "requests": [
+      "SELECT 1"
+    ]
+  },
+  {
+    "name": "an open string",
+    "text": "SELECT 'a; b",
+    "requests": [
+      "SELECT 'a; b"
+    ]
+  }
+]

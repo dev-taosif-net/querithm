@@ -93,9 +93,9 @@ function takeApart(t: Token): Token[] {
 
 /**
  * `(int)`, `(frozen<list<text>>)` before a value: a group that starts with a name, is not a call's and holds no other group.
- * A constant word starts a tuple instead: `(null, 1)`.
+ * A constant word starts a tuple instead: `(null, 1)`, and so does a uuid, which the lexer reads as a name, a '-', and so on.
  */
 function isCast(code: Token[], open: number, close: number): boolean {
   const before = code[open - 1];
-  return close > open + 1 && isName(code[open + 1]) && !(isName(before) || before?.upper === "TOKEN");
+  return close > open + 1 && isName(code[open + 1]) && sign(code[open + 2]) !== "-" && !(isName(before) || before?.upper === "TOKEN");
 }

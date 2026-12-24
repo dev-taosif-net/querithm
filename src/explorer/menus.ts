@@ -52,10 +52,6 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   // Phase D8: no stored procedures; a function is called in a SELECT over a table's rows, which no template can name.
   cassandra: null,
 };
-/** Phase D8: the sidecar's CassandraUnavailable.ReferencesReason, for tables and columns alike. */
-const CASSANDRA_REFERENCES = "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type.";
-/** Engines without Find usages, with the sidecar's reason. */
-const FIND_USAGES_REFUSAL: Partial<Record<Engine, string>> = { cassandra: CASSANDRA_REFERENCES };
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
  * Rename… instead of an error after the dialog opens. Completion Phase 2 slice 1b added SQLite and DuckDB.
@@ -78,7 +74,8 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
   // Phase D6: ALTER … RENAME for every kind; the sidecar refuses a rename a view or routine reads (CockroachDB keeps
   // those references and refuses the rename itself), with their names.
   cockroachDb: () => undefined,
-  cassandra: () => CASSANDRA_REFERENCES,
+  // Phase D8: neither usages nor rename; the server's `references` capability says why, for columns too.
+  cassandra: () => undefined,
 };
 
 /**
@@ -98,7 +95,6 @@ export const COLUMN_RENAME_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) =>
   mySql: (kind) => (kind === "view" ? "MySQL and MariaDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   tiDb: (kind) => (kind === "view" ? "TiDB cannot rename a column of a view; name it with AS in the view's definition" : undefined),
   oracle: (kind) => (kind === "view" ? "Oracle cannot rename a column of a view; name it with AS in the view's definition" : undefined),
-  cassandra: () => CASSANDRA_REFERENCES,
   mssql: (kind) =>
     kind === "view"
       ? "SQL Server cannot rename a column of a view for good (sp_rename leaves the view's definition, which gives the old name back); name it with AS in the view's definition"
@@ -193,8 +189,6 @@ const importInto = (profileId: string, database: string, target: { schema?: stri
 
 const refreshDb = (profileId: string, db: string) => item(`Refresh “${db}”`, () => void useSnapshots.getState().refresh(profileId, db, false), { hint: "F5" });
 
-const noUsages = (engine: Engine | undefined) => (engine ? FIND_USAGES_REFUSAL[engine] : undefined);
-
 export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[] {
   const { profileId, db, obj: o } = row;
   const engine = useProfiles.getState().byId(profileId)?.engine;
@@ -231,9 +225,9 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
       : o.kind === "foreignServer" ? "Not available for foreign servers"
       : isPackage(o) ? PACKAGE_REFACTOR
       : waiting;
-    out.push(item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), { hint: "Shift+F12", unavailable: noRefactor ?? noUsages(engine) }));
+    out.push(item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), { hint: "Shift+F12", unavailable: noRefactor ?? refused(profileId, "references") }));
     out.push(item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), {
-      hint: "F2", unavailable: noRefactor ?? (engine ? RENAME_REFUSAL[engine](o.kind) : undefined),
+      hint: "F2", unavailable: noRefactor ?? refused(profileId, "references") ?? (engine ? RENAME_REFUSAL[engine](o.kind) : undefined),
     }));
   }
   if (!isExternal(o)) {
@@ -362,9 +356,9 @@ export function leafMenu(row: RowOf<"leaf">): MenuEntry[] {
     item("Insert name", () => insertText(name), { hint: "Ctrl+Enter" }),
     item("Copy name", () => void copyText(column), { hint: "Ctrl+C" }),
     "sep",
-    item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), { hint: "Shift+F12", unavailable: waiting ?? noUsages(engine) }),
+    item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), { hint: "Shift+F12", unavailable: waiting ?? refused(profileId, "references") }),
     item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), {
-      hint: "F2", unavailable: waiting ?? (engine ? COLUMN_RENAME_REFUSAL[engine]?.(o.kind) : undefined),
+      hint: "F2", unavailable: waiting ?? refused(profileId, "references") ?? (engine ? COLUMN_RENAME_REFUSAL[engine]?.(o.kind) : undefined),
     }),
   ];
 }

@@ -11,6 +11,7 @@ import {
 import { ALL_KINDS, findObject, tableHit, type TableHit } from "./schemaIndex";
 import { assertNever, DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
 import { cqlParams } from "./cqlParams";
+import { cqlStatementAt } from "./cqlStatements";
 import { oracleBinds, oracleStatementAt } from "./oracleStatements";
 
 const norm = knownDialect;
@@ -24,6 +25,8 @@ export function statementBoundsAt(text: string, offset: number, dialect: Dialect
   try {
     // Oracle: SQL*Plus boundaries (a PL/SQL unit runs to its / line, ; inside it ends nothing), as the sidecar splits.
     if (norm(dialect) === "oracle") return oracleStatementAt(src, off) ?? { start: off, end: off };
+    // CQL: only `;` ends a statement, and a batch is one, its writes included.
+    if (norm(dialect) === "cql") return cqlStatementAt(src, off) ?? { start: off, end: off };
     const T = getStream(src, norm(dialect)).code;
     let k = lastStartingBefore(T, off);
     if (k >= 0 && T[k].end < off) {

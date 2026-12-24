@@ -27,6 +27,11 @@ describe("CQL bind markers", () => {
     expect(markers("SELECT {street:x, city: :c} FROM t")).toEqual([":c"]);
   });
 
+  it("a tuple whose first value is a uuid is a value, whatever character it starts with", () => {
+    expect(markers("SELECT {(50e84000-e29b-41d4-a716-446655440000, 1): :v} FROM t")).toEqual([":v"]);
+    expect(markers("SELECT {(a50e8400-e29b-41d4-a716-446655440000, 1): :v} FROM t")).toEqual([":v"]);
+  });
+
   it("a cast in front of a map's value or a marker is no value of its own", () => {
     expect(markers("SELECT {(int) :k : (text) :v} FROM t")).toEqual([":k", ":v"]);
     expect(markers("SELECT (frozen<list<text>>) :v FROM t")).toEqual([":v"]);
