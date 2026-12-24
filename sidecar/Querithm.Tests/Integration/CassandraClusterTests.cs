@@ -275,12 +275,16 @@ public sealed class CassandraClusterTests
         return tabs;
     }
 
-    /// <summary>Each of the counters of <see cref="CountersAsync"/> moved once or, its outcome being open, not at all; at least one did.</summary>
-    static async Task NoneCountedTwiceAsync(TestCassandra.Host h, string sid, string table, int count)
+    /// <summary>
+    /// Each of the counters of <see cref="CountersAsync"/> moved once or, its outcome being open, not at all; at least one did.
+    /// Those the server <paramref name="confirmed"/> moved.
+    /// </summary>
+    static async Task NoneCountedTwiceAsync(TestCassandra.Host h, string sid, string table, int count, params int[] confirmed)
     {
         var values = new List<string>();
         for (var k = 0; k < count; k++) values.Add((await h.OkAsync(sid, $"SELECT c FROM {table} WHERE k = {k}")).First() is [{ } v] ? v : "0");
-        Assert.True(values.All(v => v is "0" or "1") && values.Contains("1"), $"the counters: {string.Join(' ', values)}");
+        Assert.True(values.All(v => v is "0" or "1") && values.Contains("1") && confirmed.All(k => values[k] == "1"),
+            $"the counters: {string.Join(' ', values)}; confirmed: {string.Join(' ', confirmed)}");
     }
 
     [IntegrationFact(Switch)]
@@ -331,16 +335,25 @@ public sealed class CassandraClusterTests
         var plain = await FailsAsync(h, all, "INSERT INTO silent (k, v) VALUES (1, 'x')");
         Assert.Equal(timedOut, plain.Error);
         Assert.Equal([ExecutionService.WriteOutcomeUnknown], plain.Warnings);
-        foreach (var id in ids)
+        // A counter that another node applied first can come back as done although the silent one never answered: when that node's
+        // own wait ends, 5.0.9 reports to ours without saying how it ended (cqlsh shows the same). Querithm tells what the server said.
+        var confirmed = new List<int>();
+        for (var k = 0; k < count; k++)
         {
-            var ran = await h.WaitAsync(id);
+            var ran = await h.WaitAsync(ids[k]);
+            if (ran.Done.State == ExecState.Done)
+            {
+                Assert.Empty(ran.Warnings);
+                confirmed.Add(k);
+                continue;
+            }
             Assert.True(ran.Done.State == ExecState.Failed && ran.Done.Error?.Message.StartsWith("The write timed out on the server", StringComparison.Ordinal) == true, ran.Why);
             Assert.Equal([ExecutionService.WriteOutcomeUnknown], ran.Warnings);
         }
         await AllUpAsync();
         // The write stands, as the warning allowed for.
         Assert.Equal(["x"], (await h.OkAsync(all, "SELECT v FROM silent WHERE k = 1")).First());
-        await NoneCountedTwiceAsync(h, all, "silent_hits", count);
+        await NoneCountedTwiceAsync(h, all, "silent_hits", count, [.. confirmed]);
         await NobodyElseWasAskedAsync(2, 3);
     }
 
