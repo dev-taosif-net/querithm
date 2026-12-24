@@ -800,6 +800,7 @@ describe("hover provider", () => {
   // OPEN-ITEMS 2026-12-08 (4): the column hover was tested on SQL Server and PostgreSQL only; each engine resolves the
   // alias and folds names its own way (Oracle upper case, ClickHouse exact).
   it.each(DIALECT_LIST)("%s: a column's hover shows its type, nullability and key, through the alias", (dialect) => {
+    const alias = dialect !== "cql"; // CQL has none
     const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
     const tabId = `hov-${dialect}-${++seq}`;
     const N = (s: string) => (dialect === "oracle" ? s.toUpperCase() : s);
@@ -809,7 +810,7 @@ describe("hover provider", () => {
     const idx = buildSchemaIndex({ profileId: "hov", database: "d", status: "fresh", fks: [], objects: [
       { id: 1, schema: N("s"), name: N("orders"), kind: "table", columns: [col("order_no", "int", true, 1), col("note", "text", false, 2)] }] }, dialect, ["d"]);
     useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("hov", "d")]: { key: snapKey("hov", "d"), profileId: "hov", database: "d", status: "fresh", index: idx, version: 1 } } });
-    const text = "select o.order_no, o.note from s.orders o";
+    const text = alias ? "select o.order_no, o.note from s.orders o" : "select order_no, note from s.orders";
     const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
     m.tabId = tabId;
     try {
@@ -844,11 +845,12 @@ describe("hover provider", () => {
       return m;
     };
     try {
-      const text = "select o. from s.orders o";
+      const alias = dialect !== "cql"; // CQL has none
+      const text = alias ? "select o. from s.orders o" : "select  from s.orders";
       const m = model(text);
-      const rows = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, text.indexOf("o.") + 2)).suggestions;
+      const rows = completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, alias ? text.indexOf("o.") + 2 : 7)).suggestions;
       const row = (name: string) => rows.find((s: any) => s.label.label === N(name));
-      const source = `o: ${N("s")}.${N("orders")}`;
+      const source = `${alias ? "o: " : ""}${N("s")}.${N("orders")}`;
       expect(row("order_no").label.detail, dialect).toBe("bigint");
       expect(row("order_no").label.description, dialect).toBe(`PK · identity · ${source}`); // a key says no `not null`
       expect(row("note").label.detail, dialect).toBe("varchar(30)");
@@ -1662,7 +1664,15 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       `${from} where ebi.EmployeeId = 1 and |ebi.Age > 1`,
       `${from} where ebi.EmployeeId is distinct `,
     ];
-    for (const d of DIALECT_LIST) {
+    // Statements of one table have no alias, OR, BETWEEN, CASE or join to open a list after: their own places are below.
+    const SQL = DIALECT_LIST.filter((d) => d !== "cql");
+    it("CQL: a space opens the list where a name goes; not for a word, nor for a literal", () => {
+      for (const text of ["select ", "select distinct ", "select a, ", "select count( ", "select * from ", "select * from t where ", "select * from t where a = 1 and ", "select * from t order by ", "update t set ",
+        "insert into t ( ", "delete from t where |;", "begin batch update "]) expect(opens("cql", text), text).toBe(true);
+      for (const text of ["select * ", "select a ", "select * from t ", "select * from t where a ", "select * from t where a = ", "select * from t where a in ( ", "select * from t where a = 1 ", "select * from t order by a ",
+        "insert into t (a) values ( ", "update t set a = 'x ", "select a as ", "create table t (a "]) expect(opens("cql", text), text).toBe(text === "create table t (a ");
+    });
+    for (const d of SQL) {
       it(d, () => {
         for (const text of OPEN) expect(opens(d, text), `${d}: ${JSON.stringify(text)}`).toBe(true);
         for (const text of CLOSED) expect(opens(d, text), `${d}: ${JSON.stringify(text)}`).toBe(false);
@@ -1678,7 +1688,7 @@ describe("completion provider: merge, quoting, trigger and range (review regress
 
     // OPEN-ITEMS 2026-12-14 (7): THEN / ELSE open a list inside a CASE expression only; a statement or a MERGE clause
     // comes after the others. Every dialect that has them.
-    it.each(DIALECT_LIST)("%s: THEN / ELSE inside a CASE open a list; after IF … THEN, a statement-level ELSE or MERGE's WHEN … THEN none", (d) => {
+    it.each(SQL)("%s: THEN / ELSE inside a CASE open a list; after IF … THEN, a statement-level ELSE or MERGE's WHEN … THEN none", (d) => {
       for (const text of [
         "select case when a = 1 then ", "select case when a = 1 then 1 else ", "select case a when 1 then ",
         "select case when a = 1 then case when b = 2 then ", "select case when (a) = 1 then ",
@@ -1717,7 +1727,7 @@ describe("completion provider: merge, quoting, trigger and range (review regress
       }
     });
     // OPEN-ITEMS 2026-12-14 (9): a keyword comes next after these, never a column.
-    it.each(DIALECT_LIST)("%s: no list after OVER (, ROWS / RANGE BETWEEN, a foreign key's REFERENCES … ON, ON CONFLICT (", (d) => {
+    it.each(SQL)("%s: no list after OVER (, ROWS / RANGE BETWEEN, a foreign key's REFERENCES … ON, ON CONFLICT (", (d) => {
       for (const text of [
         "select row_number() over ( ", "select sum(a) over (order by a rows between ", "select sum(a) over (order by a range between ",
         "create table t (a int references u(b) on ", "create table t (a int, foreign key (a) references s.u (b) on ", "create table t (a int references u on ", "create table t (a int references u (b) match full on ",
@@ -1735,7 +1745,7 @@ describe("completion provider: merge, quoting, trigger and range (review regress
         ["tsql", "select * from t where a !< "], ["tsql", "select * from t where a !> "], ["tsql", "set @x += "], ["tsql", "set @x -= "],
       ] as const) expect(opens(d, text), `${d}: ${text}`).toBe(true);
     });
-    it.each(DIALECT_LIST)("%s: SELECT ALL starts the select list (like SELECT DISTINCT)", (d) => {
+    it.each(SQL)("%s: SELECT ALL starts the select list (like SELECT DISTINCT)", (d) => {
       expect(opens(d, "select all ")).toBe(true);
       expect(opens(d, "select a, all ")).toBe(false); // ALL after anything but SELECT or ( is no select-list start
     });
@@ -2102,8 +2112,9 @@ describe("Enter always reaches the editor: no list opened from code takes it", (
       useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "cov", database: "d" } as never } });
       const m = new FakeModel(head, lang, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
       m.tabId = tabId;
+      // `sum`: something of tier 1's for `s` and `su` in a dialect with no keyword there (CQL), and nothing for `s_zz`.
       const idx = buildSchemaIndex({ profileId: "cov", database: "d", status: "fresh", fks: [], objects: [
-        { id: 1, schema: "x", name: "t", kind: "table", columns: [{ name: "id", type: "int", nullable: false, identity: false, computed: false, pk: true, ordinal: 1 }] }] }, dialect, ["d"]);
+        { id: 1, schema: dialect === "cql" ? "d" : "x", name: "t", kind: "table", columns: ["id", "sum"].map((name, i) => ({ name, type: "int", nullable: false, identity: false, computed: false, pk: i === 0, ordinal: i + 1 })) }] }, dialect, ["d"]);
       useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("cov", "d")]: { key: snapKey("cov", "d"), profileId: "cov", database: "d", status: "fresh", index: idx, version: 1 } } });
       editor.model = m;
       const listed: number[] = [];

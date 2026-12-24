@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { SnapColumn } from "../../ipc/contract";
 import { columnLines, columnsTable, commentLine, mdCell, mdCode, mdFence, mdText, objectExtras, objectHeader, paramText, plainText } from "../hoverMarkdown";
 
 describe("hover markdown escaping (L10)", () => {
@@ -108,6 +109,26 @@ describe("descriptions, indexes, enum values and parameter defaults (completion 
     expect(t).toContain("| b | `int` | *null* |  |");
     expect(t).toContain("| c | `int` | *null* | a\\|b |");
     expect(columnLines("dbo.t.c", col("c", "Gross"))).toContain("*Gross*");
+  });
+
+  it("a column with a part in the key says it in place of null or not null, and the others say nothing", () => {
+    const col = (name: string, type: string, o: Partial<SnapColumn> = {}): SnapColumn => ({ name, type, nullable: !o.pk, identity: false, computed: false, pk: false, ordinal: 1, ...o });
+    const columns = [col("sensor", "uuid", { pk: true, keyRole: "partition", keyPosition: 1 }), col("at", "timestamp", { pk: true, keyRole: "clustering", keyPosition: 1, keyDescending: true }), col("site", "text", { keyRole: "static" }), col("note", "text")];
+    expect(columnsTable(columns)[0].split("\n")).toEqual([
+      "| Column | Type | Key |", "|:---|:---|:---|", "| **🔑 sensor** | `uuid` | partition key 1 |", "| **🔑 at** | `timestamp` | clustering ↓ |", "| site | `text` | static |", "| note | `text` |  |",
+    ]);
+    expect(columnLines("shop.readings.sensor", columns[0])[1]).toContain("partition key 1");
+    expect(columnsTable([col("note", "text")])[0]).toContain("Nullability"); // no part known: as on every engine
+  });
+
+  it("a type has fields, not columns", () => {
+    const fields = [1, 2, 3].map((n): SnapColumn => ({ name: `f${n}`, type: "text", nullable: true, identity: false, computed: false, pk: false, ordinal: n }));
+    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields })).toBe("**shop.address** · *type · 3 fields*");
+    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields.slice(1, 2) })).toBe("**shop.address** · *type · 1 field*");
+    expect(objectHeader({ schema: "shop", name: "orders", kind: "table", columns: fields })).toContain("3 columns");
+    const table = columnsTable(fields, 2, "type");
+    expect(table[0]).toContain("| Field | Type |");
+    expect(table[1]).toBe("*…and 1 more fields*");
   });
 
   it("shows one column as a one-row table, like a table's hover, with its key, reference, default and description", () => {

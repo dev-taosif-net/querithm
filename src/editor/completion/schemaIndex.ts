@@ -1,7 +1,7 @@
 // O(1) lookups over one (profile, database) SchemaSnapshot for tier-1 completion (§9).
 import type { Dialect, ObjectKind, SchemaSnapshot, SnapFk, SnapObject } from "../../ipc/contract";
 import type { NameMatch, SchemaIndex, TableInScope } from "./types";
-import { DIALECTS, foldIdentifier, grammarDialect, knownDialect, nameKey } from "../../engines";
+import { DIALECTS, databaseIsSchema, foldIdentifier, grammarDialect, knownDialect, nameKey } from "../../engines";
 
 /**
  * `loginSchema`: the signed-in user's schema, for a dialect where unqualified names resolve to it (Oracle,
@@ -64,6 +64,7 @@ export function buildSchemaIndex(snapshot: SchemaSnapshot, dialect: Dialect, dat
     defaultSchema,
     searchPath,
     ...(ansiQuotes ? { ansiQuotes } : {}),
+    ...(snapshot?.serverVersion ? { serverVersion: snapshot.serverVersion } : {}),
   };
 }
 
@@ -187,7 +188,7 @@ export function tableOf(
   const obj = findObject(idx, name, schema, kinds);
   if (obj) return { obj, idx };
   if (!schema || t.database) return undefined;
-  if (d === "mySql" || d === "clickHouse") {
+  if (databaseIsSchema(d)) {
     return sameSchema(idx, schema, idx.database) || (d === "mySql" && BUNDLED_DATABASES.has(schema.toLowerCase())) ? undefined : inOther(schema, schema);
   }
   if (d !== "cockroachDb") return undefined;

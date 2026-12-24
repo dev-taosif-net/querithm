@@ -821,7 +821,7 @@ function hoverOf(text: string, offset: number, ctx: DocContext, schema: SchemaIn
       lines.push(mdFence("sql", o.params.map(paramText).join(",\n") + (o.returnType ? `\nRETURNS ${oneLine(o.returnType)}` : "")));
     } else if (o.returnType && o.kind !== "type") lines.push(`returns ${mdCode(o.returnType)}`);
     lines.push(...objectExtras(o));
-    if (o.columns?.length) lines.push(...columnsTable(o.columns));
+    if (o.columns?.length) lines.push(...columnsTable(o.columns, 25, o.kind));
   } else if (r.variable) {
     return null;
   }

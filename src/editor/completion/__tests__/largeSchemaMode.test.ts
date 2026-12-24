@@ -15,7 +15,7 @@ import type { SchemaIndex } from "../types";
 import { at } from "./fixture";
 
 const N = (d: Dialect, s: string) => (d === "oracle" ? s.toUpperCase() : s);
-const schemaOf = (d: Dialect) => (d === "tsql" ? "dbo" : d === "mySql" || d === "clickHouse" ? "shop" : d === "oracle" ? "APP" : d === "pg" || d === "cockroachDb" ? "public" : "main");
+const schemaOf = (d: Dialect) => (d === "tsql" ? "dbo" : d === "mySql" || d === "clickHouse" || d === "cql" ? "shop" : d === "oracle" ? "APP" : d === "pg" || d === "cockroachDb" ? "public" : "main");
 const DETAILS = ["columns", "params", "indexes", "members", "comment"] as const;
 
 /** orders (id, customer_id, total), customers (id, name), big (a view), pay(a, b): by name, and how their details arrive. */
@@ -54,9 +54,12 @@ const labels = (r: ReturnType<typeof run>) => r.items.map((i) => `${i.kind}:${i.
 const path = (d: Dialect, name: string) => `${schemaOf(d)}.${N(d, name)}`;
 
 const COLUMN_SLOTS = ["SELECT o.| FROM orders o", "SELECT | FROM orders o", "SELECT * FROM orders WHERE |", "SELECT * FROM orders o ORDER BY |", "UPDATE orders SET |", "INSERT INTO orders (|", "SELECT * FROM big b WHERE b.|"];
+/** CQL has no alias (nor a join, below). */
+const slotsOf = (d: Dialect) => (d === "cql" ? [...COLUMN_SLOTS.filter((s) => !/ [ob]\b/.test(s)), "SELECT * FROM big WHERE |"] : COLUMN_SLOTS);
+const c = (d: Dialect, aliased: string) => (d === "cql" ? aliased.replace("c.", "").replace(/ [oc]$/, "") : aliased);
 
 describe.each(DIALECT_LIST)("%s: a schema sent by name", (d) => {
-  it.each(COLUMN_SLOTS)("%s waits for the table's columns, and lists them when they are in", (sql) => {
+  it.each(slotsOf(d))("%s waits for the table's columns, and lists them when they are in", (sql) => {
     const { idx, whole, asked, fill } = byName(d);
     const name = sql.includes("big") ? "big" : "orders";
     const first = run(d, sql, idx);
@@ -86,7 +89,7 @@ describe.each(DIALECT_LIST)("%s: a schema sent by name", (d) => {
     expect(doc).toContain("about orders");
   });
 
-  it("joins by foreign key at once, and by column name once both tables are read", () => {
+  it.skipIf(d === "cql")("joins by foreign key at once, and by column name once both tables are read", () => {
     const { idx, asked, fill } = byName(d);
     let held: SchemaIndex = idx;
     const joins = () => run(d, "SELECT * FROM orders o JOIN |", held).items.filter((i) => i.kind === "snippet").map((i) => i.label);
@@ -106,12 +109,12 @@ describe.each(DIALECT_LIST)("%s: a schema sent by name", (d) => {
   it("says why when they cannot be read", () => {
     const { idx, fail } = byName(d);
     fail("the store is locked");
-    expect(run(d, "SELECT o.| FROM orders o", idx).pending).toEqual([{ name: path(d, "orders"), what: "columns", error: "the store is locked" }]);
+    expect(run(d, slotsOf(d)[0], idx).pending).toEqual([{ name: path(d, "orders"), what: "columns", error: "the store is locked" }]);
   });
 
   it("the column picker, * expansion, hover and parameter hints read what the statement names first", async () => {
     const { idx, whole, asked } = byName(d);
-    const text = "SELECT * FROM orders o";
+    const text = c(d, "SELECT * FROM orders o");
     const star = text.indexOf("*");
     expect(expandWildcardAtOffset(text, star, d, idx)).toBeNull();
     expect(columnChoices(text, star, d, idx)).toBeNull();
@@ -123,7 +126,7 @@ describe.each(DIALECT_LIST)("%s: a schema sent by name", (d) => {
     expect(columnChoices(text, star, d, idx)).toEqual(columnChoices(text, star, d, whole));
     expect(readPending(text, [star], d, () => idx)).toBeUndefined(); // nothing left: no promise
 
-    const join = "SELECT c.name FROM customers c";
+    const join = c(d, "SELECT c.name FROM customers c");
     const on = join.indexOf("name") + 2;
     expect(resolveObjectAt(join, on, d, idx)).toBeNull();
     await readPending(join, [on], d, () => idx);

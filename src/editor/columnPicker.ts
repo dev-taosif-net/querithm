@@ -8,11 +8,13 @@ import { objectPath, scopeNames, synonymTarget, tableHit } from "./completion/sc
 import { quoteIdentifier } from "./completion/quoteIdentifier";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { DIALECTS, nameKey } from "../engines";
+import { typeWithRole } from "../explorer/keyRole";
 
 export interface PickerColumn {
   name: string;
   /** What is inserted for it: quoted as the dialect needs, qualified when several tables are in scope or the one has an alias. */
   insert: string;
+  /** With its part in the key where the engine has such parts (keyRole.ts). */
   type: string;
   nullable: boolean;
   pk: boolean;
@@ -43,7 +45,7 @@ export function columnChoices(text: string, offset: number, dialect: Dialect, sc
   const region = sqlRegionAtOffset(text, offset, dialect);
   const ctx = scan(region.text, region.offset, dialect, schema);
   if (!schema) return null;
-  const col = (c: SnapColumn, insert: string): PickerColumn => ({ name: c.name, insert, type: c.type, nullable: c.nullable, pk: c.pk });
+  const col = (c: SnapColumn, insert: string): PickerColumn => ({ name: c.name, insert, type: typeWithRole(c), nullable: c.nullable, pk: c.pk });
 
   if (ctx.clause === "insertColumns" && ctx.insertTarget) {
     // Oracle `emp@remote`: another database's table, whose columns the snapshot does not hold.

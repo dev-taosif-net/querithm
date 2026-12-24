@@ -13,6 +13,7 @@ import { oneTypo, TYPO_MIN, typoOfWord } from "./typo";
 import { followRank, isLeftOut, isWritten, itemFit, keywordFit, missingWords, type Fit, type Follow } from "./follow";
 import { lastStartingBefore } from "./scanner";
 import { postfixBody, postfixLabel } from "./postfix";
+import type { SinglePlace } from "./singleTable";
 import { withoutSelection } from "./surround";
 import { sqlRegionAtOffset } from "./sqlRegion";
 
@@ -39,12 +40,14 @@ const EXPRESSION_CLAUSES = new Set(["select", "where", "on", "having", "groupBy"
  * anywhere (`triggerCharacter` undefined). `startsExpression` is asked last, and only then (it reads the tokens before
  * the caret).
  */
-export function opensList(triggerCharacter: string | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string; special?: { kind: string } }, startsExpression: () => boolean): boolean {
+export function opensList(triggerCharacter: string | undefined, ctx: { clause: string; slot?: string; prefix: string; qualifier?: string; special?: { kind: string }; single?: SinglePlace }, startsExpression: () => boolean): boolean {
   if (triggerCharacter !== " " && triggerCharacter !== ",") return true;
   if (ctx.prefix || ctx.qualifier !== undefined) return true;
   // A context-breadth slot (`DROP VIEW |`, `COLLATE |`, `SET |`) has its own list; "none" is a new name.
   if (ctx.special) return ctx.special.kind !== "none";
   if (triggerCharacter !== " " || ctx.slot !== undefined) return false;
+  // One table a statement: a space opens the list where a name goes (singleTable.ts), not for the next word nor a literal.
+  if (ctx.single) { const p = ctx.single; return !!(p.columns || p.tables || p.objects || p.types || (p.keyspaces && !p.start)); }
   if (SPACE_TRIGGER_CLAUSES.has(ctx.clause)) return true;
   return EXPRESSION_CLAUSES.has(ctx.clause) && startsExpression();
 }
@@ -543,6 +546,7 @@ export function offersSnippets(context: CompletionResult["context"], range: Word
   // A snippet is a statement: none after a finished value (unless another statement may start), nor for the rest of a
   // compound, nor as a value, but for the query in parentheses.
   const f = context.follow;
+  if (context.single && !(context.single.start || context.single.columns || context.single.functions)) return false;
   if (f?.certain && ((f.state === "after" && !f.nextStatement) || f.state === "words" || (f.state === "value" && !f.place!.opened))) return false;
   return context.slot !== "alias" && context.slot !== "name" && !range.open && context.special === undefined && !context.afterOperand;
 }

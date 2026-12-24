@@ -2,7 +2,7 @@
 // the helpers keep today's SQL Server / PostgreSQL decisions, and SQLite / MySQL get their own.
 import { describe, expect, it } from "vitest";
 import { DialectValues, EngineValues, type Dialect, type Engine } from "../ipc/contract";
-import { actualPlanWithRun, assertNever, DEFAULT_DIALECT, DEFAULT_ENGINE, DELIMIT, DIALECT_LIST, dialectForLanguage, dialectOf, dialectOfLanguage, DIALECTS, type DialectTraits, ENGINE_LIST, engineNames, ENGINES, ENGINES_BY_PLACE, engineTraits, type EngineTraits, foldIdentifier, isDialect, isEngine, isLocalEngine, knownDialect, knownEngine, languageOf, LOCAL_ENGINES, pgFamily, SERVER_ENGINES } from "../engines";
+import { actualPlanWithRun, assertNever, databaseIsSchema, DEFAULT_DIALECT, DEFAULT_ENGINE, DELIMIT, DIALECT_LIST, dialectForLanguage, dialectOf, dialectOfLanguage, DIALECTS, type DialectTraits, ENGINE_LIST, engineNames, ENGINES, ENGINES_BY_PLACE, engineTraits, type EngineTraits, foldIdentifier, isDialect, isEngine, isLocalEngine, knownDialect, knownEngine, languageOf, LOCAL_ENGINES, pgFamily, SERVER_ENGINES } from "../engines";
 
 // One name per trait: a trait added to the interfaces without a test fails `satisfies` below.
 const ENGINE_TRAITS = {
@@ -19,6 +19,7 @@ const DIALECT_TRAITS = {
   label: "string", language: "string", defaultSchema: "string|null", quote: "function", regularIdentifier: "object", identifierFold: "string|null",
   stringLiteral: "function", useStatement: "boolean", serverDiagnostics: "boolean", dollarQuotedBodies: "boolean", loginSchema: "boolean",
   sharedSnippets: "boolean",
+  singleTableQueries: "boolean",
 } satisfies Record<keyof DialectTraits, string>;
 
 const typeOf = (v: unknown) => (v === null ? "null" : typeof v);
@@ -269,6 +270,8 @@ describe("Cassandra (Phase D8, hidden engine)", () => {
     expect(DIALECTS.cql.stringLiteral("it's a \\ path")).toBe("'it''s a \\ path'");
     for (const [name, plain] of [["order_lines", true], ["o1", true], ["Orders", false], ["_x", false], ["1st", false], ["a$b", false]] as const) expect(DIALECTS.cql.regularIdentifier.test(name), name).toBe(plain);
     expect(DIALECT_LIST.filter((d) => !DIALECTS[d].sharedSnippets)).toEqual(["cql"]);
+    expect(DIALECT_LIST.filter((d) => DIALECTS[d].singleTableQueries)).toEqual(["cql"]);
+    expect(DIALECT_LIST.filter(databaseIsSchema)).toEqual(["mySql", "clickHouse", "cql"]);
   });
 });
 
