@@ -94,8 +94,8 @@ export function columnList(o: SnapObject, engine: Engine | undefined) {
   return (o.columns ?? []).map((c) => columnName(c.name, engine)).join(", ");
 }
 
-/** A Cassandra table of counters: its columns outside the key are all counters, and only UPDATE changes one. */
-export const isCounterTable = (o: SnapObject) => o.kind === "table" && (o.columns ?? []).some((c) => c.type === "counter");
+/** A Cassandra table of counters: its columns outside the key are all counters, and only UPDATE changes one. Another engine's type of that name is an ordinary one. */
+export const isCounterTable = (o: SnapObject, engine: Engine | undefined) => dialectOf(engine) === "cql" && o.kind === "table" && (o.columns ?? []).some((c) => c.type === "counter");
 /** Why a counter table has no INSERT and no DELETE template. */
 export const COUNTER_REFUSAL = {
   insert: "A counter is only added to: Cassandra takes no INSERT here, use UPDATE",
@@ -109,20 +109,16 @@ export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, k
   const cols = o.columns ?? [];
   const pks = cols.filter((c) => c.pk);
   const keyCols = pks.length ? pks : cols.length ? cols.slice(0, 1) : [];
-  const where = keyCols.length ? "WHERE " + keyCols.map((c) => `${q(c.name)} = /* ${comment(c.type)} */ <value>`).join(" AND ") : "WHERE /* specify condition */";
+  // A static column (Cassandra) belongs to the partition: a write of nothing else may not name a clustering column.
+  const counter = isCounterTable(o, engine);
+  const partition = (kind !== "delete" || counter) && cols.some((c) => !c.pk) && cols.every((c) => c.pk || c.keyRole === "static") ? cols.filter((c) => c.keyRole === "partition") : [];
+  const where = keyCols.length ? "WHERE " + (partition.length ? partition : keyCols).map((c) => `${q(c.name)} = /* ${comment(c.type)} */ <value>`).join(" AND ") : "WHERE /* specify condition */";
 
-  if (dialectOf(engine) === "cql") {
-    if (isCounterTable(o)) {
-      // Only an UPDATE changes a counter; what the other two would say is in the menu (COUNTER_REFUSAL).
-      const counters = cols.filter((c) => c.type === "counter").map((c) => `    ${q(c.name)} = ${q(c.name)} + 1`).join(",\n");
-      const update = `UPDATE ${qTable}\nSET\n${counters}\n${where};\n`;
-      return kind === "update" ? update : `-- ${COUNTER_REFUSAL[kind]}\n${update}`;
-    }
-    // A static column belongs to the partition: a write of nothing else may not name a clustering column.
-    const rest = cols.filter((c) => !c.pk);
-    const partition = cols.filter((c) => c.keyRole === "partition");
-    if (kind === "update" && partition.length && rest.length && rest.every((c) => c.keyRole === "static"))
-      return `UPDATE ${qTable}\nSET\n${rest.map((c) => `    ${q(c.name)} = /* ${comment(c.type)} */ <value>`).join(",\n")}\nWHERE ${partition.map((c) => `${q(c.name)} = /* ${comment(c.type)} */ <value>`).join(" AND ")};\n`;
+  if (counter) {
+    // Only an UPDATE changes a counter; what the other two would say is in the menu (COUNTER_REFUSAL).
+    const counters = cols.filter((c) => c.type === "counter").map((c) => `    ${q(c.name)} = ${q(c.name)} + 1`).join(",\n");
+    const update = `UPDATE ${qTable}\nSET\n${counters}\n${where};\n`;
+    return kind === "update" ? update : `-- ${COUNTER_REFUSAL[kind]}\n${update}`;
   }
   if (kind === "insert") {
     const targetCols = cols.filter((c) => !c.identity && !c.computed);

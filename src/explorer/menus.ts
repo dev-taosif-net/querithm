@@ -175,8 +175,7 @@ function scriptItems(profileId: string, db: string, o: SnapObject, ctx: MenuCont
   if (isPackage(o)) out.push(s("ALTER … COMPILE", "alter"));
   else if (o.kind !== "table" && !isExternal(o)) out.push(s("ALTER", "alter", engine ? ALTER_REFUSAL[engine]?.(o.kind) : undefined));
   out.push(s("DROP and CREATE", "dropCreate"), s("DROP", "drop"));
-  // Counters are Cassandra's; another engine's type of that name is an ordinary one.
-  const counter = engine === "cassandra" && isCounterTable(o) ? COUNTER_REFUSAL : undefined;
+  const counter = isCounterTable(o, engine) ? COUNTER_REFUSAL : undefined;
   if (o.kind === "table")
     out.push("sep", item("INSERT", () => scriptDml(profileId, db, o, "insert"), { unavailable: counter?.insert }), item("UPDATE", () => scriptDml(profileId, db, o, "update")), item("DELETE", () => scriptDml(profileId, db, o, "delete"), { unavailable: counter?.delete }));
   const execute = EXECUTE_LABEL[knownEngine(engine)];

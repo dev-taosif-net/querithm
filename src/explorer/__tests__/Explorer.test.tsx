@@ -1238,6 +1238,12 @@ describe("generateDmlTemplate", () => {
         'UPDATE shop."Orders"\nSET\n    site = /* text */ <value>\nWHERE id = /* uuid */ <value>;\n');
     });
 
+    it("a table of static counters names the partition alone too, and DELETE of a table with only statics names a whole row", () => {
+      const key = [col("id", "uuid", "partition"), col("at", "timestamp", "clustering")];
+      expect(generateDmlTemplate(cql(...key, { ...col("n", "counter", "static") }), "cassandra", "update")).toBe('UPDATE shop."Orders"\nSET\n    n = n + 1\nWHERE id = /* uuid */ <value>;\n');
+      expect(generateDmlTemplate(cql(...key, col("site", "text", "static")), "cassandra", "delete")).toBe('DELETE FROM shop."Orders"\nWHERE id = /* uuid */ <value> AND at = /* timestamp */ <value>;\n');
+    });
+
     it("a counter table has only its UPDATE; the others say why above it", () => {
       const hits = cql(col("page", "text", "partition"), col("hits", "counter"), col("Views", "counter"));
       const update = 'UPDATE shop."Orders"\nSET\n    hits = hits + 1,\n    "Views" = "Views" + 1\nWHERE page = /* text */ <value>;\n';
