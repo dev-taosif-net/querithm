@@ -103,7 +103,7 @@ describe("the order of a list", () => {
     for (const end of ["CREATE KEYSPACE k WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}", "UPDATE readings SET tags = tags + {'x'} WHERE sensor = 1 AND labels = {}", "SELECT labels['a'] FROM readings WHERE shape = [1, 2, 3]"])
       expect(at(`${end}\nSEL|`, keyed()).map((i) => i.label), end).toContain("SELECT");
     // Inside one that is still open the next line goes on with it.
-    for (const open of ["UPDATE readings SET labels = {'a': [1, 2]", "INSERT INTO readings (shape) VALUES ([(1, 2)", "UPDATE readings SET tags = {'a', 'b'"])
+    for (const open of ["UPDATE readings SET labels = {'a': [1, 2]", "SELECT labels['a'], [(1, 2)", "UPDATE readings SET tags = {'a', 'b'"])
       expect(at(`${open}\nSEL|`, keyed()).map((i) => i.label), open).not.toContain("SELECT");
     // Half a BEGIN is no statement that another could follow: COUNTER is a plain word to the lexer.
     for (const half of ["BEGIN COUNTER ", "BEGIN UNLOGGED ", "APPLY "]) for (const typed of ["", "B", "BAT"]) expect(at(`SELECT 1;\n\n${half}${typed}|`).map((i) => i.label), half + typed).toEqual(["BATCH"]);

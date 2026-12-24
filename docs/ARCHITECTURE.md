@@ -1774,7 +1774,9 @@ BATCH words in its marks, and the sidecar remembers per document where requests 
 another column than the clustering ones, and a SET of a key column. Format is the webview's own (`cqlFormat.ts`): it lays out
 SELECT, INSERT, UPDATE, DELETE, batches, tables and views with sql-formatter's `formatDialect`, leaves every other statement's
 lines alone, and gives a script back unchanged, with the reason, when its tokens would not be the same afterwards. What the
-server's lexer reads as one counts as one there: `(int)-5` is a value, `(int) - 5` the column `int` less 5, and `. .` no range.
+server's lexer reads as one counts as one there: `(int)-5` and `(double)-NaN` are values, `(int) - 5` the column `int` less 5,
+and `. .` no range. Format Selection (every engine) refuses a selection that starts inside a comment or a string, or ends inside a
+comment, and keeps the line break that ends it.
 
 ## 10. Stored procedure workflows and object explorer
 

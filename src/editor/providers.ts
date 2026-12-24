@@ -900,22 +900,33 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
   }
 }
 
-/** The first line of sql-formatter's message names the place; after it comes its whole grammar, about 75,000 characters. */
+/**
+ * sql-formatter's message up to the place it names; its whole grammar comes after that, about 75,000 characters. Before the
+ * place it may quote the text it stopped at, with the line breaks in it.
+ */
 function inOneSentence(message: string): string {
-  const [first] = message.split("\n", 1);
+  const first = (/^.*? at line \d+ column \d+/s.exec(message)?.[0] ?? message.split("\n", 1)[0]).replace(/\s+/g, " ");
   return first.length > 160 ? `${first.slice(0, 159)}…` : first;
 }
 
 const warn = async (reason: string) => (await import("../store/ui")).toast("warn", reason);
 
 /**
- * Whether a selection from `offset` on leaves the start of a comment, a string or a quoted name behind: laid out alone, the
- * rest of the comment would be code, and between two strings the quotes would pair up the wrong way round.
+ * Why the text from `from` to `to` cannot be laid out alone, or undefined. When it leaves the start of a comment behind, the rest
+ * of the comment would be code, and between two strings the quotes would pair up the wrong way round.
+ *
+ * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none (a SQL*Plus PROMPT with an
+ * apostrophe, the rows after FORMAT TSV, a `$$` body it does not know), so there it counts on the selection's own line only.
  */
-function startsInside(text: string, offset: number, dialect: Dialect): boolean {
-  const region = sqlRegionAtOffset(text, offset, dialect), { code, comments } = getStream(region.text, dialect);
-  const c = comments[lastStartingBefore(comments, region.offset)], t = code[lastStartingBefore(code, region.offset)];
-  return (!!c && (region.offset < c.end || (region.offset === c.end && !!(c.line || c.open)))) || (!!t && region.offset < t.end && (t.kind === "string" || t.kind === "qident"));
+function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
+  const region = sqlRegionAtOffset(text, from, dialect), { code, comments } = getStream(region.text, dialect), start = region.offset, end = to - from + start;
+  const c = comments[lastStartingBefore(comments, start)], t = code[lastStartingBefore(code, start)];
+  const string = !!t && start < t.end && (t.kind === "string" || t.kind === "qident")
+    && (dialect === "cql" || (region.text[t.start] !== "$" && !region.text.slice(t.start, start).includes("\n")));
+  if (string || (c && (start < c.end || (start === c.end && !!(c.line || c.open))))) return "The selection starts inside a comment or a string. Select whole statements to format them.";
+  const last = comments[lastStartingBefore(comments, end)];
+  // The end of a `--` comment may be left out: what is there of it is still a comment.
+  return last && !last.line && end < last.end ? "The selection ends inside a comment. Select whole statements to format them." : undefined;
 }
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
@@ -1017,16 +1028,20 @@ export function installProviders() {
       async provideDocumentRangeFormattingEdits(model, range) {
         const ctx = docContext(model);
         if (!ctx) return [];
-        if (startsInside(model.getValue(), model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), ctx.dialect)) {
-          await warn("The selection starts inside a comment or a string. Select whole statements to format them.");
+        const offset = (lineNumber: number, column: number) => model.getOffsetAt({ lineNumber, column }), selected = model.getValueInRange(range);
+        const cut = cutBySelection(model.getValue(), offset(range.startLineNumber, range.startColumn), offset(range.endLineNumber, range.endColumn), ctx.dialect);
+        if (cut) {
+          await warn(cut);
           return [];
         }
-        const r = await formatText(model.getValueInRange(range), ctx.dialect);
+        const r = await formatText(selected, ctx.dialect);
         if (r.error) {
           await warn(r.error);
           return [];
         }
-        return [{ range, text: r.text }];
+        // Most formatters drop the line break that ends the selection; the next statement would join the line, even behind a `--`.
+        const lineBreak = /\r?\n[ \t]*$/.exec(selected)?.[0] ?? "";
+        return [{ range, text: r.text.endsWith("\n") ? r.text : r.text + lineBreak }];
       },
     });
     monaco.languages.registerDocumentHighlightProvider(lang, {
