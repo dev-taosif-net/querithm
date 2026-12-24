@@ -917,27 +917,30 @@ const STARTS_INSIDE = "The selection starts inside a comment or a string. Select
  * Why the text from `from` to `to` cannot be laid out alone, or undefined. When it leaves the start of a comment behind, the rest
  * of the comment would be code, and between two strings the quotes would pair up the wrong way round.
  *
- * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none (a SQL*Plus PROMPT with an
- * apostrophe, the rows after FORMAT TSV, a `$$` body it does not know). So a selection that starts in the body of a `$$`, or on a
- * later line of a string, is no reason to refuse; the comments in there still are, and they are found by reading it as code.
+ * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none: a SQL*Plus PROMPT with an apostrophe,
+ * the rows after FORMAT TSV, a `$$` body it does not know. So a selection that starts in the body of a `$$`, or on a later line of
+ * a string, is read again from there. Which of the two readings of a string is right is not known, so a comment in either refuses.
  */
 function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
   const region = sqlRegionAtOffset(text, from, dialect);
-  let code = region.text, start = region.offset, end = to - from + start;
-  for (;;) {
+  let code = region.text, start = region.offset, end = to - from + start, doubt = false, comment = false;
+  // Few rounds: thousands of rows with a quote in each would take one each.
+  for (let round = 0; round < 4; round++) {
     const s = getStream(code, dialect), t = s.code[lastStartingBefore(s.code, start)];
-    if (!t || start >= t.end || (t.kind !== "string" && t.kind !== "qident")) {
-      const c = s.comments[lastStartingBefore(s.comments, start)], last = s.comments[lastStartingBefore(s.comments, end)];
-      if (c && (start < c.end || (start === c.end && !!(c.line || c.open)))) return STARTS_INSIDE;
-      // The end of a `--` comment may be left out: what is there of it is still a comment.
-      return last && !last.line && end < last.end ? "The selection ends inside a comment. Select whole statements to format them." : undefined;
-    }
-    const body = dialect === "cql" ? 0 : (code[t.start] === "$" ? code.indexOf("$", t.start + 1) : code.indexOf("\n", t.start)) + 1;
-    if (body <= t.start || body > start) return STARTS_INSIDE;
+    const c = s.comments[lastStartingBefore(s.comments, start)], last = s.comments[lastStartingBefore(s.comments, end)];
+    if (c && start < c.end) return STARTS_INSIDE;
+    // The end of a `--` comment may be left out: what is there of it is still a comment.
+    if (last && !last.line && end < last.end) return "The selection ends inside a comment. Select whole statements to format them.";
+    comment ||= !!last && last.end > start;
+    if (!t || start >= t.end || (t.kind !== "string" && t.kind !== "qident")) return doubt && comment ? STARTS_INSIDE : undefined;
+    const dollar = code[t.start] === "$", body = (dollar ? code.indexOf("$", t.start + 1) : code.indexOf("\n", t.start)) + 1;
+    if (dialect === "cql" || body <= t.start || body > start || (dollar && end > t.end)) return STARTS_INSIDE;
+    doubt ||= !dollar;
     code = code.slice(body);
     start -= body;
     end -= body;
   }
+  return STARTS_INSIDE;
 }
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
@@ -1041,7 +1044,8 @@ export function installProviders() {
         if (!ctx) return [];
         const offset = (lineNumber: number, column: number) => model.getOffsetAt({ lineNumber, column }), selected = model.getValueInRange(range);
         if (selected.trim() === "") return [];
-        const cut = cutBySelection(model.getValue(), offset(range.startLineNumber, range.startColumn), offset(range.endLineNumber, range.endColumn), ctx.dialect);
+        const text = model.getValue(), from = offset(range.startLineNumber, range.startColumn);
+        const cut = cutBySelection(text, from, offset(range.endLineNumber, range.endColumn), ctx.dialect);
         if (cut) {
           await warn(cut);
           return [];
@@ -1051,9 +1055,11 @@ export function installProviders() {
           await warn(r.error);
           return [];
         }
-        // Most formatters drop the blanks around the text. Without them two words would join, or the next statement the line, even behind a `--`.
-        const before = selected.slice(0, selected.length - selected.trimStart().length), after = selected.slice(selected.trimEnd().length);
-        return [{ range, text: before + r.text.trim() + after }];
+        // Most formatters drop the blanks around the text. Without them two words would join, or the next statement the line, even behind
+        // a `--`. Only the first line's indentation goes: the formatter takes it from the other lines too.
+        const blanks = selected.slice(0, selected.length - selected.trimStart().length), startsLine = text.slice(text.lastIndexOf("\n", from - 1) + 1, from).trim() === "";
+        const before = blanks.slice(0, blanks.lastIndexOf("\n") + 1) || (startsLine ? "" : blanks);
+        return [{ range, text: before + r.text.trim() + selected.slice(selected.trimEnd().length) }];
       },
     });
     monaco.languages.registerDocumentHighlightProvider(lang, {

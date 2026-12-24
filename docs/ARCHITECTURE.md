@@ -1775,9 +1775,7 @@ another column than the clustering ones, and a SET of a key column. Format is th
 SELECT, INSERT, UPDATE, DELETE, batches, tables and views with sql-formatter's `formatDialect`, leaves every other statement's
 lines alone, and gives a script back unchanged, with the reason, when its tokens would not be the same afterwards. What the
 server's lexer reads as one counts as one there: `(int)-5` and `(double)-NaN` are values, `(int) - 5` the column `int` less 5,
-and `. .` no range. Format Selection (every engine) refuses a selection that starts or ends inside a comment, or starts inside a
-string (but for CQL not on a later line of it or in a `$$` body: the lexer may see a string where there is none), and keeps the
-blanks around it.
+and `. .` no range.
 
 ## 10. Stored procedure workflows and object explorer
 
@@ -2048,7 +2046,10 @@ in a query tab on the database; open tabs get their edits as one undo step.
 indent, comma position, newline before JOIN). PostgreSQL uses sql-formatter in the webview.
 Cassandra too, with a dialect of its own (`src/editor/cqlFormat.ts`, §9).
 A text the library cannot read stays as it is, with the first line of its message (the rest is its grammar). Format Selection
-refuses a selection that starts inside a comment or a string, on every engine: laid out alone, the rest of a comment would be code.
+refuses, on every engine, a selection that starts inside a comment or a string or ends inside a comment: laid out alone, the rest of
+a comment would be code. Outside CQL the lexer may see a string where there is none, so there a selection is laid out that starts in
+the body of a `$$`, or on a later line of a string and has no comment in it. The blanks around a selection stay, but for the
+indentation of its first line.
 Format on save is off by default.
 
 **Local scripts.** Tabs autosave to `app-data/scripts/<tabId>.sql` every 2 s after a change and

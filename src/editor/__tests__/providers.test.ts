@@ -1021,8 +1021,6 @@ describe("formatting providers", () => {
   it.each([
     ["tsql", "tsql", "-- delete from a; delete from b\nselect 1", 4], ["pg", "pgsql", "-- delete from a; delete from b\nselect 1", 4], ["cql", "cql", "// delete from a; delete from b\nselect 1", 4],
     ["mySql", "mysql", "/* delete from a; delete from b */ select 1", 4], ["pg", "pgsql", "create function f() returns int as $$\n-- delete from a; delete from b\n$$ language sql", 42],
-    // Its line break is part of the selection: without it the statement would join the comment.
-    ["cql", "cql", "-- a note\nselect 1", 9],
     // From one string into another the quotes still pair up, and what stands inside them would be laid out.
     ["tsql", "tsql", "select 'a  b' , 'c  d'", 10, 19], ["pg", "pgsql", "select 'a  b' , 'c  d'", 10, 19], ["mySql", "mysql", "select `a  b` , `c  d`", 10, 19], ["cql", "cql", "select \"a  b\" , \"c  d\" from t", 10, 19],
   ] as const)("does not format a selection that starts inside a comment or a string: %s %s", async (dialect, lang, text, from, to: number = text.length) => {
@@ -1054,12 +1052,13 @@ describe("formatting providers", () => {
 
   // ScriptDom gives what stands behind the last statement back as it is; the others drop it.
   it.each(ALL)("keeps the blanks a selection starts and ends with, once: %s", async (dialect, lang) => {
-    for (const [before, end] of [["", "\n"], ["", "\n    "], ["", "\r\n  "], [" ", " "], ["\n  ", ""], ["", ""]]) {
-      const text = `${before}select a from t;${end}`, m = doc(dialect, text), last = m.getPositionAt(text.length);
+    // `x` stands before the selection. The indentation of its first line goes, as that of the others does.
+    for (const [x, before, end, kept] of [["", "", "\n", ""], ["", "", "\n    ", ""], ["", "", "\r\n  ", ""], ["select 1;", " ", " ", " "], ["select 1;", "\n  ", "", "\n"], ["-- note", "\r\n  ", "\r\n", "\r\n"], ["", "    ", "", ""], ["  ", "  ", "\n", ""], ["", "\n\n  ", "", "\n\n"]]) {
+      const text = `${x}${before}select a from t;${end}`, m = doc(dialect, text), last = m.getPositionAt(text.length);
       rpc.mockResolvedValue({ text: `SELECT a\nFROM t;${end}` });
-      const [edit] = await range(lang)(m, new fake.monaco.Range(1, 1, last.lineNumber, last.column));
+      const [edit] = await range(lang)(m, new fake.monaco.Range(1, x.length + 1, last.lineNumber, last.column));
       expect(edit.text.replace(/\s+/g, " ").trim()).toMatch(/^select a from t;$/i);
-      expect([/^\s*/.exec(edit.text)![0], /\s*$/.exec(edit.text)![0]]).toEqual([before, end]);
+      expect([/^\s*/.exec(edit.text)![0], /\s*$/.exec(edit.text)![0]], JSON.stringify(text)).toEqual([kept, end]);
     }
     const blank = doc(dialect, "select 1;\n  \nselect 2;");
     expect(await range(lang)(blank, new fake.monaco.Range(1, 10, 3, 1))).toEqual([]);
@@ -1070,6 +1069,9 @@ describe("formatting providers", () => {
     ["pg", "pgsql", "DO LANGUAGE plpgsql $$\nbegin\n-- @delete from a; delete from b\n@end $$;"], ["cockroachDb", "cockroachdb", "DO LANGUAGE plpgsql $$\nbegin\n-- @delete from a; delete from b\n@end $$;"],
     ["pg", "pgsql", "DO LANGUAGE plpgsql $$ begin @select 1 /* old, delete@ from t */; end $$;"], ["pg", "pgsql", "create function f() returns void as $x$ begin execute $q$\n-- @delete from a; delete from b\n@$q$; end $x$ language plpgsql"],
     ["pg", "pgsql", "execute 'select 2\n-- @delete from a; delete from b\n@select 1'"], ["mySql", "mysql", "set @s = 'select 2\n-- ~delete from a; delete from b\n~select 1'"], ["tsql", "tsql", "exec('select 2\n-- @delete from a; delete from b\n@select 1')"],
+    // The lexer is right here, and the text alone would be read wrongly.
+    ["pg", "pgsql", "select 'a\n@b' /* it's old; delete from b@ */ from t;"], ["pg", "pgsql", "select 'a\n@b' from t; -- don't; delete from b\nselect 2;@"], ["mySql", "mysql", "select 'a\n@b' from t; -- don't; delete from b\nselect 2;@"],
+    ["pg", "pgsql", "do language sql $$ select @1; $$; -- don't; delete from b\nselect 2;@"],
     ["oracle", "oracle", "PROMPT Let's go\n-- @delete from a; delete from b\n@select 1 from dual;"], ["clickHouse", "clickhouse", "select $$it's$$;\n-- @delete from a; delete from b\n@select 1;"],
   ] as const)("does not format out of a comment that stands in what looks like a string: %s %s", async (dialect, lang, marked) => {
     const mark = marked.includes("~") ? "~" : "@", [before, selected, after] = marked.split(mark), m = doc(dialect, before + selected + after);
@@ -1079,6 +1081,14 @@ describe("formatting providers", () => {
     expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
     expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The selection (starts inside a comment or a string|ends inside a comment)\. /));
     expect(rpc).not.toHaveBeenCalled();
+  });
+
+  // Each row turns the lexer's reading round once more.
+  it("is quick below thousands of rows with a quote in each", async () => {
+    const rows = "insert into t format TSV\n" + "1\tit\\'s a row\n".repeat(20_000) + ";\n", m = doc("clickHouse", rows + "select a from t;"), a = m.getPositionAt(rows.length);
+    const t = performance.now();
+    await range("clickhouse")(m, new fake.monaco.Range(a.lineNumber, 1, a.lineNumber, 17));
+    expect(performance.now() - t).toBeLessThan(2_000);
   });
 
   // What the lexer takes for a string there is none: a SQL*Plus line, a body it does not know, a heredoc.
