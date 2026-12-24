@@ -118,10 +118,10 @@ public sealed class CassandraClusterTests
         var now = (await TellAsync(node, "SELECT JSON address, port, driver_name FROM system_views.clients")).Split('\n').Select(l => l.Trim())
             .Where(l => l.StartsWith('{')).Select(l => JsonDocument.Parse(l).RootElement)
             .Where(r => r.GetProperty("driver_name").GetString() == "Querithm").Select(r => $"{r.GetProperty("address").GetString()}:{r.GetProperty("port").GetInt32()}");
-        // "4/v4             /172.19.0.1 Dec 24, 2026 04:30:17"
+        // "4/v4             /172.19.0.1 Dec 24, 2026 04:30:17"; once the list above was read, a name can stand before the slash.
         var ever = (await DockerAsync("exec", Container(node), "nodetool", "clientstats", "--by-protocol")).Split('\n')
             .Select(l => l.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            .Where(l => l.Length > 1 && l[0].Contains("/v", StringComparison.Ordinal) && IPAddress.TryParse(l[1].TrimStart('/'), out var ip) && !IPAddress.IsLoopback(ip)).Select(l => l[1]);
+            .Where(l => l.Length > 1 && l[0].Contains("/v", StringComparison.Ordinal) && IPAddress.TryParse(l[1][(l[1].LastIndexOf('/') + 1)..], out var ip) && !IPAddress.IsLoopback(ip)).Select(l => l[1]);
         return ([.. now], [.. ever]);
     }
 

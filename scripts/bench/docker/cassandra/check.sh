@@ -22,7 +22,7 @@ check "the default superuser cannot sign in" "Provided username cassandra and/or
 
 if [ -n "${QUERITHM_CLUSTER:-}" ]; then
   check "three nodes are up" "[3 of 3]" bash -c "nodetool status -r | awk '/^[UD][NLJM] / { all++ } /^UN / { up++ } END { print \"[\" up+0 \" of \" all+0 \"]\" }'"
-  check "they agree on the schema" "[1]" bash -c "nodetool describecluster | awk '/Schema versions:/ { on = 1; next } on && /\[/ { n++ } on && /^$/ { exit } END { print \"[\" n+0 \"]\" }'"
+  check "they agree on the schema" "[1]" bash -c "nodetool describecluster | awk '/Schema versions:/ { on = 1; next } on && /\[/ { n++ } /^Stats for all nodes/ { exit } END { print \"[\" n+0 \"]\" }'"
   check "system_auth has three replicas" "'datacenter1': '3'" cql admin -e "DESCRIBE KEYSPACE system_auth"
   check "all three have the roles" "querithm_ro" cql admin -e "CONSISTENCY ALL; SELECT role FROM system_auth.roles WHERE role = 'querithm_ro'"
   [ "$failed" = 0 ] && echo "all checks passed"

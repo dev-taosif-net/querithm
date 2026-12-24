@@ -60,6 +60,7 @@ describe("Docker fixture compose file", () => {
       expect(lines, name).toContain(`ports: ["127.0.0.1:${port}:9042"]`);
       expect(lines, name).toContain('CASSANDRA_SEEDS: "cassandra-n1"');
       expect(lines, name).toContain("mem_limit: 1536m");
+      expect(lines, name).toContain("networks: [cassandra-cluster]");
       expect(lines, name).toContain('volumes: ["./cassandra:/opt/querithm:ro"]');
       // The tests read the password of the single nodes for all of them.
       for (const key of ["CASSANDRA_PASSWORD", "QUERITHM_RO_PASSWORD"]) expect(value(name, key), name).toBe(value("cassandra50", key));

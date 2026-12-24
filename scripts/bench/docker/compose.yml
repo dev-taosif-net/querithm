@@ -384,7 +384,9 @@ services:
   #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra-cluster up -d --wait cassandra-n1 cassandra-n2 cassandra-n3
   #   QUERITHM_IT=1 QUERITHM_IT_CASSANDRA_CLUSTER=1 dotnet test sidecar --filter "FullyQualifiedName~CassandraClusterTests"
   #   docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra-cluster rm --stop --force -v cassandra-n1 cassandra-n2 cassandra-n3
-  # The last line removes the data with the nodes: it lives in the containers' own unnamed volumes and is never kept.
+  #   docker network rm querithm-fixture_cassandra-cluster
+  # `rm -v` removes the data with the nodes: it lives in the containers' own unnamed volumes and is never kept. The network is
+  # theirs alone, so a node that starts again gets its old address: with another node's, Cassandra refuses to join.
   cassandra-n1:
     image: cassandra:5.0.9@sha256:f65a731d1f9cb554205ef5af05ee62b7607076b4b63e4606f52319e84b53db6f
     profiles: ["cassandra-cluster"]
@@ -397,6 +399,7 @@ services:
       CASSANDRA_SEEDS: "cassandra-n1"
       MAX_HEAP_SIZE: "512M"
     mem_limit: 1536m
+    networks: [cassandra-cluster]
     volumes: ["./cassandra:/opt/querithm:ro"]
     ports: ["127.0.0.1:19044:9042"]
     healthcheck: *cassandra-health
@@ -413,6 +416,7 @@ services:
       CASSANDRA_SEEDS: "cassandra-n1"
       MAX_HEAP_SIZE: "512M"
     mem_limit: 1536m
+    networks: [cassandra-cluster]
     volumes: ["./cassandra:/opt/querithm:ro"]
     ports: ["127.0.0.1:19045:9042"]
     depends_on:
@@ -431,6 +435,7 @@ services:
       CASSANDRA_SEEDS: "cassandra-n1"
       MAX_HEAP_SIZE: "512M"
     mem_limit: 1536m
+    networks: [cassandra-cluster]
     volumes: ["./cassandra:/opt/querithm:ro"]
     ports: ["127.0.0.1:19046:9042"]
     depends_on:
@@ -445,6 +450,8 @@ services:
         # The bastion user's password (the key passphrase is in ssh/test_rsa_pass.passphrase); tests read both from here.
         SSH_PASSWORD: querithm_ssh
     ports: ["127.0.0.1:22220:22"]
+networks:
+  cassandra-cluster:
 volumes:
   cassandra50-data:
   cassandra41-data:

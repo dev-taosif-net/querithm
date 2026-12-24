@@ -63,6 +63,8 @@ set_key materialized_views_enabled true
 set_key user_defined_functions_enabled true
 set_key sasi_indexes_enabled true
 if [ -n "${QUERITHM_CLUSTER:-}" ]; then
+  # No role changes there. Read again for nearly every statement, a role would keep all of them waiting for a node that is paused.
+  set_key roles_validity 1h
   # Roles are read from two replicas of three by default: the last node standing would sign nobody in. The line is a comment there.
   grep -q '^# auth_read_consistency_level:' "$yaml" || { echo "querithm: cassandra.yaml has no auth_read_consistency_level" >&2; exit 1; }
   sed -i 's/^# auth_read_consistency_level:.*/auth_read_consistency_level: LOCAL_ONE/' "$yaml"
