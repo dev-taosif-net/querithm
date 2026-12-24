@@ -235,7 +235,7 @@ describe("lexer: token stream cache", () => {
     const pieces = ["'", '"', "`", "[", "]", "--", "/*", "*/", "$$", "$1", ":x", "::", "q'[", "N'", "E'\\'", "#", " ", "\n", "GO", "\nGO\n", "GO 2", "x", "1.5", "-", "(", ")", ";", "@v", "\r\n"];
     let seed = 7;
     const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
-    for (const d of ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle"] as const) {
+    for (const d of ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle", "clickHouse", "cql"] as const) {
       clearTokenCache();
       let text = Array.from({ length: 40 }, (_, i) => `SELECT o.c${i}, 'v ${i}', "q ${i}" FROM t${i} o WHERE o.x = :p AND y::int > 1; `).join("") +
         "\nGO\nSELECT 1\n  GO  \nSELECT a FROM b -- c\n";
