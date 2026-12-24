@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Core;
 using Querithm.Core.Execution;
 using Querithm.Providers.Cassandra;
 using Querithm.Tests.Fakes;
@@ -204,6 +205,8 @@ public sealed class CassandraTraceTests
         var ran = await h.OkAsync(sid, Select, Traced);
         Assert.True(clock.Elapsed >= delay - TimeSpan.FromMilliseconds(50), $"{clock.Elapsed}");
         Assert.True(ran.Done.ElapsedMs < delay.TotalMilliseconds, $"{ran.Done.ElapsedMs} ms");
+        // The trace is stamped with the statements' end, not with the end of its reading.
+        Assert.True(Time.NowMs() - ran.Messages.Max(m => m.Ts) >= delay.TotalMilliseconds - 50);
         Assert.Equal(Header, Infos(ran)[0]);
         Assert.Equal(4, server.Requests.Count(q => q.Text.Contains("system_traces.sessions", StringComparison.Ordinal)));
     }

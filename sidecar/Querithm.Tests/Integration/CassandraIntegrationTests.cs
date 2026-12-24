@@ -281,12 +281,13 @@ public sealed class CassandraIntegrationTests
                 + (cql.StartsWith("SELECT", StringComparison.Ordinal) ? "" : " " + CassandraErrors.PartlyWritten), refused.Done.Error!.Message);
             Assert.DoesNotContain(refused.Messages, m => m.Message == ExecutionService.WriteOutcomeUnknown);
         }
-        // The condition of a lightweight transaction has a level of its own: the server's SERIAL asks for two of three as well.
-        foreach (var serial in new[] { null, "SERIAL", "LOCAL_SERIAL" })
+        // The condition of a lightweight transaction has a level of its own. The server reads the row for it at the ordinary
+        // level that goes with the serial one, and names that: the run's ONE is not asked for, and the two serial levels differ.
+        foreach (var (serial, read) in new[] { (null, "QUORUM"), ("SERIAL", "QUORUM"), ("LOCAL_SERIAL", "LOCAL_QUORUM") })
         {
             var refused = await h.RunAsync(sid, "UPDATE c SET v = 2 WHERE id = 1 IF v = 1", new ExecuteOptions { Consistency = "ONE", SerialConsistency = serial });
             Assert.Equal(ExecState.Failed, refused.Done.State);
-            Assert.StartsWith($"The server refused the statement: consistency {serial ?? "SERIAL"} needs 2 replicas, and 1 is alive.", refused.Done.Error!.Message);
+            Assert.StartsWith($"The server refused the statement: consistency {read} needs 2 replicas, and 1 is alive.", refused.Done.Error!.Message);
         }
         Assert.Equal(["1"], (await h.OkAsync(sid, "SELECT v FROM c WHERE id = 1", new ExecuteOptions { Consistency = "ONE" })).First());
         Assert.Empty((await h.OkAsync(sid, "SELECT v FROM c WHERE id = 2")).First());
@@ -390,6 +391,13 @@ public sealed class CassandraIntegrationTests
         Assert.Equal(["2026-12-24T10:11:12.500Z"], (await h.OkAsync(sid, "SELECT k FROM lit_timestamp WHERE k IN ('2026-12-24T10:11:12.500+0000')")).First());
         foreach (var (type, literal) in new[] { ("int", "'7'"), ("uuid", $"'{id}'"), ("blob", "'0x00cafe'"), ("boolean", "'true'"), ("int", "null") })
             Assert.True((await h.RunAsync(sid, $"SELECT k FROM lit_{type} WHERE k IN ({literal})")).Done.State == ExecState.Failed, $"{type} {literal}");
+        // An empty value that is not null: a key of one column may not be empty, a clustering column may.
+        foreach (var type in new[] { "varint", "decimal", "inet" })
+        {
+            var literal = $"blobAs{char.ToUpperInvariant(type[0])}{type[1..]}(0x)";
+            await h.OkAsync(sid, $"CREATE TABLE empty_{type} (p int, k {type}, PRIMARY KEY (p, k)); INSERT INTO empty_{type} (p, k) VALUES (1, {literal})");
+            Assert.True((await h.OkAsync(sid, $"SELECT k FROM empty_{type} WHERE p = 1 AND k IN ({literal})")).First() is [""], type);
+        }
         // A duration cannot be a key; its literal is a bare one too.
         await h.OkAsync(sid, "CREATE TABLE d (k int PRIMARY KEY, v duration); INSERT INTO d (k, v) VALUES (1, 1mo2d3h)");
         Assert.Equal(["1mo2d3h"], (await h.OkAsync(sid, "SELECT v FROM d WHERE k = 1")).First());

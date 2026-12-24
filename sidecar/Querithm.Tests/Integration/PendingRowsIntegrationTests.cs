@@ -20,7 +20,7 @@ public sealed class PendingRowsIntegrationTests
 {
     static async Task KeepsWhatCameAsync(TestHost h, string sid, string sql, int badRow, string error, bool some)
     {
-        var (done, batches, id) = await h.RunAsync(sid, sql);
+        var (done, batches, id) = await h.RunAsync(sid, sql, new ExecuteOptions { MaxRows = 0 }); // the default limit would end the read before a late row
         Assert.Equal(ExecState.Failed, done.State);
         Assert.Contains(error, done.Error!.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains(h.Messages(id), m => m.Contains(error, StringComparison.OrdinalIgnoreCase));
@@ -51,7 +51,9 @@ public sealed class PendingRowsIntegrationTests
     public async Task SqlServer()
     {
         // Row 50 divides by zero (error 8134). ROW_NUMBER over a constant order sorts nothing, and the division is computed
-        // for each row on its way out, so rows 1 to 49 are in the reply before the error.
+        // for each row on its way out, so rows 1 to 49 are in the reply before the error. SqlClient hands an error of this kind to
+        // the messages and ends the read as if it were done (FireInfoMessageEventOnUserErrors), so these rows were never lost here;
+        // the ones before a timeout or a lost connection were.
         await using var h = new TestHost();
         var (_, sid) = await h.OpenMssqlAsync();
         await KeepsWhatCameAsync(h, sid,

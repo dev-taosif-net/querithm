@@ -988,6 +988,7 @@ public sealed class ExecutionService : IAsyncDisposable
     /// </summary>
     async Task AfterRunAsync(Execution exec, Session session, DbConnection db, int batchIndex, CancellationToken ct)
     {
+        var ended = Time.NowMs(); // the messages are about statements that end here, so the end the run shows does not come before them
         IReadOnlyList<Contract.Providers.ProviderMessage> messages;
         try { messages = await session.Provider.AfterRunMessagesAsync(db, ct).ConfigureAwait(false); }
         catch (Exception ex)
@@ -999,7 +1000,7 @@ public sealed class ExecutionService : IAsyncDisposable
         foreach (var m in messages)
             Message(exec, new ServerMessage
             {
-                ExecutionId = exec.IdText, Severity = m.Severity == Severity.Error ? Severity.Warning : m.Severity, Message = m.Message, Number = m.Number, BatchIndex = batchIndex, Ts = Time.NowMs(),
+                ExecutionId = exec.IdText, Severity = m.Severity == Severity.Error ? Severity.Warning : m.Severity, Message = m.Message, Number = m.Number, BatchIndex = batchIndex, Ts = ended,
             }, server: false);
     }
 
