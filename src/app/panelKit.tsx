@@ -381,12 +381,13 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   // The first chip drawn, and the selection it was chosen for; the strip was drawn then or not (locked, narrow).
   const [part, setPart] = useState<{ from: number; sel?: string; on?: boolean }>({ from: 0 });
   const inView = useRef<number | undefined>(undefined);
+  const lastSel = useRef<string | undefined>(undefined);
   let from = many ? Math.min(part.from, chips.length - CHIPS_DRAWN) : 0;
   const selKey = chips[curIndex]?.key;
   if (many && (part.sel !== selKey || part.on !== stripOn)) {
     // The first draw as a part when only the number of chips grew: the chips around what the strip shows. Else (selected
     // elsewhere: Alt+PageDown, F4, the palette; or the strip is set up again) the selected one is among the drawn.
-    if (part.sel === undefined && inView.current !== undefined) from = drawFrom(inView.current);
+    if (part.sel === undefined && inView.current !== undefined && lastSel.current === selKey) from = drawFrom(inView.current);
     else if (curIndex < from || curIndex >= from + CHIPS_DRAWN) from = drawFrom(curIndex);
     setPart({ from, sel: selKey, on: stripOn });
   }
@@ -417,10 +418,11 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   // A chip with the focus that is drawn no more hands it to the Tab stop: the keyboard stays in the ledger.
   const focused = useRef(false);
   const stopKey = chips[stop]?.key;
+  useLayoutEffect(() => void (lastSel.current = selKey));
   useLayoutEffect(() => {
     if (focused.current && document.activeElement === document.body) refs.current[stopKey]?.focus({ preventScroll: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [from]);
+  }, [from, many]);
   if (!chips.length) return null;
   const cur = chips[curIndex];
   /** Select and reveal from the list or the pin; focus goes to the chip (the menu item or the pin is about to go). */

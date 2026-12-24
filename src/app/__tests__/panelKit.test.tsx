@@ -723,6 +723,28 @@ describe("Chips: a ledger of thousands draws the chips around the view", () => {
     expect(lay.inView()[0]).toBe("s300");
   });
 
+  it("the moment only a part is drawn: a chip selected in it is drawn and keeps the focus; one that is not hands the focus on", () => {
+    const wrap = (n: number, sel: string) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(n)} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender, unmount } = render(wrap(500, "s0"));
+    lay.flush();
+    // End on the last of 500 chips, while the run's next ones arrive: the strip's last measure is still the start's.
+    act(() => screen.getByRole("tab", { name: "Result set 500" }).focus());
+    rerender(wrap(560, "s499"));
+    expect(drawn()).toContain("s499");
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Result set 500" }));
+    lay.flush();
+    expect(lay.inView()).toContain("s499");
+    unmount();
+
+    const next = render(wrap(500, "s300"));
+    lay.flush();
+    act(() => screen.getByRole("tab", { name: "Result set 301" }).focus());
+    lay.scrollTo(0);
+    next.rerender(wrap(501, "s300"));
+    expect(drawn()).not.toContain("s300");
+    expect(document.querySelector("[role=tablist]")!.contains(document.activeElement)).toBe(true);
+  });
+
   it("chips that arrive past the drawn ones count at once, and after End the wheel still reaches them", () => {
     const wrap = (n: number, sel = "s0") => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(n)} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
     const { rerender } = render(wrap(1_000));

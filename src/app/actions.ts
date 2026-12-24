@@ -1289,7 +1289,8 @@ export const MESSAGE_LIMIT = 21_200;
 
 // Message arrays this module made: a batch is pushed onto them in place, so appending costs O(batch), not a copy of the
 // whole log per message (O(n²) over a PRINT flood). An array made elsewhere (a view's first lines, a spread) is copied
-// once and owned from then on; the view object is new on every append, so every subscriber still re-renders.
+// once and owned from then on; the view object is new on every append that shows (appendMessages), so every subscriber
+// still re-renders.
 const ownedMessages = new WeakSet<ServerMessage[]>();
 
 /**
@@ -1333,22 +1334,38 @@ function receiveMessages(executionId: string, batch: readonly ServerMessage[]) {
 export const SETS_ONE_BY_ONE = 100;
 /** `after`: the messages that had arrived when the set began. */
 type SetBegan = { resultIndex: number; after: number; edit?: ResultEditInfo | null };
-const waitingSets = new Map<string, { sets: SetBegan[]; timer: ReturnType<typeof setTimeout> }>();
+/** What waits for a run: the sets that began, and final verdicts (query.resultEdit), which come after their set. */
+type Waiting = { sets: SetBegan[]; verdicts: Map<number, ResultEditInfo> };
+const waitingSets = new Map<string, Waiting & { timer: ReturnType<typeof setTimeout> }>();
+
+function waitingFor(executionId: string): Waiting {
+  let waiting = waitingSets.get(executionId);
+  if (!waiting) waitingSets.set(executionId, (waiting = { sets: [], verdicts: new Map(), timer: setTimeout(() => flushResultSets(executionId), CHROME_UPDATE_MS) }));
+  return waiting;
+}
 
 function receiveResultSet(executionId: string, resultIndex: number, edit: ResultEditInfo | null | undefined) {
   const set = { resultIndex, edit, after: useExecutions.getState().views[executionId]?.messages.length ?? 0 };
-  const waiting = waitingSets.get(executionId);
-  if (waiting) waiting.sets.push(set);
-  else if (set.resultIndex < SETS_ONE_BY_ONE) applyResultSets(executionId, [set]);
-  else waitingSets.set(executionId, { sets: [set], timer: setTimeout(() => flushResultSets(executionId), CHROME_UPDATE_MS) });
+  if (resultIndex < SETS_ONE_BY_ONE && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [set], verdicts: new Map() });
+  else waitingFor(executionId).sets.push(set);
 }
 
-/** Applies the sets of a run that still wait. Call it before the run's view takes what replaces or ends them. */
+/**
+ * The final verdict of a result set whose first one was `rechecking`. The sidecar sends one per set, right after each
+ * other: every set of a run on a database whose metadata was not read yet. Those of a long ledger are applied together.
+ */
+function receiveResultEdit(executionId: string, resultIndex: number, edit: ResultEditInfo) {
+  const few = (useExecutions.getState().views[executionId]?.resultSetCount ?? 0) <= SETS_ONE_BY_ONE;
+  if (few && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [], verdicts: new Map([[resultIndex, edit]]) });
+  else waitingFor(executionId).verdicts.set(resultIndex, edit);
+}
+
+/** Applies the sets and verdicts of a run that still wait. Call it before the run's view takes what replaces or ends them. */
 function flushResultSets(executionId: string) {
   const waiting = waitingSets.get(executionId);
   if (!waiting) return;
   dropResultSets(executionId);
-  applyResultSets(executionId, waiting.sets);
+  applyResultSets(executionId, waiting);
 }
 
 function dropResultSets(executionId: string) {
@@ -1356,7 +1373,7 @@ function dropResultSets(executionId: string) {
   waitingSets.delete(executionId);
 }
 
-function applyResultSets(executionId: string, sets: readonly SetBegan[]) {
+function applyResultSets(executionId: string, { sets, verdicts }: Waiting) {
   useExecutions.getState().patch(executionId, (v) => {
     const setAfter = { ...v.setAfter };
     let count = v.resultSetCount;
@@ -1370,7 +1387,9 @@ function applyResultSets(executionId: string, sets: readonly SetBegan[]) {
       if (edit) edits![resultIndex] = edit;
       else delete edits![resultIndex];
     }
-    return { state: "streaming", resultSetCount: count, setAfter, ...(edits !== v.edits ? { edits } : {}) };
+    if (verdicts.size) edits = { ...edits, ...Object.fromEntries(verdicts) };
+    // A verdict alone may come after the end of the run: it is no new result set.
+    return { ...(sets.length ? { state: "streaming", resultSetCount: count, setAfter } : {}), ...(edits !== v.edits ? { edits } : {}) };
   });
 }
 
@@ -1406,12 +1425,7 @@ export function installExecutionListeners() {
     onNotify("query.resultSet", (e) => whenView(e.executionId, () => receiveResultSet(e.executionId, e.resultIndex, e.edit))),
     // The final verdict of a result set whose first one was `rechecking`: the sidecar read the metadata again after the
     // run (a table created or altered since the cache was read) and decided once more. It may arrive after query.done.
-    onNotify("query.resultEdit", (e) =>
-      whenView(e.executionId, () => {
-        flushResultSets(e.executionId);
-        ex().patch(e.executionId, (v) => ({ edits: { ...v.edits, [e.resultIndex]: e.edit } }));
-      }),
-    ),
+    onNotify("query.resultEdit", (e) => whenView(e.executionId, () => receiveResultEdit(e.executionId, e.resultIndex, e.edit))),
     onNotify("query.plan", (e) =>
       whenView(e.executionId, () => {
         flushResultSets(e.executionId);

@@ -1292,7 +1292,7 @@ describe("execution notifications", () => {
     expect(useExecutions.getState().views.e1.setAfter).toEqual({ 0: 2, 1: 3 });
   });
   // Performance stress 2026-12-25: each set drew the panel again and copied the run's records; 10,000 sets took minutes.
-  it("a run's first result sets show one by one, thousands more together, and before anything the run sends after them", () => {
+  it("a run's first result sets show one by one, thousands more together, with the messages between them, and all before its end", () => {
     vi.useFakeTimers();
     let changes = 0;
     const stop = useExecutions.subscribe(() => void changes++);
@@ -1354,12 +1354,38 @@ describe("execution notifications", () => {
       vi.useRealTimers();
     }
   });
+  it("the final verdicts of thousands of result sets, one notification each after the run, are applied together", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    const stop = useExecutions.subscribe(() => void changes++);
+    try {
+      const view = () => useExecutions.getState().views.e1;
+      const n = 10_000;
+      for (let i = 0; i < n; i++) fire("query.resultSet", { executionId: "e1", resultIndex: i, edit: { editable: false, rechecking: true, reason: "x" } });
+      // While sets still wait (SQL Server decides again at each batch's end): the verdict comes after its set.
+      fire("query.resultEdit", { executionId: "e1", resultIndex: n - 1, edit: { editable: true, rechecking: false, table: "last" } });
+      fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: n });
+      expect(view().edits![n - 1]).toEqual({ editable: true, rechecking: false, table: "last" });
+      changes = 0;
+      for (let i = 0; i < n; i++) fire("query.resultEdit", { executionId: "e1", resultIndex: i, edit: { editable: true, rechecking: false, table: `t${i}` } });
+      expect(changes).toBe(0);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(1);
+      expect(view()).toMatchObject({ state: "done", resultSetCount: n });
+      expect(Object.values(view().edits!).filter((e) => e.editable)).toHaveLength(n);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
   it("result sets that still wait when their run is closed bring nothing back", () => {
     vi.useFakeTimers();
     try {
       fire("query.resultSet", { executionId: "e1", resultIndex: A.SETS_ONE_BY_ONE });
+      expect(vi.getTimerCount()).toBe(1);
       h.rpc.mockResolvedValue({});
       A.disposeExecution("e1");
+      expect(vi.getTimerCount()).toBe(0);
       vi.advanceTimersByTime(1_000);
       expect(useExecutions.getState().views.e1).toBeUndefined();
     } finally {

@@ -261,6 +261,12 @@ describe("MessagesPanel", () => {
     const summaries = [...document.querySelectorAll("summary")].map((x) => x.textContent);
     expect(summaries).toEqual(["STATISTICS IO · 2 tables · 1,204 logical reads", "STATISTICS TIME · 1 phase · CPU 8 ms", "Diagnostics · Arrow stream · 1 batch · 1 result set"]);
     for (const d of document.querySelectorAll("details")) expect(d.open).toBe(false);
+    // A closed section holds no line: a run may have thousands of result sets.
+    expect(document.body.textContent).not.toContain("Result set 1: 3 rows");
+    const diagnostics = [...document.querySelectorAll("details")].at(-1)!;
+    diagnostics.open = true;
+    fireEvent(diagnostics, new Event("toggle"));
+    expect(diagnostics.textContent).toContain("Result set 1: 3 rows · ");
   });
 
   it("the chip list (≡) lists every result set and error, with no Results-only footer entry; a pick marks that entry", () => {

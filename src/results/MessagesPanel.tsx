@@ -293,6 +293,8 @@ export function LazyDetails({ summary, children }: { summary: ReactNode; childre
   );
 }
 
+const fmt = new Intl.NumberFormat();
+
 /** STATISTICS IO / TIME (SQL Server) and Diagnostics, collapsed to one summary line each. */
 function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; data: ExecutionData | undefined }) {
   const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
@@ -373,14 +375,13 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
         </div>
       )}
       {sets.length > 0 && (
-        <details>
-          <summary className={summary}><b className="text-fg font-semibold">Diagnostics</b> · Arrow stream · {batches} {batches === 1 ? "batch" : "batches"} · {sets.length} {sets.length === 1 ? "result set" : "result sets"}</summary>
+        <LazyDetails summary={<summary className={summary}><b className="text-fg font-semibold">Diagnostics</b> · Arrow stream · {batches} {batches === 1 ? "batch" : "batches"} · {sets.length} {sets.length === 1 ? "result set" : "result sets"}</summary>}>
           <div className="q-profile-reveal px-6 py-1 text-[11px] text-muted space-y-0.5">
             {sets.map((s) => (
-              <div key={s.index}>Result set {s.index + 1}: {s.rowCount.toLocaleString()} rows · {s.columns.length} columns · {s.batches.length} {s.batches.length === 1 ? "batch" : "batches"}{s.truncated ? " · row limit" : ""}{s.interrupted ? " · stopped" : ""}</div>
+              <div key={s.index}>Result set {s.index + 1}: {fmt.format(s.rowCount)} rows · {s.columns.length} columns · {s.batches.length} {s.batches.length === 1 ? "batch" : "batches"}{s.truncated ? " · row limit" : ""}{s.interrupted ? " · stopped" : ""}</div>
             ))}
           </div>
-        </details>
+        </LazyDetails>
       )}
     </div>
   );
