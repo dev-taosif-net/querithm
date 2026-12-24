@@ -53,7 +53,20 @@ public sealed class FakeCassandraServer : IAsyncDisposable
     public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
     /// <summary>The user's statements that arrived, Querithm's own reads left out.</summary>
-    public string[] Statements => [.. Requests.Where(r => r.Opcode == Query && !r.Text.Contains("system.", StringComparison.Ordinal)).Select(r => r.Text.TrimEnd('\n'))];
+    public string[] Statements => [.. Requests.Where(r => r.Opcode == Query && !r.Text.Contains("system.", StringComparison.Ordinal) && !IsTraceRead(r)).Select(r => r.Text.TrimEnd('\n'))];
+
+    // ---- tracing: a request with the flag is answered with an id, and system_traces holds what is set here ----
+    /// <summary>The ids handed out, with the request each belongs to.</summary>
+    public ConcurrentQueue<(Guid Id, Request Of)> Traces { get; } = new();
+    /// <summary>False: the server ignores the flag, as a product without tracing does.</summary>
+    public bool SendsTraceIds { get; set; } = true;
+    /// <summary>How many reads of a session find it without its duration: the server writes it late. A large number: never.</summary>
+    public int TraceReadsBeforeDone { get; set; }
+    public string TraceCoordinator { get; set; } = "10.0.0.1";
+    public int TraceMicros { get; set; } = 1_234;
+    public (int Micros, string Source, string Activity)[] TraceEvents { get; set; } = [(12, "10.0.0.1", "Parsing SELECT 'secret'"), (1_100, "10.0.0.2", "Read 1 live rows")];
+    public static bool IsTraceRead(Request r) => r.Text.Contains("system_traces.", StringComparison.Ordinal);
+    int _traceReads;
 
     public FakeCassandraServer()
     {
@@ -132,6 +145,14 @@ public sealed class FakeCassandraServer : IAsyncDisposable
             case Query when q.Text.StartsWith("SELECT schema_version FROM system.peers", StringComparison.Ordinal):
                 await peer.RowsAsync([("schema_version", "000c")], [.. Peers.Select(p => new[] { p.Schema?.ToByteArray(bigEndian: true) })]);
                 return;
+            case Query when q.Text.StartsWith("SELECT coordinator, duration FROM system_traces.sessions WHERE session_id = ?", StringComparison.Ordinal):
+                await peer.RowsAsync([("coordinator", "0010"), ("duration", "0009")], !Known(q) ? []
+                    : [[IPAddress.Parse(TraceCoordinator).GetAddressBytes(), Interlocked.Increment(ref _traceReads) > TraceReadsBeforeDone ? I32(TraceMicros) : null]]);
+                return;
+            case Query when q.Text.StartsWith("SELECT source_elapsed, source, activity FROM system_traces.events WHERE session_id = ?", StringComparison.Ordinal):
+                await peer.RowsAsync([("source_elapsed", "0009"), ("source", "0010"), ("activity", "000d")], !Known(q) ? []
+                    : [.. TraceEvents.Take(q.PageSize).Select(e => new byte[]?[] { I32(e.Micros), IPAddress.Parse(e.Source).GetAddressBytes(), Encoding.UTF8.GetBytes(e.Activity) })]);
+                return;
             case Query when q.Text.StartsWith("USE \"", StringComparison.Ordinal):
                 await peer.SendAsync(Result, new Body().Int(3).String(q.Text.Trim()[5..^1].Replace("\"\"", "\"")));
                 return;
@@ -140,6 +161,8 @@ public sealed class FakeCassandraServer : IAsyncDisposable
                 return;
         }
     }
+
+    bool Known(Request q) => q.Values is [{ Length: 16 } id] && Traces.Any(t => t.Id == new Guid(id, bigEndian: true));
 
     static async Task<Request?> ReadAsync(Stream stream, CancellationToken ct)
     {
@@ -225,7 +248,18 @@ public sealed class FakeCassandraServer : IAsyncDisposable
             else { await stream.WriteAsync(bytes, Stopping); await stream.FlushAsync(Stopping); }
         }
 
-        public Task SendAsync(byte opcode, Body body, byte flags = 0) => RawAsync(Frame(opcode, Current.Stream, body.ToArray(), flags));
+        /// <summary>A traced request's answer starts with the trace's id, also when it is an error.</summary>
+        public Task SendAsync(byte opcode, Body body, byte flags = 0)
+        {
+            var bytes = body.ToArray();
+            if ((Current.Flags & 0x02) != 0 && server.SendsTraceIds)
+            {
+                var id = Guid.NewGuid();
+                server.Traces.Enqueue((id, Current));
+                (bytes, flags) = ([.. id.ToByteArray(bigEndian: true), .. bytes], (byte)(flags | 0x02));
+            }
+            return RawAsync(Frame(opcode, Current.Stream, bytes, flags));
+        }
 
         public Task ErrorAsync(int code, string message, Action<Body>? more = null)
         {

@@ -87,4 +87,15 @@ public class CqlRequestTests
     [InlineData("SELECT * FROM t WHERE id = '?' -- ?", false)]
     [InlineData("SELECT \"?\" FROM t", false)]
     public void Question_marks_are_told_from_named_markers(string cql, bool has) => Assert.Equal(has, CqlRequest.Read(cql).HasQuestionMarks);
+
+    /// <summary>Only a statement with a marker is prepared: one that is missed here would be sent without its value, which the server refuses.</summary>
+    [Theory]
+    [InlineData("SELECT * FROM t WHERE id = ?", true)]
+    [InlineData("SELECT * FROM t WHERE id = :id", true)]
+    [InlineData("BEGIN BATCH INSERT INTO t (id) VALUES (1); INSERT INTO t (id) VALUES (:id); APPLY BATCH", true)]
+    [InlineData("UPDATE t SET m = {'k'::v} WHERE id = 1", true)]
+    [InlineData("SELECT * FROM t WHERE id = ':id' /* ? */", false)]
+    [InlineData("UPDATE t SET m = {'k':now()} WHERE id = 1", false)]
+    [InlineData("", false)]
+    public void A_marker_of_either_kind_is_found(string cql, bool has) => Assert.Equal(has, CqlRequest.Read(cql).HasMarkers);
 }

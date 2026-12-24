@@ -391,6 +391,11 @@ public sealed class FakeDbProvider : IDbProvider
         return AfterBatchText == null ? first : [.. first, .. AfterBatchText(batchText)];
     }
 
+    /// <summary>D8 S7 tests: messages about the whole run (Cassandra's trace), with the run's token.</summary>
+    public Func<CancellationToken, Task<IReadOnlyList<ProviderMessage>>>? AfterRun { get; set; }
+    public Task<IReadOnlyList<ProviderMessage>> AfterRunMessagesAsync(DbConnection connection, CancellationToken ct) =>
+        AfterRun?.Invoke(ct) ?? Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
+
     /// <summary>D4 S04 tests: every server-output switch Core asked for, in order.</summary>
     public ConcurrentQueue<bool> ServerOutputSets { get; } = new();
 
