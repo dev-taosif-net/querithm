@@ -21,8 +21,28 @@ internal static class CassandraLimits
 {
     /// <summary>The protocol's own limit. A page of 10 rows can rightly reach 160 MB (10 cells of 16 MB, the largest write).</summary>
     public const int MaxFrameBytes = 256 * 1024 * 1024;
+    /// <summary>A frame that comes before the connection is open: nobody knows yet who answers, and what is asked for has a few kilobytes.</summary>
+    public const int MaxSignInFrameBytes = 1024 * 1024;
+    /// <summary>What a page gives to ask for the next one. A real one holds a key: 64 KB for the partition's, and as much for each clustering column.</summary>
+    public const int MaxPagingStateBytes = 1024 * 1024;
+    /// <summary>An answer to a question of Querithm's own on an open connection: <c>USE</c>, the versions of the schema, one row of <c>system.local</c>.</summary>
+    public const int MaxOwnFrameBytes = 1024 * 1024;
+    /// <summary>
+    /// One read of the catalog, whose rows are all kept: the cells' bytes or the text they became, whichever is more (an empty value of a
+    /// type stands for the names of all its fields), with <see cref="CellCost"/> for each cell and <see cref="RowCost"/> for each row.
+    /// </summary>
+    public const long MaxCatalogBytes = 256 * 1024 * 1024;
+    /// <summary>About what an empty cell costs this process, and a row beside its cells; one kept by column name costs more (704 bytes measured, with one cell).</summary>
+    public const int CellCost = 64, RowCost = 128, NamedRowCost = 640;
+    /// <summary>The name of a keyspace, a table, a view, a type, an index, a function or a trigger (the server's own limit is 222), and a column's.</summary>
+    public const int MaxNameChars = 1_000, MaxColumnNameChars = 65_535;
     /// <summary>The first read buffer; it doubles while bytes keep arriving.</summary>
     public const int FirstBuffer = 64 * 1024;
+    /// <summary>
+    /// The largest buffer kept for the next reply; a page aims at 4 MB. What the array pool holds is out of reach of the idle
+    /// clean-up: one page of 100 MB left 430 MB there.
+    /// </summary>
+    public const int MaxKeptBuffer = 8 * 1024 * 1024;
     public const int MaxColumns = 32_768;
     public const int MaxTypeDepth = 32;
     /// <summary>All types of one result, nested ones included: a type costs the server two bytes and this process a hundred.</summary>
@@ -30,8 +50,12 @@ internal static class CassandraLimits
     public const int MaxMetadataBytes = 16 * 1024 * 1024;
     /// <summary>One cell. A server takes writes up to 16 MB; a collection written in parts can be larger.</summary>
     public const int MaxCellBytes = 64 * 1024 * 1024;
-    /// <summary>The text of one nested value: a few bytes of an empty tuple can stand for thousands of "null" and field names.</summary>
-    public const int MaxLiteralChars = 64 * 1024 * 1024;
+    /// <summary>
+    /// The text of one nested value: a few bytes of an empty tuple can stand for thousands of "null" and field names. So a short value
+    /// may have <see cref="FreeLiteralChars"/>, and one of more bytes 32 for each: null in a list of numbers takes 6 characters of 4 bytes.
+    /// </summary>
+    public const int MaxLiteralChars = 64 * 1024 * 1024, FreeLiteralChars = 4 * 1024 * 1024;
+    public static int LiteralChars(int bytes) => (int)Math.Min(MaxLiteralChars, FreeLiteralChars + 32L * bytes);
     /// <summary>A varint's or decimal's digits as bytes (about 24,000 digits): turning them into text costs more than linear time.</summary>
     public const int MaxNumberBytes = 10_000;
     /// <summary>Entries of the SUPPORTED reply, keys and values together.</summary>
@@ -54,7 +78,7 @@ internal sealed class CqlFrame(CqlOpcode opcode, CqlFrameFlags flags, short stre
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _buffer, null) is { } b) ArrayPool<byte>.Shared.Return(b);
+        if (Interlocked.Exchange(ref _buffer, null) is { } b) CqlFrameIO.GiveBack(b);
     }
 }
 
@@ -63,42 +87,56 @@ internal static class CqlFrameIO
     public const int HeaderBytes = 9;
     public const byte RequestV4 = 0x04, ResponseV4 = 0x84;
 
+    static byte[] Take(long bytes) => bytes <= CassandraLimits.MaxKeptBuffer ? ArrayPool<byte>.Shared.Rent((int)bytes) : GC.AllocateUninitializedArray<byte>((int)bytes);
+
+    internal static void GiveBack(byte[] buffer)
+    {
+        if (buffer.Length <= CassandraLimits.MaxKeptBuffer) ArrayPool<byte>.Shared.Return(buffer);
+    }
+
     /// <summary>
     /// Reads one frame. Throws <see cref="EndOfStreamException"/> when the server closed the connection and
-    /// <see cref="CassandraProtocolException"/> when the bytes are no v4 reply; the caller drops the connection either way.
+    /// <see cref="CassandraProtocolException"/> when the bytes are no v4 reply, or more than <paramref name="most"/>; the caller
+    /// drops the connection either way.
     /// </summary>
-    public static async ValueTask<CqlFrame> ReadAsync(Stream stream, byte[] header, CancellationToken ct)
+    public static async ValueTask<CqlFrame> ReadAsync(Stream stream, byte[] header, CancellationToken ct, int most = CassandraLimits.MaxFrameBytes)
     {
         var got = await stream.ReadAtLeastAsync(header.AsMemory(0, HeaderBytes), HeaderBytes, throwOnEndOfStream: false, ct).ConfigureAwait(false);
         // Looked at first: a TLS server answers plain text with an alert of 7 bytes, less than a header.
         if (got > 0 && header[0] != ResponseV4) throw new CassandraProtocolException($"first byte 0x{header[0]:X2}") { FirstByte = header[0] };
         if (got < HeaderBytes) throw new EndOfStreamException("The server closed the connection.");
         var length = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(5));
-        if (length is < 0 or > CassandraLimits.MaxFrameBytes) throw new CassandraProtocolException($"frame length {length}");
+        if (length < 0 || length > most) throw new CassandraProtocolException($"frame length {length}");
         var flags = (CqlFrameFlags)header[1];
         if ((flags & CqlFrameFlags.Compressed) != 0) throw new CassandraProtocolException("a compressed frame, which was not asked for");
-        var buffer = ArrayPool<byte>.Shared.Rent(Math.Clamp(length, 1, CassandraLimits.FirstBuffer));
+        var (opcode, streamId) = ((CqlOpcode)header[4], BinaryPrimitives.ReadInt16BigEndian(header.AsSpan(2)));
+        // A socket holds the memory of its last read until the next one, so an idle connection would keep a whole page alive
+        // (stress test of S10: 100 MB each). The end of a frame whose buffer is not pooled goes through the header's.
+        var end = length > CassandraLimits.MaxKeptBuffer ? length - HeaderBytes : length;
+        var buffer = Take(Math.Clamp(length, 1, CassandraLimits.FirstBuffer));
         try
         {
             var read = 0;
             while (read < length)
             {
-                if (read == buffer.Length)
+                if (buffer.Length - read < Math.Min(HeaderBytes, length - read))
                 {
-                    var bigger = ArrayPool<byte>.Shared.Rent((int)Math.Min(buffer.Length * 2L, length));
+                    var bigger = Take(Math.Min(buffer.Length * 2L, length));
                     buffer.AsSpan(0, read).CopyTo(bigger);
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    GiveBack(buffer);
                     buffer = bigger;
                 }
-                var n = await stream.ReadAsync(buffer.AsMemory(read, Math.Min(buffer.Length, length) - read), ct).ConfigureAwait(false);
+                var into = read < end ? buffer.AsMemory(read, Math.Min(buffer.Length, end) - read) : header.AsMemory(0, length - read);
+                var n = await stream.ReadAsync(into, ct).ConfigureAwait(false);
                 if (n == 0) throw new EndOfStreamException("The server closed the connection in the middle of a reply.");
+                if (read >= end) header.AsSpan(0, n).CopyTo(buffer.AsSpan(read));
                 read += n;
             }
-            return new CqlFrame((CqlOpcode)header[4], flags, BinaryPrimitives.ReadInt16BigEndian(header.AsSpan(2)), buffer, length);
+            return new CqlFrame(opcode, flags, streamId, buffer, length);
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            GiveBack(buffer);
             throw;
         }
     }

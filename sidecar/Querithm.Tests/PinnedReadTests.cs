@@ -153,4 +153,42 @@ public class PinnedReadTests
         var s = h.Services.Sessions.Get(sid);
         Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
     }
+
+    /// <summary>S10: on SQL Server nothing guards the read, so its error went on as it was and the tab kept the dead connection.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_read_whose_error_says_the_connection_is_gone_says_the_transaction_is_gone(bool pg)
+    {
+        var (h, sid) = await Host(pg, (_, _) => throw new FakeDbException("A transport-level error has occurred."));
+        await using var _ = h;
+        h.Provider.ConnectionGoneImpl = ex => ex is FakeDbException;
+        await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => Definition(h, sid));
+        Assert.Equal("txLost", ex.Code);
+        var s = h.Services.Sessions.Get(sid);
+        Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
+    }
+
+    /// <summary>S10: a USE that finds the connection gone, on the tab's own connection and on one of the pool's.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_change_of_database_that_finds_the_connection_gone_keeps_nothing_of_it(bool open)
+    {
+        var (h, sid) = await Host(pg: false, (_, _) => Task.FromResult(FakeResult.Value("x")));
+        await using var _ = h;
+        await Definition(h, sid); // one connection is there
+        if (open) await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+        h.Provider.ConnectionGoneImpl = ex => ex is FakeDbException;
+        h.Provider.ChangeDatabaseError = new FakeDbException("A transport-level error has occurred.");
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => h.Rpc.SessionChangeDatabase(new ChangeDatabaseParams { SessionId = sid, Database = "other" }));
+        Assert.Equal(open ? "txLost" : null, (ex as QuerithmException)?.Code); // what was not committed is gone: that is said
+        var s = h.Services.Sessions.Get(sid);
+        Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
+        for (var i = 0; i < 200 && h.Provider.Opened.First().State != System.Data.ConnectionState.Closed; i++) await Task.Delay(10);
+        Assert.Equal(System.Data.ConnectionState.Closed, h.Provider.Opened.First().State);
+    }
 }

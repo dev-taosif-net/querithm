@@ -188,7 +188,7 @@ internal static class CassandraValues
             default:
             {
                 var b = new StringBuilder();
-                Literal(b, t, v, 0);
+                Literal(b, t, v, 0, CassandraLimits.LiteralChars(v.Length));
                 return b.ToString();
             }
         }
@@ -217,7 +217,7 @@ internal static class CassandraValues
     /// Appends a value as a CQL constant: the server reads it back to the same bytes. An empty value that is no text has no
     /// constant, so it is written as the function that makes it, <c>blobAsInt(0x)</c> (the name both 4.1 and 5.0 know).
     /// </summary>
-    public static void Literal(StringBuilder b, CqlType t, ReadOnlySpan<byte> v, int depth)
+    public static void Literal(StringBuilder b, CqlType t, ReadOnlySpan<byte> v, int depth, int most = CassandraLimits.MaxLiteralChars)
     {
         if (depth > CassandraLimits.MaxTypeDepth) throw new CassandraProtocolException("a value nested too deeply");
         var r = new CqlReader(v);
@@ -235,10 +235,10 @@ internal static class CassandraValues
                     for (var i = 0; i < n; i++)
                     {
                         if (i > 0) b.Append(", ");
-                        Element(b, t.Args[0], ref r, depth);
+                        Element(b, t.Args[0], ref r, depth, most);
                         if (t.Kind != CqlKind.Map) continue;
                         b.Append(": ");
-                        Element(b, t.Args[1], ref r, depth);
+                        Element(b, t.Args[1], ref r, depth, most);
                     }
                 }
                 b.Append(close);
@@ -251,8 +251,8 @@ internal static class CassandraValues
                     if (i > 0) b.Append(", ");
                     if (t.Kind == CqlKind.Udt) b.Append(t.FieldLabels[i]).Append(": ");
                     // A tuple may hold fewer parts than its type, and fields added by a later ALTER TYPE are not in an old value: null.
-                    if (r.Left == 0) Bounded(b).Append("null");
-                    else Element(b, t.Args[i], ref r, depth);
+                    if (r.Left == 0) Bounded(b, most).Append("null");
+                    else Element(b, t.Args[i], ref r, depth, most);
                 }
                 b.Append(t.Kind == CqlKind.Tuple ? ')' : '}');
                 break;
@@ -269,7 +269,7 @@ internal static class CassandraValues
                     }
                     var from = r.Position;
                     r.Skip(length);
-                    Literal(Bounded(b), t.Args[0], v.Slice(from, length), depth + 1);
+                    Literal(Bounded(b, most), t.Args[0], v.Slice(from, length), depth + 1, most);
                 }
                 b.Append(']');
                 break;
@@ -279,15 +279,15 @@ internal static class CassandraValues
         }
         if (r.Left != 0) throw new CassandraProtocolException($"{r.Left} bytes left after a value");
 
-        static void Element(StringBuilder b, CqlType t, ref CqlReader r, int depth)
+        static void Element(StringBuilder b, CqlType t, ref CqlReader r, int depth, int most)
         {
-            if (r.Bytes(out var e)) Literal(Bounded(b), t, e, depth + 1);
-            else Bounded(b).Append("null");
+            if (r.Bytes(out var e)) Literal(Bounded(b, most), t, e, depth + 1, most);
+            else Bounded(b, most).Append("null");
         }
     }
 
-    static StringBuilder Bounded(StringBuilder b) => b.Length <= CassandraLimits.MaxLiteralChars ? b
-        : throw new CassandraValueException($"it holds a value whose text is longer than {CassandraLimits.MaxLiteralChars / (1024 * 1024)} million characters");
+    static StringBuilder Bounded(StringBuilder b, int most) => b.Length <= most ? b
+        : throw new CassandraValueException($"it holds a value whose text is longer than {most / (1024 * 1024)} million characters");
 
     static void Scalar(StringBuilder b, CqlType t, ReadOnlySpan<byte> v)
     {
@@ -341,7 +341,7 @@ internal static class CassandraValues
         {
             // The parser's own reasons are plain words; .NET's may repeat the value, so they are left out (and not kept as the cause).
             var why = ex is CqlFormatException ? ": " + ex.Message : "";
-            throw new CassandraValueException($"The value given for {marker} is no {t}{why}. Write it like {Example(t)}.");
+            throw new CassandraValueException($"The value given for {marker} is no {CassandraErrors.Shorten(t.ToString(), 200)}{why}. Write it like {Example(t)}.");
         }
     }
 

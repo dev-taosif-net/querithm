@@ -88,7 +88,8 @@ internal sealed class CassandraCatalog
     /// <summary>Seconds for one read of the catalog; the caller's token bounds a whole refresh.</summary>
     const int ReadTimeoutS = 30;
 
-    CassandraCatalog(string keyspace, List<CassandraObject> objects) => (Keyspace, Objects) = (keyspace, objects);
+    // A server that lists something twice gets it once: every reader of the list can rely on names that differ.
+    CassandraCatalog(string keyspace, List<CassandraObject> objects) => (Keyspace, Objects) = (keyspace, [.. objects.DistinctBy(o => o.Id)]);
 
     public string Keyspace { get; }
     public IReadOnlyList<CassandraObject> Objects { get; }
@@ -114,6 +115,7 @@ internal sealed class CassandraCatalog
             for (var i = 0; i < r.FieldCount; i++)
             {
                 var (name, text) = (r.GetName(i), r.Text(i));
+                if (name is "table_name" or "view_name" or "type_name" or "index_name" or "function_name" or "aggregate_name" or "trigger_name") Named(text ?? "");
                 _cells[name] = text;
                 Cells.Add(name);
                 Cells.Add(text);
@@ -132,17 +134,26 @@ internal sealed class CassandraCatalog
         }
     }
 
+    /// <summary>A name as the server gave it, unless it is longer than any server allows.</summary>
+    internal static string Named(string name, int most = CassandraLimits.MaxNameChars) => name.Length <= most ? name
+        : throw new CassandraValueException($"The server's catalog has a name of {name.Length.ToString("N0", CultureInfo.InvariantCulture)} characters, more than Querithm reads.");
+
     /// <summary>
     /// One of Querithm's own statements over the catalog. It runs at LOCAL_ONE, whatever the profile's level is, and its values are
-    /// bound. All of its pages are read.
+    /// bound. All of its pages are read, up to <paramref name="most"/> (<see cref="CassandraLimits.MaxCatalogBytes"/>).
     /// </summary>
-    public static async Task ReadAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct)
+    public static async Task ReadAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct, long most = CassandraLimits.MaxCatalogBytes,
+        int rowCost = CassandraLimits.RowCost)
     {
         await using var cmd = ((CassandraConnection)connection).OwnCommand(cql);
         cmd.CommandTimeout = ReadTimeoutS;
         foreach (var v in values) cmd.Parameters.Add(new CassandraParameter { ParameterName = "?", Value = v });
         await using var r = (CassandraDataReader)await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await r.ReadAsync(ct).ConfigureAwait(false)) row(r);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (r.Cost(rowCost) > most) throw new CassandraValueException($"The server's catalog is larger than Querithm reads ({most / (1024 * 1024)} MB in one table).");
+            row(r);
+        }
     }
 
     /// <summary>
@@ -153,9 +164,9 @@ internal sealed class CassandraCatalog
         !((CassandraConnection)connection).Product.IsCassandra && ex.Code is CqlError.Invalid or CqlError.Syntax or CqlError.Unauthorized;
 
     /// <summary>As <see cref="ReadAsync"/>, for a catalog table another product may lack (<see cref="IsMissing"/>).</summary>
-    public static async Task ReadOptionalAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct)
+    public static async Task ReadOptionalAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct, int rowCost = CassandraLimits.RowCost)
     {
-        try { await ReadAsync(connection, cql, values, row, ct).ConfigureAwait(false); }
+        try { await ReadAsync(connection, cql, values, row, ct, rowCost: rowCost).ConfigureAwait(false); }
         catch (CassandraServerException ex) when (IsMissing(connection, ex)) { }
     }
 
@@ -164,8 +175,8 @@ internal sealed class CassandraCatalog
     {
         var rows = new List<Row>();
         var cql = $"SELECT * FROM {table} WHERE keyspace_name = ?";
-        if (table == "system_schema.tables") await ReadAsync(connection, cql, [keyspace], r => rows.Add(new(r)), ct).ConfigureAwait(false);
-        else await ReadOptionalAsync(connection, cql, [keyspace], r => rows.Add(new(r)), ct).ConfigureAwait(false);
+        if (table == "system_schema.tables") await ReadAsync(connection, cql, [keyspace], r => rows.Add(new(r)), ct, rowCost: CassandraLimits.NamedRowCost).ConfigureAwait(false);
+        else await ReadOptionalAsync(connection, cql, [keyspace], r => rows.Add(new(r)), ct, CassandraLimits.NamedRowCost).ConfigureAwait(false);
         return rows;
     }
 
@@ -182,7 +193,8 @@ internal sealed class CassandraCatalog
         }
         foreach (var t in tables)
             objects.Add(new(CassandraKind.Table, IdOf(keyspace, CassandraKind.Table, t["table_name"]), t["table_name"]) { Virtual = isVirtual, Comment = t["comment"], Cells = Marked(t) });
-        var relations = objects.ToDictionary(o => o.Name, StringComparer.Ordinal);
+        var relations = new Dictionary<string, CassandraObject>(StringComparer.Ordinal);
+        foreach (var o in objects) relations.TryAdd(o.Name, o);
         // A view with a table's name was made after the table was read and dropped: the next refresh has it.
         if (!isVirtual) objects.AddRange((await OthersAsync(connection, keyspace, ct).ConfigureAwait(false)).Where(o => o.Kind != CassandraKind.View || relations.TryAdd(o.Name, o)));
         if (relations.Count == 0) return new(keyspace, objects);
@@ -190,7 +202,7 @@ internal sealed class CassandraCatalog
         var cql = $"SELECT table_name, column_name, kind, position, clustering_order, type FROM {(isVirtual ? "system_virtual_schema" : "system_schema")}.columns WHERE keyspace_name = ?";
         await ReadAsync(connection, cql, [keyspace], r =>
         {
-            var c = new CassandraColumn(r.GetString(0), r.GetString(1), r.Text(2) ?? "", r.IsDBNull(3) ? -1 : r.GetInt32(3), r.Text(4) ?? "", r.Text(5) ?? "");
+            var c = new CassandraColumn(r.GetString(0), Named(r.GetString(1), CassandraLimits.MaxColumnNameChars), r.Text(2) ?? "", r.IsDBNull(3) ? -1 : r.GetInt32(3), r.Text(4) ?? "", r.Text(5) ?? "");
             if (!relations.TryGetValue(c.Table, out var of)) return; // made between two reads: the next refresh has it
             of.Columns.Add(c);
             of.Cells.AddRange([c.Name, c.Kind, c.Position.ToString(CultureInfo.InvariantCulture), c.Order, c.Type]);
@@ -259,23 +271,25 @@ internal sealed class CassandraCatalog
     // ---------------------------------------------------------------- what uses what
 
     /// <summary>Each object with one that it names itself: a view its table, a column its type, an aggregate its functions, a trigger its table.</summary>
-    public IEnumerable<(CassandraObject User, CassandraObject Used)> Uses()
+    public IEnumerable<(CassandraObject User, CassandraObject Used)> Uses(CancellationToken ct = default)
     {
         var tables = Objects.Where(o => o.Kind == CassandraKind.Table).ToDictionary(o => o.Name, StringComparer.Ordinal);
         var types = Objects.Where(o => o.Kind == CassandraKind.Type).ToDictionary(o => o.Name, StringComparer.Ordinal);
-        var functions = Objects.Where(o => o.Kind == CassandraKind.Function).ToLookup(o => o.Name, StringComparer.Ordinal);
+        var functions = new Dictionary<(string, string), CassandraObject>();
+        foreach (var f in Objects) if (f.Kind == CassandraKind.Function) functions.TryAdd((f.Name, Plain(f.Arguments)), f);
         foreach (var o in Objects)
         {
+            ct.ThrowIfCancellationRequested();
             if (o.Kind is CassandraKind.View or CassandraKind.Trigger && tables.TryGetValue(o.Of, out var table)) yield return (o, table);
             foreach (var name in o.Columns.Select(c => c.Type).Concat(o.FieldTypes).Concat(o.Arguments).Append(o.ReturnType).Append(o.StateType).SelectMany(TypeNames).Distinct(StringComparer.Ordinal))
                 if (types.TryGetValue(name, out var type)) yield return (o, type);
             if (o.Kind != CassandraKind.Aggregate) continue;
             // The state function takes the state and the aggregate's own arguments, the final one the state alone.
-            if (functions[o.StateFunction].FirstOrDefault(f => Same(f.Arguments, [o.StateType, .. o.Arguments])) is { } state) yield return (o, state);
-            if (functions[o.FinalFunction].FirstOrDefault(f => Same(f.Arguments, [o.StateType])) is { } final) yield return (o, final);
+            if (functions.TryGetValue((o.StateFunction, Plain([o.StateType, .. o.Arguments])), out var state)) yield return (o, state);
+            if (functions.TryGetValue((o.FinalFunction, Plain([o.StateType])), out var final)) yield return (o, final);
         }
 
-        static bool Same(string[] arguments, string[] wanted) => arguments.Select(Plain).SequenceEqual(wanted.Select(Plain));
+        static string Plain(string[] arguments) => string.Join('\0', arguments.Select(CassandraCatalog.Plain));
     }
 
     /// <summary>

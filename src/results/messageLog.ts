@@ -1,7 +1,8 @@
 // The Messages log as data (§12 bottom panel): its lines, their pixel offsets for the windowed view, and the run's
 // errors, kept per message list and extended as a batch arrives. The webview appends a run's messages in place
 // (actions.ts appendMessages), so a batch of 500 costs O(500) here instead of a pass over the whole log (up to 21,200
-// lines) on every query.messages notification (§14 #36frames).
+// lines) on every query.messages notification (§14 #36frames). A run with more than 100 result sets has its sets' markers
+// placed a few times a second (actions.ts receiveResultSet); one that lands among lines already built starts the log over.
 import type { ServerMessage } from "../ipc/contract";
 import type { ExecutionView } from "../store/executions";
 import type { ExecutionData } from "./model";
@@ -83,7 +84,13 @@ export class MessageLogIndex {
     this.entries.length = this.body;
     this.offsets.length = this.body + 1;
     const starts = new Map<number, number[]>();
-    for (const [at, index] of placed) if (at >= this.consumed && at <= n) starts.set(at, [...(starts.get(at) ?? []), index]);
+    for (const [at, index] of placed) {
+      if (at < this.consumed || at > n) continue;
+      const list = starts.get(at);
+      // Pushed, never copied: every set of a run without messages begins at the same place.
+      if (list) list.push(index);
+      else starts.set(at, [index]);
+    }
     for (let i = this.consumed; i < n; i++) {
       this.placeSets(starts.get(i));
       const m = messages[i];

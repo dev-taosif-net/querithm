@@ -454,6 +454,23 @@ public class GridApplyRecoveryTests
         Assert.Equal(TxState.None, s.TxState);
     }
 
+    /// <summary>The state of a SqlClient connection reads open for a moment after its transport went: a COMMIT that was cut was then told as one the server refused.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_commit_whose_error_says_the_connection_is_gone_never_says_nothing_was_written(string engine)
+    {
+        await using var rig = new Rig(engine);
+        rig.Provider.ConnectionGoneImpl = ex => ex is ServerError;
+        var s = rig.Open();
+        var (edit, patch) = rig.Inserts(s, 2);
+        rig.FailTx = sql => sql == CommitSql(engine) ? new ServerError("A transport-level error has occurred.") : null;
+        var (run, id) = await rig.ApplyAsync(s, edit, patch);
+
+        Assert.Equal("outcomeUnknown", (await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait))).Code);
+        Assert.Equal(ExecState.Failed, (await rig.Notifier.WaitDone(id)).State);
+        Assert.Equal(ConnectionState.Closed, rig.Provider.Opened.First().State);
+        Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
+    }
+
     // Phase D6: CockroachDB answers a COMMIT whose outcome it could not learn with 40003. That is no refusal: the changes
     // may be stored, so the apply says the outcome is unknown, never "nothing was written", and sends nothing again.
     [Fact]

@@ -17,7 +17,7 @@ public class StdoutGuardTests
         {
             RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
         };
-        using var p = Process.Start(psi)!;
+        using var p = SidecarProgram.Start(psi);
         var stdout = p.StandardOutput.ReadToEndAsync();
         var stderr = p.StandardError.ReadToEndAsync();
         await p.WaitForExitAsync().WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));

@@ -100,7 +100,7 @@
     <TrimmerRootAssembly Include="Querithm.Intelligence.ClickHouse" />
     <TrimmerRootAssembly Include="ClickHouse.Driver" />
     <TrimmerRootAssembly Include="ClickHouse.Driver.Common" />
-    <!-- Phase D8 (hidden): Cassandra, over Querithm's own protocol client: no package. -->
+    <!-- Phase D8: Cassandra, over Querithm's own protocol client: no package. -->
     <TrimmerRootAssembly Include="Querithm.Providers.Cassandra" />
     <TrimmerRootAssembly Include="Querithm.Intelligence.Cassandra" />
   </ItemGroup>

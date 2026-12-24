@@ -23,6 +23,12 @@ public sealed class CassandraLanguageService : IDialectService
 
     public Redaction RedactSecrets(string text) => CqlRedaction.Apply(text);
 
+    /// <inheritdoc cref="CqlRedaction.MayCarrySecret"/>
+    public static bool MayCarrySecret(string text, params IEnumerable<string?> values) => CqlRedaction.MayCarrySecret(text, values);
+
+    /// <summary>How many statements a text holds, those of a batch one by one.</summary>
+    public static int CountStatements(string text) => CqlScript.Split(CqlTokenizer.Tokenize(text)).Sum(part => CqlScript.Statements(part).Count);
+
     public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();

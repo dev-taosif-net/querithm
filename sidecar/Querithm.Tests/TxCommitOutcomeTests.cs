@@ -120,6 +120,21 @@ public class TxCommitOutcomeTests
         Assert.DoesNotContain("Try again", ex.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>As for a run: the error says that the connection is gone, though its state still reads open.</summary>
+    [Theory, InlineData("commit"), InlineData("rollback"), InlineData("begin")]
+    public async Task A_button_whose_error_says_the_connection_is_gone_leaves_nothing_pinned_to_it(string op)
+    {
+        await using var rig = new Rig(false, false);
+        rig.Provider.ConnectionGoneImpl = ex => ex is FakeDbException;
+        var s = op == "begin" ? rig.Open() : await rig.OpenInTransaction();
+        rig.Provider.Handler = (cmd, _) => cmd.CommandText.StartsWith(op, StringComparison.OrdinalIgnoreCase)
+            ? Task.FromException<FakeResult>(new FakeDbException("A transport-level error has occurred.")) : Task.FromResult(FakeResult.None);
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.TxAsync(s.Id, op, default).WaitAsync(Wait));
+        Assert.Equal(op switch { "commit" => "txOutcomeUnknown", "rollback" => "connectionLost", _ => null }, (ex as QuerithmException)?.Code);
+        Assert.Equal((TxState.None, null), (s.TxState, s.Pinned));
+        Assert.Equal(System.Data.ConnectionState.Closed, rig.Provider.Opened.First().State);
+    }
+
     [Theory, MemberData(nameof(Engines))]
     public async Task A_commit_stopped_after_the_transaction_ended_reports_an_unknown_outcome_and_the_next_commit_says_nothing_was_open(Engine engine, bool lenient, bool owned)
     {

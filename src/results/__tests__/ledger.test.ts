@@ -44,6 +44,11 @@ describe("ledgerItems", () => {
     expect(ledgerItems(v, data("e1", setOf(1, 2), setOf(0, 1))).map((i) => i.key)).toEqual(["s0", "s1", "e0"]);
   });
 
+  it("sets whose rows came before the view knows of them are the newest: last, never before the first", () => {
+    const v = view("e1", { messages: [msg("info", "a"), msg("error", "boom")], setAfter: { 0: 0, 1: 1 } });
+    expect(ledgerItems(v, data("e1", setOf(0, 1), setOf(1, 1), setOf(2, 1), setOf(3, 1))).map((i) => i.key)).toEqual(["s0", "s1", "e0", "s2", "s3"]);
+  });
+
   it("no view, no items; info and warning messages are not chips", () => {
     expect(ledgerItems(undefined, undefined)).toEqual([]);
     expect(ledgerItems(view("e1", { messages: [msg("info", "hi"), msg("warning", "careful")] }), data("e1"))).toEqual([]);

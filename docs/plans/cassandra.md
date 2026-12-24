@@ -37,8 +37,9 @@ from their source and docs (§18). A line marked **[S0]** was decided by the spi
 | Find usages, rename | Refused | "Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type." |
 | Activity monitor | Refused | "The activity monitor is not available for Cassandra yet: each node reports only its own activity." |
 
-Not claimed at all, because no fixture proves them: ScyllaDB, DataStax Enterprise / HCD, Astra DB, Amazon Keyspaces,
+Not claimed at all, because no fixture proves them: ScyllaDB, DataStax Enterprise, Astra DB, Amazon Keyspaces,
 Azure Cosmos DB for Cassandra. If one is detected, the connection opens with a notice that Querithm is not tested with it.
+DataStax HCD is not detected: nothing it says of itself is documented (looked up 2026-12-24), so it opens as Apache Cassandra.
 
 ## 3. Owner decisions
 
@@ -76,7 +77,7 @@ one request in flight. Fallback: an adapter over `CassandraCSharpDriver`.
 | `USE` | Belongs to the connection | Belongs to the whole `ISession`; safe only with one session per connection |
 | Cancel | We own the socket | `ISession` takes no `CancellationToken` |
 | SSH on macOS | One connection per open, as PostgreSQL | Refused: the driver reconnects later |
-| Values | Our decoder: a bad cell is one bad cell | Whole page decoded at once; read in its source: a tuple over 7 elements should throw, a null int in a tuple should show as 0, an empty int as an earlier value |
+| Values | Our decoder: a cell it cannot read ends the result with an error that names the column, never a guess | Whole page decoded at once; read in its source: a tuple over 7 elements should throw, a null int in a tuple should show as 0, an empty int as an earlier value |
 | Limits on hostile replies | Ours to set | No frame-size check found; type nesting recurses without a limit |
 | New dependencies | None | The driver plus LZ4, Newtonsoft.Json, System.Management, Dataflow and more; rooted whole for trimming |
 | Cost | We own protocol code: a guess of 1,200–1,800 lines, not measured | Less code, more workarounds |
@@ -280,7 +281,7 @@ An Arrow column has one type, sent before its rows, so a single cell cannot turn
 | `LOGIN` | "LOGIN is a cqlsh command. Use another connection profile to sign in as a different role." |
 | `EXPAND`, `SHOW`, `HELP`, `EXIT`, `CLEAR` | Refused as cqlsh commands |
 
-- **Completion.** One new trait, `singleTableQueries`, turns off aliases, joins, subqueries, `UNION`, `HAVING` and `WITH`; no scattered `dialect === "cql"` tests. Cassandra help: partition key columns first in `WHERE`, then clustering columns in order; only clustering columns in `ORDER BY`; no key columns in `SET`; `USING TTL/TIMESTAMP`, `IF [NOT] EXISTS`, `PER PARTITION LIMIT` where they belong. `ALLOW FILTERING` is never the first suggestion.
+- **Completion.** One new trait, `singleTableQueries`, turns off aliases, joins, subqueries, `UNION`, `HAVING` and `WITH`; no scattered `dialect === "cql"` tests for these (other facts of the language, such as its words and comments, do ask for the dialect where they stand). Cassandra help: partition key columns first in `WHERE`, then clustering columns in order; only clustering columns in `ORDER BY`; no key columns in `SET`; `USING TTL/TIMESTAMP`, `IF [NOT] EXISTS`, `PER PARTITION LIMIT` where they belong. `ALLOW FILTERING` is never the first suggestion.
 - **Live checks**, silent when unsure: unknown table or column; `WHERE` without the full partition key on a table with no index, no `token()` and no `ALLOW FILTERING` (silent on `system_views`, `system_virtual_schema` and every keyspace of `system_virtual_schema.keyspaces`: 5.0 filters virtual tables without it); `ORDER BY` on a column that is not a clustering column; `SET` on a key column.
 - **Built-ins.** The server lists only user functions, so ship `Catalog/Data/cassandra.json` with a first version per function, checked by an integration test.
 - **`USE` in the webview.** Two gaps to close: `useSchemaAt` (`providers.ts`) answers nothing when the tab has no database, which is normal here, so a not yet run `USE ks;` gives no completion; and the `USE` banner in `QueryTab.tsx` compares names without case, so `USE "Shop"` on `shop` shows nothing.
@@ -306,7 +307,7 @@ New traits for every engine: `databaseNoun` ("database" or "keyspace"), `consist
 existing capability `Capabilities.EstimatedPlan`, not by a trait.
 
 - **Connection dialog.** "Host" takes one node; a list is refused with "Querithm connects to one node. Enter one address." Hint: "Querithm uses only this node. If it goes down, choose another." "Database" becomes "Keyspace", optional. No datacenter field: with one node there is nothing to choose.
-- **Explorer.** Key columns read `uuid · partition key 1`, `timestamp · clustering ↓`, `text · static`: words, not colour alone. "Select top" writes `SELECT * FROM ks.t LIMIT 100;`. "Count rows" is refused: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it." The INSERT template says "INSERT replaces an existing row with the same primary key". Counter tables get only an UPDATE template.
+- **Explorer.** Key columns read `uuid · partition key 1`, `timestamp · clustering ↓`, `text · static`: words, not colour alone. "Select top" writes `SELECT * FROM ks.t LIMIT 100;`, on three lines. "Count rows" is refused: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it." The INSERT template says "INSERT replaces an existing row with the same primary key". Counter tables get only an UPDATE template.
 - **Plan wording.** `runRefusal.ts` `estimatedPlanOnly` says "… shows the estimated plan only" until the capabilities are known: wrong for an engine without any plan (S4).
 - **Toolbar.** Tx and Plan are greyed with the sidecar's reason. Today `TxSlot` never reads `caps.transactions`, so ClickHouse shows a Tx button that fails; slice P fixes both. S7 adds a consistency chip beside the row limit and a Tracing toggle in Messages (off by default: it costs work on the cluster).
 - **Results.** Collections, UDTs and vectors open in the cell viewer as CQL literals. "Fetch all rows" says "Runs the query again and reads every page." "Copy as IN" quotes every value that is not a number, which is wrong CQL for uuid, duration and blob: write those bare, and refuse collections.
@@ -314,11 +315,11 @@ existing capability `Capabilities.EstimatedPlan`, not by a trait.
 - **Production dialogs.** TRUNCATE: "Removes every row of {table} on all replicas. There is no transaction to roll back." Never promise a snapshot; that is a server setting. Write confirmations add "Each write takes effect at once and cannot be rolled back."
 - **Mark.** Our own shape (a ring of nodes, colour `#4d8b31`), not the Apache logo, whose use needs approval. `engineMarkColors.test.ts` has the final word on the colour.
 
-Tables that will **not** fail to compile and must be checked by hand: every `Partial<Record<Engine|Dialect, …>>` (`git grep "Partial<Record<"`; among them `menus.ts`, `TabIdentity.tsx`, `follow.ts`, `levelNames.ts`, `expressionStart.ts`, `typeFamily.ts`, `breadth.ts`, `scanner.ts`), and every `dialect ===` chain.
+Tables that will **not** fail to compile and must be checked by hand: every `Partial<Record<Engine|Dialect, …>>` (`git grep "Partial<Record<"`; among them `menus.ts`, `TabIdentity.tsx`, `follow.ts`, `levelNames.ts`, `expressionStart.ts`, `typeFamily.ts`, `breadth.ts`, `scanner.ts`), and every `dialect ===` chain. Checked by hand on 2026-12-24, table by table: nothing missing ([completion audit](../AuditReport/cassandra-d8-completion-2026-12.md), row 7-22).
 
 ## 8. Security (§13)
 
-- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle; under Encryption and beside both offers to switch to Require after a refused certificate) and Disable. Never fall back to plain text, and never fetch a certificate from an address the server's certificate names (.NET does by default). Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no 'prefer TLS' for Cassandra: choose Verify full, Verify CA, Require or Disable."
+- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle; under Encryption and beside both offers to switch to Require after a refused certificate) and Disable. Never fall back to plain text, and never fetch a certificate from an address the server's certificate names (.NET does by default). Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no "prefer TLS" for Cassandra: choose Verify full, Verify CA, Require or Disable."
 - **Disable against a TLS-only server.** The server closes the socket without a reply: "The server closed the connection without an answer. It may accept only TLS: choose Verify full."
 - **Password.** Sent only after TLS is settled, only to the profile's endpoint, and only for sign-in methods we know. Otherwise: "This server asks for a sign-in method Querithm does not support. Only user name and password work."
 - **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked: the buffer grows as bytes arrive (a page of 10 rows can rightly reach 160 MB). An error may come on stream 0 instead of the request's. Paging state is opaque, never stored or logged.
@@ -421,6 +422,10 @@ Value encoding that the spec does not say:
 | **start 10, aim 4 MiB a page** | 143–171 ms | 5.1–6.1 s | +26–62 MiB |
 
 Rule to build (S4): `ask = min(next, rows still allowed + 1)`, `next = clamp(min(4 MiB / bytes per row of the last page, ask × 10), 1, 5000)`, first `next` = 10.
+**Added in S10:** the last page says nothing of the next one. With 10,000 rows of 10 bytes in front of 200 rows of 1 MB, a page of 5,000 ended
+in the server's read timeout after 33 s, and three such reads at once ran the 4.1 node (1 GB heap) out of memory. A page that ends in a read timeout
+or a read failure is now asked for again with a fiftieth of its rows (10 at least), later pages stay at a fifth of the size that failed, and a
+warning says so. A page is a read, and the paging state says where it goes on. A node that dies of the first such page is not helped by it.
 The first page is the one risk that cannot be measured beforehand, so it must be small. The page buffer must be given back between pages (the spike rents it).
 A 100-row "Select top" costs two requests this way: 10, then 90.
 
@@ -596,17 +601,17 @@ Updated after every merge into `dev`. A new session continues from here alone.
 | Small gaps of S1–S8 | **Merged 2026-12-24** | `cassandra/gaps` | What a check of the merged slices against this plan found missing (8 items). On dev: 2,243 sidecar tests of the touched suites passed on 5.0.9, 4.1.12 and through the bastion, 0 failed, 6 skipped (`CassandraClusterTests`); all 177 recorded texts of S0 give the recorded answers on both servers (`CqlProbesIntegrationTests`) |
 | S6 | **Merged 2026-12-24** | `cassandra/s6-editor` | On the branch: 3,316 sidecar tests of the touched suites passed, 0 failed, 37 skipped (they need servers); `CassandraEditorIntegrationTests` 5 of 5 on real 5.0.9 and 4.1.12; Vitest 6,747 passed (the committed completion baseline is renewed on `dev`); `tsc` clean. Three review rounds. No completion number of the nine other engines moved, and tier 1 gives them the same lists as before |
 | S9 | **Merged 2026-12-24** | `cassandra/s9-bench` | Every row of §13 but the installer sizes has a measured value, all inside their targets (three runs, quiet machine; `bench/results/2026-12-24-16-13-26-windows.json` and the two after it). UI smoke `--cassandra`: 0 errors on 5.0.9 (TLS) and 4.1.12 (plain), a step of CI's `integration-and-bench` too (not yet run there). The seeding start killed or stopped in five ways, and a table altered from outside: the next start was right each time. On dev after the merge: Vitest `scripts` 304 passed, `check.sh` right on both nodes, `CassandraClientTests` 15 of 15 (4.1 now warns on each CREATE TABLE: "Cluster already contains 670 tables"), the smoke with 0 errors again. Three review rounds: two important findings, both fixed |
-| S10 | In progress | `cassandra/s10-hardening` | – |
+| S10 | **Merged 2026-12-25** | `cassandra/s10-hardening` | Security: 19 findings (5 High, 7 Medium, 7 Low), 15 fixed, each with a test that failed before; the four open ones are Low and older than Cassandra ([report](../AuditReport/security-audit-2026-12-25-cassandra.md)). Stress: 37 stages with no error, every Cancel within 243 ms, five findings fixed, three of them for every engine ([report](../AuditReport/performance-stress-postmortem-2026-12-25-cassandra.md)). Every area is Supported or Refused with evidence (ARCHITECTURE "Cassandra release gate"), so O6 holds. Three review rounds each for the security fixes and the stress fixes. The full gate after the merge stands under **Next**. |
 | S11 | Not started | – | – |
 
-**Next:** S10 (security and stress; its first fixes are on `cassandra/s10-hardening`), then S11. The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 at 8b4f268 (2026-12-24): 13,271 sidecar tests, 759 skipped, 12,558 Vitest tests and `tsc`, with one failure, a limit in seconds that Vitest beside it broke (`TSqlReferenceScaleTests`, since then a comparison of two sizes). CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
+**Next:** S11 (prepared on `cassandra/s11-expose`), the completion audit, CI on `dev`. The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 at 8b4f268 (2026-12-24): 13,271 sidecar tests, 759 skipped, 12,558 Vitest tests and `tsc`, with one failure, a limit in seconds that Vitest beside it broke (`TSqlReferenceScaleTests`, since then a comparison of two sizes). CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
 
 ## 13. Performance targets
 
-Targets copied from the existing metrics. Measured by S9 on 2026-12-24 (ARCHITECTURE §14 has the method): 3 = 46–50 ms, 15 = 1.3–2.0 ms, 9 = 287–306 ms, 9b = 144–146 ms, 11cold = 65–69 ms, 5 = 15.7–15.9 ms; #4b, #4f, #4h, #5h, #43 and #44 by S6. The installer sizes are open. S9 added `3tls`, `11lat`, `9lat` and `9lat15`.
+Targets copied from the existing metrics. Measured by S9 on 2026-12-24 (ARCHITECTURE §14 has the method): 3 = 46–50 ms, 15 = 1.3–2.0 ms, 9 = 287–306 ms, 9b = 144–146 ms, 11cold = 65–69 ms, 5 = 15.7–15.9 ms; #4b, #4f, #4h, #5h, #43 and #44 by S6. The sizes come from CI run 51628230171: Cassandra adds 0.20 MiB to the published sidecar on linux-x64, osx-x64 and osx-arm64 and 0.51 MiB on win-x64 (O5 allows 3). S9 added `3tls`, `11lat`, `9lat` and `9lat15`.
 
 | Id | Measured as | Target |
 |---|---|---|
@@ -626,7 +631,7 @@ Targets copied from the existing metrics. Measured by S9 on 2026-12-24 (ARCHITEC
 - **Setup.** The official image has no init folder and no sign-in variable, so the fixture needs its own `start.sh` (as `tidb/start.sh`): make a certificate, patch `cassandra.yaml` (password sign-in, authorizer, TLS, materialized views and functions on, `auto_snapshot: false`), start, create an admin and a read-only role, drop the default superuser, write a ready marker.
 - **Memory.** Start with a 1 GB heap and a 2 GB limit per node; measure in S0.
 - **Seed.** Cassandra has no `numbers()`: load a 1M-row table once, guarded by a marker.
-- **CI.** Add the profile to `integration-and-bench` if both nodes fit in 4 GB and 6 extra minutes (the job took 46.5 of its 120 minutes in CI run 50983776051). Otherwise a job of its own. The cluster runs only on request, like `tidb-cluster`. The profile runs in `integration-and-bench`. The time it adds, measured on a laptop, not yet in CI: first start 162 s (both nodes together, before the other engines' containers are counted), bench about 60 s, smoke about 65 s: about 4.8 minutes one after another. Add `cassandra ok` to the marker loops in **both** `ci.yml` and `release.yml`.
+- **CI.** Add the profile to `integration-and-bench` if both nodes fit in 4 GB and 6 extra minutes (the job took 46.5 of its 120 minutes in CI run 50983776051). Otherwise a job of its own. The cluster runs only on request, like `tidb-cluster`. **Decided 2026-12-25: a job of its own, `integration-cassandra`.** In CI run 51628230171 the profile added about 12 minutes to `integration-and-bench`, and with ten servers on one runner the 4.1 node answered nothing for 131 s, which failed four tests. The two jobs' test filters are each other's opposite, so every test runs in exactly one of them. Add `cassandra ok` to the marker loops in **both** `ci.yml` and `release.yml`.
 - **Secrets.** The fixture password goes through `fixture-secrets.mjs`, `FixtureSecrets` and `.gitleaks.toml`.
 - **Fallback only.** Package pins, a §2 row, notices, trim roots, `trim-warnings-baseline.json`, and the NuGet, licence and vulnerability checks.
 
@@ -658,7 +663,7 @@ files are not available yet; Querithm tells you why."
 
 | Risk | Answer |
 |---|---|
-| Our protocol client has a decoding bug and shows a wrong value | Type sheet against `cqlsh` on two versions; fuzz test; a value we cannot read is an error in its cell, never a guess |
+| Our protocol client has a decoding bug and shows a wrong value | Type sheet against `cqlsh` on two versions; fuzz test; a value we cannot read ends the result with an error that names its column (as §5.4 asks), never a guess |
 | The client costs more than expected | S0's time box and gate; the fallback keeps every other slice |
 | Users expect joins, transactions and plans | Every refusal says why and what to do instead |
 | Cassandra 6 ships first | Re-check protocol v4, `BEGIN TRANSACTION` and the 4.0 floor at S1 |

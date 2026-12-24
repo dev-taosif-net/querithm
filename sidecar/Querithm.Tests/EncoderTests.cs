@@ -53,6 +53,90 @@ public class EncoderTests
         Assert.Contains(enc.Columns, c => c.Name == "Blob__truncated" && c.Hidden);
     }
 
+    /// <summary>
+    /// Phase D8 S10: a batch is sent when a row is whole, so one row of very many long texts was all in memory, and Cancel waited for its
+    /// end. Past a limit each further text of the row is cut short; its full value is kept for query.cell while there is room.
+    /// </summary>
+    [Fact]
+    public void One_wide_row_has_a_size_and_ends_with_a_Cancel()
+    {
+        const int columns = 60;
+        var text = new string('x', ResultSetEncoder.TextLimitChars);
+        using var t = new DataTable();
+        for (var i = 0; i < columns; i++) t.Columns.Add("c" + i, typeof(string));
+        t.Rows.Add([.. Enumerable.Repeat<object>(text, columns)]);
+        t.Rows.Add([.. Enumerable.Repeat<object>("short", columns)]);
+        using var r = t.CreateDataReader();
+        var enc = new ResultSetEncoder(r, new SqlServerProvider { }, new TruncatedCellStore(), 0);
+        Assert.True(r.Read());
+        enc.AppendRow(r, 0);
+        Assert.InRange(enc.EstimatedBytes, 1, 100_000_000);
+        using (var cancelled = new CancellationTokenSource())
+        {
+            cancelled.Cancel();
+            Assert.Throws<OperationCanceledException>(() => new ResultSetEncoder(r, new SqlServerProvider(), new TruncatedCellStore(), 0).AppendRow(r, 0, cancelled.Token));
+        }
+        Assert.True(r.Read());
+        enc.AppendRow(r, 1);
+        using var batch = enc.Flush();
+        var (first, last) = ((StringArray)batch.Column("c0"), (StringArray)batch.Column($"c{columns - 1}"));
+        Assert.Equal(text.Length, first.GetString(0).Length);
+        Assert.Equal(1_000, last.GetString(0).Length);
+        Assert.Equal((true, false), (((BooleanArray)batch.Column($"c{columns - 1}__truncated")).GetValue(0), ((BooleanArray)batch.Column("c0__truncated")).GetValue(0)));
+        Assert.Equal("short", last.GetString(1)); // the next row starts anew
+    }
+
+    /// <summary>Numbers behind the first 64 MB are whole: no warning. A list the grid shows as text has no mark of its own, so its text says it.</summary>
+    [Fact]
+    public void Only_a_value_that_was_cut_makes_a_row_too_large()
+    {
+        var text = new string('x', ResultSetEncoder.TextLimitChars);
+        (bool Large, string Last) Of(Type type, object value, Querithm.Contract.Providers.IDbProvider provider, int columns = 32)
+        {
+            using var t = new DataTable();
+            for (var i = 0; i < columns; i++) t.Columns.Add("c" + i, typeof(string));
+            t.Columns.Add("last", type);
+            t.Rows.Add([.. Enumerable.Repeat<object>(text, columns), value]);
+            using var r = t.CreateDataReader();
+            var enc = new ResultSetEncoder(r, provider, new TruncatedCellStore(), 0);
+            Assert.True(r.Read());
+            enc.AppendRow(r, 0);
+            using var batch = enc.Flush();
+            return (enc.RowTooLarge, batch.Column("last") is StringArray s ? s.GetString(0) : "");
+        }
+        Assert.False(Of(typeof(int), 7, new SqlServerProvider()).Large);
+        Assert.False(Of(typeof(string), "short", new SqlServerProvider()).Large);
+        Assert.True(Of(typeof(string), text, new SqlServerProvider()).Large);
+        var list = Of(typeof(string[]), new[] { text }, new Querithm.Providers.ClickHouse.ClickHouseProvider(), 70); // its texts count a byte for each character
+        Assert.True(list.Large);
+        Assert.EndsWith("x…", list.Last, StringComparison.Ordinal);
+    }
+
+    /// <summary>The encoder of a column whose cells may be of any type (every one of SQLite, ClickHouse's String), and bytes.</summary>
+    [Theory]
+    [InlineData("sqlite", false)]
+    [InlineData("sqlite", true)]
+    [InlineData("clickhouse", false)]
+    [InlineData("mssql", true)]
+    public void The_size_of_a_row_holds_for_every_kind_of_cell(string engine, bool bytes)
+    {
+        var columns = bytes ? 1_200 : 80;
+        object value = bytes ? new byte[60_000] : new string('x', ResultSetEncoder.TextLimitChars);
+        using var t = new DataTable();
+        for (var i = 0; i < columns; i++) t.Columns.Add("c" + i, value.GetType());
+        t.Rows.Add([.. Enumerable.Repeat(value, columns)]);
+        using var r = t.CreateDataReader();
+        Querithm.Contract.Providers.IDbProvider provider = engine switch { "sqlite" => new Querithm.Providers.Sqlite.SqliteProvider(), "clickhouse" => new Querithm.Providers.ClickHouse.ClickHouseProvider(), _ => new SqlServerProvider() };
+        var enc = new ResultSetEncoder(r, provider, new TruncatedCellStore(), 0);
+        Assert.True(r.Read());
+        enc.AppendRow(r, 0);
+        Assert.True(enc.RowTooLarge);
+        Assert.InRange(enc.EstimatedBytes, 60_000_000, 80_000_000);
+        using var batch = enc.Flush();
+        Assert.True(((BooleanArray)batch.Column($"c{columns - 1}__truncated")).GetValue(0));
+        Assert.False(((BooleanArray)batch.Column("c0__truncated")).GetValue(0));
+    }
+
     [Fact]
     public void Schema_frame_decodes_without_rows()
     {

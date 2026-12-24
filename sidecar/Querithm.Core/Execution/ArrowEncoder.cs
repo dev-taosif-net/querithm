@@ -155,10 +155,38 @@ public sealed class ResultSetEncoder
 
     public long EstimatedBytes => _encoders.Sum(e => e.Bytes);
 
-    /// <summary>Appends the reader's current row.</summary>
-    public void AppendRow(DbDataReader reader, long rowIndex)
+    /// <summary>
+    /// A row is whole before its batch goes out, so its size is this process's memory (Phase D8 S10): behind the first 64 MB each
+    /// further text or binary value of the row is cut at <see cref="CutTextChars"/>, and behind 1 MB a Cancel is looked for between two cells.
+    /// </summary>
+    const long LongRowBytes = 1024 * 1024, MaxRowBytes = 64 * 1024 * 1024;
+    const int CutTextChars = 1_000;
+    bool _cut;
+
+    /// <summary>A row so far held more than <see cref="MaxRowBytes"/>, and a value behind that was cut shorter than usual.</summary>
+    public bool RowTooLarge { get; private set; }
+
+    /// <summary>Appends the reader's current row. After an exception the encoder's columns differ in length: nothing of its batch may be sent.</summary>
+    public void AppendRow(DbDataReader reader, long rowIndex, CancellationToken ct = default)
     {
-        foreach (var e in _encoders) e.Append(reader, rowIndex);
+        if (_cut)
+        {
+            foreach (var e in _encoders) e.TextLimit = TextLimitChars;
+            _cut = false;
+        }
+        long row = 0;
+        foreach (var e in _encoders)
+        {
+            if (row > LongRowBytes)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (row > MaxRowBytes) (e.TextLimit, e.Cut, _cut) = (CutTextChars, false, true);
+            }
+            var before = e.Bytes;
+            e.Append(reader, rowIndex);
+            row += e.Bytes - before;
+            if (_cut && e.Cut && e.TextLimit == CutTextChars) RowTooLarge = true;
+        }
         PendingRows++;
     }
 
@@ -221,10 +249,14 @@ public sealed class TruncatedCellBudget(long limitBytes)
     internal readonly object Gate = new();
     readonly List<TruncatedCellStore> _holders = [];
     long _bytes;
+    long _released;
     long _clock;
 
     public long LimitBytes { get; } = limitBytes;
     public long Bytes { get { lock (Gate) return _bytes; } }
+
+    /// <summary>All bytes given back so far (closed runs, evictions, the idle sweep): it only grows.</summary>
+    public long ReleasedBytes { get { lock (Gate) return _released; } }
 
     internal long Tick() => ++_clock;
 
@@ -254,6 +286,7 @@ public sealed class TruncatedCellBudget(long limitBytes)
     internal void Release(TruncatedCellStore owner, long bytes)
     {
         _bytes -= bytes;
+        _released += bytes;
         _holders.Remove(owner);
     }
 }
@@ -359,6 +392,10 @@ abstract class ColumnEncoder(int ordinal)
     /// <summary>Phase D0f: builds a per-cell storage-class sibling (dynamically typed column).</summary>
     public virtual bool HasClass => false;
     public long Bytes { get; protected set; }
+    /// <summary>The characters of a large text that are shown; the rest is for query.cell.</summary>
+    public int TextLimit { get; set; } = ResultSetEncoder.TextLimitChars;
+    /// <summary>Set when a value was cut at its limit.</summary>
+    public bool Cut { get; set; }
     public abstract void Append(DbDataReader r, long rowIndex);
     public abstract void BuildInto(List<IArrowArray> arrays);
 
@@ -662,8 +699,8 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
         if (read != null)
         {
             var full = read(r);
-            truncated = full.Length > ResultSetEncoder.TextLimitChars;
-            value = truncated ? full[..ResultSetEncoder.TextLimitChars] : full;
+            truncated = full.Length > TextLimit;
+            value = truncated ? full[..TextLimit] : full;
             if (truncated) cells.TryAdd(resultIndex, rowIndex, Ordinal, full, full.Length * 2L);
         }
         else
@@ -675,12 +712,12 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
                 using var tr = open != null ? open(r, Ordinal) : r.GetTextReader(Ordinal);
                 var sb = new StringBuilder();
                 int n;
-                while (sb.Length <= ResultSetEncoder.TextLimitChars && (n = tr.Read(buf, 0, ChunkChars)) > 0)
+                while (sb.Length <= TextLimit && (n = tr.Read(buf, 0, ChunkChars)) > 0)
                 {
                     sb.Append(buf, 0, n);
                     ct.ThrowIfCancellationRequested();
                 }
-                truncated = sb.Length > ResultSetEncoder.TextLimitChars;
+                truncated = sb.Length > TextLimit;
                 if (truncated)
                 {
                     // Keep reading for query.cell while the per-execution budget has room for the whole value. Past that it
@@ -697,9 +734,9 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
                     {
                         var full = sb.ToString();
                         cells.TryAdd(resultIndex, rowIndex, Ordinal, full, full.Length * 2L);
-                        value = full[..ResultSetEncoder.TextLimitChars];
+                        value = full[..TextLimit];
                     }
-                    else value = sb.ToString(0, ResultSetEncoder.TextLimitChars);
+                    else value = sb.ToString(0, TextLimit);
                 }
                 else value = sb.ToString();
             }
@@ -707,6 +744,7 @@ sealed class TextEncoder(int ordinal, bool large, TruncatedCellStore cells, int 
         }
         _b.Append(value);
         _flag.Append(truncated);
+        Cut |= truncated;
         Bytes += value.Length * 2 + 5;
     }
 
@@ -741,7 +779,8 @@ sealed class BinaryEncoder(int ordinal, TruncatedCellStore cells, int resultInde
             ms.SetLength(0);
             // The whole value is buffered for query.cell only while the per-execution budget has room for it. Past that it
             // could never be stored (N-S8), so only the shown prefix is kept and the rest is drained.
-            var room = Math.Max(cells.Remaining, ResultSetEncoder.BinaryLimitBytes + 1);
+            var limit = Math.Min(TextLimit, ResultSetEncoder.BinaryLimitBytes);
+            var room = Math.Max(cells.Remaining, limit + 1);
             var keep = true;
             long total = 0;
             int n;
@@ -751,14 +790,15 @@ sealed class BinaryEncoder(int ordinal, TruncatedCellStore cells, int resultInde
                 total += n;
                 if (keep && ms.Length + n > room) keep = false;
                 if (keep) ms.Write(buf, 0, n);
-                else if (ms.Length <= ResultSetEncoder.BinaryLimitBytes)
-                    ms.Write(buf, 0, (int)Math.Min(n, ResultSetEncoder.BinaryLimitBytes + 1 - ms.Length));
+                else if (ms.Length <= limit)
+                    ms.Write(buf, 0, (int)Math.Min(n, limit + 1 - ms.Length));
             }
-            var truncated = total > ResultSetEncoder.BinaryLimitBytes;
+            var truncated = total > limit;
             if (truncated && keep) cells.TryAdd(resultIndex, rowIndex, Ordinal, ms.ToArray(), total);
-            var value = ms.GetBuffer().AsSpan(0, (int)Math.Min(ms.Length, ResultSetEncoder.BinaryLimitBytes));
+            var value = ms.GetBuffer().AsSpan(0, (int)Math.Min(ms.Length, limit));
             _b.Append(value);
             _flag.Append(truncated);
+            Cut |= truncated;
             Bytes += value.Length + 5;
             if (ms.Capacity > ReuseCapacity) _ms = null; // a large value's buffer is not kept for the rest of the result set
         }
@@ -782,7 +822,7 @@ sealed class ProviderStringEncoder(int ordinal, IDbProvider provider) : ColumnEn
     {
         if (r.IsDBNull(Ordinal)) { _b.AppendNull(); return; }
         var s = provider.ReadAsString(r, Ordinal) ?? "";
-        if (s.Length > ResultSetEncoder.TextLimitChars) s = s[..ResultSetEncoder.TextLimitChars];
+        if (s.Length > TextLimit) (s, Cut) = (string.Concat(s.AsSpan(0, TextLimit), "…"), true); // no flag column: the text itself says it
         _b.Append(s);
         Bytes += s.Length * 2 + 4;
     }
@@ -825,11 +865,12 @@ sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultInd
         var (cls, text) = Encode(r.IsDBNull(Ordinal) ? null : read != null ? read(r, Ordinal) : r.GetValue(Ordinal));
         _c.Append((byte)cls);
         if (text == null) { _b.AppendNull(); _f.Append(false); Bytes += 2; return; }
-        if (text.Length > ResultSetEncoder.TextLimitChars)
+        if (text.Length > TextLimit)
         {
             cells.TryAdd(resultIndex, rowIndex, Ordinal, text, text.Length * 2L);
-            text = text[..ResultSetEncoder.TextLimitChars];
+            text = text[..TextLimit];
             _f.Append(true);
+            Cut = true;
         }
         else _f.Append(false);
         _b.Append(text);

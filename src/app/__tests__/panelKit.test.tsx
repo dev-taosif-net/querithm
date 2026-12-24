@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import "./domPolyfills";
-import { Chips, ledgerListItems, PanelRow, PanelWidthContext, Seg, useWidthBucket, widthBucket, type ChipModel, type PanelWidth } from "../panelKit";
+import { Chips, CHIPS_ALL, CHIPS_DRAWN, ledgerListItems, PanelRow, PanelWidthContext, Seg, useWidthBucket, widthBucket, type ChipModel, type PanelWidth } from "../panelKit";
 import { Profiler, useRef, useState } from "react";
 import { stubLedgerLayout } from "./ledgerLayout";
 import { revealLeft } from "../ledgerStrip";
@@ -633,6 +633,173 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
     lay = stubLedgerLayout({ row: 0, tools: 700 });
     render(<Row run="r3" items={many(10)} />);
     expect(rows()).toEqual(["both"]);
+  });
+});
+
+// Performance stress 2026-12-25: a script of 20,000 SELECTs gave 20,000 chips, 200,000 elements drawn again with every change.
+describe("Chips: a ledger of thousands draws the chips around the view", () => {
+  let lay: ReturnType<typeof stubLedgerLayout>;
+  beforeEach(() => void (lay = stubLedgerLayout()));
+  afterEach(() => lay.restore());
+  const drawn = () => [...document.querySelectorAll("[data-q-chip]")].map((c) => c.getAttribute("data-q-chip")!);
+  const N = 20_000;
+  const keys = (from: number) => Array.from({ length: CHIPS_DRAWN }, (_, i) => `s${from + i}`);
+
+  it(`draws every chip up to ${CHIPS_ALL}, and ${CHIPS_DRAWN} of more, with their place in the whole for a screen reader`, () => {
+    render(<Ledger items={many(CHIPS_ALL)} start="s0" />);
+    expect(drawn()).toHaveLength(CHIPS_ALL);
+    expect(screen.getAllByRole("tab")[0].hasAttribute("aria-setsize")).toBe(false);
+    cleanup();
+    render(<Ledger items={many(N)} start="s0" />);
+    expect(drawn()).toEqual(keys(0));
+    expect(screen.getAllByRole("tab")[7].getAttribute("aria-posinset")).toBe("8");
+    expect(screen.getAllByRole("tab")[7].getAttribute("aria-setsize")).toBe(String(N));
+    expect(document.querySelector("[data-q-ledger-list]")!.textContent).toBe(String(N - 2));
+  });
+
+  it("a selected chip far away is drawn and in view at the first draw, and after End, Home, ← and →", () => {
+    render(<Ledger items={many(N)} start="s15000" />);
+    expect(lay.inView()).toContain("s15000");
+    fireEvent.keyDown(screen.getByRole("tab", { selected: true }), { key: "End" });
+    expect(screen.getByRole("tab", { selected: true }).getAttribute("data-q-chip")).toBe(`s${N - 1}`);
+    expect(document.activeElement).toBe(screen.getByRole("tab", { selected: true }));
+    expect(lay.inView()).toContain(`s${N - 1}`);
+    expect(drawn()).toEqual(keys(N - CHIPS_DRAWN));
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(drawn()).toEqual(keys(0));
+    expect(document.activeElement!.getAttribute("data-q-chip")).toBe("s0");
+    expect(lay.inView()).toContain("s0");
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowRight" });
+    expect(document.activeElement!.getAttribute("data-q-chip")).toBe("s1");
+  });
+
+  it("a selection from outside (Alt+PageDown, F4, the palette) brings its chip", () => {
+    const wrap = (sel: string) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(N)} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap("s0"));
+    rerender(wrap("s9000"));
+    lay.flush();
+    expect(lay.inView()).toContain("s9000");
+    expect(drawn()).toHaveLength(CHIPS_DRAWN);
+  });
+
+  it("scrolling draws on in both directions and what the strip shows stays where it is", () => {
+    render(<Ledger items={many(N)} start="s0" />);
+    const steps: string[] = [];
+    for (let i = 0; i < 400; i++) {
+      const before = lay.inView();
+      lay.scrollTo(lay.scroller().scrollLeft + 104);
+      const now = lay.inView();
+      if (now[0] !== `s${Number(before[0].slice(1)) + 1}`) steps.push(`${before[0]} then ${now[0]}`);
+      expect(drawn()).toHaveLength(CHIPS_DRAWN);
+    }
+    expect(steps).toEqual([]);
+    expect(lay.inView()[0]).toBe("s400");
+    for (let i = 0; i < 400; i++) lay.scrollTo(lay.scroller().scrollLeft - 104);
+    expect(lay.inView()[0]).toBe("s0");
+    expect(drawn()).toEqual(keys(0));
+  });
+
+  it("scrolled away from the selected chip, the ledger keeps one Tab stop and the keyboard focus", () => {
+    render(<Ledger items={many(N)} start="s0" />);
+    act(() => screen.getByRole("tab", { selected: true }).focus());
+    for (let i = 0; i < 300; i++) lay.scrollTo(lay.scroller().scrollLeft + 104);
+    expect(drawn()).not.toContain("s0");
+    const stops = [...document.querySelectorAll<HTMLElement>("[role=tab][tabindex='0']")];
+    expect(stops).toHaveLength(1);
+    expect(document.querySelector("[role=tablist]")!.contains(document.activeElement)).toBe(true);
+  });
+
+  it("chips that arrive keep the view: at the first draw as a part it is drawn around what the strip shows", () => {
+    const wrap = (n: number) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(n)} selected="s0" onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap(CHIPS_ALL));
+    lay.scrollTo(104 * 300);
+    expect(lay.inView()[0]).toBe("s300");
+    rerender(wrap(CHIPS_ALL + 1));
+    lay.flush();
+    expect(lay.inView()[0]).toBe("s300");
+    expect(drawn()).toHaveLength(CHIPS_DRAWN);
+    rerender(wrap(CHIPS_ALL + 5_000));
+    lay.flush();
+    expect(lay.inView()[0]).toBe("s300");
+  });
+
+  it("the moment only a part is drawn: a chip selected in it is drawn and keeps the focus; one that is not hands the focus on", () => {
+    const wrap = (n: number, sel: string) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(n)} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender, unmount } = render(wrap(500, "s0"));
+    lay.flush();
+    // End on the last of 500 chips, while the run's next ones arrive: the strip's last measure is still the start's.
+    act(() => screen.getByRole("tab", { name: "Result set 500" }).focus());
+    rerender(wrap(560, "s499"));
+    expect(drawn()).toContain("s499");
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: "Result set 500" }));
+    lay.flush();
+    expect(lay.inView()).toContain("s499");
+    unmount();
+
+    // The same, with the selection drawn first and the next chips before the strip's next measure.
+    const between = render(wrap(500, "s0"));
+    lay.flush();
+    between.rerender(wrap(500, "s499"));
+    between.rerender(wrap(560, "s499"));
+    expect(drawn()).toContain("s499");
+    lay.flush();
+    expect(lay.inView()).toContain("s499");
+    between.unmount();
+
+    const next = render(wrap(500, "s300"));
+    lay.flush();
+    act(() => screen.getByRole("tab", { name: "Result set 301" }).focus());
+    lay.scrollTo(0);
+    next.rerender(wrap(501, "s300"));
+    expect(drawn()).not.toContain("s300");
+    expect(document.querySelector("[role=tablist]")!.contains(document.activeElement)).toBe(true);
+  });
+
+  it("chips that arrive past the drawn ones count at once, and after End the wheel still reaches them", () => {
+    const wrap = (n: number, sel = "s0") => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(n)} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap(1_000));
+    lay.flush();
+    expect(document.querySelector("[data-q-ledger-list]")!.textContent).toBe("998");
+    rerender(wrap(N));
+    lay.flush();
+    expect(document.querySelector("[data-q-ledger-list]")!.textContent).toBe(String(N - 2));
+    rerender(wrap(N, `s${N - 1}`));
+    lay.flush();
+    expect(drawn()).toEqual(keys(N - CHIPS_DRAWN));
+    rerender(wrap(N + 1_000, `s${N - 1}`));
+    lay.flush();
+    expect(lay.inView()).toContain(`s${N - 1}`);
+    expect(drawn()).toContain(`s${N + 20}`);
+  });
+
+  it("the strip set up again (edits applied, the panel widened) shows the selected chip", () => {
+    const wrap = (locked?: string, width: PanelWidth = "wide") => <PanelWidthContext.Provider value={width}><Chips label="L" chips={many(N)} selected="s0" onSelect={() => {}} locked={locked} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap());
+    for (const again of [() => rerender(wrap("Apply or discard the staged changes")), () => rerender(wrap(undefined, "narrow"))]) {
+      for (let i = 0; i < 160; i++) lay.scrollTo(lay.scroller().scrollLeft + 104); // the drawn part has moved on, and s0 is not in it
+      expect(drawn()).not.toContain("s0");
+      again();
+      rerender(wrap());
+      lay.flush();
+      expect(lay.inView()).toContain("s0");
+    }
+  });
+
+  it("the list holds the drawn chips and the others as groups; a group and the error pin go to chips that are not drawn", () => {
+    render(<Ledger items={many(N, [12_345])} start="s0" />);
+    lay.flush();
+    fireEvent.click(document.querySelector("[data-q-ledger-list]")!);
+    const items = screen.getAllByRole("menuitemcheckbox").length;
+    expect(items).toBe(CHIPS_DRAWN);
+    const group = screen.getByText("201 to 400 of 20,000", { exact: false }).closest<HTMLElement>("[role^=menuitem]")!;
+    expect(screen.getAllByRole("menuitem")).toHaveLength(N / CHIPS_DRAWN - 1);
+    fireEvent.click(group);
+    expect(screen.getByRole("tab", { selected: true }).getAttribute("data-q-chip")).toBe("s200");
+    expect(lay.inView()).toContain("s200");
+    lay.flush();
+    fireEvent.click(document.querySelector("[data-q-ledger-err]")!);
+    expect(screen.getByRole("tab", { selected: true }).getAttribute("data-q-chip")).toBe("e12345");
+    expect(lay.inView()).toContain("e12345");
   });
 });
 

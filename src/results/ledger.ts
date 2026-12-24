@@ -55,7 +55,8 @@ const sameSql = (a: string, b: string) => sqlFingerprint(a) === sqlFingerprint(b
 
 /**
  * The ledger of a run: its result sets and errors in arrival order. A result set is placed after the messages that
- * had arrived when it began (`view.setAfter`); without that record (a run the bench injected) sets come first.
+ * had arrived when it began (`view.setAfter`); without that record (a run the bench injected) sets come first. A set
+ * whose rows came before the view knows of it (actions.ts applies many sets together) is the newest: it comes last.
  * A set's delta compares it with the same result index of the previous run, only when both ran the same SQL and both
  * sets are complete and untruncated — a delta from different text or a cut-off count would mislead.
  */
@@ -67,13 +68,16 @@ export function ledgerItems(
   if (!view) return [];
   const comparable = !!prev?.view && !!prev.data && sameSql(prev.view.sql, view.sql);
   const keyed: { at: number; item: LedgerItem }[] = [];
+  const place = (index: number) => {
+    if (!view.setAfter) return -1 - 1 / (index + 2);
+    return (view.setAfter[index] ?? view.messages.length) - 0.5 + index / 1e6;
+  };
   for (const rs of data?.resultSets ?? []) {
     let delta: number | undefined;
     const before = comparable ? prev!.data!.byIndex(rs.index) : undefined;
     if (before && before.complete && !before.truncated && !before.interrupted && rs.complete && !rs.truncated && !rs.interrupted) delta = rs.rowCount - before.rowCount;
-    const after = view.setAfter?.[rs.index];
     keyed.push({
-      at: after == null ? -1 - 1 / (rs.index + 2) : after - 0.5 + rs.index / 1e6,
+      at: place(rs.index),
       item: { kind: "set", key: `s${rs.index}`, resultIndex: rs.index, rows: rs.rowCount, complete: rs.complete, truncated: rs.truncated, interrupted: rs.interrupted, delta },
     });
   }

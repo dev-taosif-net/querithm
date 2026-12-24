@@ -306,7 +306,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <param name="command">Whose request it is, for <see cref="Cancel"/>; null for Querithm's own.</param>
     /// <param name="runs">The request runs a statement of the user's: an unknown outcome is then said.</param>
     /// <param name="clock">The command's timer, or null for a request under another limit.</param>
-    internal async Task<CqlFrame> ExchangeAsync(CqlWriter request, CassandraCommand? command, bool runs, CommandClock? clock, CancellationToken ct)
+    internal async Task<CqlFrame> ExchangeAsync(CqlWriter request, CassandraCommand? command, bool runs, CommandClock? clock, CancellationToken ct,
+        int limitBytes = CassandraLimits.MaxFrameBytes)
     {
         // Up to the write below nothing has left, so what goes wrong leaves the connection as it is.
         if (ct.IsCancellationRequested) throw Stopped(false, null, ct);
@@ -315,6 +316,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         var flight = new Flight(command);
         using var limit = clock?.Start(ct);
         Stream stream;
+        int most;
         lock (_gate)
         {
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
@@ -323,6 +325,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
                 throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
+            most = _state == ConnectionState.Connecting ? CassandraLimits.MaxSignInFrameBytes : limitBytes;
             _flight = flight;
         }
         var id = request.StreamId;
@@ -333,7 +336,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             await stream.FlushAsync(token).ConfigureAwait(false);
             while (true)
             {
-                var reply = await CqlFrameIO.ReadAsync(stream, _header, token).ConfigureAwait(false);
+                var reply = await CqlFrameIO.ReadAsync(stream, _header, token, most).ConfigureAwait(false);
                 // An error may come on stream 0 instead of the request's, when the server could not read the request.
                 if (reply.Opcode == CqlOpcode.Error)
                     using (reply)
@@ -432,7 +435,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         var w = Request(CqlOpcode.Query);
         w.LongString(cql + "\n");
         WriteParameters(w, CqlConsistency.LocalOne, null, null, 5_000, null);
-        return Take(await ExchangeAsync(w, null, false, null, ct).ConfigureAwait(false));
+        return Take(await ExchangeAsync(w, null, false, null, ct, CassandraLimits.MaxOwnFrameBytes).ConfigureAwait(false));
     }
 
     // ---------------------------------------------------------------- keyspace, checks

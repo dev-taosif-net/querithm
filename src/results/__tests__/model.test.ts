@@ -500,6 +500,16 @@ describe("model: ExecutionData", () => {
     expect(d.resultSets).toEqual([r0, r2]);
     expect(cb).toHaveBeenCalledTimes(2);
   });
+  it("finds each set by its index: any order of arrival, gaps, and after finishStream dropped some", () => {
+    const d = new ExecutionData("e1");
+    const order = [5, 0, 9, 3, 4, 20, 7, 1];
+    const made = new Map(order.map((i) => [i, d.get(i)]));
+    expect(d.resultSets.map((r) => r.index)).toEqual([...order].sort((a, b) => a - b));
+    for (let i = -1; i < 22; i++) expect(d.byIndex(i)).toBe(made.get(i));
+    for (const i of [0, 4, 20]) made.get(i)!.finish(false);
+    d.finishStream();
+    for (let i = -1; i < 22; i++) expect(d.byIndex(i)).toBe([0, 4, 20].includes(i) ? made.get(i) : undefined);
+  });
   it("totalRows sums every result set", () => {
     const d = new ExecutionData("e1");
     expect(d.totalRows).toBe(0);

@@ -365,10 +365,13 @@ public sealed class FakeDbProvider : IDbProvider
         return r;
     }
 
+    public Exception? ChangeDatabaseError { get; set; }
+
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
     {
         FakeDbInvariants.CheckNoLock("changeDatabase");
         ((FakeDbConnection)connection).Log.Enqueue($"USE {database}");
+        if (ChangeDatabaseError is { } error) throw error;
         connection.ChangeDatabase(CanonicalDatabase(database));
         return Task.CompletedTask;
     }
@@ -432,10 +435,17 @@ public sealed class FakeDbProvider : IDbProvider
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => [new ProviderMessage(Severity.Error, ex.Message)];
 
     /// <summary>Which errors say the write's outcome is unknown (CockroachDB's 40003); null = the interface's default.</summary>
+    public Func<Exception, bool>? ConnectionGoneImpl { get; set; }
+    public bool ConnectionGone(Exception ex) => ConnectionGoneImpl?.Invoke(ex) ?? false;
     public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
     public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
     public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);
-    public void AddParameter(DbCommand command, QueryParameter parameter) => throw new NotSupportedException();
+    public void AddParameter(DbCommand command, QueryParameter parameter)
+    {
+        var p = command.CreateParameter();
+        (p.ParameterName, p.Value) = (parameter.Name, parameter.IsNull ? DBNull.Value : parameter.Value);
+        command.Parameters.Add(p);
+    }
     /// <summary>Phase D0f tests: which columns the fake engine does not trust (Dynamic).</summary>
     public Func<DbColumn, ColumnHint> Hint { get; set; } = _ => ColumnHint.Default;
     public ColumnHint GetColumnHint(DbColumn column) => Hint(column);

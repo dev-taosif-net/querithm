@@ -6,7 +6,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } fr
 import { useTabs, type TabState } from "../store/tabs";
 import { useExecutions, type ExecutionView } from "../store/executions";
 import { useProfiles } from "../store/profiles";
-import { engineTraits } from "../engines";
+import { engineTraits, type EngineTraits } from "../engines";
 import { toast } from "../store/ui";
 import { Icon } from "../app/icons";
 import { Chips, PanelFooter, PanelRow, Seg, SplitButton, usePanelWidth } from "../app/panelKit";
@@ -293,6 +293,8 @@ export function LazyDetails({ summary, children }: { summary: ReactNode; childre
   );
 }
 
+const fmt = new Intl.NumberFormat();
+
 /** STATISTICS IO / TIME (SQL Server) and Diagnostics, collapsed to one summary line each. */
 function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; data: ExecutionData | undefined }) {
   const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
@@ -369,21 +371,26 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
       )}
       {!traits.statisticsIo && !view.notRun && (
         <div className="px-3 py-0.5 font-sans text-[12px] text-muted" data-q-capability="statistics">
-          Read statistics are SQL Server only (STATISTICS IO / TIME); on {traits.shortLabel}, Plan › Actual shows the work per operator.
+          Read statistics are SQL Server only (STATISTICS IO / TIME){workShown(traits)}.
         </div>
       )}
       {sets.length > 0 && (
-        <details>
-          <summary className={summary}><b className="text-fg font-semibold">Diagnostics</b> · Arrow stream · {batches} {batches === 1 ? "batch" : "batches"} · {sets.length} {sets.length === 1 ? "result set" : "result sets"}</summary>
+        <LazyDetails summary={<summary className={summary}><b className="text-fg font-semibold">Diagnostics</b> · Arrow stream · {batches} {batches === 1 ? "batch" : "batches"} · {sets.length} {sets.length === 1 ? "result set" : "result sets"}</summary>}>
           <div className="q-profile-reveal px-6 py-1 text-[11px] text-muted space-y-0.5">
             {sets.map((s) => (
-              <div key={s.index}>Result set {s.index + 1}: {s.rowCount.toLocaleString()} rows · {s.columns.length} columns · {s.batches.length} {s.batches.length === 1 ? "batch" : "batches"}{s.truncated ? " · row limit" : ""}{s.interrupted ? " · stopped" : ""}</div>
+              <div key={s.index}>Result set {s.index + 1}: {fmt.format(s.rowCount)} rows · {s.columns.length} columns · {s.batches.length} {s.batches.length === 1 ? "batch" : "batches"}{s.truncated ? " · row limit" : ""}{s.interrupted ? " · stopped" : ""}</div>
             ))}
           </div>
-        </details>
+        </LazyDetails>
       )}
     </div>
   );
+}
+
+/** What the engine has instead of read statistics, as the end of that sentence: nothing where there is no such thing. */
+function workShown(t: EngineTraits): string {
+  if (t.queryTracing) return `; on ${t.shortLabel}, Tracing shows the steps a statement needed`;
+  return t.actualPlan === "none" ? "" : `; on ${t.shortLabel}, Plan › Actual shows the work per operator`;
 }
 
 export function fmtMs(ms?: number | null) {

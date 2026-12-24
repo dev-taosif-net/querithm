@@ -432,7 +432,33 @@ public class SidecarProcessTests
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false,
         };
         foreach (var (k, v) in env) { if (v == null) psi.Environment.Remove(k); else psi.Environment[k] = v; }
-        return System.Diagnostics.Process.Start(psi)!;
+        return SidecarProgram.Start(psi);
+    }
+
+    /// <summary>On Linux the sidecar ends with the thread that started it; a test's own thread may end at any await.</summary>
+    [Fact]
+    public async Task A_sidecar_outlives_the_thread_of_the_test_that_started_it()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "qsc-" + Guid.NewGuid().ToString("N"));
+        System.Diagnostics.Process? p = null;
+        string? first = null;
+        var starter = new Thread(() =>
+        {
+            p = Start(new() { ["QUERITHM_TOKEN"] = "tok-123", ["QUERITHM_DATA_DIR"] = dir, ["QUERITHM_SOCKET"] = Path.Combine(Path.GetTempPath(), $"qsc-{Guid.NewGuid():N}.sock"), ["QUERITHM_PARENT_PID"] = Environment.ProcessId.ToString() });
+            p.StandardInput.WriteLine("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"system.ping\"}");
+            first = p.StandardOutput.ReadLine();
+        });
+        starter.Start();
+        Assert.True(starter.Join(TestTime.Of(TimeSpan.FromSeconds(90))));
+        using var sidecar = p!;
+        try
+        {
+            Assert.NotNull(first);
+            await sidecar.StandardInput.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"system.shutdown\"}");
+            await sidecar.WaitForExitAsync().WaitAsync(TestTime.Of(TimeSpan.FromSeconds(60)));
+            Assert.Equal(0, sidecar.ExitCode);
+        }
+        finally { try { Directory.Delete(dir, true); } catch { } }
     }
 
     [Fact]

@@ -140,6 +140,29 @@ internal static class CassandraConnections
         return b.ConnectionString;
     }
 
+    /// <summary>
+    /// The hosts in a pasted list. What someone put around one (<c>cassandra://user:password@host/ks</c>) is left out: the host is
+    /// saved in plain text. A password can hold a comma, so what stands before an '@' is one with it.
+    /// </summary>
+    static string[] Points(string list, out bool more)
+    {
+        more = list.Contains('@') || list.Contains("://", StringComparison.Ordinal);
+        if (!more) return list.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var hosts = new List<string>();
+        for (var rest = list; rest.Length > 0;)
+        {
+            var at = rest.IndexOf('@');
+            var scheme = rest.IndexOf("://", StringComparison.Ordinal);
+            var from = at >= 0 ? at + 1 : scheme >= 0 ? scheme + 3 : 0;
+            var end = rest.IndexOf(',', from);
+            if (at >= 0) from = (end < 0 ? rest : rest[..end]).LastIndexOf('@') + 1; // the password may hold one too
+            var host = (end < 0 ? rest[from..] : rest[from..end]).Split('/', '?', '#')[0].Trim();
+            if (host.Length > 0) hosts.Add(host);
+            rest = end < 0 ? "" : rest[(end + 1)..];
+        }
+        return [.. hosts];
+    }
+
     /// <summary>Reads a pasted string into <paramref name="basis"/> (whose engine the caller sets).</summary>
     public static ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis)
     {
@@ -147,8 +170,9 @@ internal static class CassandraConnections
         string? Of(string key) => k.Has(key) && k.Builder[key]?.ToString()?.Trim() is { Length: > 0 } v ? v : null;
         var unknown = new List<string>(k.Unknown);
         var notes = new List<string>();
-        var points = (Of(ContactPoints) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var points = Points(Of(ContactPoints) ?? "", out var more);
         if (points.Length > 1) notes.Add($"Querithm connects to one node: {points[0]} is used, and not {string.Join(", ", points[1..])}.");
+        if (more) notes.Add("Contact Points held more than hosts, such as a user name and a password: only the host was taken. Fill in the rest yourself.");
         var port = basis.Port;
         if (Of(PortKey) is { } text)
         {

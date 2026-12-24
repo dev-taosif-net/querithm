@@ -44,10 +44,10 @@ public sealed class ImportOutcomeTests : IDisposable
 
     async Task<ImportProgressEvent> ImportAsync(string engine, Func<FakeDbCommand, Exception?> onTx, ImportRunOptions? options = null, int rows = 3,
         Func<ITransactionControl, ITransactionControl>? transactions = null, Func<Exception, bool>? outcomeUnknown = null,
-        bool cancelsOnlyThroughProvider = false, int? commandTimeoutS = null)
+        bool cancelsOnlyThroughProvider = false, int? commandTimeoutS = null, Func<Exception, bool>? connectionGone = null)
     {
         await using var h = new TestHostWithFake();
-        h.Provider.OutcomeUnknownImpl = outcomeUnknown;
+        (h.Provider.OutcomeUnknownImpl, h.Provider.ConnectionGoneImpl) = (outcomeUnknown, connectionGone);
         if (cancelsOnlyThroughProvider) h.Provider.Traits = h.Provider.Traits with { CancelsOnlyThroughProvider = true, FixedCommandTimeoutS = 0 };
         h.Provider.DataEditImpl = engine == "pg" ? new PostgresDataEdit() : new SqlServerDataEdit();
         h.Provider.ImportImpl = new GenericImport(engine == "pg" ? new PostgresImport() : new SqlServerImport());
@@ -88,6 +88,16 @@ public sealed class ImportOutcomeTests : IDisposable
         Assert.Equal("outcomeUnknown", done.ErrorCode);
         Assert.False(done.Cancelled);
         Assert.Contains("whether its 3 row(s) were written", done.Error);
+        Assert.Contains("is unknown", done.Error);
+    }
+
+    /// <summary>The state of a SqlClient connection reads open for a moment after its transport went: the error tells.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_commit_whose_error_says_the_connection_is_gone_reports_the_outcome_unknown(string engine)
+    {
+        var done = await ImportAsync(engine, cmd => cmd.CommandText.Trim() == CommitSql(engine) ? new ServerError("A transport-level error has occurred.") : null,
+            connectionGone: ex => ex.Message.StartsWith("A transport", StringComparison.Ordinal));
+        Assert.Equal("outcomeUnknown", done.ErrorCode);
         Assert.Contains("is unknown", done.Error);
     }
 

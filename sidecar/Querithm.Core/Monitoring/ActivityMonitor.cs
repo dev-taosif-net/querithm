@@ -82,7 +82,15 @@ public sealed class ActivityMonitor : IAsyncDisposable
         Id = id;
         Profile = profile;
         Provider = provider;
-        _texts.Redact = text => provider.Language.RedactSecrets(text).Text;
+        _texts.Redact = text =>
+        {
+            try { return provider.Language.RedactSecrets(text).Text; }
+            catch (Exception ex)
+            {
+                _log.LogWarning("Monitor {Id}: a statement's secrets could not be looked for ({Error})", Id, ex.GetType().Name); // not its message: it may quote the text
+                throw;
+            }
+        };
         Activity = provider.Activity!;
         _sessions = sessions;
         _notifier = notifier;

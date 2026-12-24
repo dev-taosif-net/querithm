@@ -544,6 +544,25 @@ public sealed class CassandraIntegrationTests
         Assert.Equal(["id", "added", "v"], after.Single(t => t.Name == "kept").Columns!.OrderBy(c => c.Ordinal).Select(c => c.Name));
     });
 
+    /// <summary>
+    /// Without a semicolon two statements are one request, judged by its first word: a DROP behind a SELECT asks for no
+    /// confirmation. That holds only while the server takes one statement per request, which is what this asks it.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task Two_statements_without_a_semicolon_run_neither(string version) => WithKeyspaceAsync(version, async (h, sid, keyspace) =>
+    {
+        await h.OkAsync(sid, "CREATE TABLE t (id int PRIMARY KEY, v int); INSERT INTO t (id, v) VALUES (1, 1)");
+        foreach (var second in new[] { "DROP TABLE t", "TRUNCATE t", "DELETE FROM t WHERE id = 1", "UPDATE t SET v = 2 WHERE id = 1" })
+        foreach (var between in new[] { "\n", " ", " -- ;\n", " /* ; */ " })
+        {
+            var refused = await h.RunAsync(sid, "SELECT id FROM t" + between + second);
+            Assert.True(refused.Done.State == ExecState.Failed, second + between);
+        }
+        foreach (var joined in new[] { "INSERT INTO t (id, v) VALUES (2, 2) DROP TABLE t", "USE " + keyspace + "\nDROP TABLE t", "UPDATE t SET v = 2 WHERE id = 1 TRUNCATE t" })
+            Assert.True((await h.RunAsync(sid, joined)).Done.State == ExecState.Failed, joined);
+        Assert.Equal(["1"], (await h.OkAsync(sid, "SELECT v FROM t")).First());
+    });
+
     /// <summary>What the role may not read is the server's to say; the catalog itself is open to every role.</summary>
     [IntegrationTheory, MemberData(nameof(Servers))]
     public async Task A_role_without_a_permission_gets_the_servers_refusal(string version)

@@ -26,6 +26,10 @@ Running queries
 - **When an SSH tunnel closes while a query runs, the message now says so and what to do next.** Before, it named only the lost database connection.
 - **CockroachDB, MySQL, MariaDB, TiDB and Oracle: Querithm knows more statements that save your open transaction by themselves**, and says so when a run is stopped half-way.
 - **Messages no longer sends you to an actual plan on SQLite, MySQL and ClickHouse**, where Querithm shows none.
+- **A script with thousands of SELECTs no longer holds the window.** 10,000 of them took 142 seconds, and the window hardly answered. Now they take about 26 seconds, and you can go on working.
+- **SQL Server: when the connection is cut during a run, Querithm says so at once.** If the run was changing data, it also says that you must check whether the change was saved.
+- **A row with a very large amount of text or binary data (over 64 MB) is shown shortened, with a warning.** Cancel now also works in the middle of such a row.
+- **Closing a tab with very large values gives their memory back.** In our test the background service went from 336 MB to 74 MB; before, it kept the 336 MB.
 - **The buttons for transactions and plans are greyed, with the reason, on databases that have none.** Before, some of them sent a request that could only fail.
 
 Editor and results
@@ -47,3 +51,5 @@ Security
 
 - **A password inside an error message is now hidden whole**, also when it has spaces, quotes or signs in it, or when two passwords stand side by side.
 - **A password written between dollar quotes is hidden in errors and logs too.**
+- **Passwords are now hidden in more places of the query history**, on every database: in an INSERT, in JSON and in a function call, for columns with names such as password, passwd or secret.
+- **A server name that holds a user name and password (`user:password@server`) is refused.** Before, the password was saved with the connection as plain text. If you have such a connection, enter the name and the password in their own fields.

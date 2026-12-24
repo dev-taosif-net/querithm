@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Data.Common;
+using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Cassandra;
@@ -21,13 +22,14 @@ internal sealed class CassandraMetadata : IMetadataProvider
         new(["system", "system_schema", "system_auth", "system_traces", "system_distributed", "system_cluster_metadata"], StringComparer.Ordinal);
 
     public const string VirtualNote = CqlTables.VirtualNote;
+    public const string NotOneStatement = "The server's text of this object reads as more than one statement, so it is not opened as a script.";
     public const string NoDescribe = "This server has no DESCRIBE statement, which Apache Cassandra has since 4.0, so it cannot say how the object was made.";
 
     public async Task<DatabaseInfo[]> KeyspacesAsync(CassandraConnection connection, CancellationToken ct)
     {
         var found = new SortedDictionary<string, bool>(StringComparer.Ordinal);
-        await CassandraCatalog.ReadAsync(connection, "SELECT keyspace_name FROM system_schema.keyspaces", [], r => found[r.GetString(0)] = SystemKeyspaces.Contains(r.GetString(0)), ct).ConfigureAwait(false);
-        await CassandraCatalog.ReadOptionalAsync(connection, "SELECT keyspace_name FROM system_virtual_schema.keyspaces", [], r => found[r.GetString(0)] = true, ct).ConfigureAwait(false);
+        await CassandraCatalog.ReadAsync(connection, "SELECT keyspace_name FROM system_schema.keyspaces", [], r => found[CassandraCatalog.Named(r.GetString(0))] = SystemKeyspaces.Contains(r.GetString(0)), ct).ConfigureAwait(false);
+        await CassandraCatalog.ReadOptionalAsync(connection, "SELECT keyspace_name FROM system_virtual_schema.keyspaces", [], r => found[CassandraCatalog.Named(r.GetString(0))] = true, ct).ConfigureAwait(false);
         return [.. found.Select(k => new DatabaseInfo { Name = k.Key, IsSystem = k.Value })];
     }
 
@@ -75,7 +77,7 @@ internal sealed class CassandraMetadata : IMetadataProvider
     {
         var catalog = await CassandraCatalog.ReadAsync(connection, obj.Schema, ct).ConfigureAwait(false);
         var found = new List<Dependency>();
-        foreach (var (user, used) in catalog.Uses())
+        foreach (var (user, used) in catalog.Uses(ct))
         {
             if (Is(user)) Add(DependencyDirection.Uses, used);
             else if (Is(used)) Add(DependencyDirection.UsedBy, user);
@@ -141,12 +143,31 @@ internal sealed class CassandraMetadata : IMetadataProvider
         try
         {
             await CassandraCatalog.ReadAsync(connection, "DESCRIBE " + what, [], r =>
-                rows.Add((Subject.Of(r.Text(r.GetOrdinal("type")) ?? "", r.Text(r.GetOrdinal("name")) ?? ""), r.Text(r.GetOrdinal("create_statement")) ?? "")), ct).ConfigureAwait(false);
+                rows.Add((Subject.Of(r.Text(r.GetOrdinal("type")) ?? "", r.Text(r.GetOrdinal("name")) ?? ""), WholeBody(r.Text(r.GetOrdinal("create_statement")) ?? ""))), ct).ConfigureAwait(false);
         }
         // The text is always the same but for the name, so a server that cannot read it does not have the statement.
         catch (CassandraServerException ex) when (ex.Code == CqlError.Syntax) { throw new NotSupportedException(NoDescribe, ex); }
         return rows;
     }
+
+    /// <summary>
+    /// A function's text with its body in quotes that hold it. The server writes every body between $$ and $$, and one that has $$
+    /// inside, or ends with a $, would end early: the rest would run as statements of whoever runs the script (S10).
+    /// </summary>
+    static string WholeBody(string text)
+    {
+        var end = text.LastIndexOf("$$", StringComparison.Ordinal);
+        if (end < 0 || CqlTokenizer.Tokenize(text).Find(t => t.Kind == PgTokenKind.DollarString) is not { Length: > 0 } first) return text;
+        var start = first.Offset + 2;
+        if (end < start || !text.AsSpan(end + 2).Trim().SequenceEqual(";")) return text;
+        var body = text[start..end];
+        return body.Contains("$$", StringComparison.Ordinal) || body.EndsWith('$') ? text[..first.Offset] + CqlTokenizer.Literal(body) + text[(end + 2)..] : text;
+    }
+
+    /// <summary>One statement, or none (a virtual table's text is a comment): what a script of one object may be.</summary>
+    static bool IsOne(string? text) => text == null || CassandraLanguageService.CountStatements(text) <= 1;
+
+    static string? One(string? text) => IsOne(text) ? text : throw new NotSupportedException(NotOneStatement);
 
     /// <summary>
     /// The server's own CREATE statement. A table's answer has a row for the table, one for each of its indexes, which follow it here
@@ -160,18 +181,25 @@ internal sealed class CassandraMetadata : IMetadataProvider
             case ObjectKind.Table:
                 var rows = await DescribeAsync(connection, "TABLE " + NameOf(obj), ct).ConfigureAwait(false);
                 if (rows.Find(r => r.Of == new Subject("table", obj.Name)).Text is not { } table) return null;
-                var indexes = string.Join("\n", rows.Where(r => r.Of.Type == "index").Select(r => r.Text));
+                One(table);
+                var indexes = string.Join("\n", rows.Where(r => r.Of.Type == "index").Select(r => One(r.Text)));
                 return indexes.Length > 0 ? $"{table}\n\n{indexes}" : table;
             case ObjectKind.View:
-                return (await DescribeAsync(connection, "MATERIALIZED VIEW " + NameOf(obj), ct).ConfigureAwait(false)).Find(r => r.Of == new Subject("materialized_view", obj.Name)).Text;
+                return One((await DescribeAsync(connection, "MATERIALIZED VIEW " + NameOf(obj), ct).ConfigureAwait(false)).Find(r => r.Of == new Subject("materialized_view", obj.Name)).Text);
             case ObjectKind.Type:
-                return (await DescribeAsync(connection, "TYPE " + NameOf(obj), ct).ConfigureAwait(false)).Find(r => r.Of == new Subject("type", obj.Name)).Text;
+                return One((await DescribeAsync(connection, "TYPE " + NameOf(obj), ct).ConfigureAwait(false)).Find(r => r.Of == new Subject("type", obj.Name)).Text);
             case ObjectKind.Func:
                 var texts = new List<string>();
                 foreach (var kind in (await RoutinesAsync(connection, obj, ct).ConfigureAwait(false)).GroupBy(r => r.Kind))
                 {
                     var described = await DescribeAsync(connection, $"{Noun(kind.Key)} {NameOf(obj)}", ct).ConfigureAwait(false);
-                    texts.AddRange(kind.Select(r => described.Find(d => d.Of == Subject.Of(r)).Text).OfType<string>());
+                    var byRoutine = new Dictionary<Subject, string>();
+                    foreach (var (of, text) in described) byRoutine.TryAdd(of, text);
+                    foreach (var r in kind)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (One(byRoutine.GetValueOrDefault(Subject.Of(r))) is { } text) texts.Add(text);
+                    }
                 }
                 return texts.Count > 0 ? string.Join("\n\n", texts) : null;
             case ObjectKind.Trigger:
@@ -189,7 +217,7 @@ internal sealed class CassandraMetadata : IMetadataProvider
         if (objects.Count == 0) return [];
         var described = new Dictionary<Subject, string>();
         foreach (var (of, text) in await DescribeAsync(connection, "KEYSPACE " + CqlKeywords.Name(keyspace), ct).ConfigureAwait(false)) described.TryAdd(of, text);
-        return [.. objects.Select(o => (o.Id, o.Kind == CassandraKind.Trigger ? TriggerText(keyspace, o) : described.GetValueOrDefault(Subject.Of(o)))).Where(o => o.Item2 != null)];
+        return [.. objects.Select(o => (o.Id, o.Kind == CassandraKind.Trigger ? TriggerText(keyspace, o) : described.GetValueOrDefault(Subject.Of(o)))).Where(o => o.Item2 != null && IsOne(o.Item2))];
     }
 
     /// <summary>The functions and aggregates an object reference means: one when it has an id, else every one of the name.</summary>
@@ -232,10 +260,16 @@ internal sealed class CassandraMetadata : IMetadataProvider
         // Several statements when the reference named every function of the name; a body is one token and is never looked into.
         string Replacing(List<PgToken> tokens)
         {
-            var text = definition;
-            for (var i = tokens.Count - 2; i >= 0; i--)
-                if ((i == 0 || tokens[i - 1].Text == ";") && tokens[i].Text.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) text = text.Insert(tokens[i].Offset + tokens[i].Length, " OR REPLACE");
-            return text;
+            var text = new StringBuilder(definition.Length + 64);
+            var copied = 0;
+            for (var i = 0; i < tokens.Count - 1; i++)
+            {
+                if ((i > 0 && tokens[i - 1].Text != ";") || !tokens[i].Text.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) continue;
+                var end = tokens[i].Offset + tokens[i].Length;
+                text.Append(definition, copied, end - copied).Append(" OR REPLACE");
+                copied = end;
+            }
+            return text.Append(definition, copied, definition.Length - copied).ToString();
         }
     }
 }

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import type { ServerMessage } from "../../ipc/contract";
+import { ENGINE_LIST, ENGINES } from "../../engines";
+import type { Engine, ServerMessage } from "../../ipc/contract";
 
 const { editor } = vi.hoisted(() => ({
   editor: { revealLineInCenter: vi.fn(), setPosition: vi.fn(), focus: vi.fn() },
@@ -229,6 +230,20 @@ describe("MessagesPanel", () => {
     expect(document.querySelector("[data-q-capability='statistics']")?.textContent).toMatch(/SQL Server only.*on PostgreSQL, Plan › Actual/);
   });
 
+  // Seen in the Cassandra smoke (Phase D8 S9): it named a plan on every engine, also where Plan is off or has no actual one.
+  it.each(ENGINE_LIST.filter((e) => !ENGINES[e].statisticsIo))("%s: the line about read statistics names only what the engine has", (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p", engine, environment: "dev" } as never] });
+    useExecutions.setState({ views: { e1: view("e1", { messages: [msg({ message: "printed" })] }) } });
+    render(<MessagesPanel tab={tab({ profileId: "p" })} />);
+    const name = ENGINES[engine].shortLabel;
+    const instead: Partial<Record<Engine, string>> = {
+      cassandra: `; on ${name}, Tracing shows the steps a statement needed.`,
+      sqlite: ".", mySql: ".", clickHouse: ".",
+    };
+    expect(document.querySelector("[data-q-capability='statistics']")?.textContent)
+      .toBe(`Read statistics are SQL Server only (STATISTICS IO / TIME)${instead[engine] ?? `; on ${name}, Plan › Actual shows the work per operator.`}`);
+  });
+
   it("STATISTICS IO / TIME and Diagnostics collapse to one summary line each", () => {
     useExecutions.setState({
       views: {
@@ -246,6 +261,12 @@ describe("MessagesPanel", () => {
     const summaries = [...document.querySelectorAll("summary")].map((x) => x.textContent);
     expect(summaries).toEqual(["STATISTICS IO · 2 tables · 1,204 logical reads", "STATISTICS TIME · 1 phase · CPU 8 ms", "Diagnostics · Arrow stream · 1 batch · 1 result set"]);
     for (const d of document.querySelectorAll("details")) expect(d.open).toBe(false);
+    // A closed section holds no line: a run may have thousands of result sets.
+    expect(document.body.textContent).not.toContain("Result set 1: 3 rows");
+    const diagnostics = [...document.querySelectorAll("details")].at(-1)!;
+    diagnostics.open = true;
+    fireEvent(diagnostics, new Event("toggle"));
+    expect(diagnostics.textContent).toContain("Result set 1: 3 rows · ");
   });
 
   it("the chip list (≡) lists every result set and error, with no Results-only footer entry; a pick marks that entry", () => {
