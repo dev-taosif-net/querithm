@@ -87,4 +87,23 @@ public class CqlRequestTests
     [InlineData("SELECT * FROM t WHERE id = '?' -- ?", false)]
     [InlineData("SELECT \"?\" FROM t", false)]
     public void Question_marks_are_told_from_named_markers(string cql, bool has) => Assert.Equal(has, CqlRequest.Read(cql).HasQuestionMarks);
+
+    /// <summary>Only the catalog knows a user's own aggregate; it is asked for the keyspace the server would look in.</summary>
+    [Theory]
+    [InlineData("SELECT total_of(v) FROM t", "|total_of", true)]
+    [InlineData("SELECT total_of(v) FROM Shop.t", "shop|total_of", true)]
+    [InlineData("SELECT id, stats.\"Total\"(v) FROM shop.t", "stats|Total", true)]
+    [InlineData("SELECT v FROM t WHERE id = total_of(1)", "", false)] // not in the select list
+    [InlineData("SELECT plain(v) FROM t", "|plain", false)]
+    [InlineData("SELECT total_of FROM t", "", false)] // a column
+    [InlineData("SELECT count(*) FROM t", "", true)] // the server's own: nobody is asked
+    [InlineData("INSERT INTO t (v) VALUES (total_of(1))", "", false)]
+    public void An_aggregate_a_user_made_is_asked_for(string cql, string asked, bool aggregate)
+    {
+        var questions = new List<string>();
+        var read = CqlRequest.Read(cql, (keyspace, name) => { questions.Add($"{keyspace}|{name}"); return name is "total_of" or "Total"; });
+        Assert.Equal(aggregate, read.Aggregate != null);
+        Assert.Equal(asked, string.Join(",", questions));
+        if (asked.Length > 0) Assert.Null(CqlRequest.Read(cql).Aggregate);
+    }
 }
