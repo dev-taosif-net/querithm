@@ -125,16 +125,18 @@ public sealed class MetadataStore(LocalStore store)
             }
         }
         using (var cmd = c.Cmd("""
-            INSERT OR REPLACE INTO col (profile_id, database, object_id, ordinal, name, type_name, max_len, precision, scale, nullable, is_identity, is_computed, default_expr, comment)
-            VALUES ($p,$d,$o,$ord,$n,$t,$ml,$pr,$sc,$nu,$id,$cp,$def,$cm)
+            INSERT OR REPLACE INTO col (profile_id, database, object_id, ordinal, name, type_name, max_len, precision, scale, nullable, is_identity, is_computed, default_expr, comment, key_role, key_position, key_descending)
+            VALUES ($p,$d,$o,$ord,$n,$t,$ml,$pr,$sc,$nu,$id,$cp,$def,$cm,$kr,$kp,$kd)
             """, tx))
         {
             Param(cmd, "$p", profileId); Param(cmd, "$d", database);
             var o = Param(cmd, "$o"); var ord = Param(cmd, "$ord"); var n = Param(cmd, "$n"); var t = Param(cmd, "$t"); var ml = Param(cmd, "$ml");
             var pr = Param(cmd, "$pr"); var sc = Param(cmd, "$sc"); var nu = Param(cmd, "$nu"); var idn = Param(cmd, "$id"); var cp = Param(cmd, "$cp"); var def = Param(cmd, "$def");
-            var cm = Param(cmd, "$cm");
+            var cm = Param(cmd, "$cm"); var kr = Param(cmd, "$kr"); var kp = Param(cmd, "$kp"); var kd = Param(cmd, "$kd");
             foreach (var col in details.Columns)
             {
+                kr.Value = col.KeyRole is { } role ? EnumText.Of(role) : DBNull.Value;
+                kp.Value = Db(col.KeyPosition); kd.Value = col.KeyDescending is { } descending ? descending ? 1 : 0 : DBNull.Value;
                 cm.Value = (object?)Bounded(col.Comment) ?? DBNull.Value;
                 o.Value = col.ObjectId; ord.Value = col.Ordinal; n.Value = col.Name; t.Value = col.TypeName; ml.Value = Db(col.MaxLen);
                 pr.Value = Db(col.Precision); sc.Value = Db(col.Scale); nu.Value = col.Nullable ? 1 : 0; idn.Value = col.Identity ? 1 : 0;
@@ -256,17 +258,23 @@ public sealed class MetadataStore(LocalStore store)
 
         var columns = new Dictionary<long, List<SnapColumn>>();
         var same = new HashSet<SnapColumn>();
-        using (var cmd = c.Cmd($"SELECT object_id, name, type_name, nullable, is_identity, is_computed, default_expr, ordinal, comment FROM col WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
+        var withRoles = new HashSet<long>();
+        using (var cmd = c.Cmd($"SELECT object_id, name, type_name, nullable, is_identity, is_computed, default_expr, ordinal, comment, key_role, key_position, key_descending FROM col WHERE profile_id=$p AND database=$d{filter} ORDER BY object_id, ordinal", null, key))
         using (var r = cmd.ExecuteReader())
             while (r.Read())
             {
                 var oid = r.GetInt64(0);
                 if (!columns.TryGetValue(oid, out var list)) columns[oid] = list = [];
                 var name = one.Of(r.GetString(1));
+                // Cassandra (Phase D8): what the catalog says of each column decides, not its name. Two names there may differ only by
+                // case. The partition key has the first ordinals, so an object's roles are known before its other columns come.
+                KeyRole? role = EnumText.TryParse<KeyRole>(r.Str(9), out var known) ? known : null;
+                if (role != null) withRoles.Add(oid);
                 var column = new SnapColumn
                 {
                     Name = name, Type = one.Of(r.Str(2) ?? ""), Nullable = r.Bool(3), Identity = r.Bool(4), Computed = r.Bool(5), Default = r.Str(6),
-                    Pk = pkCols.TryGetValue(oid, out var pks) && pks.Contains(name), Ordinal = r.GetInt32(7), Comment = r.Str(8),
+                    Pk = withRoles.Contains(oid) ? role is KeyRole.Partition or KeyRole.Clustering : pkCols.TryGetValue(oid, out var pks) && pks.Contains(name),
+                    Ordinal = r.GetInt32(7), Comment = r.Str(8), KeyRole = role, KeyPosition = (int?)r.Long(10), KeyDescending = r.Long(11) is { } descending ? descending != 0 : null,
                 };
                 // Equal columns of many tables are one record (it never changes): ids, names and audit columns repeat.
                 if (same.TryGetValue(column, out var kept)) column = kept;

@@ -404,6 +404,100 @@ public class StoreMigrationTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// Phase D8 S5: a column's part in Cassandra's key. Rows cached before it say nothing, and a table that did not change would keep
+    /// them for good: Cassandra snapshots are read again in full, one in error (its next refresh reads only what changed) by
+    /// cleared markers. Until then the rows are shown as they were.
+    /// </summary>
+    [Fact]
+    public void A_v19_file_gains_the_key_role_and_only_its_Cassandra_objects_are_read_again()
+    {
+        var path = Path.Combine(_dir, "v19.db");
+        _ = new LocalStore(path);
+        Exec(path, """
+            ALTER TABLE col DROP COLUMN key_role;
+            ALTER TABLE col DROP COLUMN key_position;
+            ALTER TABLE col DROP COLUMN key_descending;
+            INSERT INTO profile (id, name, engine) VALUES ('cas', 'c', 'cassandra'), ('pg', 'p', 'pg');
+            INSERT INTO schema_snapshot (profile_id, database, refreshed_at, server_version, status, error) VALUES
+              ('cas', 'shop', 1000, 'Apache Cassandra 5.0.9', 'fresh', NULL), ('cas', 'old', 1000, 'Apache Cassandra 5.0.9', 'error', 'gone'), ('pg', 'db', 1000, '16', 'fresh', NULL), ('pg', 'bad', 1000, '16', 'error', 'x');
+            INSERT INTO obj (profile_id, database, object_id, schema_name, name, kind, modify_date) VALUES
+              ('cas', 'shop', 1, 'shop', 'orders', 'table', 5), ('cas', 'old', 2, 'old', 't', 'table', 6), ('pg', 'db', 3, 'public', 't', 'table', 7), ('pg', 'bad', 4, 'public', 't', 'table', 8);
+            INSERT INTO col (profile_id, database, object_id, ordinal, name, type_name, nullable, is_identity, is_computed) VALUES ('cas', 'shop', 1, 1, 'id', 'uuid', 0, 0, 0), ('cas', 'shop', 1, 2, 'note', 'text', 1, 0, 0);
+            INSERT INTO idx (profile_id, database, object_id, name, is_unique, is_primary, columns_json, not_key, from_constraint) VALUES ('cas', 'shop', 1, 'PRIMARY KEY', 1, 1, '["id"]', 0, 1);
+            PRAGMA user_version = 19;
+            """);
+        SqliteConnection.ClearAllPools();
+        var store = new LocalStore(path);
+        Assert.Equal((long)LocalStore.Version, Scalar(path, "PRAGMA user_version"));
+        foreach (var column in new[] { "key_role", "key_position", "key_descending" }) Assert.True(HasColumn(path, "col", column));
+        Assert.Equal("empty", Scalar(path, "SELECT status FROM schema_snapshot WHERE database = 'shop'"));
+        Assert.Equal("error", Scalar(path, "SELECT status FROM schema_snapshot WHERE database = 'old'")); // keeps its message
+        Assert.Equal("fresh", Scalar(path, "SELECT status FROM schema_snapshot WHERE database = 'db'"));
+        var metadata = new MetadataStore(store);
+        Assert.Equal(long.MinValue, metadata.GetMarkers("cas", "old")[2]);
+        Assert.Equal((7L, 8L), (metadata.GetMarkers("pg", "db")[3], metadata.GetMarkers("pg", "bad")[4]));
+
+        var cached = Assert.Single(metadata.Load("cas", "shop").Objects).Columns!;
+        Assert.Equal([("id", true), ("note", false)], cached.Select(c => (c.Name, c.Pk)));
+        Assert.All(cached, c => Assert.Equal((null, null, null), (c.KeyRole, c.KeyPosition, c.KeyDescending)));
+    }
+
+    [Fact]
+    public void A_column_keeps_its_part_in_the_key()
+    {
+        var path = Path.Combine(_dir, "roles.db");
+        var metadata = new MetadataStore(new LocalStore(path));
+        static Querithm.Contract.Providers.ColumnRow Column(int ordinal, string name, Querithm.Contract.KeyRole? role = null, int? position = null, bool? descending = null) =>
+            new(1, ordinal, name, "int", null, null, null, true, false, false, null, KeyRole: role, KeyPosition: position, KeyDescending: descending);
+        metadata.ApplyRefresh("p", "db", true, [new(1, "db", "t", Querithm.Contract.ObjectKind.Table, 1, null)], [], new Querithm.Contract.Providers.MetadataBundle(
+            [Column(1, "id", Querithm.Contract.KeyRole.Partition, 1), Column(2, "at", Querithm.Contract.KeyRole.Clustering, 1, true), Column(3, "seq", Querithm.Contract.KeyRole.Clustering, 2, false),
+             Column(4, "site", Querithm.Contract.KeyRole.Static), Column(5, "Id"), Column(6, "AT")],
+            [], [new(1, "PRIMARY KEY", true, true, ["id", "at", "seq"], Constraint: true)], []), "5.0");
+        (string, bool, Querithm.Contract.KeyRole?, int?, bool?)[] Read() => [.. Assert.Single(metadata.Load("p", "db").Objects).Columns!.Select(c => (c.Name, c.Pk, c.KeyRole, c.KeyPosition, c.KeyDescending))];
+        // Id and AT are columns of their own, whose names differ from a key column's by case only.
+        Assert.Equal(
+            [("id", true, Querithm.Contract.KeyRole.Partition, 1, null), ("at", true, Querithm.Contract.KeyRole.Clustering, 1, true), ("seq", true, Querithm.Contract.KeyRole.Clustering, 2, false),
+             ("site", false, Querithm.Contract.KeyRole.Static, null, null), ("Id", false, null, null, null), ("AT", false, null, null, null)], Read());
+        // Written by a newer build: a role this one does not know is none, never a failed snapshot.
+        Exec(path, "UPDATE col SET key_role = 'somethingNew' WHERE name = 'site';");
+        Assert.Null(Read().Single(c => c.Item1 == "site").Item3);
+    }
+
+    /// <summary>The other engines have no such part: their rows say nothing, and their key columns come from the index as before.</summary>
+    [Theory]
+    [InlineData(Querithm.Contract.Engine.Mssql)]
+    [InlineData(Querithm.Contract.Engine.Pg)]
+    [InlineData(Querithm.Contract.Engine.MySql)]
+    [InlineData(Querithm.Contract.Engine.Oracle)]
+    [InlineData(Querithm.Contract.Engine.Sqlite)]
+    [InlineData(Querithm.Contract.Engine.DuckDb)]
+    [InlineData(Querithm.Contract.Engine.ClickHouse)]
+    [InlineData(Querithm.Contract.Engine.CockroachDb)]
+    [InlineData(Querithm.Contract.Engine.TiDb)]
+    public void The_other_engines_store_no_key_role(Querithm.Contract.Engine engine)
+    {
+        var path = Path.Combine(_dir, $"{engine}.db");
+        var store = new LocalStore(path);
+        var profile = new ProfileStore(store).Save(new Querithm.Contract.Profile { Id = "", Name = "n", Engine = engine, Host = "h" }).Id;
+        var metadata = new MetadataStore(store);
+        metadata.ApplyRefresh(profile, "db", true, [new(1, "s", "t", Querithm.Contract.ObjectKind.Table, 1, null)], [],
+            new Querithm.Contract.Providers.MetadataBundle([new(1, 1, "ID", "int", null, null, null, false, true, false, null), new(1, 2, "v", "int", null, null, null, true, false, false, null)], [], [new(1, "pk", true, true, ["id"])], []), "1");
+        Assert.Equal(2L, Scalar(path, "SELECT count(*) FROM col WHERE key_role IS NULL AND key_position IS NULL AND key_descending IS NULL"));
+        Assert.Equal([("ID", true, null), ("v", false, null)], Assert.Single(metadata.Load(profile, "db").Objects).Columns!.Select(c => (c.Name, c.Pk, c.KeyRole)));
+    }
+
+    /// <summary>Their providers never name it either.</summary>
+    [Fact]
+    public void Only_the_Cassandra_provider_sets_a_key_role()
+    {
+        var sidecar = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Here())!, ".."));
+        var providers = Directory.GetDirectories(sidecar, "Querithm.Providers.*");
+        Assert.True(providers.Length >= 8, $"{providers.Length} provider folders under {sidecar}");
+        Assert.Equal(["Querithm.Providers.Cassandra"], providers.Where(p => Directory.GetFiles(p, "*.cs", SearchOption.AllDirectories).Any(f => File.ReadAllText(f).Contains("KeyRole:", StringComparison.Ordinal))).Select(Path.GetFileName));
+        static string Here([System.Runtime.CompilerServices.CallerFilePath] string here = "") => here;
+    }
+
     [Fact]
     public void A_v15_file_gains_the_usage_score_seeded_from_its_counts()
     {

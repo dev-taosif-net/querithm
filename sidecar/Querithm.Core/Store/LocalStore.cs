@@ -217,7 +217,7 @@ public sealed class LocalStore
     }
 
     /// <summary>The schema version Schema.sql describes (PRAGMA user_version).</summary>
-    public const int Version = 19;
+    public const int Version = 20;
 
     /// <summary>
     /// Steps from version N-1 to N for files written by older builds, run before Schema.sql so its CREATE … IF NOT
@@ -405,6 +405,23 @@ public sealed class LocalStore
         {
             if (HasTable(c, tx, "schema_snapshot") && !HasColumn(c, tx, "schema_snapshot", "only_full_group_by"))
                 c.Cmd("ALTER TABLE schema_snapshot ADD COLUMN only_full_group_by INTEGER;", tx).ExecuteNonQuery();
+        }),
+        // Phase D8 S5: a column's part in Cassandra's key (SnapColumn.KeyRole, KeyPosition, KeyDescending). Additive and
+        // downgrade-safe (§8): an older build never names the columns, and what it writes into this file is read again here,
+        // because its change markers are others (CassandraMetadata). Rows cached before this say nothing about the key, so
+        // Cassandra snapshots are marked empty and their next refresh is a full one; one that failed keeps its error and gets its
+        // markers cleared instead, as in v13. The cached rows stay shown, without a role. No other engine sets the columns.
+        (20, (_, c, tx) =>
+        {
+            foreach (var (name, type) in new[] { ("key_role", "TEXT"), ("key_position", "INTEGER"), ("key_descending", "INTEGER") })
+                if (HasTable(c, tx, "col") && !HasColumn(c, tx, "col", name)) c.Cmd($"ALTER TABLE col ADD COLUMN {name} {type};", tx).ExecuteNonQuery();
+            if (!HasTable(c, tx, "schema_snapshot") || !HasTable(c, tx, "profile")) return;
+            c.Cmd("UPDATE schema_snapshot SET status = 'empty' WHERE status <> 'error' AND profile_id IN (SELECT id FROM profile WHERE lower(engine) = 'cassandra');", tx).ExecuteNonQuery();
+            if (HasTable(c, tx, "obj"))
+                c.Cmd("""
+                    UPDATE obj SET modify_date = NULL WHERE profile_id IN (SELECT id FROM profile WHERE lower(engine) = 'cassandra')
+                      AND EXISTS (SELECT 1 FROM schema_snapshot s WHERE s.profile_id = obj.profile_id AND s.database = obj.database AND s.status = 'error');
+                    """, tx).ExecuteNonQuery();
         }),
     ];
 

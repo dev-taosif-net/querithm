@@ -96,9 +96,13 @@ public sealed record ObjectStamp(long Id, string Schema, string Name, ObjectKind
     string? NoRollbackEngine = null, string? Note = null, long? SpecObjectId = null, long? TargetObjectId = null, string? RowAddress = null);
 
 /// <param name="Comment">Phase 1 item 7: the column's description (<see cref="SnapColumn.Comment"/>).</param>
+/// <param name="KeyRole">Phase D8 (Cassandra): the column's part in the table's key (<see cref="SnapColumn.KeyRole"/>); null on every other engine.</param>
+/// <param name="KeyPosition">Its place in that part, from 1 (<see cref="SnapColumn.KeyPosition"/>).</param>
+/// <param name="KeyDescending">A clustering column's direction (<see cref="SnapColumn.KeyDescending"/>).</param>
 public sealed record ColumnRow(
     long ObjectId, int Ordinal, string Name, string TypeName, int? MaxLen, int? Precision, int? Scale,
-    bool Nullable, bool Identity, bool Computed, string? Default, string? Comment = null);
+    bool Nullable, bool Identity, bool Computed, string? Default, string? Comment = null,
+    KeyRole? KeyRole = null, int? KeyPosition = null, bool? KeyDescending = null);
 
 /// <param name="Default">Phase 1 item 7: the default as written, when the engine says it (<see cref="SnapParam.Default"/>).</param>
 public sealed record ParamRow(long ObjectId, int Ordinal, string Name, string TypeName, int? MaxLen, bool Output, bool HasDefault, string? Default = null);
