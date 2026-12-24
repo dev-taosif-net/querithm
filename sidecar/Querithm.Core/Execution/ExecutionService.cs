@@ -1446,7 +1446,7 @@ public sealed class ExecutionService : IAsyncDisposable
         await WriteFrame(FrameKind.Schema, exec, ri, enc.ToIpc(null), ct).ConfigureAwait(false);
         FlushMessages(exec);
         _notifier.Notify("query.resultSet", new QueryResultSetEvent { ExecutionId = exec.IdText, ResultIndex = resultIndex, Schema = enc.Columns, BatchIndex = batchIndex, Edit = edit });
-        long row = 0;
+        long row = 0, sent = 0; // rows begun, rows taken for a frame
         var truncated = false;
         try
         {
@@ -1456,12 +1456,14 @@ public sealed class ExecutionService : IAsyncDisposable
                 enc.AppendRow(reader, row++);
                 if (enc.ShouldFlush)
                 {
+                    sent += enc.PendingRows;
                     using var batch = enc.Flush();
                     await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
                 }
             }
             if (enc.PendingRows > 0)
             {
+                sent += enc.PendingRows;
                 using var batch = enc.Flush();
                 await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
             }
@@ -1472,10 +1474,29 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         catch
         {
+            // The sums agree only when the read itself failed: every row begun is whole, and waits here or has gone out. After
+            // a row that broke off half-way (columns of unequal length), or a frame that did not go out, nothing more is sent.
+            if (enc.PendingRows > 0 && sent + enc.PendingRows == row && !ct.IsCancellationRequested) await SendPending(exec, enc, ri, ct).ConfigureAwait(false);
             exec.Results.TryRemove(resultIndex, out _);
             exec.Rechecks?.RemoveAll(r => r.ResultIndex == resultIndex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The rows that came before a read failed, still waiting for a full batch. The caller's error is the one the user must
+    /// see, so nothing here replaces it, and it waits no longer than <see cref="FrameDrainLimit"/>, or until Cancel.
+    /// </summary>
+    async Task SendPending(Execution exec, ResultSetEncoder enc, ushort resultIndex, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(FrameDrainLimit);
+        try
+        {
+            using var batch = enc.Flush();
+            await WriteFrame(FrameKind.Batch, exec, resultIndex, enc.ToIpc(batch), limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) { _log.LogWarning("Execution {Id}: the last rows before an error could not be sent: {Error}", exec.IdText, ex.GetType().Name); }
     }
 
     async ValueTask WriteFrame(byte kind, Execution exec, ushort resultIndex, ReadOnlyMemory<byte> payload, CancellationToken ct)
