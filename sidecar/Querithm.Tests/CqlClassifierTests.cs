@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Cassandra;
@@ -15,41 +16,28 @@ public class CqlClassifierTests
 
     // ------------------------------------------------------------------------------------------------ splitting
 
-    public static TheoryData<string, string[]> Splits => new()
+    sealed record Case(string Name, string Text, string[] Requests);
+
+    /// <summary>One list for the sidecar and the webview, whose "Execute current statement" cuts the same way (src/editor/completion/__tests__/cqlStatements.test.ts).</summary>
+    static readonly Lazy<Case[]> Cases = new(() =>
     {
-        { "", [] },
-        { " ;; \n;", [] },
-        { "-- only a comment\n/* and one more */", [] },
-        { "\uFEFF", [] },
-        { "\uFEFFSELECT 1", ["SELECT 1"] },
-        { "SELECT 1", ["SELECT 1"] },
-        { "SELECT 1;", ["SELECT 1"] },
-        { "SELECT 1;;SELECT 2 ; ", ["SELECT 1", "SELECT 2"] },
-        { "-- a\nSELECT 1 -- b;\n; // c;\nSELECT 2", ["SELECT 1", "SELECT 2"] },
-        { "SELECT ';' FROM t; SELECT \";\" FROM t", ["SELECT ';' FROM t", "SELECT \";\" FROM t"] },
-        { "SELECT /* ; */ 1; SELECT $$;$$ FROM t", ["SELECT /* ; */ 1", "SELECT $$;$$ FROM t"] },
-        {
-            "CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS $$ int y = x; return y; $$; SELECT 1",
-            ["CREATE FUNCTION f (x int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS $$ int y = x; return y; $$", "SELECT 1"]
-        },
-        {
-            "BEGIN BATCH INSERT INTO t (id) VALUES (1); UPDATE t SET v = 'a' WHERE id = 1; APPLY BATCH; SELECT 1",
-            ["BEGIN BATCH INSERT INTO t (id) VALUES (1); UPDATE t SET v = 'a' WHERE id = 1; APPLY BATCH", "SELECT 1"]
-        },
-        { "begin unlogged batch insert into t (id) values (1) apply batch select 1", ["begin unlogged batch insert into t (id) values (1) apply batch", "select 1"] },
-        { "BEGIN COUNTER BATCH UPDATE c SET n = n + 1 WHERE id = 1; APPLY BATCH", ["BEGIN COUNTER BATCH UPDATE c SET n = n + 1 WHERE id = 1; APPLY BATCH"] },
-        { "BEGIN/**/BATCH USING TIMESTAMP 1 INSERT INTO t (id) VALUES (1); APPLY -- x\n BATCH", ["BEGIN/**/BATCH USING TIMESTAMP 1 INSERT INTO t (id) VALUES (1); APPLY -- x\n BATCH"] },
-        { "BEGIN BATCH UPDATE t SET v = 'APPLY BATCH' WHERE id = 1; APPLY BATCH;", ["BEGIN BATCH UPDATE t SET v = 'APPLY BATCH' WHERE id = 1; APPLY BATCH"] },
-        // A batch behind a statement without its ';': the batch's statements must not go out one by one.
-        { "SELECT 1 BEGIN BATCH DELETE FROM t WHERE id = 1; APPLY BATCH", ["SELECT 1 BEGIN BATCH DELETE FROM t WHERE id = 1; APPLY BATCH"] },
-        // An open comment goes along: without it the server would run a DELETE wider than what the user reads.
-        { "DELETE FROM t WHERE id = 1 /* AND ck = 2", ["DELETE FROM t WHERE id = 1 /* AND ck = 2"] },
-        { "SELECT 1; /* open", ["SELECT 1"] },
-    };
+        for (var d = new DirectoryInfo(AppContext.BaseDirectory); d != null; d = d.Parent)
+            if (File.Exists(Path.Combine(d.FullName, "package.json")) && Directory.Exists(Path.Combine(d.FullName, "src", "editor")))
+                return JsonSerializer.Deserialize<Case[]>(File.ReadAllText(Path.Combine(d.FullName, "src", "editor", "completion", "__tests__", "fixtures", "cql-statements.json")), JsonSerializerOptions.Web)!;
+        throw new DirectoryNotFoundException("repository root");
+    });
+
+    public static TheoryData<string> CaseNames => [.. Cases.Value.Select(c => c.Name)];
+
+    internal static string Text(string name) => Cases.Value.Single(x => x.Name == name).Text;
 
     [Theory]
-    [MemberData(nameof(Splits))]
-    public void A_script_is_cut_into_its_requests(string cql, string[] requests) => Assert.Equal(requests, Requests(cql));
+    [MemberData(nameof(CaseNames))]
+    public void A_script_is_cut_into_its_requests(string name)
+    {
+        var c = Cases.Value.Single(x => x.Name == name);
+        Assert.Equal(c.Requests, Requests(c.Text));
+    }
 
     [Fact]
     public void Each_request_says_where_it_stands()

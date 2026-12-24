@@ -14,7 +14,7 @@ import { at } from "./fixture";
 import { countReads } from "./fixtures/countReads";
 
 const DIALECTS: Dialect[] = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb", "clickHouse", "cockroachDb"];
-const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public" };
+const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public", cql: "shop" };
 const N = (d: Dialect, s: string) => (d === "oracle" ? s.toUpperCase() : s);
 
 /** `name: "id* customer_id:text"`: `*` marks the key, `:` a type other than bigint. */

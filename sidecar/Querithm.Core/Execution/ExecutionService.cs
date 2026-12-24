@@ -757,7 +757,8 @@ public sealed class ExecutionService : IAsyncDisposable
                         {
                             if (counted) messages.Stop();
                             progress.Sent(batch);
-                            var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit, ct).ConfigureAwait(false);
+                            var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit,
+                                session.Provider.Traits.AnswerSettlesStatement ? () => progress.Answered(batch, failed: false) : null, ct).ConfigureAwait(false);
                             progress.Answered(batch, hadError || ct.IsCancellationRequested); // a stopped one may return normally, below
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
@@ -978,15 +979,16 @@ public sealed class ExecutionService : IAsyncDisposable
         }
     }
 
+    /// <param name="answered">Called once the server answered the batch, where that settles it (<see cref="Contract.Providers.EngineTraits.AnswerSettlesStatement"/>).</param>
     async Task<(long Rows, bool Truncated, bool Stopped, bool ReturnedRows)> RunBatchAsync(Execution exec, Session session, DbConnection db, string text, int batchIndex,
-        int maxRows, bool mayStopAtLimit, CancellationToken ct)
+        int maxRows, bool mayStopAtLimit, Action? answered, CancellationToken ct)
     {
         await using var cmd = db.CreateCommand();
         cmd.CommandText = text;
         cmd.CommandTimeout = session.Provider.Traits.FixedCommandTimeoutS ?? session.Profile.CommandTimeoutS ?? 0;
         if (exec.Options.Parameters is { Length: > 0 } ps)
             foreach (var prm in ps) session.Provider.AddParameter(cmd, prm);
-        session.Provider.PrepareCommand(cmd);
+        session.Provider.PrepareCommand(cmd, exec.Options, maxRows);
         exec.CurrentCommand = cmd;
         var truncatedAny = false;
         var dataResult = 0;
@@ -1019,6 +1021,7 @@ public sealed class ExecutionService : IAsyncDisposable
             // statement must not start at all (review 2026-12-08).
             if (late != null) ct.ThrowIfCancellationRequested();
             await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, driverCt).ConfigureAwait(false);
+            answered?.Invoke();
             exec.State = ExecState.Streaming;
             do
             {

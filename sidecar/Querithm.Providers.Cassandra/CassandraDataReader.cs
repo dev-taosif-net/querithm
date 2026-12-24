@@ -13,7 +13,7 @@ namespace Querithm.Providers.Cassandra;
 /// Asks for a statement's pages (§5.3 of the plan). The size is not fixed: 10 rows first, then as many as fit about 4 MiB by
 /// the last page's rows, at most ten times more than before and never more than 5,000. A fixed page of 1,000 rows of 1 MB took a
 /// server with 1 GB of heap out of memory (spike S0 row 6), and the size of the first rows cannot be known beforehand.
-/// An aggregate has the size its caller chose (<see cref="CassandraCommand.AggregatePage"/>): what it reads cannot be seen here.
+/// An aggregate has the size its table asks for (<see cref="CassandraCommand.AggregatePage"/>): what it reads cannot be seen here.
 /// </summary>
 internal sealed class CassandraPages(CassandraCommand command, CqlStatement statement)
 {
@@ -82,14 +82,20 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         {
             ex.MayWrite = !_started && command.Writes != false;
             ex.Aggregates = command.AggregatePage > 0;
+            // A Cancel at the same moment: the run then says "cancelled" and nothing of its error, so what the server said of the write is said here.
+            if (ex.MayWrite && ex.Code != CqlError.Unprepared && (command.StopRequested || ct.IsCancellationRequested)) connection.Warn(CassandraErrors.Translate(ex)[0].Message);
             throw;
         }
         catch (CassandraConnectionLostException ex) when (_started)
         {
             throw new CassandraConnectionLostException("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", false, ex);
         }
+        catch (CassandraConnectionLostException ex) when (command.Batch && ex.MayHaveRun)
+        {
+            throw new CassandraConnectionLostException($"{ex.Message} {CassandraErrors.PartOfBatch}", true, ex);
+        }
         // A reply came, so the statement ran, whatever the reply says. A later page belongs to a read.
-        catch (CassandraProtocolException ex) { ex.MayHaveRun = !_started; throw; }
+        catch (CassandraProtocolException ex) { (ex.MayHaveRun, ex.Batch) = (!_started, command.Batch && !_started); throw; }
     }
 }
 
@@ -130,6 +136,8 @@ internal sealed class CassandraDataReader : DbDataReader
     readonly CancellationToken _run;
     /// <summary>The condition was met, so the write is applied.</summary>
     bool _applied;
+    /// <summary>The caller took the whole answer: every row up to its limit, and then asked for the next result.</summary>
+    bool _taken;
     CqlResult? _page;
     Exception? _failed;
     int _row = -1;
@@ -247,6 +255,7 @@ internal sealed class CassandraDataReader : DbDataReader
     /// <summary>One statement, one result: whatever pages are left are not asked for.</summary>
     public override Task<bool> NextResultAsync(CancellationToken ct)
     {
+        _taken = true;
         Release();
         return No;
     }
@@ -260,8 +269,13 @@ internal sealed class CassandraDataReader : DbDataReader
 
     public override void Close()
     {
-        // A cancelled run shows no rows, so the user would never learn that the write had been applied before the Cancel.
-        if (!_closed && _applied && (_run.IsCancellationRequested || _command.StopRequested)) _command.Owner.Warn(CassandraErrors.AppliedAnyway);
+        // A cancelled run shows no rows, so the user would never learn that the write had been applied before the Cancel. Nor would they
+        // when the row could not be sent to the window, and that error asks for the statement to be run again.
+        if (!_closed && _applied)
+        {
+            if (_run.IsCancellationRequested || _command.StopRequested) _command.Owner.Warn(CassandraErrors.AppliedAnyway);
+            else if (!_taken) _command.Owner.Warn(CassandraErrors.AppliedNotShown);
+        }
         _closed = true;
         Release();
     }

@@ -97,7 +97,7 @@ jobs:
           status=0; "$exe" --self-test 2> self-test.txt || status=$?
           cat self-test.txt
           test "$status" -eq 0
-          for m in "monitorJson ok" "monitorHistory ok" "sqlite ok" "arrow ok" "mysql ok" "tidb ok" "duckdb ok" "oracle ok" "clickhouse ok" "cockroachdb ok"; do grep -q "$m" self-test.txt || { echo "::error::missing '$m'"; exit 1; }; done
+          for m in "monitorJson ok" "monitorHistory ok" "sqlite ok" "arrow ok" "mysql ok" "tidb ok" "duckdb ok" "oracle ok" "clickhouse ok" "cockroachdb ok" "cassandra ok"; do grep -q "$m" self-test.txt || { echo "::error::missing '$m'"; exit 1; }; done
           # D4 S13: Intel macOS lists Oracle with the driver's reason (owner decision O6); every other RID supports it.
           if [ "${{ matrix.rid }}" = osx-x64 ]; then want="oracle platform unavailable: Oracle's driver"; else want="oracle platform supported"; fi
           grep -q "$want" self-test.txt || { echo "::error::missing '$want'"; exit 1; }
@@ -136,7 +136,12 @@ jobs:
       # cluster (--profile tidb-cluster) runs in the opt-in tidb-cluster job below.
       # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites and
       # the bench's ClickHouse metrics (3 / 15 / 9 / 9b.clickhouse).
-      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse ps)
+      # Phase D8: --profile cassandra adds Cassandra 5.0 (TLS) and 4.1 (1 GB heap, 2 GB limit each); the first start loads
+      # 1,000,000 rows on each node and is healthy after about a minute on a laptop.
+      - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse --profile cassandra up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse --profile cassandra ps)
+      # Sign-in, rights, seed and TLS as the nodes themselves see them, before the suites use them.
+      - run: |
+          for s in cassandra50 cassandra41; do docker compose -f scripts/bench/docker/compose.yml --profile cassandra exec -T $s bash /opt/querithm/check.sh; done
       - run: node scripts/bench/gen-schema.mjs --apply   # waits until SQL Server and PostgreSQL take queries (no healthchecks)
       - run: node scripts/fixture/load-testdb.mjs   # querithm_test for PostgresTestDbIntegrationTests
       # Before the tests: W10 runs the trimmed release sidecar's --self-test (wait dictionary under trimming).

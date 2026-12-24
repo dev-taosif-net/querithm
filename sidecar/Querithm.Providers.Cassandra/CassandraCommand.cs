@@ -3,6 +3,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text;
 
 namespace Querithm.Providers.Cassandra;
 
@@ -53,13 +54,22 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
     /// </summary>
     public bool? Writes { get; set; }
 
+    /// <summary>The statement is a batch, told by the caller: when its connection is lost, part of it may stand, which is said.</summary>
+    public bool Batch { get; set; }
+
     /// <summary>
-    /// The page size for a statement whose select list calls an aggregate, told by the caller, who can read CQL; 0 for every
-    /// other one. The server reads an aggregate's input in steps of it, all within one read timeout: too small a step ends in
-    /// that timeout (COUNT(*) over a million rows: 1.5 s at 5,000, no end at 10 or 100 on 5.0.9), and too large a one can take a
-    /// node out of memory where rows are large (1,000 rows of 1 MB, 1 GB of heap).
+    /// The table a statement whose select list calls an aggregate reads, told by the caller, who can read CQL; without a
+    /// keyspace it is the connection's. Null for every other statement.
     /// </summary>
-    public int AggregatePage { get; set => field = Math.Clamp(value, 0, CassandraPages.LargestPage); }
+    public (string? Keyspace, string Table)? AggregateOf { get; set; }
+
+    /// <summary>
+    /// The page size of a running aggregate, 0 for every other statement. The server reads an aggregate's input in steps of it,
+    /// all within one read timeout: too small a step ends in that timeout (COUNT(*) over a million rows: 1.5 s at 5,000, no end
+    /// at 10 or 100 on 5.0.9), and too large a one can take a node out of memory where rows are large (1,000 rows of 1 MB, 1 GB
+    /// of heap). So it comes from the table (<see cref="AggregatePageAsync"/>).
+    /// </summary>
+    internal int AggregatePage { get; private set; }
 
     /// <summary>
     /// The statement has a <c>?</c> marker, told by the caller, who can read CQL. The server names such a marker after its
@@ -104,10 +114,53 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
         _told.Clear();
         Clock = new CommandClock(CommandTimeout);
         var statement = await PrepareIfNeededAsync(ct).ConfigureAwait(false);
+        AggregatePage = AggregateOf is { } table ? await AggregatePageAsync(table, ct).ConfigureAwait(false) : 0;
         var pages = new CassandraPages(this, statement);
         var first = await pages.NextAsync(ct).ConfigureAwait(false);
         if (first.Kind == CqlResultKind.SchemaChange) await connection.WaitForSchemaAsync(this, ct).ConfigureAwait(false);
         return new CassandraDataReader(this, pages, first, ct);
+    }
+
+    /// <summary>The least an aggregate's step has, also when nothing is known of the table; and the bytes one step should stay under.</summary>
+    internal const int SmallestAggregatePage = 100;
+    const double AggregatePageBytes = 32 * 1024 * 1024;
+
+    /// <summary>
+    /// An aggregate's step, so that it reads about 32 MiB: a row is never larger than its partition, whose mean size the server
+    /// estimates (<c>system.size_estimates</c>, renewed every five minutes; a new or virtual table has none). The read is
+    /// Querithm's own, but the statement's Cancel and its timeout end it too.
+    /// </summary>
+    async Task<int> AggregatePageAsync((string? Keyspace, string Table) of, CancellationToken ct)
+    {
+        var keyspace = of.Keyspace ?? connection.Database;
+        if (keyspace.Length == 0) return SmallestAggregatePage; // the server will refuse the statement
+        var w = connection.Request(CqlOpcode.Query);
+        w.LongString("SELECT mean_partition_size, partitions_count FROM system.size_estimates WHERE keyspace_name = ? AND table_name = ?\n");
+        CassandraConnection.WriteParameters(w, CqlConsistency.LocalOne, null, [Encoding.UTF8.GetBytes(keyspace), Encoding.UTF8.GetBytes(of.Table)], CassandraPages.LargestPage, null);
+        try
+        {
+            using var estimates = connection.Take(await connection.ExchangeAsync(w, this, false, Clock, ct).ConfigureAwait(false));
+            return AggregatePageOf(estimates);
+        }
+        catch (CassandraServerException ex) when (ex.Code != CqlError.Protocol) { return SmallestAggregatePage; } // no right to read it, or no such table
+        catch (CassandraProtocolException) { connection.Break(); throw; } // rows that make no sense: as after any other reply of that kind
+    }
+
+    /// <summary>The estimates come per token range; only a page of them is read, and a server's numbers are not trusted to be sizes.</summary>
+    static int AggregatePageOf(CqlResult estimates)
+    {
+        if (estimates is not { Kind: CqlResultKind.Rows, Columns: [{ Type.Kind: CqlKind.Bigint }, { Type.Kind: CqlKind.Bigint }] }) return SmallestAggregatePage;
+        double bytes = 0, partitions = 0;
+        var r = new CqlReader(estimates.Buffer.AsSpan(estimates.RowsAt, estimates.Bytes - estimates.RowsAt));
+        for (var i = 0; i < estimates.RowCount; i++)
+        {
+            long? mean = r.Bytes(out var cell) && cell.Length == 8 ? CassandraValues.Bigint(estimates.Columns[0].Type, cell) : null;
+            long? count = r.Bytes(out cell) && cell.Length == 8 ? CassandraValues.Bigint(estimates.Columns[1].Type, cell) : null;
+            if (mean is not > 0 || count is not > 0) continue;
+            bytes += (double)mean.Value * count.Value;
+            partitions += count.Value;
+        }
+        return partitions > 0 ? (int)Math.Clamp(AggregatePageBytes / (bytes / partitions), SmallestAggregatePage, CassandraPages.LargestPage) : SmallestAggregatePage;
     }
 
     async Task<CqlStatement> PrepareIfNeededAsync(CancellationToken ct)

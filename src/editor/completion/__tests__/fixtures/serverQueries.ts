@@ -13,7 +13,7 @@ export const SERVER_ENGINES = ["tsql", "pg", "cockroachDb", "mySql", "tidb", "or
 export type ServerEngine = (typeof SERVER_ENGINES)[number];
 const dialectOf = (e: ServerEngine): Dialect => (e === "tidb" ? "mySql" : e);
 
-const TEXT: Record<Dialect, string> = { tsql: "VARCHAR(20)", pg: "VARCHAR", cockroachDb: "VARCHAR", mySql: "CHAR(20)", oracle: "VARCHAR2(20)", clickHouse: "String", sqlite: "VARCHAR", duckDb: "VARCHAR" };
+const TEXT: Record<Dialect, string> = { tsql: "VARCHAR(20)", pg: "VARCHAR", cockroachDb: "VARCHAR", mySql: "CHAR(20)", oracle: "VARCHAR2(20)", clickHouse: "String", sqlite: "VARCHAR", duckDb: "VARCHAR", cql: "text" };
 /** What of the shared shapes is no statement there, by what it holds (a filter over these test texts, not a reading of SQL). */
 const NOT_THERE: Partial<Record<Dialect, RegExp>> = {
   tsql: /NULLS LAST|WHERE i > 1|HAVING total|\(id, total\) IN|LIMIT|# IS NULL|LENGTH\(/,
@@ -56,7 +56,7 @@ const OWN: Record<Dialect, readonly string[]> = {
     "WITH 5 AS total SELECT total, id, # FROM T", "SELECT total AS t, t + 1, # FROM T", "SELECT total + 1 AS total, id, total AS again, # FROM T", "SELECT (id, total).1, # FROM T", "SELECT toYear(made_on), made_on + INTERVAL 1 DAY, # FROM T", "SELECT if(total > 10, id, 0), # FROM T", "SELECT total AS id, id AS n, # FROM T ORDER BY n", "SELECT DISTINCT ON (total) total, # FROM T ORDER BY total",
     "SELECT id, # FROM T ORDER BY id WITH FILL FROM 1 TO 3", "SELECT COLUMNS('t.*'), # FROM T", "SELECT id, [total, 1][1], # FROM T", "SELECT id, # FROM T AS x WHERE x.total IN (10, 20)", "SELECT id, _part, # FROM T",
   ],
-  sqlite: [], duckDb: [],
+  sqlite: [], duckDb: [], cql: [],
 };
 
 export interface AddedQuery { query: string; after: string[] }

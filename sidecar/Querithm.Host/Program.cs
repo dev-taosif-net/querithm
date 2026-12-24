@@ -211,7 +211,22 @@ if (args is ["--self-test"])
     }
     catch (Exception ex) { Console.Error.WriteLine($"clickhouse self-test error: {ex.GetType().Name}: {ex.Message}"); }
     Console.Error.WriteLine($"clickhouse {(clickhouseOk ? "ok" : "FAILED")}");
-    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && tidbOk && arrowOk && duckdbOk && oracleOk && clickhouseOk && cockroachOk ? 0 : 1;
+    // Phase D8 (hidden): the trimmed build opens a Cassandra connection and reads its values (nested ones too) from canned
+    // frames through an in-memory transport (no server, no socket); its classifier marks a DROP and refuses a cqlsh command,
+    // and the bundled catalog has its functions.
+    var cassandraOk = false;
+    try
+    {
+        using var selfTestLimit = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var problem = await Querithm.Providers.Cassandra.CassandraSelfTest.RunAsync(selfTestLimit.Token);
+        var cql = new Querithm.Providers.Cassandra.CassandraProvider().Language;
+        var classified = cql.Classify("SELECT k FROM t; DROP TABLE t") is { Refusal: null, Destructive.Length: > 0 } && cql.Classify("COPY t TO 'x.csv'").Refusal != null;
+        if (problem != null) Console.Error.WriteLine($"cassandra values: {problem}");
+        cassandraOk = problem == null && classified && Querithm.Intelligence.Cassandra.CqlBuiltins.For("5.0.9").Count > 0;
+    }
+    catch (Exception ex) { Console.Error.WriteLine($"cassandra self-test error: {ex.GetType().Name}: {ex.Message}"); }
+    Console.Error.WriteLine($"cassandra {(cassandraOk ? "ok" : "FAILED")}");
+    return dictionary.SqlServer.Count > 0 && dictionary.Postgres.Count > 0 && jsonOk && historyOk && sqliteOk && mysqlOk && tidbOk && arrowOk && duckdbOk && oracleOk && clickhouseOk && cockroachOk && cassandraOk ? 0 : 1;
 }
 
 var dataDir = Environment.GetEnvironmentVariable("QUERITHM_DATA_DIR") ?? Paths.DefaultDataDir();

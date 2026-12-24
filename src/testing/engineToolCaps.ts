@@ -1,14 +1,14 @@
 // What each engine's sidecar provider reports for the database tools (session.capabilities: import, schema / data compare,
-// activity monitor), with its own words. Copied from the providers' `FeatureRefusal` and `FeatureGuard.Apply`
+// find usages and rename, activity monitor), with its own words. Copied from the providers' `FeatureRefusal` and `FeatureGuard.Apply`
 // (sidecar/Querithm.Providers.*/…Provider.cs, ClickHouseUnavailable.cs); the explorer-menu tests and the top bar's tool
 // tests read it, so both say the same per engine. Change it with the provider.
 import type { Capabilities, Engine } from "../ipc/contract";
 
-export type ToolCaps = Pick<Capabilities, "import" | "schemaCompare" | "dataCompare" | "monitor">;
+export type ToolCaps = Pick<Capabilities, "import" | "schemaCompare" | "dataCompare" | "references" | "monitor">;
 
 const yes = { available: true, reason: null };
 const no = (reason: string) => ({ available: false, reason });
-const all: ToolCaps = { import: yes, schemaCompare: yes, dataCompare: yes, monitor: yes };
+const all: ToolCaps = { import: yes, schemaCompare: yes, dataCompare: yes, references: yes, monitor: yes };
 
 export const CLICKHOUSE_IMPORT_REASON =
   "Import into ClickHouse is not available yet: ClickHouse stores an INSERT block by block with no transaction, so when an import fails or the connection drops part-way, some rows may already be stored and Querithm cannot tell how many (retrying would duplicate them). Use INSERT … SELECT from a table function (file, url, s3) on the server instead.";
@@ -24,16 +24,25 @@ export const ENGINE_TOOL_CAPS: Record<Engine, ToolCaps> = {
     import: yes,
     schemaCompare: no("Schema compare is not available for DuckDB yet."),
     dataCompare: no("Data compare is not available for DuckDB yet."),
+    references: yes,
     monitor: no("A DuckDB database runs inside Querithm: there is no server activity to monitor."),
   },
   clickHouse: {
     import: no(CLICKHOUSE_IMPORT_REASON),
     schemaCompare: no("Schema compare is not available for ClickHouse yet."),
     dataCompare: no("Data compare is not available for ClickHouse yet: a table's sorting key does not make a row unique, so rows cannot be paired safely."),
+    references: yes,
     monitor: yes,
   },
   cockroachDb: all,
   tiDb: all,
+  cassandra: {
+    import: no("Import into Cassandra is not available yet: rows with an existing key are overwritten without a warning, and a failed import cannot be undone."),
+    schemaCompare: no("Schema compare is not available for Cassandra yet."),
+    dataCompare: no("Data compare is not available for Cassandra yet: rows are stored in token order, so two tables cannot be read side by side in key order."),
+    references: no("Find usages and rename are not available for Cassandra yet. Cassandra itself can rename only primary key columns and the fields of a type."),
+    monitor: no("The activity monitor is not available for Cassandra yet: each node reports only its own activity."),
+  },
 };
 
 export type RunCaps = Pick<Capabilities, "transactions" | "estimatedPlan" | "actualPlan">;
@@ -59,4 +68,11 @@ export const ENGINE_RUN_CAPS: Record<Engine, RunCaps> = {
   },
   cockroachDb: runs,
   tiDb: runs,
+  cassandra: {
+    transactions: no(
+      "Cassandra has no transactions that can be rolled back: each statement takes effect when it runs. Use BEGIN BATCH … APPLY BATCH to send writes together.",
+    ),
+    estimatedPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show."),
+    actualPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show."),
+  },
 };

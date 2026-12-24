@@ -399,3 +399,11 @@ describe("scanner: dialect row-filter clauses read as WHERE", () => {
     expect(ctxOf(sql, dialect).clause).toBe(clause);
   });
 });
+
+describe("scanner: DELETE of cells (Cassandra)", () => {
+  it("reads the words before FROM as columns, where T-SQL names an alias there", () => {
+    expect(names(ctxOf("DELETE total FROM shop.orders WHERE |", "cql"))).toEqual(["orders"]);
+    expect(names(ctxOf("DELETE FROM shop.orders WHERE |", "cql"))).toEqual(["orders"]);
+    expect(names(ctxOf("DELETE total FROM shop.orders WHERE |", "tsql"))).toEqual(["total", "orders"]);
+  });
+});

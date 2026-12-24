@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Net;
 using System.Numerics;
 using System.Text;
+using Querithm.Intelligence.Cassandra;
 
 namespace Querithm.Providers.Cassandra;
 
@@ -309,22 +310,11 @@ internal static class CassandraValues
     public static string Float(double d) => double.IsNaN(d) ? "NaN" : double.IsPositiveInfinity(d) ? "Infinity" : double.IsNegativeInfinity(d) ? "-Infinity" : d.ToString("R", CultureInfo.InvariantCulture);
     public static string Float(float d) => float.IsNaN(d) ? "NaN" : float.IsPositiveInfinity(d) ? "Infinity" : float.IsNegativeInfinity(d) ? "-Infinity" : d.ToString("R", CultureInfo.InvariantCulture);
 
-    /// <summary>The words that cannot be a bare name, the same on 4.1 and 5.0 (docs/plans/cassandra.md §10.4: 59 measured).</summary>
-    internal static readonly FrozenSet<string> Reserved = (
-        "add allow alter and apply asc authorize batch begin by columnfamily create delete desc describe drop entries execute false from full grant if in index "
-        + "infinity insert into is keyspace limit materialized modify nan norecursive not null of on or order primary rename revoke schema select set table to token "
-        + "true truncate unlogged update use using view where with").Split(' ').ToFrozenSet(StringComparer.Ordinal);
-
     /// <summary>A name as CQL text: quoted unless it is a plain lower-case one that is not reserved.</summary>
-    public static string Name(string n)
-    {
-        var bare = n.Length > 0 && n[0] is >= 'a' and <= 'z';
-        foreach (var c in n) bare &= c is >= 'a' and <= 'z' or >= '0' and <= '9' or '_';
-        return bare && !Reserved.Contains(n) ? n : Quote(n);
-    }
+    public static string Name(string n) => CqlKeywords.Name(n);
 
     /// <summary>A name in double quotes: exactly this name, whatever it holds.</summary>
-    public static string Quote(string n) => "\"" + n.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
+    public static string Quote(string n) => CqlTokenizer.Quote(n);
 
     // ---------------------------------------------------------------- text → the bytes of a bind marker's type
 

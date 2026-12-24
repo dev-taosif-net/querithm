@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -31,6 +32,7 @@ public class CommentsOnlyRunTests
         Engine.ClickHouse => new ClickHouseLanguageService(),
         Engine.CockroachDb => new CockroachDbLanguageService(),
         Engine.TiDb => new TiDbLanguageService(),
+        Engine.Cassandra => new CassandraLanguageService(),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add its language service here"),
     };
 

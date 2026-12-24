@@ -50,6 +50,8 @@
     <ProjectReference Include="..\Querithm.Intelligence.Oracle\Querithm.Intelligence.Oracle.csproj" />
     <ProjectReference Include="..\Querithm.Providers.ClickHouse\Querithm.Providers.ClickHouse.csproj" />
     <ProjectReference Include="..\Querithm.Intelligence.ClickHouse\Querithm.Intelligence.ClickHouse.csproj" />
+    <ProjectReference Include="..\Querithm.Providers.Cassandra\Querithm.Providers.Cassandra.csproj" />
+    <ProjectReference Include="..\Querithm.Intelligence.Cassandra\Querithm.Intelligence.Cassandra.csproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="StreamJsonRpc" />
@@ -98,6 +100,9 @@
     <TrimmerRootAssembly Include="Querithm.Intelligence.ClickHouse" />
     <TrimmerRootAssembly Include="ClickHouse.Driver" />
     <TrimmerRootAssembly Include="ClickHouse.Driver.Common" />
+    <!-- Phase D8 (hidden): Cassandra, over Querithm's own protocol client: no package. -->
+    <TrimmerRootAssembly Include="Querithm.Providers.Cassandra" />
+    <TrimmerRootAssembly Include="Querithm.Intelligence.Cassandra" />
   </ItemGroup>
   <ItemGroup>
     <!-- Memory audit 2026-11-27 C1 (§16 "GC conserve memory"): the GC compacts the large object heap and gives memory

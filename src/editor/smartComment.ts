@@ -81,6 +81,7 @@ const DIALECT_LABEL: Record<Dialect, string> = {
   duckDb: "DuckDB",
   clickHouse: "ClickHouse",
   cockroachDb: "CockroachDB",
+  cql: "Cassandra",
 };
 
 // The lexer's rule, so the toggle and the comments it reads agree (ClickHouse nests too).
@@ -239,6 +240,9 @@ function removableLineMarkerLength(text: string, line: LineSpan, stream: TokenSt
   }
   if (dialect === "mySql" && text.charCodeAt(pos) === 35 /* # */) {
     return pos + 1 < line.end && isHorizontalSpaceCode(text.charCodeAt(pos + 1)) ? 2 : 1;
+  }
+  if (dialect === "cql" && text.startsWith("//", pos)) {
+    return pos + 2 < line.end && isHorizontalSpaceCode(text.charCodeAt(pos + 2)) ? 3 : 2;
   }
   return 0;
 }

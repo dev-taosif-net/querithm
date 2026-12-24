@@ -26,6 +26,11 @@ describe("suggestAlias", () => {
       expect(isAliasKeyword(suggestAlias(n))).toBe(false);
     }
   });
+  it("is not kept from a word of CQL, which has no aliases: a new engine moves nobody's alias", () => {
+    expect(suggestAlias("Person")).toBe("per");
+    expect(suggestAlias("Nanos")).toBe("nan");
+    for (const w of ["per", "nan", "token", "batch", "entries", "keyspace"]) expect(isAliasKeyword(w), w).toBe(false);
+  });
   it("never starts with a digit", () => {
     expect(suggestAlias("2019_sales")).toMatch(/^\p{L}/u);
   });

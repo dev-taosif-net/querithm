@@ -15,7 +15,7 @@ import { countReads } from "./fixtures/countReads";
 import { largeSchema } from "./fixtures/largeSchema";
 
 const DIALECTS: Dialect[] = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb", "clickHouse", "cockroachDb"];
-const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public" };
+const SCHEMA: Record<Dialect, string> = { tsql: "dbo", pg: "public", mySql: "shop", oracle: "APP", sqlite: "main", duckDb: "main", clickHouse: "shop", cockroachDb: "public", cql: "shop" };
 
 /** `id* customer_id note?`: `*` marks the key, `?` a column that may be NULL. */
 type Tables = Record<string, string>;

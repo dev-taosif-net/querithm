@@ -218,14 +218,14 @@ public class CqlCompletionTests
     public void Functions_are_the_servers_versions()
     {
         string[] Of(string version) => At("SELECT | FROM orders", schema: Shop(version)).Where(i => i.Kind == CompletionKind.Func).Select(i => i.Label).ToArray();
-        foreach (var old in new[] { "4.0.21", "4.1.12" })
+        foreach (var old in new[] { "4.0.21", "4.1.12", "Apache Cassandra 4.1.12" }) // the last as a snapshot has it: before, that read as the newest
         {
             Assert.Contains("toDate", Of(old));
             Assert.Contains("dateOf", Of(old));
             Assert.DoesNotContain("to_date", Of(old));
             Assert.DoesNotContain("similarity_cosine", Of(old));
         }
-        foreach (var now in new[] { "5.0.9", "5.0", "6.0-alpha2", "unknown", "" })
+        foreach (var now in new[] { "5.0.9", "5.0", "6.0-alpha2", "Apache Cassandra 5.0.9", "Apache Cassandra", "unknown", "" })
         {
             Assert.Contains("to_date", Of(now));
             Assert.Contains("similarity_cosine", Of(now));

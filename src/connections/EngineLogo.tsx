@@ -22,6 +22,7 @@ export const ENGINE_MARK_COLORS: Record<Engine | "unknown", readonly string[]> =
   // A magenta, apart from SQL Server's red and from the error / Production reds.
   tiDb: ["#b83280"],
   clickHouse: ["#d0a600"],
+  cassandra: ["#4d8b31"],
   unknown: ["#6b7280"],
 };
 
@@ -133,6 +134,19 @@ export function EngineLogo({ engine, size = 14, mono = false, decorative = false
           <circle cx="12" cy="7.5" r="1.7" fill={cut} />
           <circle cx="7.5" cy="15.5" r="1.7" fill={cut} />
           <circle cx="16.5" cy="15.5" r="1.7" fill={cut} />
+        </svg>
+      );
+    case "cassandra":
+      // Our own mark (not Cassandra's eye): the nodes of a ring, none of them the first.
+      return (
+        <svg width={size} height={size} viewBox="0 0 24 24" {...a11y} className="shrink-0">
+          <circle cx="12" cy="12" r="9.5" fill={fill()} />
+          <circle cx="12" cy="12" r="4.8" fill="none" stroke={cut} strokeWidth="1.2" />
+          <circle cx="12" cy="7.2" r="1.7" fill={cut} />
+          <circle cx="16.6" cy="10.5" r="1.7" fill={cut} />
+          <circle cx="14.8" cy="15.9" r="1.7" fill={cut} />
+          <circle cx="9.2" cy="15.9" r="1.7" fill={cut} />
+          <circle cx="7.4" cy="10.5" r="1.7" fill={cut} />
         </svg>
       );
     default:

@@ -1,11 +1,13 @@
 // Names one typo away (completion Phase 2 slice 2): the matcher, its search over sorted names, and when a list uses it.
 import { describe, expect, it } from "vitest";
 import type { CompletionItem, Dialect, Engine, SchemaSnapshot, SnapObject } from "../../../ipc/contract";
+import { DIALECT_LIST } from "../../../engines";
 import { complete } from "../complete";
+import { tokenize } from "../lexer";
 import { mergeTiers, wordRange } from "../list";
 import { humpMatch } from "../rank";
 import { buildSchemaIndex } from "../schemaIndex";
-import { startsWord } from "../recognise";
+import { recognise, startsWord } from "../recognise";
 import { oneTypo, typoNames } from "../typo";
 
 describe("oneTypo", () => {
@@ -112,3 +114,18 @@ for (const [name, dialect, engine, schemaName] of ENGINES) {
     });
   });
 }
+
+// Phase D8: the word lists above join every engine's reserved words, and CQL's are ordinary names in SQL.
+describe("CQL's own words", () => {
+  const sql = DIALECT_LIST.filter((d) => d !== "cql");
+  it("are words of the language in CQL only", () => {
+    expect(startsWord("COLUMNFAM", "cql")).toBe(true);
+    for (const d of sql) expect(startsWord("COLUMNFAM", d), d).toBe(false);
+  });
+  it("still name a table or a column in SQL", () => {
+    for (const d of sql) {
+      const tokens = tokenize("SELECT entries FROM token WHERE batch = 1", d);
+      expect(recognise(tokens, 0, tokens.length - 1, d), d).toMatchObject({ state: "after" });
+    }
+  });
+});

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
+import { DIALECT_LIST } from "../../../engines";
 import type { Dialect } from "../../../ipc/contract";
 import { CACHE_MAX_CHARS, clearTokenCache, getStream, retainTokenStreams, tokenCacheSize, tokenize, type Token } from "../lexer";
 
@@ -27,6 +28,18 @@ describe("lexer: comments", () => {
   it("closed block comment is not open", () => expect(one("/* x */").open).toBeUndefined());
   it("comments are merged into source order with code", () => {
     expect(kt("SELECT /*c*/ 1 -- d")).toEqual(["keyword:SELECT", "comment:/*c*/", "number:1", "comment:-- d"]);
+  });
+});
+
+describe("lexer: CQL", () => {
+  it("-- and // both start a line comment; elsewhere // is two operators", () => {
+    expect(kt("a // b\n-- c\nd", "cql")).toEqual(["ident:a", "comment:// b", "comment:-- c", "ident:d"]);
+    for (const d of DIALECT_LIST.filter((x) => x !== "cql")) expect(tokenize("a // b", d).some((t) => t.kind === "comment"), d).toBe(false);
+  });
+  it("comments do not nest", () => expect(kt("/* a /* b */ c", "cql")).toEqual(["comment:/* a /* b */", "ident:c"]));
+  it("$$ strings take no tag, and a double-quoted name is a name", () => {
+    expect(kt("$$ it's -- $$ x", "cql")).toEqual(["string:$$ it's -- $$", "ident:x"]);
+    expect(one('"My ""T"""', "cql")).toMatchObject({ kind: "qident", value: 'My "T"' });
   });
 });
 
@@ -222,7 +235,7 @@ describe("lexer: token stream cache", () => {
     const pieces = ["'", '"', "`", "[", "]", "--", "/*", "*/", "$$", "$1", ":x", "::", "q'[", "N'", "E'\\'", "#", " ", "\n", "GO", "\nGO\n", "GO 2", "x", "1.5", "-", "(", ")", ";", "@v", "\r\n"];
     let seed = 7;
     const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
-    for (const d of ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle"] as const) {
+    for (const d of ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle", "clickHouse", "cql"] as const) {
       clearTokenCache();
       let text = Array.from({ length: 40 }, (_, i) => `SELECT o.c${i}, 'v ${i}', "q ${i}" FROM t${i} o WHERE o.x = :p AND y::int > 1; `).join("") +
         "\nGO\nSELECT 1\n  GO  \nSELECT a FROM b -- c\n";

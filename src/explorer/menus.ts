@@ -49,6 +49,8 @@ const EXECUTE_LABEL: Record<Engine, ((kind: ObjectKind) => string) | null> = {
   // Phase D5: no stored routines.
   clickHouse: null,
   cockroachDb: (kind) => (kind === "proc" ? "CALL" : "SELECT"),
+  // Phase D8: no stored procedures; a function is called in a SELECT over a table's rows, which no template can name.
+  cassandra: null,
 };
 /**
  * Why the engine cannot rename an object of this kind (the sidecar refuses with the same reason when asked): shown on
@@ -72,6 +74,8 @@ export const RENAME_REFUSAL: Record<Engine, (kind: ObjectKind) => string | undef
   // Phase D6: ALTER … RENAME for every kind; the sidecar refuses a rename a view or routine reads (CockroachDB keeps
   // those references and refuses the rename itself), with their names.
   cockroachDb: () => undefined,
+  // Phase D8: neither usages nor rename; the server's `references` capability says why, for columns too.
+  cassandra: () => undefined,
 };
 
 /**
@@ -113,6 +117,8 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   clickHouse: { always: "ClickHouse has no triggers" },
   // ALTER TABLE … ENABLE / DISABLE TRIGGER, as on PostgreSQL (measured v26.2).
   cockroachDb: { onView: "ALTER TABLE does not accept views" },
+  // Phase D8: a trigger is a Java class on the nodes; CQL has CREATE and DROP TRIGGER only.
+  cassandra: { always: "Cassandra cannot disable a trigger; drop and create it instead" },
 };
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,
@@ -190,8 +196,8 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
   const routine = o.kind === "proc" || o.kind === "func" || o.kind === "tvf";
   const out: MenuEntry[] = [];
   if (o.kind === "trigger") out.push(item(engineTraits(engine).triggerFunctions ? "Modify trigger function" : "Modify", () => void modifyTrigger(profileId, db, o), { bold: true, hint: "Double-click", unavailable: waiting }));
-  else if (o.kind === "table" || o.kind === "view") out.push(item("Select top 1000", () => openObject(profileId, db, o), { bold: true, detail: "runs", hint: "Double-click", unavailable: waiting }));
-  if (o.kind === "table") out.push(item("Count rows", () => void countRows(profileId, db, o), { unavailable: waiting }));
+  else if (o.kind === "table" || o.kind === "view") out.push(item(`Select top ${engineTraits(engine).selectTopRows}`, () => openObject(profileId, db, o), { bold: true, detail: "runs", hint: "Double-click", unavailable: waiting }));
+  if (o.kind === "table") out.push(item("Count rows", () => void countRows(profileId, db, o), { unavailable: engineTraits(engine).countRowsRefusal ?? waiting }));
   if (o.kind === "view" || routine || isPackage(o)) out.push(item("Modify", () => void openDefinition(profileId, db, ref(o), true), { bold: o.kind !== "view", hint: o.kind !== "view" ? "Double-click" : undefined, unavailable: waiting }));
   if (routine) {
     const traits = engineTraits(engine);
@@ -219,9 +225,9 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
       : o.kind === "foreignServer" ? "Not available for foreign servers"
       : isPackage(o) ? PACKAGE_REFACTOR
       : waiting;
-    out.push(item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), { hint: "Shift+F12", unavailable: noRefactor }));
+    out.push(item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), { hint: "Shift+F12", unavailable: noRefactor ?? refused(profileId, "references") }));
     out.push(item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind }), {
-      hint: "F2", unavailable: noRefactor ?? (engine ? RENAME_REFUSAL[engine](o.kind) : undefined),
+      hint: "F2", unavailable: noRefactor ?? refused(profileId, "references") ?? (engine ? RENAME_REFUSAL[engine](o.kind) : undefined),
     }));
   }
   if (!isExternal(o)) {
@@ -350,9 +356,9 @@ export function leafMenu(row: RowOf<"leaf">): MenuEntry[] {
     item("Insert name", () => insertText(name), { hint: "Ctrl+Enter" }),
     item("Copy name", () => void copyText(column), { hint: "Ctrl+C" }),
     "sep",
-    item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), { hint: "Shift+F12", unavailable: waiting }),
+    item("Find usages", () => findUsagesOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), { hint: "Shift+F12", unavailable: waiting ?? refused(profileId, "references") }),
     item("Rename…", () => renameOf(profileId, db, { schema: o.schema, name: o.name, kind: o.kind, column }), {
-      hint: "F2", unavailable: waiting ?? (engine ? COLUMN_RENAME_REFUSAL[engine]?.(o.kind) : undefined),
+      hint: "F2", unavailable: waiting ?? refused(profileId, "references") ?? (engine ? COLUMN_RENAME_REFUSAL[engine]?.(o.kind) : undefined),
     }),
   ];
 }

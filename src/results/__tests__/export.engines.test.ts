@@ -3,7 +3,7 @@
 // decimals, DuckDB's literal text) must leave exactly as the grid shows them.
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Float32, Table, tableToIPC, type RecordBatch } from "apache-arrow";
-import { clickHouseShapes, duckDbShapes, makeBatch, mySqlShapes, oracleShapes, postgresShapes, sqlServerShapes, sqliteShapes } from "./fixtures";
+import { cassandraShapes, clickHouseShapes, duckDbShapes, makeBatch, mySqlShapes, oracleShapes, postgresShapes, sqlServerShapes, sqliteShapes } from "./fixtures";
 import type { Engine } from "../../ipc/contract";
 import { unzip } from "./zip";
 
@@ -219,6 +219,7 @@ describe("only the selected columns, per engine", () => {
     { engine: "sqlite", shapes: sqliteShapes, columns: [3, 2, 4], names: ["note", "price", "data"] },
     { engine: "duckDb", shapes: duckDbShapes, columns: [9, 2, 11], names: ["tz", "d38", "b"] },
     { engine: "clickHouse", shapes: clickHouseShapes, columns: [2, 1, 0], names: ["at", "s", "id"] },
+    { engine: "cassandra", shapes: cassandraShapes, columns: [5, 1, 3], names: ["tags", "at", "n"] },
   ];
   const letter = (i: number): string => (i >= 26 ? letter(Math.floor(i / 26) - 1) : "") + String.fromCharCode(65 + (i % 26));
   /** A sheet's cells by column letter and row: the attributes after the reference and the content. */

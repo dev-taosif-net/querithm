@@ -165,3 +165,16 @@ describe("Oracle (D4 S12)", () => {
     expect(svg).toContain(">NUMBER(12,2)<");
   });
 });
+
+describe("Cassandra", () => {
+  it("the current statement's tables: of the write at the cursor inside a batch, though the batch runs whole", () => {
+    const table = (id: number, name: string) => ({ id, schema: "shop", name, kind: "table", columns: [{ name: "id", type: "uuid", nullable: false, pk: true, identity: false, computed: false, ordinal: 1 }] });
+    const snap = { ...mySqlSnapshot(), objects: [table(1, "orders"), table(2, "items")], fks: [] } as unknown as SchemaSnapshot;
+    const idx = buildSchemaIndex(snap, "cql", []);
+    const text = "SELECT * FROM shop.items; BEGIN BATCH INSERT INTO shop.orders (id) VALUES (1); UPDATE shop.items SET v = 1 WHERE id = 1; APPLY BATCH";
+    const at = (s: string) => statementTables(idx, text, text.indexOf(s) + 2, "cql");
+    expect([at("SELECT"), at("BEGIN"), at("shop.orders"), at("UPDATE")]).toEqual([[2], [1], [1], [2]]);
+    // In CQL the words before a DELETE's FROM are columns, also one with a table's name.
+    expect(statementTables(idx, "DELETE items FROM shop.orders WHERE id = 1", 20, "cql")).toEqual([1]);
+  });
+});

@@ -4,7 +4,7 @@ import { applyTextEdits, coalesceEditsForRange, computeCommentEdits, statementCo
 
 const ALL_DIALECTS: Dialect[] = ["tsql", "pg", "mySql", "oracle", "sqlite", "duckDb"];
 const NESTED_DIALECTS: Dialect[] = ["tsql", "pg", "duckDb", "clickHouse", "cockroachDb"];
-const NON_NESTED_DIALECTS: Dialect[] = ["mySql", "sqlite", "oracle"];
+const NON_NESTED_DIALECTS: Dialect[] = ["mySql", "sqlite", "oracle", "cql"];
 
 /** Parses `|` (cursor) or `[ ... ]` (one or more selections) from a template string. */
 function parse(tpl: string): { text: string; selections: { start: number; end: number }[] } {
@@ -187,6 +187,15 @@ describe("smartComment — dialect-specific rules", () => {
     expect(run(sql, "oracle", "strip").out).toBe("SELECT /*+ FULL(e) */ 1 FROM emp e\n--+ PARALLEL(e 4)\nWHERE 1=1");
     // Toggling an Oracle --+ hint line comments it out cleanly instead of stripping `--` and leaving `+`.
     expect(run("--+ FULL(e)|", "oracle", "toggle").out).toBe("-- --+ FULL(e)");
+  });
+
+  it("CQL: comments with -- and uncomments both -- and //", () => {
+    expect(run("SELECT 1| FROM t", "cql", "toggle").out).toBe("-- SELECT 1 FROM t");
+    expect(run("-- SELECT 1| FROM t", "cql", "toggle").out).toBe("SELECT 1 FROM t");
+    expect(run("// SELECT 1| FROM t", "cql", "toggle").out).toBe("SELECT 1 FROM t");
+    expect(run("[// SELECT 1\n--   FROM t]", "cql", "toggle").out).toBe("SELECT 1\n  FROM t");
+    // Everywhere else "//" is no comment.
+    expect(run("// SELECT 1| FROM t", "pg", "toggle").out).toBe("-- // SELECT 1 FROM t");
   });
 
   it("PostgreSQL: guards inside dollar-quoted $$...$$ function bodies", () => {

@@ -22,7 +22,7 @@ export type { Token, TokenKind } from "./lexer";
  * ending in `;`, table hints). SQLite has no procedural code and MySQL scripts end statements with `;`: both take the
  * T-SQL rules, whose extra cases (hints, `@x =` arguments) never match their text.
  */
-const PG_RULES: Record<Dialect, boolean> = pgFamily({ tsql: false, pg: true, sqlite: false, mySql: false, duckDb: false, oracle: false, clickHouse: false });
+const PG_RULES: Record<Dialect, boolean> = pgFamily({ tsql: false, pg: true, sqlite: false, mySql: false, duckDb: false, oracle: false, clickHouse: false, cql: false });
 
 // ---------------------------------------------------------------------------------------------
 // Token helpers
@@ -77,6 +77,8 @@ const DIALECT_NEVER_ALIAS: Record<Dialect, ReadonlySet<string>> = pgFamily({
   pg: new Set(),
   sqlite: new Set(),
   clickHouse: new Set(["FINAL", "SAMPLE", "PREWHERE", "ARRAY", "GLOBAL", "ANY", "ASOF", "SEMI", "ANTI", "SETTINGS", "FORMAT", "QUALIFY"]),
+  // CQL's FROM takes no alias; these start what may follow the table.
+  cql: new Set(["ALLOW", "PER", "USING", "IF"]),
 });
 
 /**
@@ -108,10 +110,10 @@ const INTERVAL_UNITS = new Set(["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR
 const INSERT_MODIFIERS = new Set(["IGNORE", "LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "ABORT", "FAIL", "ROLLBACK"]);
 
 /** Engines whose GROUP BY may name a select-list alias. */
-const GROUP_BY_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true, clickHouse: true });
+const GROUP_BY_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: true, mySql: true, sqlite: true, duckDb: true, clickHouse: true, cql: false });
 
 /** Engines whose HAVING may name one. */
-const HAVING_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: false, mySql: true, sqlite: true, duckDb: true, clickHouse: true });
+const HAVING_ALIASES: Record<Dialect, boolean> = pgFamily({ tsql: false, oracle: false, pg: false, mySql: true, sqlite: true, duckDb: true, clickHouse: true, cql: false });
 
 const TABLE_CLAUSES = new Set<Clause>(["from", "join", "update", "insertInto", "delete"]);
 const PROC_WORDS = new Set(["PROC", "PROCEDURE", "FUNCTION", "TRIGGER"]);
@@ -1656,7 +1658,8 @@ class Analyzer {
         case "DELETE": {
           if (!this.updateOk(i)) break;
           const j = this.skipTop(i + 1);
-          if (W(T[j]) !== "FROM") this.parseRef(j, "delete");
+          // T-SQL and MySQL name a table or an alias before FROM; CQL names the columns whose cells go (DELETE a FROM t).
+          if (W(T[j]) !== "FROM" && this.dialect !== "cql") this.parseRef(j, "delete");
           break;
         }
         case "REPLACE":

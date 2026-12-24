@@ -107,9 +107,19 @@ GLOBAL GROUP HAVING ILIKE IN INNER INTERSECT INTERVAL INTO IS JOIN LEFT LIKE LIM
 PREWHERE QUALIFY RIGHT SAMPLE SELECT SEMI SETTINGS THEN TO TOP TOTALS TRUE UNION USING WHEN WHERE WINDOW WITH
 `);
 
+/**
+ * Phase D8: the words CQL lets no name be without quotes (the sidecar's CqlKeywords.Reserved, tried one by one on 4.1 and
+ * 5.0). Most of CQL's keywords are plain names too (key, type, values), so a list of all of them would quote far too much.
+ */
+const CQL_RESERVED = set(`
+ADD ALLOW ALTER AND APPLY ASC AUTHORIZE BATCH BEGIN BY COLUMNFAMILY CREATE DELETE DESC DESCRIBE DROP ENTRIES EXECUTE FALSE
+FROM FULL GRANT IF IN INDEX INFINITY INSERT INTO IS KEYSPACE LIMIT MATERIALIZED MODIFY NAN NORECURSIVE NOT NULL OF ON OR ORDER
+PRIMARY RENAME REVOKE SCHEMA SELECT SET TABLE TO TOKEN TRUE TRUNCATE UNLOGGED UPDATE USE USING VIEW WHERE WITH
+`);
+
 const RESERVED: Record<Dialect, Set<string>> = pgFamily({
   tsql: TSQL_RESERVED, pg: PG_RESERVED, sqlite: SQLITE_RESERVED, mySql: MYSQL_RESERVED, duckDb: DUCKDB_RESERVED, oracle: ORACLE_RESERVED,
-  clickHouse: CLICKHOUSE_RESERVED,
+  clickHouse: CLICKHOUSE_RESERVED, cql: CQL_RESERVED,
 });
 
 export function reservedWords(dialect: Dialect): Set<string> {
@@ -158,11 +168,17 @@ SELECT INSERT DELETE UPDATE WITH CREATE ALTER DROP TRUNCATE RENAME EXCHANGE ATTA
 EXISTS CHECK KILL SYSTEM GRANT REVOKE UNDROP
 `);
 
+/**
+ * CQL statement verbs. Not LIST (`ALTER TABLE t ADD tags list<text>`) or DESC (`ORDER BY at DESC`): both are more often
+ * something else, and a `;` stands between statements anyway (the sidecar's CqlScript splits on it, and never in a batch).
+ */
+const CQL_STMT = set(`SELECT INSERT UPDATE DELETE BEGIN APPLY CREATE ALTER DROP TRUNCATE USE GRANT REVOKE DESCRIBE`);
+
 /** CockroachDB (Phase D6): PostgreSQL's statement words plus UPSERT, which starts a statement as INSERT does. */
 const CRDB_STMT = new Set([...PG_STMT, "UPSERT"]);
 const STMT: Record<Dialect, Set<string>> = {
   tsql: TSQL_STMT, pg: PG_STMT, sqlite: SQLITE_STMT, mySql: MYSQL_STMT, duckDb: DUCKDB_STMT, oracle: ORACLE_STMT, clickHouse: CLICKHOUSE_STMT,
-  cockroachDb: CRDB_STMT,
+  cockroachDb: CRDB_STMT, cql: CQL_STMT,
 };
 
 export function statementKeywords(dialect: Dialect): Set<string> {
@@ -201,7 +217,7 @@ export const ROUTINE_PREV = set(`CALL EXEC EXECUTE PERFORM`);
  */
 const FUNCTION_VERBS: Record<Dialect, Set<string>> = pgFamily({
   tsql: new Set(), pg: new Set(), duckDb: new Set(), oracle: new Set(),
-  sqlite: set(`REPLACE`), mySql: set(`IF REPLACE INSERT REPEAT TRUNCATE`), clickHouse: set(`EXISTS`),
+  sqlite: set(`REPLACE`), mySql: set(`IF REPLACE INSERT REPEAT TRUNCATE`), clickHouse: set(`EXISTS`), cql: new Set(),
 });
 
 export function functionVerbs(dialect: Dialect): Set<string> {
@@ -302,8 +318,18 @@ const CLICKHOUSE_TYPES: DataType[] = [
   { name: "IPv4" }, { name: "IPv6" },
 ];
 
+/** CQL's native types and the ones that hold others. `vector` is from 5.0: the sidecar offers it where the server has it. */
+const CQL_TYPES: DataType[] = [
+  { name: "text" }, { name: "int" }, { name: "bigint" }, { name: "uuid" }, { name: "timeuuid" }, { name: "timestamp" }, { name: "date" },
+  { name: "time" }, { name: "boolean" }, { name: "decimal" }, { name: "double" }, { name: "float" }, { name: "smallint" }, { name: "tinyint" },
+  { name: "varint" }, { name: "counter" }, { name: "blob" }, { name: "inet" }, { name: "duration" }, { name: "ascii" }, { name: "varchar" },
+  { name: "list", snippet: "list<${1:text}>" }, { name: "set", snippet: "set<${1:text}>" }, { name: "map", snippet: "map<${1:text}, ${2:text}>" },
+  { name: "tuple", snippet: "tuple<${1:text}, ${2:int}>" }, { name: "frozen", snippet: "frozen<${1:list<text>}>" },
+];
+
 const TYPES: Record<Dialect, DataType[]> = pgFamily({
   tsql: TSQL_TYPES, pg: PG_TYPES, sqlite: SQLITE_TYPES, mySql: MYSQL_TYPES, duckDb: DUCKDB_TYPES, oracle: ORACLE_TYPES, clickHouse: CLICKHOUSE_TYPES,
+  cql: CQL_TYPES,
 });
 
 export function dataTypes(dialect: Dialect): DataType[] {
@@ -356,9 +382,14 @@ concat splitByChar arrayJoin arrayMap arrayFilter has hasAny indexOf arrayElemen
 JSONExtractString JSONExtractInt round abs floor ceil sqrt rand cityHash64 sipHash64 generateUUIDv4 row_number rank dense_rank
 lagInFrame leadInFrame numbers greatest least empty notEmpty first_value last_value`;
 
+/** The names 4.0 to 5.0 all have; the sidecar adds the ones only the connected version has (`to_date`, `current_date`). */
+const CQL_FUNCS = `count min max sum avg token ttl writetime uuid now todate totimestamp tounixtimestamp mintimeuuid maxtimeuuid
+currentdate currenttime currenttimestamp currenttimeuuid cast tojson fromjson`;
+
 const FUNCS: Record<Dialect, string[]> = pgFamily({
   tsql: TSQL_FUNCS.split(/\s+/), pg: PG_FUNCS.split(/\s+/), sqlite: SQLITE_FUNCS.split(/\s+/), mySql: MYSQL_FUNCS.split(/\s+/),
   duckDb: DUCKDB_FUNCS.split(/\s+/), oracle: ORACLE_FUNCS.split(/\s+/), clickHouse: CLICKHOUSE_FUNCS.split(/\s+/),
+  cql: CQL_FUNCS.split(/\s+/),
 });
 export function builtinFunctions(dialect: Dialect, engine?: Engine): string[] {
   return plus(FUNCS[dialect], "func", dialect, engine, ENGINE_FUNCS);
@@ -372,7 +403,7 @@ const NILADIC: Record<Dialect, Set<string>> = pgFamily({
   tsql: new Set(), sqlite: new Set(), mySql: new Set(),
   pg: set(`current_date current_timestamp`), duckDb: set(`current_date current_timestamp`),
   oracle: set(`SYSDATE SYSTIMESTAMP CURRENT_DATE CURRENT_TIMESTAMP USER`),
-  clickHouse: new Set(),
+  clickHouse: new Set(), cql: new Set(),
 });
 /**
  * The other values written as one bare word, in the case their engine's functions have here. Apart from the functions, so that
@@ -383,7 +414,7 @@ const VALUES: Record<Dialect, string[]> = pgFamily({
   tsql: `CURRENT_TIMESTAMP CURRENT_USER SESSION_USER SYSTEM_USER USER`.split(" "), pg: PG_VALUES, duckDb: [...PG_VALUES, "rowid"],
   mySql: `CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP CURRENT_USER UTC_DATE UTC_TIME UTC_TIMESTAMP`.split(" "),
   oracle: `LOCALTIMESTAMP ROWNUM ROWID LEVEL UID DBTIMEZONE SESSIONTIMEZONE`.split(" "),
-  sqlite: `CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP rowid`.split(" "), clickHouse: `current_timestamp current_date`.split(" "),
+  sqlite: `CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP rowid`.split(" "), clickHouse: `current_timestamp current_date`.split(" "), cql: [],
 });
 export const bareValues = (dialect: Dialect): string[] => VALUES[dialect];
 /** Engines without a boolean literal in SQL: SQL Server, Oracle before 23. */
@@ -392,7 +423,8 @@ export function niladicFunctions(dialect: Dialect): Set<string> {
   return NILADIC[dialect];
 }
 
-const kw = (s: string): string[] => s.trim().split(/\s*\|\s*/);
+/** `A | B C` as a list; none of an empty text (CQL has no words for some slots), never one empty keyword. */
+const kw = (s: string): string[] => (s.trim() ? s.trim().split(/\s*\|\s*/) : []);
 
 /** Statement-start keywords (clause 'unknown'). */
 const STMT_KW_T = kw(`SELECT | INSERT INTO | UPDATE | DELETE FROM | MERGE | WITH | DECLARE | SET | EXEC | IF | ELSE | WHILE |
@@ -431,6 +463,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     duckDb: kw(`FROM | AS | DISTINCT | DISTINCT ON | EXCLUDE | REPLACE | OVER | PARTITION BY | WHERE | GROUP BY | GROUP BY ALL | ORDER BY | QUALIFY | UNION | UNION ALL | UNION BY NAME | LIMIT`),
     oracle: kw(`FROM | AS | DISTINCT | INTO | BULK COLLECT INTO | OVER | PARTITION BY | WHERE | GROUP BY | ORDER BY | UNION | UNION ALL | MINUS | FETCH FIRST`),
     clickHouse: kw(`FROM | AS | DISTINCT | DISTINCT ON | EXCEPT | REPLACE | OVER | PARTITION BY | PREWHERE | WHERE | GROUP BY | ORDER BY | UNION ALL | LIMIT | SETTINGS`),
+    cql: kw(`FROM | AS | DISTINCT | JSON`),
   }),
   where: pgFamily({
     tsql: kw(`GROUP BY | ORDER BY | HAVING | UNION | UNION ALL | EXCEPT | INTERSECT | OPTION`),
@@ -440,6 +473,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     duckDb: kw(`GROUP BY | GROUP BY ALL | ORDER BY | HAVING | QUALIFY | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | OFFSET | RETURNING | ILIKE | GLOB`),
     oracle: kw(`GROUP BY | ORDER BY | HAVING | CONNECT BY | START WITH | UNION | UNION ALL | MINUS | INTERSECT | FETCH FIRST | FOR UPDATE | RETURNING`),
     clickHouse: kw(`GROUP BY | ORDER BY | HAVING | QUALIFY | UNION ALL | EXCEPT | INTERSECT | LIMIT | LIMIT BY | SETTINGS | ILIKE`),
+    cql: kw(`GROUP BY | ORDER BY | PER PARTITION LIMIT | LIMIT | ALLOW FILTERING | IF`),
   }),
   on: pgFamily({
     tsql: kw(`WHERE | INNER JOIN | LEFT JOIN | RIGHT JOIN | FULL JOIN | CROSS JOIN | JOIN | CROSS APPLY | OUTER APPLY | GROUP BY | ORDER BY`),
@@ -449,6 +483,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     duckDb: kw(`WHERE | INNER JOIN | LEFT JOIN | RIGHT JOIN | FULL JOIN | CROSS JOIN | ASOF JOIN | POSITIONAL JOIN | JOIN | GROUP BY | ORDER BY | LIMIT`),
     oracle: kw(`WHERE | INNER JOIN | LEFT JOIN | RIGHT JOIN | FULL JOIN | CROSS JOIN | JOIN | CROSS APPLY | OUTER APPLY | GROUP BY | ORDER BY`),
     clickHouse: kw(`WHERE | INNER JOIN | LEFT JOIN | RIGHT JOIN | FULL JOIN | CROSS JOIN | ANY JOIN | ASOF JOIN | ARRAY JOIN | GLOBAL JOIN | JOIN | GROUP BY | ORDER BY | LIMIT`),
+    cql: [],
   }),
   groupBy: pgFamily({
     tsql: kw(`HAVING | ORDER BY | ROLLUP | CUBE | GROUPING SETS`), pg: kw(`HAVING | ORDER BY | ROLLUP | CUBE | GROUPING SETS | LIMIT`),
@@ -456,9 +491,10 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     duckDb: kw(`HAVING | QUALIFY | ORDER BY | ROLLUP | CUBE | GROUPING SETS | LIMIT`),
     oracle: kw(`HAVING | ORDER BY | ROLLUP | CUBE | GROUPING SETS`),
     clickHouse: kw(`HAVING | ORDER BY | WITH ROLLUP | WITH CUBE | WITH TOTALS | GROUPING SETS | LIMIT`),
+    cql: kw(`ORDER BY | PER PARTITION LIMIT | LIMIT | ALLOW FILTERING`),
   }),
   having: pgFamily({ tsql: kw(`ORDER BY | UNION`), pg: kw(`ORDER BY | UNION | LIMIT`), sqlite: kw(`ORDER BY | UNION | LIMIT`), mySql: kw(`ORDER BY | UNION | LIMIT`),
-    duckDb: kw(`QUALIFY | ORDER BY | UNION | LIMIT`), oracle: kw(`GROUP BY | ORDER BY | UNION | MINUS`), clickHouse: kw(`QUALIFY | ORDER BY | UNION ALL | LIMIT`) }),
+    duckDb: kw(`QUALIFY | ORDER BY | UNION | LIMIT`), oracle: kw(`GROUP BY | ORDER BY | UNION | MINUS`), clickHouse: kw(`QUALIFY | ORDER BY | UNION ALL | LIMIT`), cql: [] }),
   orderBy: pgFamily({
     tsql: kw(`ASC | DESC | OFFSET | FETCH NEXT | ROWS | ONLY | OPTION`),
     pg: kw(`ASC | DESC | NULLS FIRST | NULLS LAST | LIMIT | OFFSET | FETCH FIRST`),
@@ -467,6 +503,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     duckDb: kw(`ASC | DESC | NULLS FIRST | NULLS LAST | LIMIT | OFFSET`),
     oracle: kw(`ASC | DESC | NULLS FIRST | NULLS LAST | OFFSET | FETCH FIRST | FOR UPDATE`),
     clickHouse: kw(`ASC | DESC | NULLS FIRST | NULLS LAST | WITH FILL | COLLATE | LIMIT | LIMIT BY | OFFSET | SETTINGS`),
+    cql: kw(`ASC | DESC | PER PARTITION LIMIT | LIMIT | ALLOW FILTERING`),
   }),
   set: pgFamily({
     tsql: kw(`WHERE | FROM | OUTPUT | DEFAULT`), pg: kw(`WHERE | FROM | RETURNING | DEFAULT`),
@@ -474,6 +511,7 @@ const CLAUSE_KW: Record<string, Record<Dialect, string[]>> = {
     duckDb: kw(`WHERE | FROM | RETURNING | DEFAULT`),
     oracle: kw(`WHERE | RETURNING | DEFAULT`),
     clickHouse: kw(`WHERE`),
+    cql: kw(`WHERE`),
   }),
 };
 
@@ -497,22 +535,24 @@ INTERSECT | FETCH FIRST | FOR UPDATE | PIVOT | UNPIVOT | SAMPLE | AS OF`);
 const AFTER_REF_C = kw(`WHERE | PREWHERE | AS | FINAL | SAMPLE | INNER JOIN | LEFT JOIN | RIGHT JOIN | FULL JOIN | CROSS JOIN | ANY LEFT JOIN |
 ASOF JOIN | SEMI JOIN | ANTI JOIN | ARRAY JOIN | LEFT ARRAY JOIN | GLOBAL JOIN | JOIN | ON | USING | GROUP BY | ORDER BY | HAVING |
 UNION ALL | EXCEPT | INTERSECT | LIMIT | SETTINGS`);
+const AFTER_REF_CQL = kw(`WHERE | GROUP BY | ORDER BY | PER PARTITION LIMIT | LIMIT | ALLOW FILTERING`);
 const AFTER_REF: Record<Dialect, string[]> = pgFamily({
   tsql: AFTER_REF_T, pg: AFTER_REF_P, sqlite: AFTER_REF_S, mySql: AFTER_REF_M, duckDb: AFTER_REF_D, oracle: AFTER_REF_O, clickHouse: AFTER_REF_C,
+  cql: AFTER_REF_CQL,
 });
 const AFTER_UPDATE: Record<Dialect, string[]> = pgFamily({
   tsql: kw(`SET | AS | WITH (ROWLOCK)`), pg: kw(`SET | AS`), sqlite: kw(`SET | AS`), mySql: kw(`SET | AS`), duckDb: kw(`SET | AS`), oracle: kw(`SET`),
-  clickHouse: kw(`SET`),
+  clickHouse: kw(`SET`), cql: kw(`SET | USING TTL | USING TIMESTAMP`),
 });
 const AFTER_DELETE: Record<Dialect, string[]> = pgFamily({
   tsql: kw(`FROM | WHERE | OUTPUT | AS`), pg: kw(`WHERE | USING | RETURNING | AS`), sqlite: kw(`WHERE | RETURNING | AS`),
   mySql: kw(`WHERE | ORDER BY | LIMIT | AS`), duckDb: kw(`WHERE | USING | RETURNING | AS`), oracle: kw(`WHERE | RETURNING`),
-  clickHouse: kw(`WHERE | ON CLUSTER`),
+  clickHouse: kw(`WHERE | ON CLUSTER`), cql: kw(`WHERE | USING TIMESTAMP`),
 });
 const AFTER_INSERT_INTO: Record<Dialect, string> = pgFamily({
   tsql: `VALUES | SELECT | DEFAULT VALUES | EXEC | OUTPUT`, pg: `VALUES | SELECT | DEFAULT VALUES`, sqlite: `VALUES | SELECT | DEFAULT VALUES`,
   mySql: `VALUES | SELECT | SET`, duckDb: `VALUES | SELECT | DEFAULT VALUES | BY NAME`, oracle: `VALUES | SELECT`,
-  clickHouse: `VALUES | SELECT | SETTINGS | FORMAT`,
+  clickHouse: `VALUES | SELECT | SETTINGS | FORMAT`, cql: `VALUES | JSON`,
 });
 const STMT_KW_O = kw(`SELECT | INSERT INTO | INSERT ALL | UPDATE | DELETE FROM | MERGE INTO | WITH | CREATE TABLE | CREATE OR REPLACE VIEW |
 CREATE INDEX | CREATE SEQUENCE | CREATE OR REPLACE PROCEDURE | CREATE OR REPLACE FUNCTION | CREATE OR REPLACE PACKAGE |
@@ -522,8 +562,13 @@ const STMT_KW_C = kw(`SELECT | INSERT INTO | DELETE FROM | ALTER TABLE | WITH | 
 CREATE OR REPLACE VIEW | CREATE MATERIALIZED VIEW | CREATE DATABASE | CREATE DICTIONARY | DROP TABLE | DROP VIEW | TRUNCATE TABLE |
 RENAME TABLE | EXCHANGE TABLES | OPTIMIZE TABLE | SHOW TABLES | SHOW DATABASES | SHOW CREATE TABLE | DESCRIBE TABLE | EXPLAIN |
 EXPLAIN PIPELINE | EXPLAIN ESTIMATE | EXISTS TABLE | KILL QUERY WHERE | SYSTEM`);
+const STMT_KW_CQL = kw(`SELECT | INSERT INTO | UPDATE | DELETE FROM | BEGIN BATCH | BEGIN UNLOGGED BATCH | APPLY BATCH | USE | DESCRIBE |
+CREATE TABLE | CREATE TABLE IF NOT EXISTS | CREATE KEYSPACE | CREATE INDEX | CREATE TYPE | CREATE MATERIALIZED VIEW | CREATE FUNCTION |
+CREATE AGGREGATE | CREATE ROLE | ALTER TABLE | ALTER KEYSPACE | ALTER TYPE | DROP TABLE | DROP KEYSPACE | DROP INDEX | DROP TYPE |
+TRUNCATE | GRANT | REVOKE | LIST ROLES`);
 const STMT_KW: Record<Dialect, string[]> = pgFamily({
   tsql: STMT_KW_T, pg: STMT_KW_P, sqlite: STMT_KW_S, mySql: STMT_KW_M, duckDb: STMT_KW_D, oracle: STMT_KW_O, clickHouse: STMT_KW_C,
+  cql: STMT_KW_CQL,
 });
 
 /**
@@ -566,6 +611,7 @@ const TAIL: Record<Dialect, string[]> = pgFamily({
   sqlite: kw(`HAVING | WINDOW | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | OFFSET`), mySql: kw(`HAVING | WINDOW | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | FOR UPDATE`),
   duckDb: kw(`HAVING | WINDOW | QUALIFY | UNION | UNION ALL | EXCEPT | INTERSECT | LIMIT | OFFSET`), oracle: kw(`HAVING | UNION | UNION ALL | MINUS | INTERSECT | FETCH FIRST | FOR UPDATE`),
   clickHouse: kw(`HAVING | WINDOW | QUALIFY | UNION ALL | EXCEPT | INTERSECT | LIMIT | SETTINGS | FORMAT`),
+  cql: kw(`PER PARTITION LIMIT | LIMIT | ALLOW FILTERING`),
 });
 /** What may come late in a query, after any clause before it (follow.ts says where). */
 export function queryTailKeywords(dialect: Dialect): string[] {
@@ -574,7 +620,7 @@ export function queryTailKeywords(dialect: Dialect): string[] {
 
 const AFTER_CALL: Record<Dialect, string[]> = pgFamily({
   tsql: kw(`OVER | WITHIN GROUP`), pg: kw(`OVER | FILTER | WITHIN GROUP`), sqlite: kw(`OVER | FILTER`), mySql: kw(`OVER`), duckDb: kw(`OVER | FILTER | WITHIN GROUP`),
-  oracle: kw(`OVER | WITHIN GROUP`), clickHouse: kw(`OVER`),
+  oracle: kw(`OVER | WITHIN GROUP`), clickHouse: kw(`OVER`), cql: [],
 });
 /** What an aggregate's call can go on with. */
 export function afterCallKeywords(dialect: Dialect): string[] {
@@ -592,6 +638,7 @@ const TABLE_CONTEXT: Record<Dialect, string> = pgFamily({
   tsql: `OPENJSON | OPENROWSET | OPENQUERY | STRING_SPLIT | SELECT`, pg: `LATERAL | ONLY | SELECT`, sqlite: `json_each | json_tree | SELECT`,
   mySql: `LATERAL | JSON_TABLE | SELECT`, duckDb: `LATERAL | range | generate_series | unnest | SELECT`, oracle: `LATERAL | TABLE | JSON_TABLE | XMLTABLE | SELECT`,
   clickHouse: `numbers | system.numbers | remote | url | file | s3 | SELECT`,
+  cql: "", // no table functions and no subqueries
 });
 export function tableContextKeywords(dialect: Dialect): string[] {
   return kw(TABLE_CONTEXT[dialect]);
@@ -600,7 +647,7 @@ export function tableContextKeywords(dialect: Dialect): string[] {
 const VALUES_KW: Record<Dialect, string> = pgFamily({
   tsql: `VALUES | SELECT | DEFAULT VALUES | EXEC | OUTPUT`, pg: `VALUES | SELECT | DEFAULT VALUES | RETURNING`,
   sqlite: `VALUES | SELECT | DEFAULT VALUES | RETURNING`, mySql: `VALUES | SELECT | SET`, duckDb: `VALUES | SELECT | DEFAULT VALUES | RETURNING`, oracle: `VALUES | SELECT`,
-  clickHouse: `VALUES | SELECT | SETTINGS`,
+  clickHouse: `VALUES | SELECT | SETTINGS`, cql: `VALUES | JSON`,
 });
 export function valuesKeywords(dialect: Dialect): string[] {
   return kw(VALUES_KW[dialect]);
@@ -608,6 +655,7 @@ export function valuesKeywords(dialect: Dialect): string[] {
 
 const EXEC_ARG_VALUE: Record<Dialect, string> = pgFamily({
   tsql: `NULL | DEFAULT | OUTPUT`, pg: `NULL | DEFAULT`, sqlite: `NULL`, mySql: `NULL`, duckDb: `NULL`, oracle: `NULL | DEFAULT`, clickHouse: `NULL`,
+  cql: `NULL`,
 });
 export function argValueKeywords(clause: string, dialect: Dialect): string[] {
   if (clause === "execArgs") return kw(EXEC_ARG_VALUE[dialect]);
@@ -615,7 +663,7 @@ export function argValueKeywords(clause: string, dialect: Dialect): string[] {
 }
 
 const EXEC_ARGS: Record<Dialect, string | null> = pgFamily({
-  tsql: `OUTPUT | DEFAULT | NULL | WITH RECOMPILE`, pg: null, sqlite: null, mySql: null, duckDb: null, oracle: null, clickHouse: null,
+  tsql: `OUTPUT | DEFAULT | NULL | WITH RECOMPILE`, pg: null, sqlite: null, mySql: null, duckDb: null, oracle: null, clickHouse: null, cql: null,
 });
 export function execArgsKeywords(dialect: Dialect): string[] {
   const k = EXEC_ARGS[dialect];
@@ -624,7 +672,7 @@ export function execArgsKeywords(dialect: Dialect): string[] {
 
 const DECLARE_KW: Record<Dialect, string> = pgFamily({
   tsql: `TABLE | CURSOR FOR | AS`, pg: `CONSTANT | NOT NULL | DEFAULT`, sqlite: `DEFAULT`, mySql: `DEFAULT | CURSOR FOR | CONDITION FOR | HANDLER FOR`,
-  duckDb: `DEFAULT`, oracle: `CONSTANT | NOT NULL | DEFAULT | CURSOR IS | EXCEPTION`, clickHouse: `DEFAULT`,
+  duckDb: `DEFAULT`, oracle: `CONSTANT | NOT NULL | DEFAULT | CURSOR IS | EXCEPTION`, clickHouse: `DEFAULT`, cql: "",
 });
 export function declareKeywords(dialect: Dialect): string[] {
   return kw(DECLARE_KW[dialect]);

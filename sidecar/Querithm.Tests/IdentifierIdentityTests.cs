@@ -72,7 +72,8 @@ public class IdentifierIdentityTests
     {
         Assert.True(new SqlServerProvider().Traits.NameMatch.Equals("Orders", "ORDERS"));
         Assert.False(new PostgresProvider().Traits.NameMatch.Equals("Orders", "orders"));
-        foreach (IDbProvider p in new IDbProvider[] { new SqlServerProvider(), new PostgresProvider() })
+        Assert.False(new Querithm.Providers.Cassandra.CassandraProvider().Traits.NameMatch.Equals("Orders", "orders")); // two tables
+        foreach (IDbProvider p in new IDbProvider[] { new SqlServerProvider(), new PostgresProvider(), new Querithm.Providers.Cassandra.CassandraProvider() })
         {
             Assert.Contains(p.Traits.DefaultAuth, p.Traits.AuthKinds);
             Assert.NotEmpty(p.Traits.Locations);
@@ -87,6 +88,7 @@ public class IdentifierIdentityTests
     {
         var unknown = (Engine)99;
         Assert.Equal("unsupported", Assert.Throws<QuerithmException>(() => MonitorRules.For(unknown)).Code);
+        Assert.Equal("unsupported", Assert.Throws<QuerithmException>(() => MonitorRules.For(Engine.Cassandra)).Code); // D8: no monitor
         Assert.NotNull(MonitorRules.For(Engine.Mssql));
         Assert.NotNull(MonitorRules.For(Engine.Pg));
         Assert.True(MonitorRules.For(Engine.Oracle).CancelNeedsStatementStart); // D4 S12: CANCEL SQL names the execution

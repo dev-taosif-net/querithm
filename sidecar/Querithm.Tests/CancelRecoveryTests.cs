@@ -463,6 +463,36 @@ public class CancelRecoveryTests
         Assert.Equal(ExecState.Done, next.Done.State);
     }
 
+    /// <summary>
+    /// Phase D8: Cassandra has no cancel message. A read whose first page came and whose next one never does ends on Cancel at
+    /// once, because the client closes its own socket; Core's escalation is not needed, and the tab runs the next query.
+    /// </summary>
+    [Fact]
+    public async Task A_cassandra_read_that_stops_between_its_pages_ends_on_cancel_and_the_tab_runs_on()
+    {
+        var stalled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new FakeCassandraServer
+        {
+            Respond = async (q, peer) =>
+            {
+                if (!q.Text.StartsWith("SELECT n", StringComparison.Ordinal)) return false;
+                if (q.PagingState == null) await peer.RowsAsync([("n", "0009")], [[FakeCassandraServer.I32(7)]], next: [1]);
+                else { stalled.TrySetResult(); await peer.StallAsync(); }
+                return true;
+            },
+        };
+        await using var h = new Integration.TestCassandra.Host();
+        h.Services.Executions.CancelGrace = TimeSpan.FromMinutes(5); // the escalation would hide a client that does not stop by itself
+        var sid = await h.OpenAsync(Integration.TestCassandra.Fake(server, "ks"), "right");
+        var id = await h.StartAsync(sid, "SELECT n FROM t");
+        await stalled.Task.WaitAsync(Wait);
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });
+        var done = await h.Notifier.WaitDone(id, (int)Wait.TotalMilliseconds);
+        Assert.Equal(ExecState.Cancelled, done.State);
+        await h.OkAsync(sid, "SELECT release_version FROM system.local");
+        Assert.Equal(2, server.Connections);
+    }
+
     [Fact]
     public async Task A_server_that_ignores_cancel_gets_its_connection_closed_and_the_tab_is_free_again()
     {

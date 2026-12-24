@@ -27,6 +27,10 @@ const TYPES: Record<Dialect, Partial<Record<Family | "none", string[]>>> = {
     bool: ["Bool"], uuid: ["UUID"], none: ["Array(String)", "Map(String, UInt8)", "Tuple(a String)", "IPv4"],
   },
   cockroachDb: { number: ["INT8", "DECIMAL(14,2)", "FLOAT8"], text: ["STRING", "VARCHAR(20)"], date: ["TIMESTAMPTZ", "DATE"], bool: ["BOOL"], uuid: ["UUID"], json: ["JSONB"], binary: ["BYTES"], none: ["STRING[]", "INTERVAL"] },
+  cql: {
+    number: ["int", "bigint", "smallint", "tinyint", "decimal", "double", "float", "varint", "counter"], text: ["text", "varchar", "ascii"], date: ["timestamp", "date", "time"],
+    bool: ["boolean"], uuid: ["uuid", "timeuuid"], binary: ["blob"], none: ["list<text>", "map<text, int>", "frozen<address>", "tuple<int, text>", "vector<float, 3>", "duration", "inet", "address"],
+  },
 };
 
 describe("type families", () => {

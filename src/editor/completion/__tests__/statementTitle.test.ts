@@ -65,3 +65,13 @@ describe("statementTitle on SQLite and MySQL", () => {
     expect(statementTitle("# note\nSELECT * FROM `t`", "mySql")).toBe("SELECT t");
   });
 });
+
+describe("statementTitle on Cassandra", () => {
+  it("names the table of a DELETE of some cells, and a batch after its first write", () => {
+    expect(statementTitle("DELETE a, m['k'] FROM shop.t WHERE k = 1", "cql")).toBe("DELETE shop.t");
+    expect(statementTitle("DELETE FROM shop.t WHERE k = 1", "cql")).toBe("DELETE shop.t");
+    expect(statementTitle("BEGIN UNLOGGED BATCH USING TIMESTAMP 5 INSERT INTO shop.orders (id) VALUES (1); UPDATE shop.items SET n = 1 WHERE id = 1; APPLY BATCH", "cql")).toBe("INSERT shop.orders");
+    expect(statementTitle("USE shop; SELECT * FROM t", "cql")).toBe("SELECT t");
+    expect(statementTitle("BEGIN BATCH APPLY BATCH; SELECT * FROM t", "cql")).toBe("SELECT t");
+  });
+});

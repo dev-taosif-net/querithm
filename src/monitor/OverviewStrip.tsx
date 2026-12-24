@@ -29,6 +29,7 @@ const ORDER: Record<Engine, string[]> = {
   clickHouse: ["queries", "failedQueries", "activeConnections", "userConnections", "memory", "merges", "selectedRows", "selectedBytes", "insertedRows"],
   // Phase D6: CockroachDB's node metrics are closed to SQL sessions, so the metrics pane is degraded (the sidecar says why).
   cockroachDb: [],
+  cassandra: [],
 };
 
 export function formatMetric(v: MetricValue | undefined): string {

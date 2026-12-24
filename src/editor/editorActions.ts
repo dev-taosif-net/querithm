@@ -32,6 +32,8 @@ const PRINT_VARIABLE: Record<Dialect, ((name: string) => string) | null> = pgFam
   oracle: null,
   // ClickHouse has no variables to print (and no session to hold one).
   clickHouse: null,
+  // CQL has no variables.
+  cql: null,
 });
 
 export async function goToDefinition(tabId: string) {

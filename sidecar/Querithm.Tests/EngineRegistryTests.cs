@@ -42,8 +42,8 @@ public class EngineRegistryTests
     public void The_shipped_build_exposes_every_engine_and_the_flag_still_hides_one_named_behind_it()
     {
         // Oracle left the flag on 2026-11-15 (D4 S13-a); TiDB (Phase D7), ClickHouse (Phase D5) and CockroachDB (Phase D6) on
-        // 2026-12-14 (owner decision, after their release gates and CI release-smoke on every RID).
-        Assert.Empty(EngineSetup.BehindFlag);
+        // 2026-12-14 (owner decision, after their release gates and CI release-smoke on every RID). Cassandra (Phase D8) is behind it.
+        Assert.Equal([Engine.Cassandra], EngineSetup.BehindFlag);
         var dir = Directory.CreateTempSubdirectory("qreg-").FullName;
         try
         {
@@ -51,8 +51,14 @@ public class EngineRegistryTests
             // One provider per engine, and every engine of the contract has one.
             Assert.Equal(Enum.GetValues<Engine>().Order(), shipped.Select(p => p.Engine).Order());
             var registry = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, null));
-            Assert.Empty(registry.Hidden);
-            Assert.Equal(Enum.GetValues<Engine>().Length, registry.All.Count());
+            Assert.Equal(Engine.Cassandra, Assert.Single(registry.Hidden).Engine);
+            Assert.Equal(Enum.GetValues<Engine>().Length - 1, registry.All.Count());
+            Assert.Null(registry.TryGet(Engine.Cassandra));
+            Assert.Null(registry.ForDialect(Dialect.Cql));
+            var dev = new ProviderRegistry(shipped, ProviderRegistry.HiddenEngines(EngineSetup.BehindFlag, "cassandra"));
+            Assert.IsType<Querithm.Providers.Cassandra.CassandraProvider>(dev.TryGet(Engine.Cassandra));
+            Assert.Equal(Engine.Cassandra, dev.ForDialect(Dialect.Cql)!.Engine);
+            Assert.Empty(dev.Hidden);
             Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(registry.TryGet(Engine.TiDb));
             Assert.IsType<Querithm.Providers.ClickHouse.ClickHouseProvider>(registry.TryGet(Engine.ClickHouse));
             Assert.Equal(Engine.ClickHouse, registry.ForDialect(Dialect.ClickHouse)!.Engine);
@@ -96,8 +102,8 @@ public class EngineRegistryTests
         {
             var rpc = new RpcServer(services, () => { });
             var engines = await rpc.Engines();
-            // Every engine (TiDB, ClickHouse and CockroachDB left the dev setting on 2026-12-14).
-            Assert.All(engines, e => Assert.True(e.Exposed, $"{e.Engine} exposed: {e.Exposed}"));
+            // Every engine (TiDB, ClickHouse and CockroachDB left the dev setting on 2026-12-14) but Cassandra, still behind it.
+            Assert.All(engines, e => Assert.True(e.Exposed == (e.Engine != Engine.Cassandra), $"{e.Engine} exposed: {e.Exposed}"));
             var oracle = engines.Single(e => e.Engine == Engine.Oracle);
             Assert.Equal((Dialect.Oracle, 2484), (oracle.Dialect, oracle.DefaultPort));
             var profile = new Profile

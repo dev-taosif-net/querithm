@@ -113,6 +113,21 @@ describe.each<[Engine, SnapObject["kind"], string | undefined]>([
   });
 });
 
+describe("object menus (Cassandra)", () => {
+  beforeEach(() => useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "cassandra", environment: "dev" } as never] }));
+
+  it("Count rows is off: it would read every partition of the cluster", () => {
+    expect(find(objectMenu(objRow(obj("table"))), "Count rows").unavailable).toBe("Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.");
+  });
+});
+
+// The menu names the number of rows the sidecar's script really asks for (the provider's SelectTopScript).
+it.each<[Engine, number]>([["mssql", 1000], ["pg", 1000], ["oracle", 1000], ["cockroachDb", 1000], ["sqlite", 100], ["duckDb", 100], ["mySql", 100], ["tiDb", 100], ["clickHouse", 100], ["cassandra", 100]])(
+  "%s: the first action is Select top %i, as its script reads", (engine, rows) => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    expect(items(objectMenu(objRow(obj("table"))))[0].label).toBe(`Select top ${rows}`);
+  });
+
 describe.each<Engine>(["mssql", "pg"])("object menus (%s)", (engine) => {
   beforeEach(() => useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "prod" } as never] }));
 
@@ -506,6 +521,15 @@ describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the 
     expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(reason(caps.monitor));
   });
 
+  it("Find usages and Rename, on a table and on its columns", () => {
+    expect(caps.references.available).toBe(engine !== "cassandra");
+    const leaf = leafMenu({ ...base, t: "leaf", key: "k", text: "id", icon: "column", tone: "muted", obj: obj("table"), profileId: "p", db: "AppDb", column: "id" } as never);
+    for (const menu of [objectMenu(objRow(obj("table"))), leaf]) {
+      expect(find(menu, "Rename…").unavailable).toBe(reason(caps.references));
+      expect(find(menu, "Find usages").unavailable).toBe(reason(caps.references));
+    }
+  });
+
   it("before the server reports its capabilities the monitor follows the engine's traits; the others open", () => {
     useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [] } } } as never);
     const traits = ENGINES[engine];
@@ -516,7 +540,7 @@ describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the 
 });
 
 // Cancel for metadata calls (ARCHITECTURE §16): Count rows on a server that never answers.
-describe.each(ENGINE_LIST)("Count rows on %s", (engine) => {
+describe.each(ENGINE_LIST.filter((e) => ENGINES[e].countRowsRefusal === null))("Count rows on %s", (engine) => {
   beforeEach(() => {
     resetBusy();
     useUi.setState({ toasts: [] } as never);

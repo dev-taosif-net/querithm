@@ -6,11 +6,15 @@ import {
 import { LANGUAGES } from "../languages";
 import { DIALECT_LIST } from "../../engines";
 
-/** Words an alias must never be: every keyword, type and built-in function either dialect knows (uppercase). */
+/**
+ * Words an alias must never be: every keyword, type and built-in function any dialect with aliases knows (uppercase). CQL
+ * gives a table no other name, and its words (PER, TOKEN, BATCH) are plain names elsewhere.
+ */
 const NOT_AN_ALIAS: Set<string> = (() => {
   const s = new Set<string>();
   const add = (words: Iterable<string>) => { for (const w of words) for (const p of w.split(/[\s(]+/)) if (p) s.add(p.toUpperCase()); };
   for (const d of DIALECT_LIST) {
+    if (d === "cql") continue;
     add(reservedWords(d));
     add(statementKeywords(d));
     add(builtinFunctions(d));

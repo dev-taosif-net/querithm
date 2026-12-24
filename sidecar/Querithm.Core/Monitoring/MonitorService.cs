@@ -79,8 +79,8 @@ public sealed class MonitorService : IAsyncDisposable
         if (p.DatabaseFilter is { Length: > 128 }) throw QuerithmException.Invalid("The database filter is too long.");
         var profile = _sessions.GetProfile(p.ProfileId);
         var provider = _sessions.Providers.Get(profile.Engine);
+        FeatureGuard.Require(provider, Feature.Monitor); // first: the provider's own reason, the one the capabilities show
         if (provider.Activity == null) throw new QuerithmException("unsupported", $"The activity monitor is not available for {profile.Engine}.");
-        FeatureGuard.Require(provider, Feature.Monitor);
         if (!_sessions.CanOpen(profile)) throw new QuerithmException("needsSecret", "Connect to the server first; the monitor uses the connection's credentials.");
         var alerts = AlertsOf(profile);
         alerts.Reload();

@@ -47,6 +47,10 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <summary>What answered, and its version; read at open.</summary>
     public CassandraProduct Product { get; private set; } = new(CassandraProduct.Cassandra, "");
 
+    int _noticeTaken;
+    /// <summary><see cref="CassandraProduct.Notice"/>, once for this connection: null for Apache Cassandra and after the first call.</summary>
+    public string? TakeNotice() => Product.Notice is { } notice && Interlocked.Exchange(ref _noticeTaken, 1) == 0 ? notice : null;
+
     /// <summary>The text columns of <c>system.local</c> at open: data_center, cluster_name, release_version, ….</summary>
     public IReadOnlyDictionary<string, string?> Local { get; private set; } = FrozenDictionary<string, string?>.Empty;
 
@@ -123,8 +127,12 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         }
     }
 
+    /// <summary>For the self-test: talks over this stream and dials nothing.</summary>
+    internal Stream? Transport { get; set; }
+
     async Task ConnectAsync(CancellationToken ct)
     {
+        if (Transport != null) { _stream = Transport; return; }
         var (host, port) = settings.Endpoint.Dial ?? (settings.Endpoint.Host, settings.Endpoint.Port);
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         lock (_gate)
@@ -317,7 +325,12 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             {
                 var reply = await CqlFrameIO.ReadAsync(stream, _header, token).ConfigureAwait(false);
                 // An error may come on stream 0 instead of the request's, when the server could not read the request.
-                if (reply.Opcode == CqlOpcode.Error) using (reply) throw ErrorOf(reply);
+                if (reply.Opcode == CqlOpcode.Error)
+                    using (reply)
+                    {
+                        AnswerRead?.Invoke();
+                        throw ErrorOf(reply);
+                    }
                 if (reply.StreamId == id)
                 {
                     AnswerRead?.Invoke();

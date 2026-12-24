@@ -207,6 +207,10 @@ public class SnippetTests
         Assert.All(all, s => Assert.Contains("$SELECTEDTEXT$", s.Body));
     }
 
+    /// <summary>CQL has no block and no transaction to put a text in, and the ones for every dialect are not CQL: the webview leaves those out (sharedSnippets, snippets.test.tsx).</summary>
+    [Fact]
+    public void No_built_in_surrounds_a_text_for_CQL() => Assert.DoesNotContain(BuiltInSnippets.All, s => s.Dialect == Dialect.Cql && s.Tags.Contains("surround"));
+
     [Fact]
     public void A_built_in_for_every_dialect_shares_its_prefix_with_none()
     {

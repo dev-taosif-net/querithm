@@ -37,9 +37,9 @@ public class CockroachDbTests
         Assert.Equal("cockroachDb", EnumText.Of(Dialect.CockroachDb));
         Assert.True(EnumText.TryParse<Engine>("cockroachDb", out var e) && e == Engine.CockroachDb);
         Assert.Equal("\"cockroachDb\"", System.Text.Json.JsonSerializer.Serialize(Engine.CockroachDb, Json.CreateRpc()));
-        // Appended at the end: no existing member moved (stored numbers and the generated unions keep their order).
-        Assert.Equal(Engine.CockroachDb, Enum.GetValues<Engine>()[^1]);
-        Assert.Equal(Dialect.CockroachDb, Enum.GetValues<Dialect>()[^1]);
+        // Each new engine is appended at the end: no existing member moved (stored numbers and the generated unions keep their order).
+        Assert.Equal([Engine.CockroachDb, Engine.Cassandra], Enum.GetValues<Engine>()[^2..]);
+        Assert.Equal([Dialect.CockroachDb, Dialect.Cql], Enum.GetValues<Dialect>()[^2..]);
     }
 
     [Fact]

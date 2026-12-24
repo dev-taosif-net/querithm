@@ -4,6 +4,7 @@ using Querithm.Core;
 using Querithm.Core.Execution;
 using Querithm.Core.Sessions;
 using Querithm.Core.Store;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -19,7 +20,7 @@ namespace Querithm.Tests;
 /// A statement the user ran whose answer never came (§7): a write says that it may have been applied, a read says nothing,
 /// and nothing is claimed for a transaction the server rolled back with its connection. Before, only an import and the
 /// Commit button said so: a typed INSERT cut short read like one that did nothing. Every engine's own classifier runs over
-/// fake connections; ClickHouse's answers over HTTP are in <see cref="ClickHouseOutcomeTests"/>.
+/// fake connections; ClickHouse's answers over HTTP are in <see cref="ClickHouseOutcomeTests"/>, Cassandra's over its protocol in <see cref="CassandraRunTests"/>.
 /// </summary>
 public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper output)
 {
@@ -30,7 +31,7 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(300);
 
     /// <param name="Hidden">Runs code its text does not show; null where the engine has nothing of the kind.</param>
-    /// <param name="Begin">Null: no text begins a transaction (ClickHouse has none, Oracle's are the Tx button's).</param>
+    /// <param name="Begin">Null: no text begins a transaction (ClickHouse and Cassandra have none, Oracle's are the Tx button's).</param>
     /// <param name="DdlSays">DDL ends the open transaction and stands, whatever becomes of the connection: what is said of that transaction. Null: it is part of it.</param>
     sealed record Spec(IDialectService Language, string? Hidden, string? Begin, string Between, string? DdlSays);
 
@@ -47,6 +48,7 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         Engine.Sqlite => new(new SqliteLanguageService(), null, "BEGIN", ";\n", null),
         Engine.DuckDb => new(new DuckDbLanguageService(), "CALL close_month()", "BEGIN", ";\n", null),
         Engine.ClickHouse => new(new ClickHouseLanguageService(), "SYSTEM FLUSH LOGS", null, ";\n", null),
+        Engine.Cassandra => new(new CassandraLanguageService(), null, null, ";\n", null),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 

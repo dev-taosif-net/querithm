@@ -44,6 +44,11 @@ export interface DialectTraits {
    * takes the profile's user name, folded, as the default schema; `defaultSchema` is then null.
    */
   loginSchema: boolean;
+  /**
+   * The built-in snippets for every dialect are statements of this one too: they put a selection into CASE, COALESCE,
+   * EXISTS, a subquery or a CTE, and CQL has none of these.
+   */
+  sharedSnippets: boolean;
 }
 
 /**
@@ -132,6 +137,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: true,
     dollarQuotedBodies: false,
     loginSchema: false,
+    sharedSnippets: true,
   },
   pg: {
     label: "PostgreSQL",
@@ -146,6 +152,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: true,
     loginSchema: false,
+    sharedSnippets: true,
   },
   sqlite: {
     label: "SQLite",
@@ -159,6 +166,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: false,
     loginSchema: false,
+    sharedSnippets: true,
   },
   mySql: {
     label: "MySQL",
@@ -173,6 +181,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: false,
     loginSchema: false,
+    sharedSnippets: true,
   },
   duckDb: {
     label: "DuckDB",
@@ -188,6 +197,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: false,
     loginSchema: false,
+    sharedSnippets: true,
   },
   // Phase D4 (hidden engine). Unquoted names fold to UPPER case; the schema is the signed-in user's (or the one ALTER
   // SESSION SET CURRENT_SCHEMA names), which the sidecar reports, so none is assumed here. Oracle names cannot hold '"' at
@@ -206,6 +216,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: false,
     loginSchema: true,
+    sharedSnippets: true,
   },
   // Phase D5. A database is the schema level (as MySQL); names keep their case and compare exactly, quoted
   // or not; backticks (or double quotes) delimit them, and a backslash escapes inside strings and quoted names.
@@ -223,6 +234,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: false,
     loginSchema: false,
+    sharedSnippets: true,
   },
   // Phase D6: PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
   // Monaco language of its own, so a tab's completion and checks reach the CockroachDB provider. Names fold to lower case;
@@ -239,6 +251,24 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     serverDiagnostics: false,
     dollarQuotedBodies: true,
     loginSchema: false,
+    sharedSnippets: true,
+  },
+  // Phase D8 (hidden engine). A keyspace is the schema level; an unquoted name folds to lower case, a quoted one is exact.
+  // Apostrophes and double quotes are doubled inside, and a backslash is itself.
+  cql: {
+    label: "CQL",
+    language: "cql",
+    defaultSchema: null,
+    quote: doubleQuote,
+    regularIdentifier: /^[a-z][a-z0-9_]*$/,
+    identifierFold: "lower",
+    stringLiteral: singleQuoted,
+    useStatement: true,
+    serverDiagnostics: false,
+    // $$ … $$ holds a function's Java, or any text: never CQL.
+    dollarQuotedBodies: false,
+    loginSchema: false,
+    sharedSnippets: false,
   },
 };
 
@@ -309,6 +339,16 @@ export interface EngineTraits {
    * ExecuteOptions.serverOutput. Other engines' PRINT / NOTICE / warnings always arrive and have no toggle.
    */
   serverOutput: boolean;
+  /** What the thing a connection picks to work in is called: a database, or Cassandra's keyspace. */
+  databaseNoun: "database" | "keyspace";
+  /** Each statement goes with a consistency level (Cassandra): the connection dialog offers one for the profile. */
+  consistency: boolean;
+  /** The server traces a single statement when asked (Cassandra's query tracing; its switch comes with Phase D8 S7). */
+  queryTracing: boolean;
+  /** How many rows the sidecar's "Select top" statement asks for (IObjectScripter): the menu names the same number. */
+  selectTopRows: number;
+  /** Why the Explorer does not count a table's rows, or null where it does. */
+  countRowsRefusal: string | null;
   /**
    * Where the engine's databases live: on a server, or on this computer (a granted file, or memory). The sidecar's
    * `system.engines` says the same; this is the fallback when it cannot be asked.
@@ -317,8 +357,8 @@ export interface EngineTraits {
   /**
    * The engine ships behind the dev setting (Phase D merge model): the profile picker offers it only when the sidecar
    * exposes it (`system.engines`), and the fixed lists of the engines Querithm works with (welcome screen, empty Explorer,
-   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today none: ClickHouse
-   * (Phase D5), CockroachDB (Phase D6) and TiDB (Phase D7) left it on 2026-12-14.
+   * settings hints) leave it out. Exposing an engine is an owner decision; it then drops this flag. Today Cassandra
+   * (Phase D8); ClickHouse (Phase D5), CockroachDB (Phase D6) and TiDB (Phase D7) left it on 2026-12-14.
    */
   hidden: boolean;
 }
@@ -353,6 +393,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: true,
     monitor: true,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 1000,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
   },
@@ -386,6 +431,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: true,
     monitor: true,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 1000,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
   },
@@ -418,6 +468,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: false,
     monitor: false,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 100,
+    countRowsRefusal: null,
     locations: ["file", "memory"],
     hidden: false,
   },
@@ -450,6 +505,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: true,
     monitor: true,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 100,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
   },
@@ -484,6 +544,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: false,
     monitor: false,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 100,
+    countRowsRefusal: null,
     locations: ["file", "memory"],
     hidden: false,
   },
@@ -526,6 +591,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: true,
     monitor: true,
     serverOutput: true,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 1000,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
   },
@@ -564,6 +634,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     // I/O and deadlocks have no source there and say why (the sidecar's capabilities).
     monitor: true,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 1000,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
   },
@@ -602,6 +677,11 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     procedures: false,
     monitor: true,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 100,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
   },
@@ -638,8 +718,53 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     // Phase D5: running queries (system.processes), top queries (system.query_log) and metrics; cancel by query id.
     monitor: true,
     serverOutput: false,
+    databaseNoun: "database",
+    consistency: false,
+    queryTracing: false,
+    selectTopRows: 100,
+    countRowsRefusal: null,
     locations: ["server"],
     hidden: false,
+  },
+  // Phase D8, hidden engine (the picker offers only what the sidecar exposes). One node over Cassandra's own protocol; the
+  // sidecar refuses transactions, plans, grid edits, import, compare, find usages and the monitor, each with its reason.
+  cassandra: {
+    label: "Apache Cassandra",
+    shortLabel: "Cassandra",
+    listLabel: "Cassandra",
+    badge: "CA",
+    dialect: "cql",
+    language: DIALECTS.cql.language,
+    defaultSchema: DIALECTS.cql.defaultSchema,
+    defaultPort: 9042,
+    defaultAuth: "password",
+    defaultUser: "cassandra",
+    // A connection may work without a keyspace.
+    defaultDatabase: null,
+    statisticsIo: false,
+    statisticsTime: false,
+    actualPlan: "none",
+    actualPlanConfirm: null,
+    actualPlanRun: null,
+    trace: false,
+    debugger: false,
+    synonyms: false,
+    packages: false,
+    foreignServers: false,
+    dbLinks: false,
+    serverObjects: false,
+    linkedServersLabel: null,
+    triggerFunctions: false,
+    procedures: false,
+    monitor: false,
+    serverOutput: false,
+    databaseNoun: "keyspace",
+    consistency: true,
+    queryTracing: true,
+    selectTopRows: 100,
+    countRowsRefusal: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.",
+    locations: ["server"],
+    hidden: true,
   },
 };
 

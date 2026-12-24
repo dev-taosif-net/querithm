@@ -47,6 +47,7 @@ const PLACES: Record<Dialect, Place[]> = {
   oracle: [{ database: "shop", schema: "APP" }, { database: "shop", schema: "SALES" }],
   sqlite: [{ database: "shop", schema: "main" }, { database: "shop", schema: "crm" }],
   duckDb: [{ database: "shop", schema: "main" }, { database: "shop", schema: "crm" }],
+  cql: [{ database: "shop", schema: "shop" }, { database: "crm", schema: "crm" }], // no nested queries: not in DIALECTS
 };
 const NAMES = ["orders", "leads", "items"];
 

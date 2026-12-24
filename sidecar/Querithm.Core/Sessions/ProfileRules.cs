@@ -186,6 +186,8 @@ public static class ProfileRules
         ["kerberosServiceName"] = v => v.Length is >= 1 and <= 64 && v.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_' or '/' or '@'),
         // Oracle: connect by SID instead of service name (the editor's "Connect by SID" writes "true" or "false").
         ["oracleSid"] = v => v is "true" or "false",
+        // Cassandra: the consistency level the user's statements run with (CassandraConnections.ConsistencyNames; the test holds both lists together).
+        ["cassandraConsistency"] = v => v is "LOCAL_ONE" or "ONE" or "TWO" or "THREE" or "LOCAL_QUORUM" or "QUORUM" or "EACH_QUORUM" or "ALL" or "ANY",
     };
 
     /// <summary>The option keys a profile may carry.</summary>
@@ -287,6 +289,7 @@ public static class ProfileRules
         Engine.TiDb => "TiDB",
         Engine.ClickHouse => "ClickHouse",
         Engine.CockroachDb => "CockroachDB",
+        Engine.Cassandra => "Apache Cassandra",
         _ => engine.ToString(),
     };
 }

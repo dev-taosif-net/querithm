@@ -5,7 +5,7 @@
 import type { Dialect } from "../../ipc/contract";
 import type { Token } from "./lexer";
 import { bareValues, builtinFunctions, clauseKeywords, dataTypes, queryTailKeywords, reservedWords, statementStartKeywords } from "./keywords";
-import { DIALECTS } from "../../engines";
+import { DIALECT_LIST } from "../../engines";
 import { highlightedWords } from "../languages";
 import { BUILTIN_WORDS } from "./builtinWords";
 import { namesWithArguments } from "./typeFamily";
@@ -32,15 +32,14 @@ const CONTEXTUAL = set(`ANTI APPLY ARRAY ASOF AT BEGIN BLOCK BULK CALL CLUSTER C
   SQL_NO_CACHE SQL_SMALL_RESULT START STRAIGHT_JOIN SYSTEM TABLESAMPLE TIES TIME TIMESTAMP TOTALS TRY_CAST TTL UNBOUNDED UNIQUE UNPIVOT UPSERT USE USING VALUES VERSIONS
   WINDOW WITHIN ZONE DATE`);
 
-let known: ReadonlySet<string> | undefined;
-/** Every reserved word of every engine and the contextual ones: none is taken for a plain name. */
-const grammarWords = (): ReadonlySet<string> => {
-  if (!known) {
-    const all = new Set(CONTEXTUAL);
-    for (const d of Object.keys(DIALECTS) as Dialect[]) for (const w of reservedWords(d)) all.add(w);
-    known = all;
-  }
-  return known;
+const known: { sql?: ReadonlySet<string>; cql?: ReadonlySet<string> } = {};
+/**
+ * Every reserved word of every SQL engine and the contextual ones: none is taken for a plain name. CQL is another
+ * language: only its own statements count its words too (TOKEN, BATCH and ENTRIES are ordinary table names in SQL).
+ */
+const grammarWords = (dialect: Dialect): ReadonlySet<string> => {
+  const cql = dialect === "cql";
+  return (known[cql ? "cql" : "sql"] ??= new Set([...CONTEXTUAL, ...DIALECT_LIST.filter((d) => cql || d !== "cql").flatMap((d) => [...reservedWords(d)])]));
 };
 
 const WORDS: Partial<Record<Dialect, string[]>> = {};
@@ -50,13 +49,13 @@ function slotWords(dialect: Dialect): string[] {
   return Object.values(slots).flatMap((v: unknown) => (v && typeof v === "object" && dialect in v ? labels((v as Record<string, unknown>)[dialect]) : labels(v)));
 }
 /**
- * `word` starts a word of the language: a keyword of any engine, or a function or a type of this one, from every list the
- * product has: tier 1's keywords and the words of its slots (hints, options, units: wordLists.ts), the highlighter's and
- * the sidecar's built-ins (builtinWords.ts, generated).
+ * `word` starts a word of the language: a keyword of any SQL engine (and of CQL in a CQL text), or a function or a type of
+ * this one, from every list the product has: tier 1's keywords and the words of its slots (hints, options, units:
+ * wordLists.ts), the highlighter's and the sidecar's built-ins (builtinWords.ts, generated).
  */
 export function startsWord(word: string, dialect: Dialect): boolean {
   const sorted = (WORDS[dialect] ??= [...new Set([
-    ...grammarWords(), ...builtinFunctions(dialect), ...bareValues(dialect), ...dataTypes(dialect).map((t) => t.name), ...statementStartKeywords(dialect), ...queryTailKeywords(dialect),
+    ...grammarWords(dialect), ...builtinFunctions(dialect), ...bareValues(dialect), ...dataTypes(dialect).map((t) => t.name), ...statementStartKeywords(dialect), ...queryTailKeywords(dialect),
     ...["select", "where", "on", "groupBy", "having", "orderBy", "set"].flatMap((c) => clauseKeywords(c, dialect)),
     ...slotWords(dialect), ...namesWithArguments(), ...highlightedWords(dialect), BUILTIN_WORDS[dialect === "cockroachDb" ? "pg" : dialect],
   ].flatMap((w) => w.toUpperCase().split(/[^\p{L}\p{N}_]+/u)).filter(Boolean))].sort());
@@ -85,7 +84,7 @@ const LIMIT = 4096;
 /** Reads `T[from..k]`, the tokens of one query level whose parentheses are all closed. */
 export function recognise(T: readonly Token[], from: number, k: number, dialect: Dialect): Reading | undefined {
   if (k - from > LIMIT) return undefined;
-  const strange = grammarWords();
+  const strange = grammarWords(dialect);
   const names: string[] = [];
   let i = from;
 

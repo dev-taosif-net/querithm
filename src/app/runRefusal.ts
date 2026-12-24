@@ -20,7 +20,10 @@ export const txRefusal = (servers: Servers, profileId: string | undefined): stri
  */
 const PLAN_PERMISSION_PER_DATABASE: readonly Engine[] = ["mssql"];
 
-/** What an engine without actual plans says of itself before its server has said why. */
+/** Engines without any plan, estimated or actual, with the sidecar's own words: known before a server has said them. */
+const NO_PLANS: Partial<Record<Engine, string>> = { cassandra: "Cassandra has no EXPLAIN, so there is no query plan to show." };
+
+/** What an engine with estimated plans only says of itself before its server has said why. */
 export const estimatedPlanOnly = (engine: Engine) => `${engineTraits(engine).shortLabel} shows the estimated plan only`;
 
 /** Why the tab gets no estimated or actual plan, or undefined when it does or that is not known yet. */
@@ -29,7 +32,7 @@ export function planRefusal(servers: Servers, engine: Engine | undefined, tab: {
   const asked = servers[tab.profileId]?.database;
   const elsewhere = PLAN_PERMISSION_PER_DATABASE.includes(engine) && !!tab.database && tab.database.toLowerCase() !== asked?.toLowerCase();
   const told = elsewhere ? undefined : capabilityRefusal(servers, tab.profileId, mode === "estimated" ? "estimatedPlan" : "actualPlan");
-  return told ?? (mode === "actual" && engineTraits(engine).actualPlan === "none" ? estimatedPlanOnly(engine) : undefined);
+  return told ?? NO_PLANS[engine] ?? (mode === "actual" && engineTraits(engine).actualPlan === "none" ? estimatedPlanOnly(engine) : undefined);
 }
 
 /** The engines whose runs can include the actual plan ("SQL Server only"). */
