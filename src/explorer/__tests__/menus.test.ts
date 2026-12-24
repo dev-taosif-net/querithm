@@ -135,6 +135,14 @@ describe("object menus (Cassandra)", () => {
     expect(scriptAs(counters).INSERT).toBeUndefined();
   });
 
+  it("a type's fields are no column list to insert; another engine's type keeps the entry", () => {
+    const columns = [{ name: "street", type: "text", nullable: true, pk: false, identity: false, computed: false, ordinal: 1 }];
+    expect(labels(objectMenu(objRow(obj("type", { columns }))))).not.toContain("Insert column list");
+    expect(labels(objectMenu(objRow(obj("table", { columns }))))).toContain("Insert column list");
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "mssql", environment: "dev" } as never] });
+    expect(labels(objectMenu(objRow(obj("type", { columns }))))).toContain("Insert column list");
+  });
+
   it("ALTER is on for what CQL can replace, and says what to do for the rest", () => {
     expect(scriptAs(obj("func", { params: [] })).ALTER).toBeUndefined();
     expect(scriptAs(obj("view")).ALTER).toBe("CQL can change only a view's options; use DROP and CREATE");
