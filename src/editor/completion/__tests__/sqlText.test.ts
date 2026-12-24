@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { IDX, at } from "./fixture";
-import { columnsInsertion, detectUse, identifierAt, resolveObjectAt, statementBoundsAt, undeclaredParameters, wordSpanAt } from "../sqlText";
+import { columnsInsertion, detectUse, identifierAt, resolveObjectAt, statementBoundsAt, undeclaredParameters, useBefore, wordSpanAt } from "../sqlText";
 import type { Dialect } from "../../../ipc/contract";
 
 const bounds = (sql: string, dialect: "tsql" | "pg" = "tsql") => {
@@ -66,6 +66,13 @@ describe("detectUse", () => {
     expect(detectUse("USE master\n-- USE other\nSELECT 'USE x'", "tsql")).toBe("master");
   });
   it("pg → undefined", () => expect(detectUse("USE x", "pg")).toBeUndefined());
+  it("the name is the server's: CQL folds one without quotes, SQL Server and MySQL keep it", () => {
+    expect(detectUse("USE Shop;", "cql")).toBe("shop");
+    expect(detectUse('USE "Shop";', "cql")).toBe("Shop");
+    expect(useBefore("USE Shop;\nSELECT ", 17, "cql")).toBe("shop");
+    expect(useBefore('USE "Shop"\nSELECT ', 18, "cql")).toBe("Shop");
+    for (const d of ["tsql", "mySql"] as const) expect([detectUse("USE Shop;", d), useBefore("USE Shop;\nSELECT ", 17, d)]).toEqual(["Shop", "Shop"]);
+  });
 });
 
 describe("undeclaredParameters", () => {

@@ -358,6 +358,11 @@ export interface EngineTraits {
   serverOutput: boolean;
   /** What the thing a connection picks to work in is called: a database, or Cassandra's keyspace. */
   databaseNoun: "database" | "keyspace";
+  /**
+   * A tab often has none chosen (Cassandra): names are written with it, or follow a USE above them. Completion then knows
+   * the server's list (store/snapshots.ts serverIndex); on the other engines such a tab completes from the server alone.
+   */
+  databaseOptional: boolean;
   /** Each statement goes with a consistency level (Cassandra): the connection dialog offers one for the profile, the toolbar one per tab. */
   consistency: boolean;
   /** The server traces a single statement when asked (Cassandra's query tracing): Messages has a switch per tab. */
@@ -415,6 +420,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -455,6 +461,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -494,6 +501,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -533,6 +541,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -574,6 +583,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -623,6 +633,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: true,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -668,6 +679,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -713,6 +725,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -756,6 +769,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -798,6 +812,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     databaseNoun: "keyspace",
+    databaseOptional: true,
     consistency: true,
     queryTracing: true,
     selectTopRows: 100,

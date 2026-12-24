@@ -30,7 +30,7 @@ import { editorShowing } from "./editorShowing";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { onColumnsFound } from "../store/columnSearch";
-import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf, otherDatabaseWaits, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry, type SnapEntry } from "../store/snapshots";
+import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf, otherDatabaseWaits, serverIndex, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry, type SnapEntry } from "../store/snapshots";
 import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
@@ -75,7 +75,7 @@ export function docContext(model: monaco.editor.ITextModel): DocContext | null {
   if (isDisconnected(tab?.profileId)) return { tabId, ...(docId ? { docId } : {}), dialect, schema: null };
   const snap = tabSnapshot(tab);
   const sessionId = tabScope(tab)?.sessionId;
-  return { tabId, ...(docId ? { docId } : {}), dialect, ...(profile?.engine && dialectOf(profile.engine) === dialect ? { engine: profile.engine } : {}), profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? null };
+  return { tabId, ...(docId ? { docId } : {}), dialect, ...(profile?.engine && dialectOf(profile.engine) === dialect ? { engine: profile.engine } : {}), profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? (tab?.database ? null : serverIndex(tab?.profileId)) ?? null };
 }
 
 const kindMap: Record<CompletionKind, monaco.languages.CompletionItemKind> = {
@@ -516,14 +516,14 @@ function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.Completi
  * Completion audit M6: a T-SQL or MySQL / MariaDB `USE db` above the cursor that names another database than the tab's. Names then resolve
  * in that database: its cached snapshot, loaded on first use (none meanwhile — the tab's own objects would be wrong
  * there, and tier 2 answers from the sidecar's cache). A name the server's database list does not hold has no snapshot.
- * Undefined when nothing is switched.
+ * Undefined when nothing is switched. A tab with no database moves too where completion knows the server's (serverIndex).
  */
 export function useSchemaAt(ctx: DocContext, text: string, offset: number): { database: string; schema: SchemaIndex | null } | undefined {
-  if (!DIALECTS[ctx.dialect].useStatement || !ctx.profileId || !ctx.database || ctx.sessionId) return undefined;
+  if (!DIALECTS[ctx.dialect].useStatement || !ctx.profileId || !(ctx.database || ctx.schema) || ctx.sessionId) return undefined;
   const named = useBefore(text, offset, ctx.dialect);
   // MySQL / MariaDB with lower_case_table_names = 0: `USE Shop` is not the database shop (SchemaIndex.nameMatch).
   const same = (a: string, b: string) => (ctx.schema ? sameSchema(ctx.schema, a, b) : a.toLowerCase() === b.toLowerCase());
-  if (!named || same(named, ctx.database)) return undefined;
+  if (!named || same(named, ctx.database ?? "")) return undefined;
   const known = ctx.schema?.databases ?? [];
   const database = known.find((d) => same(d, named));
   // No objects of its own meanwhile, but the server's database list stays (USE |, Other.dbo.|: review 2026-12-02).

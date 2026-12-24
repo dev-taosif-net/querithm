@@ -6,7 +6,7 @@ import type { ObjectKind } from "../ipc/contract";
 import { useTabs, type TabState } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { isSingleLineLayout, useSettings } from "../store/settings";
-import { DIALECTS, dialectOf } from "../engines";
+import { DIALECTS, dialectOf, engineTraits, nameKey } from "../engines";
 import { useConnections } from "../store/connections";
 import { attachEditor, getModel, onModelContent } from "../editor/editors";
 import { detectUse } from "../editor/completion";
@@ -206,7 +206,9 @@ function ContextBar({ tab }: { tab: TabState }) {
   const applying = useBusyKey(applyBusyKey(tab.id));
   const b = tab.boundObject;
   const prod = profile?.environment === "prod";
-  const showUse = useDb && tab.database && useDb.toLowerCase() !== tab.database.toLowerCase();
+  // Both names as the server has them: CQL's `USE "Shop"` is not shop, SQL Server and MySQL ignore case.
+  const dialect = dialectOf(profile?.engine);
+  const showUse = useDb && tab.database && nameKey(useDb, true, dialect) !== nameKey(tab.database, true, dialect);
   if (!b && !tab.readOnly && !showUse) return null;
   return (
     <div className={`h-[30px] border-b border-line px-3.5 flex items-center justify-between text-xs shrink-0 ${prod ? "bg-err/(--q-err-row-alpha) q-hl" : "bg-panel-2"}`}>
@@ -225,7 +227,7 @@ function ContextBar({ tab }: { tab: TabState }) {
         {tab.readOnly && <span className="text-muted">Read-only definition — use Modify in the explorer to edit.</span>}
         {showUse && (
           <span className="text-warn rounded px-1.5 py-0.5 bg-panel-2">
-            USE <b>{useDb}</b> in this script differs from the tab's database <b>{tab.database}</b>.
+            USE <b>{useDb}</b> in this script differs from the tab's {engineTraits(profile?.engine).databaseNoun} <b>{tab.database}</b>.
             <button className="ml-2 q-btn h-[20px]" onClick={() => void changeDatabase(tab.id, useDb!)}>
               Switch tab to {useDb}
             </button>

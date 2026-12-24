@@ -3110,6 +3110,55 @@ describe("useSchemaAt (completion audit M6, review 2026-12-02)", () => {
     expect(at("USE Archive;\nSELECT ", ctx(noList))).toBeUndefined();
   });
 
+  // Phase D8 S6: a Cassandra tab may have no keyspace at all, and a USE that did not run yet names one.
+  describe("Cassandra", () => {
+    const table = (keyspace: string, name: string) => buildSchemaIndex({ profileId: "ca", database: keyspace, status: "fresh", fks: [], objects: [
+      { id: 1, schema: keyspace, name, kind: "table", columns: [{ name: "id", type: "uuid", nullable: false, identity: false, computed: false, pk: true, ordinal: 1 }] }] }, "cql", ["shop", "Shop", "system"]);
+    const entry = (keyspace: string, name: string) => ({ [snapKey("ca", keyspace)]: { key: snapKey("ca", keyspace), profileId: "ca", database: keyspace, status: "fresh" as const, index: table(keyspace, name), version: 1 } });
+
+    function tab(database: string | undefined, engine = "cassandra", language = "cql") {
+      const tabId = `use-${++seq}`;
+      useProfiles.setState({ profiles: [{ id: "ca", engine, environment: "dev" } as never] });
+      useConnections.setState({ servers: { ca: { profileId: "ca", status: "connected", databases: ["shop", "Shop", "system"].map((name) => ({ name })), serverVersion: "4.1.12" } } } as never);
+      useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "ca", database } as never } });
+      useSnapshots.setState({ entries: { ...entry("shop", "orders"), ...entry("Shop", "BIG") } });
+      return (sql: string) => {
+        const m = new FakeModel(sql, language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+        m.tabId = tabId;
+        return { ctx: P.docContext(m as never)!, labels: completion(language).provideCompletionItems(m, pos(m, sql.length)).suggestions.map((s: any) => s.label.label ?? s.label) as string[] };
+      };
+    }
+    beforeEach(() => { vi.useFakeTimers(); rpc.mockResolvedValue([]); });
+    afterEach(() => { useProfiles.setState({ profiles: [] }); useConnections.setState({ servers: {} } as never); vi.useRealTimers(); });
+
+    it("no keyspace chosen: the server's keyspaces, the tables of the one named, and of the one a USE above names", () => {
+      const at = tab(undefined);
+      expect(at("SELECT * FROM ").labels).toEqual(expect.arrayContaining(["shop", "Shop", "system"]));
+      expect(at("SELECT * FROM ").labels).not.toContain("orders");
+      expect(at("SELECT * FROM shop.").labels).toEqual(["orders"]);
+      expect(at("USE shop;\nSELECT * FROM ").labels).toContain("orders");
+      expect(at("USE SHOP;\nSELECT * FROM ").labels).toContain("orders"); // folded
+      expect(at('USE "Shop";\nSELECT * FROM ').labels).toContain("BIG");
+      expect(at('USE "Shop";\nSELECT * FROM ').labels).not.toContain("orders");
+      expect(at("USE shop;\nSELECT * FROM orders WHERE ").labels).toContain("id");
+      expect(at("USE nowhere;\nSELECT * FROM ").labels).not.toContain("orders");
+      expect(at("SELECT ").labels).toContain("toDate"); // the server's version is known without a keyspace
+    });
+
+    it("a tab on shop: USE Shop changes nothing, USE \"Shop\" does", () => {
+      const at = tab("shop");
+      expect(P.useSchemaAt(at("USE Shop;\nSELECT ").ctx, "USE Shop;\nSELECT ", 17)).toBeUndefined();
+      expect(at('USE "Shop";\nSELECT * FROM ').labels).toContain("BIG");
+    });
+
+    it.each([["mySql", "mysql"], ["mssql", "tsql"]])("%s with no database chosen stays as it was: nothing known here", (engine, language) => {
+      const { ctx, labels } = tab(undefined, engine, language)("USE shop;\nSELECT * FROM ");
+      expect(ctx.schema).toBeNull();
+      expect(P.useSchemaAt(ctx, "USE shop;\nSELECT ", 17)).toBeUndefined();
+      expect(labels).not.toContain("orders");
+    });
+  });
+
   it("MySQL: USE names a database in any case, or exactly with lower_case_table_names = 0 (completion Phase 2 C4)", () => {
     const ensure = vi.spyOn(useSnapshots.getState(), "ensure").mockImplementation(() => {});
     const my = (tableNamesCaseSensitive: boolean) => ({
