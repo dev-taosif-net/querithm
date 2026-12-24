@@ -952,10 +952,10 @@ async function tier2Metric({ call }, { dialect, profileId, database, sessionId, 
 
 async function sqliteMetrics() {
   console.log("sqlite metrics");
-  const { identityOf } = await import("../dev-bridge-grants.mjs");
+  const { canonicalPath, identityOf } = await import("../dev-bridge-grants.mjs");
   const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "sqlite" });
   const { call, until, frames } = sc;
-  const dir = mkdtempSync(path.join(os.tmpdir(), "qbench-sqlite-"));
+  const dir = canonicalPath(mkdtempSync(path.join(os.tmpdir(), "qbench-sqlite-"))); // the full path, as a grant must have it: a short TEMP (NAME~1) is refused
   const newFile = (name) => {
     const p = path.join(dir, name);
     writeFileSync(p, "");
@@ -1163,10 +1163,10 @@ async function sqliteMetrics() {
  */
 async function duckdbMetrics() {
   console.log("duckdb metrics");
-  const { identityOf } = await import("../dev-bridge-grants.mjs");
+  const { canonicalPath, identityOf } = await import("../dev-bridge-grants.mjs");
   const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "duckDb" });
   const { call, until, frames } = sc;
-  const dir = mkdtempSync(path.join(os.tmpdir(), "qbench-duckdb-"));
+  const dir = canonicalPath(mkdtempSync(path.join(os.tmpdir(), "qbench-duckdb-"))); // the full path, as a grant must have it: a short TEMP (NAME~1) is refused
   const newFile = (name) => {
     const p = path.join(dir, name);
     writeFileSync(p, "");
