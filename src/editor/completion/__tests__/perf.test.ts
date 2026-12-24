@@ -283,6 +283,12 @@ describe("performance", () => {
       run(sql);
       expect(names.reads, `${d}: ${sql}`).toBeLessThan(snapshot.objects.length / 2);
     }
+    // Nor does a one-table statement's select list make a row of each function (its parameters are read for it).
+    if (d === "cql") {
+      const params = countReads(snapshot.objects, "params");
+      expect(run("SELECT ")).toBe(500);
+      expect(params.reads).toBeLessThan(5 * 500);
+    }
   }, 60_000);
 
   // Completion audit M16: a script on one 458 KB line was re-lexed whole per keystroke (the incremental re-lex restarted

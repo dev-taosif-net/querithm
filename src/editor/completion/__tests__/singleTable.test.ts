@@ -99,6 +99,8 @@ describe("the order of a list", () => {
     for (const label of ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"]) for (const end of ["", ";"]) expect(next(end), `${label} after '${end}'`).toContain(label);
     for (const label of next("")) expect(label).not.toMatch(/^(SELECT|ALTER|CREATE|DROP|BEGIN|USE)/);
     expect(first("BEGIN BATCH\nINSERT INTO readings (sensor) VALUES (1)\nAPP|")).toEqual(["APPLY BATCH"]);
+    // Half a BEGIN is no statement that another could follow: COUNTER is a plain word to the lexer.
+    for (const half of ["BEGIN COUNTER ", "BEGIN UNLOGGED ", "APPLY "]) for (const typed of ["", "B", "BAT"]) expect(at(`SELECT 1;\n\n${half}${typed}|`).map((i) => i.label), half + typed).toEqual(["BATCH"]);
   });
 
   it("no statement starts after a dot, and no call inside a quoted name", () => {

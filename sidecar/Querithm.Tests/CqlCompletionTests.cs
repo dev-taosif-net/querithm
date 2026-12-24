@@ -74,6 +74,18 @@ public class CqlCompletionTests
             .OrderBy(i => i.SortText, StringComparer.Ordinal).ToArray();
     }
 
+    /// <summary>
+    /// Tier 1 writes how a row matched as the second character of its key (rank.ts sortText), where 4 says it is a guess at a
+    /// typo; a key of the sidecar's, which knows no match, has no digit there.
+    /// </summary>
+    [Theory, InlineData("SELECT * FROM readings WHERE |"), InlineData("SELECT | FROM readings"), InlineData("UPDATE readings SET |")]
+    public void A_columns_sort_key_does_not_read_as_a_guess(string marked)
+    {
+        var keys = At(marked, schema: Keyed()).Where(i => i.Kind == CompletionKind.Column).Select(i => i.SortText!).ToArray();
+        Assert.NotEmpty(keys);
+        Assert.All(keys, k => Assert.False(char.IsAsciiDigit(k[1]), k));
+    }
+
     static string[] Labels(string marked, CompletionKind kind) => At(marked).Where(i => i.Kind == kind).Select(i => i.Label).ToArray();
 
     // ---- the places both tiers read (the webview's singleTable.ts is held to the same file by singleTable.test.ts) ----

@@ -379,6 +379,14 @@ udt shop.address: city text, zip text
     expect(problem(U, "value", row("column", "note"))).toBeNull();
     expect(problem("SELECT place.city FROM readings", "city", row("column", "zip"))).toBeNull();
     expect(problem("SELECT place.city FROM readings", "city", row("column", "value"))).toBe("no such field");
+    // DELETE names its columns or goes straight on.
+    expect(problem("DELETE value FROM readings WHERE sensor_id = ?", "value", row("keyword", "FROM"))).toBeNull();
+    expect(problem("SELECT value FROM readings", "value", row("keyword", "FROM"))).toBe("a clause word where a value goes");
+    // `SELECT note, set|` takes the column and its table; SETTINGS is ClickHouse's clause, and a name here.
+    const own = buildSchema(CASSANDRA + "shop.sensors: id int pk, note text, settings map<text, text>\n", COMMON);
+    const sql = "SELECT note, settings FROM sensors", st = readStatement(sql, "cql", own), typed = "SELECT note, set";
+    const taken: ListRow = { ...row("column", "settings"), adds: { at: typed.length, text: " FROM sensors", here: true, leads: true } };
+    expect(new Judge(st, own).problem(taken, st.words.find((w) => sql.slice(w.start, w.end) === "settings")!, true, { text: typed, start: 13, offset: typed.length })).toBeNull();
     // A batch's next write needs no ';' before it.
     expect(problem("BEGIN BATCH UPDATE readings SET value = 1 WHERE sensor_id = ? APPLY BATCH", "UPDATE", row("snippet", "INSERT", "INSERT INTO t (a) VALUES (1)"))).toBeNull();
   });

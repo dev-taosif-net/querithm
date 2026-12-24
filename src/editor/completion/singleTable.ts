@@ -54,6 +54,8 @@ export interface SinglePlace {
   objects?: "view" | "type" | "func" | "index";
   /** A statement starts here. */
   start?: "script" | "batch";
+  /** Its first words are no statement yet (`BEGIN COUNTER |`): no other one can start here. */
+  begun?: true;
   /** After `col.`: the fields of that column, where its type is a user type. */
   fields?: true;
   /** An item of a select list, or a column to set. */
@@ -453,6 +455,7 @@ class Places {
         if (first) this.keyspaces();
         return "use";
       case "BEGIN":
+        this.place.begun = true;
         if (first) this.words("BATCH", "UNLOGGED BATCH", "COUNTER BATCH");
         else if (this.after("UNLOGGED") || this.after("COUNTER")) this.words("BATCH");
         return "unknown";

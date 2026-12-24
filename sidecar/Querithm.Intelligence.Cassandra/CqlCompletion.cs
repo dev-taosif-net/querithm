@@ -244,7 +244,8 @@ internal static class CqlCompletion
             {
                 if (!key.Known) { Column(c, table, $"0{Math.Min(c.Ordinal, 9999):D4}"); continue; }
                 if (Place(use, key, c, named) is not { } place) continue;
-                Column(c, table, $"0{place}{Math.Min(place is 0 or 1 or 2 && c.KeyPosition is { } p ? p : c.Ordinal, 9999):D4}");
+                // A letter, not a digit: tier 1 writes how a row matched there (rank.ts sortText), and 4 says it is a guess.
+                Column(c, table, $"0{(char)('a' + place)}{Math.Min(place is 0 or 1 or 2 && c.KeyPosition is { } p ? p : c.Ordinal, 9999):D4}");
             }
         }
 

@@ -212,7 +212,7 @@ export class Judge {
       if (k === a) { if (d !== 0 || froms !== (join ? 1 : 0)) return "its table goes to the wrong place"; break; }
       if (d !== 0 || !isWord(T[k]) || T[k].kind === "qident" || isSign(T[k - 1], ".")) continue;
       if (T[k].upper === "FROM" && T[k - 1].upper !== "DISTINCT") froms++;
-      else if (CLAUSES.has(T[k].upper)) return `its table goes after ${T[k].upper}`;
+      else if (CLAUSES.has(T[k].upper) && !(this.dialect === "cql" && T[k].upper === "SETTINGS")) return `its table goes after ${T[k].upper}`;
     }
     const next = T[a + length];
     return next && isWord(next) && !CLAUSES.has(next.upper) && !AFTER_FROM.has(next.upper) ? `${next.value} is left behind its table` : null;
@@ -519,7 +519,7 @@ export class Judge {
     }
     // An expression, or a column of the written table (`columnName`).
     switch (row.kind) {
-      case "keyword": return NO_OPERAND.has(word) ? "a clause word where a value goes" : slot === "columnName" ? "a keyword where a column goes" : null;
+      case "keyword": return NO_OPERAND.has(word) && !(this.dialect === "cql" && word === "FROM" && this.st.tokens[w.at - 1]?.upper === "DELETE") ? "a clause word where a value goes" : slot === "columnName" ? "a keyword where a column goes" : null;
       case "column": return a.next === T.length ? this.columnProblem(a.parts, w, slot) : null;
       case "func": case "variable": case "parameter": return slot === "columnName" ? "not a column" : null;
       case "alias": case "table": case "view": case "cte": case "tableFunction": case "synonym": {

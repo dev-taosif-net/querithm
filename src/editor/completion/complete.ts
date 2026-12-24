@@ -843,7 +843,8 @@ class Builder {
     }
     if (p.token) this.cands.push({ label: "token", kind: "func", detail: "token(partition key columns…)", group: 79, insertText: "token($0)", isSnippet: true });
     if (p.functions) {
-      if (at) this.userFunctions(at, 80, bare);
+      // A large keyspace's best ones, as for its tables: a call never follows an opened quote (finalize).
+      if (at && !this.typedOpenQuote) this.eachObject(at, SINGLE_KINDS.func, bare ? qualifier : undefined, () => 80, (o) => this.cands.push({ ...this.functionCand(at, o, bare), group: 80 }));
       if (!bare && !this.typedOpenQuote) for (const f of cqlBuiltins(this.idx?.serverVersion)) {
         const plain = f.endsWith("()"), label = plain ? f.slice(0, -2) : f;
         if (p.functions === "selection" || !CQL_SELECTION_ONLY.has(label)) this.cands.push({ label, kind: "func", detail: "built-in function", group: 81, insertText: plain ? f : `${f}($0)`, isSnippet: !plain });
@@ -852,7 +853,7 @@ class Builder {
     const words = p.operators ? comparingWords(this.typeOf(t, p.operators.column), p.operators.view, this.dialect) : p.words;
     this.keywords(words.filter((w) => w !== FILTERING), p.wordsFirst ? 0 : 90, true);
     if (words.includes(FILTERING)) this.cands.push({ label: FILTERING, kind: "keyword", group: 98, documentation: FILTERING_DOC });
-    if (this.nextStatement && !p.start) this.startNextStatement(p.inBatch ? ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"] : undefined);
+    if (this.nextStatement && !p.start && !p.begun) this.startNextStatement(p.inBatch ? ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"] : undefined);
     return this.finalize(!!(p.tables || p.objects || p.keyspaces));
   }
 
