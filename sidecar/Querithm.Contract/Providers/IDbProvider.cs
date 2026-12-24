@@ -286,6 +286,15 @@ public interface IDbProvider
         Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
 
     /// <summary>
+    /// Phase D8: messages about the whole run, read once after its last statement (also one that failed) on a connection still open:
+    /// what Cassandra's server traced. The time the run shows does not count it. The statements have ended, so a failure or a
+    /// Cancel here never changes how the run ended. The provider bounds their number: they do not count toward the run's
+    /// limit on messages. None by default.
+    /// </summary>
+    Task<IReadOnlyList<ProviderMessage>> AfterRunMessagesAsync(DbConnection connection, CancellationToken ct) =>
+        Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
+
+    /// <summary>
     /// Phase D4: turns the engine's server-output buffer on or off for this connection (Oracle DBMS_OUTPUT), so that
     /// <see cref="AfterBatchMessagesAsync(DbConnection, string, CancellationToken)"/> reads it back. Called before the
     /// first batch of every run with the session's setting, and where the script toggles it. Nothing by default.
@@ -421,6 +430,12 @@ public sealed record EngineTraits
     /// batch may still be running after its first result.
     /// </summary>
     public bool AnswerSettlesStatement { get; init; }
+    /// <summary>
+    /// Phase D8: a run may say with which consistency level its statements go, and ask the server to trace them (Cassandra:
+    /// <see cref="ExecuteOptions.Consistency"/>, <see cref="ExecuteOptions.SerialConsistency"/>, <see cref="ExecuteOptions.Tracing"/>).
+    /// False: Core refuses a run that asks for either, so nobody believes in a level that was never sent.
+    /// </summary>
+    public bool ConsistencyAndTracing { get; init; }
 }
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>

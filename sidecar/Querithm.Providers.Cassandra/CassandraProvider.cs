@@ -49,6 +49,8 @@ public sealed class CassandraProvider : IDbProvider
         ReadsRemainingRows = false,
         // One request each, and the reader comes with its answer: nothing after that leaves a write in doubt.
         AnswerSettlesStatement = true,
+        // A run may choose its level (RunOptionRules checks the names) and ask for a trace.
+        ConsistencyAndTracing = true,
     };
 
     public string? FeatureRefusal(Feature feature) => feature switch
@@ -106,7 +108,7 @@ public sealed class CassandraProvider : IDbProvider
 
     public Task<Capabilities> GetCapabilitiesAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(new Capabilities
     {
-        Trace = CapabilityInfo.No("Querithm does not implement tracing for Cassandra."),
+        Trace = CapabilityInfo.No("Querithm has no server-wide trace for Cassandra. Turn on Tracing in Messages to see what a query of yours did."),
         Debugger = CapabilityInfo.No("Cassandra has no stored procedures to debug."),
         EstimatedPlan = CapabilityInfo.No(CassandraUnavailable.PlanReason),
         ActualPlan = CapabilityInfo.No(CassandraUnavailable.PlanReason),
@@ -134,7 +136,10 @@ public sealed class CassandraProvider : IDbProvider
         command.Parameters.Add(p);
     }
 
-    /// <summary>What the client cannot know, since it reads no CQL: the row limit, whether the text writes, and how its pages and markers go.</summary>
+    /// <summary>
+    /// What the client cannot know, since it reads no CQL: the row limit, whether the text writes, and how its pages and markers go;
+    /// and what this run asked for. Set on the command, never on the pooled connection. No level: the profile's, which the command has.
+    /// </summary>
     public void PrepareCommand(DbCommand command, ExecuteOptions options, int maxRows)
     {
         if (command is not CassandraCommand c) return;
@@ -145,6 +150,10 @@ public sealed class CassandraProvider : IDbProvider
         c.Batch = request.Batch;
         c.AggregateOf = request.Aggregate;
         c.HasQuestionMarks = request.HasQuestionMarks;
+        c.HasMarkers = request.HasMarkers;
+        if (CqlConsistencies.Parse(options.Consistency) is { } level) c.Consistency = level;
+        c.SerialConsistency = CqlConsistencies.Parse(options.SerialConsistency);
+        c.Tracing = options.Tracing == true;
     }
 
     /// <summary>The server's warnings and what a stopped request may still do. A product no fixture proves says so once per connection.</summary>
@@ -154,6 +163,10 @@ public sealed class CassandraProvider : IDbProvider
         if (c.TakeNotice() is { } notice) onMessage(new ProviderMessage(Severity.Info, notice));
         return c.Listen(onMessage);
     }
+
+    /// <summary>What the server traced of the run (<see cref="CassandraTraces"/>): nothing unless the run asked for it.</summary>
+    public Task<IReadOnlyList<ProviderMessage>> AfterRunMessagesAsync(DbConnection connection, CancellationToken ct) =>
+        connection is CassandraConnection c ? c.Traces.ReadAsync(ct) : Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
 
     public void Cancel(DbCommand command) => command.Cancel();
     public bool IsCancelError(Exception error) => CassandraErrors.IsCancel(error);

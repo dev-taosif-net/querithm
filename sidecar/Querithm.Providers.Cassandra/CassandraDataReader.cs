@@ -14,12 +14,14 @@ namespace Querithm.Providers.Cassandra;
 /// the last page's rows, at most ten times more than before and never more than 5,000. A fixed page of 1,000 rows of 1 MB took a
 /// server with 1 GB of heap out of memory (spike S0 row 6), and the size of the first rows cannot be known beforehand.
 /// An aggregate has the size its table asks for (<see cref="CassandraCommand.AggregatePage"/>): what it reads cannot be seen here.
+/// A read of Querithm's own starts with the largest page (<see cref="CassandraCommand.FullPages"/>).
 /// </summary>
 internal sealed class CassandraPages(CassandraCommand command, CqlStatement statement)
 {
     public const int FirstPage = 10, LargestPage = 5_000, PageBytes = 4 * 1024 * 1024;
 
-    int _next = FirstPage;
+    int _next = command.FullPages ? LargestPage : FirstPage;
+    int _page = 1;
     long _rows;
     byte[]? _state;
     CqlColumn[]? _columns;
@@ -57,6 +59,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         }
         command.Warn(page.Prefix);
         _started = true;
+        _page++;
         _columns ??= page.Columns;
         _state = page.PagingState;
         _rows += page.RowCount;
@@ -67,11 +70,17 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
     async Task<CqlResult> SendAsync(int pageSize, CancellationToken ct)
     {
         var connection = command.Owner;
-        var w = connection.Request(statement.PreparedId != null ? CqlOpcode.Execute : CqlOpcode.Query);
+        var w = connection.Request(statement.PreparedId != null ? CqlOpcode.Execute : CqlOpcode.Query,
+            command.Tracing && connection.Traces.Ask(this) ? CqlFrameFlags.Tracing : CqlFrameFlags.None);
         if (statement.PreparedId is { } id) w.ShortBytes(id);
         else w.LongString(statement.Text);
         CassandraConnection.WriteParameters(w, command.Consistency, command.SerialConsistency, statement.Values, pageSize, _state);
-        try { return connection.Take(await connection.ExchangeAsync(w, command, true, command.Clock, ct).ConfigureAwait(false), _columns); }
+        try
+        {
+            var page = connection.Take(await connection.ExchangeAsync(w, command, true, command.Clock, ct).ConfigureAwait(false), _columns);
+            connection.Traces.Answered(page.Prefix.TraceId, _page);
+            return page;
+        }
         catch (CassandraStoppedException ex) when (ex.MayHaveRun)
         {
             // A later page belongs to a read, whatever the caller said.
@@ -80,6 +89,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         }
         catch (CassandraServerException ex)
         {
+            if (ex.Code != CqlError.Unprepared) connection.Traces.Answered(ex.TraceId, _page); // the server ran nothing there
             ex.MayWrite = !_started && command.Writes != false;
             ex.Aggregates = command.AggregatePage > 0;
             // A Cancel at the same moment: the run then says "cancelled" and nothing of its error, so what the server said of the write is said here.

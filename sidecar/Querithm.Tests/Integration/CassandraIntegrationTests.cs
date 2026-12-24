@@ -239,6 +239,170 @@ public sealed class CassandraIntegrationTests
         }
     });
 
+    /// <summary>The same levels asked for by a run (Phase D8 S7): the run's own before the connection's, and only for that run.</summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_runs_own_level_comes_before_the_connections(string version) => WithKeyspaceAsync(version, async (h, sid, keyspace) =>
+    {
+        await h.OkAsync(sid, "CREATE TABLE c (id int PRIMARY KEY)");
+        foreach (var level in Querithm.Core.Sessions.ProfileRules.ConsistencyLevels)
+        {
+            var at = new ExecuteOptions { Consistency = level };
+            var write = await h.RunAsync(sid, "INSERT INTO c (id) VALUES (1)", at);
+            var read = await h.RunAsync(sid, "SELECT id FROM c WHERE id = 1", at);
+            var (writes, reads) = level switch { "TWO" or "THREE" => (ExecState.Failed, ExecState.Failed), "ANY" => (ExecState.Done, ExecState.Failed), _ => (ExecState.Done, ExecState.Done) };
+            Assert.True(write.Done.State == writes, $"{level}: {write.Why}");
+            Assert.True(read.Done.State == reads, $"{level}: {read.Why}");
+            if (level == "ANY") Assert.Contains("ANY", read.Done.Error!.Message);
+        }
+        // Nothing of it stays behind for the next run of the tab.
+        Assert.Equal(["1"], (await h.OkAsync(sid, "SELECT id FROM c WHERE id = 1")).First());
+
+        // A connection whose level one node cannot meet: the run's own does, and only that run.
+        var profile = await TestCassandra.ProfileAsync(version, keyspace);
+        var two = await h.OpenAsync(await h.Rpc.ProfileSave(profile with { Options = new() { [CassandraConnections.ConsistencyOption] = "TWO" } }));
+        Assert.Equal(["1"], (await h.OkAsync(two, "SELECT id FROM c WHERE id = 1", new ExecuteOptions { Consistency = "ONE" })).First());
+        Assert.Contains("consistency TWO needs", (await h.RunAsync(two, "SELECT id FROM c WHERE id = 1")).Done.Error!.Message);
+    });
+
+    /// <summary>
+    /// Three copies asked for, one node: QUORUM needs two that are not there. The server says so before it writes anything, in
+    /// numbers, and nothing of the statement is in doubt.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_level_the_nodes_cannot_meet_names_what_it_needs(string version) => WithKeyspaceAsync(version, async (h, sid, keyspace) =>
+    {
+        await h.OkAsync(sid, $"ALTER KEYSPACE {keyspace} WITH replication = {{'class': 'SimpleStrategy', 'replication_factor': 3}}");
+        await h.OkAsync(sid, "CREATE TABLE c (id int PRIMARY KEY, v int); INSERT INTO c (id, v) VALUES (1, 1)");
+        foreach (var cql in new[] { "SELECT v FROM c WHERE id = 1", "INSERT INTO c (id, v) VALUES (2, 2)", "BEGIN BATCH INSERT INTO c (id, v) VALUES (2, 2); APPLY BATCH" })
+        {
+            var refused = await h.RunAsync(sid, cql, new ExecuteOptions { Consistency = "QUORUM" });
+            Assert.True(refused.Done.State == ExecState.Failed, cql);
+            Assert.Equal("The server refused the statement: consistency QUORUM needs 2 replicas, and 1 is alive. Querithm did not try again."
+                + (cql.StartsWith("SELECT", StringComparison.Ordinal) ? "" : " " + CassandraErrors.PartlyWritten), refused.Done.Error!.Message);
+            Assert.DoesNotContain(refused.Messages, m => m.Message == ExecutionService.WriteOutcomeUnknown);
+        }
+        // The condition of a lightweight transaction has a level of its own. The server reads the row for it at the ordinary
+        // level that goes with the serial one, and names that: the run's ONE is not asked for, and the two serial levels differ.
+        foreach (var (serial, read) in new[] { (null, "QUORUM"), ("SERIAL", "QUORUM"), ("LOCAL_SERIAL", "LOCAL_QUORUM") })
+        {
+            var refused = await h.RunAsync(sid, "UPDATE c SET v = 2 WHERE id = 1 IF v = 1", new ExecuteOptions { Consistency = "ONE", SerialConsistency = serial });
+            Assert.Equal(ExecState.Failed, refused.Done.State);
+            Assert.StartsWith($"The server refused the statement: consistency {read} needs 2 replicas, and 1 is alive.", refused.Done.Error!.Message);
+        }
+        Assert.Equal(["1"], (await h.OkAsync(sid, "SELECT v FROM c WHERE id = 1", new ExecuteOptions { Consistency = "ONE" })).First());
+        Assert.Empty((await h.OkAsync(sid, "SELECT v FROM c WHERE id = 2")).First());
+    });
+
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_serial_level_is_for_the_condition_only(string version) => WithKeyspaceAsync(version, async (h, sid, keyspace) =>
+    {
+        await h.OkAsync(sid, "CREATE TABLE c (id int PRIMARY KEY, v int); CREATE TABLE hits (id int PRIMARY KEY, n counter)");
+        foreach (var serial in Querithm.Core.Execution.RunOptionRules.SerialLevels)
+        {
+            var at = new ExecuteOptions { SerialConsistency = serial, Consistency = "LOCAL_QUORUM" };
+            Assert.Equal(["true"], (await h.OkAsync(sid, "INSERT INTO c (id, v) VALUES (1, 1) IF NOT EXISTS", at)).First());
+            Assert.Equal(["false"], (await h.OkAsync(sid, "UPDATE c SET v = 3 WHERE id = 1 IF v = 2", at)).First());
+            // It changes nothing for a statement without a condition, a counter included.
+            await h.OkAsync(sid, "UPDATE hits SET n = n + 1 WHERE id = 1", at);
+            Assert.Equal(["1"], (await h.OkAsync(sid, "SELECT v FROM c WHERE id = 1", at)).First());
+            await h.OkAsync(sid, "DELETE FROM c WHERE id = 1");
+        }
+        Assert.Equal(["2"], (await h.OkAsync(sid, "SELECT n FROM hits WHERE id = 1")).First());
+        var counter = await h.RunAsync(sid, "UPDATE hits SET n = n + 1 WHERE id = 1 IF EXISTS", new ExecuteOptions { SerialConsistency = "SERIAL" });
+        Assert.Equal(ExecState.Failed, counter.Done.State);
+        Assert.Contains("counter", counter.Done.Error!.Message);
+
+        // A run cannot ask for SERIAL as the level of the statement itself. The client can: the server answers a read, and says why it
+        // takes no write.
+        var refused = await Assert.ThrowsAnyAsync<Exception>(() => h.StartAsync(sid, "SELECT v FROM c", new ExecuteOptions { Consistency = "SERIAL" }));
+        Assert.Contains("The consistency level must be one of LOCAL_ONE", refused.Message);
+        await using var c = CassandraConnections.Create(await TestCassandra.ProfileAsync(version, keyspace), TestCassandra.Password(), keyspace);
+        await c.OpenAsync(CancellationToken.None).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
+        await using (var read = new CassandraCommand(c) { CommandText = "SELECT n FROM hits WHERE id = 1", Writes = false, Consistency = CqlConsistency.Serial })
+        await using (var r = await read.ExecuteReaderAsync()) Assert.True(await r.ReadAsync());
+        await using var write = new CassandraCommand(c) { CommandText = "INSERT INTO c (id, v) VALUES (9, 9)", Writes = true, Consistency = CqlConsistency.Serial };
+        var said = CassandraErrors.Translate(await Assert.ThrowsAnyAsync<System.Data.Common.DbException>(() => write.ExecuteNonQueryAsync()))[0].Message;
+        Assert.Contains("serial", said, StringComparison.OrdinalIgnoreCase);
+    });
+
+    /// <summary>What the server wrote about a statement, in the run's messages: who coordinated it, how long it took, and every step.</summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_traced_run_shows_the_servers_steps(string version) => WithKeyspaceAsync(version, async (h, sid, _) =>
+    {
+        var traced = new ExecuteOptions { Tracing = true };
+        await h.OkAsync(sid, "CREATE TABLE c (id int PRIMARY KEY, v int)");
+        static string[] Steps(TestCassandra.Host.Ran ran, string name)
+        {
+            var all = ran.Messages.Select(m => m.Message).ToArray();
+            var at = Array.FindIndex(all, m => m.StartsWith(name + ": coordinator ", StringComparison.Ordinal));
+            Assert.True(at >= 0, ran.Why);
+            Assert.EndsWith(" events.", all[at]);
+            Assert.DoesNotContain("unknown", all[at]);
+            return [.. all.Skip(at + 1).TakeWhile(m => m.Contains(" µs  ", StringComparison.Ordinal))];
+        }
+        var batch = await h.OkAsync(sid, "BEGIN BATCH INSERT INTO c (id, v) VALUES (1, 1); INSERT INTO c (id, v) VALUES (2, 2); APPLY BATCH", traced);
+        Assert.NotEmpty(Steps(batch, "Trace"));
+        var select = await h.OkAsync(sid, "SELECT v FROM c WHERE id = 1", traced);
+        Assert.Equal(["1"], select.First());
+        Assert.Contains(Steps(select, "Trace"), m => m.Contains("SELECT v FROM c WHERE id = 1", StringComparison.Ordinal) || m.Contains("Read", StringComparison.OrdinalIgnoreCase));
+        // One line for each statement of a script, and a refused one has a trace as well.
+        var script = await h.RunAsync(sid, "SELECT v FROM c WHERE id = 2; SELECT nope FROM c", traced);
+        Assert.Equal(ExecState.Failed, script.Done.State);
+        Assert.NotEmpty(Steps(script, "Trace of statement 1, page 1"));
+        // Off again: the next run on the same connection shows none.
+        Assert.DoesNotContain((await h.OkAsync(sid, "SELECT v FROM c WHERE id = 1")).Messages, m => m.Message.Contains("Trace", StringComparison.Ordinal));
+    });
+
+    /// <summary>
+    /// The rows of the pages before an error reach the grid (§7). The server computes the select list row by row and answers with
+    /// whole pages: row 250 fails in the third (10, 100, then 1,000 rows), so the first two are there.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_result_that_fails_on_a_later_page_keeps_the_rows_before(string version) => WithKeyspaceAsync(version, async (h, sid, _) =>
+    {
+        await h.OkAsync(sid, "CREATE TABLE n (p int, k int, PRIMARY KEY (p, k))");
+        for (var from = 0; from < 300; from += 100)
+            await h.OkAsync(sid, "BEGIN UNLOGGED BATCH " + string.Concat(Enumerable.Range(from, 100).Select(i => $"INSERT INTO n (p, k) VALUES (1, {i}); ")) + "APPLY BATCH");
+        var ran = await h.RunAsync(sid, "SELECT k, 100 / (k - 250) FROM n WHERE p = 1");
+        Assert.Equal(ExecState.Failed, ran.Done.State);
+        Assert.Single(ran.Messages, m => m.Severity == Severity.Error);
+        Assert.Equal(Enumerable.Range(0, 110).Select(i => $"{i}"), ran.First());
+    });
+
+    /// <summary>
+    /// "Copy as IN" writes these literals (src/results/__tests__/cqlIn.test.ts pins the same texts): the server takes each for a
+    /// column of its type and finds the row. A quoted number or uuid it does not take.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task The_literals_of_Copy_as_IN_are_the_servers(string version) => WithKeyspaceAsync(version, async (h, sid, _) =>
+    {
+        const string id = "8d4c2a10-6f1e-11ee-b962-0242ac120002";
+        foreach (var (type, literal) in new[]
+        {
+            ("int", "7"), ("bigint", "9007199254740993"), ("varint", new string('9', 400)), ("double", "1.5"), ("double", "Infinity"), ("double", "-Infinity"), ("double", "NaN"),
+            ("float", "0.1"), ("decimal", "0.1000000000000000000000000000000000000001"), ("decimal", "0E-10"), ("uuid", id), ("timeuuid", id), ("boolean", "true"),
+            ("blob", "0x00cafe"), ("text", "'it''s'"), ("ascii", "'a'"), ("inet", "'10.0.0.1'"), ("inet", "'2001:db8::1'"), ("time", "'08:12:54.123456789'"),
+            ("date", "'2026-12-24'"), ("timestamp", "'2026-12-24T10:11:12.500+0000'"), ("timestamp", "'1969-12-31T23:59:59.001+0000'"),
+        })
+        {
+            await h.OkAsync(sid, $"CREATE TABLE IF NOT EXISTS lit_{type} (k {type} PRIMARY KEY); INSERT INTO lit_{type} (k) VALUES ({literal})");
+            Assert.True((await h.OkAsync(sid, $"SELECT k FROM lit_{type} WHERE k IN ({literal})")).First().Length == 1, $"{type} {literal}");
+        }
+        Assert.Equal(["2026-12-24T10:11:12.500Z"], (await h.OkAsync(sid, "SELECT k FROM lit_timestamp WHERE k IN ('2026-12-24T10:11:12.500+0000')")).First());
+        foreach (var (type, literal) in new[] { ("int", "'7'"), ("uuid", $"'{id}'"), ("blob", "'0x00cafe'"), ("boolean", "'true'"), ("int", "null") })
+            Assert.True((await h.RunAsync(sid, $"SELECT k FROM lit_{type} WHERE k IN ({literal})")).Done.State == ExecState.Failed, $"{type} {literal}");
+        // An empty value that is not null: a key of one column may not be empty, a clustering column may.
+        foreach (var type in new[] { "varint", "decimal", "inet" })
+        {
+            var literal = $"blobAs{char.ToUpperInvariant(type[0])}{type[1..]}(0x)";
+            await h.OkAsync(sid, $"CREATE TABLE empty_{type} (p int, k {type}, PRIMARY KEY (p, k)); INSERT INTO empty_{type} (p, k) VALUES (1, {literal})");
+            Assert.True((await h.OkAsync(sid, $"SELECT k FROM empty_{type} WHERE p = 1 AND k IN ({literal})")).First() is [""], type);
+        }
+        // A duration cannot be a key; its literal is a bare one too.
+        await h.OkAsync(sid, "CREATE TABLE d (k int PRIMARY KEY, v duration); INSERT INTO d (k, v) VALUES (1, 1mo2d3h)");
+        Assert.Equal(["1mo2d3h"], (await h.OkAsync(sid, "SELECT v FROM d WHERE k = 1")).First());
+    });
+
     /// <summary>
     /// An aggregate's page comes from the server's own estimate of the table (CassandraCommand.AggregatePageAsync): the fixture's
     /// million narrow rows get more than the smallest page, a table made a moment ago gets the smallest one and still a right count.

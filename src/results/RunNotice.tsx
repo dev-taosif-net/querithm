@@ -2,7 +2,9 @@
 // shown run. One entry at a time, most important first ("1 of 2 ▾" steps through the rest); the error and row-limit
 // entries are added when the run ends, so the line never moves the grid while rows stream or the user scrolls.
 import { useState } from "react";
+import { useProfiles } from "../store/profiles";
 import { useTabs, type TabState } from "../store/tabs";
+import { FETCH_ALL_NOTE } from "../app/engineNotes";
 import type { ExecutionView } from "../store/executions";
 import { Icon } from "../app/icons";
 import { fetchAllRows, showRun, setBottomTab } from "../app/actions";
@@ -51,6 +53,7 @@ export function RunNotice({ tab, view, data, skip = [] }: { tab: TabState; view:
 }
 
 function NoticeBody({ tab, notice: n, executionId }: { tab: TabState; notice: Notice; executionId: string }) {
+  const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
   const link = "text-accent font-semibold hover:underline shrink-0 flex items-center gap-1";
   if (n.kind === "older") {
     const latest = tab.executions[tab.executions.length - 1];
@@ -89,6 +92,7 @@ function NoticeBody({ tab, notice: n, executionId }: { tab: TabState; notice: No
       <button
         type="button"
         className={link}
+        title={engine && FETCH_ALL_NOTE[engine]}
         onClick={() => {
           // The cut-off run's own text, this run only: the next F5 reads with the row limit again, as the toolbar's
           // row-limit button shows it.

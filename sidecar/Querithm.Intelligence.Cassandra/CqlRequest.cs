@@ -15,7 +15,8 @@ namespace Querithm.Intelligence.Cassandra;
 /// </param>
 /// <param name="Batch">It is one <c>BEGIN BATCH … APPLY BATCH</c>.</param>
 /// <param name="HasQuestionMarks">It has a <c>?</c> marker. The server names such a marker after its column, so the client cannot tell it from <c>:name</c>.</param>
-public sealed record CqlRequest(bool? Writes, bool Batch, (string? Keyspace, string Table)? Aggregate, bool HasQuestionMarks)
+/// <param name="HasMarkers">It has a marker of either kind: only then the server has to be asked for the markers' types.</param>
+public sealed record CqlRequest(bool? Writes, bool Batch, (string? Keyspace, string Table)? Aggregate, bool HasQuestionMarks, bool HasMarkers)
 {
     static readonly HashSet<string> Aggregates = new(["count", "sum", "avg", "min", "max"], StringComparer.Ordinal);
 
@@ -35,11 +36,13 @@ public sealed record CqlRequest(bool? Writes, bool Batch, (string? Keyspace, str
             var own = CqlClassifier.EffectOf(parts[i], statements[i], errors.Count > 0);
             if (i == 0 || own > effect) effect = own;
         }
+        var markers = CqlMarkers.Find(tokens);
         return new(
             effect == WriteEffect.Possible ? null : effect == WriteEffect.Write,
             parts is [{ Batch: true }],
             parts is [{ Batch: false }] ? AggregateOf(statements[0], isAggregate) : null,
-            CqlMarkers.Find(tokens).Exists(m => m.Name == null));
+            markers.Exists(m => m.Name == null),
+            markers.Count > 0);
     }
 
     static (string? Keyspace, string Table)? AggregateOf(CqlStatement s, Func<string?, string, bool>? isAggregate)

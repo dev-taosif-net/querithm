@@ -10,6 +10,7 @@ import "@glideapps/glide-data-grid/dist/index.css";
 import { StorageClass, type ArrowResultSet, type ColumnModel } from "./model";
 import { typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
 import { isDecimal } from "./cellInput";
+import { cqlIn } from "./cqlIn";
 import { rpc } from "../ipc/client";
 import { busyKey, isBusy, trackBusy } from "../app/busy";
 import { contrastRatio, parseHex, useThemeKey } from "../app/tabStyle";
@@ -1749,6 +1750,7 @@ export function ResultGrid({
       if (!rows.length || !cols.length) return null;
 
       if (mode === "in") {
+        if (dialectOf(engine) === "cql") return cqlIn(rs, rows, cols);
         const vals: string[] = [];
         for (const r of rows) {
           for (const c of cols) {

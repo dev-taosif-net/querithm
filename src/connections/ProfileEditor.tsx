@@ -30,6 +30,7 @@ import { loadEngineInfo, offeredEngines, unavailableEngines } from "./engineInfo
 import { EngineLogo } from "./EngineLogo";
 import { DatabaseField, type DatabaseChoices } from "./DatabasePicker";
 import { DEFAULT_ENGINE, ENGINES as ENGINE_TRAITS, engineTraits, knownEngine } from "../engines";
+import { ANY_WARNING, CONSISTENCY_LEVELS, CONSISTENCY_OPTION, DEFAULT_CONSISTENCY } from "../app/consistency";
 
 /** Profile fields only some engines' drivers take. */
 interface EngineFields {
@@ -146,23 +147,6 @@ export function defaultPortOf(p: Pick<Profile, "engine" | "tlsMode">): number | 
 
 /** Profile option: the service name is a SID (CONNECT_DATA=(SID=…)) — the sidecar's OracleConnectionStrings.SidOption. */
 export const ORACLE_SID_OPTION = "oracleSid";
-
-/** Profile option: the consistency level the user's statements run with — the sidecar's CassandraConnections.ConsistencyOption. */
-export const CONSISTENCY_OPTION = "cassandraConsistency";
-/** The level without the option, as in the sidecar. */
-const DEFAULT_CONSISTENCY = "LOCAL_ONE";
-/** The levels a profile may choose, as CassandraConnections.ConsistencyNames; the sidecar refuses any other. */
-export const CONSISTENCY_LEVELS: { id: string; label: string }[] = [
-  { id: "LOCAL_ONE", label: "LOCAL_ONE: one replica in the node's datacenter (default)" },
-  { id: "ONE", label: "ONE: one replica" },
-  { id: "TWO", label: "TWO: two replicas" },
-  { id: "THREE", label: "THREE: three replicas" },
-  { id: "LOCAL_QUORUM", label: "LOCAL_QUORUM: most replicas in the node's datacenter" },
-  { id: "QUORUM", label: "QUORUM: most replicas of all datacenters together" },
-  { id: "EACH_QUORUM", label: "EACH_QUORUM: most replicas in each datacenter" },
-  { id: "ALL", label: "ALL: every replica" },
-  { id: "ANY", label: "ANY: writes only" },
-];
 
 const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   mssql: [
@@ -1819,7 +1803,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                   <Disclosure id={`${fid}-level`} title="Consistency" summary={consistency} open={open.level} onToggle={() => setOpen((o) => ({ ...o, level: !o.level }))}>
                     <Row
                       label="Level" htmlFor={`${fid}-consistency`} hintId={`${fid}-consistency-hint`}
-                      hint={consistency === "ANY" ? <span className="text-warn">Cassandra refuses every SELECT at this level.</span> : "How many replicas must answer before a statement counts as done."}
+                      hint={consistency === "ANY" ? <span className="text-warn">{ANY_WARNING}</span> : "How many replicas must answer before a statement counts as done."}
                     >
                       <select
                         id={`${fid}-consistency`} className={`${INPUT} q-select`} value={consistency} aria-describedby={`${fid}-consistency-hint`}

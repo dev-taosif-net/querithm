@@ -283,6 +283,16 @@ describe("ResultsPanel with data", () => {
     await waitFor(() => expect(toast).toHaveBeenCalledWith("warn", expect.stringContaining("Exported the first 3 rows")));
   });
 
+  it.each([["cassandra", "Runs the query again and reads every page."], ["mssql", ""], ["pg", ""]])("Fetch all rows on %s says what it does: %j", async (engine, title) => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });
+    const rs = ordersSet(0, false);
+    rs.finish(true);
+    setup([rs]);
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    expect(screen.getByText("Fetch all rows").title).toBe(title);
+  });
+
   it("a chip shows the change in rows since the previous run of the same SQL", async () => {
     useExecutions.setState({ views: { e0: view("e0", { sql: "select * from orders" }), e1: view("e1", { sql: "select * from orders" }) } });
     const before = new (ordersSet().constructor as typeof import("../model").ArrowResultSet)(0);

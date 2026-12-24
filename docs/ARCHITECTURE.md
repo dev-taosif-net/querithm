@@ -438,7 +438,8 @@ sets plus one). A run forwards at most 20,000 server
 messages (PRINT / RAISERROR, NOTICE, MySQL warnings, row-limit notes, a tool's lines); the rest are counted and one
 warning before `query.done` says how many were not shown. Querithm's own lines (a cancel that did not stop, a lost
 connection) are never capped. The webview appends a batch in place (O(batch), no copy of the log), keeps at most
-20,100 lines per run, and sets the editor's error markers once per batch that holds an error. The host's notification
+21,200 lines per run (20,000 of the server, the rest for a Cassandra trace and Querithm's own),
+and sets the editor's error markers once per batch that holds an error. The host's notification
 queue holds at most 10,000 notifications waiting for stdout; past that (the shell stopped reading) message batches,
 progress, monitor snapshots and trace events are dropped and counted in the log, and lifecycle notifications are always
 queued, so no run is left without its end. SQLite and DuckDB send no server messages.
@@ -785,7 +786,13 @@ ends `Done` (`CommentsOnlyRunTests`, `CommentsOnlyFileEngineTests`).
 5. Subscribe to `SqlConnection.InfoMessage` / `NpgsqlConnection.Notice` and forward each, with severity, line number and
    procedure name, through the run's coalescing batcher as `query.messages` (§5, M13).
 6. `ExecuteReaderAsync`; for each result set: emit schema frame, read rows into an Apache.Arrow
-   `RecordBatch` builder, flush every 10,000 rows or 4 MB, emit `0x03` on `NextResult()`.
+   `RecordBatch` builder, flush every 10,000 rows or 4 MB, emit `0x03` on `NextResult()`. When a read fails, the rows still
+   waiting for a full batch are sent first, then the error (2026-12-24): the grid shows every row that was read. Not after
+   Cancel, not after a data plane error, and not when a row broke off half-way (its columns have different lengths). The
+   wait ends with `FrameDrainLimit` or Cancel, and a failure to send never replaces the server's error. DuckDB computes a
+   result before its first row, so there is none to keep. SqlClient reports an arithmetic error as a message and ends the
+   read normally, so there only a timeout or a lost connection comes this way. Tests: `PendingRowsTests`,
+   `PendingRowsFileEngineTests`, `PendingRowsIntegrationTests`.
 7. On completion emit `query.done` with `RecordsAffected`, client elapsed, and server elapsed
    parsed from `STATISTICS TIME` messages when present. Never present client elapsed as server
    time.
@@ -899,12 +906,18 @@ the middle of a request; the next run gets a new one in the same keyspace. Nothi
 what a stopped statement may still do ("Cassandra has no cancel command …"), so Core adds no sentence of its own
 (`OutcomeKnown`); a lost connection gets Core's. Once the server has answered, the statement is settled
 (`EngineTraits.AnswerSettlesStatement`): a Cancel that lands on the answer of a lightweight transaction tells what it
-said, applied or not. The user's statements run at the profile's consistency level (option `cassandraConsistency`,
-default LOCAL_ONE), Querithm's own at LOCAL_ONE. `IDbProvider.PrepareCommand(command, options, maxRows)` gives the
+said, applied or not. The user's statements run at the run's own consistency level (`ExecuteOptions.Consistency`, set
+per tab), else the profile's (option `cassandraConsistency`), else LOCAL_ONE; the condition of a lightweight transaction
+may get SERIAL or LOCAL_SERIAL. `RunOptionRules` checks the names at the RPC boundary, and every other engine refuses a
+value. Querithm's own reads stay at LOCAL_ONE. With `ExecuteOptions.Tracing` the server traces each request; after the
+run, outside its shown time, `AfterRunMessagesAsync` reads the traces at LOCAL_ONE and shows them as messages: 20
+requests and 1,000 events a run, 5 s of waiting plus 5 s for a read without an answer. Cancel ends the reading and not
+the run, and a failure is one line. Events hold parts of the statement: never logged. `IDbProvider.PrepareCommand(command, options, maxRows)` gives the
 client the row limit, from which it takes its page sizes, and what the text does (`CqlRequest`). An aggregate (count,
 sum, avg, min, max) reads all its rows in one server time limit, page by page inside the server: its page comes from
 `system.size_estimates`, 32 MiB of the table's mean partition, between 100 and 5,000 rows. Tests: `CassandraRunTests`,
-`CassandraKeyspaceTests`, `CassandraIntegrationTests` (5.0 and 4.1).
+`CassandraKeyspaceTests`, `CassandraTraceTests`, `RunOptionRulesTests`,
+`CassandraIntegrationTests` (5.0 and 4.1).
 
 **Parameterized execution.** The editor recognizes `@name` (T-SQL) and `$1`/`:name`
 (PostgreSQL; CQL: `?` and `:name`) that are not declared in the script; the run dialog collects values and passes them
@@ -3618,6 +3631,7 @@ answering the user's own @@ROWCOUNT, and result sets counted past a conditional 
 | Own Cassandra client, no driver (Phase D8 S3, 2026-12-23) | §2: a driver package per engine | Own CQL v4 client (`Querithm.Providers.Cassandra`): one TCP socket per connection, one request at a time, only the profile's address is dialled. Cancel and the command timeout close the socket, because the protocol has no cancel message; the timeout counts only the waiting for the server. Replies are untrusted: limits in `CassandraLimits` (frame 256 MB, 32,768 columns, type depth 32, cell 64 MB, …), and buffers grow with the bytes that arrive | The DataStax driver (3.23.0) shows wrong values (a null int in a tuple as 0, an empty int as stale bytes), dials every node it hears of and cannot cancel a read; numbers in docs/plans/cassandra.md §10 row 4 |
 | Cassandra lands hidden (Phase D8 S4, 2026-12-23) | CLAUDE.md §2: refuse with reasons and tests where not proven | `EngineSetup.BehindFlag` holds Cassandra: not in the picker, not in the paste ranking. Refused in the sidecar with the engine's reason and greyed in the UI: transactions, plans, grid edits, import, schema and data compare, the activity monitor, find usages and rename, trace and the debugger, client certificates and Astra bundles. A profile with an SSH tunnel is not refused: the certificate is checked against the real name, and slice S8 proves the tunnel on every system. Count rows is refused in the menu (it would read every partition of the cluster). `cassandra ok` in `--self-test` opens a connection over canned frames and reads ten types with nested ones, so trimming is proven without a server | Hidden until the release gate (plan §12, S10); a refusal says more than a server's error |
 | Traits that ask instead of an engine's name (Phase D8 S4, 2026-12-23) | `EngineTraits` / `DialectTraits` hold what differs between engines | New in the webview: `databaseNoun` (database or keyspace), `consistency`, `queryTracing` (S7), `selectTopRows`, `countRowsRefusal`, `sharedSnippets`, `foreignKeysRefusal` and `typeFields` (S5). `selectTopRows` made the explorer's label true: SQLite, MySQL, TiDB, DuckDB and ClickHouse script 100 rows, and the menu said 1000. New in the sidecar: `EngineTraits.AnswerSettlesStatement` and the `PrepareCommand` overload with the run's options, both without effect on the other engines | No `engine === "cassandra"` in shared code where a trait can say it. CQL's words stay out of the word lists the SQL engines share (`alias.ts`, `recognise.ts`): PER, TOKEN and BATCH are plain names there |
+| Trace as messages, and commands that may be left out (Phase D8 S7, 2026-12-24) | §12: Messages show what the server sent; the palette lists every command | Cassandra's trace is read after the run and shown in Messages; its lines do not count toward the 20,000 of a run, and the webview keeps 21,200. A palette command may carry `enabled`: one that none of the connections could use is listed neither in the palette nor on the Keyboard page (`query.consistency`) | A user who asked for a trace must see it, also after a flood of warnings. "Consistency level…" says nothing to a user without Cassandra |
 
 ### TiDB release gate (Phase D7, exposed 2026-12-14)
 

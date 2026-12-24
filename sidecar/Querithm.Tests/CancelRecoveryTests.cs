@@ -537,6 +537,46 @@ public class CancelRecoveryTests
         Assert.Null(done.Error);
     }
 
+    /// <summary>Phase D8 (Cassandra's trace): what is read about a run after its last statement can fail, and the run ended as it ran.</summary>
+    [Theory]
+    [InlineData(false, ExecState.Done)]
+    [InlineData(true, ExecState.Failed)]
+    public async Task Messages_about_a_run_that_cannot_be_read_are_one_line(bool fails, ExecState ended)
+    {
+        await using var rig = new Rig();
+        if (fails) rig.Provider.Handler = (_, _) => throw new InvalidOperationException("boom failed");
+        rig.Provider.AfterRun = _ => throw new InvalidOperationException("SELECT 'user data'");
+        var run = rig.Run(rig.Open(), "SELECT 1 AS a");
+        var done = await rig.Done(run);
+        Assert.Equal((ended, fails ? "boom failed" : null), (done.State, done.Error?.Message));
+        Assert.Equal("What the server recorded about this run could not be read.", Assert.Single(rig.Messages(run), m => m.Severity == Severity.Warning).Message);
+        Assert.DoesNotContain(rig.Messages(run), m => m.Message.Contains("user data"));
+    }
+
+    /// <summary>The same reading joins the escalation: one that ignores the Cancel ends with its connection, and the tab goes on.</summary>
+    [Fact]
+    public async Task A_cancel_ends_the_reading_of_messages_about_a_run_that_does_not_listen()
+    {
+        await using var rig = new Rig();
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.AfterRun = async _ =>
+        {
+            var c = rig.Provider.Opened.Last();
+            reading.TrySetResult();
+            while (c.State == ConnectionState.Open) await Task.Delay(10, CancellationToken.None);
+            throw new InvalidOperationException("closed");
+        };
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT 1 AS a");
+        await reading.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(run);
+        Assert.Equal(ExecState.Done, (await rig.Done(run)).State);
+        rig.Provider.AfterRun = null;
+        await rig.Until(() => s.ExecLock.CurrentCount == 1);
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "SELECT 1 AS a"))).State);
+        Assert.Equal(2, rig.Provider.Opened.Count);
+    }
+
     [Fact]
     public async Task A_cancel_mid_statement_whose_driver_then_returns_normally_reports_the_run_as_cancelled()
     {

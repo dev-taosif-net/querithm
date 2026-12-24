@@ -324,6 +324,34 @@ public sealed class CassandraRunTests
         Assert.Equal(["SELECT 1"], fake.Prepared); // the default goes to the one Oracle has
     }
 
+    // ---------------------------------------------------------------- a result that fails part-way
+
+    /// <summary>
+    /// Pages of 10 and 100 rows came, the third did not (see PendingRowsTests). The text says that the rows shown are the
+    /// ones that came before, so they must be there.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_result_that_fails_between_pages_shows_the_rows_that_came(bool lost)
+    {
+        var pages = 0;
+        await using var server = new FakeCassandraServer();
+        server.Respond = async (q, peer) =>
+        {
+            if (!q.Text.StartsWith("SELECT n", StringComparison.Ordinal) || pages++ < 2) return await CassandraConnectionTests.Numbers(5_000)(q, peer);
+            if (lost) peer.Drop();
+            else await peer.ErrorAsync(0x2200, "the third page fails");
+            return true;
+        };
+        var (h, sid) = await OpenAsync(server);
+        await using var _ = h;
+        var ran = await h.RunAsync(sid, "SELECT n FROM t");
+        Assert.Equal(ExecState.Failed, ran.Done.State);
+        Assert.StartsWith(lost ? "The connection to the server was lost while the rows were being read. The rows shown are the ones that came before;" : "the third page fails", ran.Done.Error!.Message);
+        Assert.Equal(Enumerable.Range(0, 110).Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture)), ran.First());
+    }
+
     static async Task Eventually(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(30));

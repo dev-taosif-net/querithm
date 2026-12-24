@@ -196,6 +196,25 @@ public class MessageFloodTests
         Assert.True(events.FindLastIndex(e => e.Method == "query.messages") < events.FindIndex(e => e.Method == "query.done"));
     }
 
+    /// <summary>Phase D8: the trace a user asked for is not one of the messages a flood leaves out.</summary>
+    [Fact]
+    public async Task Messages_about_the_run_are_shown_after_a_flood()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText.Contains("PRINT")) for (var i = 0; i < MessageBatcher.MaxMessages + 5; i++) rig.Provider.Emit!(new ProviderMessage(Severity.Info, $"line {i}"));
+            return Task.FromResult(FakeResult.None);
+        };
+        rig.Provider.AfterRun = _ => Task.FromResult<IReadOnlyList<ProviderMessage>>([new(Severity.Info, "Trace: 1 event."), new(Severity.Info, "the event")]);
+        var id = rig.Run(rig.Open(), "PRINT 'x'");
+        Assert.Equal(ExecState.Done, (await rig.Done(id)).State);
+        var lines = Batches(rig.Notifier).Where(b => b.ExecutionId == id).SelectMany(b => b.Messages).Select(m => m.Message).ToList();
+        Assert.Equal(MessageBatcher.MaxMessages + 3, lines.Count);
+        Assert.Equal(["Trace: 1 event.", "the event"], lines.Skip(MessageBatcher.MaxMessages).Take(2));
+        Assert.StartsWith("5 more server messages were not shown", lines[^1]);
+    }
+
     [Fact]
     public async Task Errors_from_many_failing_statements_are_batched_too()
     {

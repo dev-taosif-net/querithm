@@ -35,9 +35,15 @@ public sealed record ExecuteOptions
     /// null takes the profile's, then LOCAL_ONE. Any other engine refuses a value.
     /// </summary>
     public string? Consistency { get; init; }
-    /// <summary>Phase D8 (Cassandra): SERIAL or LOCAL_SERIAL for the condition of a lightweight transaction; null leaves the server's default.</summary>
+    /// <summary>
+    /// Phase D8 (Cassandra): SERIAL or LOCAL_SERIAL for the condition of a lightweight transaction; null leaves the server's
+    /// default. Any other engine refuses a value.
+    /// </summary>
     public string? SerialConsistency { get; init; }
-    /// <summary>Phase D8 (Cassandra): ask the server to trace each statement and show the trace after the run; null = no. It costs work on the cluster.</summary>
+    /// <summary>
+    /// Phase D8 (Cassandra): ask the server to trace each statement and show the trace after the run; null or false = no. It costs
+    /// work on the cluster. Any other engine refuses true.
+    /// </summary>
     public bool? Tracing { get; init; }
 }
 

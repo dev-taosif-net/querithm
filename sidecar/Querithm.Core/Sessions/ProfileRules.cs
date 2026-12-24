@@ -187,8 +187,11 @@ public static class ProfileRules
         // Oracle: connect by SID instead of service name (the editor's "Connect by SID" writes "true" or "false").
         ["oracleSid"] = v => v is "true" or "false",
         // Cassandra: the consistency level the user's statements run with (CassandraConnections.ConsistencyNames; the test holds both lists together).
-        ["cassandraConsistency"] = v => v is "LOCAL_ONE" or "ONE" or "TWO" or "THREE" or "LOCAL_QUORUM" or "QUORUM" or "EACH_QUORUM" or "ALL" or "ANY",
+        ["cassandraConsistency"] = v => ConsistencyLevels.Contains(v),
     };
+
+    /// <summary>Cassandra's levels for a statement, for a profile and for one run (<see cref="Execution.RunOptionRules"/>): exactly these names.</summary>
+    public static readonly string[] ConsistencyLevels = ["LOCAL_ONE", "ONE", "TWO", "THREE", "LOCAL_QUORUM", "QUORUM", "EACH_QUORUM", "ALL", "ANY"];
 
     /// <summary>The option keys a profile may carry.</summary>
     public static IReadOnlyCollection<string> OptionKeys => OptionRules.Keys;

@@ -405,6 +405,7 @@ public sealed class ExecutionService : IAsyncDisposable
         // RPC input is untrusted: a negative row limit used to mean "unlimited" by accident (§7 Row fetch limits).
         if (options.MaxRows is < 0) throw QuerithmException.Invalid("The row limit must be 0 (no limit) or a positive number of rows.");
         var session = _sessions.Get(p.SessionId);
+        RunOptionRules.Check(options, session.Provider.Traits);
         var lostBefore = session.LostTransactions; // before the classification: a large script takes a moment
         var classification = session.Provider.Language.Classify(p.Sql);
         // §13 rule 7: the sidecar enforces the guards, not only the UI (the same check as plan.get and debug.attach).
@@ -848,6 +849,8 @@ public sealed class ExecutionService : IAsyncDisposable
                     }
                     catch { /* best effort */ }
             }
+            sw.Stop(); // the statements' time, without what is read about them now
+            if (conn.IsOpen) await AfterRunAsync(exec, session, conn.Db, Math.Clamp(batchIndex, 0, Math.Max(0, batches.Length - 1)), ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException || ct.IsCancellationRequested)
         {
@@ -977,6 +980,28 @@ public sealed class ExecutionService : IAsyncDisposable
             }
             exec.ReleaseRunState();
         }
+    }
+
+    /// <summary>
+    /// What the provider has to say of the whole run (Cassandra's trace). The statements have ended: whatever goes wrong here is
+    /// said and changes nothing else. The log gets no text of it, which may hold parts of the statement.
+    /// </summary>
+    async Task AfterRunAsync(Execution exec, Session session, DbConnection db, int batchIndex, CancellationToken ct)
+    {
+        var ended = Time.NowMs(); // the messages are about statements that end here, so the end the run shows does not come before them
+        IReadOnlyList<Contract.Providers.ProviderMessage> messages;
+        try { messages = await session.Provider.AfterRunMessagesAsync(db, ct).ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            _log.LogWarning("Execution {Id}: reading the messages about the run failed ({Kind})", exec.IdText, ex.GetType().Name);
+            messages = [new(Severity.Warning, "What the server recorded about this run could not be read.")];
+        }
+        // Asked for and bounded by the provider: a run that already sent all the messages it may still shows them.
+        foreach (var m in messages)
+            Message(exec, new ServerMessage
+            {
+                ExecutionId = exec.IdText, Severity = m.Severity == Severity.Error ? Severity.Warning : m.Severity, Message = m.Message, Number = m.Number, BatchIndex = batchIndex, Ts = ended,
+            }, server: false);
     }
 
     /// <param name="answered">Called once the server answered the batch, where that settles it (<see cref="Contract.Providers.EngineTraits.AnswerSettlesStatement"/>).</param>
@@ -1423,7 +1448,7 @@ public sealed class ExecutionService : IAsyncDisposable
         await WriteFrame(FrameKind.Schema, exec, ri, enc.ToIpc(null), ct).ConfigureAwait(false);
         FlushMessages(exec);
         _notifier.Notify("query.resultSet", new QueryResultSetEvent { ExecutionId = exec.IdText, ResultIndex = resultIndex, Schema = enc.Columns, BatchIndex = batchIndex, Edit = edit });
-        long row = 0;
+        long row = 0, sent = 0; // rows begun, rows taken for a frame
         var truncated = false;
         try
         {
@@ -1433,12 +1458,14 @@ public sealed class ExecutionService : IAsyncDisposable
                 enc.AppendRow(reader, row++);
                 if (enc.ShouldFlush)
                 {
+                    sent += enc.PendingRows;
                     using var batch = enc.Flush();
                     await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
                 }
             }
             if (enc.PendingRows > 0)
             {
+                sent += enc.PendingRows;
                 using var batch = enc.Flush();
                 await WriteFrame(FrameKind.Batch, exec, ri, enc.ToIpc(batch), ct).ConfigureAwait(false);
             }
@@ -1449,10 +1476,29 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         catch
         {
+            // The sums agree only when the read itself failed: every row begun is whole, and waits here or has gone out. After
+            // a row that broke off half-way (columns of unequal length), or a frame that did not go out, nothing more is sent.
+            if (enc.PendingRows > 0 && sent + enc.PendingRows == row && !ct.IsCancellationRequested) await SendPending(exec, enc, ri, ct).ConfigureAwait(false);
             exec.Results.TryRemove(resultIndex, out _);
             exec.Rechecks?.RemoveAll(r => r.ResultIndex == resultIndex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The rows that came before a read failed, still waiting for a full batch. The caller's error is the one the user must
+    /// see, so nothing here replaces it, and it waits no longer than <see cref="FrameDrainLimit"/>, or until Cancel.
+    /// </summary>
+    async Task SendPending(Execution exec, ResultSetEncoder enc, ushort resultIndex, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(FrameDrainLimit);
+        try
+        {
+            using var batch = enc.Flush();
+            await WriteFrame(FrameKind.Batch, exec, resultIndex, enc.ToIpc(batch), limit.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) { _log.LogWarning("Execution {Id}: the last rows before an error could not be sent: {Error}", exec.IdText, ex.GetType().Name); }
     }
 
     async ValueTask WriteFrame(byte kind, Execution exec, ushort resultIndex, ReadOnlyMemory<byte> payload, CancellationToken ct)

@@ -26,6 +26,7 @@ import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { clearRunScope, showCommentScope, showRunScope, type ScopeMode } from "../editor/runScope";
 import { selectionScopeOf, useSelectionScope } from "../editor/selectionScopeStore";
 import { RowLimitChip } from "./RowLimitChip";
+import { ConsistencyChip } from "./ConsistencyChip";
 import { estimatedPlanOnly, PER_RUN_PLAN_ONLY, planRefusal, toggleActualPlan, txRefusal } from "./runRefusal";
 import { DbTools } from "./DbTools";
 import { useSettings } from "../store/settings";
@@ -711,6 +712,7 @@ export function TopBar({ layout = "oneRow" }: { layout?: "oneRow" | "row2" }) {
         <div className="flex items-center gap-1.5">
           <LaunchStrip tab={tab} oneRow={oneRow} />
           <RowLimitChip />
+          <ConsistencyChip tab={tab} />
         </div>
         {/* Plan ▾ and Tx sit 4 px apart, not the toolbar's 12 px: with the caret's slack and Tx's own padding the full gap
             read as an empty hole between two neighbours. The transaction is last: opening one moves nothing else. */}

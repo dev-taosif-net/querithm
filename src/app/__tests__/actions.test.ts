@@ -2187,7 +2187,7 @@ describe("showPlan", () => {
     useTabs.getState().update(id, { sessionId: "s1" });
     await A.showPlan(id, mode);
     expect(h.rpc).not.toHaveBeenCalled();
-    expect(toasts()).toContain("Cassandra has no EXPLAIN, so there is no query plan to show.");
+    expect(toasts()).toContain("Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did.");
   });
   it.each(["estimated", "actual"] as const)("a server that reports no %s plan: the palette and the shortcut say its reason and send nothing", async (mode) => {
     const reason = "The login lacks SHOWPLAN permission in this database.";
@@ -2442,6 +2442,91 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     expect(await b).toMatchObject({ sessionId: "s2", executionId: "e-b" });
     expect(opens).toBe(1);
     expect(tabOf("t1").sessionId).toBe("s2");
+  });
+});
+
+// Phase D8 S7: Cassandra runs carry the tab's consistency levels and its Tracing toggle.
+describe("Cassandra runs", () => {
+  const ca: any = { id: "ca1", name: "Ca", engine: "cassandra", environment: "dev", auth: "password", options: { cassandraConsistency: "LOCAL_QUORUM" } };
+  const ca2: any = { ...ca, id: "ca2", name: "Ca2" };
+  const chosen = { consistency: "QUORUM", serialConsistency: "SERIAL", tracing: true };
+  const executed = () => h.rpc.mock.calls.filter((c) => c[0] === "query.execute");
+  beforeEach(() => {
+    useProfiles.setState({ profiles: [ms, pg, ca, ca2], groups: [] });
+    h.rpc.mockResolvedValue({ executionId: "e1" });
+    h.exec = { sql: "select 1", lineOffset: 1, isSelection: false };
+  });
+
+  it("send the tab's levels and tracing; unset levels go as null, for the sidecar to take the connection's", async () => {
+    const id = A.newQueryTab({ profileId: "ca1", text: "select 1" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    await A.runQuery(id);
+    expect(executed()[0][1].options).toMatchObject({ consistency: null, serialConsistency: null, tracing: false });
+    useTabs.getState().update(id, { busy: false, ...chosen });
+    await A.runQuery(id);
+    expect(executed()[1][1].options).toMatchObject(chosen);
+  });
+
+  it("a level chosen while the session still opens is the one the run asks for", async () => {
+    let opened!: (v: unknown) => void;
+    h.rpc.mockImplementation((m: string) => (m === "session.open" ? new Promise((r) => (opened = r)) : Promise.resolve(m === "query.execute" ? { executionId: "e1" } : undefined)));
+    const id = A.newQueryTab({ profileId: "ca1", text: "select 1" });
+    const p = A.runQuery(id);
+    await vi.waitFor(() => expect(opened).toBeTruthy());
+    useTabs.getState().update(id, { consistency: "QUORUM" });
+    opened({ sessionId: "s1", database: "shop", txState: "none" });
+    await p;
+    expect(executed()[0][1].options.consistency).toBe("QUORUM");
+  });
+
+  it.each(["ms1", "pg1"])("a tab on another engine (%s) sends none of them, whatever it holds", async (profileId) => {
+    const id = A.newQueryTab({ profileId, text: "select 1" });
+    useTabs.getState().update(id, { sessionId: "s1", ...chosen });
+    await A.runQuery(id);
+    expect(executed()[0][1].options).toMatchObject({ consistency: null, serialConsistency: null, tracing: null });
+  });
+
+  it("a duplicated tab keeps the levels and starts untraced", () => {
+    const a = A.newQueryTab({ profileId: "ca1", text: "x" });
+    useTabs.getState().update(a, chosen);
+    const b = A.duplicateTab(a)!;
+    expect(tabOf(b)).toMatchObject({ consistency: "QUORUM", serialConsistency: "SERIAL" });
+    expect(tabOf(b).tracing).toBeUndefined();
+  });
+
+  it.each(["ca2", "ms1"])("moving the tab to another connection (%s) drops the levels and tracing", async (to) => {
+    const id = A.newQueryTab({ profileId: "ca1" });
+    useTabs.getState().update(id, chosen);
+    await A.changeConnection(id, to);
+    expect(tabOf(id).profileId).toBe(to);
+    for (const k of ["consistency", "serialConsistency", "tracing"] as const) expect(tabOf(id)[k]).toBeUndefined();
+  });
+
+  it.each([
+    ["destructive", "Each write takes effect at once and cannot be rolled back."],
+    ["prodWrite", "Each write takes effect at once and cannot be rolled back."],
+    ["prodFirstRun", undefined],
+  ])("a %s confirmation carries the note about writes: %s", async (reason, note) => {
+    const id = A.newQueryTab({ profileId: "ca1", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    h.rpc.mockResolvedValue({ blocked: { reason, profileName: "Ca", server: "s", findings: [] } });
+    const p = A.runQuery(id);
+    await vi.waitFor(() => expect(dialogOf("guard")).toBeTruthy());
+    expect(dialogOf("guard").note).toBe(note);
+    answer("guard", false);
+    await p;
+    expect(executed()).toHaveLength(1);
+  });
+
+  it.each(["ms1", "pg1"])("the confirmations of other engines carry no note (%s)", async (profileId) => {
+    const id = A.newQueryTab({ profileId, text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1" });
+    h.rpc.mockResolvedValue({ blocked: { reason: "prodWrite", profileName: "P", server: "s", findings: [] } });
+    const p = A.runQuery(id);
+    await vi.waitFor(() => expect(dialogOf("guard")).toBeTruthy());
+    expect(dialogOf("guard").note).toBeUndefined();
+    answer("guard", false);
+    await p;
   });
 });
 
@@ -3412,6 +3497,23 @@ describe("Fetch all rows", () => {
     expect(useSettings.getState().maxRows).toBe(500);
     // A run with no row limit is never cut: nothing is kept for it.
     expect(executionData.get("e2")?.source).toBeUndefined();
+  });
+
+  it("asks for the levels the cut-off run asked for, not the ones the tab was set to since", async () => {
+    useProfiles.setState({ profiles: [ms, pg, { id: "ca1", name: "Ca", engine: "cassandra", environment: "dev", auth: "password" } as never], groups: [] });
+    const id = A.newQueryTab({ profileId: "ca1", database: "shop", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1", consistency: "QUORUM", serialConsistency: "LOCAL_SERIAL" });
+    h.exec = { sql: "select * from big", lineOffset: 1, isSelection: false };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    expect(executionData.get("e1")?.source).toMatchObject({ consistency: "QUORUM", serialConsistency: "LOCAL_SERIAL" });
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true });
+    executionData.get("e1")!.finishStream();
+    useTabs.getState().update(id, { consistency: "ONE", serialConsistency: undefined });
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+    expect(executed()[1][1].options).toMatchObject({ maxRows: 0, consistency: "QUORUM", serialConsistency: "LOCAL_SERIAL" });
   });
 
   it("asks the Production and destructive confirmations as any run does", async () => {

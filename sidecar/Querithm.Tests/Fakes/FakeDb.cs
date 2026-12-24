@@ -391,6 +391,11 @@ public sealed class FakeDbProvider : IDbProvider
         return AfterBatchText == null ? first : [.. first, .. AfterBatchText(batchText)];
     }
 
+    /// <summary>D8 S7 tests: messages about the whole run (Cassandra's trace), with the run's token.</summary>
+    public Func<CancellationToken, Task<IReadOnlyList<ProviderMessage>>>? AfterRun { get; set; }
+    public Task<IReadOnlyList<ProviderMessage>> AfterRunMessagesAsync(DbConnection connection, CancellationToken ct) =>
+        AfterRun?.Invoke(ct) ?? Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
+
     /// <summary>D4 S04 tests: every server-output switch Core asked for, in order.</summary>
     public ConcurrentQueue<bool> ServerOutputSets { get; } = new();
 
@@ -596,13 +601,16 @@ public sealed class FailingReader(DataTableReader inner, Exception fail) : DbDat
     public override DataTable? GetSchemaTable() => inner.GetSchemaTable();
 }
 
-/// <summary>A reader whose move to the next result set is the test's (a driver that blocks, or fails after a cancel).</summary>
-public sealed class HookedReader(DbDataReader inner, Func<CancellationToken, Task<bool>> nextResult) : DbDataReader
+/// <summary>
+/// A reader whose move to the next result set is the test's (a driver that blocks, or fails after a cancel); with
+/// <paramref name="read"/>, so is each row (given the inner reader's own read).
+/// </summary>
+public class HookedReader(DbDataReader inner, Func<CancellationToken, Task<bool>> nextResult, Func<Func<bool>, CancellationToken, Task<bool>>? read = null) : DbDataReader
 {
     public override bool NextResult() => nextResult(CancellationToken.None).GetAwaiter().GetResult();
     public override Task<bool> NextResultAsync(CancellationToken ct) => nextResult(ct);
-    public override bool Read() => inner.Read();
-    public override Task<bool> ReadAsync(CancellationToken ct) => Task.FromResult(inner.Read());
+    public override bool Read() => ReadAsync(CancellationToken.None).GetAwaiter().GetResult();
+    public override Task<bool> ReadAsync(CancellationToken ct) => read != null ? read(inner.Read, ct) : Task.FromResult(inner.Read());
     public override object this[int ordinal] => inner[ordinal];
     public override object this[string name] => inner[name];
     public override int Depth => inner.Depth;

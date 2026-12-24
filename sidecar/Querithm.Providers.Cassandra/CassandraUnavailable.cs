@@ -14,7 +14,8 @@ internal sealed class CassandraUnavailable : IPlanProvider, IDataEditDialect, II
 {
     public static readonly CassandraUnavailable Instance = new();
 
-    public const string PlanReason = "Cassandra has no EXPLAIN, so there is no query plan to show.";
+    /// <summary>The webview says the same words before anything is sent (<c>NO_PLANS</c> in <c>src/app/runRefusal.ts</c>); a test on each side holds the text.</summary>
+    public const string PlanReason = "Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did.";
     public const string DataEditReason =
         "Grid edits are not available for Cassandra yet: UPDATE and INSERT create a row when none exists, the server does not say how many rows changed, and a failed set of edits cannot be undone.";
     public const string ImportReason =

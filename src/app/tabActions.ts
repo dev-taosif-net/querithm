@@ -166,6 +166,7 @@ export function reopenClosed(index = 0): string | undefined {
         activate: snaps.length === 1, atEnd: s.index !== undefined,
       });
       if (nb && s.index !== undefined) workspaceHooks.place?.(nb, s.groupId, s.index);
+      if (nb && profile) useTabs.getState().update(nb, { consistency: s.consistency, serialConsistency: s.serialConsistency });
       last = nb ?? last;
       continue;
     }
@@ -177,6 +178,7 @@ export function reopenClosed(index = 0): string | undefined {
       // "" = no connection (undefined would inherit the active tab's).
       profileId: profile?.id ?? "", database: profile ? s.database : undefined,
       text: s.sql, title: s.title, filePath: partial ? undefined : s.filePath, boundObject: profile && !partial ? s.boundObject : undefined, readOnly: s.readOnly,
+      ...(profile ? { consistency: s.consistency, serialConsistency: s.serialConsistency } : {}),
       activate: snaps.length === 1, atEnd: s.index !== undefined,
     });
     if (s.index !== undefined) workspaceHooks.place?.(id, s.groupId, s.index);

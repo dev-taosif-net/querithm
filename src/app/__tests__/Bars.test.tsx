@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -47,6 +49,7 @@ import { useExecutions } from "../../store/executions";
 import { useConnections } from "../../store/connections";
 import { useDiag } from "../../store/diag";
 import { executionData } from "../../results/model";
+import { planRefusal } from "../runRefusal";
 import { busySource, resetBusy, trackBusy, txBusyKey, TX_BUSY } from "../busy";
 import { useSelectionScope } from "../../editor/selectionScopeStore";
 import { defaultSettings, useSettings } from "../../store/settings";
@@ -639,13 +642,19 @@ describe("TopBar: Plan and Tx follow what the server reports", () => {
     available(btn(/^Plan:/));
   });
 
+  it("the reason for no plan is the sidecar's, word for word", () => {
+    const cs = readFileSync(join(process.cwd(), "sidecar/Querithm.Providers.Cassandra/CassandraUnavailable.cs"), "utf8");
+    expect(cs).toContain(`public const string PlanReason = "${planRefusal({}, "cassandra", { profileId: "x1" }, "estimated")}";`);
+    expect(ENGINE_RUN_CAPS.cassandra.estimatedPlan.reason).toBe(planRefusal({}, "cassandra", { profileId: "x1" }, "actual"));
+  });
+
   it("Cassandra is the engine without any plan: Plan is greyed with the reason, before the server has said it too", async () => {
     expect(ENGINE_LIST.filter((e) => !ENGINE_RUN_CAPS[e].estimatedPlan.available)).toEqual(["cassandra"]);
     for (const caps of [ENGINE_RUN_CAPS.cassandra, {}]) {
       onEngine("cassandra", caps);
       render(<TopBar />);
       unavailable(btn(/^Plan:/));
-      expect(btn(/^Plan:/).getAttribute("title")).toContain("Cassandra has no EXPLAIN, so there is no query plan to show.");
+      expect(btn(/^Plan:/).getAttribute("title")).toContain("Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did.");
       await userEvent.setup().click(btn(/^Plan:/));
       expect(h.a.showPlan).not.toHaveBeenCalled();
       cleanup();
@@ -801,6 +810,18 @@ describe("TopBar: row 2 order, Format and Comment, Run's scope count", () => {
       "Plan: estimated plan, does not run the query", "Plan options", "Begin transaction (Tx)",
     ]);
     expect(names("App")).toEqual(["Go to table, proc, or command", "Query history", "Settings"]);
+  });
+
+  it("a Cassandra tab has the consistency level right after the row limit; no other engine's bar changes", () => {
+    for (const engine of ENGINE_LIST) {
+      useProfiles.setState({ profiles: [{ id: "x1", name: "X", engine, environment: "dev", auth: "none" } as any], groups: [] });
+      setTab({ profileId: "x1" });
+      render(<TopBar />);
+      const all = names("Query");
+      const at = all.findIndex((n) => n?.startsWith("Consistency:"));
+      expect(at).toBe(engine === "cassandra" ? all.findIndex((n) => n?.startsWith("Row limit:")) + 1 : -1);
+      cleanup();
+    }
   });
 
   it("with Production and an open transaction the order holds and the transaction comes last", () => {
