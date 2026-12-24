@@ -319,8 +319,9 @@ public sealed class CassandraIntegrationTests
         var sid = await h.OpenAsync(await TestCassandra.ProfileAsync(version));
         foreach (var keyspace in new[] { "querithm", "QuerithmMixed" })
         {
-            var tables = await SnapshotAsync(h, sid, keyspace);
-            Assert.All(tables, t => Assert.Equal((keyspace, ObjectKind.Table), (t.Schema, t.Kind)));
+            // The other kinds: CassandraMetadataIntegrationTests.
+            var tables = (await SnapshotAsync(h, sid, keyspace)).Where(o => o.Kind == ObjectKind.Table).ToArray();
+            Assert.All(tables, t => Assert.Equal(keyspace, t.Schema));
             foreach (var t in tables)
             {
                 var name = $"\"{keyspace}\".\"{t.Name.Replace("\"", "\"\"")}\"";
@@ -344,7 +345,7 @@ public sealed class CassandraIntegrationTests
                 Assert.Equal(["site", "day", "at", "sensor"], readings.Columns!.Where(c => c.Pk).OrderBy(c => c.Ordinal).Select(c => c.Name));
                 Assert.Equal("Readings of one site and day, newest first", readings.Comment);
                 Assert.Equal(version == "5.0", tables.Any(t => t.Name == "vector_types"));
-                Assert.DoesNotContain(tables, t => t.Name == "customers_by_city"); // a materialized view: S5
+                Assert.DoesNotContain(tables, t => t.Name == "customers_by_city");
             }
             else Assert.Equal(["OrderItems", "orderitems"], tables.Select(t => t.Name).Order(StringComparer.Ordinal));
         }
