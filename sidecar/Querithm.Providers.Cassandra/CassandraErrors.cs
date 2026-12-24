@@ -40,7 +40,7 @@ internal sealed class CassandraConnectionLostException(string message, bool mayH
     public bool MayHaveRun { get; } = mayHaveRun;
     /// <summary>
     /// The connection had gone before this request, which therefore never left, and no loss is left to tell: the user has read of it, or
-    /// Querithm closed the connection itself (a Cancel, the command's timeout, a reply it cannot read).
+    /// Querithm closed the connection itself (a Cancel, the command's timeout, a reply it cannot read, an error in the protocol itself).
     /// </summary>
     public bool LossWasTold { get; init; }
 }

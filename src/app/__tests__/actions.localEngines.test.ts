@@ -70,7 +70,8 @@ beforeEach(() => {
   h.models.clear();
   executionData.clear();
   h.rpc.mockReset();
-  h.rpc.mockResolvedValue(undefined);
+  // An engine restart reads the profiles again: the sidecar always answers with a list.
+  h.rpc.mockImplementation(async (m: string) => (m === "profile.list" ? useProfiles.getState().profiles : m === "group.list" ? [] : undefined));
   h.stream.mockReset();
   h.stream.mockReturnValue({ done: Promise.resolve(), cancel() {} });
   useTabs.setState({ tabs: {}, order: [], activeId: undefined, mru: [] });
