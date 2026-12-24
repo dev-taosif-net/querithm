@@ -288,7 +288,8 @@ public interface IDbProvider
     /// <summary>
     /// Phase D8: messages about the whole run, read once after its last statement (also one that failed) on a connection still open:
     /// what Cassandra's server traced. The time the run shows does not count it. The statements have ended, so a failure or a
-    /// Cancel here never changes how the run ended. None by default.
+    /// Cancel here never changes how the run ended. The provider bounds their number: they do not count toward the run's
+    /// limit on messages. None by default.
     /// </summary>
     Task<IReadOnlyList<ProviderMessage>> AfterRunMessagesAsync(DbConnection connection, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<ProviderMessage>>([]);

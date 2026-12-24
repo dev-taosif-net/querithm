@@ -995,11 +995,12 @@ public sealed class ExecutionService : IAsyncDisposable
             _log.LogWarning("Execution {Id}: reading the messages about the run failed ({Kind})", exec.IdText, ex.GetType().Name);
             messages = [new(Severity.Warning, "What the server recorded about this run could not be read.")];
         }
+        // Asked for and bounded by the provider: a run that already sent all the messages it may still shows them.
         foreach (var m in messages)
             Message(exec, new ServerMessage
             {
                 ExecutionId = exec.IdText, Severity = m.Severity == Severity.Error ? Severity.Warning : m.Severity, Message = m.Message, Number = m.Number, BatchIndex = batchIndex, Ts = Time.NowMs(),
-            });
+            }, server: false);
     }
 
     /// <param name="answered">Called once the server answered the batch, where that settles it (<see cref="Contract.Providers.EngineTraits.AnswerSettlesStatement"/>).</param>
