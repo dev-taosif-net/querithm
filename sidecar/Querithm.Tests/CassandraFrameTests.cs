@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -165,6 +167,44 @@ public sealed class CassandraFrameTests
         var buffer = Assert.Single(await Task.Run(Used));
         for (var i = 0; i < 50 && buffer.IsAlive; i++) { GC.Collect(); await Task.Delay(10); }
         Assert.False(buffer.IsAlive);
+    }
+
+    /// <summary>S10 stress: two idle connections held their last pages, 100 MB each. A socket keeps the memory of its last read.</summary>
+    [Fact]
+    public async Task An_idle_socket_does_not_hold_the_buffer_of_its_last_frame()
+    {
+        var ct = TestContextToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct);
+        using var server = await listener.AcceptTcpClientAsync(ct);
+        async Task<WeakReference> Used()
+        {
+            var sent = server.GetStream().WriteAsync(Frame(8, new byte[20 * 1024 * 1024]), ct).AsTask();
+            using var frame = await CqlFrameIO.ReadAsync(client.GetStream(), new byte[CqlFrameIO.HeaderBytes], ct);
+            await sent;
+            return new(frame.Buffer);
+        }
+        var buffer = await Task.Run(Used, ct);
+        for (var i = 0; i < 50 && buffer.IsAlive; i++) { GC.Collect(); await Task.Delay(10, ct); }
+        Assert.False(buffer.IsAlive);
+        Assert.True(client.Connected);
+    }
+
+    [Theory]
+    [InlineData(0), InlineData(1), InlineData(5), InlineData(9), InlineData(10), InlineData(8 * 1024 * 1024 + 5), InlineData(24 * 1024 * 1024 + 8)]
+    public async Task A_large_frame_is_read_to_its_last_byte_wherever_its_buffer_ends(int more)
+    {
+        var body = new byte[CassandraLimits.MaxKeptBuffer + more];
+        new Random(more).NextBytes(body);
+        foreach (var size in new[] { int.MaxValue, 1_000_003, 1024 * 1024 })
+        {
+            using var frame = await Read(Frame(8, body), size);
+            Assert.Equal((CqlOpcode)8, frame.Opcode);
+            Assert.Equal(1, frame.StreamId);
+            Assert.True(frame.Body.SequenceEqual(body), $"in pieces of {size}");
+        }
     }
 
     static CassandraProtocolException Refused(FakeCassandraServer.Body body, byte opcode = FakeCassandraServer.Result, byte flags = 0) =>

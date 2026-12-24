@@ -109,24 +109,30 @@ internal static class CqlFrameIO
         if (length < 0 || length > most) throw new CassandraProtocolException($"frame length {length}");
         var flags = (CqlFrameFlags)header[1];
         if ((flags & CqlFrameFlags.Compressed) != 0) throw new CassandraProtocolException("a compressed frame, which was not asked for");
+        var (opcode, streamId) = ((CqlOpcode)header[4], BinaryPrimitives.ReadInt16BigEndian(header.AsSpan(2)));
+        // A socket holds the memory of its last read until the next one, so an idle connection would keep a whole page alive
+        // (stress test of S10: 100 MB each). The end of a frame whose buffer is not pooled goes through the header's.
+        var end = length > CassandraLimits.MaxKeptBuffer ? length - HeaderBytes : length;
         var buffer = Take(Math.Clamp(length, 1, CassandraLimits.FirstBuffer));
         try
         {
             var read = 0;
             while (read < length)
             {
-                if (read == buffer.Length)
+                if (buffer.Length - read < Math.Min(HeaderBytes, length - read))
                 {
                     var bigger = Take(Math.Min(buffer.Length * 2L, length));
                     buffer.AsSpan(0, read).CopyTo(bigger);
                     GiveBack(buffer);
                     buffer = bigger;
                 }
-                var n = await stream.ReadAsync(buffer.AsMemory(read, Math.Min(buffer.Length, length) - read), ct).ConfigureAwait(false);
+                var into = read < end ? buffer.AsMemory(read, Math.Min(buffer.Length, end) - read) : header.AsMemory(0, length - read);
+                var n = await stream.ReadAsync(into, ct).ConfigureAwait(false);
                 if (n == 0) throw new EndOfStreamException("The server closed the connection in the middle of a reply.");
+                if (read >= end) header.AsSpan(0, n).CopyTo(buffer.AsSpan(read));
                 read += n;
             }
-            return new CqlFrame((CqlOpcode)header[4], flags, BinaryPrimitives.ReadInt16BigEndian(header.AsSpan(2)), buffer, length);
+            return new CqlFrame(opcode, flags, streamId, buffer, length);
         }
         catch
         {
