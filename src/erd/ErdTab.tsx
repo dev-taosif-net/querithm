@@ -191,9 +191,9 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
   const countingRows = useBusyKey(rowsKey);
   const exportingSvg = useBusyKey(exportKey("svg"));
   const exportingPng = useBusyKey(exportKey("png"));
-  // Counting every table's rows, and drawing a large diagram to PNG, take seconds: the buttons and the status bar say so.
   // Two things an engine may not have (Cassandra): foreign keys to draw, and a count that reads less than the whole cluster.
   const { foreignKeysRefusal, countRowsRefusal } = engineTraits(profile?.engine);
+  // Counting every table's rows, and drawing a large diagram to PNG, take seconds: the buttons and the status bar say so.
   const loadRowCounts = () => trackBusy(rowsKey, `Counting rows of ${graph.nodes.length} tables…`, countRows, { short: "Counting…" });
 
 

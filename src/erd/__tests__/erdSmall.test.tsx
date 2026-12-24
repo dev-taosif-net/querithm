@@ -125,6 +125,16 @@ describe("TableNodeCard", () => {
     expect(container.textContent).toContain("FK");
   });
 
+  it("a column's part in the key (Cassandra) stands beside the type and is never cut off", () => {
+    const t = { ...node(2), columns: [{ name: "at", type: "timestamp", role: "clustering ↓", pk: true, fk: false, notNull: true }, { name: "v", type: "int", pk: false, fk: false, notNull: false }] };
+    const spans = [...card(data({ table: t })).container.querySelectorAll("span")];
+    const role = spans.find((s) => s.textContent === "· clustering ↓")!;
+    expect(role.className).toContain("shrink-0");
+    expect(role.className).not.toContain("truncate");
+    expect(role.previousElementSibling?.textContent).toBe("timestamp");
+    expect(spans.find((s) => s.textContent === "int")!.nextElementSibling).toBeNull();
+  });
+
   it("styles selected, matched and dimmed states", () => {
     expect(card(data({ selected: true })).container.querySelector(".ring-accent\\/60")).not.toBeNull();
     cleanup();
