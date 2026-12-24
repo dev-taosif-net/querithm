@@ -74,10 +74,8 @@ export function rpcClient(child) {
   const fail = (error) => {
     if (ended) return;
     ended = error;
-    for (const open of [...pending.values(), ...listeners]) {
-      quiet(open.promise);
-      open.reject(error);
-    }
+    for (const p of pending.values()) { quiet(p.promise); p.reject(error); }
+    for (const l of [...listeners]) l.reject(error);
     pending.clear();
   };
   /** A caller that waits for something else first hears the reason there; a promise it never looks at must not end the script. */
@@ -86,7 +84,14 @@ export function rpcClient(child) {
   child.once("exit", (code, signal) => fail(new Error(`the sidecar ended (${signal ? `signal ${signal}` : `exit code ${code}`})`)));
   child.stdin.on("error", () => {}); // a write to a sidecar that has just ended: its exit is told above
   readline.createInterface({ input: child.stdout }).on("line", (line) => {
-    const m = JSON.parse(line);
+    let m;
+    try {
+      m = JSON.parse(line);
+    } catch {
+      // A sidecar that is killed while it writes leaves half a line; its exit then fails what waited for the rest.
+      if (!ended) console.log(`  the sidecar wrote a line that is no message: ${line.slice(0, 80)}`);
+      return;
+    }
     if (m.id != null && pending.has(m.id)) {
       const p = pending.get(m.id);
       pending.delete(m.id);
@@ -111,10 +116,10 @@ export function rpcClient(child) {
     if (ended) return quiet(Promise.reject(ended));
     const { promise, resolve, reject } = Promise.withResolvers();
     const drop = () => { clearTimeout(t); listeners.delete(l); };
-    const l = { pred, promise, drop, resolve: (p) => { drop(); resolve(p); }, reject: (e) => { drop(); reject(e); } };
+    const l = { pred, drop, resolve: (p) => { drop(); resolve(p); }, reject: (e) => { drop(); reject(e); } };
     const t = setTimeout(() => l.reject(new Error(`timeout after ${timeout} ms waiting for ${label}`)), timeout);
     listeners.add(l);
-    return promise;
+    return quiet(promise);
   };
   const stop = () => {
     ended ??= new Error("the sidecar was stopped");

@@ -32,7 +32,11 @@ export async function cassandraSmoke(s) {
     try {
       await walk(s, node);
     } finally {
-      cassandraNow(node, `DROP KEYSPACE IF EXISTS ${KEYSPACE};`);
+      try {
+        cassandraNow(node, `DROP KEYSPACE IF EXISTS ${KEYSPACE};`);
+      } catch (e) {
+        s.errors.push(`cassandra ${node.version}: ${KEYSPACE} was not dropped: ${e.message}`); // not thrown: it would hide why the workflow broke off
+      }
     }
   }
 }

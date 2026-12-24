@@ -298,8 +298,6 @@ function sidecarBin() {
   return builtSidecar;
 }
 
-/** The folders of the sidecars that were stopped, being removed (removeWhenGone); awaited before the run ends. */
-const removals = [];
 /** Folders for the length of the run, removed at its end, also when a metric ends it early. */
 const scratch = [];
 process.once("exit", () => {
@@ -312,7 +310,8 @@ function tempFolder(prefix) {
 
 /**
  * Minimal sidecar client: JSON-RPC over stdio + frame counting on the data socket. `kill` stops it and then removes its data
- * folder and every folder in `folders`; it need not be awaited, the end of the run does.
+ * folder and every folder in `folders`. Await it, in a `finally` above all: a metric that throws ends the run before anything
+ * that is not awaited is done.
  */
 async function startSidecar(extraEnv = {}) {
   const token = randomBytes(16).toString("hex");
@@ -331,8 +330,7 @@ async function startSidecar(extraEnv = {}) {
     stop();
     ds?.destroy();
     child.kill();
-    removals.push(removeWhenGone(child, folders));
-    return removals.at(-1);
+    return removeWhenGone(child, folders);
   };
   let ds;
   try {
@@ -341,7 +339,10 @@ async function startSidecar(extraEnv = {}) {
     await kill();
     throw e;
   }
-  ds.on("error", (e) => fail(new Error(`the sidecar's data socket broke: ${e.message}`)));
+  // A sidecar that ends takes its socket along: its exit, which says more, gets a moment to be the reason.
+  const broken = (why) => setTimeout(() => fail(new Error(why)), 500).unref();
+  ds.on("error", (e) => broken(`the sidecar's data socket broke: ${e.message}`));
+  ds.on("close", () => broken("the sidecar closed its data socket"));
   ds.write(token + "\n");
   let buf = Buffer.alloc(0);
   ds.on("data", (c) => {
@@ -489,7 +490,7 @@ async function capAndIdleMetrics() {
     const afterMb = rssMb(sc.child.pid);
     record("2b", afterMb - baseMb, { connectedMb: Math.round(baseMb), peakMb: Math.round(peakMb), afterMb: Math.round(afterMb) });
   } finally {
-    sc.kill();
+    await sc.kill();
   }
 }
 
@@ -814,7 +815,7 @@ async function engineMetrics() {
       pgMedian: Math.round(median(cold.pg) * 10) / 10, pgP95: Math.round(p95(cold.pg) * 10) / 10, samplesPerEngine: 15,
     });
   } finally {
-    sc.kill();
+    await sc.kill();
   }
   await orphanCheck();
 }
@@ -1450,7 +1451,7 @@ async function cockroachMetrics() {
     console.log(`  cockroach metrics failed: ${e.message}`);
     throw e;
   } finally {
-    sc.kill();
+    await sc.kill();
   }
 }
 
@@ -1698,7 +1699,7 @@ END;
     console.log(`  oracle metrics failed: ${e.message}`);
     throw e;
   } finally {
-    sc.kill();
+    await sc.kill();
   }
 }
 
@@ -1833,7 +1834,7 @@ async function clickhouseMetrics() {
   } finally {
     await call("session.close", { sessionId, force: true }).catch(() => {});
     await call("profile.delete", { profileId: admin.id }).catch(() => {});
-    sc.kill();
+    await sc.kill();
   }
   // #9f.clickhouse: the system.functions read happens once per server version per sidecar, in the first refresh, so each
   // sample is a new sidecar: its first full refresh of a small database minus its second.
@@ -1858,7 +1859,7 @@ async function clickhouseMetrics() {
         firsts.push(first);
         reads.push(first - second);
       } finally {
-        fresh.kill();
+        await fresh.kill();
       }
     }
     record("9f.clickhouse", median(reads), { samples: reads.map((x) => Math.round(x)), firstRefreshSamples: firsts.map((x) => Math.round(x)) });
@@ -2246,7 +2247,7 @@ async function tidbMetrics() {
     const t2 = await tier2Metric(sc, { dialect: "mySql", profileId: profile.id, database: TIDB.db, sessionId });
     record("5.tidb", t2.p95, t2);
   } finally {
-    sc.kill();
+    await sc.kill();
   }
 }
 
@@ -2457,7 +2458,7 @@ async function mysqlMetrics() {
     }
     await run(adminSid, `DROP DATABASE IF EXISTS ${MYSQL.db}; DROP DATABASE IF EXISTS q_bench_other;`);
   } finally {
-    sc.kill();
+    await sc.kill();
   }
 }
 
@@ -2932,6 +2933,5 @@ const completion = compareCompletion();
 if (completion.missing) stepErrors.push("completion baseline");
 const regressions = compare(file) + completion.regressions;
 console.log(`\nwrote ${path.relative(root, file)} — ${failed} metric(s) outside target, ${regressions} regression(s)${uiError ? ", ui metrics FAILED" : ""}${stepErrors.length ? `, ${stepErrors.join(" and ")} metrics FAILED` : ""}`);
-await Promise.all(removals);
 await removeFolders(scratch);
 process.exit(regressions > 0 || uiError || stepErrors.length > 0 ? 1 : 0);

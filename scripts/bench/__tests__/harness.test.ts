@@ -84,6 +84,7 @@ const sidecar = () => {
       if (method === "fail") say({ id, error: { message: "no such thing" } });
       if (method === "start") { say({ method: "work.done", params: { id: 5 } }); say({ id, result: { id: 5 } }); }
       if (method === "die") process.exit(7);
+      if (method === "cut") process.stdout.write('{"id":' + id + ',"result":"ha', () => process.exit(7));
     });`], { stdio: ["pipe", "pipe", "ignore"] });
   cleanups.push(() => c.kill("SIGKILL"));
   return c;
@@ -98,6 +99,17 @@ describe("rpcClient", () => {
     const done = (m: string, p: { id: number }) => m === "work.done" && p.id === id;
     expect(await until(done, 5_000, "the end", true)).toEqual({ id: 5 });
     await expect(until(done, 50, "the end")).rejects.toThrow("timeout after 50 ms waiting for the end");
+  });
+
+  it("fails a call whose answer was cut short by the sidecar's end", async () => {
+    const { call } = rpcClient(sidecar());
+    await expect(call("cut")).rejects.toThrow("the sidecar ended (exit code 7)");
+  });
+
+  it("does not end the script over a time limit that nobody looks at", async () => {
+    const { until } = rpcClient(sidecar());
+    until(() => false, 10, "a wait nobody looks at"); // an unhandled rejection would fail the test run
+    await expect(until(() => false, 30, "the end")).rejects.toThrow("timeout after 30 ms waiting for the end");
   });
 
   it("fails what waits, and all that comes later, as soon as the sidecar has ended", async () => {
