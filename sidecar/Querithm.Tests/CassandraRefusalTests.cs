@@ -17,7 +17,7 @@ namespace Querithm.Tests;
 public sealed class CassandraRefusalTests
 {
     const string Transactions = "Cassandra has no transactions that can be rolled back: each statement takes effect when it runs. Use BEGIN BATCH … APPLY BATCH to send writes together.";
-    const string Plan = "Cassandra has no EXPLAIN, so there is no query plan to show.";
+    const string Plan = "Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did.";
     const string GridEdit = "Grid edits are not available for Cassandra yet: UPDATE and INSERT create a row when none exists, the server does not say how many rows changed, and a failed set of edits cannot be undone.";
     const string Import = "Import into Cassandra is not available yet: rows with an existing key are overwritten without a warning, and a failed import cannot be undone.";
     const string SchemaCompare = "Schema compare is not available for Cassandra yet.";
