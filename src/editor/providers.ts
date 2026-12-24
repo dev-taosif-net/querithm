@@ -897,7 +897,7 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
   }
 }
 
-/** Formats SQL: T-SQL in the sidecar (ScriptDom); PostgreSQL, SQLite, MySQL, DuckDB, Oracle and ClickHouse with the bundled sql-formatter. */
+/** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
   switch (dialect) {
@@ -910,8 +910,11 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
     // Oracle: sql-formatter's PL/SQL language on each SQL statement; PL/SQL units and / lines as written (D4 S06).
     case "oracle": return formatLocally(text, "plsql");
     case "clickHouse": return formatLocally(text, "clickhouse");
-    // sql-formatter knows no CQL (// comments, $$ bodies, maps): the text stays as written until Phase D8's own formatter.
-    case "cql": return { text };
+    // sql-formatter with a dialect of ours, on stand-ins for what it cannot read (cqlFormat.ts, Phase D8 S6).
+    case "cql": {
+      const [{ formatDialect }, { formatCqlScript }] = await Promise.all([import("sql-formatter"), import("./cqlFormat")]);
+      return formatCqlScript(text, { keywordCase: s.keywordCase, tabWidth: s.indentSize }, formatDialect);
+    }
     case "tsql":
       return rpc("lang.format", {
         text, dialect, options: { keywordCase: s.keywordCase, indentSize: s.indentSize, leadingCommas: s.leadingCommas, newlineBeforeJoin: s.newlineBeforeJoin },
