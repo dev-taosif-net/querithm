@@ -89,6 +89,19 @@ it("folds unquoted PostgreSQL aliases and table names without changing their mea
   expect(expandWildcardAtOffset(wrongCase, wrongCase.indexOf("*"), "pg", PG_IDX)).toBeNull();
 });
 
+it.each<["cql" | "pg", "type" | "func"]>([["cql", "type"], ["cql", "func"], ["pg", "func"]])("%s: a %s with the table's name is no second table", async (dialect, kind) => {
+  const { buildSchemaIndex } = await import("../completion/schemaIndex");
+  const column = (name: string, ordinal: number) => ({ name, type: "text", nullable: true, pk: false, identity: false, computed: false, ordinal });
+  const idx = buildSchemaIndex({
+    profileId: "p", database: "shop", status: "fresh", fks: [],
+    objects: [
+      { id: 1, schema: "shop", name: "address", kind: "table", columns: [column("id", 1), column("town", 2)] },
+      { id: 2, schema: "shop", name: "address", kind, columns: [column("street", 1)] },
+    ],
+  }, dialect, ["shop"]);
+  for (const sql of ["SELECT * FROM address", "SELECT * FROM shop.address"]) expect(expandWildcardAtOffset(sql, sql.indexOf("*"), dialect, idx)?.text).toBe("id, town");
+});
+
 describe("projection head before the star", () => {
   const cols = "OrderId, CustomerId, OrderDate, TotalAmount, Status";
   it.each([

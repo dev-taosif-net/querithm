@@ -2,7 +2,7 @@ import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import type { Dialect } from "../ipc/contract";
 import type { SchemaIndex } from "./completion/types";
 import { getStream, type Token } from "./completion/lexer";
-import { tableHit } from "./completion/schemaIndex";
+import { RELATION_KINDS, tableHit } from "./completion/schemaIndex";
 import { quoteIdentifier as q } from "./completion/quoteIdentifier";
 import { lastStartingBefore, scan, W } from "./completion/scanner";
 import { DIALECTS, foldIdentifier, nameKey } from "../engines";
@@ -169,8 +169,9 @@ function expandWildcardAtOffsetInRegion(
       let match = hit?.obj;
       if (match && folds && hit!.idx === schema && table.schema === undefined) {
         // A bare name only other schemas have: the one that has it, or none (a choice would be a guess).
+        // A function or a type may have the table's name (Cassandra, PostgreSQL); it is no other table to choose from.
         const candidates = (schema.byName.get(table.name.toLowerCase()) ?? []).filter((o) =>
-          o.name === table.name && (table.schema === undefined || o.schema === table.schema));
+          RELATION_KINDS.has(o.kind) && o.name === table.name && (table.schema === undefined || o.schema === table.schema));
         const defaults = candidates.filter((o) => o.schema === schema.defaultSchema);
         const matches = table.schema === undefined && defaults.length ? defaults : candidates;
         match = matches.length === 1 ? matches[0] : undefined;
