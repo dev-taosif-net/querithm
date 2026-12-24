@@ -140,8 +140,8 @@ jobs:
       # cluster (--profile tidb-cluster) runs in the opt-in tidb-cluster job below.
       # Phase D5: --profile clickhouse adds ClickHouse 26.8 (about 400 MB RAM, healthy in seconds) for the ClickHouse suites and
       # the bench's ClickHouse metrics (3 / 15 / 9 / 9b.clickhouse).
-      # Phase D8: --profile cassandra adds Cassandra 5.0 (TLS) and 4.1 (1 GB heap, 2 GB limit each); the first start loads
-      # 1,000,000 rows on each node and is healthy after about a minute on a laptop.
+      # Phase D8: --profile cassandra adds Cassandra 5.0 (TLS) and 4.1 (1 GB heap, 2 GB limit each); the first start makes
+      # 615 tables and loads 1,000,000 rows on each node: healthy after 162 s and 150 s on a laptop, both at once.
       - run: docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse --profile cassandra up -d --build --wait || (sleep 20 && docker compose -f scripts/bench/docker/compose.yml --profile oracle --profile cockroach --profile tidb --profile clickhouse --profile cassandra ps)
       # Sign-in, rights, seed and TLS as the nodes themselves see them, before the suites use them.
       - run: |
