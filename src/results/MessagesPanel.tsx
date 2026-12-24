@@ -6,7 +6,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } fr
 import { useTabs, type TabState } from "../store/tabs";
 import { useExecutions, type ExecutionView } from "../store/executions";
 import { useProfiles } from "../store/profiles";
-import { engineTraits } from "../engines";
+import { engineTraits, type EngineTraits } from "../engines";
 import { toast } from "../store/ui";
 import { Icon } from "../app/icons";
 import { Chips, PanelFooter, PanelRow, Seg, SplitButton, usePanelWidth } from "../app/panelKit";
@@ -369,7 +369,7 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
       )}
       {!traits.statisticsIo && !view.notRun && (
         <div className="px-3 py-0.5 font-sans text-[12px] text-muted" data-q-capability="statistics">
-          Read statistics are SQL Server only (STATISTICS IO / TIME); on {traits.shortLabel}, Plan › Actual shows the work per operator.
+          Read statistics are SQL Server only (STATISTICS IO / TIME){workShown(traits)}.
         </div>
       )}
       {sets.length > 0 && (
@@ -384,6 +384,12 @@ function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; 
       )}
     </div>
   );
+}
+
+/** What the engine has instead of read statistics, as the end of that sentence: nothing where there is no such thing. */
+function workShown(t: EngineTraits): string {
+  if (t.queryTracing) return `; on ${t.shortLabel}, Tracing shows the steps a statement needed`;
+  return t.actualPlan === "none" ? "" : `; on ${t.shortLabel}, Plan › Actual shows the work per operator`;
 }
 
 export function fmtMs(ms?: number | null) {

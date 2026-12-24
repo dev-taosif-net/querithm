@@ -21,6 +21,14 @@ internal static class CassandraLimits
 {
     /// <summary>The protocol's own limit. A page of 10 rows can rightly reach 160 MB (10 cells of 16 MB, the largest write).</summary>
     public const int MaxFrameBytes = 256 * 1024 * 1024;
+    /// <summary>A frame that comes before the connection is open: nobody knows yet who answers, and what is asked for has a few kilobytes.</summary>
+    public const int MaxSignInFrameBytes = 1024 * 1024;
+    /// <summary>What a page gives to ask for the next one. A real one holds a key: 64 KB for the partition's, and as much for each clustering column.</summary>
+    public const int MaxPagingStateBytes = 1024 * 1024;
+    /// <summary>One read of the catalog, whose rows are all kept: the cells' bytes, and <see cref="CellCost"/> for each cell.</summary>
+    public const long MaxCatalogBytes = 256 * 1024 * 1024;
+    /// <summary>About what an empty cell costs this process.</summary>
+    public const int CellCost = 64;
     /// <summary>The first read buffer; it doubles while bytes keep arriving.</summary>
     public const int FirstBuffer = 64 * 1024;
     public const int MaxColumns = 32_768;
@@ -65,16 +73,17 @@ internal static class CqlFrameIO
 
     /// <summary>
     /// Reads one frame. Throws <see cref="EndOfStreamException"/> when the server closed the connection and
-    /// <see cref="CassandraProtocolException"/> when the bytes are no v4 reply; the caller drops the connection either way.
+    /// <see cref="CassandraProtocolException"/> when the bytes are no v4 reply, or more than <paramref name="most"/>; the caller
+    /// drops the connection either way.
     /// </summary>
-    public static async ValueTask<CqlFrame> ReadAsync(Stream stream, byte[] header, CancellationToken ct)
+    public static async ValueTask<CqlFrame> ReadAsync(Stream stream, byte[] header, CancellationToken ct, int most = CassandraLimits.MaxFrameBytes)
     {
         var got = await stream.ReadAtLeastAsync(header.AsMemory(0, HeaderBytes), HeaderBytes, throwOnEndOfStream: false, ct).ConfigureAwait(false);
         // Looked at first: a TLS server answers plain text with an alert of 7 bytes, less than a header.
         if (got > 0 && header[0] != ResponseV4) throw new CassandraProtocolException($"first byte 0x{header[0]:X2}") { FirstByte = header[0] };
         if (got < HeaderBytes) throw new EndOfStreamException("The server closed the connection.");
         var length = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(5));
-        if (length is < 0 or > CassandraLimits.MaxFrameBytes) throw new CassandraProtocolException($"frame length {length}");
+        if (length < 0 || length > most) throw new CassandraProtocolException($"frame length {length}");
         var flags = (CqlFrameFlags)header[1];
         if ((flags & CqlFrameFlags.Compressed) != 0) throw new CassandraProtocolException("a compressed frame, which was not asked for");
         var buffer = ArrayPool<byte>.Shared.Rent(Math.Clamp(length, 1, CassandraLimits.FirstBuffer));

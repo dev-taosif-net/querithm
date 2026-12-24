@@ -71,7 +71,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
     {
         var connection = command.Owner;
         var w = connection.Request(statement.PreparedId != null ? CqlOpcode.Execute : CqlOpcode.Query,
-            command.Tracing && connection.Traces.Ask(this) ? CqlFrameFlags.Tracing : CqlFrameFlags.None);
+            command.Tracing && connection.Traces.Ask(this, command.HoldsSecret) ? CqlFrameFlags.Tracing : CqlFrameFlags.None);
         if (statement.PreparedId is { } id) w.ShortBytes(id);
         else w.LongString(statement.Text);
         CassandraConnection.WriteParameters(w, command.Consistency, command.SerialConsistency, statement.Values, pageSize, _state);
@@ -152,7 +152,7 @@ internal sealed class CassandraDataReader : DbDataReader
     Exception? _failed;
     int _row = -1;
     int _next;
-    long _read;
+    long _read, _bytes;
     bool _closed;
 
     public CassandraDataReader(CassandraCommand command, CassandraPages pages, CqlResult first, CancellationToken run)
@@ -183,6 +183,9 @@ internal sealed class CassandraDataReader : DbDataReader
         _applied = applied is [1];
         if (applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
     }
+
+    /// <summary>What the rows so far cost a caller that keeps them (<see cref="CassandraLimits.MaxCatalogBytes"/>).</summary>
+    internal long Cost => _bytes + _read * _columns.Length * CassandraLimits.CellCost;
 
     public override int FieldCount => _columns.Length;
     public override bool HasRows { get; }
@@ -250,6 +253,7 @@ internal sealed class CassandraDataReader : DbDataReader
         }
         catch (CassandraProtocolException ex) { throw Unreadable(ex); }
         _next += r.Position;
+        _bytes += r.Position;
         _row++;
         _read++;
     }

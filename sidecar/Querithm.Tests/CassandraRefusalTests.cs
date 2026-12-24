@@ -143,6 +143,25 @@ public sealed class CassandraRefusalTests
             Assert.NotNull(ProfileRules.Check(With(level), p));
     }
 
+    /// <summary>What Core asks an engine once and builds on (plan §5.2).</summary>
+    [Fact]
+    public async Task What_the_provider_says_of_itself()
+    {
+        IDbProvider p = new CassandraProvider();
+        Assert.True(p.StopOnBatchError);
+        Assert.True(p.CloseAbortsCommand);
+        Assert.Equal(ConnectionLifetime.Pooled, p.LifetimeFor(new Profile { Id = "p", Name = "c", Engine = Engine.Cassandra, Host = "h", Auth = AuthKind.Password }));
+        Assert.False(p.DatabaseScopedConnections);
+        Assert.Null(p.LinkedServers);
+        Assert.Null(p.RenameScripts);
+        Assert.Null(p.Traits.DefaultDatabase);
+        Assert.Null(p.Traits.DefaultSchema);
+        Assert.False(p.Traits.ReadsRemainingRows);
+        await using var none = new CassandraConnection(CassandraConnections.SettingsOf(new Profile { Id = "p", Name = "c", Engine = Engine.Cassandra, Host = "h", Auth = AuthKind.Password }, null, null));
+        Assert.Null(await p.GetSpidAsync(none, CancellationToken.None));
+        Assert.Null(p.CurrentDatabase(none));
+    }
+
     /// <summary>cqlsh commands never reach the server, and say what to do instead.</summary>
     [Theory]
     [InlineData("COPY t TO 'x.csv'", CqlRefusals.Copy)]

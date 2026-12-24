@@ -584,8 +584,8 @@ offset of 0 in the sibling column (the server keeps no zone); date → Date32; t
 timeuuid → text; blob → bytes, shown as hex; text, ascii and varchar → text that may be cut (`TruncatedFlagColumn`);
 list, set, map, tuple, UDT and vector → one text cell in CQL's own literal syntax (`['a', 'it''s']`, `{street: 'Main',
 zip: 12}`), which may be cut too. `q:typeName` is the type as CQL writes it, without `frozen`, which a result does not
-name. A value with no bytes is not null: text and blob show it as empty, another type ends the result and says how to
-see it (`bigintAsBlob(c)`), and so does a date or time outside the years 1 to 9999. Values for bind markers travel as
+name. A value with no bytes is not null: text, blob and what travels as text (varint, decimal, inet) show it as empty,
+another type ends the result and says how to see it (`bigintAsBlob(c)`), and so does a date or time outside the years 1 to 9999. Values for bind markers travel as
 text and are written as the type the server names when the statement is prepared; the run dialog asks for `?` by
 position (`?1`) and for `:name` once each (`src/editor/completion/cqlParams.ts`, the sidecar's `CqlMarkers`, both
 tested with the servers' own answers).
@@ -2840,7 +2840,10 @@ Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Se
    full connection string. A log scrubber replaces `Password=...`, `pwd=...`, any key ending in password / passphrase / pwd / secret,
    token and api key (with `=` or `:`, quoted or braced values whole, also in escaped JSON, JSON arrays, `--password x`
    arguments and URL-encoded text), a CQL map's secret (`{'password': 'x'}`, `m['password'] = 'x'`, `m['password'] != 'x'`), URI userinfo (`scheme://user:pw@`), `Authorization: ...` and any value equal to a known
-   secret (replaced first, longest first, with its URL-encoded and base64 forms; at least 3 characters) with `***`. Deleting a profile deletes every one of its
+   secret (replaced first, longest first, with its URL-encoded and base64 forms; at least 3 characters) with `***`. Its time
+   may not grow with the square of the text (`LogScrubberShapesTests.A_long_text_takes_no_longer_than_its_length`): a server chooses
+   its error texts, and every one passes here. So the end of a value is looked for over 1,000 characters; beyond that the rest of the
+   line or of the text is hidden with it. Deleting a profile deletes every one of its
    keyring entries in the shell, after the sidecar closed its sessions (L2). A secret typed in SQL (`ALTER LOGIN … PASSWORD`,
    `IDENTIFIED BY`, `CREATE SECRET … SECRET`, a credential's `SECRET`, …) is masked as `<redacted>` on the engine's tokens
    before query history or the monitor's text store keep the text (`IDialectService.RedactSecrets`, L4) — not a literal in
@@ -2884,6 +2887,11 @@ Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Se
    server's own name, and nothing but the TLS greeting is sent before that. A connection that closes there without an answer is
    told as an address that the SSH server may not reach. No encryption mode is suggested for it: an outage looks the same, and
    "choose Disable" would send the password unencrypted.
+   What a Cassandra server sends is bounded (`CassandraLimits`): 1 MB a frame until the connection is open and 256 MB after it, a
+   length never sizes a buffer, and there are limits on columns, type depth, cells, numbers, warnings and the paging state. One read
+   of a catalog table ends at 256 MB as the server sends it. The server keeps the text and the parameters of a traced statement for
+   a day in a table that other roles may read, so a statement that names a secret beside any value, or has a credential in a string, a
+   comment or a parameter, is not traced (`CqlRedaction.MayCarrySecret`, wider than what the history masks), and Messages says so.
 3. **Auth kinds in v1:** SQL login, Windows integrated (Windows only), Kerberos, Microsoft Entra
    ID (interactive, device code, access token), PostgreSQL password/SCRAM. Entra interactive uses
    the system browser. `none` (Phase D0a) is reserved for file and memory databases: never a fallback (`sql` stays the

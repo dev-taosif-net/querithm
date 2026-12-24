@@ -76,7 +76,7 @@ one request in flight. Fallback: an adapter over `CassandraCSharpDriver`.
 | `USE` | Belongs to the connection | Belongs to the whole `ISession`; safe only with one session per connection |
 | Cancel | We own the socket | `ISession` takes no `CancellationToken` |
 | SSH on macOS | One connection per open, as PostgreSQL | Refused: the driver reconnects later |
-| Values | Our decoder: a bad cell is one bad cell | Whole page decoded at once; read in its source: a tuple over 7 elements should throw, a null int in a tuple should show as 0, an empty int as an earlier value |
+| Values | Our decoder: a cell it cannot read ends the result with an error that names the column, never a guess | Whole page decoded at once; read in its source: a tuple over 7 elements should throw, a null int in a tuple should show as 0, an empty int as an earlier value |
 | Limits on hostile replies | Ours to set | No frame-size check found; type nesting recurses without a limit |
 | New dependencies | None | The driver plus LZ4, Newtonsoft.Json, System.Management, Dataflow and more; rooted whole for trimming |
 | Cost | We own protocol code: a guess of 1,200–1,800 lines, not measured | Less code, more workarounds |
@@ -317,7 +317,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 
 ## 8. Security (§13)
 
-- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle; under Encryption and beside both offers to switch to Require after a refused certificate) and Disable. Never fall back to plain text, and never fetch a certificate from an address the server's certificate names (.NET does by default). Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no 'prefer TLS' for Cassandra: choose Verify full, Verify CA, Require or Disable."
+- **TLS.** Verify full by default, on 9042; also Verify CA, Require (warned: the password can be read by someone in the middle; under Encryption and beside both offers to switch to Require after a refused certificate) and Disable. Never fall back to plain text, and never fetch a certificate from an address the server's certificate names (.NET does by default). Cassandra ships with client encryption off, so this error is common: "This server did not answer with TLS. Cassandra ships with client encryption off. Turn it on in cassandra.yaml, or choose Disable: your password and data then travel unencrypted." "Prefer" is refused: "There is no "prefer TLS" for Cassandra: choose Verify full, Verify CA, Require or Disable."
 - **Disable against a TLS-only server.** The server closes the socket without a reply: "The server closed the connection without an answer. It may accept only TLS: choose Verify full."
 - **Password.** Sent only after TLS is settled, only to the profile's endpoint, and only for sign-in methods we know. Otherwise: "This server asks for a sign-in method Querithm does not support. Only user name and password work."
 - **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked: the buffer grows as bytes arrive (a page of 10 rows can rightly reach 160 MB). An error may come on stream 0 instead of the request's. Paging state is opaque, never stored or logged.
@@ -655,7 +655,7 @@ files are not available yet; Querithm tells you why."
 
 | Risk | Answer |
 |---|---|
-| Our protocol client has a decoding bug and shows a wrong value | Type sheet against `cqlsh` on two versions; fuzz test; a value we cannot read is an error in its cell, never a guess |
+| Our protocol client has a decoding bug and shows a wrong value | Type sheet against `cqlsh` on two versions; fuzz test; a value we cannot read ends the result with an error that names its column (as §5.4 asks), never a guess |
 | The client costs more than expected | S0's time box and gate; the fallback keeps every other slice |
 | Users expect joins, transactions and plans | Every refusal says why and what to do instead |
 | Cassandra 6 ships first | Re-check protocol v4, `BEGIN TRANSACTION` and the 4.0 floor at S1 |

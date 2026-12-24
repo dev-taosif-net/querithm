@@ -315,6 +315,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         var flight = new Flight(command);
         using var limit = clock?.Start(ct);
         Stream stream;
+        int most;
         lock (_gate)
         {
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
@@ -323,6 +324,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
                 throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
+            most = _state == ConnectionState.Connecting ? CassandraLimits.MaxSignInFrameBytes : CassandraLimits.MaxFrameBytes;
             _flight = flight;
         }
         var id = request.StreamId;
@@ -333,7 +335,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             await stream.FlushAsync(token).ConfigureAwait(false);
             while (true)
             {
-                var reply = await CqlFrameIO.ReadAsync(stream, _header, token).ConfigureAwait(false);
+                var reply = await CqlFrameIO.ReadAsync(stream, _header, token, most).ConfigureAwait(false);
                 // An error may come on stream 0 instead of the request's, when the server could not read the request.
                 if (reply.Opcode == CqlOpcode.Error)
                     using (reply)

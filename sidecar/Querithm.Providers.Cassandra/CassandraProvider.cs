@@ -154,6 +154,7 @@ public sealed class CassandraProvider : IDbProvider
         if (CqlConsistencies.Parse(options.Consistency) is { } level) c.Consistency = level;
         c.SerialConsistency = CqlConsistencies.Parse(options.SerialConsistency);
         c.Tracing = options.Tracing == true;
+        c.HoldsSecret = c.Tracing && CassandraLanguageService.MayCarrySecret(c.CommandText, c.Parameters.Cast<DbParameter>().Select(p => p.Value as string));
     }
 
     /// <summary>The server's warnings and what a stopped request may still do. A product no fixture proves says so once per connection.</summary>

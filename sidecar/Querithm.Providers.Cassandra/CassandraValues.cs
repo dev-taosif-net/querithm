@@ -341,7 +341,7 @@ internal static class CassandraValues
         {
             // The parser's own reasons are plain words; .NET's may repeat the value, so they are left out (and not kept as the cause).
             var why = ex is CqlFormatException ? ": " + ex.Message : "";
-            throw new CassandraValueException($"The value given for {marker} is no {t}{why}. Write it like {Example(t)}.");
+            throw new CassandraValueException($"The value given for {marker} is no {CassandraErrors.Shorten(t.ToString(), 200)}{why}. Write it like {Example(t)}.");
         }
     }
 

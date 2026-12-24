@@ -111,6 +111,86 @@ public class LogScrubberShapesTests
         Assert.Contains("***", scrubbed);
     }
 
+    /// <summary>A key is found wherever a word begins, after a digit or a letter of another alphabet too.</summary>
+    [Theory]
+    [InlineData("1password=hidden-one;x", "1password=***;x")]
+    [InlineData("\u00e9token: hidden-two rest", "\u00e9token: *** rest")]
+    [InlineData("-x-api-key=hidden-three", "-x-api-key=***")]
+    public void A_key_behind_another_character_is_found(string input, string expected) => Assert.Equal(expected, LogScrubber.Scrub(input));
+
+    /// <summary>Such a key's value may be the name of the next key: the secret behind that one is masked as it was before.</summary>
+    [Theory]
+    [InlineData("1password: --password hidden-one", "1password: *** ***")]
+    [InlineData("v2token: Authorization: Basic aGlkZGVuLW9uZQ==", "v2token: *** ***")]
+    [InlineData("step2token: password= hidden-one", "step2token: ***")]
+    [InlineData("1my-password=hidden-one", "1my-password=***")]
+    [InlineData("a://b://c:hidden-one@h a://b:@h x://y:8443/p@q", "a://b:***@h a://b:***@h x://y:8443/p@q")]
+    [InlineData("password={hidden;one}}two};x", "password=***;x")]
+    [InlineData("--password password = ;hidden-one", "--password ***")]
+    public void A_key_inside_a_word_hides_no_other(string input, string expected) => Assert.Equal(expected, LogScrubber.Scrub(input));
+
+    /// <summary>The end of a value is looked for over 1,000 characters: what is longer hides more, never less.</summary>
+    [Fact]
+    public void A_value_without_a_near_end_hides_the_rest()
+    {
+        string x = new('x', 1_100), pairs = string.Concat(Enumerable.Repeat("}}", 600));
+        Assert.Equal("Password=***", LogScrubber.Scrub($"Password={{{x};hidden-tail}};Port=1"));
+        Assert.Equal("Password=***", LogScrubber.Scrub($"Password={{a{pairs}{x};hidden-tail}};Port=1"));
+        Assert.Equal("Password=***;Port=1", LogScrubber.Scrub($"Password={{{x[..900]};hidden-tail}};Port=1"));
+        Assert.Equal("Password=***;Port=1", LogScrubber.Scrub($"Password=a {x} hidden-tail;Port=1"));
+        Assert.Equal("Password=***\nnext", LogScrubber.Scrub($"Password=a {x} hidden-tail\nnext"));
+        Assert.Equal("Password=*** failed", LogScrubber.Scrub("Password=hidden-one failed"));
+        Assert.Equal("{\"password\":[\"***\"]", LogScrubber.Scrub("{\"password\":[\"hidden-one\", \"hidd")); // cut off
+        Assert.Equal($"{x}postgres://app:***@db/x", LogScrubber.Scrub($"{x}postgres://app:hidden-one@db/x"));
+    }
+
+    /// <summary>Each value a pattern found is masked wherever else it stands, also inside another one and URL-encoded.</summary>
+    [Fact]
+    public void A_value_is_masked_wherever_it_stands()
+    {
+        Assert.Equal("password=*** token=*** and ***, ***, x***y", LogScrubber.Scrub("password=hidden-one token=den-one-two and hidden-one-two, HIDDEN-ONE, xhidden-oney"));
+        Assert.Equal("token: *** in ?t=***&u=***", LogScrubber.Scrub("token: hid/den in ?t=hid%2Fden&u=hid/den"));
+    }
+
+    /// <summary>
+    /// Every log line and every error of a server passes through the scrubber: a text made to be slow must not stop the sidecar.
+    /// What grows with the square of the text takes seconds to hours here: "-_" 39 s at 20,000 characters, many different passwords
+    /// 23 s at this length.
+    /// </summary>
+    [Fact]
+    public void A_long_text_takes_no_longer_than_its_length()
+    {
+        const int length = 400_000; // a multiple of 4: a quarter of each text is timed when the whole took long
+        string[] units =
+        [
+            "-_", "a-", "a.", "a+", "a:", "_password", "password", "password ", "password=", "password=a ", "password='", "password=\"", "password={", "password={;", "password={}}", "password: ", "'password'", "'password':'", "'a", "\"", "\\", "\\\"",
+            "\\\"password", "\"password\":", "\"password\":[", "\"password\":\"", "--a", "--", "--password ", "--password", "\"--a", "access ", "access token", "access token=", "authorization: ", "a://", "a://b:", "a://b:c@", "a://b:1", "%41", "%", "['", "m['password']", "$$", "'pass':$$",
+            "1password", "1a-", "1password={;", "\u00e9password: ",
+        ];
+        (string Start, char Fill)[] tails = [("password:", ' '), ("password=", ' '), ("password", ' '), ("(using password:", ' '), ("password={", '}'), ("password=\"", '"'), ("\\\"password\\\":\\\"", '\\'), ("authorization:", ' '), ("--password", ' '), ("a://b:", '1'), ("1password:", ' '), ("\"password\":[", ' ')];
+        var slow = new List<string>();
+        static double Ms(string text)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            LogScrubber.Scrub(text);
+            return watch.Elapsed.TotalMilliseconds;
+        }
+        void Time(string name, string text)
+        {
+            var whole = Ms(text);
+            if (whole <= 2_000) return;
+            // A busy machine, or the square? Four times the text then takes sixteen times as long, not four.
+            var quarter = Enumerable.Range(0, 3).Min(_ => Ms(text[..(length / 4)]));
+            for (var run = 0; run < 2 && whole > 9 * quarter; run++) whole = Math.Min(whole, Ms(text));
+            if (whole > 9 * quarter) slow.Add($"{name}: {quarter:F0} ms, and {whole:F0} ms for four times the text");
+        }
+        foreach (var unit in units) Time(unit, string.Concat(Enumerable.Repeat(unit, length / unit.Length)));
+        foreach (var (start, fill) in tails) Time(start + fill, start + new string(fill, length));
+        Time("different passwords", string.Concat(Enumerable.Range(0, length / 16).Select(i => $"password=v{i:x5} ")));
+        Time("different tokens", string.Concat(Enumerable.Range(0, length / 14).Select(i => $"token: v{i:x5}\n")));
+        Assert.Empty(slow);
+    }
+
     [Fact]
     public void Text_without_secrets_and_empty_input_pass_through()
     {

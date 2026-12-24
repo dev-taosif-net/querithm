@@ -134,15 +134,19 @@ internal sealed class CassandraCatalog
 
     /// <summary>
     /// One of Querithm's own statements over the catalog. It runs at LOCAL_ONE, whatever the profile's level is, and its values are
-    /// bound. All of its pages are read.
+    /// bound. All of its pages are read, up to <paramref name="most"/> (<see cref="CassandraLimits.MaxCatalogBytes"/>).
     /// </summary>
-    public static async Task ReadAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct)
+    public static async Task ReadAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct, long most = CassandraLimits.MaxCatalogBytes)
     {
         await using var cmd = ((CassandraConnection)connection).OwnCommand(cql);
         cmd.CommandTimeout = ReadTimeoutS;
         foreach (var v in values) cmd.Parameters.Add(new CassandraParameter { ParameterName = "?", Value = v });
         await using var r = (CassandraDataReader)await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await r.ReadAsync(ct).ConfigureAwait(false)) row(r);
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (r.Cost > most) throw new CassandraValueException($"The server's catalog is larger than Querithm reads ({most / (1024 * 1024)} MB in one table).");
+            row(r);
+        }
     }
 
     /// <summary>

@@ -86,6 +86,8 @@ internal sealed class CassandraCommand(CassandraConnection connection) : DbComma
 
     /// <summary>The server is asked to trace the statement's requests (<see cref="CassandraTraces"/>); never Querithm's own around them.</summary>
     public bool Tracing { get; set; }
+    /// <summary>The statement's text or a parameter may be a password or another secret, told by the caller, who can read CQL: it is not traced.</summary>
+    public bool HoldsSecret { get; set; }
 
     /// <summary>
     /// The first page asks for as many rows as a page may have, for a read of Querithm's own: rows of the catalog are small, so nothing

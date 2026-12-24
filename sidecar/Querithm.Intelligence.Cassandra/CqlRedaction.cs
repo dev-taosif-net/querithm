@@ -28,6 +28,46 @@ internal static class CqlRedaction
             : redaction with { Secrets = redaction.Secrets.Concat(typed.Where(s => s.Length >= 3)).Distinct().OrderByDescending(s => s.Length).ToArray() };
     }
 
+    /// <summary>
+    /// Whether a statement may take a secret to a place where it stays, in its text or in <paramref name="values"/>, its parameters:
+    /// what a trace keeps on the server. Wider than <see cref="Apply"/>: a secret's name anywhere, together with a value or a marker,
+    /// is enough, and so is a comment, a string or a parameter that holds a credential.
+    /// </summary>
+    public static bool MayCarrySecret(string text, params IEnumerable<string?> values)
+    {
+        if (values.Any(v => v != null && HoldsSecret(v))) return true;
+        bool named = false, value = false;
+        var tokens = CqlTokenizer.Tokenize(text);
+        PgToken? before = null;
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            var t = tokens[i];
+            var isString = t.Kind is PgTokenKind.String or PgTokenKind.DollarString;
+            if (isString ? HoldsSecret(t.Text) : t.IsTrivia && SecretRedaction.HoldsCredential(t.Text)) return true;
+            if (t.IsTrivia) continue;
+            value |= isString || t.Kind is PgTokenKind.Param or PgTokenKind.Number || t.Text == ":";
+            named |= HoldsSecretName(Token(t)) && !(t.Is("TOKEN") && IsCall(tokens, i, before));
+            before = t;
+        }
+        return (named && value) || Apply(text).Text != text;
+    }
+
+    /// <summary>A secret's name, also inside a longer one: api_tokens, "apiKeys".</summary>
+    static bool HoldsSecretName(RedactToken t) => IsSecretKey(t) || (t.Named && t.Name.Replace("_", "", StringComparison.Ordinal) is var name && SecretEndings.Any(e => name.Contains(e, StringComparison.OrdinalIgnoreCase)));
+
+    /// <summary>token(id): the function, and not a table: INSERT INTO [ks.]token (id, …).</summary>
+    static bool IsCall(List<PgToken> tokens, int i, PgToken? before)
+    {
+        if (before is { } b && (b.Is("INTO") || b.Text == ".")) return false;
+        do i++; while (i < tokens.Count && tokens[i].IsTrivia);
+        return i < tokens.Count && tokens[i].Text == "(";
+    }
+
+    /// <summary>A string with a credential in it, or JSON with a secret's name: '{"apiToken": "x"}'.</summary>
+    static bool HoldsSecret(string text) => SecretRedaction.HoldsCredential(text) || (text.Contains('"') && InJson.Any(n => text.Contains(n, StringComparison.OrdinalIgnoreCase)));
+
+    static readonly string[] InJson = ["PASS", "SECRET", "TOKEN", "CREDENTIAL", "API_KEY", "APIKEY", "ACCESS_KEY", "ACCESSKEY", "PRIVATE_KEY", "PRIVATEKEY"];
+
     /// <summary>The words that can stand between a table, column or role called login and a string.</summary>
     static readonly HashSet<string> AfterName = new(["LIKE", "CONTAINS", "BETWEEN", "AS", "USING", "TO", "FROM", "OF"], StringComparer.OrdinalIgnoreCase);
 
