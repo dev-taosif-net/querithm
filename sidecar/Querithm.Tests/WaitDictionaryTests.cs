@@ -81,7 +81,7 @@ public class WaitDictionaryTests
             .Where(p => p.Contains($"{rid}-release", StringComparison.OrdinalIgnoreCase)).OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault();
         Assert.True(exe != null, $"No trimmed release sidecar under {publish} ({how}).");
         var psi = new ProcessStartInfo(exe!, "--self-test") { RedirectStandardError = true, RedirectStandardOutput = true };
-        using var p = Process.Start(psi)!;
+        using var p = SidecarProgram.Start(psi);
         var err = p.StandardError.ReadToEnd();
         Assert.True(p.WaitForExit(30_000));
         // Each module's line first, so a failure names the module (D4: "oracle FAILED" once broke only the exit code).
