@@ -24,7 +24,8 @@ const said = (d: Dialect, sql: string, idx = index(d)) => {
   return j && joinText(j).toLowerCase();
 };
 
-describe.each(Object.keys(SCHEMA) as Dialect[])("%s", (d) => {
+// CQL has no join: singleTable.test.ts checks that none is read there.
+describe.each((Object.keys(SCHEMA) as Dialect[]).filter((d) => d !== "cql"))("%s", (d) => {
   it("reads the columns compared, whichever side is written first, and points at the key", () => {
     for (const cond of ["e.id = t.opened_by|", "t.opened_by| = e.id", "|e.id = t.opened_by", "(e.id = t.opened_by)|"])
       expect(said(d, `SELECT * FROM tickets t JOIN employees e ON ${cond} WHERE t.id = 1`), cond).toBe("tickets.opened_by → employees.id");

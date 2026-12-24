@@ -4,6 +4,7 @@ import type { Special } from "./breadth";
 import type { Expected } from "./expected";
 import type { Follow } from "./follow";
 import type { Postfix } from "./postfix";
+import type { SinglePlace } from "./singleTable";
 
 export type Clause =
   | "select" | "from" | "join" | "on" | "where" | "groupBy" | "having" | "orderBy" | "exec" | "execArgs"
@@ -130,6 +131,8 @@ export interface CursorContext {
   expected?: Expected;
   /** A `(` was opened right before the word in a FROM clause (`FROM (|`, `JOIN (|`): a query comes there. */
   opensQuery?: boolean;
+  /** What can stand here in a dialect whose statements have one table (singleTable.ts); it alone says what the list holds. */
+  single?: SinglePlace;
   /** What can come next, from the tokens before the word (follow.ts); absent in a string or before any statement. */
   follow?: Follow;
   /** The special slot is inside a string literal or a comment (`nextval('|`, `SELECT /*+ |`). */
@@ -222,6 +225,8 @@ export interface SchemaIndex {
    * path, dbo after a SQL Server login's own default schema. Empty elsewhere.
    */
   searchPath?: string[];
+  /** The server's version text, where the snapshot has it (CQL's built-in functions go by it, cqlBuiltins.ts). */
+  serverVersion?: string;
   /**
    * MySQL / MariaDB / TiDB: the server's ANSI_QUOTES sql_mode (SchemaSnapshot.nameRules), so tier 1 lexes `"…"` as a name
    * as tier 2 does (lexer.ts withLexOptions). Absent elsewhere and without it.

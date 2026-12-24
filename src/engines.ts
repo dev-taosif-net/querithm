@@ -49,6 +49,11 @@ export interface DialectTraits {
    * EXISTS, a subquery or a CTE, and CQL has none of these.
    */
   sharedSnippets: boolean;
+  /**
+   * A statement reads or writes one table by its own name: no alias, join, subquery, UNION, HAVING, WITH, CASE or OR
+   * (CQL). Tier-1 completion then reads the statement flat (completion/singleTable.ts), not with the general scanner.
+   */
+  singleTableQueries: boolean;
 }
 
 /**
@@ -115,6 +120,9 @@ export function grammarDialect(d: Dialect): Exclude<Dialect, "cockroachDb"> {
   return d === "cockroachDb" ? "pg" : d;
 }
 
+/** The database is the schema (MySQL, ClickHouse, CQL's keyspace): `x.t` is the table t of the database x. */
+export const databaseIsSchema = (d: Dialect): boolean => DIALECTS[d].defaultSchema === null && !DIALECTS[d].loginSchema;
+
 const bracket = (name: string) => `[${name.replace(/]/g, "]]")}]`;
 const doubleQuote = (name: string) => `"${name.replace(/"/g, '""')}"`;
 const backtick = (name: string) => `\`${name.replace(/`/g, "``")}\``;
@@ -138,6 +146,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   pg: {
     label: "PostgreSQL",
@@ -153,6 +162,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: true,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   sqlite: {
     label: "SQLite",
@@ -167,6 +177,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   mySql: {
     label: "MySQL",
@@ -182,6 +193,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   duckDb: {
     label: "DuckDB",
@@ -198,6 +210,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   // Phase D4 (hidden engine). Unquoted names fold to UPPER case; the schema is the signed-in user's (or the one ALTER
   // SESSION SET CURRENT_SCHEMA names), which the sidecar reports, so none is assumed here. Oracle names cannot hold '"' at
@@ -217,6 +230,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: true,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   // Phase D5. A database is the schema level (as MySQL); names keep their case and compare exactly, quoted
   // or not; backticks (or double quotes) delimit them, and a backslash escapes inside strings and quoted names.
@@ -235,6 +249,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   // Phase D6: PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
   // Monaco language of its own, so a tab's completion and checks reach the CockroachDB provider. Names fold to lower case;
@@ -252,6 +267,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: true,
     loginSchema: false,
     sharedSnippets: true,
+    singleTableQueries: false,
   },
   // Phase D8 (hidden engine). A keyspace is the schema level; an unquoted name folds to lower case, a quoted one is exact.
   // Apostrophes and double quotes are doubled inside, and a backslash is itself.
@@ -269,6 +285,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     dollarQuotedBodies: false,
     loginSchema: false,
     sharedSnippets: false,
+    singleTableQueries: true,
   },
 };
 
@@ -341,6 +358,11 @@ export interface EngineTraits {
   serverOutput: boolean;
   /** What the thing a connection picks to work in is called: a database, or Cassandra's keyspace. */
   databaseNoun: "database" | "keyspace";
+  /**
+   * A tab often has none chosen (Cassandra): names are written with it, or follow a USE above them. Completion then knows
+   * the server's list (store/snapshots.ts serverIndex); on the other engines such a tab completes from the server alone.
+   */
+  databaseOptional: boolean;
   /** Each statement goes with a consistency level (Cassandra): the connection dialog offers one for the profile, the toolbar one per tab. */
   consistency: boolean;
   /** The server traces a single statement when asked (Cassandra's query tracing): Messages has a switch per tab. */
@@ -398,6 +420,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -438,6 +461,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -477,6 +501,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -516,6 +541,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -557,6 +583,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -606,6 +633,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: true,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -651,6 +679,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 1000,
@@ -696,6 +725,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -739,6 +769,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: true,
     serverOutput: false,
     databaseNoun: "database",
+    databaseOptional: false,
     consistency: false,
     queryTracing: false,
     selectTopRows: 100,
@@ -781,6 +812,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     monitor: false,
     serverOutput: false,
     databaseNoun: "keyspace",
+    databaseOptional: true,
     consistency: true,
     queryTracing: true,
     selectTopRows: 100,
@@ -832,6 +864,9 @@ export const DEFAULT_DIALECT: Dialect = ENGINES[DEFAULT_ENGINE].dialect;
 export function engineTraits(engine: Engine | null | undefined): EngineTraits {
   return ENGINES[knownEngine(engine)];
 }
+
+/** Whether an object's "columns" are the fields of a type (trait `typeFields`): nothing selects them, so they are no column list. */
+export const hasFields = (o: { kind: string }, engine: Engine | null | undefined): boolean => o.kind === "type" && engineTraits(engine).typeFields;
 
 export function dialectOf(engine: Engine | null | undefined): Dialect {
   return engineTraits(engine).dialect;

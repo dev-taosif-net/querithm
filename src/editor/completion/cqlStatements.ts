@@ -1,7 +1,7 @@
 // CQL statement boundaries in the webview (Phase D8), on tier-1 tokens: a port of the sidecar's CqlScript.Split, held to
 // the same answers by one fixture both suites read (__tests__/fixtures/cql-statements.json; CqlClassifierTests on the .NET
 // side). The sidecar still decides what runs: this only places the cursor's request (Execute current statement).
-import { getStream, type Token } from "./lexer";
+import { getStream, tokenize, type Token } from "./lexer";
 import { statementHolding } from "./oracleStatements";
 
 const isWord = (t: Token | undefined, w: string) => !!t && (t.kind === "keyword" || t.kind === "ident") && t.upper === w;
@@ -13,7 +13,13 @@ const isPlainWord = (t: Token | undefined) => !!t && (t.kind === "keyword" || t.
  */
 export function cqlStatements(text: string): { start: number; end: number }[] {
   const src = typeof text === "string" ? text : "";
-  const { code: T, comments } = getStream(src, "cql");
+  let { code: T, comments } = getStream(src, "cql");
+  // The shared stream ends an unclosed quoted name with its line; the server reads it to its closing quote, a `;` in it too.
+  if (T.some((t) => t.open && t.kind === "qident")) {
+    const all = tokenize(src, "cql", { longNames: true });
+    T = all.filter((t) => t.kind !== "comment");
+    comments = all.filter((t) => t.kind === "comment");
+  }
   const out: { start: number; end: number }[] = [];
   let start = -1, end = -1;
   let batch = false;
@@ -49,7 +55,9 @@ const WRITES = new Set(["INSERT", "UPDATE", "DELETE"]);
  * write there, or the first one when the cursor stands before it. INSERT, UPDATE and DELETE are reserved, so none is a name.
  */
 export function cqlStatementStart(text: string, offset: number): number {
-  const at = cqlStatementAt(text, offset);
+  const list = cqlStatements(text);
+  // On a comment above the first statement: that statement.
+  const at = statementHolding(list, text, offset) ?? list.find((s) => s.start > offset);
   if (!at) return offset;
   let found = -1;
   for (const t of getStream(text, "cql").code) {

@@ -1,6 +1,7 @@
 // Markdown for the editor's hover (L10): object, column, type and default names come from the server (or a schema file),
 // so none of them may add markup — a link, an image, emphasis, a table cell or a code fence of their own. Monaco renders
 // hover markdown untrusted (no command links, no HTML); these helpers keep the names themselves inert as well.
+import { keyRoleText } from "../explorer/keyRole";
 import type { IndexInfo, SnapColumn, SnapObject, SnapParam } from "../ipc/contract";
 
 /** One line: line breaks (CR, LF, NEL, U+2028/2029) become spaces, so a name cannot start a block of its own. */
@@ -63,10 +64,10 @@ export function mdFence(lang: string, content: string): string {
 
 // ---- object and column summaries: the hover and the completion details pane show the same text ----
 
-/** `schema.name` · *kind · note · N columns* (the note: enum, domain, extension · pg_trgm, materialized view …). */
-export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "columns" | "note">): string {
+/** `schema.name` · *kind · note · N columns* (the note: enum, domain, extension · pg_trgm, materialized view …). `fields`: its columns are a type's fields (engines.ts, `hasFields`). */
+export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "columns" | "note">, fields = false): string {
   const n = o.columns?.length ?? 0;
-  const count = n ? ` · ${n} ${n === 1 ? "column" : "columns"}` : "";
+  const what = fields ? "field" : "column", count = n ? ` · ${n} ${what}${n === 1 ? "" : "s"}` : "";
   const note = o.note ? ` · ${mdText(o.note)}` : "";
   return `**${mdText(`${o.schema}.${o.name}`)}** · *${mdText(o.kind)}${note}${count}*`;
 }
@@ -115,22 +116,24 @@ export function paramText(p: Pick<SnapParam, "name" | "type" | "output" | "hasDe
 /**
  * A table's columns as a markdown table (first `max`), plus a "…and N more" line. Styled by `.markdown-hover table` /
  * `.suggest-details table` in tokens.css: the name column in mono (a key column bold and tinted), the type as code,
- * nullable cells italic and muted so a required column reads at a glance.
+ * nullable cells italic and muted so a required column reads at a glance. A table whose columns have a part in its key
+ * (Cassandra) says that part instead: any other column may be without a value. `fields`: they are a type's fields.
  */
-export function columnsTable(columns: readonly SnapColumn[], max = 25): string[] {
+export function columnsTable(columns: readonly SnapColumn[], max = 25, fields = false): string[] {
   if (!columns.length) return [];
+  const keyed = columns.some((c) => keyRoleText(c)), what = fields ? "Field" : "Column";
   // A Description column only when one of the shown columns has a description (Phase 1 item 7), each cut to one short line.
   const described = columns.slice(0, max).some((c) => c.comment?.trim());
   const shown = columns.slice(0, max).map((c) => {
     const name = c.pk ? `**🔑 ${mdCell(c.name)}**` : mdCell(c.name);
-    const flags = [c.nullable ? "*null*" : "not null", c.identity ? "identity" : "", c.computed ? "computed" : ""].filter(Boolean).join(" · ");
+    const flags = keyed ? keyRoleText(c) ?? "" : [c.nullable ? "*null*" : "not null", c.identity ? "identity" : "", c.computed ? "computed" : ""].filter(Boolean).join(" · ");
     const text = c.comment?.trim() ?? "";
     const desc = described ? ` ${mdCell(text.length > 80 ? `${text.slice(0, 79)}…` : text)} |` : "";
     return `| ${name} | ${mdCell(c.type, true)} | ${flags} |${desc}`;
   });
-  const head = described ? "| Column | Type | Nullability | Description |\n|:---|:---|:---|:---|" : "| Column | Type | Nullability |\n|:---|:---|:---|";
+  const head = `| ${what} | Type | ${keyed ? "Key" : "Nullability"} |${described ? " Description |" : ""}\n|:---|:---|:---|${described ? ":---|" : ""}`;
   const out = [`${head}\n${shown.join("\n")}`];
-  if (columns.length > max) out.push(`*…and ${columns.length - max} more columns*`);
+  if (columns.length > max) out.push(`*…and ${columns.length - max} more ${what.toLowerCase()}s*`);
   return out;
 }
 

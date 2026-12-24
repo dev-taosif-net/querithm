@@ -55,6 +55,18 @@ describe("formatText per engine", () => {
     expect(r.text).toContain("# note");
   });
 
+  // D8 S6: CQL is laid out by a dialect of our own (cqlFormat.ts, cqlFormat.test.ts has the rest).
+  it("cql formats locally, keeps what the library cannot read, and says why when it leaves a script alone", async () => {
+    rpc.mockClear();
+    const r = await formatText("select a from t where id = 123e4567-e89b-12d3-a456-426614174000; // why\nselect $$ x  y $$ from t;", "cql");
+    expect(r.error).toBeFalsy();
+    expect(r.text.split(";").length - 1).toBe(2);
+    for (const s of ["\n    id = 123e4567-e89b-12d3-a456-426614174000", "// why", "$$ x  y $$"]) expect(r.text).toContain(s);
+    const open = await formatText("select 'a", "cql");
+    expect(open).toEqual({ text: "select 'a", error: expect.stringContaining("not closed") });
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
   // D4 S06: Oracle formats statement by statement (oracleFormat.ts).
   it("oracle keeps q'' literals, binds and every / line alone on its line; formats only plain SQL, never asks the sidecar", async () => {
     rpc.mockClear();

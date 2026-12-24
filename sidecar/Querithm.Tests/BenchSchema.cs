@@ -18,7 +18,7 @@ static class BenchSchema
         return dir ?? throw new InvalidOperationException("no repository root above the tests");
     }
 
-    /// <param name="file">pg, mssql, mysql, oracle, sqlite, duckdb, clickhouse, cockroachdb, tidb.</param>
+    /// <param name="file">pg, mssql, mysql, oracle, sqlite, duckdb, clickhouse, cockroachdb, tidb, cassandra.</param>
     public static (SchemaSnapshot Snapshot, string? Login) Load(string file)
     {
         var d = new Directives();
@@ -46,7 +46,16 @@ static class BenchSchema
             return new SnapObject
             {
                 Id = i + 1, Schema = t.Schema, Name = t.Name, Kind = t.Kind,
-                Columns = t.Columns.Count == 0 ? null : [.. t.Columns.Select((c, o) => new SnapColumn { Name = c.Name, Type = d.TypeText(TypeOf(c)), Nullable = c.Nullable, Identity = c.Identity, Pk = c.Pk, Ordinal = o + 1 })],
+                Columns = t.Columns.Count == 0 ? null : [.. t.Columns.Select((c, o) =>
+                {
+                    var column = new SnapColumn { Name = c.Name, Type = d.TypeText(TypeOf(c)), Nullable = c.Nullable, Identity = c.Identity, Pk = c.Pk, Ordinal = o + 1 };
+                    // As its driver gives them: the place in the key, no identity, and only a key column is never null.
+                    return !d.Cassandra ? column : column with
+                    {
+                        Identity = false, Nullable = c.Role == null, KeyRole = c.Role ?? (c.Static ? KeyRole.Static : null), KeyPosition = c.Role == null ? null : c.Position,
+                        KeyDescending = c.Role == KeyRole.Clustering ? c.Descending : null,
+                    };
+                })],
                 ReturnType = t.Returns,
             };
         }).ToArray();
@@ -60,7 +69,7 @@ static class BenchSchema
         public Func<string, string> Names = s => s;
         public readonly Dictionary<string, string> SchemaOf = [];
         public readonly Dictionary<string, string> Types = [];
-        public bool UseCommon, NoFks;
+        public bool UseCommon, NoFks, Cassandra;
 
         public string TypeText(string type)
         {
@@ -73,8 +82,10 @@ static class BenchSchema
     {
         public required string Name;
         public string? Type;
-        public bool Pk, Identity, Nullable;
+        public bool Pk, Identity, Nullable, Static, Descending;
         public string[]? Ref;
+        public KeyRole? Role;
+        public int Position;
     }
 
     sealed record Table(ObjectKind Kind, string Schema, string Name, string Key, List<Column> Columns, List<(string[] Columns, string Table, string[] Refs)> Fks, string? Returns);
@@ -84,13 +95,15 @@ static class BenchSchema
     {
         var parts = new List<string>();
         var cur = new StringBuilder();
-        var (depth, quote) = (0, '\0');
+        var (depth, angles, quote) = (0, 0, '\0');
         foreach (var c in s)
         {
             if (quote != '\0') { if (c == quote) quote = '\0'; }
             else if (c is '"' or '`') quote = c;
             else if (c == '(') depth++;
             else if (c == ')') depth--;
+            else if (c == '<') { depth++; angles++; }
+            else if (c == '>' && angles > 0) { depth--; angles--; } // else the end of an arrow
             else if (c == at && depth == 0) { parts.Add(cur.ToString().Trim()); cur.Clear(); continue; }
             cur.Append(c);
         }
@@ -118,11 +131,13 @@ static class BenchSchema
         var columns = new List<Column>();
         var fks = new List<(string[], string, string[])>();
         string[] key = [];
+        List<string> keyed = [];
         string[] Names(string s) => [.. Split(Inside(s), ',').Select(n => spell(Bare(n)))];
         foreach (var part in Split(list, ','))
         {
             var w = Split(part, ' ');
-            if (w[0].StartsWith("key(")) { key = Names(w[0]); continue; }
+            // key(a, b), and Cassandra's key((a, b), c desc): the parts of a composite partition key first.
+            if (w[0].StartsWith("key(")) { keyed = Split(Inside(w[0]), ','); key = [.. keyed.SelectMany(k => k[0] == '(' ? Names(k) : [spell(Bare(Split(k, ' ')[0]))])]; continue; }
             if (w[0].StartsWith("fk(")) { fks.Add((Names(w[0]), PathOf(w[2][..w[2].IndexOf('(')])[^1], Names(w[2]))); continue; }
             var c = new Column { Name = spell(Bare(w[0])) };
             for (var i = 1; i < w.Count; i++)
@@ -131,13 +146,21 @@ static class BenchSchema
                     case "pk": c.Pk = true; break;
                     case "identity": c.Identity = true; break;
                     case "null": c.Nullable = true; break;
+                    case "static": c.Static = true; break;
                     case "->": c.Ref = PathOf(w[++i]); break;
                     default: c.Type = w[i]; break;
                 }
             if (c.Type == null && c.Ref == null) c.Type = TypeByName(Bare(w[0]));
             columns.Add(c);
         }
-        foreach (var k in key) columns.First(c => c.Name == k).Pk = true;
+        var partition = keyed.Count > 0 && keyed[0][0] == '(' ? Names(keyed[0]).Length : 1;
+        for (var i = 0; i < key.Length; i++)
+        {
+            var c = columns.First(c => c.Name == key[i]);
+            (c.Pk, c.Role, c.Position) = (true, i < partition ? KeyRole.Partition : KeyRole.Clustering, i < partition ? i + 1 : i - partition + 1);
+            c.Descending = i >= partition && keyed[i - partition + 1].EndsWith(" desc");
+        }
+        foreach (var c in columns.Where(c => c.Pk && c.Role == null)) (c.Role, c.Position) = (KeyRole.Partition, 1);
         return (columns, fks);
     }
 
@@ -153,7 +176,7 @@ static class BenchSchema
             if (!common)
                 switch (word)
                 {
-                    case "engine": continue;
+                    case "engine": d.Cassandra = rest == "cassandra"; continue;
                     case "database": d.Database = rest; continue;
                     case "login": d.Login = rest; continue;
                     case "names": d.Names = rest == "pascal" ? s => string.Concat(s.Split('_').Select(w => w.Length == 0 ? w : char.ToUpperInvariant(w[0]) + w[1..])) : rest == "upper" ? s => s.ToUpperInvariant() : s => s; continue;
@@ -180,10 +203,10 @@ static class BenchSchema
                 continue;
             }
             var parts = Split(line, ':');
-            var view = word == "view";
-            var name = PathOf(view ? parts[0][5..].Trim() : parts[0]);
+            var kindOf = word switch { "view" => ObjectKind.View, "udt" => ObjectKind.Type, _ => ObjectKind.Table };
+            var name = PathOf(kindOf == ObjectKind.Table ? parts[0] : parts[0][word.Length..].Trim());
             var (columns, fks) = Columns(line[(line.IndexOf(parts[0], StringComparison.Ordinal) + parts[0].Length + 1)..], spell);
-            tables.Add(new Table(view ? ObjectKind.View : ObjectKind.Table, common ? d.SchemaOf.GetValueOrDefault(name[0]) ?? d.SchemaOf["*"] : name[0], spell(name[1]), name[1], columns, fks, null));
+            tables.Add(new Table(kindOf, common ? d.SchemaOf.GetValueOrDefault(name[0]) ?? d.SchemaOf["*"] : name[0], spell(name[1]), name[1], columns, fks, null));
         }
     }
 }

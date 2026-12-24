@@ -12,6 +12,7 @@ import {
   functionVerbs, reservedWords, statementKeywords,
 } from "./keywords";
 import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
+import { scanSingleTable } from "./singleTable";
 
 export { tokenize };
 export type { Token, TokenKind } from "./lexer";
@@ -2058,7 +2059,8 @@ export function scan(text: string, offset: number, dialect: Dialect, names?: Pic
   const src = typeof text === "string" ? text : "";
   const off = Math.max(0, Math.min(Number.isFinite(offset) ? offset : 0, src.length));
   try {
-    const ctx = scanImpl(src, off, knownDialect(dialect), 0, names?.nameMatch === "exactTables");
+    const known = knownDialect(dialect);
+    const ctx = DIALECTS[known].singleTableQueries ? scanSingleTable(src, off, known) : scanImpl(src, off, known, 0, names?.nameMatch === "exactTables");
     if (inNumberAt(src, off, knownDialect(dialect))) ctx.inNumber = true;
     return ctx;
   } catch {

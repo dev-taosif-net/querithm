@@ -36,6 +36,12 @@ describe("CQL bind markers", () => {
     expect(markers("SELECT {(a50e8400-e29b-41d4-a716-446655440000, 1): :v} FROM t")).toEqual([":v"]);
   });
 
+  it("a tuple whose first value is a duration is a value too, and a duration or a uuid after ':' is no marker", () => {
+    expect(markers("SELECT {(P1Y2M, 1): :v} FROM t")).toEqual([":v"]);
+    expect(markers("SELECT {(1h30m, 1): :v} FROM t")).toEqual([":v"]);
+    expect(markers("SELECT {'a':P1Y, 'b':a50e8400-e29b-41d4-a716-446655440000, 'c': :v} FROM t")).toEqual([":v"]);
+  });
+
   it("a cast in front of a map's value or a marker is no value of its own", () => {
     expect(markers("SELECT {(int) :k : (text) :v} FROM t")).toEqual([":k", ":v"]);
     expect(markers("SELECT (frozen<list<text>>) :v FROM t")).toEqual([":v"]);

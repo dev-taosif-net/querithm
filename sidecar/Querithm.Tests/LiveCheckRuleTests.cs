@@ -6,12 +6,17 @@ namespace Querithm.Tests;
 public sealed class LiveCheckRuleTests
 {
     const string All = "pg cockroachdb mssql mysql tidb oracle sqlite duckdb clickhouse";
+    /// <summary>
+    /// The tests whose statements read one table by its own name run on Cassandra too. The others give a table an alias, join,
+    /// or put a query in brackets, which CQL has not: its own rules, and what is kept of a statement, are in CqlCheckTests.
+    /// </summary>
+    const string AllAndCassandra = All + " cassandra";
 
     /// <summary>customers (id, name), orders (id, customer_id → customers, total, status) and order_items (order_id → orders, qty), as each engine names them.</summary>
     internal static SchemaSnapshot Schema(string engine, SnapshotStatus status = SnapshotStatus.Fresh, string[]? notes = null, bool columns = true)
     {
         string N(string n) => engine == "oracle" ? n.ToUpperInvariant() : n;
-        var schema = engine switch { "mssql" => "dbo", "mysql" or "tidb" or "clickhouse" => "shop", "oracle" => "SHOP", "sqlite" or "duckdb" => "main", _ => "public" };
+        var schema = engine switch { "mssql" => "dbo", "mysql" or "tidb" or "clickhouse" or "cassandra" => "shop", "oracle" => "SHOP", "sqlite" or "duckdb" => "main", _ => "public" };
         var type = engine == "oracle" ? "NUMBER" : "int";
         SnapObject Table(long id, string name, params string[] names) => new()
         {
@@ -22,9 +27,9 @@ public sealed class LiveCheckRuleTests
             new() { Name = N(name), Parent = parent, Referenced = referenced, Columns = [new FkColumnPair { Parent = N(column), Referenced = N("id") }] };
         return new SchemaSnapshot
         {
-            ProfileId = "p", Database = engine is "mysql" or "tidb" or "clickhouse" ? "shop" : engine == "oracle" ? "SHOP" : "shopdb", Status = status, Notes = notes,
+            ProfileId = "p", Database = engine is "mysql" or "tidb" or "clickhouse" or "cassandra" ? "shop" : engine == "oracle" ? "SHOP" : "shopdb", Status = status, Notes = notes,
             Objects = [Table(1, "customers", "id", "name"), Table(2, "orders", "id", "customer_id", "total", "status"), Table(3, "order_items", "order_id", "qty")],
-            Fks = [Fk("fk_c", 2, "customer_id", 1), Fk("fk_o", 3, "order_id", 2)],
+            Fks = engine == "cassandra" ? [] : [Fk("fk_c", 2, "customer_id", 1), Fk("fk_o", 3, "order_id", 2)],
             NameRules = engine is "mysql" or "tidb" ? new NameRules { OnlyFullGroupBy = true } : null,
         };
     }
@@ -260,7 +265,7 @@ public sealed class LiveCheckRuleTests
     /// request before; and a request that ran out of time leaves what it found.
     /// </summary>
     [Theory]
-    [MemberData(nameof(Engines))]
+    [MemberData(nameof(EnginesAndCassandra))]
     public void Many_unknown_tables_are_all_marked_and_the_first_ones_have_a_fix(string engine)
     {
         var login = engine == "oracle" ? "SHOP" : null;
@@ -294,7 +299,7 @@ public sealed class LiveCheckRuleTests
     }
 
     [Theory]
-    [MemberData(nameof(Engines))]
+    [MemberData(nameof(EnginesAndCassandra))]
     public void A_request_that_ran_out_of_time_leaves_what_it_found(string engine)
     {
         var login = engine == "oracle" ? "SHOP" : null;
@@ -314,9 +319,10 @@ public sealed class LiveCheckRuleTests
     }
 
     public static TheoryData<string> Engines => new(All.Split(' '));
+    public static TheoryData<string> EnginesAndCassandra => new(AllAndCassandra.Split(' '));
 
     [Theory]
-    [MemberData(nameof(Engines))]
+    [MemberData(nameof(EnginesAndCassandra))]
     public void Nothing_is_said_without_fresh_metadata(string engine)
     {
         const string sql = "SELECT totl FROM ordres";
@@ -333,7 +339,7 @@ public sealed class LiveCheckRuleTests
     }
 
     [Theory]
-    [MemberData(nameof(Engines))]
+    [MemberData(nameof(EnginesAndCassandra))]
     public void The_statement_at_the_cursor_is_told_apart(string engine)
     {
         const string sql = "SELECT totl FROM orders;\nSELECT totl FROM orders;";
@@ -343,7 +349,7 @@ public sealed class LiveCheckRuleTests
     }
 
     [Theory]
-    [MemberData(nameof(Engines))]
+    [MemberData(nameof(EnginesAndCassandra))]
     public void A_range_is_checked_with_the_text_before_it_known(string engine)
     {
         // A notebook cell: the cells above it come first, and only its own text is marked.
@@ -357,7 +363,7 @@ public sealed class LiveCheckRuleTests
     }
 
     [Theory]
-    [MemberData(nameof(Engines))]
+    [MemberData(nameof(EnginesAndCassandra))]
     public void A_long_script_is_checked_around_the_text_in_view_and_knows_what_its_top_makes(string engine)
     {
         var line = "SELECT totl FROM orders;\n";

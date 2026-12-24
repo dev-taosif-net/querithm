@@ -225,5 +225,20 @@
     "requests": [
       "SELECT $$ a; b"
     ]
+  },
+  {
+    "name": "a quoted name over two lines",
+    "text": "SELECT \"a;\nb\" FROM t; SELECT 2",
+    "requests": [
+      "SELECT \"a;\nb\" FROM t",
+      "SELECT 2"
+    ]
+  },
+  {
+    "name": "an open quoted name",
+    "text": "SELECT \"a; b\n FROM t; SELECT 2",
+    "requests": [
+      "SELECT \"a; b\n FROM t; SELECT 2"
+    ]
   }
 ]

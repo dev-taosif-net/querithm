@@ -37,8 +37,7 @@ public sealed class CassandraLanguageService : IDialectService
         return CqlCompletion.Signature(p, schema, ct);
     }
 
-    // Check (lang.check) keeps the interface's answer, "not ready", until slice S6 brings CqlChecks: it reads the table, the
-    // clauses and the named columns from CqlStatement.
+    public CheckResult Check(CheckParams p, ISchemaSource schema, CancellationToken ct) => CqlChecks.Check(p, schema, ct);
 
     public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
 
@@ -63,5 +62,10 @@ public sealed class CassandraLanguageService : IDialectService
         return CqlScript.Split(CqlTokenizer.Tokenize(batchText, errors)) is [{ Batch: false } only] && errors.Count == 0 && only.Code[0].Is("SELECT");
     }
 
-    public void Forget(string docId) => DocumentCaches.Forget(docId); // nothing of its own: a CQL document is read on each request
+    public void Forget(string docId)
+    {
+        DocumentCaches.Forget(docId); // the live checks' answers
+        CqlHead.Forget(docId);
+        CqlOutline.Forget(docId);
+    }
 }

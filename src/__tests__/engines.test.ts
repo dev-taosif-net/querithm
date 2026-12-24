@@ -2,7 +2,7 @@
 // the helpers keep today's SQL Server / PostgreSQL decisions, and SQLite / MySQL get their own.
 import { describe, expect, it } from "vitest";
 import { DialectValues, EngineValues, type Dialect, type Engine } from "../ipc/contract";
-import { actualPlanWithRun, assertNever, DEFAULT_DIALECT, DEFAULT_ENGINE, DELIMIT, DIALECT_LIST, dialectForLanguage, dialectOf, dialectOfLanguage, DIALECTS, type DialectTraits, ENGINE_LIST, engineNames, ENGINES, ENGINES_BY_PLACE, engineTraits, type EngineTraits, foldIdentifier, isDialect, isEngine, isLocalEngine, knownDialect, knownEngine, languageOf, LOCAL_ENGINES, pgFamily, SERVER_ENGINES } from "../engines";
+import { actualPlanWithRun, assertNever, databaseIsSchema, DEFAULT_DIALECT, DEFAULT_ENGINE, DELIMIT, DIALECT_LIST, dialectForLanguage, dialectOf, dialectOfLanguage, DIALECTS, type DialectTraits, ENGINE_LIST, engineNames, ENGINES, ENGINES_BY_PLACE, engineTraits, type EngineTraits, foldIdentifier, isDialect, isEngine, isLocalEngine, knownDialect, knownEngine, languageOf, LOCAL_ENGINES, pgFamily, SERVER_ENGINES } from "../engines";
 
 // One name per trait: a trait added to the interfaces without a test fails `satisfies` below.
 const ENGINE_TRAITS = {
@@ -13,12 +13,14 @@ const ENGINE_TRAITS = {
   procedures: "boolean", monitor: "boolean", serverOutput: "boolean", locations: "object", hidden: "boolean",
   databaseNoun: "string", consistency: "boolean", queryTracing: "boolean", selectTopRows: "number", countRowsRefusal: "string|null", foreignKeysRefusal: "string|null",
   typeFields: "boolean",
+  databaseOptional: "boolean",
 } satisfies Record<keyof EngineTraits, string>;
 
 const DIALECT_TRAITS = {
   label: "string", language: "string", defaultSchema: "string|null", quote: "function", regularIdentifier: "object", identifierFold: "string|null",
   stringLiteral: "function", useStatement: "boolean", serverDiagnostics: "boolean", dollarQuotedBodies: "boolean", loginSchema: "boolean",
   sharedSnippets: "boolean",
+  singleTableQueries: "boolean",
 } satisfies Record<keyof DialectTraits, string>;
 
 const typeOf = (v: unknown) => (v === null ? "null" : typeof v);
@@ -76,7 +78,7 @@ describe("engine table", () => {
       defaultAuth: "none", defaultUser: null, defaultDatabase: "main", statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: false, linkedServersLabel: null,
       triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["file", "memory"], hidden: false,
-      databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false,
+      databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false, databaseOptional: false,
     });
   });
 
@@ -86,7 +88,7 @@ describe("engine table", () => {
       defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: false, locations: ["server"], hidden: false,
-      databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false,
+      databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false, databaseOptional: false,
     });
   });
 });
@@ -99,7 +101,7 @@ describe("Oracle (Phase D4, hidden engine)", () => {
       statisticsTime: false, actualPlan: "explainAnalyze", actualPlanConfirm: ENGINES.oracle.actualPlanConfirm, actualPlanRun: "Run for the actual plan",
       trace: false, debugger: false, synonyms: false, packages: true, foreignServers: false, dbLinks: true, serverObjects: false, linkedServersLabel: null,
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: true,
-      locations: ["server"], hidden: false, databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 1000, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false,
+      locations: ["server"], hidden: false, databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 1000, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false, databaseOptional: false,
     });
     // D4 S09: actual plans run the statement (GATHER_PLAN_STATISTICS) and are rolled back; DDL is refused, since Oracle commits it.
     expect(ENGINES.oracle.actualPlanConfirm).toContain("DDL is refused");
@@ -255,10 +257,10 @@ describe("Cassandra (Phase D8, hidden engine)", () => {
       serverObjects: false, linkedServersLabel: null, triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["server"],
       hidden: true, databaseNoun: "keyspace", consistency: true, queryTracing: true, selectTopRows: 100,
       countRowsRefusal: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.",
-      foreignKeysRefusal: "Cassandra has no foreign keys, so no links are drawn.", typeFields: true,
+      foreignKeysRefusal: "Cassandra has no foreign keys, so no links are drawn.", typeFields: true, databaseOptional: true,
     });
     // Alone in each of these until another engine has one.
-    for (const trait of ["consistency", "queryTracing", "countRowsRefusal", "foreignKeysRefusal", "typeFields"] as const) expect(ENGINE_LIST.filter((e) => ENGINES[e][trait])).toEqual(["cassandra"]);
+    for (const trait of ["consistency", "queryTracing", "countRowsRefusal", "foreignKeysRefusal", "typeFields", "databaseOptional"] as const) expect(ENGINE_LIST.filter((e) => ENGINES[e][trait])).toEqual(["cassandra"]);
     expect(ENGINE_LIST.filter((e) => ENGINES[e].databaseNoun !== "database")).toEqual(["cassandra"]);
   });
 
@@ -269,6 +271,8 @@ describe("Cassandra (Phase D8, hidden engine)", () => {
     expect(DIALECTS.cql.stringLiteral("it's a \\ path")).toBe("'it''s a \\ path'");
     for (const [name, plain] of [["order_lines", true], ["o1", true], ["Orders", false], ["_x", false], ["1st", false], ["a$b", false]] as const) expect(DIALECTS.cql.regularIdentifier.test(name), name).toBe(plain);
     expect(DIALECT_LIST.filter((d) => !DIALECTS[d].sharedSnippets)).toEqual(["cql"]);
+    expect(DIALECT_LIST.filter((d) => DIALECTS[d].singleTableQueries)).toEqual(["cql"]);
+    expect(DIALECT_LIST.filter(databaseIsSchema)).toEqual(["mySql", "clickHouse", "cql"]);
   });
 });
 

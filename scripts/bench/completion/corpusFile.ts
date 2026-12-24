@@ -34,4 +34,5 @@ export const BENCH_ENGINES: readonly { file: string; dialect: Dialect; label: st
   { file: "clickhouse", dialect: "clickHouse", label: "ClickHouse" },
   { file: "cockroachdb", dialect: "cockroachDb", label: "CockroachDB" },
   { file: "tidb", dialect: "mySql", label: "TiDB" },
+  { file: "cassandra", dialect: "cql", label: "Cassandra" },
 ];

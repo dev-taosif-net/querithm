@@ -1,5 +1,5 @@
 // Static word tables for the tier-1 scanner and completion (§9). Pure data, per dialect.
-import type { Dialect, Engine } from "../../ipc/contract";
+import type { Dialect, Engine, ObjectKind } from "../../ipc/contract";
 import { pgFamily } from "../../engines";
 
 const set = (s: string): Set<string> => new Set(s.trim().split(/\s+/));
@@ -116,6 +116,19 @@ ADD ALLOW ALTER AND APPLY ASC AUTHORIZE BATCH BEGIN BY COLUMNFAMILY CREATE DELET
 FROM FULL GRANT IF IN INDEX INFINITY INSERT INTO IS KEYSPACE LIMIT MATERIALIZED MODIFY NAN NORECURSIVE NOT NULL OF ON OR ORDER
 PRIMARY RENAME REVOKE SCHEMA SELECT SET TABLE TO TOKEN TRUE TRUNCATE UNLOGGED UPDATE USE USING VIEW WHERE WITH
 `);
+
+/**
+ * Words CQL refuses as the bare name of a user type, and of a function or an aggregate, beside the reserved ones (the
+ * sidecar's CqlKeywords; cqlBuiltins.test.ts holds the two together).
+ */
+const CQL_NOT_BARE: Partial<Record<ObjectKind, ReadonlySet<string>>> = {
+  type: new Set(("ascii bigint bitstring blob boolean byte cast complex count counter date decimal distinct double duration enum float inet int interval json macaddr " +
+    "maxwritetime smallint text time timestamp timeuuid tinyint ttl uuid varchar varint writetime").split(" ")),
+  func: new Set("cast distinct json key maxwritetime ttl writetime".split(" ")),
+};
+
+/** Whether an object of `kind` called `name` needs quotes although a table of that name would not. */
+export const quotedAs = (kind: ObjectKind, name: string, dialect: Dialect): boolean => dialect === "cql" && !!CQL_NOT_BARE[kind]?.has(name);
 
 const RESERVED: Record<Dialect, Set<string>> = pgFamily({
   tsql: TSQL_RESERVED, pg: PG_RESERVED, sqlite: SQLITE_RESERVED, mySql: MYSQL_RESERVED, duckDb: DUCKDB_RESERVED, oracle: ORACLE_RESERVED,
@@ -562,10 +575,11 @@ const STMT_KW_C = kw(`SELECT | INSERT INTO | DELETE FROM | ALTER TABLE | WITH | 
 CREATE OR REPLACE VIEW | CREATE MATERIALIZED VIEW | CREATE DATABASE | CREATE DICTIONARY | DROP TABLE | DROP VIEW | TRUNCATE TABLE |
 RENAME TABLE | EXCHANGE TABLES | OPTIMIZE TABLE | SHOW TABLES | SHOW DATABASES | SHOW CREATE TABLE | DESCRIBE TABLE | EXPLAIN |
 EXPLAIN PIPELINE | EXPLAIN ESTIMATE | EXISTS TABLE | KILL QUERY WHERE | SYSTEM`);
-const STMT_KW_CQL = kw(`SELECT | INSERT INTO | UPDATE | DELETE FROM | BEGIN BATCH | BEGIN UNLOGGED BATCH | APPLY BATCH | USE | DESCRIBE |
+// What ends a batch is offered inside one (singleTable.ts), not at the start of a script.
+const STMT_KW_CQL = kw(`SELECT | INSERT INTO | UPDATE | DELETE FROM | DELETE | BEGIN BATCH | BEGIN UNLOGGED BATCH | BEGIN COUNTER BATCH | USE | DESCRIBE |
 CREATE TABLE | CREATE TABLE IF NOT EXISTS | CREATE KEYSPACE | CREATE INDEX | CREATE TYPE | CREATE MATERIALIZED VIEW | CREATE FUNCTION |
 CREATE AGGREGATE | CREATE ROLE | ALTER TABLE | ALTER KEYSPACE | ALTER TYPE | DROP TABLE | DROP KEYSPACE | DROP INDEX | DROP TYPE |
-TRUNCATE | GRANT | REVOKE | LIST ROLES`);
+DROP MATERIALIZED VIEW | DROP FUNCTION | TRUNCATE | GRANT | REVOKE | LIST ROLES`);
 const STMT_KW: Record<Dialect, string[]> = pgFamily({
   tsql: STMT_KW_T, pg: STMT_KW_P, sqlite: STMT_KW_S, mySql: STMT_KW_M, duckDb: STMT_KW_D, oracle: STMT_KW_O, clickHouse: STMT_KW_C,
   cql: STMT_KW_CQL,

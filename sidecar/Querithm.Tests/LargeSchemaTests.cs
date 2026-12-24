@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core.Metadata;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -20,27 +21,31 @@ namespace Querithm.Tests;
 [Collection("timing")]
 public class LargeSchemaTests(ITestOutputHelper output)
 {
-    public static readonly string[] Engines = ["tsql", "pg", "cockroach", "mysql", "tidb", "oracle", "sqlite", "duckdb", "clickhouse"];
+    public static readonly string[] Engines = ["tsql", "pg", "cockroach", "mysql", "tidb", "oracle", "sqlite", "duckdb", "clickhouse", "cassandra"];
     public static TheoryData<string> EveryEngine => new(Engines);
 
     static IDialectService Service(string engine) => engine switch
     {
         "tsql" => new TSqlLanguageService(), "pg" => new PgLanguageService(), "cockroach" => new CockroachDbLanguageService(), "mysql" => new MySqlLanguageService(),
         "tidb" => new TiDbLanguageService(), "oracle" => new OracleLanguageService(), "sqlite" => new SqliteLanguageService(), "duckdb" => new DuckDbLanguageService(),
-        "clickhouse" => new ClickHouseLanguageService(), _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
+        "clickhouse" => new ClickHouseLanguageService(), "cassandra" => new CassandraLanguageService(), _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
         "tsql" => Dialect.Tsql, "pg" => Dialect.Pg, "cockroach" => Dialect.CockroachDb, "mysql" or "tidb" => Dialect.MySql, "oracle" => Dialect.Oracle,
-        "sqlite" => Dialect.Sqlite, "duckdb" => Dialect.DuckDb, "clickhouse" => Dialect.ClickHouse,
+        "sqlite" => Dialect.Sqlite, "duckdb" => Dialect.DuckDb, "clickhouse" => Dialect.ClickHouse, "cassandra" => Dialect.Cql,
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     internal static string DefaultSchema(string engine) => engine switch
     {
-        "tsql" => "dbo", "pg" or "cockroach" => "public", "mysql" or "tidb" or "clickhouse" => "shop", "oracle" => "APP", _ => "main",
+        "tsql" => "dbo", "pg" or "cockroach" => "public", "mysql" or "tidb" or "clickhouse" or "cassandra" => "shop", "oracle" => "APP", _ => "main",
     };
+
+    /// <summary>What comes after one table is named, for a list of the others and for its columns: CQL has neither a join nor an alias.</summary>
+    static string Another(string engine, string table) => engine == "cassandra" ? "DESCRIBE TABLE " : $"SELECT * FROM {table} a JOIN ";
+    static string Where(string engine, string table) => engine == "cassandra" ? $"SELECT * FROM {table} WHERE " : $"SELECT * FROM {table} a WHERE ";
 
     static readonly string[] First = ["customer", "Order", "invoice", "payment", "shipment", "product", "supplier", "employee", "account", "ledger", "asset", "region", "store", "campaign", "ticket", "contract", "vendor", "stock", "budget", "audit"];
     static readonly string[] Second = ["_header", "Line", "_detail", "_history", "Status", "_type", "_address", "_contact", "_note", "_log", "_map", "_summary", "_archive", "_staging", "_snapshot"];
@@ -48,8 +53,9 @@ public class LargeSchemaTests(ITestOutputHelper output)
     /// <summary>Nine tenths tables of <paramref name="columns"/> columns, the rest views, procedures and functions, in eight schemas; three foreign keys per ten objects.</summary>
     internal static SchemaSnapshot Schema(string engine, int objects, int columns, int triggers = 0)
     {
-        string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : engine is "pg" or "cockroach" ? s.ToLowerInvariant() : s;
-        string[] schemas = [DefaultSchema(engine), N("sales"), N("hr"), N("finance"), N("ops"), N("archive"), N("staging"), N("ref")];
+        string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : engine is "pg" or "cockroach" or "cassandra" ? s.ToLowerInvariant() : s;
+        // A snapshot of Cassandra is one keyspace's.
+        string[] schemas = engine == "cassandra" ? [.. Enumerable.Repeat(DefaultSchema(engine), 8)] : [DefaultSchema(engine), N("sales"), N("hr"), N("finance"), N("ops"), N("archive"), N("staging"), N("ref")];
         var tables = objects * 9 / 10;
         string[] names = ["id", "customer_id", "status", "total", "created_at", "updated_at", "note", "region", "channel", "priority"];
         string[] types = ["bigint", "int", "varchar(50)", "numeric(18,2)", "timestamp"];
@@ -94,7 +100,7 @@ public class LargeSchemaTests(ITestOutputHelper output)
         var best = new FakeSchema(Schema(engine, CompletionNames.MinObjects - 500, 2, triggers: 1_000), "shop");
         string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
         var table = all.Get("p", null)!.Objects[0].Name;
-        foreach (var start in new[] { "SELECT * FROM ", $"SELECT * FROM {table} a JOIN ", $"SELECT * FROM {N("sales")}.", "INSERT INTO ", "EXEC ", $"SELECT * FROM {table} a WHERE ", $"DROP TABLE {table};\nSELECT * FROM " })
+        foreach (var start in new[] { "SELECT * FROM ", Another(engine, table), $"SELECT * FROM {N(engine == "cassandra" ? "shop" : "sales")}.", "INSERT INTO ", "EXEC ", Where(engine, table), $"DROP TABLE {table};\nSELECT * FROM " })
             foreach (var word in new[] { "", "c", "cust", "cuh", "line", "sales", "x", "00042", "zzz", "Order" })
             {
                 var text = start + word;
@@ -120,7 +126,7 @@ public class LargeSchemaTests(ITestOutputHelper output)
             SnapObject Twin(SnapObject o, int id, bool flip) => o with
             {
                 Id = id, Kind = ObjectKind.View, Columns = [.. o.Columns!, o.Columns![0] with { Name = "extra", Ordinal = 3 }],
-                Name = flip && engine is not ("pg" or "cockroach" or "oracle") ? o.Name.ToUpperInvariant() : o.Name,
+                Name = flip && engine is not ("pg" or "cockroach" or "oracle" or "cassandra") ? o.Name.ToUpperInvariant() : o.Name,
             };
             // Half of the twins stand before the table in the snapshot (the view is the item), half after it.
             var tables = schema.Objects.Take(1_000).ToArray();
@@ -131,7 +137,7 @@ public class LargeSchemaTests(ITestOutputHelper output)
         }
         var all = With(0);
         var best = With(2_000);
-        foreach (var start in new[] { "SELECT * FROM ", $"SELECT * FROM {(engine == "oracle" ? "SALES" : "sales")}." })
+        foreach (var start in new[] { "SELECT * FROM ", $"SELECT * FROM {(engine == "oracle" ? "SALES" : engine == "cassandra" ? "shop" : "sales")}." })
             foreach (var word in new[] { "", "c", "cust", "order", "cuh", "000" })
             {
                 string[] Rows(FakeSchema s) => Ask(service, engine, s, start + word, "twin-" + engine).Select(i => $"{i.Label}|{i.Kind}|{i.SortText}|{i.Detail}").ToArray();
@@ -174,7 +180,7 @@ public class LargeSchemaTests(ITestOutputHelper output)
         var quarter = new FakeSchema(Schema(engine, 25_000, 2), "shop");
         var table = snapshot.Objects[0].Name;
         var worst = 0.0;
-        foreach (var text in new[] { "SELECT * FROM ", "SELECT * FROM cust", "SELECT * FROM cuh", $"SELECT * FROM {table} a JOIN ", $"SELECT a.", $"SELECT * FROM {table} a WHERE ", $"SELECT * FROM {(engine == "oracle" ? "SALES" : "sales")}." })
+        foreach (var text in new[] { "SELECT * FROM ", "SELECT * FROM cust", "SELECT * FROM cuh", Another(engine, table), $"SELECT a.", Where(engine, table), $"SELECT * FROM {(engine == "oracle" ? "SALES" : engine == "cassandra" ? "shop" : "sales")}." })
         {
             var first = Stopwatch.StartNew();
             Ask(service, engine, schema, text, "large-" + engine); // sorts the slot's names, once per snapshot

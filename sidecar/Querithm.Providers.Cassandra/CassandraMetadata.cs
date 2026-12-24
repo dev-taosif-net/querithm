@@ -20,7 +20,7 @@ internal sealed class CassandraMetadata : IMetadataProvider
     static readonly HashSet<string> SystemKeyspaces =
         new(["system", "system_schema", "system_auth", "system_traces", "system_distributed", "system_cluster_metadata"], StringComparer.Ordinal);
 
-    public const string VirtualNote = "this node only";
+    public const string VirtualNote = CqlTables.VirtualNote;
     public const string NoDescribe = "This server has no DESCRIBE statement, which Apache Cassandra has since 4.0, so it cannot say how the object was made.";
 
     public async Task<DatabaseInfo[]> KeyspacesAsync(CassandraConnection connection, CancellationToken ct)

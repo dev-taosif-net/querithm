@@ -17,6 +17,10 @@ namespace Querithm.Tests;
 /// it from the start and was cancelled at its deadline (a 16 MB document needs 2.1–8.8 s, the deadline is 3 s). Here
 /// each request has a 100 ms deadline on a document whose cold read takes longer: before, none ever answered; now the
 /// document is read once in the background and a later request answers from it.
+/// <para>
+/// Not Cassandra: CQL has no document that is read before a request can be answered. Its first request reads the text above the
+/// cursor itself, and the next ones go on from where a request ended (CqlHead); IncrementalDocumentTests holds both to the same budget.
+/// </para>
 /// </summary>
 [Collection("timing")]
 public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output)
@@ -26,7 +30,7 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
     static SchemaSnapshot Shop(string engine)
     {
         string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
-        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "clickhouse" => "shop", "oracle" => "APP", _ => "main" };
+        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "clickhouse" => "shop", "oracle" => "APP", "sqlite" or "duckdb" => "main", _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here") };
         return new SchemaSnapshot
         {
             ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
@@ -97,7 +101,8 @@ public class LargeDocumentBuildTests(Xunit.Abstractions.ITestOutputHelper output
         "sqlite" => SqliteCompletion.Rules,
         "clickhouse" => ClickHouseLanguageService.RulesFor("shop"),
         "cockroach" => PgCompletionRules.Cockroach,
-        _ => DuckDbLanguageService.RulesFor("main"),
+        "duckdb" => DuckDbLanguageService.RulesFor("main"),
+        _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     /// <summary>

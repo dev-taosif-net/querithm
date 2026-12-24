@@ -25,6 +25,7 @@ function closeParen(T: Token[], open: number): number {
 /** First projection token after SELECT [ALL | DISTINCT [ON (…)]] [TOP n | TOP (n) [PERCENT] [WITH TIES]]. */
 function projectionStart(T: Token[], select: number): number {
   let i = select + 1;
+  if (W(T[i]) === "JSON" && T[i + 1]?.value === "*") i++; // CQL: SELECT JSON *
   if (W(T[i]) === "ALL") i++;
   else if (W(T[i]) === "DISTINCT") {
     i++;

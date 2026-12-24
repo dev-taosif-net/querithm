@@ -4,7 +4,7 @@ import { quoteIdentifier } from "../editor/completion/quoteIdentifier";
 import type { Engine, LinkedTableInfo, SnapObject } from "../ipc/contract";
 import { detailsPending } from "../ipc/snapObject";
 import { readDetails } from "../store/objectDetails";
-import { assertNever, dialectOf, DIALECTS, engineTraits } from "../engines";
+import { assertNever, dialectOf, DIALECTS, engineTraits, hasFields } from "../engines";
 import { useConnections } from "../store/connections";
 import { useLinkedServers } from "../store/linkedServers";
 import { useProfiles } from "../store/profiles";
@@ -89,8 +89,7 @@ export function columnName(name: string, engine: Engine | undefined) {
   }
 }
 
-/** Whether an object's "columns" are the fields of a type (trait `typeFields`): nothing selects them, so they are no column list. */
-export const hasFields = (o: SnapObject, engine: Engine | undefined) => o.kind === "type" && !!engineTraits(engine).typeFields;
+export { hasFields };
 
 /** A column list for an INSERT or SELECT (Alt-drag, Ctrl+Alt+Enter); the name of a type with fields. */
 export function columnList(o: SnapObject, engine: Engine | undefined) {

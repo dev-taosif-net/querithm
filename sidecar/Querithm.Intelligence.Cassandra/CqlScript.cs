@@ -10,6 +10,12 @@ namespace Querithm.Intelligence.Cassandra;
 internal sealed record CqlPart(IReadOnlyList<PgToken> Code, int End, bool Batch, bool Closed)
 {
     public int Start => Code[0].Offset;
+
+    /// <summary>
+    /// Behind what closes it: its ';', or the character after its <c>APPLY BATCH</c>, which shows that the word ends there.
+    /// While the text before this is the same, the request is; 0 when it is not closed.
+    /// </summary>
+    public int ClosedAt { get; init; }
 }
 
 /// <summary>
@@ -25,9 +31,9 @@ internal static class CqlScript
         var parts = new List<CqlPart>();
         var code = new List<PgToken>();
         var batch = false;
-        void Finish(bool closed)
+        void Finish(int closedAt)
         {
-            if (code.Count > 0) parts.Add(new CqlPart(code, code[^1].Offset + code[^1].Length, batch, closed));
+            if (code.Count > 0) parts.Add(new CqlPart(code, code[^1].Offset + code[^1].Length, batch, closedAt > 0) { ClosedAt = closedAt });
             code = [];
             batch = false;
         }
@@ -48,16 +54,16 @@ internal static class CqlScript
             }
             if (t is { Kind: PgTokenKind.Punct, Text: ";" } && !batch)
             {
-                Finish(true); // nothing after an APPLY BATCH: that ended its request already
+                Finish(t.Offset + 1); // nothing after an APPLY BATCH: that ended its request already
                 continue;
             }
             code.Add(t);
             if (!t.Is("BATCH") || code.Count < 2) continue;
-            if (batch && code[^2].Is("APPLY")) Finish(true);
+            if (batch && code[^2].Is("APPLY")) Finish(t.Offset + t.Length + 1);
             // Wherever the BEGIN stands: after a statement without its ';' the batch's own statements must not go out one by one.
             else if (code[^2].Is("BEGIN") || (code.Count > 2 && code[^3].Is("BEGIN") && code[^2].Kind == PgTokenKind.Word)) batch = true;
         }
-        Finish(false);
+        Finish(0);
         return parts;
     }
 
@@ -87,6 +93,30 @@ internal static class CqlScript
         return statements.ConvertAll(s => (IReadOnlyList<PgToken>)s);
     }
 
+    /// <summary>A word that starts a statement and can stand nowhere else in one; they are all reserved.</summary>
+    internal static bool StartsStatement(PgToken t) => StartsInBatch(t) || t.Is("BEGIN") || t.Is("APPLY");
+
+    /// <summary>The words a statement starts with, where one at the start of a line begins the next statement although the ';' is missing.</summary>
+    static readonly HashSet<string> LineStarts = new(
+        ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "CREATE", "USE", "GRANT", "REVOKE", "DESCRIBE", "BEGIN", "APPLY"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>LIST and DESC are plain words too (a column, ORDER BY a DESC), and ALTER TABLE t has DROP and ALTER of its own: these start nothing here.</summary>
+    internal static bool StartsLine(PgToken t, int previousLine, PgToken previous) =>
+        t.Kind == PgTokenKind.Word && t.Line > previousLine && LineStarts.Contains(t.Text) && !previous.Is("AS") && !previous.Is("GRANT") && !previous.Is("REVOKE") && previous.Text != ",";
+
+    /// <summary>A statement cut where a line starts the next one although no ';' stands before it. The server refuses such a text; completion and the checks read each part for itself.</summary>
+    internal static IEnumerable<IReadOnlyList<PgToken>> AtLineStarts(IReadOnlyList<PgToken> code)
+    {
+        var from = 0;
+        for (var i = 1; i < code.Count; i++)
+            if (StartsLine(code[i], code[i - 1].Line, code[i - 1]))
+            {
+                yield return code.Skip(from).Take(i - from).ToArray();
+                from = i;
+            }
+        yield return from == 0 ? code : code.Skip(from).ToArray();
+    }
+
     /// <summary>
     /// What was written of the last statement of an unfinished request (completion): inside a batch only what follows its
     /// last ';' or statement word, empty where the next statement starts.
@@ -94,8 +124,9 @@ internal static class CqlScript
     public static IReadOnlyList<PgToken> LastStatement(CqlPart part)
     {
         if (!part.Batch) return part.Code;
-        // The batch's own words, half written: APPLY, and BEGIN BATCH USING.
+        // The batch's own words, half written: APPLY, BEGIN BATCH USING and BEGIN BATCH USING TIMESTAMP, which takes a number.
         if (part.Code[^1].Is("APPLY") || (part.Code.Count > 1 && part.Code[^1].Is("USING") && part.Code[^2].Is("BATCH"))) return [part.Code[^1]];
+        if (part.Code.Count > 2 && part.Code[^1].Is("TIMESTAMP") && part.Code[^2].Is("USING") && part.Code[^3].Is("BATCH")) return [part.Code[^2], part.Code[^1]];
         for (var i = part.Code.Count - 1; i >= 0; i--)
         {
             var t = part.Code[i];

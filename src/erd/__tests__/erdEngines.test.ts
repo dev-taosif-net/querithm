@@ -191,5 +191,6 @@ describe("Cassandra", () => {
     expect([at("SELECT"), at("BEGIN"), at("shop.orders"), at("UPDATE")]).toEqual([[2], [1], [1], [2]]);
     // In CQL the words before a DELETE's FROM are columns, also one with a table's name.
     expect(statementTables(idx, "DELETE items FROM shop.orders WHERE id = 1", 20, "cql")).toEqual([1]);
+    expect(statementTables(idx, "-- nightly\nBEGIN BATCH INSERT INTO shop.orders (id) VALUES (1); APPLY BATCH", 4, "cql")).toEqual([1]); // on a comment above it
   });
 });

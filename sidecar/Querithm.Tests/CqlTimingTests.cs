@@ -26,6 +26,72 @@ public class CqlTimingTests(Xunit.Abstractions.ITestOutputHelper output)
         Measure("complete at the end", 500, () => service.Complete(p, schema, default));
     }
 
+    /// <summary>
+    /// #5.cassandra in process: 60 places over a 10,000-line script on 600 tables of 15 columns, the cursor each time in a
+    /// statement being typed there and the text a new one, as the webview sends it. The bench asks the same through the
+    /// host with a real snapshot.
+    /// </summary>
+    [Fact]
+    [Trait("Category", "Measure")]
+    public void A_10_000_line_script_on_600_tables_is_completed_within_the_target()
+    {
+        var snapshot = new SchemaSnapshot
+        {
+            ProfileId = "p1", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [], ServerVersion = "5.0.9",
+            Objects = [.. Enumerable.Range(0, 600).Select(t => new SnapObject
+            {
+                Id = t + 1, Schema = "shop", Name = $"qb_t{t + 1}", Kind = ObjectKind.Table,
+                Columns = [.. Enumerable.Range(0, 15).Select(c => new SnapColumn { Name = c == 0 ? "id" : $"c{c}", Type = c % 3 == 0 ? "int" : "text", Ordinal = c + 1, Pk = c == 0, KeyRole = c == 0 ? KeyRole.Partition : null, KeyPosition = c == 0 ? 1 : null })],
+            })],
+        };
+        var lines = Enumerable.Range(0, 10_000).Select(i => i % 3 == 0 ? $"SELECT id, c1, c2 FROM qb_t{i % 600 + 1} WHERE id = {i};\n" : i % 3 == 1 ? $"UPDATE qb_t{i % 600 + 1} SET c1 = 'a line of text', c2 = 'x' WHERE id = {i};\n" : $"INSERT INTO qb_t{i % 600 + 1} (id, c1, c2) VALUES ({i}, 'it''s one', 'more');\n").ToArray();
+        var (service, schema, times) = (new CassandraLanguageService(), new FakeSchema(snapshot, "shop"), new List<double>());
+        for (var i = 0; i < 60; i++)
+        {
+            var line = i * 9_999 / 59;
+            var head = string.Concat(lines.Take(line)) + (i % 2 == 0 ? $"SELECT * FROM qb_t{i + 1} WHERE " : "SELECT * FROM ");
+            var text = head + "\n" + string.Concat(lines.Skip(line));
+            var watch = Stopwatch.StartNew();
+            var items = service.Complete(new CompleteParams { DocId = "5.cassandra", ProfileId = "p1", Database = "shop", Text = text, Offset = head.Length }, schema, default);
+            if (i >= 5) times.Add(watch.Elapsed.TotalMilliseconds);
+            Assert.Contains(items, x => x.Label == (i % 2 == 0 ? "c14" : "qb_t600"));
+        }
+        times.Sort();
+        var p95 = times[(int)Math.Ceiling(times.Count * 0.95) - 1];
+        output.WriteLine($"10,000 lines ({lines.Sum(l => l.Length) / 1024} KB), 600 tables: median {times[times.Count / 2]:F1} ms, p95 {p95:F1} ms, max {times[^1]:F1} ms");
+        if (Work.Strict) Assert.True(p95 < TestTime.Budget(150), $"p95 {p95:F1} ms");
+        service.Forget("5.cassandra");
+    }
+
+    /// <summary>
+    /// #44 where it does the most: the name of a table the script makes is typed at its end, and a <c>USE</c> before that. What
+    /// the script makes and uses counts for every statement, so none of the kept answers holds for the next letter.
+    /// </summary>
+    [Fact]
+    [Trait("Category", "Measure")]
+    public void The_name_of_a_table_a_long_script_makes_is_typed_within_the_target()
+    {
+        var (snapshot, _) = LiveCheckTests.SchemaOf("cassandra");
+        var queries = File.ReadAllText(Path.Combine(BenchSchema.Folder, "queries", "cassandra.sql")).ReplaceLineEndings("\n").TrimEnd() + "\n";
+        var script = string.Concat(Enumerable.Repeat(queries, 12_000 / queries.Count(c => c == '\n') + 1));
+        var (service, schema, times) = (new CassandraLanguageService(), new FakeSchema(snapshot, snapshot.Database), new List<double>());
+        foreach (var typed in new[] { "CREATE TABLE a_new_table_of_mine", "USE another_keyspace_of_mine" })
+            for (var n = typed.IndexOf(' ') + 1; n <= typed.Length; n++)
+            {
+                var text = script + typed[..n];
+                var watch = Stopwatch.StartNew();
+                var r = service.Check(new CheckParams { DocId = "44.name", Text = text, Dialect = Dialect.Cql, ProfileId = "p1", Database = snapshot.Database, Offset = text.Length, From = text.Length - 2_000, To = text.Length }, schema, CancellationToken.None);
+                times.Add(watch.Elapsed.TotalMilliseconds);
+                Assert.True(r.Ready);
+            }
+        times.RemoveAt(0); // the first reads the whole script
+        times.Sort();
+        var p95 = times[(int)Math.Ceiling(times.Count * 0.95) - 1];
+        output.WriteLine($"a name typed below {script.Length / 1024} KB: median {times[times.Count / 2]:F1} ms, p95 {p95:F1} ms, max {times[^1]:F1} ms");
+        if (Work.Strict) Assert.True(p95 < TestTime.Budget(150), $"p95 {p95:F1} ms");
+        service.Forget("44.name");
+    }
+
     void Measure(string what, double budget, Action action)
     {
         var ms = new List<double>();

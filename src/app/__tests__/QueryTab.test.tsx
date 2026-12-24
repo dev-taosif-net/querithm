@@ -241,6 +241,19 @@ describe("QueryTabPanel", () => {
       act(() => h.contentCbs.forEach((c) => c("t1")));
       await waitFor(() => expect(screen.getByText(/differs/)).toBeInTheDocument(), { timeout: 1500 });
     });
+    it.each([
+      ["SQL Server", "mssql", "USE [SALES]", "Sales", false], ["SQL Server", "mssql", "USE Other", "Sales", true],
+      ["MySQL", "mySql", "USE SHOP", "shop", false], ["MySQL", "mySql", "USE crm", "shop", true],
+      ["Cassandra", "cassandra", "USE Shop", "shop", false], ["Cassandra", "cassandra", 'USE "shop"', "shop", false], ["Cassandra", "cassandra", 'USE "Shop"', "shop", true], ["Cassandra", "cassandra", "USE shop", "Shop", true],
+    ])("%s (%s): %s in a tab on %s: the hint shows: %s", (_label, engine, text, database, shown) => {
+      useProfiles.setState({ profiles: [{ id: "e1", name: "E", engine, environment: "dev" } as any], groups: [] });
+      setTab({ profileId: "e1", database });
+      h.models.t1 = text;
+      panel(fakeApi().api);
+      const hint = screen.queryByText(/differs from the tab's/);
+      if (!shown) expect(hint).toBeNull();
+      else expect(hint).toHaveTextContent(engine === "cassandra" ? "the tab's keyspace" : "the tab's database");
+    });
     it("PostgreSQL: USE statements are not interpreted", () => {
       setTab({ profileId: "pg1", database: "app" });
       h.models.t1 = "USE Other;";

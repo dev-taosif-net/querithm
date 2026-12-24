@@ -1,6 +1,7 @@
 using Xunit.Abstractions;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -20,6 +21,7 @@ public partial class LiveCheckTests(ITestOutputHelper output)
         ["pg"] = (new PgLanguageService(), Dialect.Pg), ["cockroachdb"] = (new CockroachDbLanguageService(), Dialect.CockroachDb), ["mssql"] = (new TSqlLanguageService(), Dialect.Tsql),
         ["mysql"] = (new MySqlLanguageService(), Dialect.MySql), ["tidb"] = (new TiDbLanguageService(), Dialect.MySql), ["oracle"] = (new OracleLanguageService(), Dialect.Oracle),
         ["sqlite"] = (new SqliteLanguageService(), Dialect.Sqlite), ["duckdb"] = (new DuckDbLanguageService(), Dialect.DuckDb), ["clickhouse"] = (new ClickHouseLanguageService(), Dialect.ClickHouse),
+        ["cassandra"] = (new CassandraLanguageService(), Dialect.Cql),
     };
 
     public static TheoryData<string> Engines => new(Services.Keys);

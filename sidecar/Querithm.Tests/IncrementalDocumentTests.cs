@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -540,21 +541,26 @@ public class IncrementalDocumentTests
     {
         "pg" => new PgLanguageService(), "mysql" => new MySqlLanguageService(), "oracle" => new OracleLanguageService(),
         "sqlite" => new SqliteLanguageService(), "cockroach" => new CockroachDbLanguageService(), "clickhouse" => new ClickHouseLanguageService(),
-        "tidb" => new TiDbLanguageService(), "duckdb" or "duckdb-dont" => new DuckDbLanguageService(),
+        "tidb" => new TiDbLanguageService(), "duckdb" or "duckdb-dont" => new DuckDbLanguageService(), "cassandra" => new CassandraLanguageService(),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
     static Dialect DialectOf(string engine) => engine switch
     {
         "pg" => Dialect.Pg, "mysql" or "tidb" => Dialect.MySql, "oracle" => Dialect.Oracle, "sqlite" => Dialect.Sqlite, "cockroach" => Dialect.CockroachDb,
-        "clickhouse" => Dialect.ClickHouse, "duckdb" or "duckdb-dont" => Dialect.DuckDb,
+        "clickhouse" => Dialect.ClickHouse, "duckdb" or "duckdb-dont" => Dialect.DuckDb, "cassandra" => Dialect.Cql,
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
+
+    /// <summary>A statement of the script up to its number, and the one typed in around the cursor. CQL: one table, no alias.</summary>
+    static (string Line, string Start, string Behind) Lines(string engine) => engine == "cassandra"
+        ? ("SELECT id, status, full_name, customer_id FROM orders WHERE customer_id = 8a3c2f10-5f0e-11ee-8c99-0242ac120002 AND order_date = '2026-01-01' AND total > ", "SELECT ", " FROM orders")
+        : ("SELECT o.id, o.status, c.full_name FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.total > ", "SELECT o.", " FROM orders o");
 
     static SchemaSnapshot Orders(string engine)
     {
         string N(string s) => engine == "oracle" ? s.ToUpperInvariant() : s;
-        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "tidb" or "clickhouse" => "shop", "oracle" => "APP", _ => "main" };
+        var schema = engine switch { "pg" or "cockroach" => "public", "mysql" or "tidb" or "clickhouse" or "cassandra" => "shop", "oracle" => "APP", _ => "main" };
         return new SchemaSnapshot
         {
             ProfileId = "p", Database = "shop", Status = SnapshotStatus.Fresh, Fks = [],
@@ -574,16 +580,17 @@ public class IncrementalDocumentTests
     [InlineData("sqlite")]
     [InlineData("duckdb")]
     [InlineData("duckdb-dont")] // external review 2026-12-03 item 2: `/* don't */` and a U+00A0 at the top
+    [InlineData("cassandra")]
     public void A_keystroke_in_a_1_mb_document_is_answered_within_the_budget(string engine)
     {
+        var (line, start, rest) = Lines(engine);
         var sb = new StringBuilder();
         if (engine == "duckdb-dont") sb.Append("/* don't */\nSELECT 1").Append(Nbsp).Append("AS x;\n");
         for (var i = 0; sb.Length < 1_000_000; i++)
-            sb.Append("SELECT o.id, o.status, c.full_name FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.total > ")
-              .Append(i).Append(" AND o.status = 'open';\n");
-        sb.Append("SELECT o.");
+            sb.Append(line).Append(i).Append(" AND o.status = 'open';\n".Replace("o.", engine == "cassandra" ? "" : "o."));
+        sb.Append(start);
         var offset = sb.Length;
-        sb.Append(" FROM orders o");
+        sb.Append(rest);
         var text = sb.ToString();
         var svc = Service(engine);
         var schema = new FakeSchema(Orders(engine), "shop");
@@ -626,22 +633,23 @@ public class IncrementalDocumentTests
     [InlineData("sqlite")]
     [InlineData("duckdb")]
     [InlineData("clickhouse")]
+    [InlineData("cassandra")]
     public void A_keystroke_anywhere_in_a_2_mb_document_is_answered_within_the_budget(string engine)
     {
-        const string typedIn = "SELECT o. FROM orders o;\n";
+        var (line, start, rest) = Lines(engine);
+        var typedIn = start + rest + ";\n";
         var sb = new StringBuilder(2_100_000);
         var cursors = new List<int>();
         void Cursor()
         {
-            cursors.Add(sb.Length + "SELECT o.".Length);
+            cursors.Add(sb.Length + start.Length);
             sb.Append(typedIn);
         }
         Cursor();
         for (var i = 0; sb.Length < 2_000_000; i++)
         {
             if (cursors.Count == 1 && sb.Length >= 1_000_000) Cursor();
-            sb.Append("SELECT o.id, o.status, c.full_name FROM orders o JOIN customers c ON c.customer_id = o.customer_id WHERE o.total > ")
-              .Append(i).Append(" AND o.status = 'open';\n");
+            sb.Append(line).Append(i).Append(" AND o.status = 'open';\n".Replace("o.", engine == "cassandra" ? "" : "o."));
         }
         Cursor();
         var text = sb.ToString();

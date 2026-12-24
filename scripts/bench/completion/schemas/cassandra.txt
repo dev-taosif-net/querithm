@@ -1,0 +1,26 @@
+engine cassandra
+database northstar
+names snake
+use common
+schema * -> northstar
+nofk
+type bigint -> bigint, int -> int, text -> text, money -> decimal, num -> double, date -> date, timestamp -> timestamp, bool -> boolean, json -> text
+
+# A key's first part is the partition key, `(a, b)` when it has two columns, and the rest are its clustering columns. The shop's
+# tables are copies, each read by its id. The ones below are written for one query each; Cassandra has no foreign keys.
+northstar.readings_by_sensor: sensor_id uuid, day date, reading_time timestamp, temperature num, humidity num null, battery_level int null, sensor_name text static null, key((sensor_id, day), reading_time desc)
+northstar.sensors_by_site: site_id uuid, sensor_id uuid, label text, sensor_kind text, installed_on date, tags set<text> null, settings map<text, text> null, key(site_id, sensor_id)
+northstar.messages_by_room: room_id uuid, bucket int, message_id timeuuid, sender_id uuid, body text null, edited_at timestamp null, reactions map<text, int> null, key((room_id, bucket), message_id desc)
+northstar.rooms_by_member: member_id uuid, last_message_at timestamp, room_id uuid, title text, unread_count int, key(member_id, last_message_at desc, room_id)
+northstar.orders_by_customer: customer_id bigint, order_date date, order_id timeuuid, status text, total_amount money, item_ids list<bigint> null, ship_to frozen<postal_address> null, key(customer_id, order_date desc, order_id)
+northstar.order_events: order_id timeuuid, event_id timeuuid, event_kind text, actor text null, payload text null, key(order_id, event_id)
+northstar.users_by_email: email text pk, user_id uuid, display_name text, password_hash blob, is_verified bool, created_at timestamp
+northstar.login_sessions: session_id uuid pk, user_id uuid, device_name text null, ip_address inet, started_at timestamp, expires_at timestamp
+northstar.activity_by_user: user_id uuid, activity_month text, happened_at timeuuid, activity_kind text, properties map<text, text> null, key((user_id, activity_month), happened_at desc)
+northstar.page_view_counts: page_url text, view_date date, view_count counter, visitor_count counter, key(page_url, view_date)
+northstar.stock_by_warehouse: warehouse_code text, product_id bigint, on_hand int, reserved int, updated_at timestamp, key(warehouse_code, product_id)
+northstar.rate_limits: client_key text, window_start timestamp, hits int, key(client_key, window_start)
+northstar."DeviceState": "deviceId" uuid pk, "lastSeen" timestamp, "State" text, firmware text null
+view northstar.sensors_by_kind: sensor_kind text, site_id uuid, sensor_id uuid, label text, installed_on date, key(sensor_kind, site_id, sensor_id)
+udt northstar.postal_address: line1 text, line2 text, city text, postal_code text, country_code text
+func northstar.to_fahrenheit(celsius double) -> double

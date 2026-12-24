@@ -30,11 +30,11 @@ import { editorShowing } from "./editorShowing";
 import { useTabs } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { onColumnsFound } from "../store/columnSearch";
-import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf, otherDatabaseWaits, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry, type SnapEntry } from "../store/snapshots";
+import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf, otherDatabaseWaits, serverIndex, snapKey, tabScope, tabSnapshot, useSnapshots, willRetry, type SnapEntry } from "../store/snapshots";
 import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
-import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
+import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
@@ -75,7 +75,7 @@ export function docContext(model: monaco.editor.ITextModel): DocContext | null {
   if (isDisconnected(tab?.profileId)) return { tabId, ...(docId ? { docId } : {}), dialect, schema: null };
   const snap = tabSnapshot(tab);
   const sessionId = tabScope(tab)?.sessionId;
-  return { tabId, ...(docId ? { docId } : {}), dialect, ...(profile?.engine && dialectOf(profile.engine) === dialect ? { engine: profile.engine } : {}), profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? null };
+  return { tabId, ...(docId ? { docId } : {}), dialect, ...(profile?.engine && dialectOf(profile.engine) === dialect ? { engine: profile.engine } : {}), profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? (tab?.database ? null : serverIndex(tab?.profileId)) ?? null };
 }
 
 const kindMap: Record<CompletionKind, monaco.languages.CompletionItemKind> = {
@@ -516,14 +516,14 @@ function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.Completi
  * Completion audit M6: a T-SQL or MySQL / MariaDB `USE db` above the cursor that names another database than the tab's. Names then resolve
  * in that database: its cached snapshot, loaded on first use (none meanwhile — the tab's own objects would be wrong
  * there, and tier 2 answers from the sidecar's cache). A name the server's database list does not hold has no snapshot.
- * Undefined when nothing is switched.
+ * Undefined when nothing is switched. A tab with no database moves too where completion knows the server's (serverIndex).
  */
 export function useSchemaAt(ctx: DocContext, text: string, offset: number): { database: string; schema: SchemaIndex | null } | undefined {
-  if (!DIALECTS[ctx.dialect].useStatement || !ctx.profileId || !ctx.database || ctx.sessionId) return undefined;
+  if (!DIALECTS[ctx.dialect].useStatement || !ctx.profileId || !(ctx.database || ctx.schema) || ctx.sessionId) return undefined;
   const named = useBefore(text, offset, ctx.dialect);
   // MySQL / MariaDB with lower_case_table_names = 0: `USE Shop` is not the database shop (SchemaIndex.nameMatch).
   const same = (a: string, b: string) => (ctx.schema ? sameSchema(ctx.schema, a, b) : a.toLowerCase() === b.toLowerCase());
-  if (!named || same(named, ctx.database)) return undefined;
+  if (!named || same(named, ctx.database ?? "")) return undefined;
   const known = ctx.schema?.databases ?? [];
   const database = known.find((d) => same(d, named));
   // No objects of its own meanwhile, but the server's database list stays (USE |, Other.dbo.|: review 2026-12-02).
@@ -814,14 +814,14 @@ function hoverOf(text: string, offset: number, ctx: DocContext, schema: SchemaIn
     const t = r.column.table, at = r.elsewhere ?? schema;
     lines.push(...columnLines(`${at ? objectPath(schema, at, t) : `${t.schema}.${t.name}`}.${col.name}`, col, fkReference(at, t.id, col.name)));
   } else if (r.object) {
-    const o = r.object;
-    lines.push(objectHeader(o), ...commentLine(o.comment));
+    const o = r.object, fields = hasFields(o, ctx.engine);
+    lines.push(objectHeader(o, fields), ...commentLine(o.comment));
     if (error !== undefined && detailsPending(o)) lines.push(notRead(error));
     if (o.params?.length) {
       lines.push(mdFence("sql", o.params.map(paramText).join(",\n") + (o.returnType ? `\nRETURNS ${oneLine(o.returnType)}` : "")));
     } else if (o.returnType && o.kind !== "type") lines.push(`returns ${mdCode(o.returnType)}`);
     lines.push(...objectExtras(o));
-    if (o.columns?.length) lines.push(...columnsTable(o.columns));
+    if (o.columns?.length) lines.push(...columnsTable(o.columns, 25, fields));
   } else if (r.variable) {
     return null;
   }
@@ -897,7 +897,7 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
   }
 }
 
-/** Formats SQL: T-SQL in the sidecar (ScriptDom); PostgreSQL, SQLite, MySQL, DuckDB, Oracle and ClickHouse with the bundled sql-formatter. */
+/** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
   switch (dialect) {
@@ -910,8 +910,11 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
     // Oracle: sql-formatter's PL/SQL language on each SQL statement; PL/SQL units and / lines as written (D4 S06).
     case "oracle": return formatLocally(text, "plsql");
     case "clickHouse": return formatLocally(text, "clickhouse");
-    // sql-formatter knows no CQL (// comments, $$ bodies, maps): the text stays as written until Phase D8's own formatter.
-    case "cql": return { text };
+    // sql-formatter with a dialect of ours, on stand-ins for what it cannot read (cqlFormat.ts, Phase D8 S6).
+    case "cql": {
+      const [{ formatDialect }, { formatCqlScript }] = await Promise.all([import("sql-formatter"), import("./cqlFormat")]);
+      return formatCqlScript(text, { keywordCase: s.keywordCase, tabWidth: s.indentSize }, formatDialect);
+    }
     case "tsql":
       return rpc("lang.format", {
         text, dialect, options: { keywordCase: s.keywordCase, indentSize: s.indentSize, leadingCommas: s.leadingCommas, newlineBeforeJoin: s.newlineBeforeJoin },

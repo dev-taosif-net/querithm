@@ -51,7 +51,7 @@ export function statementBoundsAt(text: string, offset: number, dialect: Dialect
   }
 }
 
-/** The database named by the last `USE db` in the text (dialects with a USE statement: T-SQL). */
+/** The database named by the last `USE db` in the text, as the server reads the name (dialects with a USE statement: T-SQL, MySQL, CQL). */
 export function detectUse(text: string, dialect: Dialect): string | undefined {
   const d = norm(dialect);
   if (!DIALECTS[d].useStatement || typeof text !== "string") return undefined;
@@ -64,7 +64,7 @@ export function detectUse(text: string, dialect: Dialect): string | undefined {
       if (isPunct(t, "(")) depth++;
       else if (isPunct(t, ")")) depth = Math.max(0, depth - 1);
       else if (t.kind === "go" || isPunct(t, ";")) depth = 0;
-      else if (depth === 0 && isUseStatement(T, i)) found = T[i + 1].value;
+      else if (depth === 0 && isUseStatement(T, i)) found = foldIdentifier(T[i + 1].value, T[i + 1].kind === "qident", d);
     }
     return found;
   } catch {
@@ -91,7 +91,7 @@ export function useBefore(text: string, offset: number, dialect: Dialect): strin
       const next = T[u + 2];
       let ended = !!next && next.start < offset;
       for (let p = n.end; !ended && p < offset; p++) ended = text.charCodeAt(p) === 10 || text.charCodeAt(p) === 13;
-      if (ended) found = n.value;
+      if (ended) found = foldIdentifier(n.value, n.kind === "qident", d);
     }
     return found;
   } catch {

@@ -60,6 +60,8 @@ describe("CQL: the statement a reader of tables starts from", () => {
     expect(["SELECT 1", "BEGIN", "INTO a", "b SET", "APPLY"].map(start)).toEqual(["SELECT", "INSERT", "INSERT", "UPDATE", "UPDATE"]);
     expect(cqlStatementStart(text, text.length)).toBe(text.indexOf("SELECT 2"));
     expect(cqlStatementStart("BEGIN BATCH APPLY BATCH", 3)).toBe(0);
+    const above = "-- nightly\nBEGIN BATCH\nINSERT INTO a (id) VALUES (1);\nAPPLY BATCH";
+    expect(cqlStatementStart(above, 4)).toBe(above.indexOf("INSERT")); // on a comment above the first statement
     expect(cqlStatementStart("", 0)).toBe(0);
   });
 });

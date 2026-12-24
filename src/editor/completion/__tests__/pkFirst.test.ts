@@ -27,8 +27,17 @@ function indexFor(d: Dialect) {
 const columns = (d: Dialect, sql: string, usage?: Map<string, number>) =>
   itemsOf(sql, d, indexFor(d), usage).filter((i) => i.kind === "column").map((i) => i.label);
 
+// CQL has no alias, and a known key orders its columns by its own rules (singleTable.test.ts); without one, as here.
+const SQL = DIALECT_LIST.filter((d) => d !== "cql");
+
 describe("primary-key columns come first in a column list, on every dialect", () => {
-  for (const d of DIALECT_LIST) {
+  it("cql", () => {
+    for (const sql of ["select * from saas.emp where |", "select * from saas.emp where Age = 1 and |", "select * from saas.emp order by |", "select | from saas.emp"]) expect(columns("cql", sql), sql).toEqual(["EmpId", "Name", "Age"]);
+    expect(columns("cql", "select * from saas.roster where |").slice(0, 2)).toEqual(["Year", "Badge"]);
+    expect(columns("cql", "select * from saas.emp where na|")).toEqual(["Name"]);
+  });
+
+  for (const d of SQL) {
     const n = (s: string) => named(d, s);
     it(d, () => {
       for (const sql of [
@@ -49,7 +58,7 @@ describe("primary-key columns come first in a column list, on every dialect", ()
 
   // Review 2026-12-14: with the key ahead of everything, typing `Status` listed the key StatusId first, and Tab took it.
   it("a column named exactly as typed comes before a key that only starts with it", () => {
-    for (const d of DIALECT_LIST) {
+    for (const d of SQL) {
       const n = (s: string) => named(d, s);
       const idx = buildSchemaIndex({
         profileId: "p", database: "db", status: "fresh", fks: [],
@@ -65,7 +74,7 @@ describe("primary-key columns come first in a column list, on every dialect", ()
   // OPEN-ITEMS 2026-12-14 (3)/(9): "exact" came from the shortest match string (`No`, two letters like `or`), not the one
   // that matched (`ord.No`), so a short column ranked above the key after a word that only matched its alias.
   it("a word that matches only the alias ranks no column as typed exactly: the key stays first", () => {
-    for (const d of DIALECT_LIST) {
+    for (const d of SQL) {
       const n = (s: string) => named(d, s);
       const idx = buildSchemaIndex({
         profileId: "p", database: "db", status: "fresh", fks: [],

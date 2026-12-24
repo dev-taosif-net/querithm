@@ -1,11 +1,11 @@
 import { useEffect } from "react";
 import { create } from "zustand";
-import type { MetaUpdatedEvent, SchemaSnapshot, SnapFk, SnapObject, SnapshotStatus } from "../ipc/contract";
+import type { DatabaseInfo, MetaUpdatedEvent, SchemaSnapshot, SnapFk, SnapObject, SnapshotStatus } from "../ipc/contract";
 import { onNotify, rpc } from "../ipc/client";
 import { withTimeLimit } from "../ipc/timeLimit";
 import { buildSchemaIndex } from "../editor/completion/schemaIndex";
 import type { SchemaIndex } from "../editor/completion/types";
-import { DIALECTS, foldIdentifier, isLocalEngine } from "../engines";
+import { DIALECTS, engineTraits, foldIdentifier, isLocalEngine } from "../engines";
 import { locationOf } from "../connections/auth";
 import { profileDialect as dialectOf, useProfiles } from "./profiles";
 import { isDisconnected, useConnections } from "./connections";
@@ -399,6 +399,23 @@ function indexOf(snap: SchemaSnapshot, entry: Pick<SnapEntry, "key" | "profileId
   if (snap.namesOnly) idx.details = { want: (objects) => wantDetails(key, objects), error: (o) => detailsError(key, o), gaveUp: (o) => detailsGaveUp(key, o), load: (objects) => loadDetails(key, objects) };
   if (snap.namesOnly) idx.searchColumns = (query) => searchColumns(key, idx.byId, query);
   if (!smallSchema(idx)) warmSoon(key, idx);
+  return idx;
+}
+
+const serverIndexes = new WeakMap<readonly DatabaseInfo[], SchemaIndex>();
+
+/**
+ * What completion knows in a tab with no database chosen, on an engine where that is usual (EngineTraits.databaseOptional):
+ * the server's databases and the way to each one's objects, no objects of its own. Built once for a connection's list.
+ */
+export function serverIndex(profileId: string | undefined): SchemaIndex | undefined {
+  const server = profileId ? useConnections.getState().servers[profileId] : undefined;
+  if (!server?.databases.length || !engineTraits(useProfiles.getState().byId(profileId)?.engine).databaseOptional) return undefined;
+  let idx = serverIndexes.get(server.databases);
+  if (!idx) {
+    idx = indexOf({ profileId: server.profileId, database: "", status: "fresh", objects: [], fks: [], serverVersion: server.serverVersion }, { key: snapKey(server.profileId, ""), profileId: server.profileId });
+    serverIndexes.set(server.databases, idx);
+  }
   return idx;
 }
 

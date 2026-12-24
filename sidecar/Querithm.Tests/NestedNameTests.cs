@@ -18,6 +18,7 @@ namespace Querithm.Tests;
 /// (<c>src/editor/completion/__tests__/fixtures/nestedNames.ts</c>, written to nestedNames.json), each with every column text
 /// that means one column at the cursor, worked out by a small resolver of its own. Every column offered means the table it
 /// came from, and every one that can be named is offered. The resolver itself is checked on the engines that run in process.
+/// Cassandra has no statement to nest and no name to resolve but its one table's: <see cref="Tier2ColumnTests"/> and CqlCompletionTests.
 /// </summary>
 public class NestedNameTests
 {

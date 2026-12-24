@@ -27,17 +27,36 @@ const isName = (t: Token | undefined): boolean => !!t && (t.kind === "ident" || 
  * `{'k':now()}` has no marker, and `{'k'::v}` and `{:k : :v}` have theirs. A reserved word or a digit after it names none.
  */
 export function cqlParams(tokens: Token[]): string[] {
-  // The lexer reads `:name` as one token: taken apart here, where the ':' may be a separator.
-  const code = tokens.flatMap((t): Token[] => (t.kind === "param" && t.value.startsWith(":") ? takeApart(t) : [t]));
   let question = 0;
   const named = new Map<string, string>();
+  readMarkers(tokens, () => question++, (name) => {
+    const quoted = name.kind === "qident";
+    const key = quoted ? name.value : name.value.toLowerCase();
+    if (!named.has(key)) named.set(key, quoted ? `:"${name.value.replaceAll('"', '""')}"` : `:${name.value}`);
+  });
+  return [...Array(question).keys()].map((i) => `?${i + 1}`).concat([...named.values()]);
+}
+
+/**
+ * Whether the last of `tokens`, one `:word`, names a marker; in a map the ':' may be the separator (`{'k':no|`), and the word a value.
+ */
+export function endsInMarker(tokens: Token[]): boolean {
+  const start = tokens[tokens.length - 1].start;
+  let found = false;
+  readMarkers(tokens, () => {}, (_, colon) => { found ||= colon.start === start; });
+  return found;
+}
+
+function readMarkers(tokens: Token[], question: () => void, named: (name: Token, colon: Token) => void): void {
+  // The lexer reads `:name` as one token: taken apart here, where the ':' may be a separator.
+  const code = tokens.flatMap((t): Token[] => (t.kind === "param" && t.value.startsWith(":") ? takeApart(t) : [t]));
   const levels: Level[] = [];
   let top = level("", -1);
   for (let i = 0; i < code.length; i++) {
     const t = code[i];
     let ends = true; // the token ends a value
     if (t.kind === "param") {
-      if (t.value.startsWith("?")) question++;
+      if (t.value.startsWith("?")) question();
     } else {
       const s = sign(t);
       switch (s) {
@@ -63,12 +82,7 @@ export function cqlParams(tokens: Token[]): string[] {
           if (top.bracket === "{" && top.valueEnded && !top.separated) {
             top.separated = true;
             ends = false;
-          } else if (isName(code[i + 1])) {
-            const name = code[++i];
-            const quoted = name.kind === "qident";
-            const key = quoted ? name.value : name.value.toLowerCase();
-            if (!named.has(key)) named.set(key, quoted ? `:"${name.value.replaceAll('"', '""')}"` : `:${name.value}`);
-          }
+          } else if (isName(code[i + 1])) named(code[++i], t);
           break;
         case ",":
           top.separated = false;
@@ -80,7 +94,6 @@ export function cqlParams(tokens: Token[]): string[] {
     }
     top.valueEnded = ends;
   }
-  return [...Array(question).keys()].map((i) => `?${i + 1}`).concat([...named.values()]);
 }
 
 function takeApart(t: Token): Token[] {
@@ -93,9 +106,9 @@ function takeApart(t: Token): Token[] {
 
 /**
  * `(int)`, `(frozen<list<text>>)` before a value: a group that starts with a name, is not a call's and holds no other group.
- * A constant word starts a tuple instead: `(null, 1)`, and so does a uuid, which the lexer reads as a name, a '-', and so on.
+ * A constant starts a tuple instead: `(null, 1)`, `(P1Y2M, 1)`.
  */
 function isCast(code: Token[], open: number, close: number): boolean {
   const before = code[open - 1];
-  return close > open + 1 && isName(code[open + 1]) && sign(code[open + 2]) !== "-" && !(isName(before) || before?.upper === "TOKEN");
+  return close > open + 1 && isName(code[open + 1]) && !(isName(before) || before?.upper === "TOKEN");
 }

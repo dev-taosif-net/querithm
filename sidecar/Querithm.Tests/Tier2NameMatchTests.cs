@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -18,9 +19,11 @@ namespace Querithm.Tests;
 public class Tier2NameMatchTests
 {
     /// <summary>The engines; mysql-0 is MySQL / MariaDB with lower_case_table_names = 0, mysql a server whose rules were not read.</summary>
-    public static TheoryData<string> Servers => ["tsql", "pg", "cockroach", "oracle", "clickhouse", "sqlite", "duckdb", "mysql", "mysql-0", "tidb"];
+    public static TheoryData<string> Servers => ["tsql", "pg", "cockroach", "oracle", "clickhouse", "sqlite", "duckdb", "mysql", "mysql-0", "tidb", "cassandra"];
+    /// <summary>Cassandra gives a table no second name and has no CTE.</summary>
+    public static TheoryData<string> ServersWithAliases => [.. ((IEnumerable<object[]>)Servers).Select(s => (string)s[0]).Where(s => s != "cassandra")];
 
-    static bool Folds(string s) => s is "pg" or "cockroach" or "oracle";
+    static bool Folds(string s) => s is "pg" or "cockroach" or "oracle" or "cassandra";
     /// <summary>Tables, schemas and aliases compare exactly as written, unfolded.</summary>
     static bool Exact(string s) => s is "clickhouse" or "mysql-0";
 
@@ -34,6 +37,7 @@ public class Tier2NameMatchTests
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite, "main"),
         "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb, "main"),
         "tidb" => (new TiDbLanguageService(), Dialect.MySql, "shop"),
+        "cassandra" => (new CassandraLanguageService(), Dialect.Cql, "shop"),
         "mysql" or "mysql-0" => (new MySqlLanguageService(), Dialect.MySql, "shop"),
         _ => throw new ArgumentOutOfRangeException(nameof(server), server, "a new engine: add it here"),
     };
@@ -69,12 +73,23 @@ public class Tier2NameMatchTests
         {
             DocId = $"names-{server}-{Guid.NewGuid()}", Text = marked.Remove(at, 1), Offset = at, Dialect = dialect, ProfileId = "p", Database = "shop",
             Schema = server == "oracle" ? main : null,
-        }, new FakeSchema(Snapshot(server, objects), "shop"), CancellationToken.None);
+        }, new FakeSchema(Snapshot(server, objects), server == "cassandra" ? ["shop", "Saas"] : ["shop"]), CancellationToken.None); // a keyspace is what others call a schema
     }
 
     /// <summary>The columns offered, without their qualifier.</summary>
     static string[] Columns(string server, string marked, params SnapObject[] objects) =>
-        [.. Items(server, marked, objects).Where(i => i.Kind == CompletionKind.Column).Select(i => i.Label[(i.Label.LastIndexOf('.') + 1)..].Trim('[', ']', '"', '`')).Order(StringComparer.Ordinal)];
+        [.. Items(server, server == "cassandra" ? Plain(marked) : marked, objects).Where(i => i.Kind == CompletionKind.Column).Select(i => i.Label[(i.Label.LastIndexOf('.') + 1)..].Trim('[', ']', '"', '`')).Order(StringComparer.Ordinal)];
+
+    /// <summary>`SELECT o.| FROM t o` as CQL writes it: the table's own columns, without an alias.</summary>
+    static string Plain(string marked)
+    {
+        foreach (var alias in (string[])["e", "r", "o", "x"])
+        {
+            if (marked.EndsWith($" {alias}", StringComparison.Ordinal)) marked = marked[..^2];
+            marked = marked.Replace($"{alias}.|", "|", StringComparison.Ordinal).Replace($" {alias} WHERE", " WHERE", StringComparison.Ordinal);
+        }
+        return marked;
+    }
 
     static void Expect(string server, string marked, bool found, params string[] columns)
     {
@@ -110,7 +125,7 @@ public class Tier2NameMatchTests
         Expect(s, $"SELECT o.| FROM {Q(s, "Orders")} o", !Exact(s) && !Folds(s), cols);
     }
 
-    [Theory, MemberData(nameof(Servers))]
+    [Theory, MemberData(nameof(ServersWithAliases))]
     public void An_alias_and_a_ctes_name(string s)
     {
         string[] cols = s == "oracle" ? ["ID", "TOTAL"] : ["id", "total"];
@@ -136,7 +151,7 @@ public class Tier2NameMatchTests
         }
     }
 
-    [Theory, InlineData("pg"), InlineData("cockroach"), InlineData("oracle"), InlineData("clickhouse"), InlineData("mysql-0")]
+    [Theory, InlineData("pg"), InlineData("cockroach"), InlineData("oracle"), InlineData("clickhouse"), InlineData("mysql-0"), InlineData("cassandra")]
     public void Two_tables_whose_names_differ_only_in_case_are_two(string s)
     {
         var main = Of(s).Main;

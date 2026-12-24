@@ -19,15 +19,18 @@ import { suggestAlias } from "./alias";
 import { ansiQuotesNow, firstEndingAfter, getStream, withLexOptions, type Token } from "./lexer";
 import {
   afterCallKeywords, afterReferenceKeywords, argValueKeywords, builtinFunctions, clauseKeywords, dataTypes, declareKeywords,
-  bareValues, execArgsKeywords, hasBooleans, niladicFunctions, queryTailKeywords, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
+  bareValues, execArgsKeywords, hasBooleans, niladicFunctions, queryTailKeywords, quotedAs, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
 import { columnCount, detailsPending } from "../../ipc/snapObject";
-import { DIALECTS, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
+import { DIALECTS, databaseIsSchema, foldIdentifier, hasFields, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
 import { aggregatesQuantity, argumentFamily, fits, isOfRows, typeFamily, type Family } from "./typeFamily";
 import { AFTER_ROWS, endsList, followRank, goesOn, isWritten, isLeftOut, itemFit, keywordFit, missingWords, type Fit } from "./follow";
 import type { Word } from "./wordLists";
 import { ORACLE_SEQUENCE_COLUMNS } from "./wordLists";
+import { cqlBuiltins, CQL_SELECTION_ONLY, hasVectors } from "./cqlBuiltins";
+import { columnGroup, comparingWords, coreType, indexedColumns, type SinglePlace } from "./singleTable";
+import { keyRoleText } from "../../explorer/keyRole";
 
 const MAX_ITEMS = 500;
 
@@ -179,7 +182,17 @@ const KIND_SETS = {
   dml: new Set<ObjectKind>(["table", "view", "synonym"]),
   procs: new Set<ObjectKind>(["proc"]),
   callable: new Set<ObjectKind>(["proc", "func"]),
+  type: new Set<ObjectKind>(["type"]),
 };
+
+/** What a place of a one-table statement takes (SinglePlace.tables, objects). */
+const SINGLE_KINDS = {
+  read: new Set<ObjectKind>(["table", "view"]), write: new Set<ObjectKind>(["table"]),
+  view: new Set<ObjectKind>(["view"]), type: KIND_SETS.type, func: new Set<ObjectKind>(["func"]),
+};
+/** ALLOW FILTERING makes every node read the whole table: behind everything else, and it says so. */
+const FILTERING = "ALLOW FILTERING";
+const FILTERING_DOC = "The server reads every row of the table and throws away those that do not match. It can be very slow on a large table.";
 
 /** FROM and DML slots list tables and views first, then the rest. */
 const relationGroup = (o: SnapObject): number => (o.kind === "table" || o.kind === "view" ? 2 : 3);
@@ -319,7 +332,8 @@ function completeLexed(req: CompletionRequest): CompletionResult {
     // of the outer text (code audit 2026-11-26, M15).
     const region = ctx.body ? { text: ctx.body.text, offset: offset - ctx.body.base, base: ctx.body.base } : { text, offset, base: 0 };
     const columns = new Map<TableInScope, TableColumns>();
-    const build = (typo: boolean): Builder => new Builder(ctx, req.schema ?? null, dialect, region, req.usage, req.autoAlias !== false, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine, typo,
+    const aliases = req.autoAlias !== false && !DIALECTS[dialect].singleTableQueries;
+    const build = (typo: boolean): Builder => new Builder(ctx, req.schema ?? null, dialect, region, req.usage, aliases, req.rowCounts, req.aliasMask ?? "", req.otherDatabase ?? req.schema?.otherDatabase, req.engine, typo,
       typo || req.foreignColumns === false ? "no" : req.manual ? "atOnce" : "letters", columns);
     const builder = build(false);
     if (req.schema?.namesDatabases) req.schema.namesDatabases(databasesNamed(req.schema, ctx.tablesInScope));
@@ -504,6 +518,8 @@ export const knowsNull = (o: SnapObject | undefined, dialect: Dialect): boolean 
 
 /** A column's one-line description: type, nullability, key and generation flags, and the table an FK column references. */
 export function columnDetail(c: SnapColumn, references?: string, nullKnown = true): string {
+  const role = keyRoleText(c);
+  if (role) return `${c.type} · ${role}`; // Cassandra: a column's part in the key says what matters of it
   let d = nullKnown ? `${c.type} ${c.nullable ? "NULL" : "NOT NULL"}` : c.type;
   if (c.pk) d += " PK";
   if (references) d += ` FK→${references}`;
@@ -519,6 +535,8 @@ export function columnDetail(c: SnapColumn, references?: string, nullKnown = tru
  */
 export function columnFlags(c: SnapColumn, references?: string, nullKnown = true): string {
   // Strings joined as they come, no array: this runs for every column in scope on each key.
+  const role = keyRoleText(c);
+  if (role) return role;
   let s = c.pk ? "PK" : "";
   if (nullKnown && (c.nullable || !c.pk)) s = withFlag(s, c.nullable ? "null" : "not null");
   if (references) s = withFlag(s, `FK→${references}`);
@@ -549,8 +567,9 @@ function sourceText(t: TableInScope, path: string): string {
  * INSERT / UPDATE forms (`-- int NOT NULL DEFAULT 0`). One line, and nothing that would close or escape the snippet.
  */
 export function columnComment(c: SnapColumn): string {
-  const parts = [c.type || "", c.nullable ? "NULL" : "NOT NULL"];
-  if (c.pk) parts.push("PK");
+  const role = keyRoleText(c);
+  const parts = role ? [c.type, "·", role] : [c.type || "", c.nullable ? "NULL" : "NOT NULL"];
+  if (c.pk && !role) parts.push("PK");
   if (c.default) parts.push(`DEFAULT ${c.default}`);
   const text = parts.filter(Boolean).join(" ").replace(/[\r\n\u0085\u2028\u2029]+/g, " ");
   return `-- ${text.length > 80 ? `${text.slice(0, 79)}…` : text}`;
@@ -706,7 +725,7 @@ class Builder {
     switch (prev.kind) {
       case "ident": case "qident": case "number": case "string": case "variable": case "param": return true;
       case "punct": return prev.value === ")";
-      case "operator": return prev.value === "*";
+      case "operator": return prev.value === "*" || (this.dialect === "cql" && (prev.value === "}" || prev.value === "]")); // {'k': v}, m['k']
       case "keyword": return STATEMENT_END_WORDS.has(prev.upper) || (this.dialect === "tsql" && (prev.upper === "ON" || prev.upper === "OFF") && clause !== "on"); // SET NOCOUNT ON
       default: return false;
     }
@@ -735,6 +754,7 @@ class Builder {
 
   build(): Tier1Item[] {
     const { clause, slot, qualifier } = this.ctx;
+    if (this.ctx.single) return this.single(this.ctx.single);
     // An object slot after a qualifier that is no schema (`COMMENT ON COLUMN orders.|`, `DROP TABLE app.dbo.|`) is the
     // general model's: a table's columns, a database's schemas (review 2026-12-02). The slot is dropped, so tier 2 is asked.
     // Never inside a string (`nextval('orders.|')`): there the qualifier only names a schema, so nothing is listed.
@@ -787,6 +807,105 @@ class Builder {
       if (this.nextStatement && clause !== "unknown") this.startNextStatement();
     }
     return this.finalize(objectContext);
+  }
+
+  // ---- one table a statement (singleTable.ts) ----
+
+  /** The list of such a place: what the table's key puts first, then names, functions and the words of the grammar. */
+  private single(p: SinglePlace): Tier1Item[] {
+    const { qualifier } = this.ctx, t = this.ctx.tablesInScope[0] as TableInScope | undefined;
+    // A qualifier is the keyspace whose tables, types or functions are listed, this one or another of the connection.
+    const at = qualifier === undefined ? this.idx : this.keyspace(qualifier), bare = qualifier !== undefined;
+    if (p.start === "script") {
+      this.statementTemplates();
+      this.keywords(statementStartKeywords(this.dialect, this.engine), 91);
+    } else if (p.start) this.statementTemplates(["INSERT", "UPDATE", "DELETE"]);
+    if (p.columns && t) this.keyedColumns(t, p.columns);
+    if (p.fields && t) this.fieldsOf(t);
+    if (p.item === "select") {
+      if (!t) this.foreignItems();
+      else if (p.columns?.use === "any") { this.allColumnsCand(t, false); this.pickerCand(); }
+    }
+    if (p.item === "set") this.updateExpansion();
+    if (p.rows) this.rowSnippets(true);
+    const kinds = p.tables ? SINGLE_KINDS[p.tables] : p.objects && p.objects !== "index" ? SINGLE_KINDS[p.objects] : undefined;
+    if (kinds && at) this.objectsOf(at, kinds, qualifier);
+    if (p.objects === "index" && at) {
+      for (const o of at.objects) for (const i of o.indexes ?? []) {
+        if (!i.isPrimary && (!this.ctx.prefix || this.match([i.name]) !== MATCH_NONE)) this.cands.push({ label: i.name, kind: "index", detail: `index of ${o.name}`, group: 2, insertText: this.q(i.name) });
+      }
+    }
+    if (p.keyspaces) for (const k of new Set([this.idx?.database, ...(this.idx?.databases ?? [])])) if (k) this.cands.push({ label: k, kind: "schema", detail: "keyspace", group: 70, insertText: this.q(k) });
+    if (p.types) {
+      if (!bare) this.types();
+      else if (at) this.objectsOf(at, KIND_SETS.type, qualifier);
+      if (!bare && hasVectors(this.idx?.serverVersion)) this.cands.push({ label: "vector", kind: "type", detail: "data type", group: 1, insertText: "vector<${1:float}, ${2:3}>", isSnippet: true });
+    }
+    if (p.token) this.cands.push({ label: "token", kind: "func", detail: "token(partition key columns…)", group: 79, insertText: "token($0)", isSnippet: true });
+    if (p.functions) {
+      // A large keyspace's best ones, as for its tables: a call never follows an opened quote (finalize).
+      if (at && !this.typedOpenQuote) this.eachObject(at, SINGLE_KINDS.func, bare ? qualifier : undefined, () => 80, (o) => this.cands.push({ ...this.functionCand(at, o, bare), group: 80 }));
+      if (!bare && !this.typedOpenQuote) for (const f of cqlBuiltins(this.idx?.serverVersion)) {
+        const plain = f.endsWith("()"), label = plain ? f.slice(0, -2) : f;
+        if (p.functions === "selection" || !CQL_SELECTION_ONLY.has(label)) this.cands.push({ label, kind: "func", detail: "built-in function", group: 81, insertText: plain ? f : `${f}($0)`, isSnippet: !plain });
+      }
+    }
+    const words = p.operators ? comparingWords(this.typeOf(t, p.operators.column), p.operators.view, this.dialect) : p.words;
+    this.keywords(words.filter((w) => w !== FILTERING), p.wordsFirst ? 0 : 90, true);
+    if (words.includes(FILTERING)) this.cands.push({ label: FILTERING, kind: "keyword", group: 98, documentation: FILTERING_DOC });
+    if (this.nextStatement && !p.start && !p.begun) this.startNextStatement(p.inBatch ? ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"] : undefined);
+    return this.finalize(!!(p.tables || p.objects || p.keyspaces));
+  }
+
+  /** The snapshot of the keyspace a qualifier names; undefined while it is not read (which is then noted), or for no keyspace. */
+  private keyspace(name: string): SchemaIndex | undefined {
+    const idx = this.idx;
+    if (!idx || sameSchema(idx, name, idx.database) || idx.schemas.some((s) => sameSchema(idx, s, name))) return idx ?? undefined;
+    const db = idx.databases.find((d) => sameSchema(idx, d, name));
+    const other = db === undefined ? undefined : this.otherDatabase?.(db);
+    if (other === null) this.unread.add(db!);
+    return other ?? undefined;
+  }
+
+  private objectsOf(at: SchemaIndex, kinds: ReadonlySet<ObjectKind>, keyspace: string | undefined): void {
+    this.eachObject(at, kinds, keyspace, relationGroup, (o, m) => {
+      const c = this.objectCand(o, keyspace !== undefined, relationGroup(o), m);
+      if (at !== this.idx) {
+        c.usageKeys = [`${o.schema}.${o.name}`.toLowerCase()];
+        if (at.details) c.idx = at;
+      }
+      this.cands.push(c);
+    });
+  }
+
+  /** The columns of the statement's table that can stand at a place, in the order its key gives them (singleTable.ts). */
+  private keyedColumns(t: TableInScope, { use, written, bounds }: NonNullable<SinglePlace["columns"]>): void {
+    const { obj } = this.columnsOf(t);
+    const known = !!obj?.columns?.some((c) => c.keyRole === "partition"), indexed = obj && known ? indexedColumns(obj, this.dialect) : undefined;
+    const first = this.cands.length;
+    this.columnCands(t, 1, false, true, (c) => {
+      if (written.has(c.name)) return null;
+      const group = c.col && indexed ? columnGroup(use, c.col, indexed, bounds.get(c.name), this.dialect) : 1;
+      return group === null ? null : { group, order: c.col?.ordinal ?? 0 };
+    });
+    if (use !== "insert") return;
+    const names = this.columnsOf(t).cols.filter((c) => !written.has(c.name)).map((c) => this.colText(c));
+    if (names.length < 2 || (this.cands.length === first && !this.ctx.prefix)) return;
+    this.cands.push({ label: "(all columns)", kind: "snippet", detail: `${names.length} columns`, group: 65, insertText: names.join(", "), match: ["(all columns)", "all"] });
+    this.pickerCand();
+  }
+
+  private typeOf(t: TableInScope | undefined, column: string): string | null {
+    return (t && this.columnsOf(t).cols.find((c) => c.name === column)?.col?.type) ?? null;
+  }
+
+  /** `addr.|`: the fields of a column whose type is a user type of its keyspace. */
+  private fieldsOf(t: TableInScope): void {
+    const type = this.typeOf(t, this.ctx.qualifier!), at = this.columnsOf(t).idx;
+    const udt = type && at ? findObject(at, coreType(type, this.dialect).name, at.database, KIND_SETS.type) : undefined;
+    for (const f of udt?.columns ?? []) {
+      this.cands.push({ label: f.name, kind: "column", detail: `${f.type} · field of ${udt!.name}`, cells: columnCells(f.type, "", `field of ${udt!.name}`), group: 1, order: f.ordinal, insertText: this.q(f.name) });
+    }
   }
 
   // ---- context breadth (breadth.ts; completion audit Phase 1 item 5) ----
@@ -1039,7 +1158,12 @@ class Builder {
   }
 
   private insertFor(o: SnapObject, forceQualified = false): string {
-    return this.unqualified(o) && !forceQualified ? this.q(o.name) : `${this.q(o.schema)}.${this.q(o.name)}`;
+    return this.unqualified(o) && !forceQualified ? this.nameOf(o) : `${this.q(o.schema)}.${this.nameOf(o)}`;
+  }
+
+  /** An object's own name as inserted: CQL takes fewer words bare for a type or a function than for a table. */
+  private nameOf(o: SnapObject): string {
+    return !this.typedOpenQuote && quotedAs(o.kind, o.name, this.dialect) ? DIALECTS[this.dialect].quote(o.name) : this.q(o.name);
   }
 
   private objectDetail(o: SnapObject, withSchema = true): string {
@@ -1127,14 +1251,14 @@ class Builder {
     }
   }
 
-  /** Another statement's first words and templates. */
-  private startNextStatement(): void {
+  /** Another statement's first words and templates. `only`: the words that can come there (a CQL batch takes only writes). */
+  private startNextStatement(only?: readonly string[]): void {
     const from = this.cands.length;
     // Only SQL Server runs two statements on one line without a `;` between them; a block's words do come there
     // (PL/pgSQL `WHILE a LOOP`, Oracle `INSERT ALL INTO … SELECT`, a trigger's BEGIN), so on one line they are unlikely.
     const fit: Fit = this.sameLine && this.dialect !== "tsql" ? "unlikely" : "fits";
-    this.statementTemplates();
-    for (const whole of statementStartKeywords(this.dialect, this.engine)) {
+    this.statementTemplates(only && ["INSERT", "UPDATE", "DELETE"]);
+    for (const whole of only ?? statementStartKeywords(this.dialect, this.engine)) {
       const label = this.ctx.follow ? missingWords(this.ctx.follow, whole.split(" ")).join(" ") : whole; // MERGE I| → INTO
       this.cands.push({ label, kind: "keyword", group: 9, match: [label], usageKeys: [label.toLowerCase()] });
     }
@@ -1211,7 +1335,7 @@ class Builder {
   private fillObject(c: Cand): void {
     const o = c.obj!;
     const unqualified = !!c.bare;
-    let insertText = unqualified ? this.q(o.name) : this.insertFor(o);
+    let insertText = unqualified ? this.nameOf(o) : this.insertFor(o);
     if (o.kind === "tvf") {
       insertText = `${escSnippet(insertText)}(${this.paramsSnippet(o)})`;
       c.isSnippet = true;
@@ -1222,13 +1346,13 @@ class Builder {
     c.cells = row.cells;
     const cols = o.columns;
     // Phase 1 item 7: the description, an enum's values, a domain's base type and a table's indexes join the columns.
-    const doc = () => [objectHeader(o), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(o.columns ?? [], 15)].join("\n\n");
+    const doc = () => [objectHeader(o, hasFields(o, this.engine)), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(o.columns ?? [], 15, hasFields(o, this.engine))].join("\n\n");
     const details = (c.idx ?? this.idx)?.details;
     // A large schema's object: its details are read when its documentation is shown, not for every row of the list.
     if (details && detailsPending(o)) {
       c.later = async () => {
         const error = await details.load([o]);
-        return error === undefined ? doc() : `${objectHeader(o)}\n\n${notRead(error)}`;
+        return error === undefined ? doc() : `${objectHeader(o, hasFields(o, this.engine))}\n\n${notRead(error)}`;
       };
     } else if (cols?.length || o.comment || o.kind === "type") c.doc = doc;
   }
@@ -1314,7 +1438,8 @@ class Builder {
   postfix(text: string, base: number): Postfix | undefined {
     const { ctx, dialect } = this;
     const at = ctx.prefixStart - base;
-    if (ctx.special || ctx.slot === "alias" || ctx.slot === "name" || this.openQuote || text[at - 1] !== ".") return undefined;
+    // One table a statement: what these words write (IS NULL, COALESCE, a subquery) is no part of the language.
+    if (ctx.single || ctx.special || ctx.slot === "alias" || ctx.slot === "name" || this.openQuote || text[at - 1] !== ".") return undefined;
     const T = getStream(text, dialect).code;
     const dot = lastStartingBefore(T, at);
     if (!isPunct(T[dot], ".") || T[dot].end !== at) return undefined;
@@ -1609,8 +1734,11 @@ class Builder {
     return (t.depth ?? 0) < this.ownDepth;
   }
 
-  /** `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list). */
-  private columnCands(t: TableInScope, group: number, qualify = false, keyFirst = true): void {
+  /**
+   * `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list).
+   * `placed`: the caller's own group and order for a column, or null to leave it out.
+   */
+  private columnCands(t: TableInScope, group: number, qualify = false, keyFirst = true, placed?: (c: ColInfo) => { group: number; order: number } | null): void {
     if (qualify && this.hidden(t)) return;
     const { cols, display, obj, idx } = this.columnsOf(t);
     const elsewhere = idx !== undefined && idx !== this.idx;
@@ -1631,11 +1759,13 @@ class Builder {
       const name = c.name;
       // One the word does not match makes no item: of a wide table's that is nearly all of them.
       if (typed && this.match(prefixWith ? [name, `${prefixWith}.${name}`] : [name]) === MATCH_NONE) continue;
+      const own = placed?.(c);
+      if (own === null) continue;
       const fk = obj && c.col ? fkReference(idx ?? null, obj.id, name) : undefined;
       const label = prefixWith ? `${prefixWith}.${name}` : name;
       const ins = prefixWith ? `${prefixText}.${this.colText(c)}` : this.colText(c);
       const cand: Cand = {
-        label, kind: "column", ...place(c, fk !== undefined), match: prefixWith ? [name, label] : [name],
+        label, kind: "column", ...(own ?? place(c, fk !== undefined)), match: prefixWith ? [name, label] : [name],
         // A column of a CTE or a derived table (`*` of a table) has its type; NULL or NOT NULL is the table's to say.
         detail: !c.col ? source : `${plain ? c.col.type : columnDetail(c.col, refName(fk), nullKnown)} · ${source}`,
         // The same text as the list row's cells: the type, then the flags (none for a CTE's or derived table's) and source.
@@ -1663,7 +1793,7 @@ class Builder {
     // sidecar's item for it (always `schema.name`) merges with this one instead of listing the function twice.
     const qualify = RULES[this.dialect].qualifyScalarFunctions;
     const label = bare ? o.name : qualify ? `${o.schema}.${o.name}` : this.labelFor(o);
-    const base = bare ? this.q(o.name) : qualify ? this.insertFor(o, true) : this.insertFor(o);
+    const base = bare ? this.nameOf(o) : qualify ? this.insertFor(o, true) : this.insertFor(o);
     const usageKeys = [label.toLowerCase(), `${o.schema}.${o.name}`.toLowerCase()];
     // A T-SQL dbo function used to be listed by its bare name: uses counted under that name still count.
     if (qualify && !bare && this.unqualified(o)) usageKeys.push(o.name.toLowerCase());
@@ -1675,16 +1805,18 @@ class Builder {
     return cand;
   }
 
-  private scalarFunctions(group: number, schema?: string): void {
-    const idx = this.idx;
-    const prefix = this.ctx.prefix;
-    if (idx && !this.typedOpenQuote) { // a call never follows an opened quote (finalize)
-      for (const o of objectsOfKind(idx, "func")) {
-        if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
-        if (prefix && this.match([o.name, `${o.schema}.${o.name}`]) === MATCH_NONE) continue;
-        this.cands.push({ ...this.functionCand(idx, o, schema !== undefined), group });
-      }
+  /** The functions of a schema (`schema`, then named bare), or of every one. */
+  private userFunctions(idx: SchemaIndex, group: number, bare: boolean, schema?: string): void {
+    if (this.typedOpenQuote) return; // a call never follows an opened quote (finalize)
+    for (const o of objectsOfKind(idx, "func")) {
+      if (schema !== undefined && !sameSchema(idx, o.schema, schema)) continue;
+      if (this.ctx.prefix && this.match([o.name, `${o.schema}.${o.name}`]) === MATCH_NONE) continue;
+      this.cands.push({ ...this.functionCand(idx, o, bare), group });
     }
+  }
+
+  private scalarFunctions(group: number, schema?: string): void {
+    if (this.idx) this.userFunctions(this.idx, group, schema !== undefined, schema);
     if (schema === undefined) {
       for (const f of builtinFunctions(this.dialect, this.engine)) {
         const bare = niladicFunctions(this.dialect).has(f);
@@ -1892,10 +2024,12 @@ class Builder {
    * Statement templates, offered only while the prefix starts one of their words (`ins` → INSERT…, never `t` or `u`
    * matching inside EXECUTE). The filter text is that word, not the prefix itself: a filter equal to the prefix gave
    * Monaco a perfect score and put the templates above a column the user was typing mid-statement.
+   * `only`: the words that can start one here (a CQL batch takes nothing but writes).
    */
-  private statementTemplates(): void {
+  private statementTemplates(only?: readonly string[]): void {
     const prefix = this.ctx.prefix.toLowerCase();
     const add = (label: string, insertText: string, match: string[]) => {
+      if (only && !only.includes(match[0])) return;
       const word = prefix ? match.find((m) => m.toLowerCase().startsWith(prefix)) : match[0];
       if (word === undefined) return;
       this.cands.push({ label, kind: "snippet", detail: "statement template", insertText, isSnippet: true, filterText: word, group: 0, match });
@@ -2211,6 +2345,12 @@ class Builder {
   }
 
   private values(): void {
+    this.rowSnippets();
+    this.keywords(valuesKeywords(this.dialect), 8);
+  }
+
+  /** The rest of an INSERT as one item: its values, with the column list where none is written. `listed`: it needs that list (CQL). */
+  private rowSnippets(listed = false): void {
     const obj = this.insertTargetObject();
     if (obj) {
       const explicit = this.ctx.insertColumnList;
@@ -2219,7 +2359,7 @@ class Builder {
         : (obj.columns ?? []).filter((c) => !c.identity && !c.computed).map((c) => c.name);
       if (names.length) {
         const ph = names.map((n, i) => `\${${i + 1}:${escSnippet(n)}}`).join(", ");
-        this.cands.push({ label: "VALUES (…)", kind: "snippet", detail: `${names.length} values for ${obj.name}`, group: 0, insertText: `VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES"] });
+        if (explicit || !listed) this.cands.push({ label: "VALUES (…)", kind: "snippet", detail: `${names.length} values for ${obj.name}`, group: 0, insertText: `VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES"] });
         if (!explicit) {
           const cols = names.map((n) => escSnippet(this.q(n))).join(", ");
           this.cands.push({ label: "(columns) VALUES (…)", kind: "snippet", detail: `column list + values for ${obj.name}`, group: 0, order: 1, insertText: `(${cols}) VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES", "("] });
@@ -2237,7 +2377,6 @@ class Builder {
         });
       }
     }
-    this.keywords(valuesKeywords(this.dialect), 8);
   }
 
   /** Qualifier resolution order (§9): aliases, then CTEs, then schemas, then databases. */
@@ -2289,7 +2428,7 @@ class Builder {
     let schema: string | undefined;
     if (parts.length === 1 && idx.schemas.some((s) => sameSchema(idx, s, parts[0]))) schema = idx.schemas.find((s) => sameSchema(idx, s, parts[0]));
     // (MySQL, ClickHouse: `shop.orders.|` is the table orders, a database holds no schemas.)
-    else if (parts.length === 2 && this.dialect !== "mySql" && this.dialect !== "clickHouse" && sameSchema(idx, parts[0], idx.database)) schema = parts[1] === "" ? idx.defaultSchema : parts[1];
+    else if (parts.length === 2 && !databaseIsSchema(this.dialect) && sameSchema(idx, parts[0], idx.database)) schema = parts[1] === "" ? idx.defaultSchema : parts[1];
     else if (parts.length === 2 && parts[1] === "" && idx.databases.some((d) => sameSchema(idx, d, parts[0])) && !this.otherDatabase) return;
     if (schema !== undefined) {
       if (isTableCtx) this.tableObjects(schema);
@@ -2331,9 +2470,9 @@ class Builder {
   private crossDatabase(parts: string[], isTableCtx: boolean): boolean {
     const idx = this.idx;
     if (!idx || !this.otherDatabase || !["tsql", "mySql", "clickHouse", "cockroachDb"].includes(this.dialect)) return false;
-    const databaseIsSchema = this.dialect === "mySql" || this.dialect === "clickHouse";
+    const isSchema = databaseIsSchema(this.dialect);
     const db = idx.databases.find((d) => sameSchema(idx, d, parts[0]));
-    if (!db || sameSchema(idx, db, idx.database) || parts.length > (databaseIsSchema ? 1 : 2)) return false;
+    if (!db || sameSchema(idx, db, idx.database) || parts.length > (isSchema ? 1 : 2)) return false;
     const other = this.otherDatabase(db);
     if (other === null) this.unread.add(db);
     if (!other) return true;
@@ -2342,7 +2481,7 @@ class Builder {
     const kinds = isTableCtx ? KIND_SETS.from : this.ctx.clause === "exec" ? KIND_SETS.procs : new Set<ObjectKind>([...KIND_SETS.from, "func"]);
     const list = (schema: string) => {
       // Counted for that database's object, never for this one's of the same name.
-      const prefix = databaseIsSchema ? "" : `${db}.`.toLowerCase();
+      const prefix = isSchema ? "" : `${db}.`.toLowerCase();
       const usage = new Map([...(this.usage ?? [])].filter(([k]) => k.startsWith(prefix) && k.includes(".", prefix.length)).map(([k, n]) => [k.slice(prefix.length), n]));
       this.eachObject(other, kinds, schema, () => 1, (o, m) => {
         const c = this.objectCand(o, true, 1, m);
@@ -2351,7 +2490,7 @@ class Builder {
         this.cands.push(c);
       }, usage);
     };
-    if (databaseIsSchema) list(other.defaultSchema);
+    if (isSchema) list(other.defaultSchema);
     else if (parts.length === 1) {
       for (const s of other.schemas) this.cands.push({ label: s, kind: "schema", detail: `schema · ${db}`, group: 1, insertText: this.q(s) });
       if (this.dialect === "cockroachDb") list("public");
@@ -2427,7 +2566,8 @@ class Builder {
       // SQL Server writes no `;`: after a blank line a new statement comes before UNION or IN, not before WHERE.
       const later = this.blankLine ? !c.next && c.kind === "keyword" && goesOn(c.label.split(" ")[0]) : !!c.next;
       // An item that opens a dialog stands last once a word is typed, and alone it is not listed: Tab takes the first row.
-      const tier = prefix && c.action ? 7 : known ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
+      // Where a statement reads one table, what goes on with it stands before the next statement's first words too.
+      const tier = prefix && c.action ? 7 : known || (this.ctx.single && this.nextStatement && !this.sameLine) ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // What is named exactly as typed outranks all the word only starts (`Status` over `StatusId`). Read from the string
       // that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the bare `No` is as long as

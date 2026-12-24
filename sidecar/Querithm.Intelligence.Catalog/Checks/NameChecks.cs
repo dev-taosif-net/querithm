@@ -29,7 +29,8 @@ public sealed class NameChecks(CheckFacts facts)
 
     /// <summary>The warnings of the statement at <paramref name="start"/>: <paramref name="check"/>'s (true: the statement is closed), or the ones kept of the same text.</summary>
     /// <param name="atCursor">Whether the cursor is in it, asked once it is known whether it is closed.</param>
-    public void Statement(CheckCache cache, int start, int end, Func<bool> check, Func<bool, bool> atCursor)
+    /// <param name="under">What else its answer depends on: the same text under another USE is another statement (CQL). Null where the text alone decides.</param>
+    public void Statement(CheckCache cache, int start, int end, Func<bool> check, Func<bool, bool> atCursor, string? under = null)
     {
         _near = _nearUsed < MaxNearest;
         _nearHere = 0;
@@ -44,7 +45,7 @@ public sealed class NameChecks(CheckFacts facts)
                 return new CheckCache.Kept([.. _found.Select(f => (f.Start - start, f.End - start, Moved(f.Diagnostic, -start)))], closed, _nearHere > 0);
             }
             finally { _found = all; }
-        });
+        }, under);
         if (kept.Nearest) _nearUsed++;
         if (kept.Found.Count == 0) return;
         bool? here = atCursor(kept.Closed) ? true : null;
@@ -82,7 +83,13 @@ public sealed class NameChecks(CheckFacts facts)
         if (Full) return;
         _atCursor = atCursor;
         Add(CheckCodes.UnknownTable, t.Span, $"The cached schema has no table or view {t.Written}.",
-            _near && _nearHere++ < MaxNearest ? NearestNames.Of(facts.Snapshot, facts.TableNames).To(t.Name).Select(n => Change(t.Span, facts.Quote(n))) : []);
+            _near && _nearHere++ < MaxNearest ? NearestNames.Of(t.In ?? facts.Snapshot, t.Names ?? facts.TableNames).To(t.Name).Select(n => Change(t.Span, facts.Quote(n))) : []);
+    }
+
+    /// <summary>A warning of a rule only one engine has, which its front end worked out itself.</summary>
+    public void Say(string code, (int Start, int End) span, string message)
+    {
+        if (!Full) Add(code, span, message, []);
     }
 
     bool _near = true;

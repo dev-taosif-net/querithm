@@ -36,7 +36,7 @@ export async function runCompletionBench() {
   try {
     const bundle = await bundleReplay(dir);
     step("replay, what to ask tier 2", process.execPath, [bundle, "plan", data, dir]);
-    step("tier 2, nine engines", "dotnet", ["test", path.join(root, "sidecar", "Querithm.Tests"), "-c", "Release", "--nologo", "--filter", "FullyQualifiedName~CompletionBenchTests.Answers_the_replays_requests"],
+    step("tier 2, every engine", "dotnet", ["test", path.join(root, "sidecar", "Querithm.Tests"), "-c", "Release", "--nologo", "--filter", "FullyQualifiedName~CompletionBenchTests.Answers_the_replays_requests"],
       { env: { ...process.env, QUERITHM_BENCH_COMPLETION: dir } });
     step("replay, scores", process.execPath, [bundle, "score", data, dir]);
     const read = (f) => JSON.parse(readFileSync(path.join(dir, f), "utf8"));
