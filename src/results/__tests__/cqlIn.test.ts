@@ -39,6 +39,10 @@ describe("cqlLiteral", () => {
     expect(literal("decimal", new Utf8(), "0E-10", { "q:numeric": "1" })).toBe("0E-10");
   });
 
+  it.each([["varint", "Varint"], ["decimal", "Decimal"], ["inet", "Inet"]])("an empty %s, which is not null, is written with its function", (typeName, name) =>
+    expect(literal(typeName, new Utf8(), "")).toBe(`blobAs${name}(0x)`));
+  it("an empty text is an ordinary one", () => expect(literal("text", new Utf8(), "")).toBe("''"));
+
   it.each(["1E+400", "-1E+400", "1E-400"])("a decimal outside a double's range (%s) has no literal", (text) =>
     expect(() => literal("decimal", new Utf8(), text, { "q:numeric": "1" })).toThrow(/^CQL has no literal for a decimal/));
 
@@ -82,5 +86,9 @@ describe("cqlLiteral", () => {
     const rows = (n: number) => Array.from({ length: n }, () => 0);
     expect(cqlIn(blobs, rows(127), [0])).toHaveLength(127 * (2 + 128 * 1024 + 2) - 2 + "IN ()".length);
     expect(() => cqlIn(blobs, rows(128), [0])).toThrow("This IN list is larger than 16 MB");
+    // Three bytes a letter: under the limit in characters, over it as the server gets it.
+    const bangla = column("text", new Utf8(), ["ক".repeat(60_000)]);
+    expect(cqlIn(bangla, rows(90), [0])).toHaveLength(90 * 60_004 - 2 + "IN ()".length);
+    expect(() => cqlIn(bangla, rows(100), [0])).toThrow("This IN list is larger than 16 MB");
   });
 });

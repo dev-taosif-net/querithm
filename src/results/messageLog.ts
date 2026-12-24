@@ -1,6 +1,6 @@
 // The Messages log as data (§12 bottom panel): its lines, their pixel offsets for the windowed view, and the run's
 // errors, kept per message list and extended as a batch arrives. The webview appends a run's messages in place
-// (actions.ts appendMessages), so a batch of 500 costs O(500) here instead of a pass over the whole log (up to 20,100
+// (actions.ts appendMessages), so a batch of 500 costs O(500) here instead of a pass over the whole log (up to 21,200
 // lines) on every query.messages notification (§14 #36frames).
 import type { ServerMessage } from "../ipc/contract";
 import type { ExecutionView } from "../store/executions";

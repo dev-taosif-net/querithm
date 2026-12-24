@@ -1282,9 +1282,10 @@ const errorsOf = (v: { messages: ServerMessage[] } | undefined) => v?.messages.f
 
 /**
  * M13: messages a run keeps. The sidecar forwards at most 20,000 server messages per run, then one "N more … were not
- * shown" line; the rest of the room is for Querithm's own few lines (a cancel that did not stop, a lost connection).
+ * shown" line; the rest of the room is for Cassandra's trace (at most 1,000 events and a line for each of 20 requests)
+ * and Querithm's own few lines (a cancel that did not stop, a lost connection).
  */
-export const MESSAGE_LIMIT = 20_100;
+export const MESSAGE_LIMIT = 21_200;
 
 // Message arrays this module made: a batch is pushed onto them in place, so appending costs O(batch), not a copy of the
 // whole log per message (O(n²) over a PRINT flood). An array made elsewhere (a view's first lines, a spread) is copied
