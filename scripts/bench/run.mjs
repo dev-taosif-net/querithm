@@ -25,14 +25,13 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, wri
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import tls from "node:tls";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { bigPlpgsql, bigPlsqlTier2, bigProc, bigResultQuery } from "./gen-schema.mjs";
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 import { completionResults, holdoutOfRun, runCompletionBench } from "./completion.mjs";
 import { BASELINE, HOLDOUT, UPDATE, baselineOf, benchHash, compareHoldout, compareWithBaseline, holdoutOf, readBaseline, readHoldoutFile, writeBaseline, writeHoldoutFile } from "./completion/baseline.mjs";
-import { connectToSidecar, latencyRelay, removeWhenGone } from "./harness.mjs";
+import { authorityFile, connectToSidecar, latencyRelay, removeWhenGone } from "./harness.mjs";
 import { findRegressions } from "./regression.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -1891,25 +1890,6 @@ async function clickhouseMetrics() {
   return failures;
 }
 
-/** The certificate authority of the fixture's Cassandra 5.0 as a file a profile can name, read from the handshake. */
-async function cassandraAuthority(dir) {
-  const socket = tls.connect({ host: CASSANDRA.host, port: CASSANDRA.tlsPort, rejectUnauthorized: false });
-  try {
-    await new Promise((resolve, reject) => {
-      socket.once("secureConnect", resolve);
-      socket.once("error", reject);
-      socket.setTimeout(30_000, () => reject(new Error("no TLS handshake within 30 s")));
-    });
-    let cert = socket.getPeerCertificate(true);
-    while (cert.issuerCertificate && cert.issuerCertificate !== cert) cert = cert.issuerCertificate;
-    const file = path.join(dir, "cassandra-ca.pem");
-    writeFileSync(file, `-----BEGIN CERTIFICATE-----\n${cert.raw.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`);
-    return file;
-  } finally {
-    socket.destroy();
-  }
-}
-
 /**
  * Phase D8 per-engine metrics for Cassandra (docs/plans/cassandra.md §13), on the fixture (docker compose --profile cassandra).
  * The rows and tables stand there already (scripts/bench/docker/cassandra/seed): making 600 tables takes minutes in a normal
@@ -2128,7 +2108,7 @@ async function cassandraMetrics() {
 
     // Cassandra 5.0 takes TLS only: the same table once more, its certificate checked in full.
     await step(["3tls.cassandra"], async () => {
-      const more = { port: CASSANDRA.tlsPort, tlsMode: "verifyFull", caPath: await cassandraAuthority(sc.dataDir) };
+      const more = { port: CASSANDRA.tlsPort, tlsMode: "verifyFull", caPath: await authorityFile(CASSANDRA.host, CASSANDRA.tlsPort, path.join(sc.dataDir, "cassandra-ca.pem")) };
       const s = await open("TLS", more);
       const { first, extra } = await wholeReads(s.sessionId, 3);
       const times = await cold(RUNS, "TLS cold", more);
@@ -2162,7 +2142,7 @@ async function cassandraTier2(call, { profileId, sessionId }) {
     const t0 = performance.now();
     const items = await call("lang.complete", { docId: "bench-tier2-cassandra", text, offset: head.length, dialect: "cql", profileId, database: "querithm_600", sessionId });
     samples.push(performance.now() - t0);
-    const wanted = inWhere ? "c15" : "t600";
+    const wanted = inWhere ? "c15" : "t001"; // the list of tables ends at 500 rows
     if (!items.some((x) => x.label === wanted)) throw new Error(`place ${i}: ${wanted} is not among the ${items.length} items`);
   }
   return { p95: p95(samples.slice(5)), medianMs: Math.round(median(samples.slice(5)) * 10) / 10, firstRequestMs: Math.round(samples[0]), lines: lines.length, scriptKb: Math.round(lines.join("").length / 1024), samples: samples.length };

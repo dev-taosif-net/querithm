@@ -1,7 +1,8 @@
 // What the benchmark (run.mjs) needs around the sidecar: dialing its data socket, removing its folders, and a relay that adds
 // network latency. In a file of its own so that __tests__/harness.test.ts can test it without a sidecar.
-import { rm } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import net from "node:net";
+import tls from "node:tls";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -98,4 +99,25 @@ export async function latencyRelay(host, port, roundTripMs) {
     trips: () => trips,
     close: () => { server.close(); for (const s of sockets) s.destroy(); },
   };
+}
+
+/**
+ * Writes the certificate authority of a fixture's server to `file`, read from the TLS handshake, and returns its path: a profile
+ * can name it and check the certificate in full. Only for the fixture on this machine: it trusts whoever answers.
+ */
+export async function authorityFile(host, port, file, timeoutMs = 30_000) {
+  const socket = tls.connect({ host, port, rejectUnauthorized: false });
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once("secureConnect", resolve);
+      socket.once("error", reject);
+      socket.setTimeout(timeoutMs, () => reject(new Error(`no TLS handshake with ${host}:${port} within ${timeoutMs / 1000} s`)));
+    });
+    let cert = socket.getPeerCertificate(true);
+    while (cert.issuerCertificate && cert.issuerCertificate !== cert) cert = cert.issuerCertificate;
+    await writeFile(file, `-----BEGIN CERTIFICATE-----\n${cert.raw.toString("base64").match(/.{1,64}/g).join("\n")}\n-----END CERTIFICATE-----\n`);
+    return file;
+  } finally {
+    socket.destroy();
+  }
 }
