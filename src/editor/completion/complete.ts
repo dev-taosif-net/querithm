@@ -22,7 +22,7 @@ import {
   bareValues, execArgsKeywords, hasBooleans, niladicFunctions, queryTailKeywords, quotedAs, reservedWords, statementStartKeywords, tableContextKeywords, valuesKeywords,
 } from "./keywords";
 import { columnCount, detailsPending } from "../../ipc/snapObject";
-import { DIALECTS, databaseIsSchema, foldIdentifier, knownDialect, nameKey, pgFamily } from "../../engines";
+import { DIALECTS, databaseIsSchema, foldIdentifier, hasFields, knownDialect, nameKey, pgFamily } from "../../engines";
 import type { Special } from "./breadth";
 import { aggregatesQuantity, argumentFamily, fits, isOfRows, typeFamily, type Family } from "./typeFamily";
 import { AFTER_ROWS, endsList, followRank, goesOn, isWritten, isLeftOut, itemFit, keywordFit, missingWords, type Fit } from "./follow";
@@ -827,7 +827,7 @@ class Builder {
       else if (p.columns?.use === "any") { this.allColumnsCand(t, false); this.pickerCand(); }
     }
     if (p.item === "set") this.updateExpansion();
-    if (p.rows) this.rowSnippets();
+    if (p.rows) this.rowSnippets(true);
     const kinds = p.tables ? SINGLE_KINDS[p.tables] : p.objects && p.objects !== "index" ? SINGLE_KINDS[p.objects] : undefined;
     if (kinds && at) this.objectsOf(at, kinds, qualifier);
     if (p.objects === "index" && at) {
@@ -844,7 +844,7 @@ class Builder {
     if (p.token) this.cands.push({ label: "token", kind: "func", detail: "token(partition key columns…)", group: 79, insertText: "token($0)", isSnippet: true });
     if (p.functions) {
       if (at) this.userFunctions(at, 80, bare);
-      if (!bare) for (const f of cqlBuiltins(this.idx?.serverVersion)) {
+      if (!bare && !this.typedOpenQuote) for (const f of cqlBuiltins(this.idx?.serverVersion)) {
         const plain = f.endsWith("()"), label = plain ? f.slice(0, -2) : f;
         if (p.functions === "selection" || !CQL_SELECTION_ONLY.has(label)) this.cands.push({ label, kind: "func", detail: "built-in function", group: 81, insertText: plain ? f : `${f}($0)`, isSnippet: !plain });
       }
@@ -852,7 +852,7 @@ class Builder {
     const words = p.operators ? comparingWords(this.typeOf(t, p.operators.column), p.operators.view, this.dialect) : p.words;
     this.keywords(words.filter((w) => w !== FILTERING), p.wordsFirst ? 0 : 90, true);
     if (words.includes(FILTERING)) this.cands.push({ label: FILTERING, kind: "keyword", group: 98, documentation: FILTERING_DOC });
-    if (this.nextStatement && !p.start) this.startNextStatement();
+    if (this.nextStatement && !p.start) this.startNextStatement(p.inBatch ? ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"] : undefined);
     return this.finalize(!!(p.tables || p.objects || p.keyspaces));
   }
 
@@ -1250,14 +1250,14 @@ class Builder {
     }
   }
 
-  /** Another statement's first words and templates. */
-  private startNextStatement(): void {
+  /** Another statement's first words and templates. `only`: the words that can come there (a CQL batch takes only writes). */
+  private startNextStatement(only?: readonly string[]): void {
     const from = this.cands.length;
     // Only SQL Server runs two statements on one line without a `;` between them; a block's words do come there
     // (PL/pgSQL `WHILE a LOOP`, Oracle `INSERT ALL INTO … SELECT`, a trigger's BEGIN), so on one line they are unlikely.
     const fit: Fit = this.sameLine && this.dialect !== "tsql" ? "unlikely" : "fits";
-    this.statementTemplates();
-    for (const whole of statementStartKeywords(this.dialect, this.engine)) {
+    this.statementTemplates(only && ["INSERT", "UPDATE", "DELETE"]);
+    for (const whole of only ?? statementStartKeywords(this.dialect, this.engine)) {
       const label = this.ctx.follow ? missingWords(this.ctx.follow, whole.split(" ")).join(" ") : whole; // MERGE I| → INTO
       this.cands.push({ label, kind: "keyword", group: 9, match: [label], usageKeys: [label.toLowerCase()] });
     }
@@ -1345,13 +1345,13 @@ class Builder {
     c.cells = row.cells;
     const cols = o.columns;
     // Phase 1 item 7: the description, an enum's values, a domain's base type and a table's indexes join the columns.
-    const doc = () => [objectHeader(o), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(o.columns ?? [], 15, o.kind)].join("\n\n");
+    const doc = () => [objectHeader(o, hasFields(o, this.engine)), ...commentLine(o.comment), ...objectExtras(o), ...columnsTable(o.columns ?? [], 15, hasFields(o, this.engine))].join("\n\n");
     const details = (c.idx ?? this.idx)?.details;
     // A large schema's object: its details are read when its documentation is shown, not for every row of the list.
     if (details && detailsPending(o)) {
       c.later = async () => {
         const error = await details.load([o]);
-        return error === undefined ? doc() : `${objectHeader(o)}\n\n${notRead(error)}`;
+        return error === undefined ? doc() : `${objectHeader(o, hasFields(o, this.engine))}\n\n${notRead(error)}`;
       };
     } else if (cols?.length || o.comment || o.kind === "type") c.doc = doc;
   }
@@ -1733,8 +1733,10 @@ class Builder {
     return (t.depth ?? 0) < this.ownDepth;
   }
 
-  /** `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list). */
-  /** `placed`: the caller's own group and order for a column, or null to leave it out. */
+  /**
+   * `keyFirst`: the table's primary-key columns rank first in the group (owner request 2026-12-14; not in a SET list).
+   * `placed`: the caller's own group and order for a column, or null to leave it out.
+   */
   private columnCands(t: TableInScope, group: number, qualify = false, keyFirst = true, placed?: (c: ColInfo) => { group: number; order: number } | null): void {
     if (qualify && this.hidden(t)) return;
     const { cols, display, obj, idx } = this.columnsOf(t);
@@ -2021,8 +2023,8 @@ class Builder {
    * Statement templates, offered only while the prefix starts one of their words (`ins` → INSERT…, never `t` or `u`
    * matching inside EXECUTE). The filter text is that word, not the prefix itself: a filter equal to the prefix gave
    * Monaco a perfect score and put the templates above a column the user was typing mid-statement.
+   * `only`: the words that can start one here (a CQL batch takes nothing but writes).
    */
-  /** `only`: the words that can start one here (a CQL batch takes nothing but writes). */
   private statementTemplates(only?: readonly string[]): void {
     const prefix = this.ctx.prefix.toLowerCase();
     const add = (label: string, insertText: string, match: string[]) => {
@@ -2346,8 +2348,8 @@ class Builder {
     this.keywords(valuesKeywords(this.dialect), 8);
   }
 
-  /** The rest of an INSERT as one item: its values, with the column list where none is written. */
-  private rowSnippets(): void {
+  /** The rest of an INSERT as one item: its values, with the column list where none is written. `listed`: it needs that list (CQL). */
+  private rowSnippets(listed = false): void {
     const obj = this.insertTargetObject();
     if (obj) {
       const explicit = this.ctx.insertColumnList;
@@ -2356,7 +2358,7 @@ class Builder {
         : (obj.columns ?? []).filter((c) => !c.identity && !c.computed).map((c) => c.name);
       if (names.length) {
         const ph = names.map((n, i) => `\${${i + 1}:${escSnippet(n)}}`).join(", ");
-        this.cands.push({ label: "VALUES (…)", kind: "snippet", detail: `${names.length} values for ${obj.name}`, group: 0, insertText: `VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES"] });
+        if (explicit || !listed) this.cands.push({ label: "VALUES (…)", kind: "snippet", detail: `${names.length} values for ${obj.name}`, group: 0, insertText: `VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES"] });
         if (!explicit) {
           const cols = names.map((n) => escSnippet(this.q(n))).join(", ");
           this.cands.push({ label: "(columns) VALUES (…)", kind: "snippet", detail: `column list + values for ${obj.name}`, group: 0, order: 1, insertText: `(${cols}) VALUES (${ph})`, isSnippet: true, filterText: "VALUES", match: ["VALUES", "("] });
@@ -2563,7 +2565,8 @@ class Builder {
       // SQL Server writes no `;`: after a blank line a new statement comes before UNION or IN, not before WHERE.
       const later = this.blankLine ? !c.next && c.kind === "keyword" && goesOn(c.label.split(" ")[0]) : !!c.next;
       // An item that opens a dialog stands last once a word is typed, and alone it is not listed: Tab takes the first row.
-      const tier = prefix && c.action ? 7 : known ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
+      // Where a statement reads one table, what goes on with it stands before the next statement's first words too.
+      const tier = prefix && c.action ? 7 : known || (this.ctx.single && this.nextStatement && !this.sameLine) ? followRank(fit, later, m, c.kind === "keyword") : c.fit === "unlikely" ? followRank("unlikely", true, m) : c.kind === "keyword" && objectContext && !c.lead ? 1 : 0;
       const rest = prefix ? Math.max(0, shortest - prefix.length) : 0;
       // What is named exactly as typed outranks all the word only starts (`Status` over `StatusId`). Read from the string
       // that is the word, not the shortest one: `or` matched `ord.No` through the alias, and the bare `No` is as long as

@@ -121,12 +121,13 @@ describe("descriptions, indexes, enum values and parameter defaults (completion 
     expect(columnsTable([col("note", "text")])[0]).toContain("Nullability"); // no part known: as on every engine
   });
 
-  it("a type has fields, not columns", () => {
+  it("a type with fields says so where the engine calls them that; elsewhere its columns stay columns", () => {
     const fields = [1, 2, 3].map((n): SnapColumn => ({ name: `f${n}`, type: "text", nullable: true, identity: false, computed: false, pk: false, ordinal: n }));
-    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields })).toBe("**shop.address** · *type · 3 fields*");
-    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields.slice(1, 2) })).toBe("**shop.address** · *type · 1 field*");
+    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields }, true)).toBe("**shop.address** · *type · 3 fields*");
+    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields })).toBe("**shop.address** · *type · 3 columns*"); // a PostgreSQL composite type
+    expect(objectHeader({ schema: "shop", name: "address", kind: "type", columns: fields.slice(1, 2) }, true)).toBe("**shop.address** · *type · 1 field*");
     expect(objectHeader({ schema: "shop", name: "orders", kind: "table", columns: fields })).toContain("3 columns");
-    const table = columnsTable(fields, 2, "type");
+    const table = columnsTable(fields, 2, true);
     expect(table[0]).toContain("| Field | Type |");
     expect(table[1]).toBe("*…and 1 more fields*");
   });

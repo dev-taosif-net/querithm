@@ -50,7 +50,7 @@ export interface DialectTraits {
    */
   sharedSnippets: boolean;
   /**
-   * A statement reads or writes one table by its own name: no alias, join, subquery, UNION, HAVING, WITH, CASE, OR or BETWEEN
+   * A statement reads or writes one table by its own name: no alias, join, subquery, UNION, HAVING, WITH, CASE or OR
    * (CQL). Tier-1 completion then reads the statement flat (completion/singleTable.ts), not with the general scanner.
    */
   singleTableQueries: boolean;
@@ -864,6 +864,9 @@ export const DEFAULT_DIALECT: Dialect = ENGINES[DEFAULT_ENGINE].dialect;
 export function engineTraits(engine: Engine | null | undefined): EngineTraits {
   return ENGINES[knownEngine(engine)];
 }
+
+/** Whether an object's "columns" are the fields of a type (trait `typeFields`): nothing selects them, so they are no column list. */
+export const hasFields = (o: { kind: string }, engine: Engine | null | undefined): boolean => o.kind === "type" && engineTraits(engine).typeFields;
 
 export function dialectOf(engine: Engine | null | undefined): Dialect {
   return engineTraits(engine).dialect;

@@ -66,6 +66,47 @@ describe("the places both tiers read", () => {
   it.each(places.keys)("a known key: %s", (marked, columns) => expect(labels(marked, "column", keyed()).join(", ")).toBe(columns));
 });
 
+describe("the order of a list", () => {
+  const first = (marked: string, n = 1) => at(marked, keyed()).slice(0, n).map((i) => i.label);
+
+  it("INSERT INTO t offers the values with their columns only: CQL has no VALUES without a column list", () => {
+    for (const text of ["INSERT INTO readings |", "INSERT INTO readings V|", "INSERT INTO readings\n|"]) {
+      expect(first(text), text).toEqual(["(columns) VALUES (…)"]);
+      expect(at(text, keyed()).some((i) => i.insertText?.startsWith("VALUES (")), text).toBe(false);
+    }
+    expect(first("INSERT INTO readings (sensor) |")).toEqual(["VALUES (…)"]);
+  });
+
+  it.each([
+    ["SELECT * FROM readings WHERE sensor = 1\nA|", "AND, ALLOW FILTERING"],
+    ["SELECT * FROM readings WHERE sensor = 1\n|", "AND, GROUP BY"],
+    ["SELECT * FROM readings\nL|", "LIMIT"],
+    ["SELECT * FROM readings\n|", "WHERE, GROUP BY"],
+    ["DELETE FROM readings\nU|", "USING TIMESTAMP"],
+    ["INSERT INTO readings (sensor) VALUES (1)\nI|", "IF NOT EXISTS"],
+    ["UPDATE readings SET note = 'a'\nW|", "WHERE"],
+  ])("a word that goes on with the statement stands before another statement: %s", (marked, want) => {
+    expect(first(marked, want.split(", ").length).join(", ")).toBe(want);
+  });
+
+  it("another statement can still start on the next line", () => {
+    expect(first("SELECT * FROM readings WHERE sensor = 1\nS|")).toEqual(["SELECT … FROM …"]);
+    expect(first("SELECT * FROM readings\nU|")).toEqual(["UPDATE … SET … WHERE …"]);
+  });
+
+  it("inside a batch only what a batch takes can come after a write, whether or not a ; ends it", () => {
+    const next = (end: string) => at(`BEGIN BATCH\nINSERT INTO readings (sensor) VALUES (1)${end}\n|`, keyed()).map((i) => i.label);
+    for (const label of ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"]) for (const end of ["", ";"]) expect(next(end), `${label} after '${end}'`).toContain(label);
+    for (const label of next("")) expect(label).not.toMatch(/^(SELECT|ALTER|CREATE|DROP|BEGIN|USE)/);
+    expect(first("BEGIN BATCH\nINSERT INTO readings (sensor) VALUES (1)\nAPP|")).toEqual(["APPLY BATCH"]);
+  });
+
+  it("no statement starts after a dot, and no call inside a quoted name", () => {
+    expect(at("shop.|")).toEqual([]);
+    expect(at('SELECT "|', keyed()).filter((i) => i.kind === "func" && (i.insertText ?? i.label).includes("("))).toEqual([]);
+  });
+});
+
 describe("names", () => {
   it.each([
     ["SELECT * FROM |", "LineItems, orders", "orders_by_status"],

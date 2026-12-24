@@ -6,7 +6,7 @@
 // keywords, and nothing more.
 import type { DialectOptions } from "sql-formatter";
 import { cqlStatements } from "./completion/cqlStatements";
-import { tokenize, type Token } from "./completion/lexer";
+import { isNameChar, tokenize, type Token } from "./completion/lexer";
 
 export interface CqlFormatOptions { keywordCase: "upper" | "lower" | "preserve"; tabWidth: number }
 /** sql-formatter's formatDialect, which loads on the first format. */
@@ -28,7 +28,7 @@ const LONGEST = 48;
 const FUNCTIONS = Array.from({ length: LONGEST }, (_, i) => "f".repeat(i + 1));
 const CLAUSES = ["FROM", "WHERE", "GROUP BY", "ORDER BY", "VALUES", "SET", "WITH", "DELETE", "IF"];
 const ONE_LINE = ["INSERT INTO", "UPDATE", "DELETE FROM", "USING", "PER PARTITION LIMIT", "LIMIT", "ALLOW FILTERING"];
-const PHRASES = ["CONTAINS KEY", "IS NOT NULL", "CLUSTERING ORDER BY", "NOT IN"];
+const PHRASES = ["CONTAINS KEY", "IS NOT NULL", "CLUSTERING ORDER BY", "NOT IN", "ANN OF"];
 
 function dialect(name: string, oneLine: string[], phrases: string[]): DialectOptions {
   const clauses = [...ONE_LINE, ...oneLine];
@@ -59,6 +59,9 @@ function dialectFor(T: readonly Token[]): DialectOptions | undefined {
 
 // ---- the stand-ins ----
 
+/** What DESCRIBE takes besides a name. */
+const DESCRIBED = "KEYSPACE KEYSPACES SCHEMA TABLE TABLES COLUMNFAMILY COLUMNFAMILIES TYPE TYPES FUNCTION FUNCTIONS AGGREGATE AGGREGATES INDEX MATERIALIZED CLUSTER FULL ONLY".split(" ");
+
 /** Whether the word at `i` is one of the grammar's here: most of CQL's words are plain names elsewhere (`key`, `values`). */
 function isSyntax(T: readonly Token[], i: number, using: boolean): boolean {
   const t = T[i], prev = T[i - 1], next = T[i + 1];
@@ -67,6 +70,7 @@ function isSyntax(T: readonly Token[], i: number, using: boolean): boolean {
   switch (t.upper) {
     case "AS": return !!prev && !is(prev, "SELECT") && !["(", ",", "."].includes(sign(prev)) && (isWord(next) || next?.kind === "qident" || next?.kind === "string");
     case "GROUP": return is(next, "BY");
+    case "ANN": return is(next, "OF");
     case "PER": return is(next, "PARTITION");
     case "PARTITION": return is(prev, "PER");
     case "FILTERING": return is(prev, "ALLOW");
@@ -83,7 +87,7 @@ function isSyntax(T: readonly Token[], i: number, using: boolean): boolean {
     // After the arguments of a function or an aggregate, where only its type is a name.
     case "CALLED": case "INPUT": case "RETURNS": case "LANGUAGE": case "SFUNC": case "STYPE": case "FINALFUNC": case "INITCOND":
       return is(T[0], "CREATE") && !is(prev, "RETURNS", "STYPE", "SFUNC", "FINALFUNC") && T.findIndex((x) => sign(x) === ")") < i && T.slice(1, 4).some((x) => is(x, "FUNCTION", "AGGREGATE"));
-    default: return is(T[0], "CREATE", "ALTER", "DROP", "DESCRIBE") && (i === 1 || is(prev, "OR") || (i === 3 && is(prev, "REPLACE")));
+    default: return is(T[0], "DESCRIBE") ? i === 1 && DESCRIBED.includes(t.upper) : is(T[0], "CREATE", "ALTER", "DROP") && (i === 1 || is(prev, "OR") || (i === 3 && is(prev, "REPLACE")));
   }
 }
 
@@ -98,14 +102,44 @@ function typeEnd(T: readonly Token[], i: number): number {
   return i;
 }
 
+/** The end of `m['a'..'c']` that starts at `i`, or `i` itself: the library has no `..`, and the lexer gives it as dots and numbers. */
+function sliceEnd(src: string, T: readonly Token[], i: number): number {
+  if (T[i].kind === "string" || sign(T[i]) !== "" || sign(T[i + 1]) !== "[" || T[i + 1].start !== T[i].end) return i;
+  let slice = false;
+  for (let k = i + 2, depth = 1; k < T.length; k++) {
+    const s = sign(T[k]);
+    if (s === "[") depth++;
+    else if (s === "]" && --depth === 0) return slice ? k : i;
+    else if (s === ";") return i;
+    if (depth === 1 && T[k].kind !== "string") slice ||= src[T[k].start] === "." || src[T[k].end - 1] === ".";
+  }
+  return i;
+}
+
+/** The tokens with the colon of a map apart from its value: the lexer reads the `:null` of `{'k':null}` as one marker. */
+function mapColons(src: string, all: readonly Token[]): Token[] {
+  let braces = 0, last: Token | undefined;
+  return all.flatMap((t) => {
+    if (t.kind === "comment") return [t];
+    const prev = last;
+    last = t;
+    if (sign(t) === "{") braces++;
+    else if (sign(t) === "}") braces--;
+    const value = !!prev && (sign(prev) === "" || closes(prev));
+    if (braces <= 0 || !value || t.kind !== "param" || src[t.start] !== ":" || t.end - t.start < 2) return [t];
+    const at = t.start + 1;
+    return [{ kind: "operator", start: t.start, end: at, upper: ":", value: ":" }, ...lex(src.slice(at, t.end)).map((w) => ({ ...w, start: w.start + at, end: w.end + at }))];
+  });
+}
+
 const standIn = (letter: string, length: number): string => letter.repeat(Math.max(1, Math.min(LONGEST, length)));
 
 const LINE = "--";
 const standInComment = (t: Token): string => (t.line ? `${LINE}${standIn("q", t.end - t.start)}` : `/*${standIn("q", t.end - t.start)}*/`);
 
 /** The pieces of `all`, the tokens of one statement or of one write of a batch, its comments among them. */
-function piecesOf(src: string, all: readonly Token[], cased: (word: string) => string): Piece[] {
-  const T = all.filter((t) => t.kind !== "comment"), out: Piece[] = [];
+function piecesOf(src: string, tokens: readonly Token[], cased: (word: string) => string): Piece[] {
+  const all = mapColons(src, tokens), T = all.filter((t) => t.kind !== "comment"), out: Piece[] = [];
   let using = false, i = 0;
   for (let a = 0; a < all.length; a++) {
     const t = all[a], text = src.slice(t.start, t.end);
@@ -115,7 +149,7 @@ function piecesOf(src: string, all: readonly Token[], cased: (word: string) => s
     else if (is(t, "SET", "WHERE")) using = false;
     // -5 and -1h30m: a minus that is part of the number. `::v`: a marker right after a map's colon. `list<text>`: a type.
     const operand = !!prev && prev.kind !== "keyword" && (sign(prev) === "" || closes(prev));
-    const to = touches && ((sign(t) === "-" && next.kind === "number" && !operand) || (sign(t) === ":" && sign(prev) === ":" && isWord(next))) ? i + 1 : typeEnd(T, i);
+    const to = touches && ((sign(t) === "-" && next.kind === "number" && !operand) || (sign(t) === ":" && sign(prev) === ":" && isWord(next))) ? i + 1 : Math.max(typeEnd(T, i), sliceEnd(src, T, i));
     if (to > i) {
       const { end } = T[to];
       out.push({ start: t.start, end, shown: standIn("q", end - t.start), text: src.slice(t.start, end) });
@@ -134,13 +168,14 @@ function piecesOf(src: string, all: readonly Token[], cased: (word: string) => s
   return out;
 }
 
-/** The pieces in one line, a space where the source has any; a line comment ends its line. */
+/** The pieces in one line, a space where the source has any or two words would become one; a line comment ends its line. */
 function inOneLine(src: string, pieces: readonly Piece[], write: (p: Piece) => string): string {
   let out = "";
   pieces.forEach((p, i) => {
-    const before = pieces[i - 1];
-    if (before) out += src.startsWith(LINE, before.start) || src.startsWith("//", before.start) ? "\n" : before.end === p.start ? "" : " ";
-    out += write(p);
+    const before = pieces[i - 1], text = write(p);
+    const joined = isNameChar(out.charCodeAt(out.length - 1)) && isNameChar(text.charCodeAt(0));
+    if (before) out += src.startsWith(LINE, before.start) || src.startsWith("//", before.start) ? "\n" : before.end === p.start && !joined ? "" : " ";
+    out += text;
   });
   return out;
 }
@@ -161,6 +196,7 @@ function putBack(laid: string, pieces: readonly Piece[]): string {
 // ---- the script ----
 
 const CHANGED = "This script stays as it is: formatting it would change more than its layout.";
+const unread = (line: number) => `This script stays as it is: the statement on line ${line} has a mistake, or is written in a way Format does not know.`;
 const OPEN = "This script stays as it is: a string, a quoted name or a comment in it is not closed.";
 
 /** What a text says apart from its layout: every token as written, unquoted words in one case (`: :v` is `::v`). */
@@ -181,7 +217,14 @@ export function formatCqlScript(text: string, o: CqlFormatOptions, format: Forma
     const cased = o.keywordCase === "upper" ? (w: string) => w.toUpperCase() : o.keywordCase === "lower" ? (w: string) => w.toLowerCase() : (w: string) => w;
     const layOut = (part: readonly Token[], how: DialectOptions, indent = "") => {
       const pieces = piecesOf(src, part, cased);
-      const laid = format(inOneLine(src, pieces, (p) => p.shown), { dialect: how, tabWidth: o.tabWidth, logicalOperatorNewline: "before" }).trim();
+      let laid: string;
+      try {
+        laid = format(inOneLine(src, pieces, (p) => p.shown), { dialect: how, tabWidth: o.tabWidth, logicalOperatorNewline: "before" }).trim();
+      } catch {
+        // The library's own text names a place in the stand-ins and lists its whole grammar.
+        const at = part.find((t) => t.kind !== "comment")!.start;
+        throw new Error(unread(src.slice(0, at).split("\n").length));
+      }
       // Before the texts are back: the lines inside a string, a body or a comment are no lines of the statement.
       return putBack(indent ? laid.split("\n").map((l) => (l ? indent + l : l)).join("\n") : laid, pieces);
     };
@@ -201,6 +244,7 @@ export function formatCqlScript(text: string, o: CqlFormatOptions, format: Forma
         const part = all.slice(i, to);
         let out = part.length ? (written ? layOut(part, WRITE, indent) : part.map((t) => indent + src.slice(t.start, t.end)).join("\n")) : indent;
         if (sign(all[to]) === ";") {
+          if (part[part.length - 1]?.line) out += `\n${indent}`;
           out += ";";
           to++;
           for (; all[to]?.kind === "comment" && !src.slice(all[to - 1].end, all[to].start).includes("\n"); to++) out += ` ${src.slice(all[to].start, all[to].end)}`;

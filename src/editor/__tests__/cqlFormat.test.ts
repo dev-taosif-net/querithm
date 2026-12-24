@@ -45,6 +45,29 @@ describe("the layout", () => {
     expect(formatted("alter table t\n  add x int, y text")).toBe("ALTER TABLE t\n  ADD x int, y text");
   });
 
+  it.each([
+    // The lexer reads `:null` as one marker: in a map it is the colon and the value.
+    ["insert into t (u) values ({street:'x',zip:null});", "INSERT INTO t (u)\nVALUES\n  ({street: 'x', zip: NULL});"],
+    ["update t set m = {'a':true} where id = 1;", "UPDATE t\nSET\n  m = {'a': TRUE}\nWHERE\n  id = 1;"],
+    ["update t set m = {:a, :b} where id = :c;", "UPDATE t\nSET\n  m = {:a, :b}\nWHERE\n  id = :c;"],
+    ["create table t (a int primary key) with caching = {'enabled':false};", "CREATE TABLE t (a int PRIMARY KEY)\nWITH\n  caching = {'enabled': FALSE};"],
+    // Two words with nothing between them.
+    ["select a from t where a='x'and b=1;", "SELECT\n  a\nFROM\n  t\nWHERE\n  a = 'x'\n  AND b = 1;"],
+    ["select a from t where a=?and b=?;", "SELECT\n  a\nFROM\n  t\nWHERE\n  a = ?\n  AND b = ?;"],
+    // A slice of a collection.
+    ["select m['a'..'c'], s[1..3], m['a'..] from t;", "SELECT\n  m['a'..'c'],\n  s[1..3],\n  m['a'..]\nFROM\n  t;"],
+    ["select a from t order by v ann of [0.1,0.2] limit 3;", "SELECT\n  a\nFROM\n  t\nORDER BY\n  v ANN OF [0.1, 0.2]\nLIMIT\n  3;"],
+    ["describe orders;", "DESCRIBE orders;"],
+    ["describe tables;", "DESCRIBE TABLES;"],
+    // The `;` cannot go behind the comment: it would be part of it.
+    ["begin batch\ninsert into t (a) values (1) -- first\n;\napply batch;", "BEGIN BATCH\n  INSERT INTO t (a)\n  VALUES\n    (1) -- first\n  ;\nAPPLY BATCH;"],
+  ])("written close together: %s", (text, want) => expect(formatted(text)).toBe(want));
+
+  it("a statement the library cannot read is named by its line, in one sentence", () => {
+    const r = run("select a from t;\n\n-- the total\nselect (1 from t;");
+    expect(r.error).toBe("This script stays as it is: the statement on line 4 has a mistake, or is written in a way Format does not know.");
+  });
+
   it("the settings: the case of keywords and how far to indent; names keep their case", () => {
     const text = "Select Key, Values, \"Select\" From Shop.T Where Timestamp = 1 And Group = 2";
     expect(run(text, "lower", 4).text).toBe("select\n    Key,\n    Values,\n    \"Select\"\nfrom\n    Shop.T\nwhere\n    Timestamp = 1\n    and Group = 2");

@@ -34,7 +34,7 @@ import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf,
 import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
-import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier } from "../engines";
+import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields } from "../engines";
 import { formatOracleScript } from "./oracleFormat";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
@@ -814,14 +814,14 @@ function hoverOf(text: string, offset: number, ctx: DocContext, schema: SchemaIn
     const t = r.column.table, at = r.elsewhere ?? schema;
     lines.push(...columnLines(`${at ? objectPath(schema, at, t) : `${t.schema}.${t.name}`}.${col.name}`, col, fkReference(at, t.id, col.name)));
   } else if (r.object) {
-    const o = r.object;
-    lines.push(objectHeader(o), ...commentLine(o.comment));
+    const o = r.object, fields = hasFields(o, ctx.engine);
+    lines.push(objectHeader(o, fields), ...commentLine(o.comment));
     if (error !== undefined && detailsPending(o)) lines.push(notRead(error));
     if (o.params?.length) {
       lines.push(mdFence("sql", o.params.map(paramText).join(",\n") + (o.returnType ? `\nRETURNS ${oneLine(o.returnType)}` : "")));
     } else if (o.returnType && o.kind !== "type") lines.push(`returns ${mdCode(o.returnType)}`);
     lines.push(...objectExtras(o));
-    if (o.columns?.length) lines.push(...columnsTable(o.columns, 25, o.kind));
+    if (o.columns?.length) lines.push(...columnsTable(o.columns, 25, fields));
   } else if (r.variable) {
     return null;
   }

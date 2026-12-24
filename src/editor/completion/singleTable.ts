@@ -60,6 +60,8 @@ export interface SinglePlace {
   item?: "select" | "set";
   /** `INSERT INTO t |` and `INSERT INTO t (…) |`: the rest as one item. */
   rows?: true;
+  /** In a statement of a batch that is still open: only another write or its end can come next. */
+  inBatch?: true;
 }
 
 const set = (words: string): ReadonlySet<string> => new Set(words.split(" "));
@@ -95,6 +97,7 @@ const objectTypeOf = (t: Token | undefined): string | undefined => (isWord(t) &&
 /** Reserved words no bracket can hold: one there says the bracket before it is still being typed (`SELECT max(| FROM t`). */
 const ENDS_BRACKETS = set("FROM WHERE ORDER LIMIT ALLOW");
 const COMPARES = set("= < > <= >= !=");
+/** BETWEEN is read where someone writes it, and never offered: Cassandra 4.1 and 5.0 do not have it. */
 const COMPARES_BY_WORD = set("CONTAINS LIKE BETWEEN");
 const BEFORE_TYPE = set("OR REPLACE CUSTOM MATERIALIZED FULL ONLY");
 
@@ -303,8 +306,9 @@ interface Located {
 }
 
 /**
- * The statement that holds the token at `k`, the last one before the cursor. Runs on each keystroke, so nothing here passes
- * over the script: whether a batch is open is told by the BATCH words (`marks`), and the rest looks back to one start.
+ * The statement that holds the token at `k`, the last one before the cursor. Runs on each keystroke, so nothing here reads
+ * the script's tokens: whether a batch is open is told by the BATCH words among the lexer's `marks` (the few words it keeps
+ * apart, such as each CREATE), and the rest looks back to one start.
  */
 function locate(text: string, { code: T, marks }: TokenStream, k: number): Located {
   let applied = -1;
@@ -429,10 +433,12 @@ class Places {
   fill(batch: boolean, opened: boolean): Clause {
     const { head, b } = this, first = b.length === 1;
     if (b.length === 0) {
+      if (this.qualified) return "unknown"; // `shop.|`: no statement starts with a name
       this.place.start = batch ? "batch" : "script";
       if (batch) this.words("INSERT INTO", "UPDATE", "DELETE", ...(opened ? ["USING TIMESTAMP"] : []), "APPLY BATCH");
       return "unknown";
     }
+    if (batch) this.place.inBatch = true;
     const part = head.partAt(b.length);
     switch (head.verb) {
       case "SELECT": return this.select(part);

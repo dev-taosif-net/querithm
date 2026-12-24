@@ -64,10 +64,10 @@ export function mdFence(lang: string, content: string): string {
 
 // ---- object and column summaries: the hover and the completion details pane show the same text ----
 
-/** `schema.name` · *kind · note · N columns* (the note: enum, domain, extension · pg_trgm, materialized view …). A type has fields. */
-export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "columns" | "note">): string {
+/** `schema.name` · *kind · note · N columns* (the note: enum, domain, extension · pg_trgm, materialized view …). `fields`: its columns are a type's fields (engines.ts, `hasFields`). */
+export function objectHeader(o: Pick<SnapObject, "schema" | "name" | "kind" | "columns" | "note">, fields = false): string {
   const n = o.columns?.length ?? 0;
-  const what = o.kind === "type" ? "field" : "column", count = n ? ` · ${n} ${what}${n === 1 ? "" : "s"}` : "";
+  const what = fields ? "field" : "column", count = n ? ` · ${n} ${what}${n === 1 ? "" : "s"}` : "";
   const note = o.note ? ` · ${mdText(o.note)}` : "";
   return `**${mdText(`${o.schema}.${o.name}`)}** · *${mdText(o.kind)}${note}${count}*`;
 }
@@ -117,11 +117,11 @@ export function paramText(p: Pick<SnapParam, "name" | "type" | "output" | "hasDe
  * A table's columns as a markdown table (first `max`), plus a "…and N more" line. Styled by `.markdown-hover table` /
  * `.suggest-details table` in tokens.css: the name column in mono (a key column bold and tinted), the type as code,
  * nullable cells italic and muted so a required column reads at a glance. A table whose columns have a part in its key
- * (Cassandra) says that part instead: any other column may be without a value. `of`: a type's columns are its fields.
+ * (Cassandra) says that part instead: any other column may be without a value. `fields`: they are a type's fields.
  */
-export function columnsTable(columns: readonly SnapColumn[], max = 25, of?: SnapObject["kind"]): string[] {
+export function columnsTable(columns: readonly SnapColumn[], max = 25, fields = false): string[] {
   if (!columns.length) return [];
-  const keyed = columns.some((c) => keyRoleText(c)), what = of === "type" ? "Field" : "Column";
+  const keyed = columns.some((c) => keyRoleText(c)), what = fields ? "Field" : "Column";
   // A Description column only when one of the shown columns has a description (Phase 1 item 7), each cut to one short line.
   const described = columns.slice(0, max).some((c) => c.comment?.trim());
   const shown = columns.slice(0, max).map((c) => {
