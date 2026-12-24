@@ -1281,6 +1281,30 @@ describe("read-only grid", () => {
     expect(ref.current!.copySelection("markdown")).toBe("| id |\n| --- |\n| 1 |\n| 2 |\n| 3 |");
   });
 
+  // Phase D8 S7: CQL's literals follow the column's type (cqlIn.test.ts); every other engine writes what it always did.
+  it("copies an IN clause for CQL by the column's type, and for another engine by the text", () => {
+    const id = "8d4c2a10-6f1e-11ee-b962-0242ac120002";
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "id", type: new Utf8(), values: [id], meta: { "q:typeName": "uuid" } },
+      { name: "note", type: new Utf8(), values: ["it's"], meta: { "q:typeName": "text" } },
+      { name: "tags", type: new Utf8(), values: ["['a']"], meta: { "q:typeName": "list<text>" } },
+    ]));
+    rs.finish(false);
+    const ref = handle();
+    const { rerender } = render(<ResultGrid rs={rs} executionId="e1" handleRef={ref} engine="cassandra" />);
+    const copied = (col: number) => {
+      act(() => P().onHeaderClicked(col));
+      return ref.current!.copySelection("in");
+    };
+    expect(copied(0)).toBe(`IN (${id})`);
+    expect(copied(1)).toBe("IN ('it''s')");
+    expect(() => copied(2)).toThrow("Copy as IN takes single values, and the column tags holds list<text>.");
+    rerender(<ResultGrid rs={rs} executionId="e1" handleRef={ref} engine="mssql" />);
+    expect(copied(0)).toBe(`IN ('${id}')`);
+    expect(copied(2)).toBe("IN ('[''a'']')");
+  });
+
   it("resizing a column updates its width", () => {
     render(<ResultGrid rs={build()} executionId="e1" />);
     act(() => P().onColumnResize({ id: "1" }, 321, 1));
