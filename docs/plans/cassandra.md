@@ -422,6 +422,10 @@ Value encoding that the spec does not say:
 | **start 10, aim 4 MiB a page** | 143–171 ms | 5.1–6.1 s | +26–62 MiB |
 
 Rule to build (S4): `ask = min(next, rows still allowed + 1)`, `next = clamp(min(4 MiB / bytes per row of the last page, ask × 10), 1, 5000)`, first `next` = 10.
+**Added in S10:** the last page says nothing of the next one. With 10,000 rows of 10 bytes in front of 200 rows of 1 MB, a page of 5,000 ended
+in the server's read timeout after 33 s, and three such reads at once ran the 4.1 node (1 GB heap) out of memory. A page that ends in a read timeout
+or a read failure is now asked for again with a fiftieth of its rows (10 at least), later pages stay at a fifth of the size that failed, and a
+warning says so. A page is a read, and the paging state says where it goes on. A node that dies of the first such page is not helped by it.
 The first page is the one risk that cannot be measured beforehand, so it must be small. The page buffer must be given back between pages (the spike rents it).
 A 100-row "Select top" costs two requests this way: 10, then 90.
 
@@ -627,7 +631,7 @@ Targets copied from the existing metrics. Measured by S9 on 2026-12-24 (ARCHITEC
 - **Setup.** The official image has no init folder and no sign-in variable, so the fixture needs its own `start.sh` (as `tidb/start.sh`): make a certificate, patch `cassandra.yaml` (password sign-in, authorizer, TLS, materialized views and functions on, `auto_snapshot: false`), start, create an admin and a read-only role, drop the default superuser, write a ready marker.
 - **Memory.** Start with a 1 GB heap and a 2 GB limit per node; measure in S0.
 - **Seed.** Cassandra has no `numbers()`: load a 1M-row table once, guarded by a marker.
-- **CI.** Add the profile to `integration-and-bench` if both nodes fit in 4 GB and 6 extra minutes (the job took 46.5 of its 120 minutes in CI run 50983776051). Otherwise a job of its own. The cluster runs only on request, like `tidb-cluster`. The profile runs in `integration-and-bench`. The time it adds, measured on a laptop, not yet in CI: first start 162 s (both nodes together, before the other engines' containers are counted), bench about 60 s, smoke about 65 s: about 4.8 minutes one after another. Add `cassandra ok` to the marker loops in **both** `ci.yml` and `release.yml`.
+- **CI.** Add the profile to `integration-and-bench` if both nodes fit in 4 GB and 6 extra minutes (the job took 46.5 of its 120 minutes in CI run 50983776051). Otherwise a job of its own. The cluster runs only on request, like `tidb-cluster`. **Decided 2026-12-25: a job of its own, `integration-cassandra`.** In CI run 51628230171 the profile added about 12 minutes to `integration-and-bench`, and with ten servers on one runner the 4.1 node answered nothing for 131 s, which failed four tests. The two jobs' test filters are each other's opposite, so every test runs in exactly one of them. Add `cassandra ok` to the marker loops in **both** `ci.yml` and `release.yml`.
 - **Secrets.** The fixture password goes through `fixture-secrets.mjs`, `FixtureSecrets` and `.gitleaks.toml`.
 - **Fallback only.** Package pins, a §2 row, notices, trim roots, `trim-warnings-baseline.json`, and the NuGet, licence and vulnerability checks.
 
