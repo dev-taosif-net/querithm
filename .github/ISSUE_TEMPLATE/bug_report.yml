@@ -40,6 +40,7 @@ body:
         - CockroachDB
         - TiDB
         - ClickHouse
+        - Apache Cassandra
         - SQLite
         - DuckDB
         - Not about a database

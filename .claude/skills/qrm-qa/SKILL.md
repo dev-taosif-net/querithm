@@ -27,7 +27,7 @@ Choose from the Phase 1 report; **UI/UX QA is always on**. Pool:
 | QA agent | Checks |
 |---|---|
 | **UI/UX** (always) | Every state (empty/loading/error/degraded), keyboard paths, focus, light + dark theme tokens, copy in plain English, layout at small window sizes; drives the app via `smoke-ui.mjs` or the `run` skill where possible |
-| Per-engine coverage | Each active engine (SqlServer, Postgres, MySql, Oracle, Sqlite, DuckDb) has a test for the new behaviour; degradation paths tested |
+| Per-engine coverage | Each active engine (SqlServer, Postgres, MySql, Oracle, Sqlite, DuckDb, ClickHouse, CockroachDb, TiDb, Cassandra) has a test for the new behaviour; degradation paths tested |
 | Security (§13) | Input validation at RPC boundary, secrets, guards in sidecar, identifier quoting, Security suite |
 | Concurrency / cancel | Tokens, unbounded waits, locks across driver calls, `CancelRecoveryTests` |
 | Performance (§14) | Hot paths, bench need, unsupported "fast" claims |

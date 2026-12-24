@@ -15,10 +15,10 @@ internal static class EngineSetup
     /// release-smoke passed on every RID). Oracle (Phase D4) left it on 2026-11-15 (owner decision S13-a, after D4 S13's
     /// release gates and CI release-smoke on every RID). TiDB (Phase D7), ClickHouse (Phase D5) and CockroachDB (Phase D6)
     /// left it on 2026-12-14 (owner decision, after their release gates and CI release-smoke on every RID with v0.1.9:
-    /// docs/ARCHITECTURE.md §16 "TiDB, ClickHouse and CockroachDB out of the hidden-engine flag"). Cassandra (Phase D8) is behind
-    /// it until its slice S11.
+    /// docs/ARCHITECTURE.md §16 "TiDB, ClickHouse and CockroachDB out of the hidden-engine flag"). Cassandra (Phase D8) left it on 2026-12-25
+    /// (owner decision O6, after its release gate: §16 "Cassandra release gate").
     /// </summary>
-    public static Engine[] BehindFlag => [Engine.Cassandra];
+    public static Engine[] BehindFlag => [];
 
     public static IDbProvider[] Providers(string dataDir) =>
     [

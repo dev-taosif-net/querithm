@@ -174,18 +174,18 @@ describe("Oracle (Phase D4, hidden engine)", () => {
 
 describe("naming the engines Querithm works with", () => {
   it("lists every engine once, servers first, then databases on this computer", () => {
-    expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle", "cockroachDb", "tiDb", "clickHouse"]);
+    expect(SERVER_ENGINES).toEqual(["mssql", "pg", "mySql", "oracle", "cockroachDb", "tiDb", "clickHouse", "cassandra"]);
     expect(LOCAL_ENGINES).toEqual(["sqlite", "duckDb"]);
-    // A hidden engine is in none of the lists Querithm names itself by until it is exposed: Cassandra (Phase D8) while the
-    // sidecar has it behind its dev setting.
+    // A hidden engine is in none of the lists Querithm names itself by until it is exposed. No engine is
+    // behind the sidecar's dev setting now.
     expect([...ENGINES_BY_PLACE].sort()).toEqual(ENGINE_LIST.filter((e) => !ENGINES[e].hidden).sort());
-    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual(["cassandra"]);
+    expect(ENGINE_LIST.filter((e) => ENGINES[e].hidden)).toEqual([]);
     for (const e of ENGINE_LIST) expect(SERVER_ENGINES.includes(e)).toBe(!isLocalEngine(e) && !ENGINES[e].hidden);
   });
 
   it("joins list labels without a serial comma, with and / or", () => {
-    expect(engineNames(ENGINES_BY_PLACE)).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, SQLite and DuckDB");
-    expect(engineNames(SERVER_ENGINES, "or")).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB or ClickHouse");
+    expect(engineNames(ENGINES_BY_PLACE)).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse, Cassandra, SQLite and DuckDB");
+    expect(engineNames(SERVER_ENGINES, "or")).toBe("SQL Server, PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB, ClickHouse or Cassandra");
     expect(engineNames(["sqlite", "duckDb"], "or")).toBe("SQLite or DuckDB");
     expect(engineNames(["pg"])).toBe("PostgreSQL");
     expect(engineNames([])).toBe("");
@@ -248,14 +248,14 @@ describe("ClickHouse (Phase D5)", () => {
   });
 });
 
-describe("Cassandra (Phase D8, hidden engine)", () => {
+describe("Cassandra (Phase D8)", () => {
   it("a keyspace is its database, a run has a consistency level, and plans, transactions' tools and routines are off", () => {
     expect(ENGINES.cassandra).toEqual({
       label: "Apache Cassandra", shortLabel: "Cassandra", listLabel: "Cassandra", badge: "CA", dialect: "cql", language: "cql", defaultSchema: null,
       defaultPort: 9042, defaultAuth: "password", defaultUser: "cassandra", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
       actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false,
       serverObjects: false, linkedServersLabel: null, triggerFunctions: false, procedures: false, monitor: false, serverOutput: false, locations: ["server"],
-      hidden: true, databaseNoun: "keyspace", consistency: true, queryTracing: true, selectTopRows: 100,
+      hidden: false, databaseNoun: "keyspace", consistency: true, queryTracing: true, selectTopRows: 100,
       countRowsRefusal: "Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.",
       foreignKeysRefusal: "Cassandra has no foreign keys, so no links are drawn.", typeFields: true, databaseOptional: true,
     });

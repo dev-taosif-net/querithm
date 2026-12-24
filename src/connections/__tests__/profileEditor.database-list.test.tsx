@@ -108,7 +108,7 @@ describe.each(LISTED)("Database list on %s", (engine) => {
   });
 });
 
-// Phase D8 (hidden engine): the same list, by the engine's own word.
+// Phase D8: the same list, by the engine's own word.
 describe("Keyspace list on Cassandra", () => {
   it("the field, its hint, its list and the result all say keyspace", async () => {
     render(<ProfileEditor preset="cassandra" onClose={() => {}} />);

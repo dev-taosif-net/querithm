@@ -9,10 +9,10 @@ export type DbTool = "erd" | "import" | "schemaCompare" | "dataCompare" | "monit
 
 /**
  * Why the engine has no such tool, or undefined when it has it or that is not known yet. The sidecar's capabilities of
- * the connected server decide (SQLite and DuckDB: no activity monitor; DuckDB and ClickHouse: no compare; ClickHouse:
- * no import); the sidecar refuses a crafted call with the same reason. Before the server reports them (not connected yet,
- * an in-memory profile with no explorer session) the monitor falls back to the engine's traits; the other tools open
- * and their tab shows the sidecar's refusal. Every engine has the ER diagram.
+ * the connected server decide (SQLite, DuckDB and Cassandra: no activity monitor; DuckDB, ClickHouse and Cassandra: no
+ * compare; ClickHouse and Cassandra: no import); the sidecar refuses a crafted call with the same reason. Before the server
+ * reports them (not connected yet, an in-memory profile with no explorer session) the monitor falls back to the engine's
+ * traits; the other tools open and their tab shows the sidecar's refusal. Every engine has the ER diagram.
  */
 export function engineToolRefusal(servers: Record<string, ServerConn>, profileId: string | undefined, engine: Engine | undefined, tool: DbTool): string | undefined {
   switch (tool) {

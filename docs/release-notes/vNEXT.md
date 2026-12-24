@@ -1,0 +1,56 @@
+<!-- Draft for v0.1.11 (the latest release is v0.1.10). For the release: rename this file to v0.1.11.md and delete this line, because the update window shows it. -->
+
+Please read first
+
+- **When a connection is lost or a run is stopped half-way, Querithm now tells you what may have happened to your data.** If your script changes data and the change may already be saved, the message says so and asks you to check before you run it again. Before, such a run looked as if nothing had happened. A few cases are still not covered: a SELECT that calls a function which changes data, MySQL tables of the type MyISAM, a SQL Server session that an administrator ends, and a change that finishes in the moment you press Cancel. Check your data after these.
+- **A tab without a database never runs in another tab's database anymore.** Before, a tab with no database chosen could get a connection that another tab had switched to its own database.
+
+New database: Apache Cassandra
+
+**Apache Cassandra** (version 4.0 and later; tested with 4.1 and 5.0) is now in the New connection dialog.
+
+- **Run CQL and read the rows page by page.** Between two pages, Cancel stops the query and keeps your connection. While the server is still working on an answer, Cancel closes the connection, because Cassandra has no way to stop a query. The next run opens a new one, and Querithm tells you when a change may still have been made.
+- **The Object Explorer shows** keyspaces, tables with their partition and clustering columns, indexes, materialized views, types, functions, aggregates and triggers. You can open the CREATE script of all of them but keyspaces; the indexes are in the script of their table.
+- **Suggestions, checks while you type and Format know CQL.** The key columns come first. Querithm marks a WHERE that leaves out part of the partition key, an ORDER BY on the wrong column and a SET of a key column.
+- **Choose the consistency level for each tab**, beside the row limit. It starts at LOCAL_ONE.
+- **Turn on Tracing in Messages** to see what the server did for a query.
+- **TLS with full certificate checks is on by default.** You can also connect through an SSH tunnel.
+- **On a Production connection, Querithm asks before a dangerous statement runs,** as on every database: DROP, TRUNCATE, ALTER, and a DELETE over a range of rows (IN, <, > or token). **A DELETE with only = does not ask, even when it removes many rows.** For example, `DELETE FROM orders WHERE customer = 1` removes every order of that customer.
+- **Cassandra itself has no transactions that can be rolled back and no query plans**, so Querithm offers none.
+- **Not available for Cassandra yet, each with its reason in the app:** editing rows in the grid, import, schema and data compare, find usages and rename, and the Activity monitor.
+- Querithm uses only the server you name in the connection. If that server goes down, connect to another one yourself.
+- Sign-in is with a user name and password. If your server asks for no sign-in, they are not sent. Client certificates and Kerberos are not available yet.
+
+Running queries
+
+- **When a query fails part-way, the grid now shows the rows that arrived before the error.** Before, up to 9,999 of the last ones were missing.
+- **When an SSH tunnel closes while a query runs, the message now says so and what to do next.** Before, it named only the lost database connection.
+- **CockroachDB, MySQL, MariaDB, TiDB and Oracle: Querithm knows more statements that save your open transaction by themselves**, and says so when a run is stopped half-way.
+- **Messages no longer sends you to an actual plan on SQLite, MySQL and ClickHouse**, where Querithm shows none.
+- **A script with thousands of SELECTs no longer holds the window.** In our test with Cassandra, 10,000 of them took 142 seconds, and the window hardly answered. Now they take about 26 seconds, and the window keeps up. The change is the same for every database.
+- **SQL Server: when the connection is cut during a run, Querithm says so at once.** If the run was changing data, it also says that the change may have been saved and that you should check.
+- **A row with a very large amount of text or binary data (over 64 MB) is shown shortened, with a warning.** Cancel now also works in the middle of such a row.
+- **Closing a tab with very large values gives their memory back.** In our test with Cassandra the background service went from 336 MB to 74 MB; before, it kept the 336 MB.
+- **The buttons for transactions and plans are greyed, with the reason, on databases that have none.** Before, some of them sent a request that could only fail.
+
+Editor and results
+
+- **Format says in one sentence what it cannot read.** Before, the message could fill the screen.
+- **Format Selection says why it did nothing**, and refuses a selection that starts inside a comment. Before, commented-out text could become live code. On Oracle, PostgreSQL and ClickHouse, still read the result after you format a script that holds lines for the command-line tool, such as `REM don't …`: a comment below such a line can become code.
+- **Format Selection keeps the line breaks and spaces around your selection.** Before, the next statement could end up on the same line.
+- **DuckDB: a list, struct or map in the cell viewer is shown as DuckDB writes it.** Before, it was shown as broken JSON.
+- **A result you keep on screen while you change the tab's connection still opens its cells the right way.**
+- **Expand \* finds a table that has the same name as a type or a function.**
+
+Object Explorer and status bar
+
+- **The first entry of a table's menu now names the number of rows it really asks for**: "Select top 100" on SQLite, MySQL, TiDB, DuckDB and ClickHouse. It said 1000.
+- **A new button in the status bar turns the selection bar on and off**, left of "Engine ready". It is the same setting as Settings › Editor › Show selection actions.
+- **In a narrow window the connection's name stays readable longer**: the server address is shortened first.
+
+Security
+
+- **A password inside an error message is now hidden in many more cases**, also when it has spaces, quotes or signs in it, or when two passwords stand side by side.
+- **A password written between dollar quotes is hidden in errors and logs too.**
+- **Passwords are now hidden in more places of the query history**, on every database: in an INSERT, in JSON and in a function call, for columns with names such as password, passwd or secret.
+- **A server name that holds a user name and password (`user:password@server`) is refused.** Before, the password was saved with the connection as plain text. **If you have such a connection, edit it:** enter the name and the password in their own fields and save. Until then the old password stays in Querithm's local file.

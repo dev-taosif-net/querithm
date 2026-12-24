@@ -21,7 +21,7 @@ tell it to read the relevant code. It returns:
 - What the user most likely means, and the strongest other reading.
 - Why this could be a bad idea or already exist (search the code for an existing feature, setting or half-built path).
 - Edge cases and failure paths (connection drop, cancel, huge result, empty input, unicode, concurrent edit, prod guard).
-- Which active engines (SqlServer, Postgres, MySql, Oracle, Sqlite, DuckDb) behave differently, and which may need
+- Which active engines (SqlServer, Postgres, MySql, Oracle, Sqlite, DuckDb, ClickHouse, CockroachDb, TiDb, Cassandra) behave differently, and which may need
   graceful degradation.
 - Risks to §14 hot paths (keystroke, grid scroll, execute → first batch, startup).
 

@@ -199,7 +199,7 @@ jobs:
       - run: node scripts/run.mjs build-sidecar --release
       - run: QUERITHM_IT=1 dotnet test sidecar --filter "DisplayName~Cassandra|DisplayName~CqlProbes"
       - run: QUERITHM_SIDECAR=$PWD/src-tauri/binaries/querithm-sidecar-x86_64-unknown-linux-gnu node scripts/bench/run.mjs --cassandra
-      # Cassandra is still a hidden engine; the run sets its flag itself. Both nodes, one after the other.
+      # A default build, both nodes, one after the other.
       - if: ${{ !cancelled() }}
         name: UI smoke, Cassandra workflow
         run: node scripts/bench/smoke-ui.mjs smoke-screens-cassandra --cassandra --no-build

@@ -120,6 +120,14 @@ describe("object menus (Cassandra)", () => {
     expect(find(objectMenu(objRow(obj("table"))), "Count rows").unavailable).toBe("Counting reads every partition on the cluster. Run SELECT COUNT(*) yourself if you need it.");
   });
 
+  it("a query reads one table: there are no joins to remember", () => {
+    for (const kind of ["table", "view"] as const) expect(labels(objectMenu(objRow(obj(kind))))).not.toContain("Remembered joins…");
+    for (const engine of ENGINE_LIST.filter((e) => e !== "cassandra")) {
+      useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+      expect(labels(objectMenu(objRow(obj("table")))), engine).toContain("Remembered joins…");
+    }
+  });
+
   const scriptAs = (o: SnapObject) => Object.fromEntries(items(find(objectMenu(objRow(o)), "Script as").sub!).map((i) => [i.label, i.unavailable]));
 
   it("a table's templates are all on; a counter table has UPDATE only, and the others say why", () => {
