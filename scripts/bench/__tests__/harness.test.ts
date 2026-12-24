@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 // @ts-expect-error -- a plain .mjs script without type declarations.
-import { connectToSidecar, latencyRelay, removeWhenGone } from "../harness.mjs";
+import { connectToSidecar, latencyRelay, removeWhenGone, rpcClient } from "../harness.mjs";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const c of cleanups.splice(0)) c(); });
@@ -61,6 +62,55 @@ describe("removeWhenGone", () => {
     await removeWhenGone(c, [dir, path.join(dir, "was-never-there")]);
     expect(c.exitCode ?? c.signalCode).not.toBeNull();
     expect(existsSync(dir)).toBe(false);
+  });
+
+  it("leaves nothing behind that keeps the script running", async () => {
+    const harness = pathToFileURL(path.resolve(__dirname, "../harness.mjs")).href;
+    const script = `import { spawn } from "node:child_process"; import { removeWhenGone } from ${JSON.stringify(harness)};
+      const c = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); c.kill(); await removeWhenGone(c, [], 60_000);`;
+    const c = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore" });
+    cleanups.push(() => c.kill("SIGKILL"));
+    expect(await new Promise((r) => c.once("exit", r))).toBe(0); // within the test's own time limit, not after 60 s
+  });
+});
+
+describe("rpcClient", () => {
+  /** Answers `echo` with its params, `fail` with an error, `start` after the notification that ends its work, `die` not at all. */
+  const sidecar = () => {
+    const c = spawn(process.execPath, ["-e", `
+      const say = (m) => console.log(JSON.stringify(m));
+      require("node:readline").createInterface({ input: process.stdin }).on("line", (l) => {
+        const { id, method, params } = JSON.parse(l);
+        if (method === "echo") say({ id, result: params });
+        if (method === "fail") say({ id, error: { message: "no such thing" } });
+        if (method === "start") { say({ method: "work.done", params: { id: 5 } }); say({ id, result: { id: 5 } }); }
+        if (method === "die") process.exit(7);
+      });`], { stdio: ["pipe", "pipe", "ignore"] });
+    cleanups.push(() => c.kill("SIGKILL"));
+    return c;
+  };
+
+  it("brings answers, errors and notifications, one that came before its answer too", async () => {
+    const { call, until } = rpcClient(sidecar());
+    expect(await Promise.all([call("echo", { a: 1 }), call("echo", { a: 2 })])).toEqual([{ a: 1 }, { a: 2 }]);
+    await expect(call("fail")).rejects.toThrow("no such thing");
+    const { id } = await call("start");
+    const done = (m: string, p: { id: number }) => m === "work.done" && p.id === id;
+    expect(await until(done, 5_000, "the end", true)).toEqual({ id: 5 });
+    await expect(until(done, 50, "the end")).rejects.toThrow("timeout after 50 ms waiting for the end");
+  });
+
+  it("fails what waits, and all that comes later, as soon as the sidecar has ended", async () => {
+    const { call, until } = rpcClient(sidecar());
+    const started = performance.now();
+    const work = until(() => false, 60_000, "work that never ends");
+    until(() => false, 60_000, "a wait nobody looks at"); // neither this nor the next must end the script
+    call("silence");
+    await expect(call("die")).rejects.toThrow("the sidecar ended (exit code 7)");
+    await expect(work).rejects.toThrow("the sidecar ended (exit code 7)");
+    await expect(call("echo")).rejects.toThrow("the sidecar ended (exit code 7)");
+    await expect(until(() => true, 60_000)).rejects.toThrow("the sidecar ended (exit code 7)");
+    expect(performance.now() - started).toBeLessThan(20_000);
   });
 });
 

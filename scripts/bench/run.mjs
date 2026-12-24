@@ -31,7 +31,7 @@ import { bigPlpgsql, bigPlsqlTier2, bigProc, bigResultQuery } from "./gen-schema
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 import { completionResults, holdoutOfRun, runCompletionBench } from "./completion.mjs";
 import { BASELINE, HOLDOUT, UPDATE, baselineOf, benchHash, compareHoldout, compareWithBaseline, holdoutOf, readBaseline, readHoldoutFile, writeBaseline, writeHoldoutFile } from "./completion/baseline.mjs";
-import { authorityFile, connectToSidecar, latencyRelay, removeWhenGone } from "./harness.mjs";
+import { authorityFile, connectToSidecar, latencyRelay, removeFolders, removeWhenGone, rpcClient } from "./harness.mjs";
 import { findRegressions } from "./regression.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -300,6 +300,12 @@ function sidecarBin() {
 
 /** The folders of the sidecars that were stopped, being removed (removeWhenGone); awaited before the run ends. */
 const removals = [];
+/** Folders for the length of the run, removed at its end. */
+const scratch = [];
+function tempFolder(prefix) {
+  scratch.push(mkdtempSync(path.join(os.tmpdir(), prefix)));
+  return scratch.at(-1);
+}
 
 /**
  * Minimal sidecar client: JSON-RPC over stdio + frame counting on the data socket. `kill` stops it and then removes its data
@@ -315,41 +321,11 @@ async function startSidecar(extraEnv = {}) {
   // QUERITHM_BENCH=1: the engine registers bench.* (bench.synthetic) only for a harness that asks (L10).
   const child = spawn(sidecarBin(), [], { env: { ...process.env, ...extraEnv, QUERITHM_BENCH: "1", QUERITHM_TOKEN: token, QUERITHM_SOCKET: sockName, QUERITHM_PARENT_PID: String(process.pid), QUERITHM_DATA_DIR: dataDir, QUERITHM_LOG: "warn" }, stdio: ["pipe", "pipe", "ignore"] });
   rssMb(child.pid); // Windows: starts the background working-set sampler now, so the idle reading below has samples
-  let id = 1;
-  const pending = new Map();
-  const listeners = new Set();
-  // Work started by a request runs in the background, so its final notification can beat the reply that names it.
-  const recent = [];
-  readline.createInterface({ input: child.stdout }).on("line", (l) => {
-    const m = JSON.parse(l);
-    if (m.id != null && pending.has(m.id)) {
-      const p = pending.get(m.id);
-      pending.delete(m.id);
-      m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result);
-    } else if (m.method) {
-      recent.push([m.method, m.params]);
-      if (recent.length > 5000) recent.shift();
-      listeners.forEach((f) => f(m.method, m.params));
-    }
-  });
-  const call = (method, params) =>
-    new Promise((resolve, reject) => {
-      const i = id++;
-      pending.set(i, { resolve, reject });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: i, method, ...(params ? { params } : {}) }) + "\n");
-    });
-  /** `replay`: also match notifications already received; only for predicates on an id the reply returned. */
-  const until = (pred, timeout = 120_000, label = pred.toString(), replay = false) =>
-    new Promise((resolve, reject) => {
-      const hit = replay ? recent.find(([m, p]) => pred(m, p)) : undefined;
-      if (hit) return resolve(hit[1]);
-      const t = setTimeout(() => { listeners.delete(f); reject(new Error(`timeout after ${timeout} ms waiting for ${label}`)); }, timeout);
-      const f = (m, p) => { if (pred(m, p)) { clearTimeout(t); listeners.delete(f); resolve(p); } };
-      listeners.add(f);
-    });
+  const { call, until, stop, fail } = rpcClient(child);
   const frames = new Map();
   const folders = [dataDir];
   const kill = () => {
+    stop();
     ds?.destroy();
     child.kill();
     removals.push(removeWhenGone(child, folders));
@@ -362,6 +338,7 @@ async function startSidecar(extraEnv = {}) {
     await kill();
     throw e;
   }
+  ds.on("error", (e) => fail(new Error(`the sidecar's data socket broke: ${e.message}`)));
   ds.write(token + "\n");
   let buf = Buffer.alloc(0);
   ds.on("data", (c) => {
@@ -697,7 +674,7 @@ async function engineMetrics() {
 
     // #23 import: 100k × 10 CSV into a new table, per engine (the bench injects the path as the shell would)
     {
-      const csv = path.join(mkdtempSync(path.join(os.tmpdir(), "qbench-import-")), "bench.csv");
+      const csv = path.join(tempFolder("qbench-import-"), "bench.csv");
       const lines = ["id,name,qty,price,ok,born,at,code,note,ratio"];
       for (let i = 1; i <= 100_000; i++) lines.push(`${i},name ${i},${i % 100},${i % 1000}.25,${i % 2 ? "true" : "false"},2026-01-${String(1 + (i % 28)).padStart(2, "0")},2026-10-21 10:${String(i % 60).padStart(2, "0")}:00,C${i},"note, ${i}",0.${i % 10}`);
       writeFileSync(csv, lines.join("\n") + "\n");
@@ -1397,7 +1374,7 @@ async function cockroachMetrics() {
       record("20.crdb", edit.ms, { samples: edit.samples });
       await runOn(adminSession, "DROP TABLE public.q_bench_edit");
       const imp = await importMetric(sc, runOn, adminSession, {
-        engine: "cockroachDb", schema: "public", csv: writeImportCsv(mkdtempSync(path.join(os.tmpdir(), "qbench-crdb-"))),
+        engine: "cockroachDb", schema: "public", csv: writeImportCsv(tempFolder("qbench-crdb-")),
         dropped: (name) => waitFor(name, false), created: (name) => waitFor(name, true),
       });
       record("23.crdb", imp.ms, { rows: imp.rows, samples: imp.samples });
@@ -1631,7 +1608,7 @@ END;
       record("20.oracle", edit.ms, { samples: edit.samples });
       await run('DROP TABLE "q_bench_edit" PURGE');
       const imp = await importMetric(sc, (_, sql) => run(sql), sessionId, {
-        engine: "oracle", schema, csv: writeImportCsv(mkdtempSync(path.join(os.tmpdir(), "qbench-oracle-"))),
+        engine: "oracle", schema, csv: writeImportCsv(tempFolder("qbench-oracle-")),
         dropSql: `DROP TABLE IF EXISTS ${schema}."q_bench_import" PURGE`, dropped: (t) => snapshotHas(t, false), created: (t) => snapshotHas(t, true),
       });
       record("23.oracle", imp.ms, { rows: imp.rows, samples: imp.samples });
@@ -1914,12 +1891,18 @@ async function cassandraMetrics() {
   const ALL_ROWS = "SELECT * FROM querithm_bench.rows_1m";
   const sc = await startSidecar({ QUERITHM_DEV_ENGINES: "cassandra" });
   const { call, until, frames } = sc;
-  const relays = [];
 
   const open = async (name, more = {}) => {
     const profile = await call("profile.save", { id: "", name: `Bench Cassandra ${name}`, engine: "cassandra", host: CASSANDRA.host, port: CASSANDRA.port, auth: "password", username: CASSANDRA.user, environment: "dev", tlsMode: "disable", ...more });
     const { sessionId } = await call("session.open", { profileId: profile.id, secret: CASSANDRA.password() });
     return { profileId: profile.id, sessionId, close: async () => { await call("session.close", { sessionId, force: true }); await call("profile.delete", { profileId: profile.id }); } };
+  };
+  /** What is known of a run's frames once the first batch (`firstAt`) or the end (`endAt`) is there. */
+  const frame = async (key, what, sql, timeoutMs = 30_000) => {
+    for (const from = performance.now(); ; await new Promise((r) => setImmediate(r))) {
+      if (frames.get(key)?.[what]) return frames.get(key);
+      if (performance.now() - from > timeoutMs) throw new Error(`no ${what === "firstAt" ? "rows" : "end of the rows"} within ${timeoutMs / 1000} s: ${sql}`);
+    }
   };
   const start = async (sessionId, sql, options = {}) => {
     const t0 = performance.now();
@@ -1929,15 +1912,9 @@ async function cassandraMetrics() {
     return {
       executionId, t0,
       done: (timeout = 120_000) => until((m, p) => m === "query.done" && p.executionId === executionId, timeout, `the end of ${sql}`, true),
-      // Batches (data socket) and query.done (stdout) travel separately, so the frame is waited for by itself.
-      first: async (timeoutMs = 30_000) => {
-        for (;;) {
-          if (frames.get(key)?.firstAt) return frames.get(key).firstAt - t0;
-          if (performance.now() - t0 > timeoutMs) throw new Error(`no rows within ${timeoutMs / 1000} s: ${sql}`);
-          await new Promise((r) => setImmediate(r));
-        }
-      },
-      key,
+      // Batches (data socket) and query.done (stdout) travel separately, so the frames are waited for by themselves.
+      first: async () => (await frame(key, "firstAt", sql)).firstAt - t0,
+      lastFrame: () => frame(key, "endAt", sql),
     };
   };
   /** Runs to the end; throws when the run did not succeed. */
@@ -1950,7 +1927,6 @@ async function cassandraMetrics() {
   const firstBatchOf = async (sessionId, sql) => (await run(sessionId, sql)).first();
   const refresh = async (profileId, database, full) => {
     const done = until((m, p) => m === "meta.updated" && p.profileId === profileId && p.database === database && (p.status === "error" || (p.status === "fresh" && (p.full || !full))), 120_000, `the refresh of ${database}`);
-    done.catch(() => {}); // a call that fails is told below, not this wait
     const t0 = performance.now();
     await call("meta.refresh", { profileId, database, full });
     const e = await done;
@@ -1973,9 +1949,11 @@ async function cassandraMetrics() {
       const { tableFromIPC } = await import("apache-arrow");
       let rows = 0;
       sc.onBatch = (_, payload) => { rows += tableFromIPC(new Uint8Array(payload)).numRows; };
-      const counted = await run(sessionId, ALL_ROWS, { maxRows: 0 });
-      while (!frames.get(counted.key)?.endAt) await sleep(5);
-      sc.onBatch = null;
+      try {
+        await (await run(sessionId, ALL_ROWS, { maxRows: 0 })).lastFrame();
+      } finally {
+        sc.onBatch = null; // left on, it would weigh on every later number
+      }
       if (rows !== 1_000_000) throw new Error(`the read of rows_1m brought ${rows} rows, not 1,000,000`);
       const [first, whole, memory] = [[], [], []];
       for (let i = 0; i < runs; i++) {
@@ -2002,8 +1980,7 @@ async function cassandraMetrics() {
       const watch = await open("watch");
       const reading = async () => {
         const r = await run(watch.sessionId, "SELECT name FROM system_views.thread_pools WHERE name = 'ReadStage' AND active_tasks > 0 ALLOW FILTERING");
-        while (!frames.get(r.key)?.endAt) await new Promise((x) => setImmediate(x));
-        return frames.get(r.key).batches > 0;
+        return (await r.lastFrame()).batches > 0;
       };
       await reading();
       const [cancels, server] = [[], []];
@@ -2033,27 +2010,30 @@ async function cassandraMetrics() {
 
     await step(["9.cassandra", "9b.cassandra", "5.cassandra"], async () => {
       const admin = await open("changes");
+      // #9b adds a column to each of these and drops it again. A run that was killed there left one behind.
+      const altered = Array.from({ length: RUNS }, (_, i) => `querithm_600.t${String(i + 1).padStart(3, "0")}`);
+      const alter = (table, change) => run(admin.sessionId, `ALTER TABLE ${table} ${change}`, { confirmedDestructive: true });
+      for (const t of altered) await alter(t, "DROP IF EXISTS extra");
       const s = await onTables(600, "tables");
       const full = [];
       for (let i = 0; i < RUNS; i++) full.push((await refresh(s.profileId, "querithm_600", true)).ms);
       record("9.cassandra", median(full), { samples: round(full), tables: 600 });
 
       await step(["9b.cassandra"], async () => {
-        // A column added and dropped again: the fixture's tables end as they were made, or its next start makes them again.
-        const one = [];
-        const tables = Array.from({ length: RUNS }, (_, i) => `querithm_600.t${String(i + 1).padStart(3, "0")}`);
+        const [one, kept] = [[], []];
         try {
-          for (const t of tables)
-            for (const change of ["DROP IF EXISTS extra", "ADD extra int", "DROP extra"]) {
-              await run(admin.sessionId, `ALTER TABLE ${t} ${change}`, { confirmedDestructive: true });
+          for (const t of altered)
+            for (const change of ["ADD extra int", "DROP extra"]) {
+              await alter(t, change);
               const r = await refresh(s.profileId, "querithm_600", false);
-              if (change.startsWith("DROP IF")) continue; // only after a run that was killed is there anything to drop
               if (r.changed !== 1) throw new Error(`the refresh after ${change} on ${t} saw ${r.changed} changed objects, not 1`);
               one.push(r.ms);
             }
         } finally {
-          for (const t of tables) await run(admin.sessionId, `ALTER TABLE ${t} DROP IF EXISTS extra`, { confirmedDestructive: true }).catch((e) => console.log(`  ${t} keeps its extra column: ${e.message}`));
+          // The tables end as they were made, or the fixture's next start makes them again.
+          for (const t of altered) await alter(t, "DROP IF EXISTS extra").catch((e) => { kept.push(t); console.log(`  ${t} may keep its extra column: ${e.message}`); });
         }
+        if (kept.length) throw new Error(`the extra column could not be dropped from ${kept.join(", ")}`);
         record("9b.cassandra", median(one), { samples: round(one) });
       });
 
@@ -2080,10 +2060,7 @@ async function cassandraMetrics() {
       record("11cold.cassandra", median(times), { samples: round(times) });
     });
 
-    // The node 10 ms away. How often the sidecar asked is counted too: what a refresh costs on another network follows from it.
-    await step(["11lat.cassandra", "9lat.cassandra", "9lat15.cassandra"], async () => {
-      const relay = await latencyRelay(CASSANDRA.host, CASSANDRA.port, 10);
-      relays.push(relay);
+    const away = async (relay) => {
       const tripsOf = async (work) => { const before = relay.trips(); const value = await work(); return { value, trips: relay.trips() - before }; };
       const s = await open("away", { port: relay.port });
       const small = "SELECT * FROM querithm_bench.rows_1m WHERE bucket = 1 LIMIT 100";
@@ -2104,8 +2081,16 @@ async function cassandraMetrics() {
         record(id, median(ms(full)), { samples: round(ms(full)), roundTrips: full.at(-1).trips, unchangedMedianMs: Math.round(median(ms(unchanged))), unchangedRoundTrips: unchanged.at(-1).trips });
         await t.close();
       }
+    };
+    // The node 10 ms away. How often the sidecar asked is counted too: what a refresh costs on another network follows from it.
+    await step(["11lat.cassandra", "9lat.cassandra", "9lat15.cassandra"], async () => {
+      const relay = await latencyRelay(CASSANDRA.host, CASSANDRA.port, 10);
+      try {
+        await away(relay);
+      } finally {
+        relay.close();
+      }
     });
-
     // Cassandra 5.0 takes TLS only: the same table once more, its certificate checked in full.
     await step(["3tls.cassandra"], async () => {
       const more = { port: CASSANDRA.tlsPort, tlsMode: "verifyFull", caPath: await authorityFile(CASSANDRA.host, CASSANDRA.tlsPort, path.join(sc.dataDir, "cassandra-ca.pem")) };
@@ -2116,7 +2101,6 @@ async function cassandraMetrics() {
       await s.close();
     });
   } finally {
-    for (const r of relays) r.close();
     await sc.kill();
   }
   return failed;
@@ -2383,7 +2367,7 @@ async function mysqlMetrics() {
     record("20.mysql", edit.ms, { samples: edit.samples });
     await run(sessionId, "DROP TABLE q_bench_edit");
 
-    const imp = await importMetric(sc, run, sessionId, { engine: "mysql", schema: MYSQL.db, csv: writeImportCsv(mkdtempSync(path.join(os.tmpdir(), "qbench-mysql-"))), dropped: notInSnapshot });
+    const imp = await importMetric(sc, run, sessionId, { engine: "mysql", schema: MYSQL.db, csv: writeImportCsv(tempFolder("qbench-mysql-")), dropped: notInSnapshot });
     record("23.mysql", imp.ms, { rows: imp.rows, samples: imp.samples });
 
     // #21.mysql: the fixture database compared with itself, both sides read in parallel on two sessions.
@@ -2501,7 +2485,7 @@ async function uiMetrics() {
     const r = spawnSync(process.execPath, step, { cwd: root, stdio: "inherit", env: { ...process.env, VITE_BRIDGE_URL: `ws://127.0.0.1:${bridgePort}` } });
     if (r.status !== 0) throw new Error(`web build failed: ${path.basename(step[0])} ${step[1]} (${r.error?.message ?? "exit " + r.status})`);
   }
-  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qbench-ui-")) }, stdio: "ignore" });
+  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: tempFolder("qbench-ui-") }, stdio: "ignore" });
   const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
   await previewUp(uiPort);
   const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--enable-precise-memory-info", "--js-flags=--expose-gc", "--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
@@ -2661,7 +2645,7 @@ async function oracleUiMetrics() {
     const r = spawnSync(process.execPath, step, { cwd: root, stdio: "inherit", env: { ...process.env, VITE_BRIDGE_URL: `ws://127.0.0.1:${bridgePort}` } });
     if (r.status !== 0) throw new Error(`web build failed: ${path.basename(step[0])} ${step[1]} (${r.error?.message ?? "exit " + r.status})`);
   }
-  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_DEV_ENGINES: "oracle", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qbench-ora-ui-")) }, stdio: "ignore" });
+  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_DEV_ENGINES: "oracle", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: tempFolder("qbench-ora-ui-") }, stdio: "ignore" });
   const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
   await previewUp(uiPort);
   const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
@@ -2697,7 +2681,7 @@ async function editorUiMetrics() {
     const r = spawnSync(process.execPath, step, { cwd: root, stdio: "inherit", env: { ...process.env, VITE_BRIDGE_URL: `ws://127.0.0.1:${bridgePort}` } });
     if (r.status !== 0) throw new Error(`web build failed: ${path.basename(step[0])} ${step[1]} (${r.error?.message ?? "exit " + r.status})`);
   }
-  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qbench-editor-ui-")) }, stdio: "ignore" });
+  const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_SIDECAR: sidecarBin(), QUERITHM_BRIDGE_PORT: String(bridgePort), QUERITHM_UI_PORT: String(uiPort), QUERITHM_DATA_DIR: tempFolder("qbench-editor-ui-") }, stdio: "ignore" });
   const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
   let browser;
   try {
@@ -2750,7 +2734,7 @@ async function appMetrics() {
     return;
   }
   console.log("app metrics");
-  const outDir = mkdtempSync(path.join(os.tmpdir(), "qapp-"));
+  const outDir = tempFolder("qapp-");
   const t0 = Date.now();
   const app = spawn(appBin, [], { env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_BENCH_OUT: outDir }, stdio: "ignore" });
   await sleep(8000);
@@ -2935,4 +2919,5 @@ if (completion.missing) stepErrors.push("completion baseline");
 const regressions = compare(file) + completion.regressions;
 console.log(`\nwrote ${path.relative(root, file)} — ${failed} metric(s) outside target, ${regressions} regression(s)${uiError ? ", ui metrics FAILED" : ""}${stepErrors.length ? `, ${stepErrors.join(" and ")} metrics FAILED` : ""}`);
 await Promise.all(removals);
+await removeFolders(scratch);
 process.exit(regressions > 0 || uiError || stepErrors.length > 0 ? 1 : 0);

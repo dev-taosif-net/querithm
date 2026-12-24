@@ -1,7 +1,8 @@
-// What the benchmark (run.mjs) needs around the sidecar: dialing its data socket, removing its folders, and a relay that adds
-// network latency. In a file of its own so that __tests__/harness.test.ts can test it without a sidecar.
+// What the benchmark (run.mjs) needs around the sidecar: calling it, dialing its data socket, removing its folders, and a relay
+// that adds network latency. In a file of its own so that __tests__/harness.test.ts can test it without a sidecar.
 import { rm, writeFile } from "node:fs/promises";
 import net from "node:net";
+import readline from "node:readline";
 import tls from "node:tls";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -39,9 +40,16 @@ export async function connectToSidecar(child, sock, timeoutMs = 60_000) {
  */
 export async function removeWhenGone(child, dirs, timeoutMs = 10_000) {
   if (child.exitCode === null && child.signalCode === null) {
-    const gone = await Promise.race([new Promise((r) => child.once("exit", () => r(true))), sleep(timeoutMs).then(() => false)]);
+    let timer;
+    const gone = await Promise.race([new Promise((r) => child.once("exit", () => r(true))), new Promise((r) => { timer = setTimeout(() => r(false), timeoutMs); })]);
+    clearTimeout(timer); // else it keeps a script that has ended waiting
     if (!gone) child.kill("SIGKILL");
   }
+  await removeFolders(dirs);
+}
+
+/** Removes folders of the temp folder; one that cannot be removed is named, and never fails the run. */
+export async function removeFolders(dirs) {
   for (const dir of dirs) {
     try {
       await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
@@ -49,6 +57,67 @@ export async function removeWhenGone(child, dirs, timeoutMs = 10_000) {
       console.log(`  the folder ${dir} could not be removed: ${e.message}`);
     }
   }
+}
+
+/**
+ * JSON-RPC with a sidecar over its stdin and stdout. When the sidecar ends, every call and wait that is open fails at once with
+ * that reason, and so does each later one: nothing waits for an answer that cannot come. `stop()` drops them without a word,
+ * for an end that is wanted; `fail(error)` ends them for another reason.
+ */
+export function rpcClient(child) {
+  let id = 1;
+  let ended = null;
+  const pending = new Map();
+  const listeners = new Set();
+  // Work started by a request runs in the background, so its final notification can beat the reply that names it.
+  const recent = [];
+  const fail = (error) => {
+    if (ended) return;
+    ended = error;
+    for (const open of [...pending.values(), ...listeners]) {
+      open.promise.catch(() => {}); // a caller that waits for something else hears it there; this one must not end the script
+      open.reject(error);
+    }
+    pending.clear();
+  };
+  child.once("error", (e) => fail(new Error(`the sidecar could not be started: ${e.message}`)));
+  child.once("exit", (code, signal) => fail(new Error(`the sidecar ended (${signal ? `signal ${signal}` : `exit code ${code}`})`)));
+  child.stdin.on("error", () => {}); // a write to a sidecar that has just ended: its exit is told above
+  readline.createInterface({ input: child.stdout }).on("line", (line) => {
+    const m = JSON.parse(line);
+    if (m.id != null && pending.has(m.id)) {
+      const p = pending.get(m.id);
+      pending.delete(m.id);
+      m.error ? p.reject(new Error(m.error.message)) : p.resolve(m.result);
+    } else if (m.method) {
+      recent.push([m.method, m.params]);
+      if (recent.length > 5000) recent.shift();
+      for (const l of [...listeners]) if (l.pred(m.method, m.params)) l.resolve(m.params);
+    }
+  });
+  const call = (method, params) => {
+    if (ended) return Promise.reject(ended);
+    const open = Promise.withResolvers();
+    pending.set(id, open);
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: id++, method, ...(params ? { params } : {}) }) + "\n");
+    return open.promise;
+  };
+  /** `replay`: also match notifications already received; only for predicates on an id the reply returned. */
+  const until = (pred, timeout = 120_000, label = pred.toString(), replay = false) => {
+    const hit = replay ? recent.find(([m, p]) => pred(m, p)) : undefined;
+    if (hit) return Promise.resolve(hit[1]);
+    const { promise, resolve, reject } = Promise.withResolvers();
+    if (ended) reject(ended);
+    else {
+      const l = { pred, promise, resolve: (p) => { done(); resolve(p); }, reject: (e) => { done(); reject(e); } };
+      const t = setTimeout(() => l.reject(new Error(`timeout after ${timeout} ms waiting for ${label}`)), timeout);
+      const done = () => { clearTimeout(t); listeners.delete(l); };
+      listeners.add(l);
+    }
+    return promise;
+  };
+  const stop = () => { ended ??= new Error("the sidecar was stopped"); };
+  return { call, until, stop, fail };
 }
 
 /**
