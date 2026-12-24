@@ -6,23 +6,26 @@ using Querithm.Core.Ssh;
 using Querithm.Core.Store;
 using Querithm.Host;
 using Querithm.Tests.Fakes;
+using Querithm.Tests.Integration;
 
 namespace Querithm.Tests;
 
 /// <summary>
 /// §7: a run whose connection went because its SSH tunnel did says so, once, for every engine that can go through one. Before,
 /// it named only the lost connection, and the user looked for the fault at the database server. A tunnel that is up says
-/// nothing, whatever ended the connection.
+/// nothing, whatever ended the connection. The connections are fakes whose state breaks with the loss, as the drivers' does;
+/// ClickHouse's stays open (HTTP has no connection to lose), so it has cases of its own with its real provider.
 /// </summary>
 public sealed class SshTunnelLossTests
 {
     const string Insert = "INSERT INTO orders (id) VALUES (1)", Select = "SELECT id FROM orders";
     static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(300);
 
-    /// <summary>Every engine but the two that open a file; a new one is here by itself.</summary>
-    static readonly Engine[] OverSsh = [.. Enum.GetValues<Engine>().Where(e => e is not (Engine.Sqlite or Engine.DuckDb))];
+    /// <summary>Every engine but the two that open a file and ClickHouse; a new one is here by itself.</summary>
+    static readonly Engine[] OverSsh = [.. Enum.GetValues<Engine>().Where(e => e is not (Engine.Sqlite or Engine.DuckDb or Engine.ClickHouse))];
 
     public static TheoryData<Engine> Engines => new(OverSsh);
+    public static TheoryData<Engine> WithTransactions => new(OverSsh.Where(e => e != Engine.Cassandra));
 
     public static TheoryData<Engine, bool> Cancels
     {
@@ -66,6 +69,9 @@ public sealed class SshTunnelLossTests
 
         public void Cancel(string id) => _executions.Cancel(id);
 
+        /// <summary>As the Tx button does.</summary>
+        public Task BeginAsync() => _sessions.TxAsync(_sid, "begin", CancellationToken.None);
+
         public async Task<(ExecState State, string[] Warnings)> End(string id)
         {
             var done = await _notifier.WaitDone(id, TestTime.Ms(10_000));
@@ -107,6 +113,23 @@ public sealed class SshTunnelLossTests
         Assert.Equal(ExecState.Done, state);
         Assert.Empty(warnings);
         Assert.Equal(3, rig.Forwards.Opened.Count);
+    }
+
+    [Theory, MemberData(nameof(WithTransactions))]
+    public async Task A_transaction_that_went_with_the_tunnel_is_told_beside_it_each_once(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        await rig.BeginAsync();
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            rig.Forwards.Last.Cut();
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal([ExecutionService.TunnelClosed, "The connection was lost; any open transaction was rolled back by the server."], warnings);
     }
 
     /// <summary>The path that has no error to go by: every statement was answered, and the connection is gone when its state is read.</summary>
@@ -165,4 +188,62 @@ public sealed class SshTunnelLossTests
         Assert.DoesNotContain(ExecutionService.TunnelClosed, warnings);
         Assert.Single(rig.Forwards.Opened);
     }
+
+    // ---------------------------------------------------------------- ClickHouse, over HTTP
+
+    /// <summary>
+    /// ClickHouse's own provider against a server that answers over HTTP. Its connection still says "open" when the tunnel under a
+    /// request is gone. It opens further sockets later, so the forward here takes them for Querithm's, as Windows and Linux tell it.
+    /// </summary>
+    [Fact]
+    public async Task ClickHouse_names_a_lost_tunnel_too_and_nothing_else()
+    {
+        if (OperatingSystem.IsMacOS()) return; // refused there with an SSH tunnel (EngineRegistryTests)
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<Task> loses = () => Task.CompletedTask;
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (request, stream, ct) =>
+        {
+            if (request.Sql.Contains("orders", StringComparison.Ordinal)) await loses(); // and hangs up without an answer
+            else await FakeClickHouseServer.WriteRowsAsync(stream, [("one", "UInt8")], [[[1]]], ct: ct);
+        };
+        await using var h = new TestClickHouse.Host();
+        using var forwards = new FakeForwards(h.Services.Sessions.Tunnels!, server.Port);
+        h.Services.Sessions.Tunnels!.IsOwn = (_, _) => true;
+        var sid = await h.OpenAsync(new Profile
+        {
+            Id = "", Name = "ch-ssh", Engine = Engine.ClickHouse, Host = "db.internal", Port = 8123, Auth = AuthKind.Password, Username = "u",
+            DatabaseDefault = "db", TlsMode = TlsMode.Disable, TimeoutS = 5, Ssh = FakeForwards.Bastion,
+        }, "pw");
+        async Task<(ExecState State, string[] Warnings)> Run(string sql) => Told(await h.RunAsync(sid, sql, timeoutMs: TestTime.Ms(30_000)));
+
+        // The server alone hangs up.
+        Assert.Equal((ExecState.Failed, WriteOnly), Text(await Run(Insert)));
+        Assert.Equal((ExecState.Failed, ""), Text(await Run(Select)));
+        Assert.Single(forwards.Opened);
+
+        loses = () => { forwards.Last.Cut(); return Task.CompletedTask; };
+        Assert.Equal((ExecState.Failed, $"{ExecutionService.TunnelClosed}|{WriteOnly}"), Text(await Run(Insert)));
+        Assert.Equal((ExecState.Failed, ExecutionService.TunnelClosed), Text(await Run(Select)));
+        var next = await h.RunAsync(sid, "SELECT 1", timeoutMs: TestTime.Ms(30_000));
+        Assert.True(next.Done.State == ExecState.Done, next.Why);
+        Assert.Empty(Told(next).Warnings);
+        Assert.Equal(3, forwards.Opened.Count);
+
+        // A cancel: ClickHouse is asked to stop on a socket of its own.
+        loses = async () => { asked.TrySetResult(); await Task.Delay(TestTime.Of(TimeSpan.FromSeconds(20))); };
+        var id = (await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = Select })).ExecutionId!;
+        await asked.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });
+        var (state, warnings) = Told(await h.WaitAsync(id, TestTime.Ms(30_000)));
+        Assert.Equal(ExecState.Cancelled, state);
+        Assert.DoesNotContain(ExecutionService.TunnelClosed, warnings);
+    }
+
+    const string WriteOnly = ExecutionService.WriteOutcomeUnknown;
+
+    static (ExecState State, string[] Warnings) Told(TestClickHouse.Host.Ran ran) =>
+        (ran.Done.State, [.. ran.Messages.Where(m => m.Severity == Severity.Warning).Select(m => m.Message)]);
+
+    static (ExecState, string) Text((ExecState State, string[] Warnings) told) => (told.State, string.Join('|', told.Warnings));
 }

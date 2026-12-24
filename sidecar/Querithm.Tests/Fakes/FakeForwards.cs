@@ -69,7 +69,7 @@ public sealed class FakeForwards : IDisposable
         /// <summary>Connections let through; <see cref="SshTunnelManager.Tunnel.Refused"/> counts the others.</summary>
         public int Admitted => Volatile.Read(ref _admitted);
 
-        /// <summary>The SSH connection ends. As with SSH.NET the tunnel knows it before the forwarded sockets close.</summary>
+        /// <summary>The SSH connection drops. As with SSH.NET, whose error event comes first, the tunnel knows it before the forwarded sockets close.</summary>
         public void Cut()
         {
             _up = false;
@@ -104,10 +104,17 @@ public sealed class FakeForwards : IDisposable
                 await server.ConnectAsync(IPAddress.Loopback, _owner._server, _stop.Token);
                 await using var near = new NetworkStream(client);
                 await using var far = new NetworkStream(server);
-                await await Task.WhenAny(near.CopyToAsync(far, _stop.Token), far.CopyToAsync(near, _stop.Token));
+                await Task.WhenAll(OneWayAsync(near, far, server), OneWayAsync(far, near, client));
             }
             catch { /* either end went */ }
             finally { client.Dispose(); server.Dispose(); }
+        }
+
+        /// <summary>One end's goodbye reaches the other after all its bytes, as SSH passes it on.</summary>
+        async Task OneWayAsync(NetworkStream from, NetworkStream to, Socket receiver)
+        {
+            try { await from.CopyToAsync(to, _stop.Token); }
+            finally { receiver.Shutdown(SocketShutdown.Send); }
         }
 
         public void Dispose()

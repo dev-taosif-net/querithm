@@ -627,6 +627,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var progress = new RunProgress();
         // The connection's loss was told of, and what it means for the tab's own transaction (null: nothing to say).
         var lossTold = false;
+        var tunnelTold = false;
         string? transactionGone = null;
 
         // After the error itself is reported: what of the run may stand although it failed, or its connection went (§7).
@@ -638,7 +639,12 @@ public sealed class ExecutionService : IAsyncDisposable
             var lost = closed || !conn.IsOpen || exec.Aborting;
             lossTold = lost;
             if (lost && session.InMemory) return; // the database is gone with its connection, and the run says so
-            if (lost && !_sessions.TransportAlive(conn.Db)) Tell(TunnelClosed);
+            // Asked apart from `lost`: an HTTP connection (ClickHouse) stays open when its socket goes.
+            if (!tunnelTold && !_sessions.TransportAlive(conn.Db))
+            {
+                tunnelTold = true;
+                Tell(TunnelClosed);
+            }
             // The rows a write returned could not be sent to the window: that says nothing about the write (and its error
             // asks for the query to be run again).
             var undelivered = cut != null && ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException;
