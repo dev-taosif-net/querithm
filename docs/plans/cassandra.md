@@ -596,7 +596,7 @@ Updated after every merge into `dev`. A new session continues from here alone.
 | S6 | **Merged 2026-12-24** | `cassandra/s6-editor` | On the branch: 3,316 sidecar tests of the touched suites passed, 0 failed, 37 skipped (they need servers); `CassandraEditorIntegrationTests` 5 of 5 on real 5.0.9 and 4.1.12; Vitest 6,747 passed (the committed completion baseline is renewed on `dev`); `tsc` clean. Three review rounds. No completion number of the nine other engines moved, and tier 1 gives them the same lists as before |
 | S9–S11 | Not started | – | – |
 
-**Next:** S6 (`cassandra/s6-editor`, being tested since 2026-12-24). The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests. After S6: the full gate again, then S9. CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
+**Next:** S9 (`cassandra/s9-bench`, being written since 2026-12-24), then S10 (security and stress), then S11. The full gate for S5, S7 and S8 passed on `dev` at eecc4fc: 12,856 sidecar tests, 0 failed, 754 skipped, and 12,184 Vitest tests; for S6 it is still to run on `dev`. CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).

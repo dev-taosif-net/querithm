@@ -19,6 +19,17 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 - **2026-12-22 · New engine · Apache Cassandra is being built.** The plan is [plans/cassandra.md](plans/cassandra.md); its owner decisions (§3) were taken on 2026-12-23. Next: the state table at the end of its §12 says what is merged and what comes next.
 
+## Apache Cassandra: refused in the first version ([plans/cassandra.md](plans/cassandra.md) §16)
+
+- **2026-12-24 · Cassandra · Find usages is refused.** CQL has no joins or foreign keys, so usages are materialized views, the state and final functions of aggregates, and user types inside columns. Next: an `IReferenceFinder` over `system_schema`, then one-line renames of key columns (`ALTER TABLE … RENAME`) and type fields; test on 4.1 and 5.0.
+- **2026-12-24 · Cassandra · Import is refused.** An INSERT replaces a row with the same key without a word. Next: warn of that before the import, leave out counter tables, leave empty cells unset (a null writes a tombstone), and say what was written when it stops part-way; a write without an answer is `OutcomeUnknown(ex) || Unanswered(ex)`.
+- **2026-12-24 · Cassandra · the activity monitor is refused.** Next: one node's clients, thread pools and running queries from `system_views`, labelled as one node, with no kill (Cassandra has no command for it); a role without the grant must see the reason.
+- **2026-12-24 · Cassandra · editing rows in the grid is refused.** `DataEditorService` relies on BEGIN, affected-row counts and ROLLBACK, and Cassandra has none of them. Next: a path of its own, with `IF` conditions on the old values and one partition per Apply.
+- **2026-12-24 · Cassandra · schema compare is refused.** Next: view only, over the same catalog rows as the explorer.
+- **2026-12-24 · Cassandra · data compare is refused.** The merge expects rows in key order, Cassandra returns them in token order. Next: last of all, after schema compare.
+- **2026-12-24 · Cassandra · other products and failover.** ScyllaDB, Amazon Keyspaces, Astra and others are not tested, and a profile names one node. Next: each needs a fixture or a test account first; Astra also its connect bundle.
+- **2026-12-24 · Cassandra · sign-in is by user name and password only.** Client certificates, Kerberos and AWS SigV4 are refused with the reason. Next: client certificates first, with their key in the OS keyring (§13).
+
 ## Left by Cassandra slice P, shared code (2026-12-23)
 
 - **2026-12-23 · Connections, TiDB · a tab without a database signs in for every run.** TiDB does not report a `USE`, so the pool cannot tell where a used connection is and never gives it to such a tab (`AsOpened`, [Pool.cs:121](../sidecar/Querithm.Core/Sessions/Pool.cs#L121)). A sign-in is about 89 ms on the fixture (11cold.tidb, §14); up to 8 idle connections stay until the sweep, and `SET @x` does not carry from one run to the next. Next: read `SELECT DATABASE()` when such a connection comes back and keep it when it is null; verify with `PooledDatabaseTests` (row `tidb`) and a run count of physical opens.
@@ -72,8 +83,7 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 ## Left by Cassandra slice S6, the editor (2026-12-24)
 
-- **2026-12-24 · Editor, engines formatted in the webview · a syntax error makes Format show the library's whole message** (older than Cassandra, found by S6's review). sql-formatter lists its grammar in the error, and [providers.ts](../src/editor/providers.ts) shows the text as a toast: about 75,000 characters for PostgreSQL, MySQL and ClickHouse. CQL says one sentence with the line. Next: the same in `formatText`, with a case per dialect in `formatText.test.ts`.
-- **2026-12-24 · Editor, tier 1 · #4b and #4f were over their target in S6's runs.** Slowest engine 6.4–31 ms (#4b, five runs) and 7.5–19.8 ms (#4f, four runs) against 5, on a laptop that ran other work at a low clock; Cassandra alone was within #4b in four of five runs and within #4f in one of four. The branch against its base, call by call in turn: the eight other dialects' p95 +0.1 %, so S6 did not slow them. Next: `pnpm bench -- --tier1` on `dev` on a quiet machine; if it is still over, a CPU profile of `complete()` on SQL Server.
+- **2026-12-24 · Editor, tier 1 · #4b and #4f were over their target in S6's runs.** Slowest engine 6.4–31 ms (#4b, five runs) and 7.5–19.8 ms (#4f, four runs) against 5, on a laptop that ran other work at a low clock; Cassandra alone was within #4b in four of five runs and within #4f in one of four. The branch against its base, call by call in turn: the eight other dialects' p95 +0.1 %, so S6 did not slow them. Again after the merge, with no other heavy job and the processor at 1.3 GHz: #4b 7.67 ms, #4f 15.05 ms, #4h 0.71 ms (target 1). Next: `pnpm bench -- --tier1` on `dev` with the laptop at its full clock; if it is still over, a CPU profile of `complete()` on SQL Server.
 - **2026-12-24 · Cassandra · the first check or completion of a script too long to read in 3 s starts again with every request.** What was read by the deadline is thrown away. 1.3 MB take 0.1–0.4 s, so about 10 MB are needed. Where: `CqlHead` / `CqlOutline`. Next: keep what was read when the token fires, with a case in `CqlHeadTests`.
 
 ## Left by closing Cassandra's small gaps (2026-12-24)
