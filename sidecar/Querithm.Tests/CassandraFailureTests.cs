@@ -913,6 +913,7 @@ public sealed class CassandraFailureTests
     [Theory]
     [InlineData("drop")]
     [InlineData("error")]
+    [InlineData("hang-up")]
     [InlineData("garbage")]
     [InlineData("cancel")]
     [InlineData("silence")]
@@ -927,6 +928,7 @@ public sealed class CassandraFailureTests
             if (!q.Text.StartsWith("SELECT schema_version FROM system.peers", StringComparison.Ordinal)) return false;
             if (how == "drop") peer.Drop();
             else if (how == "error") await peer.ErrorAsync(CqlError.ReadTimeout, "x");
+            else if (how == "hang-up") await peer.ErrorAsync(CqlError.Protocol, "x"); // after which a server hangs up
             else if (how == "garbage") await peer.RawAsync(Peer.Frame(Result, q.Stream, RowsBody([("schema_version", "000c")], [[new byte[16]]]).ToArray()[..^8]));
             else
             {

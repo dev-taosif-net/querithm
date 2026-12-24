@@ -486,8 +486,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         catch (Exception ex) when (ex is CassandraException or OperationCanceledException)
         {
             if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
-            // The server went away, or did not answer within the limit here; a Cancel or a reply without sense is no loss.
-            _lossUntold = ex is not CassandraProtocolException && State != ConnectionState.Open && !ct.IsCancellationRequested && !command.StopRequested;
+            // The server went away, or did not answer within the limit here; a Cancel, a refusal or a reply without sense is no loss.
+            _lossUntold = ex is not (CassandraProtocolException or CassandraServerException) && State != ConnectionState.Open && !ct.IsCancellationRequested && !command.StopRequested;
             Warn(CassandraErrors.AgreementUnknown);
         }
     }

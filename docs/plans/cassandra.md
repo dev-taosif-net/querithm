@@ -331,7 +331,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 | Failure | The user reads | Connection |
 |---|---|---|
 | Node down at open | Host and port could not be reached | – |
-| Node lost mid-page | The rows so far, that the rest was not read, and at the end: "Querithm uses only this node. If it is down, choose another address in the connection's settings." Every lost connection ends with these two sentences; a Cancel, a timeout and a refused statement do not | Dropped |
+| Node lost mid-page | The rows so far, that the rest was not read, and at the end: "Querithm uses only this node. If it is down, choose another address in the connection's settings." Every lost connection ends with these two sentences; a Cancel, a timeout and a refused statement do not. A loss in the check after a schema change is told by the next statement of the run, if there is one: the change itself is done | Dropped |
 | Write timeout, write failure, or connection lost after a write was sent | "The write may or may not have been applied. Check before running it again." For a batch: some of it may be applied. After Cancel or a command timeout: §5.3's text | Kept on a server reply, dropped on a lost socket |
 | Not enough replicas | Refused by the server, with replicas needed and alive. Not retried. A statement or unlogged batch over several partitions may be partly written; the message says so | Kept |
 | Read timeout | Timed out; no data changed | Kept |
