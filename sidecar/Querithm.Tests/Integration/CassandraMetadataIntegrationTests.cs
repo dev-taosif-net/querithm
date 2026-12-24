@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Providers.Cassandra;
 
 namespace Querithm.Tests.Integration;
@@ -101,10 +102,11 @@ public sealed class CassandraMetadataIntegrationTests
             CREATE AGGREGATE total_of(int) SFUNC "Add" STYPE bigint INITCOND 0;
             CREATE FUNCTION avg_state(state tuple<int, bigint>, value int) CALLED ON NULL INPUT RETURNS tuple<int, bigint> LANGUAGE java AS 'return state;';
             CREATE FUNCTION avg_final(state tuple<int, bigint>) CALLED ON NULL INPUT RETURNS double LANGUAGE java AS 'return 0.0;';
+            CREATE FUNCTION mixed(tags set<text>, home place, parts map<text, frozen<list<int>>>, zip frozen<tuple<"My Type", int>>) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;';
             CREATE AGGREGATE avg_of(int) SFUNC avg_state STYPE tuple<int, bigint> FINALFUNC avg_final INITCOND (0, 0);
             """);
         var before = await SnapshotAsync(h, sid, keyspace);
-        Assert.Equal(11, before.Length); // two types, two tables, a view, four functions, two aggregates
+        Assert.Equal(12, before.Length); // two types, two tables, a view, five functions, two aggregates
         string[] All(SnapObject[] objects) => [.. objects.Select(Shown).Order(StringComparer.Ordinal)];
         async Task<string[]> Indexes(SnapObject[] objects) =>
             [.. (await DetailsAsync(h, sid, objects.Single(o => o.Name == "Orders"))).Indexes.Select(i => $"{i.Name}({string.Join(",", i.Columns)}) {i.IsPrimary}").Order(StringComparer.Ordinal)];
@@ -133,6 +135,38 @@ public sealed class CassandraMetadataIntegrationTests
         Assert.Equal(All(before), All(await SnapshotAsync(h, sid, keyspace, full: false)));
         foreach (var o in after.Where(o => o.Kind is ObjectKind.Table or ObjectKind.View)) Assert.Single((await h.OkAsync(sid, await ScriptAsync(h, sid, o, ScriptKind.SelectTop))).Sets);
         foreach (var o in after.Where(o => o.Kind is ObjectKind.Table or ObjectKind.View or ObjectKind.Type)) await Assert.ThrowsAnyAsync<Exception>(() => ScriptAsync(h, sid, o, ScriptKind.Alter));
+    });
+
+    /// <summary>
+    /// Every word a name could stumble over, tried on the server: written as Querithm writes it, a type, a function and an aggregate of
+    /// that name are always read, and where Querithm quotes a word, a bare one is refused but for the exceptions named below. Nothing
+    /// exists, so nothing is dropped.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Servers))]
+    public Task A_type_or_a_function_can_have_any_word_for_a_name(string version) => WithKeyspaceAsync(version, async (h, sid, keyspace) =>
+    {
+        string[] words =
+        [
+            .. ("access aggregate aggregates all ann as ascii between bigint bitstring blob boolean byte called cast cidrs clustering compact complex contains count counter custom datacenters date decimal " +
+                "default distinct double duration enum exists filtering finalfunc float frozen function functions group hashed inet initcond input int internals interval json key keys keyspaces language like list " +
+                "login macaddr map masked maxwritetime mbean mbeans nologin nosuperuser offset options partition password per permission permissions replace resource returns role roles select_masked sfunc " +
+                "smallint static storage stype superuser tables text time timestamp timeuuid tinyint trigger ttl tuple type types unmask unset user users uuid values varchar varint vector writetime").Split(' '),
+            "add", "select", "table", "token", "true",
+        ];
+        async Task<bool> Reads(string cql) => (await h.RunAsync(sid, cql)).Done.State == ExecState.Done;
+        List<string> unread = [], quotedForNothing = [];
+        foreach (var word in words)
+        {
+            foreach (var (drop, written) in new[] { ("DROP TYPE IF EXISTS {0}", CqlKeywords.TypeName(word)), ("DROP FUNCTION IF EXISTS {0}(int)", CqlKeywords.RoutineName(word)), ("DROP AGGREGATE IF EXISTS {0}(int)", CqlKeywords.RoutineName(word)) })
+            {
+                if (!await Reads(string.Format(null, drop, $"{keyspace}.{written}"))) unread.Add(string.Format(null, drop, written));
+                if (written != word && await Reads(string.Format(null, drop, $"{keyspace}.{word}"))) quotedForNothing.Add(string.Format(null, drop, word));
+            }
+        }
+        Assert.Empty(unread);
+        // TOKEN is reserved everywhere but before a function's arguments. MAXWRITETIME is from 5.0; to 4.1 it is a name like any other.
+        string[] token = ["DROP FUNCTION IF EXISTS token(int)", "DROP AGGREGATE IF EXISTS token(int)"];
+        Assert.Equal(version == "5.0" ? token : ["DROP TYPE IF EXISTS maxwritetime", "DROP FUNCTION IF EXISTS maxwritetime(int)", "DROP AGGREGATE IF EXISTS maxwritetime(int)", .. token], quotedForNothing);
     });
 
     /// <summary>An ordinary refresh reads again only what changed: a new index, a comment and a function's body are changes.</summary>
