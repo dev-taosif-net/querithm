@@ -128,7 +128,8 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
             if (e.Holdout is { } holdout) File.WriteAllText(Path.Combine(dir, $"holdout-{e.File}.json"), JsonSerializer.Serialize(AnswerAll(e with { Requests = holdout }), Json.Options));
             output.WriteLine($"{e.File}: {a.Ms.Length} requests in {sw.ElapsedMilliseconds} ms, {a.Items.Length} items");
         }
-        File.WriteAllText(Path.Combine(dir, "fixtures.json"), JsonSerializer.Serialize(new { large = all.ToDictionary(e => e.File, LargeSchemaP95), ctes = all.ToDictionary(e => e.File, ChainedCtesP95), declarations = new { mssql = Math.Round(CompletionCacheTimingTests.Keystrokes().Times[10], 2) } }, Json.Options));
+        File.WriteAllText(Path.Combine(dir, "fixtures.json"), JsonSerializer.Serialize(new { large = all.ToDictionary(e => e.File, LargeSchemaP95), ctes = all.Where(e => e.Engine != Engine.Cassandra).ToDictionary(e => e.File, ChainedCtesP95), // CQL has no CTE
+            declarations = new { mssql = Math.Round(CompletionCacheTimingTests.Keystrokes().Times[10], 2) } }, Json.Options));
     }
 
     [Theory, MemberData(nameof(Engines))]
@@ -205,7 +206,7 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
     /// <summary>#4b's schema (fixtures/largeSchema.ts: 5,000 tables of 21 columns, 3,000 foreign keys) and its three statements: the slowest one's p95.</summary>
     static double LargeSchemaP95(EngineRequests e)
     {
-        string N(string s) => e.Engine == Engine.Oracle ? s.ToUpperInvariant() : s;
+        string N(string s) => e.Engine == Engine.Oracle ? s.ToUpperInvariant() : e.Engine == Engine.Cassandra ? s.ToLowerInvariant() : s;
         var schema = DefaultSchema(e.Engine, "db");
         string Table(int t) => N($"Table{t % 5000:D4}");
         var snapshot = new SchemaSnapshot
@@ -214,14 +215,15 @@ public class CompletionBenchTests(Xunit.Abstractions.ITestOutputHelper output)
             Objects = [.. Enumerable.Range(0, 5000).Select(t => new SnapObject
             {
                 Id = t + 1, Schema = schema, Name = Table(t), Kind = ObjectKind.Table,
-                Columns = [.. Enumerable.Range(0, 21).Select(c => new SnapColumn { Name = N(c == 0 ? "Id" : c == 1 ? $"{Table(t + 1)}Id" : $"Col{c}"), Type = "int", Nullable = true, Pk = c == 0, Ordinal = c + 1 })],
+                Columns = [.. Enumerable.Range(0, 21).Select(c => new SnapColumn { Name = N(c == 0 ? "Id" : c == 1 ? $"{Table(t + 1)}Id" : $"Col{c}"), Type = "int", Nullable = true, Pk = c == 0, Ordinal = c + 1, KeyRole = e.Engine == Engine.Cassandra && c == 0 ? KeyRole.Partition : null })],
             })],
-            Fks = [.. Enumerable.Range(0, 3000).Select(i => new SnapFk { Name = $"fk{i}", Parent = i + 1, Referenced = (i + 1) % 5000 + 1, Columns = [new FkColumnPair { Parent = N($"{Table(i + 1)}Id"), Referenced = N("Id") }] })],
+            Fks = e.Engine == Engine.Cassandra ? [] : [.. Enumerable.Range(0, 3000).Select(i => new SnapFk { Name = $"fk{i}", Parent = i + 1, Referenced = (i + 1) % 5000 + 1, Columns = [new FkColumnPair { Parent = N($"{Table(i + 1)}Id"), Referenced = N("Id") }] })],
         };
         var at = e with { Database = "db", Schema = e.Engine == Engine.Oracle ? "APP" : null, Snapshot = snapshot };
         var service = Service(e.Engine);
         var source = new FakeSchema(snapshot, "db");
-        return new[] { "SELECT * FROM ", "SELECT * FROM Tab", "SELECT * FROM Table0001 a JOIN " }.Max(sql => P95(() => Complete(service, source, at, "large", sql, sql.Length)));
+        // CQL has no join: a condition on the one table instead.
+        return new[] { "SELECT * FROM ", "SELECT * FROM Tab", e.Engine == Engine.Cassandra ? "SELECT * FROM table0001 WHERE " : "SELECT * FROM Table0001 a JOIN " }.Max(sql => P95(() => Complete(service, source, at, "large", sql, sql.Length)));
     }
 
     /// <summary>#5c's statement: 8 chained CTEs of 30 columns.</summary>

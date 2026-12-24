@@ -10,31 +10,35 @@ export interface BenchSchema {
   loginSchema: string | null;
 }
 
-/** The text between top-level commas: `a text(20), key(b, c)` → two parts. Quotes keep theirs. */
+/** The text between top-level commas: `a text(20), m map<text, int>, key(b, c)` → three parts. Quotes keep theirs. */
 export function splitTop(s: string): string[] {
   const out: string[] = [];
-  let depth = 0, quote = "", from = 0;
+  let depth = 0, angles = 0, quote = "", from = 0;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (quote) { if (c === quote) quote = ""; continue; }
     if (c === '"' || c === "`") quote = c;
     else if (c === "(") depth++;
     else if (c === ")") depth--;
+    else if (c === "<") { depth++; angles++; }
+    else if (c === ">" && angles > 0) { depth--; angles--; } // else the end of an arrow
     else if (c === "," && depth === 0) { out.push(s.slice(from, i).trim()); from = i + 1; }
   }
   out.push(s.slice(from).trim());
   return out.filter((x) => x !== "");
 }
 
-/** The words of a declaration, a quoted name or `type(a, b)` being one. */
+/** The words of a declaration, a quoted name, `type(a, b)` or `map<a, b>` being one. */
 function words(s: string): string[] {
   const out: string[] = [];
-  let depth = 0, quote = "", cur = "";
+  let depth = 0, angles = 0, quote = "", cur = "";
   for (const c of s) {
     if (quote) { cur += c; if (c === quote) quote = ""; continue; }
     if (c === '"' || c === "`") { quote = c; cur += c; continue; }
     if (c === "(") depth++;
     if (c === ")") depth--;
+    if (c === "<") { depth++; angles++; }
+    if (c === ">" && angles > 0) { depth--; angles--; }
     if (c === " " && depth === 0) { if (cur) out.push(cur); cur = ""; } else cur += c;
   }
   if (cur) out.push(cur);
@@ -79,7 +83,12 @@ interface Directives {
   noFks: boolean;
 }
 
-interface RawColumn { name: string; type: string | null; pk: boolean; identity: boolean; nullable: boolean; ref: string[] | null }
+interface RawColumn {
+  name: string; type: string | null; pk: boolean; identity: boolean; nullable: boolean; ref: string[] | null;
+  /** Cassandra: the part of the table's key it is, from 1 in the partition key and again in the clustering columns. */
+  key?: { role: "partition" | "clustering"; position: number; descending: boolean };
+  isStatic?: boolean;
+}
 interface RawTable { kind: SnapObject["kind"]; schema: string; name: string; key: string; columns: RawColumn[]; fks: { columns: string[]; table: string; refs: string[] }[]; params: SnapParam[]; returns: string | null }
 
 const fail = (line: string, why: string): never => { throw new Error(`schema file: ${why}: ${line}`); };
@@ -87,11 +96,12 @@ const fail = (line: string, why: string): never => { throw new Error(`schema fil
 function parseColumns(list: string, line: string, spell: (s: string) => string): Pick<RawTable, "columns" | "fks"> {
   const columns: RawColumn[] = [];
   const fks: RawTable["fks"] = [];
-  let key: string[] = [];
+  let key: string[] = [], keyed: string[] = [];
   const names = (s: string) => splitTop(s.slice(s.indexOf("(") + 1, s.lastIndexOf(")"))).map((n) => spell(bare(n)));
   for (const part of splitTop(list)) {
     const w = words(part);
-    if (w[0].startsWith("key(")) { key = names(w[0]); continue; }
+    // key(a, b), and Cassandra's key((a, b), c desc): the parts of a composite partition key first.
+    if (w[0].startsWith("key(")) { keyed = splitTop(w[0].slice(4, -1)); key = keyed.flatMap((k) => (k[0] === "(" ? names(k) : [spell(bare(words(k)[0]))])); continue; }
     if (w[0].startsWith("fk(")) {
       if (w[1] !== "->") fail(line, `no target in "${part}"`);
       fks.push({ columns: names(w[0]), table: path(w[2].slice(0, w[2].indexOf("("))).pop()!, refs: names(w[2]) });
@@ -102,6 +112,7 @@ function parseColumns(list: string, line: string, spell: (s: string) => string):
       if (w[i] === "pk") c.pk = true;
       else if (w[i] === "identity") c.identity = true;
       else if (w[i] === "null") c.nullable = true;
+      else if (w[i] === "static") c.isStatic = true;
       else if (w[i] === "->") c.ref = path(w[++i]);
       else if (c.type === null) c.type = w[i];
       else fail(line, `"${w[i]}" after the type in "${part}"`);
@@ -114,6 +125,12 @@ function parseColumns(list: string, line: string, spell: (s: string) => string):
     const c = columns.find((x) => x.name === k) ?? fail(line, `key column ${k} is not declared`);
     c.pk = true;
   }
+  const partition = keyed[0]?.[0] === "(" ? names(keyed[0]).length : 1;
+  key.forEach((k, i) => {
+    const clustering = i >= partition;
+    columns.find((x) => x.name === k)!.key = { role: clustering ? "clustering" : "partition", position: clustering ? i - partition + 1 : i + 1, descending: clustering && words(keyed[i - partition + 1])[1] === "desc" };
+  });
+  for (const c of columns) if (c.pk) c.key ??= { role: "partition", position: 1, descending: false };
   return { columns, fks };
 }
 
@@ -156,11 +173,11 @@ function read(text: string, d: Directives, tables: RawTable[], common: boolean):
     }
     const colon = colonOf(line);
     if (colon < 0) fail(line, "no ':' after the name");
-    const head = line.slice(0, colon), view = word === "view";
-    const p = path(view ? head.slice(5).trim() : head);
+    const head = line.slice(0, colon), view = word === "view", type = word === "udt";
+    const p = path(view || type ? head.slice(word.length).trim() : head);
     if (p.length !== 2) fail(line, "a table is written group.name");
     const schema = common ? d.schemaOf.get(p[0]) ?? d.schemaOf.get("*") ?? fail(line, `no schema for the group ${p[0]}`) : p[0];
-    tables.push({ kind: view ? "view" : "table", schema, name: spell(p[1]), key: p[1], ...parseColumns(line.slice(colon + 1), line, spell), params: [], returns: null });
+    tables.push({ kind: view ? "view" : type ? "type" : "table", schema, name: spell(p[1]), key: p[1], ...parseColumns(line.slice(colon + 1), line, spell), params: [], returns: null });
   }
 }
 
@@ -191,6 +208,15 @@ function typeText(d: Directives, type: string): string {
   return to.replace("(N)", `(${open < 0 ? "80" : type.slice(open + 1, -1)})`);
 }
 
+/** What the driver says of a column there: its place in the key; no identity; all but a key may be null. */
+function cassandraColumn(t: RawTable, c: RawColumn): Partial<SnapColumn> {
+  if (t.kind === "type") return { identity: false, nullable: true, pk: false };
+  return {
+    identity: false, nullable: !c.key,
+    ...(c.key ? { keyRole: c.key.role, keyPosition: c.key.position, ...(c.key.role === "clustering" ? { keyDescending: c.key.descending } : {}) } : c.isStatic ? { keyRole: "static" as const } : {}),
+  };
+}
+
 /** Builds an engine's schema from its file and the common one. Throws on a key to a table or column that is not there. */
 export function buildSchema(engineText: string, commonText: string): BenchSchema {
   const d: Directives = { engine: "pg", database: "db", login: null, names: (s) => s, schemaOf: new Map(), types: new Map(), useCommon: false, noFks: false };
@@ -217,6 +243,7 @@ export function buildSchema(engineText: string, commonText: string): BenchSchema
     const id = i + 1;
     const columns = t.columns.map((c, o): SnapColumn => ({
       name: c.name, type: typeText(d, typeOf(t, c)), nullable: c.nullable, identity: c.identity, computed: false, pk: c.pk, ordinal: o + 1,
+      ...(d.engine === "cassandra" ? cassandraColumn(t, c) : {}),
     }));
     if (!d.noFks) {
       for (const c of t.columns) if (c.ref) fks.push({ name: `fk_${t.key}_${c.name}`.toLowerCase(), parent: id, referenced: byKey.get(c.ref[0])! + 1, columns: [{ parent: c.name, referenced: refColumn(t, c.ref).name }] });

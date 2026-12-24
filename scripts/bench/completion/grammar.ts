@@ -14,8 +14,12 @@ const FOLLOWS: Readonly<Record<string, readonly string[]>> = {
   INNER: ["JOIN", "ANY", "ALL", "LOOP", "HASH", "MERGE"], CROSS: ["JOIN", "APPLY"], OUTER: ["JOIN", "APPLY"],
 };
 
+/** Where CQL's own words go on another way. */
+const CQL_FOLLOWS: Readonly<Record<string, readonly string[]>> = { PER: ["PARTITION"], PARTITION: ["LIMIT"], ALLOW: ["FILTERING"], APPLY: ["BATCH"], UNLOGGED: ["BATCH"], COUNTER: ["BATCH"], IS: ["NOT"], PRIMARY: ["KEY"] };
+
 /** The words that may come after `word` on an engine; undefined when anything may. SQLite's IS compares any two values (`a IS b`). */
-export const following = (word: string, dialect: Dialect): readonly string[] | undefined => (word === "IS" && dialect === "sqlite" ? undefined : FOLLOWS[word]);
+export const following = (word: string, dialect: Dialect): readonly string[] | undefined =>
+  (word === "IS" && dialect === "sqlite" ? undefined : dialect === "cql" ? CQL_FOLLOWS[word] ?? FOLLOWS[word] : FOLLOWS[word]);
 
 /** Keywords a value or an item can end with: what follows them follows a value. */
 export const ENDS_OPERAND = set("NULL TRUE FALSE UNKNOWN END ASC DESC FIRST LAST CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP SYSDATE SYSTIMESTAMP ROWNUM LEVEL DEFAULT FINAL");
@@ -28,6 +32,9 @@ const JOINS = set("JOIN INNER LEFT RIGHT FULL CROSS NATURAL STRAIGHT_JOIN OUTER 
 const SET_OPERATORS = set("UNION INTERSECT EXCEPT MINUS");
 /** The clauses after FROM, in the order a query has them. */
 const RANK: ReadonlyMap<string, number> = new Map(Object.entries({ PREWHERE: 1, WHERE: 2, START: 2, CONNECT: 2, GROUP: 3, HAVING: 4, WINDOW: 5, QUALIFY: 5.5, ORDER: 6, LIMIT: 7, OFFSET: 7, FETCH: 7 }));
+
+/** Words of SQL that no statement of CQL has: one table, no subquery, conditions joined by AND only. */
+const NOT_IN_CQL = set("HAVING WINDOW QUALIFY OFFSET FETCH PREWHERE START CONNECT OR BETWEEN ILIKE RLIKE REGEXP GLOB ISNULL NOTNULL NULLS RETURNING OUTPUT OVER");
 
 /** What a query's own parentheses start with. */
 const QUERIES = set("SELECT WITH FROM VALUES INSERT UPDATE DELETE MERGE");
@@ -90,6 +97,7 @@ export function keywordProblem(T: readonly Token[], at: number, words: readonly 
   const b = before(T, at);
   if (b.verbs.has("MERGE")) return null; // WHEN MATCHED THEN … and its actions
   const bad = `${words.join(" ")} cannot stand here`;
+  if (dialect === "cql" && (NOT_IN_CQL.has(k) || JOINS.has(k) || SET_OPERATORS.has(k) || CASE_WORDS.has(k))) return bad;
   // SQL Server and Oracle have no boolean values: AND, IN … only where a condition stands.
   const booleans = dialect !== "tsql" && dialect !== "oracle";
   const rank = RANK.get(b.clause) ?? 0, mine = RANK.get(k) ?? 0;
@@ -124,6 +132,7 @@ export function keywordProblem(T: readonly Token[], at: number, words: readonly 
   if (SORT.has(k)) return b.clause === "ORDER" && (k === "NULLS" || !sorted) ? null : bad;
   const table = ["FROM", "JOIN", "STRAIGHT_JOIN", "APPLY", "UPDATE", "INTO"].includes(b.clause);
   if (k === "AS") {
+    if (table && dialect === "cql") return bad; // a table has no other name there
     if (b.clause === "WINDOW") return null; // WINDOW w AS (…)
     // CockroachDB's AS OF SYSTEM TIME ends the FROM clause, after its last alias or join condition.
     if (dialect === "cockroachDb" && (table || b.clause === "ON" || b.clause === "USING")) return null;

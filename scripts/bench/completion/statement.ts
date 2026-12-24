@@ -84,7 +84,7 @@ export const codeTokens = (text: string, dialect: Dialect): Token[] => tokenize(
 /** The form a written name is looked up by on the engine (its folding; the engines that ignore case: lower case). */
 export function foldName(value: string, quoted: boolean, dialect: Dialect): string {
   if (dialect === "oracle") return quoted ? value : value.toUpperCase();
-  if (dialect === "pg" || dialect === "cockroachDb") return quoted ? value : value.toLowerCase();
+  if (dialect === "pg" || dialect === "cockroachDb" || dialect === "cql") return quoted ? value : value.toLowerCase();
   if (dialect === "clickHouse") return value;
   return value.toLowerCase();
 }
@@ -155,6 +155,14 @@ export function findObject(schema: BenchSchema, dialect: Dialect, name: Pick<Tok
 /** Whether a written name is one of the schema's schemas. */
 export const isSchema = (schema: BenchSchema, dialect: Dialect, t: Pick<Token, "value" | "kind">): boolean =>
   schema.snapshot.objects.some((o) => stored(o.schema, dialect) === foldToken(t, dialect));
+
+/** The fields of a column whose type a user made (`ship_to.city`), in the form names are looked up by; undefined for any other word. */
+export function fieldsOf(schema: BenchSchema, st: Statement, level: Level, column: Pick<Token, "value" | "kind">): string[] | undefined {
+  const want = foldToken(column, st.dialect);
+  const type = level.sources.flatMap((s) => s.object?.columns ?? []).find((c) => stored(c.name, st.dialect) === want)?.type;
+  const name = type?.startsWith("frozen<") ? type.slice(7, -1) : type;
+  return schema.snapshot.objects.find((o) => o.kind === "type" && o.name === name)?.columns?.map((c) => stored(c.name, st.dialect));
+}
 
 /** The source a qualifier names, the innermost level's first. */
 export function findSource(level: Level, q: Pick<Token, "value" | "kind">, st: Statement): Source | undefined {
@@ -401,6 +409,7 @@ export function readStatement(text: string, dialect: Dialect, schema: BenchSchem
           turn("from", i); expect = "table";
           break;
         case "JOIN": case "APPLY": case "STRAIGHT_JOIN":
+          if (dialect === "cql") { note(i); break; } // APPLY BATCH
           if (before === "ARRAY") { turn("arrayJoin", i); break; }
           turn("from", i); expect = "joinTarget";
           break;
@@ -413,7 +422,7 @@ export function readStatement(text: string, dialect: Dialect, schema: BenchSchem
           if (up(i + 1) === "SAMPLE") {
             for (i++; i < T.length && !isSign(T[i], ";"); i++) if (isName(T[i])) note(i, UPPER_WORD.test(T[i].value) ? undefined : "name");
             i--;
-          } else if (verb === "MERGE" || verb === "DELETE") { clause = "from"; expect = "table"; }
+          } else if ((verb === "MERGE" || verb === "DELETE") && dialect !== "cql") { clause = "from"; expect = "table"; } // CQL: USING TTL
           break;
         case "INTO":
           if (clause === "select") { // SELECT … INTO #t
@@ -525,6 +534,7 @@ export function readStatement(text: string, dialect: Dialect, schema: BenchSchem
         return column;
       }
       if (t.upper === "NEXTVAL") return "keyword";
+      if (dialect === "cql" && fieldsOf(schema, st, n.level, q)?.includes(foldToken(t, dialect))) return "qualifiedColumn";
       if (findObject(schema, dialect, t, q, ROUTINES)) return "function";
       // `mart.dim_customer.customer_id`: a table named whole, then its column.
       if (isSign(T[i + 1], ".") && findObject(schema, dialect, t, q)) return "alias";
@@ -537,6 +547,7 @@ export function readStatement(text: string, dialect: Dialect, schema: BenchSchem
       return isSign(T[i + 1], "(") && !NOT_A_CALL.has(t.upper) ? "function" : "keyword";
     }
     if (isSign(T[i + 1], ".")) {
+      if (dialect === "cql" && fieldsOf(schema, st, n.level, t)) return "column"; // ship_to.city: a field of the column's type
       if (findSource(n.level, t, st) || PSEUDO.has(t.value.toLowerCase())) return n.clause === "on" ? "joinCondition" : "alias";
       if (findObject(schema, dialect, t, undefined, ROUTINES)) return "function";
       if (isSchema(schema, dialect, t)) return isSign(T[i + 3], "(") || n.clause === "call" ? "function" : "alias";
@@ -544,7 +555,8 @@ export function readStatement(text: string, dialect: Dialect, schema: BenchSchem
       return "name";
     }
     if (isSign(T[i + 1], "(") || n.clause === "call") return "function";
-    if (n.clause === "delete" && T.slice(i).some((x) => x.upper === "FROM")) return "alias"; // MySQL DELETE a FROM t a
+    // MySQL DELETE a FROM t a; CQL names the columns to empty there.
+    if (n.clause === "delete" && dialect !== "cql" && T.slice(i).some((x) => x.upper === "FROM")) return "alias";
     const hits = columnSources(st, n.level, t);
     if (hits?.length === 0 && !selectNames(st, n.level).includes(foldToken(t, dialect))) st.errors.push(`no column ${t.value}`);
     return n.clause === "on" ? "joinCondition" : "column";

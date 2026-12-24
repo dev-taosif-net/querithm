@@ -10,6 +10,7 @@ import { answerFor, ask, listAt, replayEngine, type Tier2Answer } from "./replay
 import { namedLater, readStatement } from "./statement";
 import { BUILTIN_WORDS } from "../../../src/editor/completion/builtinWords";
 import { highlightedWords } from "../../../src/editor/languages";
+import { DIALECTS } from "../../../src/engines";
 
 export interface ExtraScore {
   /** Positions of a name being typed with history: all, the right row first, in the first five; `start`: nothing typed yet. */
@@ -38,14 +39,15 @@ const NAMES = new Set(["table", "joinTarget", "column", "qualifiedColumn", "join
 const TYPO_MIN = 4;
 
 /** Where the engine's words are typed, in turn: a value, a select item, after a table. */
-const WORD_PLACES: ((table: string) => [head: string, tail: string])[] = [(t) => [`SELECT * FROM ${t} t WHERE `, ""], (t) => ["SELECT ", ` FROM ${t} t`], (t) => [`SELECT * FROM ${t} t `, ""]];
+const WORD_PLACES: ((table: string) => [head: string, tail: string])[] = [(t) => [`SELECT * FROM ${t} WHERE `, ""], (t) => ["SELECT ", ` FROM ${t}`], (t) => [`SELECT * FROM ${t} `, ""]];
 /** The words the highlighter and the sidecar's built-ins have for the engine: at every length from the first a typo is looked for. */
 export function scoreWords(corpus: EngineCorpus, snippets: Snippet[]): WordScore {
   const { dialect, schema } = corpus, e = replayEngine(corpus, snippets), out: WordScore = { words: 0, wordsGuessed: [] };
   const words = new Set([...highlightedWords(dialect), ...BUILTIN_WORDS[dialect === "cockroachDb" ? "pg" : dialect].split(" ")].map((w) => w.toLowerCase()).filter((w) => /^[a-z_][a-z0-9_]{3,}$/.test(w)));
   const tables = schema.snapshot.objects.filter((o) => o.kind === "table" && /^\w+$/.test(o.name));
   for (const [i, w] of [...words].sort().entries()) {
-    const [head, tail] = WORD_PLACES[i % WORD_PLACES.length](tables[i % tables.length].name);
+    const { name } = tables[i % tables.length];
+    const [head, tail] = WORD_PLACES[i % WORD_PLACES.length](DIALECTS[dialect].singleTableQueries ? name : `${name} t`);
     for (let k = TYPO_MIN; k <= w.length; k++) {
       const a = ask(e, { head, typed: w.slice(0, k), tail });
       out.words++;

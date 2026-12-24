@@ -322,6 +322,78 @@ describe("wrong insertions", () => {
   });
 });
 
+describe("Cassandra's corpus: one table a statement, whose key decides", () => {
+  const CASSANDRA = `
+engine cassandra
+database shop
+use common
+schema sales -> shop
+nofk
+type bigint -> bigint, int -> int, text -> text, money -> decimal
+shop.readings: sensor_id uuid, day date, at timestamp, value double null, note text static null, tags map<text, frozen<set<text>>> null, place frozen<address> null, key((sensor_id, day), at desc)
+shop."Mixed": "Id" int pk, "State" text
+udt shop.address: city text, zip text
+`;
+  const schema = buildSchema(CASSANDRA, COMMON);
+  const read = (sql: string) => { const st = readStatement(sql, "cql", schema); expect(st.errors, sql).toEqual([]); return st; };
+  const words = (sql: string) => { const st = read(sql); return st.words.filter((w) => w.kind !== "keyword").map((w) => `${sql.slice(w.start, w.end)}:${w.kind}`); };
+  const problem = (sql: string, word: string, r: ListRow, nth = 0) => {
+    const st = read(sql);
+    return new Judge(st, schema).problem(r, st.words.filter((x) => sql.slice(x.start, x.end) === word)[nth], true);
+  };
+
+  it("reads the key of a table, its static columns and a user's type as the driver gives them", () => {
+    const of = (name: string) => schema.snapshot.objects.find((o) => o.name === name)!;
+    expect(of("readings").columns!.map((c) => [c.name, c.type, c.pk, c.keyRole, c.keyPosition, c.keyDescending])).toEqual([
+      ["sensor_id", "uuid", true, "partition", 1, undefined], ["day", "date", true, "partition", 2, undefined], ["at", "timestamp", true, "clustering", 1, true],
+      ["value", "double", false, undefined, undefined, undefined], ["note", "text", false, "static", undefined, undefined],
+      ["tags", "map<text, frozen<set<text>>>", false, undefined, undefined, undefined], ["place", "frozen<address>", false, undefined, undefined, undefined],
+    ]);
+    // A common table's first key column is the partition key; nothing there is an identity.
+    expect(of("order_items").columns!.map((c) => c.keyRole)).toEqual(["partition", "clustering", undefined]);
+    expect(of("orders").columns![0]).toMatchObject({ identity: false, nullable: false, keyRole: "partition", keyPosition: 1 });
+    expect(of("address")).toMatchObject({ kind: "type", columns: [{ name: "city", nullable: true, pk: false }, { name: "zip" }] });
+    // No other engine's snapshot says a role.
+    expect(buildSchema(PG, COMMON).snapshot.objects.flatMap((o) => o.columns ?? []).filter((c) => "keyRole" in c)).toEqual([]);
+  });
+
+  it("names each word's kind, a field and a column to empty too", () => {
+    expect(words("SELECT place.city, MAX(value) AS top FROM readings WHERE sensor_id = ? AND token(day) > 1")).toEqual(["place:column", "city:qualifiedColumn", "MAX:function", "value:column", "top:name", "readings:table", "sensor_id:column", "token:function", "day:column"]);
+    expect(words("DELETE value, tags['a'] FROM readings USING TIMESTAMP 5 WHERE sensor_id = ? IF note = 'x'")).toEqual(["value:column", "tags:column", "readings:table", "sensor_id:column", "note:column"]);
+    expect(words("BEGIN UNLOGGED BATCH INSERT INTO readings (at) VALUES (?); UPDATE readings USING TTL 5 SET value = 1 WHERE day = ?; APPLY BATCH;")).toEqual(["readings:table", "at:column", "readings:table", "value:column", "day:column"]);
+    expect(words('SELECT "State" FROM "Mixed" WHERE "Id" = 1')).toEqual(['"State":column', '"Mixed":table', '"Id":column']);
+    // Unquoted: lower case. A table that is not there says nothing of its columns.
+    expect(readStatement("SELECT 1 FROM Mixed", "cql", schema).errors).toEqual(["no table Mixed"]);
+    expect(readStatement('SELECT State FROM "Mixed"', "cql", schema).errors).toEqual(["no column State"]);
+  });
+
+  it("finds what a statement of CQL cannot take", () => {
+    const S = "SELECT value FROM readings WHERE sensor_id = ? ORDER BY at";
+    expect(problem(S, "readings", row("table", "readings", "readings r"))).toBe("an alias where the statement takes none");
+    expect(problem(S, "readings", row("table", "readings"))).toBeNull();
+    expect(problem(S, "at", row("column", "value"))).toMatch(/clustering columns/);
+    expect(problem(S, "at", row("column", "at"))).toBeNull();
+    expect(problem(S, "sensor_id", row("table", "readings"))).toBe("a table where a value goes");
+    const U = "UPDATE readings SET value = 1 WHERE sensor_id = ?";
+    expect(problem(U, "value", row("column", "day"))).toMatch(/part of the key/);
+    expect(problem(U, "value", row("column", "note"))).toBeNull();
+    expect(problem("SELECT place.city FROM readings", "city", row("column", "zip"))).toBeNull();
+    expect(problem("SELECT place.city FROM readings", "city", row("column", "value"))).toBe("no such field");
+    // A batch's next write needs no ';' before it.
+    expect(problem("BEGIN BATCH UPDATE readings SET value = 1 WHERE sensor_id = ? APPLY BATCH", "UPDATE", row("snippet", "INSERT", "INSERT INTO t (a) VALUES (1)"))).toBeNull();
+  });
+
+  it("knows which words CQL lacks, and how its own go on", () => {
+    const why = (marked: string, keyword: string, dialect: Dialect = "cql") => { const T = codeTokens(marked.slice(0, marked.indexOf("|")), dialect); return keywordProblem(T, T.length, keyword.split(" "), dialect, false); };
+    for (const k of ["OR", "BETWEEN", "HAVING", "UNION", "JOIN", "OFFSET", "WHEN"]) expect(why("SELECT a FROM t WHERE a = 1 |", k), k).toMatch(/cannot stand here/);
+    for (const k of ["AND", "GROUP BY", "ORDER BY", "PER PARTITION LIMIT", "LIMIT", "ALLOW FILTERING"]) expect(why("SELECT a FROM t WHERE a = 1 |", k), k).toBeNull();
+    expect(why("SELECT a FROM t |", "AS")).toMatch(/cannot stand here/);
+    expect(why("SELECT a FROM t |", "AS", "pg")).toBeNull();
+    expect(why("SELECT a FROM t WHERE a = 1 |", "OR", "pg")).toBeNull();
+    expect([following("PARTITION", "cql"), following("PARTITION", "pg"), following("ALLOW", "cql"), following("ALLOW", "pg")]).toEqual([["LIMIT"], ["BY"], ["FILTERING"], undefined]);
+  });
+});
+
 describe("SQLite's PRAGMAs as tables", () => {
   it("are relations though no schema lists them, each its own", () => {
     const sqlite = readCorpus(path.resolve(__dirname, "..")).engines.find((e) => e.dialect === "sqlite")!;

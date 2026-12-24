@@ -7,8 +7,8 @@ import { readStatement } from "../statement";
 const { engines } = readCorpus(path.resolve(__dirname, ".."));
 
 describe("completion benchmark corpus", () => {
-  it("has the nine engines, a schema of 60 to 150 tables and at least 25 queries each", () => {
-    expect(engines.map((e) => e.schema.engine).sort()).toEqual(["clickHouse", "cockroachDb", "duckDb", "mssql", "mySql", "oracle", "pg", "sqlite", "tiDb"]);
+  it("has the ten engines, a schema of 60 to 150 tables and at least 25 queries each", () => {
+    expect(engines.map((e) => e.schema.engine).sort()).toEqual(["cassandra", "clickHouse", "cockroachDb", "duckDb", "mssql", "mySql", "oracle", "pg", "sqlite", "tiDb"]);
     for (const e of engines) {
       const tables = e.schema.snapshot.objects.filter((o) => o.kind === "table").length;
       expect(tables, e.file).toBeGreaterThanOrEqual(60);

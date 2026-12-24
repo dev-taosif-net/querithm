@@ -7,7 +7,8 @@ import { readCorpus } from "../corpus";
 import { ask, listAt, replayEngine } from "../replay";
 
 describe("the other end of a foreign key", () => {
-  for (const e of readCorpus(path.resolve(__dirname, "..")).engines) {
+  // Cassandra has neither foreign keys nor joins.
+  for (const e of readCorpus(path.resolve(__dirname, "..")).engines.filter((x) => x.dialect !== "cql")) {
     it(`${e.schema.engine}: comes first`, () => {
       const engine = replayEngine(e), { objects, fks } = e.schema.snapshot;
       const byId = new Map(objects.map((o) => [o.id, o]));

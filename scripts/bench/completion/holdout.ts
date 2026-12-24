@@ -7,15 +7,19 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { tokenize, type Token } from "../../../src/editor/completion/lexer";
 import type { Snippet } from "../../../src/ipc/contract";
+import { DIALECTS } from "../../../src/engines";
 import type { EngineCorpus } from "./corpus";
+import { BENCH_ENGINES } from "./corpusFile";
 import type { Tier2Answers, Tier2Request } from "./measure";
 import { answerFor, ask, listAt, replayEngine, type Tier2Answer } from "./replay";
 import type { ListRow } from "../../../src/editor/completion/list";
 
 export interface HoldoutStatement { id: string; sql: string }
 
+/** The common statements join, nest and rename tables: a dialect whose queries read one table has only its own file. */
 export function readHoldout(dir: string, engine: string): HoldoutStatement[] {
-  return ["common", engine].flatMap((file) => readFileSync(path.join(dir, "holdout", `${file}.sql`), "utf8").replace(/\r\n/g, "\n").split("\n\n")
+  const { dialect } = BENCH_ENGINES.find((e) => e.file === engine)!;
+  return (DIALECTS[dialect].singleTableQueries ? [engine] : ["common", engine]).flatMap((file) => readFileSync(path.join(dir, "holdout", `${file}.sql`), "utf8").replace(/\r\n/g, "\n").split("\n\n")
     .map((s) => s.trim()).filter(Boolean).map((sql, i) => ({ id: `${file}#${i + 1}`, sql })));
 }
 

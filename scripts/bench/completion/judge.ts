@@ -8,7 +8,7 @@ import { ENDS_OPERAND, following, keywordProblem } from "./grammar";
 import type { BenchSchema } from "./schemaFile";
 import {
   PSEUDO, RELATIONS, ROUTINES, codeTokens, columnSources, columnsOf, dmlTarget, findObject, findSource, foldName, isName, isSchema, isSign, selectNames,
-  type Source, type Statement, type Word,
+  fieldsOf, type Source, type Statement, type Word,
 } from "./statement";
 
 // ---- the text a row inserts ----
@@ -479,6 +479,8 @@ export class Judge {
       if (row.kind === "keyword") return "a keyword after the dot";
       if (w.kind === "table" || w.kind === "joinTarget") return OBJECT_KINDS.has(row.kind) || joins(row, T, a.next) ? this.tableProblem(row, T, w, [...this.chain(this.st.tokens, this.chainStart(w.at)).parts.slice(0, (w.at - this.chainStart(w.at)) / 2), ...a.parts], a.next) : "not a table";
       if (row.kind !== "column") return null;
+      const fields = this.dialect === "cql" ? fieldsOf(this.schema, this.st, w.level, q) : undefined;
+      if (fields) return fields.includes(foldName(T[0].value, T[0].kind === "qident", this.dialect)) ? null : "no such field";
       const s = findSource(w.level, q, this.st) ?? (w.level && dmlTarget(w.level));
       const cols = s && columnsOf(s, this.st);
       return cols && !cols.includes(foldName(T[0].value, T[0].kind === "qident", this.dialect)) ? "no such column" : null;
@@ -522,6 +524,7 @@ export class Judge {
       case "func": case "variable": case "parameter": return slot === "columnName" ? "not a column" : null;
       case "alias": case "table": case "view": case "cte": case "tableFunction": case "synonym": {
         if (slot === "columnName") return "not a column";
+        if (this.dialect === "cql") return "a table where a value goes"; // no column is named with its table there
         return findSource(w.level, a.parts[a.parts.length - 1], this.st) ? null : "a table the statement does not read";
       }
       case "snippet":
@@ -542,7 +545,7 @@ export class Judge {
     const start = this.chainStart(w.at);
     const verb = this.st.tokens[start - 1]?.upper, before = this.st.tokens[start - 2]?.upper;
     // SQL Server, SQLite (which wants AS) and ClickHouse take no bare alias after DELETE FROM; no engine's INSERT INTO does.
-    const noAlias = (verb === "INTO" && before !== "MERGE") || verb === "INSERT" || (verb === "DELETE" && this.dialect === "tsql") || (verb === "FROM" && before === "DELETE" && ["tsql", "sqlite", "clickHouse"].includes(this.dialect));
+    const noAlias = this.dialect === "cql" || (verb === "INTO" && before !== "MERGE") || verb === "INSERT" || (verb === "DELETE" && this.dialect === "tsql") || (verb === "FROM" && before === "DELETE" && ["tsql", "sqlite", "clickHouse"].includes(this.dialect));
     if (noAlias) return "an alias where the statement takes none";
     const alias = foldName(T[next].value, T[next].kind === "qident", this.dialect);
     const taken = w.level.sources.some((s) => s.at < start && foldName(s.alias ?? s.name ?? "", !!s.aliasQuoted, this.dialect) === alias);
@@ -594,7 +597,8 @@ export class Judge {
     if (slot === "columnName") {
       const target = dmlTarget(w.level);
       const cols = target && columnsOf(target, this.st);
-      return cols && !cols.includes(want) ? `no column ${name.value} in the written table` : null;
+      if (cols && !cols.includes(want)) return `no column ${name.value} in the written table`;
+      return w.clause === "set" && ["partition", "clustering"].includes(this.keyRole(target, want) ?? "") ? `SET cannot change ${name.value}, a part of the key` : null;
     }
     const hits = columnSources(this.st, w.level, name);
     // A table the statement reads only later (`UPDATE t SET a = | … FROM u`) does not make the name ambiguous yet.
@@ -603,7 +607,13 @@ export class Judge {
       if (!selectNames(this.st, w.level).includes(want)) return `no column ${name.value}`;
       if (!aliasAllowed(this.dialect, w.clause)) return `the select list's name ${name.value} cannot be read here`;
     }
+    if (this.dialect === "cql" && w.clause === "orderBy" && hits?.length && this.keyRole(hits[0], want) !== "clustering") return `ORDER BY takes clustering columns, not ${name.value}`;
     return null;
+  }
+
+  /** Cassandra: the part a column has in its table's key. */
+  private keyRole(s: Source | undefined, column: string) {
+    return this.dialect === "cql" ? s?.object?.columns?.find((c) => foldName(c.name, true, "cql") === column)?.keyRole : undefined;
   }
 
   /** What the grammar takes at the word, read from the query itself. */
@@ -611,6 +621,7 @@ export class Judge {
     const q = this.st.tokens, p = q[w.at - 1];
     if (!p || isSign(p, ";") || ["BEGIN", "LOOP"].includes(p.upper) || (q[w.at].upper === "SELECT" && !isSign(p, "("))) return "statement";
     if (isSign(p, "(") && q[w.at - 2]?.upper === "AS" && STATEMENTS.has(q[w.at].upper)) return "statement"; // a CTE's body
+    if (this.dialect === "cql" && w.kind === "keyword" && ["INSERT", "UPDATE", "DELETE", "APPLY"].includes(q[w.at].upper)) return "statement"; // a batch's writes need no ';'
     if (isSign(p, ".")) return "member";
     // `OVER (|`, `WINDOW w AS (|`: PARTITION BY, ORDER BY or a frame, never a value.
     if (isSign(p, "(") && (q[w.at - 2]?.upper === "OVER" || (q[w.at - 2]?.upper === "AS" && q[w.at - 4]?.upper === "WINDOW"))) return "after";
@@ -632,6 +643,7 @@ export class Judge {
 
 /** Engines that read a select-list name outside ORDER BY, and where. */
 function aliasAllowed(dialect: Dialect, clause: string): boolean {
+  if (dialect === "cql") return false;
   if (clause === "orderBy") return true;
   switch (dialect) {
     case "duckDb": case "clickHouse": case "sqlite": return true;
