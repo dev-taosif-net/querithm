@@ -217,8 +217,8 @@ export function insertText(text: string): boolean {
 }
 
 export function insertName(o: SnapObject, profileId: string, db: string, columns = false): void {
-  if (columns && detailsPending(o)) return withColumns(profileId, db, o, () => insertName(o, profileId, db, true));
   const engine = useProfiles.getState().byId(profileId)?.engine;
+  if (columns && detailsPending(o) && !hasFields(o, engine)) return withColumns(profileId, db, o, () => insertName(o, profileId, db, true));
   if (o.kind === "dbLink") return void insertText(dbLinkRef(o.name, engine));
   insertText(columns ? columnList(o, engine) : qualified(o, engine));
 }

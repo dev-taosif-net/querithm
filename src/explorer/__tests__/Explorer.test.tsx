@@ -1020,6 +1020,23 @@ describe("Explorer drag and drop", () => {
   });
 });
 
+it("a Cassandra type whose fields were not read yet gives its name at once, by Alt-drag and by Ctrl+Alt+Enter", () => {
+  const executeEdits = vi.fn();
+  m.editor = { getSelection: () => ({}), executeEdits, focus: vi.fn() };
+  useTabs.setState({ activeId: "t", tabs: { t: { id: "t" } }, order: ["t"] } as never);
+  seed("cassandra", { objects: [{ id: 1, schema: "AppDb", name: "addr", kind: "type", detailCount: 2 } as never] });
+  render(<Explorer />);
+  click("Database AppDb");
+  click(/types, 1/i);
+  const data = new Map<string, string>();
+  const ev = createEvent.dragStart(item(/addr/), { dataTransfer: { setData: (t: string, v: string) => data.set(t, v) } });
+  Object.defineProperty(ev, "altKey", { value: true });
+  fireEvent(item(/addr/), ev);
+  click(/addr/);
+  key("Enter", { ctrlKey: true, altKey: true });
+  expect([data.get("text/plain"), ...executeEdits.mock.calls.map((c) => c[1][0].text)]).toEqual(['"AppDb".addr', '"AppDb".addr']);
+});
+
 it("a Cassandra type's fields are no column list: Alt-drag and Ctrl+Alt+Enter give its name, as for a table they give the columns", async () => {
   const { columnList } = await import("../objectActions");
   const columns = [{ name: "street", type: "text", nullable: true, pk: false, identity: false, computed: false, ordinal: 1 }];
