@@ -1,6 +1,7 @@
 {
   "words": [
     ["SELECT |", "DISTINCT, JSON"],
+    ["SELECT JSON |", "DISTINCT"],
     ["SELECT status |", "FROM, AS"],
     ["SELECT * |", "FROM, AS"],
     ["SELECT count(*) |", "FROM, AS"],
@@ -102,6 +103,8 @@
     ["SELECT sensor FROM readings GROUP BY sensor, |", "Day, taken_at, seq"],
     ["SELECT DISTINCT | FROM readings", "sensor, Day, site"],
     ["SELECT DISTINCT sensor, | FROM readings", "sensor, Day, site"],
+    ["SELECT JSON DISTINCT | FROM readings", "sensor, Day, site"],
+    ["SELECT JSON DISTINCT sensor, | FROM readings", "sensor, Day, site"],
     ["INSERT INTO readings (|", "sensor, Day, taken_at, seq, note, site, tags, labels, shape, kind"],
     ["INSERT INTO readings (sensor, |", "Day, taken_at, seq, note, site, tags, labels, shape, kind"],
     ["BEGIN BATCH UPDATE readings SET |", "note, site, tags, labels, shape, kind"]

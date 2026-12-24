@@ -35,7 +35,7 @@ function dialect(name: string, oneLine: string[], phrases: string[]): DialectOpt
   return {
     name,
     tokenizerOptions: {
-      reservedSelect: ["SELECT", "SELECT DISTINCT", "SELECT JSON", "SELECT DISTINCT JSON"],
+      reservedSelect: ["SELECT", "SELECT DISTINCT", "SELECT JSON", "SELECT JSON DISTINCT"],
       reservedClauses: [...CLAUSES, ...clauses], reservedSetOperations: [], reservedJoins: [], reservedKeywordPhrases: [...PHRASES, ...phrases],
       reservedFunctionNames: FUNCTIONS, reservedDataTypes: [], reservedKeywords: ["AND", "AS", "IN", "CONTAINS", "LIKE", "NOT", "NULL", "ON", "TOKEN"],
       stringTypes: ["''-qq"], identTypes: ['""-qq'], extraParens: ["[]", "{}"], lineCommentTypes: ["--"], operators: ["+=", "-=", "!=", ":"],
@@ -77,7 +77,8 @@ function isSyntax(T: readonly Token[], i: number, using: boolean): boolean {
     case "CLUSTERING": return is(next, "ORDER");
     case "KEY": return is(prev, "PRIMARY", "CONTAINS");
     case "EXISTS": return is(prev, "IF", "NOT");
-    case "DISTINCT": case "JSON": return is(prev, "SELECT") ? !!next && ![",", "("].includes(sign(next)) && !is(next, "FROM") : is(T[0], "INSERT") && next?.kind === "string";
+    // SELECT [JSON] [DISTINCT], in this order.
+    case "DISTINCT": case "JSON": return is(prev, "SELECT") || (is(t, "DISTINCT") && is(prev, "JSON") && is(T[i - 2], "SELECT")) ? !!next && ![",", "("].includes(sign(next)) && !is(next, "FROM") : is(T[0], "INSERT") && next?.kind === "string";
     case "VALUES": return is(T[0], "INSERT") && sign(next) === "(";
     case "CONTAINS": case "LIKE": return !!prev && (isWord(prev) || prev.kind === "qident") && !is(prev, "WHERE", "AND", "SELECT", "IF") && !!next && sign(next) === "";
     case "STATIC": return is(T[0], "CREATE") && (sign(next) === "," || sign(next) === ")");

@@ -184,6 +184,12 @@ public class CqlCompletionTests
         Assert.Contains(At("USE shop; SELECT * FROM |", database: null), i => i.Label == "orders");
         Assert.Contains(At("USE other; SELECT * FROM |"), i => i.Label == "hidden");
         Assert.DoesNotContain(At("USE other; SELECT * FROM |"), i => i.Label == "orders");
+        // Without its ';' too, as in the webview (sqlText.ts useBefore) and in the live checks.
+        foreach (var script in new[] { "USE other\nSELECT * FROM |", "SELECT 1\nUSE other;\nSELECT * FROM |", "SELECT 1\nUSE other\nSELECT 2;\nSELECT * FROM |" })
+        {
+            Assert.Contains(At(script), i => i.Label == "hidden");
+            Assert.DoesNotContain(At(script), i => i.Label == "orders");
+        }
         Assert.Contains(At("SELECT | FROM orders; USE other;"), i => i.Label == "status");
     }
 

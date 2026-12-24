@@ -489,11 +489,13 @@ class Places {
           return "declare";
         }
         if (this.after("SELECT") || this.after("DISTINCT") || (this.after("JSON") && b.length === 2) || (this.expects && !this.allColumns())) {
-          // SELECT DISTINCT …, not a column of that name (SELECT distinct, id).
-          this.columns(is(b[1], "DISTINCT") && sign(b[2]) !== "," ? "distinct" : "any");
+          // SELECT [JSON] DISTINCT …, not a column of that name (SELECT distinct, id).
+          const word = is(b[1], "JSON") ? 2 : 1;
+          this.columns(is(b[word], "DISTINCT") && sign(b[word + 1]) !== "," ? "distinct" : "any");
           this.place.functions = "selection";
           if (open < 0) this.place.item = "select";
           if (this.after("SELECT")) this.words("DISTINCT", "JSON");
+          else if (this.after("JSON")) this.words("DISTINCT");
         } else if (open < 0) this.words("FROM", "AS");
         else if (is(b[open - 1], "CAST")) this.words("AS");
         return "select";

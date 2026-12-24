@@ -725,7 +725,7 @@ class Builder {
     switch (prev.kind) {
       case "ident": case "qident": case "number": case "string": case "variable": case "param": return true;
       case "punct": return prev.value === ")";
-      case "operator": return prev.value === "*";
+      case "operator": return prev.value === "*" || (this.dialect === "cql" && (prev.value === "}" || prev.value === "]")); // {'k': v}, m['k']
       case "keyword": return STATEMENT_END_WORDS.has(prev.upper) || (this.dialect === "tsql" && (prev.upper === "ON" || prev.upper === "OFF") && clause !== "on"); // SET NOCOUNT ON
       default: return false;
     }
@@ -832,7 +832,7 @@ class Builder {
     if (kinds && at) this.objectsOf(at, kinds, qualifier);
     if (p.objects === "index" && at) {
       for (const o of at.objects) for (const i of o.indexes ?? []) {
-        if (!i.isPrimary) this.cands.push({ label: i.name, kind: "index", detail: `index of ${o.name}`, group: 2, insertText: this.q(i.name) });
+        if (!i.isPrimary && (!this.ctx.prefix || this.match([i.name]) !== MATCH_NONE)) this.cands.push({ label: i.name, kind: "index", detail: `index of ${o.name}`, group: 2, insertText: this.q(i.name) });
       }
     }
     if (p.keyspaces) for (const k of new Set([this.idx?.database, ...(this.idx?.databases ?? [])])) if (k) this.cands.push({ label: k, kind: "schema", detail: "keyspace", group: 70, insertText: this.q(k) });

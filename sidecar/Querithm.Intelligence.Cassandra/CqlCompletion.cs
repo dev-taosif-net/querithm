@@ -75,11 +75,13 @@ internal static class CqlCompletion
             foreach (var part in parts)
             {
                 if (part == current) break;
-                if (part.Code[0].Is("USE") && CqlStatement.Read(part.Code).Object is { } used) keyspace = used.Name.Name;
+                if (!part.Batch && part.Code.Any(t => t.Is("USE"))) keyspace = Used(CqlScript.AtLineStarts(part.Code), keyspace);
                 ended.Add(new CqlHead.Place(above.From.Offset + part.End, above.From.Offset + part.ClosedAt, keyspace));
             }
             above.Keep(ended);
-            var before = current != null && CqlScript.LastStatement(current) is { Count: > 0 } last ? CqlScript.AtLineStarts(last).Last().ToList() : [];
+            List<IReadOnlyList<PgToken>> open = current != null && CqlScript.LastStatement(current) is { Count: > 0 } last ? [.. CqlScript.AtLineStarts(last)] : [];
+            if (open.Count > 1 && current is { Batch: false }) keyspace = Used(open.SkipLast(1), keyspace);
+            var before = open.Count > 0 ? open[^1].ToList() : [];
             // `= :na|`: the name of a marker is the user's own.
             if (!call && before.Count > 0 && before[^1].Text == ":")
             {
@@ -87,6 +89,14 @@ internal static class CqlCompletion
                 if (CqlMarkers.Find(named) is { Count: > 0 } markers && markers[^1].Offset == before[^1].Offset) return null;
             }
             return new Cursor(before, Rest(text, offset, quoted), keyspace, current is { Batch: true }, current is { Batch: true } && current.Code[^1].Is("BATCH"));
+        }
+
+        /// <summary>The keyspace in force after these statements; one that a line starts counts without the ';' before it, as in the webview and the live checks.</summary>
+        static string? Used(IEnumerable<IReadOnlyList<PgToken>> statements, string? keyspace)
+        {
+            foreach (var s in statements)
+                if (s[0].Is("USE") && CqlStatement.Read(s).Object is { } used) keyspace = used.Name.Name;
+            return keyspace;
         }
 
         static List<PgToken> Rest(string text, int offset, bool quoted)
@@ -429,10 +439,12 @@ internal static class CqlCompletion
                     }
                     else if (After("SELECT") || After("DISTINCT") || (After("JSON") && _b.Count == 2) || (Expects && !AllColumns()))
                     {
-                        // SELECT DISTINCT …, not a column of that name (SELECT distinct, id).
-                        Columns(_b.Count > 1 && _b[1].Is("DISTINCT") && !(_b.Count > 2 && _b[2].Text == ",") ? ColumnUse.Distinct : ColumnUse.Any);
+                        // SELECT [JSON] DISTINCT …, not a column of that name (SELECT distinct, id).
+                        var word = _b.Count > 1 && _b[1].Is("JSON") ? 2 : 1;
+                        Columns(_b.Count > word && _b[word].Is("DISTINCT") && !(_b.Count > word + 1 && _b[word + 1].Text == ",") ? ColumnUse.Distinct : ColumnUse.Any);
                         Functions(selection: true);
                         if (After("SELECT")) Keywords("DISTINCT", "JSON");
+                        else if (After("JSON")) Keywords("DISTINCT");
                     }
                     else if (OpenBracket() < 0) Keywords("FROM", "AS");
                     else if (_b[Math.Max(0, OpenBracket() - 1)].Is("CAST")) Keywords("AS");

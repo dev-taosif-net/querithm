@@ -99,8 +99,16 @@ describe("the order of a list", () => {
     for (const label of ["INSERT INTO", "UPDATE", "DELETE", "APPLY BATCH"]) for (const end of ["", ";"]) expect(next(end), `${label} after '${end}'`).toContain(label);
     for (const label of next("")) expect(label).not.toMatch(/^(SELECT|ALTER|CREATE|DROP|BEGIN|USE)/);
     expect(first("BEGIN BATCH\nINSERT INTO readings (sensor) VALUES (1)\nAPP|")).toEqual(["APPLY BATCH"]);
+    // A map or a list ends a statement as a bracket or a name does.
+    for (const end of ["CREATE KEYSPACE k WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}", "UPDATE readings SET tags = tags + {'x'} WHERE sensor = 1 AND labels = {}", "SELECT labels['a'] FROM readings WHERE shape = [1, 2, 3]"])
+      expect(at(`${end}\nSEL|`, keyed()).map((i) => i.label), end).toContain("SELECT");
     // Half a BEGIN is no statement that another could follow: COUNTER is a plain word to the lexer.
     for (const half of ["BEGIN COUNTER ", "BEGIN UNLOGGED ", "APPLY "]) for (const typed of ["", "B", "BAT"]) expect(at(`SELECT 1;\n\n${half}${typed}|`).map((i) => i.label), half + typed).toEqual(["BATCH"]);
+  });
+
+  it("DROP INDEX lists the indexes the typed word matches", () => {
+    expect(at("DROP INDEX |", keyed()).filter((i) => i.kind === "index").map((i) => i.label).sort()).toEqual(["by_kind", "by_shape", "by_tag"]);
+    expect(at("DROP INDEX by_k|", keyed()).filter((i) => i.kind === "index").map((i) => i.label)).toEqual(["by_kind"]);
   });
 
   it("no statement starts after a dot, and no call inside a quoted name", () => {
