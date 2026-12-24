@@ -49,6 +49,7 @@ CREATE TABLE IF NOT EXISTS col (
   name TEXT, type_name TEXT, max_len INTEGER, precision INTEGER, scale INTEGER,
   nullable INTEGER, is_identity INTEGER, is_computed INTEGER, default_expr TEXT,
   comment TEXT,                                                           -- the column's description, bounded (v14)
+  key_role TEXT, key_position INTEGER, key_descending INTEGER,            -- Cassandra: partition | clustering | static, place in that part from 1, DESC (v20)
   PRIMARY KEY (profile_id, database, object_id, ordinal)
 );
 

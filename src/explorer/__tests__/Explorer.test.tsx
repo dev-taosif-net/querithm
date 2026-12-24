@@ -1020,6 +1020,32 @@ describe("Explorer drag and drop", () => {
   });
 });
 
+it("a Cassandra type whose fields were not read yet gives its name at once, by Alt-drag and by Ctrl+Alt+Enter", () => {
+  const executeEdits = vi.fn();
+  m.editor = { getSelection: () => ({}), executeEdits, focus: vi.fn() };
+  useTabs.setState({ activeId: "t", tabs: { t: { id: "t" } }, order: ["t"] } as never);
+  seed("cassandra", { objects: [{ id: 1, schema: "AppDb", name: "addr", kind: "type", detailCount: 2 } as never] });
+  render(<Explorer />);
+  click("Database AppDb");
+  click(/types, 1/i);
+  const data = new Map<string, string>();
+  const ev = createEvent.dragStart(item(/addr/), { dataTransfer: { setData: (t: string, v: string) => data.set(t, v) } });
+  Object.defineProperty(ev, "altKey", { value: true });
+  fireEvent(item(/addr/), ev);
+  click(/addr/);
+  key("Enter", { ctrlKey: true, altKey: true });
+  expect([data.get("text/plain"), ...executeEdits.mock.calls.map((c) => c[1][0].text)]).toEqual(['"AppDb".addr', '"AppDb".addr']);
+});
+
+it("a Cassandra type's fields are no column list: Alt-drag and Ctrl+Alt+Enter give its name, as for a table they give the columns", async () => {
+  const { columnList } = await import("../objectActions");
+  const columns = [{ name: "street", type: "text", nullable: true, pk: false, identity: false, computed: false, ordinal: 1 }];
+  const o = (kind: "type" | "table") => ({ id: 1, schema: "shop", name: "addr", kind, columns }) as never;
+  expect(columnList(o("type"), "cassandra")).toBe("shop.addr");
+  expect(columnList(o("table"), "cassandra")).toBe("street");
+  expect(columnList(o("type"), "mssql")).toBe("[street]");
+});
+
 describe("Explorer lifecycle", () => {
   it("a server that leaves and comes back opens one level again; another server keeps its expansion", () => {
     seed("mssql", { id: "p1" });
@@ -1216,6 +1242,41 @@ describe("generateDmlTemplate", () => {
     expect(generateDmlTemplate(t, "oracle", "delete")).toBe("DELETE FROM APP.ORDERS\nWHERE ID = /* NUMBER */ <value>;\n");
     const onlyIdentity: SnapObject = { ...t, columns: [t.columns![0]] };
     expect(generateDmlTemplate(onlyIdentity, "oracle", "insert")).toBe("INSERT INTO APP.ORDERS (ID)\nVALUES (DEFAULT);\n");
+  });
+
+  describe("Cassandra (Phase D8 S5)", () => {
+    const col = (name: string, type: string, keyRole: "partition" | "clustering" | "static" | null = null) =>
+      ({ name, type, keyRole, pk: keyRole === "partition" || keyRole === "clustering", identity: false, computed: false, nullable: false, ordinal: 1 });
+    const cql = (...columns: ReturnType<typeof col>[]): SnapObject => ({ id: 1, schema: "shop", name: "Orders", kind: "table", columns });
+
+    it("INSERT says that it replaces a row, after the statement", () => {
+      expect(generateDmlTemplate(cql(col("id", "uuid", "partition"), col("v", "map<text, int>")), "cassandra", "insert")).toBe(
+        'INSERT INTO shop."Orders" (id, v)\nVALUES (/* id (uuid) */ <value>, /* v (map<text, int>) */ <value>);\n-- INSERT replaces an existing row with the same primary key.\n');
+    });
+
+    it("UPDATE and DELETE name the whole key; a write of static columns only names the partition alone", () => {
+      const key = [col("id", "uuid", "partition"), col("at", "timestamp", "clustering")];
+      const where = "WHERE id = /* uuid */ <value> AND at = /* timestamp */ <value>;\n";
+      expect(generateDmlTemplate(cql(...key, col("site", "text", "static"), col("v", "int")), "cassandra", "update")).toBe(
+        `UPDATE shop."Orders"\nSET\n    site = /* text */ <value>,\n    v = /* int */ <value>\n${where}`);
+      expect(generateDmlTemplate(cql(...key, col("v", "int")), "cassandra", "delete")).toBe(`DELETE FROM shop."Orders"\n${where}`);
+      expect(generateDmlTemplate(cql(...key, col("site", "text", "static")), "cassandra", "update")).toBe(
+        'UPDATE shop."Orders"\nSET\n    site = /* text */ <value>\nWHERE id = /* uuid */ <value>;\n');
+    });
+
+    it("a table of static counters names the partition alone too, and DELETE of a table with only statics names a whole row", () => {
+      const key = [col("id", "uuid", "partition"), col("at", "timestamp", "clustering")];
+      expect(generateDmlTemplate(cql(...key, { ...col("n", "counter", "static") }), "cassandra", "update")).toBe('UPDATE shop."Orders"\nSET\n    n = n + 1\nWHERE id = /* uuid */ <value>;\n');
+      expect(generateDmlTemplate(cql(...key, col("site", "text", "static")), "cassandra", "delete")).toBe('DELETE FROM shop."Orders"\nWHERE id = /* uuid */ <value> AND at = /* timestamp */ <value>;\n');
+    });
+
+    it("a counter table has only its UPDATE; the others say why above it", () => {
+      const hits = cql(col("page", "text", "partition"), col("hits", "counter"), col("Views", "counter"));
+      const update = 'UPDATE shop."Orders"\nSET\n    hits = hits + 1,\n    "Views" = "Views" + 1\nWHERE page = /* text */ <value>;\n';
+      expect(generateDmlTemplate(hits, "cassandra", "update")).toBe(update);
+      expect(generateDmlTemplate(hits, "cassandra", "insert")).toBe(`-- A counter is only added to: Cassandra takes no INSERT here, use UPDATE\n${update}`);
+      expect(generateDmlTemplate(hits, "cassandra", "delete")).toBe(`-- A deleted counter cannot be used again safely; add a negative number with UPDATE to bring it back to zero\n${update}`);
+    });
   });
 
   it("handles tables without columns gracefully", () => {

@@ -89,10 +89,22 @@ export function columnName(name: string, engine: Engine | undefined) {
   }
 }
 
-/** A column list for an INSERT or SELECT (Alt-drag, Ctrl+Alt+Enter). */
+/** Whether an object's "columns" are the fields of a type (trait `typeFields`): nothing selects them, so they are no column list. */
+export const hasFields = (o: SnapObject, engine: Engine | undefined) => o.kind === "type" && !!engineTraits(engine).typeFields;
+
+/** A column list for an INSERT or SELECT (Alt-drag, Ctrl+Alt+Enter); the name of a type with fields. */
 export function columnList(o: SnapObject, engine: Engine | undefined) {
+  if (hasFields(o, engine)) return qualified(o, engine);
   return (o.columns ?? []).map((c) => columnName(c.name, engine)).join(", ");
 }
+
+/** A Cassandra table of counters: its columns outside the key are all counters, and only UPDATE changes one. Another engine's type of that name is an ordinary one. */
+export const isCounterTable = (o: SnapObject, engine: Engine | undefined) => dialectOf(engine) === "cql" && o.kind === "table" && (o.columns ?? []).some((c) => c.type === "counter");
+/** Why a counter table has no INSERT and no DELETE template. */
+export const COUNTER_REFUSAL = {
+  insert: "A counter is only added to: Cassandra takes no INSERT here, use UPDATE",
+  delete: "A deleted counter cannot be used again safely; add a negative number with UPDATE to bring it back to zero",
+} as const;
 
 export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, kind: "insert" | "update" | "delete"): string {
   const q = (name: string) => columnName(name, engine);
@@ -101,8 +113,17 @@ export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, k
   const cols = o.columns ?? [];
   const pks = cols.filter((c) => c.pk);
   const keyCols = pks.length ? pks : cols.length ? cols.slice(0, 1) : [];
-  const where = keyCols.length ? "WHERE " + keyCols.map((c) => `${q(c.name)} = /* ${comment(c.type)} */ <value>`).join(" AND ") : "WHERE /* specify condition */";
+  // A static column (Cassandra) belongs to the partition: a write of nothing else may not name a clustering column.
+  const counter = isCounterTable(o, engine);
+  const partition = (kind !== "delete" || counter) && cols.some((c) => !c.pk) && cols.every((c) => c.pk || c.keyRole === "static") ? cols.filter((c) => c.keyRole === "partition") : [];
+  const where = keyCols.length ? "WHERE " + (partition.length ? partition : keyCols).map((c) => `${q(c.name)} = /* ${comment(c.type)} */ <value>`).join(" AND ") : "WHERE /* specify condition */";
 
+  if (counter) {
+    // Only an UPDATE changes a counter; what the other two would say is in the menu (COUNTER_REFUSAL).
+    const counters = cols.filter((c) => c.type === "counter").map((c) => `    ${q(c.name)} = ${q(c.name)} + 1`).join(",\n");
+    const update = `UPDATE ${qTable}\nSET\n${counters}\n${where};\n`;
+    return kind === "update" ? update : `-- ${COUNTER_REFUSAL[kind]}\n${update}`;
+  }
   if (kind === "insert") {
     const targetCols = cols.filter((c) => !c.identity && !c.computed);
     // Oracle has no DEFAULT VALUES (D4 S11): the first generated column takes its DEFAULT.
@@ -112,7 +133,8 @@ export function generateDmlTemplate(o: SnapObject, engine: Engine | undefined, k
     if (!targetCols.length) return `INSERT INTO ${qTable} (/* columns */)\nVALUES (/* values */);\n`;
     const colList = targetCols.map((c) => q(c.name)).join(", ");
     const valList = targetCols.map((c) => `/* ${comment(c.name)} (${comment(c.type)}) */ <value>`).join(", ");
-    return `INSERT INTO ${qTable} (${colList})\nVALUES (${valList});\n`;
+    const note = dialectOf(engine) === "cql" ? "-- INSERT replaces an existing row with the same primary key.\n" : "";
+    return `INSERT INTO ${qTable} (${colList})\nVALUES (${valList});\n${note}`;
   }
   if (kind === "update") {
     const targetCols = cols.filter((c) => !c.pk && !c.identity && !c.computed);
@@ -195,8 +217,8 @@ export function insertText(text: string): boolean {
 }
 
 export function insertName(o: SnapObject, profileId: string, db: string, columns = false): void {
-  if (columns && detailsPending(o)) return withColumns(profileId, db, o, () => insertName(o, profileId, db, true));
   const engine = useProfiles.getState().byId(profileId)?.engine;
+  if (columns && detailsPending(o) && !hasFields(o, engine)) return withColumns(profileId, db, o, () => insertName(o, profileId, db, true));
   if (o.kind === "dbLink") return void insertText(dbLinkRef(o.name, engine));
   insertText(columns ? columnList(o, engine) : qualified(o, engine));
 }

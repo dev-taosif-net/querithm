@@ -28,7 +28,7 @@ import { useLinkedServers } from "../store/linkedServers";
 import { toast } from "../store/ui";
 import {
   bindActiveTab, columnName, connectFromExplorer, copyText, dbLinkRef, insertName, insertText,
-  linkedFourPartName, modifyTrigger, openObject, qualified, ref, scriptDml, scriptLinkedOpenQuery,
+  COUNTER_REFUSAL, hasFields, isCounterTable, linkedFourPartName, modifyTrigger, openObject, qualified, ref, scriptDml, scriptLinkedOpenQuery,
   scriptLinkedSelect, testLinkedServer,
 } from "./objectActions";
 import { CATEGORIES, type Engine, type RowOf, type TreeRow } from "./tree";
@@ -120,6 +120,15 @@ const TRIGGER_TOGGLE: Record<Engine, { always?: string; onView?: string }> = {
   // Phase D8: a trigger is a Java class on the nodes; CQL has CREATE and DROP TRIGGER only.
   cassandra: { always: "Cassandra cannot disable a trigger; drop and create it instead" },
 };
+/** Kinds the engine has no ALTER script for (the sidecar refuses with a longer reason). */
+const ALTER_REFUSAL: Partial<Record<Engine, (kind: ObjectKind) => string | undefined>> = {
+  // Phase D8: CQL replaces functions and aggregates only.
+  cassandra: (kind) =>
+    kind === "view" ? "CQL can change only a view's options; use DROP and CREATE"
+    : kind === "type" ? "Change a type with ALTER TYPE … ADD or RENAME"
+    : kind === "trigger" ? "Cassandra has no ALTER TRIGGER; drop and create it instead"
+    : undefined,
+};
 /**
  * "Group by …" on a database, named after the level its objects are grouped in (`Capabilities.namespaces`): schemas,
  * SQLite's attached databases (main, temp), or none below the database (MySQL, where the database is the schema).
@@ -164,9 +173,11 @@ function scriptItems(profileId: string, db: string, o: SnapObject, ctx: MenuCont
   // A package specification alone, or with its body (one script, specification first).
   if (o.kind === "package") out.push(item("CREATE with body", () => void scriptObject(profileId, db, r, "create", false, true), { detail: "specification and body" }));
   if (isPackage(o)) out.push(s("ALTER … COMPILE", "alter"));
-  else if (o.kind !== "table" && !isExternal(o)) out.push(s("ALTER", "alter"));
+  else if (o.kind !== "table" && !isExternal(o)) out.push(s("ALTER", "alter", engine ? ALTER_REFUSAL[engine]?.(o.kind) : undefined));
   out.push(s("DROP and CREATE", "dropCreate"), s("DROP", "drop"));
-  if (o.kind === "table") out.push("sep", item("INSERT", () => scriptDml(profileId, db, o, "insert")), item("UPDATE", () => scriptDml(profileId, db, o, "update")), item("DELETE", () => scriptDml(profileId, db, o, "delete")));
+  const counter = isCounterTable(o, engine) ? COUNTER_REFUSAL : undefined;
+  if (o.kind === "table")
+    out.push("sep", item("INSERT", () => scriptDml(profileId, db, o, "insert"), { unavailable: counter?.insert }), item("UPDATE", () => scriptDml(profileId, db, o, "update")), item("DELETE", () => scriptDml(profileId, db, o, "delete"), { unavailable: counter?.delete }));
   const execute = EXECUTE_LABEL[knownEngine(engine)];
   if (execute && (o.kind === "proc" || o.kind === "func" || o.kind === "tvf")) out.push("sep", s(execute(o.kind), "execute"));
   if (o.kind === "trigger") {
@@ -214,7 +225,7 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
     out.push(item("Copy name", () => void copyText(o.name)));
   } else {
     out.push(item("Insert name", () => insertName(o, profileId, db), { hint: "Ctrl+Enter" }));
-    if (detailsPending(o) ? !routine && o.detailCount : o.columns?.length) out.push(item("Insert column list", () => insertName(o, profileId, db, true), { hint: "Ctrl+Alt+Enter" }));
+    if (!hasFields(o, engine) && (detailsPending(o) ? !routine && o.detailCount : o.columns?.length)) out.push(item("Insert column list", () => insertName(o, profileId, db, true), { hint: "Ctrl+Alt+Enter" }));
     out.push(item("Copy name", () => void copyText(qualified(o, engine)), { hint: "Ctrl+C" }));
   }
   out.push("sep");

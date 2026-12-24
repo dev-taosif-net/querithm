@@ -13,12 +13,13 @@ import { snapKey } from "../store/snapshots";
 import { schemaGroupKey } from "../store/settings";
 import { MEMORY_NOTE } from "../store/connections";
 import { engineTraits } from "../engines";
+import { typeWithRole } from "./keyRole";
 import { orderMap, orderRank, sortGroupNames } from "../connections/order";
 
 export type { Engine };
 export type CatId = "tables" | "views" | "procs" | "funcs" | "types" | "sequences" | "synonyms" | "packages" | "foreignServers" | "dbLinks";
 export type KindFilter = "all" | CatId | "triggers";
-export type Sub = "columns" | "keys" | "indexes" | "params" | "triggers" | "members";
+export type Sub = "columns" | "fields" | "keys" | "indexes" | "params" | "triggers" | "members";
 export type ServerStatus = "connected" | "connecting" | "error" | "off";
 export type DbState = "idle" | "ok" | "loading" | "refreshing" | "stale" | "error" | "offline";
 
@@ -610,12 +611,13 @@ function addCats(c: DbCtx, m: Map<ObjectKind, SnapObject[]> | undefined, schema:
   }
 }
 
-function subsOf(o: SnapObject, b: Buckets): Sub[] {
+function subsOf(o: SnapObject, b: Buckets, engine: Engine): Sub[] {
   if (o.kind === "table") return ["columns", "keys", "indexes", "triggers"];
   if (o.kind === "view") return b.triggers.has(o.id) ? ["columns", "triggers"] : ["columns"];
   if (o.kind === "tvf") return ["params", "columns"];
   if (o.kind === "proc" || o.kind === "func") return ["params"];
   if (o.kind === "package") return ["members"];
+  if (o.kind === "type" && engineTraits(engine).typeFields) return ["fields"];
   return [];
 }
 
@@ -625,7 +627,7 @@ function addObj(c: DbCtx, o: SnapObject, level: number, parent: number, bare: bo
   let key = objKey(p.id, db, o, parentObj);
   if (c.keys.has(key)) key = `${key}#${o.id}`;
   c.keys.add(key);
-  const subs = forceLeaf ? [] : subsOf(o, b);
+  const subs = forceLeaf ? [] : subsOf(o, b, c.engine);
   const open = i.expanded.has(key) && subs.length > 0;
   const oIdx = add({ t: "obj", key, level, parent, expandable: subs.length > 0, expanded: open, profileId: p.id, db, obj: o, bare, leaf: subs.length === 0 });
   if (!open) return;
@@ -652,7 +654,7 @@ function addSub(c: DbCtx, o: SnapObject, sub: Sub, oKey: string, sk: string, lev
   const leaf = (k: string, text: string, detail: string | undefined, icon: string, tone: string, extra: Partial<RowOf<"leaf">> = {}) =>
     add({ t: "leaf", key: `${sk}:${k}`, level, parent, expandable: false, expanded: false, text, detail, icon, tone, ...extra });
   const note = (text: string, tone: "muted" | "err" = "muted", busy = false) => add({ t: "note", key: `${sk}:note`, level, parent, expandable: false, expanded: false, text, tone, busy });
-  if (detailsPending(o) && (sub === "members" || sub === "columns" || sub === "params")) {
+  if (detailsPending(o) && (sub === "members" || sub === "columns" || sub === "fields" || sub === "params")) {
     // A large schema's object came by name (completion Phase 2 slice 7): read now that somebody looks.
     c.needObjects.push({ snap: c.entryKey, obj: o });
     const error = c.details?.error(o);
@@ -669,8 +671,13 @@ function addSub(c: DbCtx, o: SnapObject, sub: Sub, oKey: string, sk: string, lev
     if (!list.length) note("No triggers");
   } else if (sub === "columns") {
     for (const col of o.columns ?? [])
-      leaf(col.name, col.name, `${col.type}${col.nullable ? "" : " NOT NULL"}`, col.pk ? "key" : "column", col.pk ? "warn" : "muted", { drag: col.name, obj: o, profileId: p.id, db, column: col.name });
+      // Where a column's part in the key is known (Cassandra) it says that: a key column is never null there anyway.
+      leaf(col.name, col.name, col.keyRole ? typeWithRole(col) : `${col.type}${col.nullable ? "" : " NOT NULL"}`, col.pk ? "key" : "column", col.pk ? "warn" : "muted", { drag: col.name, obj: o, profileId: p.id, db, column: col.name });
     if (!o.columns?.length) note("No columns");
+  } else if (sub === "fields") {
+    // A field is no column: nothing finds or renames it.
+    for (const f of o.columns ?? []) leaf(f.name, f.name, f.type, "column", "muted", { drag: f.name });
+    if (!o.columns?.length) note("No fields");
   } else if (sub === "params") {
     for (const prm of o.params ?? []) leaf(prm.name || `$${prm.ordinal}`, prm.name || `$${prm.ordinal}`, `${prm.type}${prm.output ? " OUTPUT" : ""}${prm.hasDefault ? " = default" : ""}`, "param", "ident");
     if (o.returnType) leaf("ret", "RETURNS", o.returnType, "returns", "muted");

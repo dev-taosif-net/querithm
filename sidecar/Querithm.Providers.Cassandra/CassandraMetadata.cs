@@ -1,15 +1,18 @@
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
 using System.Data.Common;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Cassandra;
+using Querithm.Intelligence.PgSql;
 
 namespace Querithm.Providers.Cassandra;
 
 /// <summary>
-/// Cassandra's catalog (Phase D8), read from <c>system_schema</c> and, for the keyspaces a node makes up itself,
-/// <c>system_virtual_schema</c>. A keyspace is database and schema. Ids are stable hashes of keyspace, kind and name, and an
-/// object's marker is a hash of all its catalog rows: the <c>id</c> in <c>system_schema.tables</c> stays the same after an ALTER.
-/// Row counts are never given: only <c>COUNT(*)</c> knows them, and it reads the whole table.
+/// Cassandra's catalog for the explorer and completion (Phase D8), as <see cref="CassandraCatalog"/> reads it. A keyspace is database
+/// and schema. Ids are stable hashes of keyspace, kind and name, and an object's marker is a hash of all its catalog rows: the
+/// <c>id</c> in <c>system_schema.tables</c> stays the same after an ALTER. An aggregate is listed as a function and a materialized view as a
+/// view, each with a note that says so. Row counts are never given: only <c>COUNT(*)</c> knows them, and it reads the whole table.
 /// </summary>
 internal sealed class CassandraMetadata : IMetadataProvider
 {
@@ -18,177 +21,216 @@ internal sealed class CassandraMetadata : IMetadataProvider
         new(["system", "system_schema", "system_auth", "system_traces", "system_distributed", "system_cluster_metadata"], StringComparer.Ordinal);
 
     public const string VirtualNote = "this node only";
-
-    /// <summary>Seconds for one read of the catalog; the caller's token bounds a whole refresh.</summary>
-    const int ReadTimeoutS = 30;
-
-    /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
-    internal static long IdOf(string keyspace, string name) => ObjectIds.Safe(ObjectIds.Hash(keyspace, "rel", name));
-
-    // ---------------------------------------------------------------- reads
-
-    /// <summary>
-    /// One of Querithm's own statements over the catalog. It runs at LOCAL_ONE, whatever the profile's level is, and its values are
-    /// bound. All of its pages are read.
-    /// </summary>
-    static async Task ReadAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct)
-    {
-        await using var cmd = ((CassandraConnection)connection).OwnCommand(cql);
-        cmd.CommandTimeout = ReadTimeoutS;
-        foreach (var v in values) cmd.Parameters.Add(new CassandraParameter { ParameterName = "?", Value = v });
-        await using var r = (CassandraDataReader)await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await r.ReadAsync(ct).ConfigureAwait(false)) row(r);
-    }
-
-    /// <summary>
-    /// The same over <c>system_virtual_schema</c>. Every Cassandra has it since 4.0 and any role reads it; an unlisted product may
-    /// not, and then has no virtual keyspaces.
-    /// </summary>
-    static async Task ReadVirtualAsync(DbConnection connection, string cql, string?[] values, Action<CassandraDataReader> row, CancellationToken ct)
-    {
-        try { await ReadAsync(connection, cql, values, row, ct).ConfigureAwait(false); }
-        catch (CassandraServerException) when (!((CassandraConnection)connection).Product.IsCassandra) { }
-    }
+    public const string NoDescribe = "This server has no DESCRIBE statement, which Apache Cassandra has since 4.0, so it cannot say how the object was made.";
 
     public async Task<DatabaseInfo[]> KeyspacesAsync(CassandraConnection connection, CancellationToken ct)
     {
         var found = new SortedDictionary<string, bool>(StringComparer.Ordinal);
-        await ReadAsync(connection, "SELECT keyspace_name FROM system_schema.keyspaces", [], r => found[r.GetString(0)] = SystemKeyspaces.Contains(r.GetString(0)), ct).ConfigureAwait(false);
-        await ReadVirtualAsync(connection, "SELECT keyspace_name FROM system_virtual_schema.keyspaces", [], r => found[r.GetString(0)] = true, ct).ConfigureAwait(false);
+        await CassandraCatalog.ReadAsync(connection, "SELECT keyspace_name FROM system_schema.keyspaces", [], r => found[r.GetString(0)] = SystemKeyspaces.Contains(r.GetString(0)), ct).ConfigureAwait(false);
+        await CassandraCatalog.ReadOptionalAsync(connection, "SELECT keyspace_name FROM system_virtual_schema.keyspaces", [], r => found[r.GetString(0)] = true, ct).ConfigureAwait(false);
         return [.. found.Select(k => new DatabaseInfo { Name = k.Key, IsSystem = k.Value })];
     }
 
-    sealed record Table(string Name, string Comment, bool Virtual, List<string?> Marker);
+    // ---------------------------------------------------------------- the objects
 
-    /// <summary>The tables of a keyspace by name, each with the cells of its own row; a keyspace is on disk or virtual, never both.</summary>
-    static async Task<Dictionary<string, Table>> TablesAsync(DbConnection connection, string keyspace, CancellationToken ct)
-    {
-        var tables = new Dictionary<string, Table>(StringComparer.Ordinal);
-        // Every column, since each version adds some: the marker must move with any of them.
-        await ReadAsync(connection, "SELECT * FROM system_schema.tables WHERE keyspace_name = ?", [keyspace], r => Add(r, false), ct).ConfigureAwait(false);
-        if (tables.Count == 0)
-            await ReadVirtualAsync(connection, "SELECT * FROM system_virtual_schema.tables WHERE keyspace_name = ?", [keyspace], r => Add(r, true), ct).ConfigureAwait(false);
-        return tables;
-
-        void Add(CassandraDataReader r, bool isVirtual)
-        {
-            string name = "", comment = "";
-            var cells = new List<string?>();
-            for (var i = 0; i < r.FieldCount; i++)
-            {
-                var text = r.Text(i);
-                if (r.GetName(i) == "table_name") name = text ?? "";
-                else if (r.GetName(i) == "comment") comment = text ?? "";
-                cells.Add(r.GetName(i));
-                cells.Add(text);
-            }
-            tables[name] = new(name, comment, isVirtual, cells);
-        }
-    }
-
-    sealed record Column(string Table, string Name, string Kind, int Position, string Order, string Type)
-    {
-        /// <summary>The order <c>SELECT *</c> gives: the partition key, the clustering columns, the static ones and the others, those two by name.</summary>
-        public int Rank => Kind switch { "partition_key" => 0, "clustering" => 1, "static" => 2, _ => 3 };
-        public bool Key => Rank < 2;
-    }
-
-    static async Task<List<Column>> ColumnsAsync(DbConnection connection, string keyspace, bool isVirtual, CancellationToken ct)
-    {
-        var columns = new List<Column>();
-        var cql = $"SELECT table_name, column_name, kind, position, clustering_order, type FROM {(isVirtual ? "system_virtual_schema" : "system_schema")}.columns WHERE keyspace_name = ?";
-        await ReadAsync(connection, cql, [keyspace], r => columns.Add(new(
-            r.GetString(0), r.GetString(1), r.Text(2) ?? "", r.IsDBNull(3) ? -1 : r.GetInt32(3), r.Text(4) ?? "", r.Text(5) ?? "")), ct).ConfigureAwait(false);
-        return columns;
-    }
-
-    // ---------------------------------------------------------------- IMetadataProvider
-
-    /// <summary>The tables of the connection's keyspace; without one there is nothing to list.</summary>
+    /// <summary>The objects of the connection's keyspace; without one there is nothing to list.</summary>
     public async Task<IReadOnlyList<ObjectStamp>> GetStampsAsync(DbConnection connection, CancellationToken ct)
     {
         var keyspace = connection.Database;
         if (keyspace.Length == 0) return [];
-        var tables = await TablesAsync(connection, keyspace, ct).ConfigureAwait(false);
-        if (tables.Count == 0) return [];
-        foreach (var c in await ColumnsAsync(connection, keyspace, tables.Values.First().Virtual, ct).ConfigureAwait(false))
-            if (tables.TryGetValue(c.Table, out var t)) t.Marker.AddRange([c.Name, c.Kind, c.Position.ToString(System.Globalization.CultureInfo.InvariantCulture), c.Order, c.Type]);
-        return [.. tables.Values.Select(t => new ObjectStamp(IdOf(keyspace, t.Name), keyspace, t.Name, ObjectKind.Table, ObjectIds.Hash([.. t.Marker]), null, Note: t.Virtual ? VirtualNote : null))];
+        var catalog = await CassandraCatalog.ReadAsync(connection, keyspace, ct).ConfigureAwait(false);
+        Remember(connection, catalog);
+        var tables = catalog.Objects.Where(o => o.Kind == CassandraKind.Table).ToDictionary(o => o.Name, o => o.Id, StringComparer.Ordinal);
+        return [.. catalog.Objects.Select(o => new ObjectStamp(o.Id, keyspace, o.Name, o.Shown, ObjectIds.Hash([.. o.Cells]), o.ReturnType.Length > 0 ? o.ReturnType : null,
+            ParentObjectId: o.Kind == CassandraKind.Trigger && tables.TryGetValue(o.Of, out var table) ? table : null, Note: o.Note))];
     }
 
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
-        var keyspace = connection.Database;
         var wanted = objectIds.ToHashSet();
-        if (keyspace.Length == 0 || wanted.Count == 0) return new MetadataBundle([], [], [], []);
-        var tables = await TablesAsync(connection, keyspace, ct).ConfigureAwait(false);
-        if (tables.Count == 0) return new MetadataBundle([], [], [], []);
-        var columns = new List<ColumnRow>();
-        var keys = new List<IndexRow>();
-        // A keyspace's columns are one partition, read whole: a keyspace holds hundreds of tables at most, not thousands.
-        foreach (var table in (await ColumnsAsync(connection, keyspace, tables.Values.First().Virtual, ct).ConfigureAwait(false)).GroupBy(c => c.Table, StringComparer.Ordinal))
+        if (connection.Database.Length == 0 || wanted.Count == 0) return new MetadataBundle([], [], [], []);
+        var catalog = await CassandraCatalog.ReadAsync(connection, connection.Database, ct).ConfigureAwait(false);
+        var (columns, arguments, indexes, comments) = (new List<ColumnRow>(), new List<ParamRow>(), new List<IndexRow>(), new List<ObjectNote>());
+        foreach (var o in catalog.Objects.Where(o => wanted.Contains(o.Id)))
         {
-            var id = IdOf(keyspace, table.Key);
-            if (!wanted.Contains(id) || !tables.ContainsKey(table.Key)) continue; // a materialized view's columns are listed here too
-            Column[] ordered = [.. table.OrderBy(c => c.Rank).ThenBy(c => c.Key ? c.Position : 0).ThenBy(c => c.Name, StringComparer.Ordinal)];
-            for (var i = 0; i < ordered.Length; i++)
-                columns.Add(new ColumnRow(id, i + 1, ordered[i].Name, ordered[i].Type, null, null, null, Nullable: !ordered[i].Key, Identity: false, Computed: false, Default: null));
-            // The whole key names one row, so it is a real key, unlike most columnar stores' sorting keys.
-            string[] key = [.. ordered.Where(c => c.Key).Select(c => c.Name)];
-            if (key.Length > 0) keys.Add(new IndexRow(id, "PRIMARY KEY", Unique: true, Primary: true, key, Constraint: true));
+            for (var i = 0; i < o.Columns.Count; i++)
+                columns.Add(new ColumnRow(o.Id, i + 1, o.Columns[i].Name, o.Columns[i].Type, null, null, null, Nullable: !o.Columns[i].Key, Identity: false, Computed: false, Default: null,
+                    KeyRole: o.Columns[i].Role, KeyPosition: o.Columns[i].KeyPosition, KeyDescending: o.Columns[i].KeyDescending));
+            // A user type's fields.
+            for (var i = 0; i < o.FieldTypes.Length; i++)
+                columns.Add(new ColumnRow(o.Id, i + 1, o.Names.ElementAtOrDefault(i) ?? "", o.FieldTypes[i], null, null, null, Nullable: true, Identity: false, Computed: false, Default: null));
+            for (var i = 0; i < o.Arguments.Length; i++)
+                arguments.Add(new ParamRow(o.Id, i + 1, o.Names.ElementAtOrDefault(i) ?? "", o.Arguments[i], null, Output: false, HasDefault: false));
+            // The whole key names one row, so it is a real key, unlike most columnar stores' sorting keys. No other index is unique.
+            string[] key = [.. o.Columns.Where(c => c.Key).Select(c => c.Name)];
+            if (key.Length > 0) indexes.Add(new IndexRow(o.Id, "PRIMARY KEY", Unique: true, Primary: true, key, Constraint: true));
+            foreach (var i in o.Indexes) indexes.Add(new IndexRow(o.Id, i.Name, Unique: false, Primary: false, [i.Target], NotAKey: true));
+            if (o.Comment.Length > 0) comments.Add(new ObjectNote(o.Id, o.Comment));
         }
-        return new MetadataBundle(columns, [], keys, [],
-            Comments: [.. tables.Values.Where(t => t.Comment.Length > 0 && wanted.Contains(IdOf(keyspace, t.Name))).Select(t => new ObjectNote(IdOf(keyspace, t.Name), t.Comment))]);
+        return new MetadataBundle(columns, arguments, indexes, [], Comments: comments);
     }
 
-    /// <summary>
-    /// The server's own CREATE statement. The answer to DESCRIBE TABLE has one row for the table and one for each of its indexes, whose
-    /// names come as CQL writes them; the text of a virtual table, which no statement can create, comes inside a comment.
-    /// </summary>
-    public async Task<string?> GetDefinitionAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
+    /// <summary>What an object names itself, and what names it, all in its own keyspace: the catalog keeps no other links.</summary>
+    public async Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
-        if (obj.Kind != ObjectKind.Table) return null;
-        string? definition = null;
-        var name = CqlKeywords.Name(obj.Name);
-        await ReadAsync(connection, $"DESCRIBE TABLE {NameOf(obj)}", [], r =>
+        var catalog = await CassandraCatalog.ReadAsync(connection, obj.Schema, ct).ConfigureAwait(false);
+        var found = new List<Dependency>();
+        foreach (var (user, used) in catalog.Uses())
         {
-            int type = r.GetOrdinal("type"), named = r.GetOrdinal("name"), statement = r.GetOrdinal("create_statement");
-            if (r.Text(type) == "table" && (r.Text(named) == name || r.Text(named) == obj.Name)) definition ??= r.Text(statement);
-        }, ct).ConfigureAwait(false);
-        return definition;
+            if (Is(user)) Add(DependencyDirection.Uses, used);
+            else if (Is(used)) Add(DependencyDirection.UsedBy, user);
+        }
+        return [.. found];
+
+        bool Is(CassandraObject o) => obj.ObjectId is { } id ? o.Id == id : o.Name == obj.Name && o.Shown == obj.Kind;
+        void Add(DependencyDirection direction, CassandraObject o) =>
+            found.Add(new Dependency { Direction = direction, Object = new ObjectRef { Database = catalog.Keyspace, Schema = catalog.Keyspace, Name = o.Name, Kind = o.Shown, ObjectId = o.Id }, Note = o.Note });
     }
 
-    internal static string NameOf(ObjectRef obj) => CqlKeywords.Name(obj.Schema) + "." + CqlKeywords.Name(obj.Name);
-
-    /// <summary>None: tables have no module text, and functions are not listed yet.</summary>
-    public Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<(long, string?)>>([]);
-    public Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct) => Task.FromResult<Dependency[]>([]);
-    public string ToEditableScript(string definition, Capabilities caps) => definition;
     public Task<RowCount[]> GetRowCountsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct) => Task.FromResult<RowCount[]>([]);
 
     /// <summary>A product Querithm is not tested with says so with every snapshot too: the first run's message is easily missed.</summary>
     public IReadOnlyList<string> Notes(DbConnection connection) => (connection as CassandraConnection)?.Product.Notice is { } notice ? [notice] : [];
-}
 
-/// <summary>Script as CREATE (the server's own text), DROP and SELECT for a table. The rest is refused with a reason.</summary>
-internal sealed class CassandraScripter(CassandraMetadata metadata) : IObjectScripter
-{
-    public async Task<string> ScriptAsync(DbConnection connection, ObjectRef obj, ScriptKind kind, CancellationToken ct)
+    // ---------------------------------------------------------------- aggregates a user made
+
+    /// <summary>The names of the aggregates in each keyspace read so far, by server. Names only: a function may share one, and then counts as an aggregate too.</summary>
+    readonly ConcurrentDictionary<(string Server, string Keyspace), FrozenSet<string>> _aggregates = new();
+    const int MostKeyspaces = 1000;
+
+    void Remember(DbConnection connection, CassandraCatalog catalog)
     {
-        var name = CassandraMetadata.NameOf(obj);
-        if (kind == ScriptKind.SelectTop) return $"SELECT *\nFROM {name}\nLIMIT 100;";
-        if (obj.Kind != ObjectKind.Table) throw new NotSupportedException("Scripts of this kind of object are not available for Cassandra yet.");
-        switch (kind)
+        if (_aggregates.Count >= MostKeyspaces) _aggregates.Clear(); // read again with the next refresh
+        _aggregates[(connection.DataSource, catalog.Keyspace)] = catalog.Objects.Where(o => o.Kind == CassandraKind.Aggregate).Select(o => o.Name).ToFrozenSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>
+    /// Whether the last read of the catalog found an aggregate of this name, for <see cref="CqlRequest.Read"/>. It asks no server: false
+    /// for a keyspace that was not read since the start, which costs the run nothing but the page size an aggregate gets.
+    /// </summary>
+    public bool IsAggregate(DbConnection connection, string? keyspace, string name) =>
+        _aggregates.TryGetValue((connection.DataSource, keyspace ?? connection.Database), out var names) && names.Contains(name);
+
+    // ---------------------------------------------------------------- definitions
+
+    /// <summary>What a row of DESCRIBE's answer is about: its type there, the bare name, and a routine's argument types (<see cref="CassandraCatalog.Plain"/>).</summary>
+    readonly record struct Subject(string Type, string Name, string Arguments = "")
+    {
+        /// <summary>The name comes as CQL writes it, a routine's with its argument types.</summary>
+        public static Subject Of(string type, string name) => CqlTokenizer.Tokenize(name).Find(t => t.Kind != PgTokenKind.Whitespace) is { Length: > 0 } first
+            ? new(type, CqlTokenizer.NameOf(first), CassandraCatalog.Plain(name[(first.Offset + first.Length)..])) : new(type, name);
+
+        public static Subject Of(CassandraObject o) => o.Kind switch
         {
-            case ScriptKind.Create: return await CreateAsync(connection, obj, ct).ConfigureAwait(false);
-            case ScriptKind.Drop: return $"DROP TABLE {name};";
-            case ScriptKind.DropCreate: return $"DROP TABLE IF EXISTS {name};\n{await CreateAsync(connection, obj, ct).ConfigureAwait(false)}";
-            case ScriptKind.Alter: throw new NotSupportedException("Script as ALTER is not available for a Cassandra table: change it with ALTER TABLE … ADD, DROP, RENAME or WITH.");
-            default: throw new NotSupportedException($"Script as {kind} is not available for Cassandra.");
+            CassandraKind.View => new("materialized_view", o.Name),
+            CassandraKind.Function => new("function", o.Name, CassandraCatalog.Plain(o.Signature)),
+            CassandraKind.Aggregate => new("aggregate", o.Name, CassandraCatalog.Plain(o.Signature)),
+            _ => default,
+        };
+    }
+
+    /// <summary>The rows of DESCRIBE's answer, in its order.</summary>
+    static async Task<List<(Subject Of, string Text)>> DescribeAsync(DbConnection connection, string what, CancellationToken ct)
+    {
+        var rows = new List<(Subject, string)>();
+        try
+        {
+            await CassandraCatalog.ReadAsync(connection, "DESCRIBE " + what, [], r =>
+                rows.Add((Subject.Of(r.Text(r.GetOrdinal("type")) ?? "", r.Text(r.GetOrdinal("name")) ?? ""), r.Text(r.GetOrdinal("create_statement")) ?? "")), ct).ConfigureAwait(false);
+        }
+        // The text is always the same but for the name, so a server that cannot read it does not have the statement.
+        catch (CassandraServerException ex) when (ex.Code == CqlError.Syntax) { throw new NotSupportedException(NoDescribe, ex); }
+        return rows;
+    }
+
+    /// <summary>
+    /// The server's own CREATE statement. A table's answer has a row for the table, one for each of its indexes, which follow it here
+    /// too, and on 5.0 one for each materialized view, which is an object of its own. The text of a virtual table, which no
+    /// statement can create, comes inside a comment. DESCRIBE knows no triggers: theirs is written from the catalog.
+    /// </summary>
+    public async Task<string?> GetDefinitionAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
+    {
+        switch (obj.Kind)
+        {
+            case ObjectKind.Table:
+                var rows = await DescribeAsync(connection, "TABLE " + NameOf(obj), ct).ConfigureAwait(false);
+                if (rows.Find(r => r.Of == new Subject("table", obj.Name)).Text is not { } table) return null;
+                var indexes = string.Join("\n", rows.Where(r => r.Of.Type == "index").Select(r => r.Text));
+                return indexes.Length > 0 ? $"{table}\n\n{indexes}" : table;
+            case ObjectKind.View:
+                return (await DescribeAsync(connection, "MATERIALIZED VIEW " + NameOf(obj), ct).ConfigureAwait(false)).Find(r => r.Of == new Subject("materialized_view", obj.Name)).Text;
+            case ObjectKind.Type:
+                return (await DescribeAsync(connection, "TYPE " + NameOf(obj), ct).ConfigureAwait(false)).Find(r => r.Of == new Subject("type", obj.Name)).Text;
+            case ObjectKind.Func:
+                var texts = new List<string>();
+                foreach (var kind in (await RoutinesAsync(connection, obj, ct).ConfigureAwait(false)).GroupBy(r => r.Kind))
+                {
+                    var described = await DescribeAsync(connection, $"{Noun(kind.Key)} {NameOf(obj)}", ct).ConfigureAwait(false);
+                    texts.AddRange(kind.Select(r => described.Find(d => d.Of == Subject.Of(r)).Text).OfType<string>());
+                }
+                return texts.Count > 0 ? string.Join("\n\n", texts) : null;
+            case ObjectKind.Trigger:
+                return await TriggerAsync(connection, obj, ct).ConfigureAwait(false) is { } trigger ? TriggerText(obj.Schema, trigger) : null;
+            default: return null;
         }
     }
 
-    async Task<string> CreateAsync(DbConnection connection, ObjectRef obj, CancellationToken ct) =>
-        await metadata.GetDefinitionAsync(connection, obj, ct).ConfigureAwait(false) ?? throw new InvalidOperationException($"{obj.Schema}.{obj.Name} is not in the catalog any more.");
+    /// <summary>The texts of views, functions and triggers. All of a keyspace come in one answer.</summary>
+    public async Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
+    {
+        var (keyspace, wanted) = (connection.Database, objectIds.ToHashSet());
+        if (keyspace.Length == 0 || wanted.Count == 0) return [];
+        var objects = (await CassandraCatalog.OthersAsync(connection, keyspace, ct).ConfigureAwait(false)).FindAll(o => wanted.Contains(o.Id));
+        if (objects.Count == 0) return [];
+        var described = new Dictionary<Subject, string>();
+        foreach (var (of, text) in await DescribeAsync(connection, "KEYSPACE " + CqlKeywords.Name(keyspace), ct).ConfigureAwait(false)) described.TryAdd(of, text);
+        return [.. objects.Select(o => (o.Id, o.Kind == CassandraKind.Trigger ? TriggerText(keyspace, o) : described.GetValueOrDefault(Subject.Of(o)))).Where(o => o.Item2 != null)];
+    }
+
+    /// <summary>The functions and aggregates an object reference means: one when it has an id, else every one of the name.</summary>
+    public static async Task<List<CassandraObject>> RoutinesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct) =>
+        (await CassandraCatalog.RoutinesAsync(connection, obj.Schema, ct).ConfigureAwait(false)).FindAll(r => obj.ObjectId is { } id ? r.Id == id : r.Name == obj.Name);
+
+    /// <summary>The trigger an object reference means. Its name is its table's own: without an id it may be another table's.</summary>
+    public static async Task<CassandraObject?> TriggerAsync(DbConnection connection, ObjectRef obj, CancellationToken ct) =>
+        (await CassandraCatalog.TriggersAsync(connection, obj.Schema, ct).ConfigureAwait(false)).Find(t => obj.ObjectId is { } id ? t.Id == id : t.Name == obj.Name);
+
+    static string TriggerText(string keyspace, CassandraObject trigger) =>
+        $"CREATE TRIGGER {CqlKeywords.Name(trigger.Name)} ON {CqlKeywords.Name(keyspace)}.{CqlKeywords.Name(trigger.Of)} USING {CqlTokenizer.Literal(trigger.Class)};";
+
+    /// <summary>The object's kind in a statement: <c>DROP MATERIALIZED VIEW</c>.</summary>
+    internal static string Noun(CassandraKind kind) => kind == CassandraKind.View ? "MATERIALIZED VIEW" : kind.ToString().ToUpperInvariant();
+
+    internal static string NameOf(ObjectRef obj) => CqlKeywords.Name(obj.Schema) + "." + obj.Kind switch
+    {
+        ObjectKind.Type => CqlKeywords.TypeName(obj.Name),
+        ObjectKind.Func => CqlKeywords.RoutineName(obj.Name),
+        _ => CqlKeywords.Name(obj.Name),
+    };
+
+    /// <summary>A function or an aggregate can be replaced as it stands. For the others CQL has no such statement, which the script says first.</summary>
+    public string ToEditableScript(string definition, Capabilities caps) => Editable(definition);
+
+    internal static string Editable(string definition)
+    {
+        var code = CqlTokenizer.Tokenize(definition).FindAll(t => t.Kind is not (PgTokenKind.Whitespace or PgTokenKind.Comment));
+        if (code is not [{ Kind: PgTokenKind.Word } create, { Kind: PgTokenKind.Word } noun, ..] || !create.Text.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) return definition;
+        return noun.Text.ToUpperInvariant() switch
+        {
+            "FUNCTION" or "AGGREGATE" => Replacing(code),
+            "MATERIALIZED" => "-- A materialized view cannot be replaced: drop it first, or change its options with ALTER MATERIALIZED VIEW … WITH.\n" + definition,
+            "TYPE" => "-- A type cannot be replaced: change it with ALTER TYPE … ADD or ALTER TYPE … RENAME.\n" + definition,
+            "TRIGGER" => "-- A trigger cannot be replaced: drop it first.\n" + definition,
+            _ => definition,
+        };
+
+        // Several statements when the reference named every function of the name; a body is one token and is never looked into.
+        string Replacing(List<PgToken> tokens)
+        {
+            var text = definition;
+            for (var i = tokens.Count - 2; i >= 0; i--)
+                if ((i == 0 || tokens[i - 1].Text == ";") && tokens[i].Text.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) text = text.Insert(tokens[i].Offset + tokens[i].Length, " OR REPLACE");
+            return text;
+        }
+    }
 }

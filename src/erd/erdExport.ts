@@ -69,7 +69,7 @@ export function buildSvg(graph: ErdGraph, positions: Positioned[], colors: ErdCo
       const mark = c.pk ? "PK" : c.fk ? "FK" : "";
       if (mark) out.push(`<text x="10" y="${y}" fill="${c.pk ? colors.pk : colors.fk}" font-size="9" font-weight="700">${mark}</text>`);
       out.push(`<text x="32" y="${y}" fill="${colors.fg}"${c.notNull ? ' font-weight="600"' : ""}>${esc(c.name)}</text>`);
-      out.push(`<text x="${n.width - 10}" y="${y}" fill="${colors.muted}" text-anchor="end">${esc(c.type)}</text>`);
+      out.push(`<text x="${n.width - 10}" y="${y}" fill="${colors.muted}" text-anchor="end">${esc(c.role ? `${c.type} · ${c.role}` : c.type)}</text>`);
     });
     out.push("</g>");
   }

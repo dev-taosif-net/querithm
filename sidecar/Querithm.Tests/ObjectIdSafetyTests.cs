@@ -18,7 +18,7 @@ public class ObjectIdSafetyTests
         "sqlite" => Querithm.Providers.Sqlite.SqliteMetadata.IdOf("main", "table", name),
         "duckdb" => Querithm.Providers.DuckDb.DuckDbMetadata.IdOf("main", "table", name),
         "clickhouse" => Querithm.Providers.ClickHouse.ClickHouseMetadata.IdOf("querithm", name),
-        "cassandra" => Querithm.Providers.Cassandra.CassandraMetadata.IdOf("querithm", name),
+        "cassandra" => Querithm.Providers.Cassandra.CassandraCatalog.IdOf("querithm", Querithm.Providers.Cassandra.CassandraKind.Table, name),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 

@@ -30,7 +30,7 @@ import { useLastBinding } from "../app/lastBinding";
 import { menuFor, sessionReason } from "./menus";
 import { busySource, useBusyShort } from "../app/busy";
 import { useShowAfter } from "../app/LoadingStatus";
-import { bindActiveTab, columnList, columnName, connectFromExplorer, copyText, dbLinkRef, insertName, insertText, linkedFourPartName, openObject, qualified, scriptLinkedSelect } from "./objectActions";
+import { bindActiveTab, columnList, columnName, connectFromExplorer, copyText, dbLinkRef, hasFields, insertName, insertText, linkedFourPartName, openObject, qualified, scriptLinkedSelect } from "./objectActions";
 import {
   ancestorsOf, buildTree, CATEGORIES, catKey, dbKey, headsOf, objKey, schemaKey, searchRows, searchScope, serverKey, sysKey,
   type CatId, type DetailsCell, type Engine, type KindFilter, type RowOf, type TreeRow,
@@ -431,7 +431,7 @@ export function Explorer() {
       }
       const engine = r.t === "obj" || r.t === "sub" ? useProfiles.getState().byId(r.profileId)?.engine : r.t === "leaf" && r.profileId ? useProfiles.getState().byId(r.profileId)?.engine : undefined;
       let text = "";
-      if (r.t === "obj" && e.altKey && detailsPending(r.obj)) {
+      if (r.t === "obj" && e.altKey && detailsPending(r.obj) && !hasFields(r.obj, engine)) {
         // A drag cannot wait: its columns are read now, for the next one.
         void readDetails(r.profileId, r.db, r.obj)?.then((error) => error !== undefined && toast("error", `The columns of ${r.obj.name} could not be read: ${error}`));
         toast("info", `Reading the columns of ${r.obj.name}: drag it again in a moment.`);
@@ -1489,7 +1489,7 @@ function RowBusy({ source, compact }: { source: string; compact: boolean }) {
   );
 }
 
-const SUB_TEXT = { columns: "Columns", keys: "Keys", indexes: "Indexes", params: "Parameters", triggers: "Triggers", members: "Members" } as const;
+const SUB_TEXT = { columns: "Columns", fields: "Fields", keys: "Keys", indexes: "Indexes", params: "Parameters", triggers: "Triggers", members: "Members" } as const;
 
 function clock(ms: number) {
   const d = new Date(ms);

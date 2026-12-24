@@ -1124,7 +1124,7 @@ uses and the last use, at most 2,000 rows per database, deleted with the profile
 only, deleted with the profile), and `user_join` (joins the user declared, per profile and database: names of tables and
 columns, user data never logged, at most 2,000 per database, deleted with the profile).
 
-**Schema versions.** `PRAGMA user_version` is `LocalStore.Version` (18). Opening a file written by an
+**Schema versions.** `PRAGMA user_version` is `LocalStore.Version` (20). Opening a file written by an
 older build runs the migration steps first (v1 → v2: `obj.parent_object_id` added and every
 `schema_snapshot` marked `stale`, so the next refresh lists triggers; v2 → v3: the `snippet` table; v3 → v4:
 `profile.location` and `profile.file_grant_id`, NULL — a server — for every existing profile, Phase D0a; v4 → v5:
@@ -1147,7 +1147,11 @@ the next refresh — additive and downgrade-safe (uses an older build records co
 those uses are not in the score, and the score is decayed from the newer `last_used_at`, so the gap is not applied — a
 ranking difference only), completion audit low items 2026-12-08; v16 → v17: the `monitor_alert_rule` table, created by
 Schema.sql, 2026-12-15; v17 → v18: the `user_join` table, created by Schema.sql, 2026-12-16; v18 → v19:
-`schema_snapshot.only_full_group_by`, NULL until the next refresh, 2026-12-16), then
+`schema_snapshot.only_full_group_by`, NULL until the next refresh, 2026-12-16; v19 → v20: `col.key_role`,
+`col.key_position` and `col.key_descending`, a column's part in Cassandra's key, NULL on every other engine; every
+Cassandra `schema_snapshot` not in error marked `empty` so its next refresh is a full one that fills them, one in error
+keeps its message and has its markers cleared; additive and downgrade-safe (an older build never names the columns, and
+its markers differ, so what it writes is read again), Phase D8 S5, 2026-12-24), then
 `Schema.sql`, all in one transaction: a crash mid-migration leaves the file at its old version and the
 next open runs the steps again. A file from a newer build keeps its version, and an `obj` row whose kind this build does not
 know is left out of the snapshot and of search, never read as another kind (D4 S08).
@@ -1244,7 +1248,14 @@ names them and a PostgreSQL trigger may share its table's name.
    markers, ids `ALL_OBJECTS.OBJECT_ID`, namespaces and unreadable views as §16 "Oracle namespaces" / "Catalog notes".
    CockroachDB (Phase D6): one `pg_catalog` query with server-computed `fnv64a` markers over each object's catalog text
    (no `xmin`, and `crdb_internal` is closed from v26), ids are the stable `pg_class` / `pg_proc` OIDs, details through the
-   PostgreSQL queries in their CockroachDB mode (§16 "CockroachDB catalog markers"). Server engines, as before:
+   PostgreSQL queries in their CockroachDB mode (§16 "CockroachDB catalog markers").
+   Cassandra (Phase D8, hidden): one statement per catalog table of the keyspace, eight for an ordinary keyspace and three
+   for a virtual one, for the stamps and again for the details, however many objects there are (`CassandraMetadataTests`: the
+   same 16 for 1 and for 600 tables of 15 columns). A marker hashes all of an object's catalog rows, its columns and its
+   indexes, after a word that names the format; ids are stable hashes of keyspace, kind and name, a routine's with its
+   argument types. A materialized view is a `view`, an aggregate a `func`, each with a note; a user type's fields are its
+   columns; an index is not a key. `SnapColumn.KeyRole`, `KeyPosition` (from 1) and `KeyDescending` say a column's part in
+   the key. Server engines, as before:
    SQL Server: `sys.objects` joined to `sys.schemas`; PostgreSQL: `pg_class`/`pg_proc` with
    `pg_namespace`, using `xmin` as the change marker since PostgreSQL has no modify date. A relation's marker hashes
    (`hashtextextended`, 64 bits) its `pg_class.xmin`, its columns' highest `pg_attribute.xmin` and the oid and xmin of each
@@ -1782,6 +1793,11 @@ is always 0 for T-SQL; status omitted for encrypted modules); PostgreSQL writes 
 in named notation (positional when an argument is unnamed or VARIADIC) and marks the trailing
 `pronargdefaults` inputs optional.
 
+**Cassandra (Phase D8, hidden).** CREATE is the server's own `DESCRIBE`, the row picked by type and name, a table's
+indexes after the table; a routine is named with its argument types; a trigger's text is written from the catalog,
+since DESCRIBE knows none. ALTER is `CREATE OR REPLACE` for functions and aggregates and is refused with a reason for
+the rest. A virtual table cannot be dropped. A server without `DESCRIBE` (before 4.0, or another product) says so.
+
 **Execute a procedure.** A parameter form generated from `param` rows produces
 `DECLARE @out ...; EXEC schema.proc @p1 = ..., @out = @out OUTPUT; SELECT @out;` in a new tab.
 
@@ -1834,6 +1850,12 @@ tree, the palette) folds every row in one store write — servers, databases, fo
 rows — so only the top level shows; search text, the kind filter, folder filters and cached catalogs and details stay
 (reopening reads nothing again), and the selection moves to the row that now holds it. It is unavailable, with the
 reason, when nothing is open or while search results show (they ignore the tree's expansion).
+
+**Explorer and ER diagram on Cassandra (Phase D8, hidden).** A column says its part in the key in words (`uuid ·
+partition key 1`, `timestamp · clustering ↓`, `text · static`; `src/explorer/keyRole.ts`), in the tree and on an ER
+diagram's card; a type lists its fields (trait `typeFields`). The INSERT template says that it replaces a row; a
+counter table has only an UPDATE template. The ER diagram says that Cassandra has no foreign keys (trait
+`foreignKeysRefusal`), and its row counts are off for the reason Count rows gives.
 
 **ER diagrams (Phase 8, M2).** Explorer → table → View ER diagram (1-hop / 2-hop / all connected,
 `+` expands a card's hidden neighbours), database or schema → View ER diagram (schema filter,
@@ -3595,7 +3617,7 @@ answering the user's own @@ROWCOUNT, and result sets counted past a conditional 
 | CQL has its own tokenizer and flat statement reader (Phase D8 S2, 2026-12-23) | §7: engines share PostgreSQL's scanner and scope engine where they can | PostgreSQL's and ClickHouse's tokenizers nest comments and CQL does not: `/* /* */ DROP TABLE t` would hide the DROP from the guard. CQL also has one table per statement, so there is no scope to resolve. The lexer is checked against 177 texts that Cassandra 4.1 and 5.0 answered (`CqlTokenizerTests`, `cql-probes.json`); what the server's lexer refuses is a parse error, so Production asks. Batches are cut as one request and each statement inside is classified. The bundled function list carries versions (`SystemCatalog.Versions`), because no Cassandra lists its native functions |
 | Own Cassandra client, no driver (Phase D8 S3, 2026-12-23) | §2: a driver package per engine | Own CQL v4 client (`Querithm.Providers.Cassandra`): one TCP socket per connection, one request at a time, only the profile's address is dialled. Cancel and the command timeout close the socket, because the protocol has no cancel message; the timeout counts only the waiting for the server. Replies are untrusted: limits in `CassandraLimits` (frame 256 MB, 32,768 columns, type depth 32, cell 64 MB, …), and buffers grow with the bytes that arrive | The DataStax driver (3.23.0) shows wrong values (a null int in a tuple as 0, an empty int as stale bytes), dials every node it hears of and cannot cancel a read; numbers in docs/plans/cassandra.md §10 row 4 |
 | Cassandra lands hidden (Phase D8 S4, 2026-12-23) | CLAUDE.md §2: refuse with reasons and tests where not proven | `EngineSetup.BehindFlag` holds Cassandra: not in the picker, not in the paste ranking. Refused in the sidecar with the engine's reason and greyed in the UI: transactions, plans, grid edits, import, schema and data compare, the activity monitor, find usages and rename, trace and the debugger, client certificates and Astra bundles. A profile with an SSH tunnel is not refused: the certificate is checked against the real name, and slice S8 proves the tunnel on every system. Count rows is refused in the menu (it would read every partition of the cluster). `cassandra ok` in `--self-test` opens a connection over canned frames and reads ten types with nested ones, so trimming is proven without a server | Hidden until the release gate (plan §12, S10); a refusal says more than a server's error |
-| Traits that ask instead of an engine's name (Phase D8 S4, 2026-12-23) | `EngineTraits` / `DialectTraits` hold what differs between engines | New in the webview: `databaseNoun` (database or keyspace), `consistency`, `queryTracing` (S7), `selectTopRows`, `countRowsRefusal`, `sharedSnippets`. `selectTopRows` made the explorer's label true: SQLite, MySQL, TiDB, DuckDB and ClickHouse script 100 rows, and the menu said 1000. New in the sidecar: `EngineTraits.AnswerSettlesStatement` and the `PrepareCommand` overload with the run's options, both without effect on the other engines | No `engine === "cassandra"` in shared code where a trait can say it. CQL's words stay out of the word lists the SQL engines share (`alias.ts`, `recognise.ts`): PER, TOKEN and BATCH are plain names there |
+| Traits that ask instead of an engine's name (Phase D8 S4, 2026-12-23) | `EngineTraits` / `DialectTraits` hold what differs between engines | New in the webview: `databaseNoun` (database or keyspace), `consistency`, `queryTracing` (S7), `selectTopRows`, `countRowsRefusal`, `sharedSnippets`, `foreignKeysRefusal` and `typeFields` (S5). `selectTopRows` made the explorer's label true: SQLite, MySQL, TiDB, DuckDB and ClickHouse script 100 rows, and the menu said 1000. New in the sidecar: `EngineTraits.AnswerSettlesStatement` and the `PrepareCommand` overload with the run's options, both without effect on the other engines | No `engine === "cassandra"` in shared code where a trait can say it. CQL's words stay out of the word lists the SQL engines share (`alias.ts`, `recognise.ts`): PER, TOKEN and BATCH are plain names there |
 
 ### TiDB release gate (Phase D7, exposed 2026-12-14)
 

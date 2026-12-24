@@ -372,7 +372,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     {
         var catalog = await objects.DependenciesAsync(p, ct).ConfigureAwait(false);
         var s = sessions.Get(p.SessionId);
-        if (!RulesFor(s.Provider.Engine).DependenciesFromText || s.Provider.References is not { } finder)
+        // The finder first: an engine without one (Cassandra) has no rename rules to ask for either, and its catalog's list is the whole answer.
+        if (s.Provider.References is not { } finder || !RulesFor(s.Provider.Engine).DependenciesFromText)
             return catalog;
         var db = p.Object.Database ?? s.Database;
         if (db == null) return catalog;

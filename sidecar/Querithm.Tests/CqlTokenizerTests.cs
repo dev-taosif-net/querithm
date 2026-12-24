@@ -200,6 +200,17 @@ public class CqlTokenizerTests
     [InlineData("\u00E9", "\"\u00E9\"")]
     public void A_name_is_quoted_only_when_it_must_be(string name, string written) => Assert.Equal(written, CqlKeywords.Name(name));
 
+    /// <summary>A type and a function cannot have some words bare that a table can. The same against real servers: CassandraMetadataIntegrationTests.</summary>
+    [Theory]
+    [InlineData("addr", "addr", "addr", "addr")]
+    [InlineData("complex", "complex", "\"complex\"", "complex")]
+    [InlineData("text", "text", "\"text\"", "text")]
+    [InlineData("json", "json", "\"json\"", "\"json\"")]
+    [InlineData("key", "key", "key", "\"key\"")]
+    [InlineData("table", "\"table\"", "\"table\"", "\"table\"")]
+    public void A_type_and_a_function_have_words_of_their_own_to_quote(string name, string table, string type, string routine) =>
+        Assert.Equal((table, type, routine), (CqlKeywords.Name(name), CqlKeywords.TypeName(name), CqlKeywords.RoutineName(name)));
+
     /// <summary>Random pieces of CQL in random order: the tokens always cover the text, and nothing throws or runs on.</summary>
     [Fact]
     public void Random_text_never_throws()

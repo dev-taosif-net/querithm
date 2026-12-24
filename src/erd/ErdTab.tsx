@@ -11,7 +11,7 @@ import { useToolTabs } from "../store/toolTabs";
 import { useDetails } from "../store/objectDetails";
 import { toolSession, useToolSnapshot } from "../store/snapshots";
 import { useProfiles } from "../store/profiles";
-import { dialectOf } from "../engines";
+import { dialectOf, engineTraits } from "../engines";
 import { toast } from "../store/ui";
 import { rpc } from "../ipc/client";
 import { saveBytes } from "../app/saveBytes";
@@ -191,6 +191,8 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
   const countingRows = useBusyKey(rowsKey);
   const exportingSvg = useBusyKey(exportKey("svg"));
   const exportingPng = useBusyKey(exportKey("png"));
+  // Two things an engine may not have (Cassandra): foreign keys to draw, and a count that reads less than the whole cluster.
+  const { foreignKeysRefusal, countRowsRefusal } = engineTraits(profile?.engine);
   // Counting every table's rows, and drawing a large diagram to PNG, take seconds: the buttons and the status bar say so.
   const loadRowCounts = () => trackBusy(rowsKey, `Counting rows of ${graph.nodes.length} tables…`, countRows, { short: "Counting…" });
 
@@ -273,7 +275,7 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
             <button className="q-btn h-[22px]" onClick={() => setSelected([])}>Clear selection ({selected.length})</button>
           )}
           <button className="q-btn h-[22px]" disabled={selected.length < 2} title="Shift+Click tables to select them" onClick={generateJoin}>Generate SELECT</button>
-          <button className="q-btn h-[22px]" aria-disabled={countingRows || undefined} aria-busy={countingRows || undefined} onClick={() => void loadRowCounts()}>
+          <button className="q-btn h-[22px]" aria-disabled={countingRows || !!countRowsRefusal || undefined} aria-busy={countingRows || undefined} title={countRowsRefusal ?? undefined} onClick={() => !countRowsRefusal && void loadRowCounts()}>
             <BusyButtonContent busy={countingRows} label="Load row counts" busyLabel="Counting…" />
           </button>
           <button className="q-btn h-[22px]" disabled={!positions} aria-disabled={exportingSvg || undefined} aria-busy={exportingSvg || undefined} onClick={() => void exportAs("svg")}>
@@ -293,8 +295,8 @@ export const ErdTab = memo(function ErdTab({ tool }: { tool: ToolTab }) {
           <div className="h-full flex items-center justify-center text-muted text-xs">{mode === "query" ? "The statement at the cursor references no tables of this database." : "No tables here."}</div>
         ) : (
           <>
-            {graph.edges.length === 0 && graph.nodes.length > 1 && (
-              <div className="absolute z-10 top-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-muted text-[11px]">No foreign keys in this schema</div>
+            {graph.edges.length === 0 && (graph.nodes.length > 1 || foreignKeysRefusal) && (
+              <div className="absolute z-10 top-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-muted text-[11px]">{foreignKeysRefusal ?? "No foreign keys in this schema"}</div>
             )}
             {unreadError !== undefined && (
               <div role="alert" className="absolute z-10 bottom-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-panel border border-line text-err text-[11px]">The columns of {unread.toLocaleString()} tables could not be read: {unreadError} <button className="q-btn h-[20px] ml-1" onClick={readAgain}>Retry</button></div>

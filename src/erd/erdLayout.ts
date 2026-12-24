@@ -5,11 +5,14 @@ import type { Dialect, FkColumnPair, SchemaSnapshot, SnapFk, SnapObject } from "
 import { reservedWords } from "../editor/completion/keywords";
 import { quoteIdentifier } from "../editor/completion/quoteIdentifier";
 import { DIALECTS } from "../engines";
+import { keyRoleText } from "../explorer/keyRole";
 export { statementTables } from "./erdScope";
 
 export interface ErdColumn {
   name: string;
   type: string;
+  /** The column's part in the key where the engine has one ("partition key 1"); shown after the type and never cut off. */
+  role?: string;
   pk: boolean;
   fk: boolean;
   notNull: boolean;
@@ -123,8 +126,11 @@ function fkColumns(snap: SchemaSnapshot): Map<number, Set<string>> {
 }
 
 export function nodeSize(name: string, columns: ErdColumn[]): { width: number; height: number } {
-  const longest = Math.max(name.length + 4, ...columns.map((c) => c.name.length + c.type.length + 6));
-  return { width: Math.min(MAX_W, Math.max(MIN_W, longest * CHAR_W + 24)), height: HEADER_H + Math.max(1, columns.length) * ROW_H + 6 };
+  const roleOf = (c: ErdColumn) => (c.role ? c.role.length + 3 : 0); // " · " before it
+  const longest = Math.max(name.length + 4, ...columns.map((c) => c.name.length + c.type.length + roleOf(c) + 6));
+  // The role comes on top of the widest card, so that a name and a type have the room there they have without one.
+  const max = MAX_W + Math.max(0, ...columns.map(roleOf)) * CHAR_W;
+  return { width: Math.min(max, Math.max(MIN_W, longest * CHAR_W + 24)), height: HEADER_H + Math.max(1, columns.length) * ROW_H + 6 };
 }
 
 /** The diagram for a set of tables: cards (all columns, or only key columns when compact) and FK edges between them. */
@@ -137,7 +143,7 @@ export function buildGraph(snap: SchemaSnapshot, ids: Set<number>, compact: bool
     const o = tables.get(id);
     if (!o) continue;
     const fks = fkCols.get(id) ?? new Set<string>();
-    const all: ErdColumn[] = (o.columns ?? []).map((c) => ({ name: c.name, type: c.type, pk: c.pk, fk: fks.has(c.name.toLowerCase()), notNull: !c.nullable }));
+    const all: ErdColumn[] = (o.columns ?? []).map((c) => ({ name: c.name, type: c.type, role: keyRoleText(c) ?? undefined, pk: c.pk, fk: fks.has(c.name.toLowerCase()), notNull: !c.nullable }));
     const columns = compact ? all.filter((c) => c.pk || c.fk) : all;
     const hidden = [...(adj.get(id) ?? [])].filter((n) => !ids.has(n) && tables.has(n)).length;
     nodes.push({ id, schema: o.schema, name: o.name, columns, columnCount: all.length, hidden, ...nodeSize(`${o.schema}.${o.name}`, columns) });
