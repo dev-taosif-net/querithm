@@ -34,15 +34,15 @@ export interface TokenStream {
   code: Token[];
   /** Comment tokens, sorted by start. */
   comments: Token[];
-  /** Code tokens that are DECLARE / CREATE / ALTER words or GO separators, sorted (fast batch/declaration lookup). */
+  /** Code tokens that are DECLARE / CREATE / ALTER words or GO separators, sorted (fast batch/declaration lookup). CQL: the BATCH words too. */
   marks: Token[];
 }
 
-function isMark(t: Token): boolean {
+function isMark(t: Token, dialect: Dialect): boolean {
   if (t.kind === "go") return true;
   if (t.kind !== "keyword" && t.kind !== "ident") return false;
   const u = t.upper;
-  return u === "DECLARE" || u === "CREATE" || u === "ALTER";
+  return u === "DECLARE" || u === "CREATE" || u === "ALTER" || (u === "BATCH" && dialect === "cql");
 }
 
 const C_NL = 10, C_CR = 13, C_SP = 32, C_TAB = 9;
@@ -721,7 +721,7 @@ function fullLex(text: string, dialect: Dialect, ansi = false): TokenStream {
   const code: Token[] = [];
   const comments: Token[] = [];
   try { lexFrom(text, 0, dialect, code, comments, undefined, rulesOf(dialect, ansi)); } catch { /* tolerant */ }
-  const stream: TokenStream = { text, dialect, code, comments, marks: code.filter(isMark) };
+  const stream: TokenStream = { text, dialect, code, comments, marks: code.filter((t) => isMark(t, dialect)) };
   if (ansi) stream.ansi = true;
   return stream;
 }
@@ -795,7 +795,7 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
   const oldTarget = sync.at >= 0 ? sync.at - delta : Infinity;
   const marks: Token[] = [];
   for (const m of old.marks) { if (m.start < r) marks.push(m); else break; }
-  for (const t of newC) if (isMark(t)) marks.push(t);
+  for (const t of newC) if (isMark(t, old.dialect)) marks.push(t);
   if (sync.at >= 0) {
     let i = firstStartingAtOrAfter(old.marks, oldTarget);
     for (; i < old.marks.length; i++) marks.push(old.marks[i]);

@@ -248,7 +248,7 @@ describe("lexer: token stream cache", () => {
   // The re-lex restarts at the run of non-space characters holding an edit, not at its line (completion audit M16):
   // random edits on one long line and on GO lines, every dialect, must still give a fresh tokenization's tokens.
   it("incremental re-lex mid-line matches a fresh tokenization (random edits, every dialect)", () => {
-    const pieces = ["'", '"', "`", "[", "]", "--", "/*", "*/", "$$", "$1", ":x", "::", "q'[", "N'", "E'\\'", "#", " ", "\n", "GO", "\nGO\n", "GO 2", "x", "1.5", "-", "(", ")", ";", "@v", "\r\n", "1h", "P1Y", "a50e8400-e29b-41d4-a716-446655440000"];
+    const pieces = ["'", '"', "`", "[", "]", "--", "/*", "*/", "$$", "$1", ":x", "::", "q'[", "N'", "E'\\'", "#", " ", "\n", "GO", "\nGO\n", "GO 2", " BATCH ", "x", "1.5", "-", "(", ")", ";", "@v", "\r\n", "1h", "P1Y", "a50e8400-e29b-41d4-a716-446655440000"];
     let seed = 7;
     const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
     for (const d of ["tsql", "pg", "mySql", "sqlite", "duckDb", "oracle", "clickHouse", "cql"] as const) {
@@ -264,7 +264,7 @@ describe("lexer: token stream cache", () => {
         const s = getStream(text, d);
         const fresh = tokenize(text, d);
         expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start)), `${d} edit ${e} at ${pos}: -${del} +${JSON.stringify(ins)}`).toEqual(shape(fresh));
-        const marks = fresh.filter((t) => t.kind === "go" || ((t.kind === "keyword" || t.kind === "ident") && ["DECLARE", "CREATE", "ALTER"].includes(t.upper)));
+        const marks = fresh.filter((t) => t.kind === "go" || ((t.kind === "keyword" || t.kind === "ident") && ["DECLARE", "CREATE", "ALTER", ...(d === "cql" ? ["BATCH"] : [])].includes(t.upper)));
         expect(s.marks.map((t) => t.start), `${d} marks after edit ${e}`).toEqual(marks.map((t) => t.start));
       }
     }

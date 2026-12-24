@@ -6,7 +6,7 @@
 import type { Dialect, SnapColumn, SnapObject } from "../../ipc/contract";
 import { foldIdentifier } from "../../engines";
 import { endsInMarker } from "./cqlParams";
-import { getStream, tokenize, type Token } from "./lexer";
+import { getStream, tokenize, type Token, type TokenStream } from "./lexer";
 import type { Clause, CursorContext, TableInScope } from "./types";
 
 /** What a column would be used for, which is what the table's key decides on (complete.ts columnGroup). */
@@ -302,18 +302,23 @@ interface Located {
   opened: boolean;
 }
 
-/** The statement that holds the token at `k`, the last one before the cursor. */
-function locate(text: string, T: readonly Token[], k: number): Located {
-  let end = -1;
-  for (let i = k; i >= 0; i--) {
-    const t = T[i];
-    if (end < 0 && t.kind === "punct" && t.value === ";") end = i;
-    if (t.kind !== "keyword" || t.upper !== "BATCH") continue;
-    if (is(T[i - 1], "APPLY")) { end = Math.max(end, i); break; }
-    if (is(T[i - 1], "BEGIN") || (is(T[i - 2], "BEGIN") && isWord(T[i - 1]))) return { from: inBatch(T, i, k), batch: true, opened: i === k };
+/**
+ * The statement that holds the token at `k`, the last one before the cursor. Runs on each keystroke, so nothing here passes
+ * over the script: whether a batch is open is told by the BATCH words (`marks`), and the rest looks back to one start.
+ */
+function locate(text: string, { code: T, marks }: TokenStream, k: number): Located {
+  let applied = -1;
+  for (let m = k < 0 ? -1 : lastBefore(marks, T[k].end); m >= 0 && applied < 0; m--) {
+    if (marks[m].kind !== "keyword" || marks[m].upper !== "BATCH") continue;
+    const i = lastBefore(T, marks[m].start + 1);
+    if (is(T[i - 1], "APPLY")) applied = i;
+    else if (is(T[i - 1], "BEGIN") || (is(T[i - 2], "BEGIN") && isWord(T[i - 1]))) return { from: inBatch(T, i, k), batch: true, opened: i === k };
   }
-  let from = end + 1;
-  for (let i = k; i > from; i--) if (startsLine(text, T[i], T[i - 1].end, T[i - 1])) from = i;
+  let from = k + 1;
+  while (from > applied + 1 && sign(T[from - 1]) !== ";") {
+    from--;
+    if (from > 0 && startsLine(text, T[from], T[from - 1].end, T[from - 1])) break;
+  }
   return { from, batch: false, opened: false };
 }
 
@@ -833,7 +838,7 @@ export function comparingWords(type: string | null, view: boolean, dialect: Dial
 
 /** What scan() answers for such a dialect. */
 export function scanSingleTable(text: string, offset: number, dialect: Dialect): CursorContext {
-  const { code: T, comments } = getStream(text, dialect);
+  const stream = getStream(text, dialect), { code: T, comments } = stream;
   let k = lastBefore(T, offset);
   const cur: Token | undefined = T[k], comment: Token | undefined = comments[lastBefore(comments, offset)];
   const ctx: CursorContext = { clause: "unknown", statementStart: offset, statementEnd: offset, tablesInScope: [], ctes: [], variables: [], prefix: "", prefixStart: offset, inStringOrComment: false };
@@ -850,7 +855,7 @@ export function scanSingleTable(text: string, offset: number, dialect: Dialect):
       ctx.prefixStart = cur.kind === "qident" ? cur.start + 1 : cur.start;
     } else if (cur.kind === "param" && cur.value.startsWith(":")) {
       word = cur;
-      const from = locate(text, T, k).from;
+      const from = locate(text, stream, k).from;
       // The name of a marker is the user's own; `{'k':no|` is a value after the map's ':'.
       if (endsInMarker(T.slice(from, k + 1))) ctx.slot = "name";
       ctx.prefixStart = ctx.slot ? cur.start : cur.start + 1;
@@ -859,7 +864,7 @@ export function scanSingleTable(text: string, offset: number, dialect: Dialect):
     if (word) { ctx.prefix = text.slice(ctx.prefixStart, offset); k--; }
   }
 
-  const at = locate(text, T, k);
+  const at = locate(text, stream, k);
   const b = T.slice(at.from, k + 1).concat(code);
   const tail = rest(text, T, k + (word ? 2 : 1), word?.end ?? offset);
   const fold = (t: Token) => foldIdentifier(t.value, t.kind === "qident", dialect);

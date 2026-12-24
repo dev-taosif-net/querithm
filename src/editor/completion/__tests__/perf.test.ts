@@ -5,7 +5,7 @@ import { complete } from "../complete";
 import { countReads, farPasses } from "./fixtures/countReads";
 import { clearTokenCache, getStream, tokenize } from "../lexer";
 import { semanticSpans } from "../scanner";
-import { hugeSchema, hugeSchemaStatements, LARGE_SCHEMA_ENGINES, LARGE_SCHEMA_STATEMENTS, largeSchema } from "./fixtures/largeSchema";
+import { hugeSchema, hugeSchemaStatements, LARGE_SCHEMA_ENGINES, largeSchema, largeSchemaStatements } from "./fixtures/largeSchema";
 
 const BLOCK = (i: number) => `
   DECLARE @v${i} int = ${i};
@@ -232,7 +232,7 @@ describe("performance", () => {
     const { snapshot, loginSchema } = largeSchema(d);
     const idx = buildSchemaIndex(snapshot, d, ["db"], loginSchema);
     if (STRICT) {
-      for (const sql of LARGE_SCHEMA_STATEMENTS) {
+      for (const sql of largeSchemaStatements(d)) {
         const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: idx });
         for (let w = 0; w < 10; w++) run();
         within5ms(Array.from({ length: 150 }, () => { const s = performance.now(); run(); return performance.now() - s; }), `${d}: ${sql}`);
@@ -241,7 +241,7 @@ describe("performance", () => {
     // The 500 best come from names sorted once (nameIndex.ts): the objects themselves are read for the rows alone, and for
     // the word's one ranking; matching and ranking each of them read its name five times over.
     const names = countReads(snapshot.objects, "name");
-    for (const sql of LARGE_SCHEMA_STATEMENTS) {
+    for (const sql of largeSchemaStatements(d)) {
       const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: idx }).items.length;
       run(); // the names are sorted, and the first JOIN indexes the columns by name, once
       names.reads = 0;
@@ -253,7 +253,7 @@ describe("performance", () => {
     const some = { ...snapshot, objects: snapshot.objects.slice(0, 1900), fks: [] };
     const columns = countReads(some.objects, "columns");
     const small = buildSchemaIndex(some, d, ["db"], loginSchema);
-    for (const sql of LARGE_SCHEMA_STATEMENTS) {
+    for (const sql of largeSchemaStatements(d)) {
       const run = () => complete({ text: sql, offset: sql.length, dialect: d, schema: small }).items.length;
       run();
       columns.reads = 0;
@@ -268,7 +268,7 @@ describe("performance", () => {
     const { buildSchemaIndex } = await import("../schemaIndex");
     const { snapshot, loginSchema } = hugeSchema(d);
     const idx = buildSchemaIndex(snapshot, d, ["db"], loginSchema);
-    const statements = hugeSchemaStatements(snapshot.objects[0].name);
+    const statements = hugeSchemaStatements(d, snapshot.objects[0].name);
     const run = (sql: string) => complete({ text: sql, offset: sql.length, dialect: d, schema: idx }).items.length;
     for (const sql of statements) {
       expect(run(sql), `${d}: ${sql}`).toBe(sql.endsWith("cud") ? run(sql) : 500); // and the slot's names are sorted
@@ -315,6 +315,37 @@ describe("performance", () => {
     expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
     expectNoPass(d, t, off);
     within5ms(times, `typing on one long line (${d})`);
+  });
+
+  // Phase D8: a CQL statement is read by a reader of its own (singleTable.ts), which also asks which keyspace a USE further
+  // up names. Neither may pass over the script on a keystroke.
+  it.each([[" ", "on one line"], ["\n", "on lines of their own"]])("tier-1 completion while typing in a 458 KB script of CQL (§14 #4), %j between its statements: %s", (between) => {
+    clearTokenCache();
+    const stmt = `SELECT order_id, status, total FROM orders WHERE customer_id = 8a3c2f10-5f0e-11ee-8c99-0242ac120002 AND status = 'x' ALLOW FILTERING;${between}`;
+    let t = `USE shop;${between}` + stmt.repeat(Math.ceil(458_000 / stmt.length));
+    let off = t.lastIndexOf("AND status", t.length >> 1) + 4;
+    complete({ text: t, offset: off, dialect: "cql", schema: IDX });
+    const lexed = newTokens("cql");
+    lexed(t);
+    let most = 0;
+    const times: number[] = [];
+    const word = "total";
+    for (let r = 0; r < 60; r++) {
+      t = t.slice(0, off) + word[r % word.length] + t.slice(off);
+      off++;
+      const s = performance.now();
+      const res = complete({ text: t, offset: off, dialect: "cql", schema: IDX });
+      times.push(performance.now() - s);
+      most = Math.max(most, lexed(t));
+      expect(res.context.clause).toBe("where");
+      if (r % word.length === word.length - 1) {
+        t = t.slice(0, off - word.length) + t.slice(off);
+        off -= word.length;
+      }
+    }
+    expect(most, "tokens lexed for one keystroke").toBeLessThan(KEYSTROKE_TOKENS);
+    expectNoPass("cql", t, off);
+    within5ms(times, "typing in a script of CQL");
   });
 
   // Code audit 2026-11-26, H13: in a PostgreSQL `$$` body not closed yet, the body (the document's tail) was lexed
