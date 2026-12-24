@@ -151,7 +151,7 @@ public class IdleMemoryTrimTests
     [Fact]
     public async Task The_real_timer_stops_when_disposed()
     {
-        var trim = new IdleMemoryTrim(Log.Null);
+        var trim = new IdleMemoryTrim(Log.Null, () => false, () => 0);
         await trim.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 }

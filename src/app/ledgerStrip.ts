@@ -151,6 +151,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     const el = i >= 0 ? chipAt(i) : undefined;
     if (i === latest.current.selectedIndex) keep.current = true;
     if (!s || !el || s.clientWidth <= 0) return;
+    if (latest.current.inView) latest.current.inView.current = i; // the next measure says it exactly; chips may arrive before it
     const to = revealLeft(el.offsetLeft, el.offsetWidth, s.scrollLeft, s.clientWidth, s.scrollWidth - s.clientWidth);
     if (Math.abs(to - s.scrollLeft) >= 1) s.scrollLeft = to;
   }, []);

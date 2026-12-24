@@ -52,7 +52,7 @@ public sealed class IdleMemoryTrim : IAsyncDisposable
     /// collection's pause (sidecar audit 2026-11-30).
     /// </param>
     /// <param name="released">The bytes of kept values the engine has let go of since its start.</param>
-    public IdleMemoryTrim(ILogger log, Func<bool>? busy = null, Func<long>? released = null)
+    public IdleMemoryTrim(ILogger log, Func<bool> busy, Func<long> released)
         : this(log, () => GC.GetTotalAllocatedBytes(false), () => GC.GetGCMemoryInfo().TotalCommittedBytes, Collect, start: true, busy, released) { }
 
     /// <summary>Tests: the counters and the collection are given, and <see cref="Tick"/> is driven by hand.</summary>
@@ -96,7 +96,8 @@ public sealed class IdleMemoryTrim : IAsyncDisposable
         var released = _released();
         if (released != _lastReleased)
         {
-            // What was let go was alive at the last trim, or came after it: either way it is no longer part of the floor.
+            // What was alive at the last trim is no longer part of the floor. Values kept and let go since then count
+            // twice (their growth, and here), which costs at most one collection too many per MinGrowthBytes of them.
             _baseline -= released - _lastReleased;
             _lastReleased = released;
             _quiet = 0;

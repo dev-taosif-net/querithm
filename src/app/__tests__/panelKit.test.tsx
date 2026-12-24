@@ -736,6 +736,14 @@ describe("Chips: a ledger of thousands draws the chips around the view", () => {
     expect(lay.inView()).toContain("s499");
     unmount();
 
+    // The same, with the selection drawn first and the next chips before the strip's next measure.
+    const between = render(wrap(500, "s0"));
+    lay.flush();
+    between.rerender(wrap(500, "s499"));
+    between.rerender(wrap(560, "s499"));
+    expect(drawn()).toContain("s499");
+    between.unmount();
+
     const next = render(wrap(500, "s300"));
     lay.flush();
     act(() => screen.getByRole("tab", { name: "Result set 301" }).focus());
