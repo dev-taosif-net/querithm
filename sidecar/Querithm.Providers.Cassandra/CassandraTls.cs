@@ -27,6 +27,7 @@ internal static class CassandraTls
             await tls.DisposeAsync().ConfigureAwait(false);
             if (ct.IsCancellationRequested) throw;
             if (refused is { } reason) throw new CassandraTlsException(reason, ex);
+            if (watched.First is null && endpoint.Dial != null) throw new CassandraConnectException(NoAnswerThroughTunnel(endpoint), ex);
             // A TLS server's first byte is a record type (20 to 23); Cassandra without encryption answers with an error frame or
             // hangs up. Read from the wire, so the answer does not depend on how each system's TLS library words it.
             throw watched.First is null or < 20 or > 23
@@ -34,6 +35,13 @@ internal static class CassandraTls
                 : new CassandraConnectException($"The TLS connection could not be set up: {TlsCertificateClassifier.CleanDetail(TlsCertificateClassifier.DeepestInnerMessage(ex) ?? ex.Message)}", ex);
         }
     }
+
+    /// <summary>
+    /// An SSH forward accepts every connection and then closes it when the SSH server cannot reach the address, so a node that is
+    /// down looks like one that hangs up. That says nothing about encryption, and no other mode is suggested for it.
+    /// </summary>
+    internal static string NoAnswerThroughTunnel(CassandraEndpoint endpoint) =>
+        $"The connection closed before {endpoint} answered. The SSH server may not reach that address: check the host and the port as the SSH server knows them, and that the server is running.";
 
     /// <summary>What the handshake is told; <paramref name="refused"/> hears why the certificate failed the profile's rule.</summary>
     internal static SslClientAuthenticationOptions Options(CassandraEndpoint endpoint, Action<TlsCertReason> refused) => new()

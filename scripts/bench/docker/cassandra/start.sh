@@ -7,6 +7,7 @@
 #   2. with QUERITHM_TLS_SAN set, makes a CA and a server certificate for those names (once, kept in the data volume) and
 #      lets port 9042 accept TLS only. Nothing is committed; tests read the CA with `docker exec … cat $tls/ca.crt`;
 #   3. starts the image's own entrypoint, and setup.sh beside it: roles, seed data, then the ready marker.
+# With QUERITHM_CLUSTER set the container is one node of the three-node cluster, and signs users in with the other two down.
 # It stays the first process on purpose. Cassandra answers an out-of-memory error with `kill -9` on itself, and Linux ignores
 # that signal for a container's first process: the broken node would stay up. This way the container ends when Java ends.
 # Safe to run again (container restart, or a new container on the same volume).
@@ -61,6 +62,13 @@ set_key auto_snapshot false
 set_key materialized_views_enabled true
 set_key user_defined_functions_enabled true
 set_key sasi_indexes_enabled true
+if [ -n "${QUERITHM_CLUSTER:-}" ]; then
+  # No role changes there. Read again for nearly every statement, a role would keep all of them waiting for a node that is paused.
+  set_key roles_validity 1h
+  # Roles are read from two replicas of three by default: the last node standing would sign nobody in. The line is a comment there.
+  grep -q '^# auth_read_consistency_level:' "$yaml" || { echo "querithm: cassandra.yaml has no auth_read_consistency_level" >&2; exit 1; }
+  sed -i 's/^# auth_read_consistency_level:.*/auth_read_consistency_level: LOCAL_ONE/' "$yaml"
+fi
 if [ -n "${QUERITHM_TLS_SAN:-}" ]; then
   make_certificate
   # The whole block is replaced, up to its first empty line: server_encryption_options has keys of the same names.

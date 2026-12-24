@@ -4,6 +4,7 @@
 #   f="docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra"
 #   $f exec -T cassandra50 bash /opt/querithm/check.sh
 #   $f restart cassandra50 && $f up -d --wait cassandra50 && $f exec -T cassandra50 bash /opt/querithm/check.sh
+# On a node of the three-node cluster (--profile cassandra-cluster, cassandra-n1 to cassandra-n3) it checks the cluster instead of the seed.
 set -uo pipefail
 work=/tmp/querithm
 failed=0
@@ -18,6 +19,15 @@ check "querithm signs in" "$CASSANDRA_VERSION" cql admin -e 'SELECT release_vers
 check "querithm is a superuser" "True" cql admin -e "SELECT is_superuser FROM system_auth.roles WHERE role = 'querithm'"
 check "the default superuser is gone" "0 rows" cql admin -e "SELECT role FROM system_auth.roles WHERE role = 'cassandra'"
 check "the default superuser cannot sign in" "Provided username cassandra and/or password are incorrect" cql default -e 'SELECT key FROM system.local'
+
+if [ -n "${QUERITHM_CLUSTER:-}" ]; then
+  check "three nodes are up" "[3 of 3]" bash -c "nodetool status -r | awk '/^[UD][NLJM] / { all++ } /^UN / { up++ } END { print \"[\" up+0 \" of \" all+0 \"]\" }'"
+  check "they agree on the schema" "[1]" bash -c "nodetool describecluster | awk '/Schema versions:/ { on = 1; next } on && /\[/ { n++ } /^Stats for all nodes/ { exit } END { print \"[\" n+0 \"]\" }'"
+  check "system_auth has three replicas" "'datacenter1': '3'" cql admin -e "DESCRIBE KEYSPACE system_auth"
+  check "all three have the roles" "querithm_ro" cql admin -e "CONSISTENCY ALL; SELECT role FROM system_auth.roles WHERE role = 'querithm_ro'"
+  [ "$failed" = 0 ] && echo "all checks passed"
+  exit "$failed"
+fi
 
 check "querithm_ro reads querithm" "ordinary values" cql ro -e 'SELECT about FROM querithm.all_types WHERE id = 1'
 check "querithm_ro reads \"QuerithmMixed\"" "a reserved word" cql ro -e 'SELECT "select" FROM "QuerithmMixed"."OrderItems"'

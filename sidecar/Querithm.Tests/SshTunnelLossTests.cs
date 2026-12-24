@@ -1,0 +1,325 @@
+using Querithm.Contract;
+using Querithm.Core;
+using Querithm.Core.Execution;
+using Querithm.Core.Sessions;
+using Querithm.Core.Ssh;
+using Querithm.Core.Store;
+using Querithm.Host;
+using Querithm.Tests.Fakes;
+using Querithm.Tests.Integration;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// §7: a run whose connection went because its SSH tunnel did says so, once, for every engine that can go through one. Before,
+/// it named only the lost connection, and the user looked for the fault at the database server. A tunnel that is up says
+/// nothing, whatever ended the connection. The connections are fakes whose state breaks with the loss, as the drivers' does;
+/// ClickHouse's stays open (HTTP has no connection to lose), so it has cases of its own with its real provider.
+/// </summary>
+public sealed class SshTunnelLossTests
+{
+    const string Insert = "INSERT INTO orders (id) VALUES (1)", Select = "SELECT id FROM orders";
+    static readonly TimeSpan Grace = TimeSpan.FromMilliseconds(300);
+
+    /// <summary>Every engine but the two that open a file and ClickHouse; a new one is here by itself.</summary>
+    static readonly Engine[] OverSsh = [.. Enum.GetValues<Engine>().Where(e => e is not (Engine.Sqlite or Engine.DuckDb or Engine.ClickHouse))];
+
+    public static TheoryData<Engine> Engines => new(OverSsh);
+    public static TheoryData<Engine> WithTransactions => new(OverSsh.Where(e => e != Engine.Cassandra));
+
+    public static TheoryData<Engine, bool> Cancels
+    {
+        get
+        {
+            var all = new TheoryData<Engine, bool>();
+            foreach (var engine in OverSsh)
+                foreach (var stops in new[] { true, false }) all.Add(engine, stops);
+            return all;
+        }
+    }
+
+    sealed class Rig : IAsyncDisposable
+    {
+        readonly string _dir = Directory.CreateTempSubdirectory("qtunnel-").FullName;
+        readonly SessionManager _sessions;
+        readonly ExecutionService _executions;
+        readonly CapturingNotifier _notifier = new();
+        readonly string _sid;
+        readonly LocalStore _store = LocalStore.InMemory();
+        readonly ProfileStore _profiles;
+        readonly Profile _profile;
+
+        public FakeDbProvider Provider { get; } = new();
+        public FakeForwards Forwards { get; }
+
+        public Rig(Engine engine)
+        {
+            var real = EngineSetup.Providers(_dir).Single(p => p.Engine == engine);
+            Assert.Contains(LocationKind.Server, real.Traits.Locations);
+            Provider.As(engine, real.Language);
+            _profiles = new ProfileStore(_store);
+            _profile = _profiles.Save(new Profile { Id = "", Name = "fake", Engine = engine, Host = "db.example.test", Port = 1, Auth = AuthKind.Password, Username = "u", Ssh = FakeForwards.Bastion });
+            var tunnels = new SshTunnelManager(new KnownHosts(Path.Combine(_dir, "known_hosts")), Log.Null);
+            Forwards = new FakeForwards(tunnels);
+            _sessions = new SessionManager(_profiles, new ProviderRegistry([Provider]), _notifier, Log.Null) { Tunnels = tunnels };
+            _executions = new ExecutionService(_sessions, new CapturingFrames(), _notifier, new HistoryStore(_store), Log.Null) { CancelGrace = Grace, StuckLimit = Grace, FrameDrainLimit = Grace };
+            _sid = _sessions.Open(new SessionOpenParams { ProfileId = _profile.Id, Secret = "x" }).SessionId;
+        }
+
+        public string Start(string sql) =>
+            _executions.Execute(new QueryExecuteParams { SessionId = _sid, Sql = sql, Options = new ExecuteOptions { NoHistory = true, ConfirmedDestructive = true } }).ExecutionId!;
+
+        public void Cancel(string id) => _executions.Cancel(id);
+
+        /// <summary>As the Tx button does.</summary>
+        public Task BeginAsync() => _sessions.TxAsync(_sid, "begin", CancellationToken.None);
+
+        /// <summary>As saving other connection settings does; then another tab opens with them, so the credentials are there again.</summary>
+        public void EditAndOpenAnotherTab()
+        {
+            _sessions.ForgetCredentials(_profile.Id);
+            _profiles.Save(_profile with { Host = "db.other.test" });
+            _sessions.Open(new SessionOpenParams { ProfileId = _profile.Id, Secret = "x" });
+        }
+
+        /// <summary>The profiles cannot be read any more; saving another one first makes the sessions read theirs again.</summary>
+        public void LoseProfiles()
+        {
+            _profiles.Save(_profile with { Id = "", Name = "another" });
+            using var c = _store.Open();
+            c.Cmd("ALTER TABLE profile RENAME TO profile_gone").ExecuteNonQuery();
+        }
+
+        public void FindProfiles()
+        {
+            using var c = _store.Open();
+            c.Cmd("ALTER TABLE profile_gone RENAME TO profile").ExecuteNonQuery();
+        }
+
+        public async Task<(ExecState State, string[] Warnings)> End(string id)
+        {
+            var done = await _notifier.WaitDone(id, TestTime.Ms(10_000));
+            return (done.State, [.. _notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id && m.Severity == Severity.Warning).Select(m => m.Message)]);
+        }
+
+        public Task<(ExecState State, string[] Warnings)> Run(string sql) => End(Start(sql));
+
+        public async ValueTask DisposeAsync()
+        {
+            await _executions.DisposeAsync();
+            await _sessions.DisposeAsync();
+            Forwards.Dispose();
+            try { Directory.Delete(_dir, true); } catch { /* temp */ }
+        }
+    }
+
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_run_that_lost_its_tunnel_says_so_once_and_the_next_one_opens_another(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            rig.Forwards.Last.Cut();
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal(["The SSH tunnel closed. The next run opens it again.", ExecutionService.WriteOutcomeUnknown], warnings);
+        (state, warnings) = await rig.Run(Select);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal([ExecutionService.TunnelClosed], warnings);
+        Assert.Equal(2, rig.Forwards.Opened.Count);
+
+        rig.Provider.Handler = (_, _) => Task.FromResult(FakeResult.None);
+        (state, warnings) = await rig.Run(Select);
+        Assert.Equal(ExecState.Done, state);
+        Assert.Empty(warnings);
+        Assert.Equal(3, rig.Forwards.Opened.Count);
+    }
+
+    [Theory, MemberData(nameof(WithTransactions))]
+    public async Task A_transaction_that_went_with_the_tunnel_is_told_beside_it_each_once(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        await rig.BeginAsync();
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            rig.Forwards.Last.Cut();
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal([ExecutionService.TunnelClosed, "The connection was lost; any open transaction was rolled back by the server."], warnings);
+    }
+
+    /// <summary>The credentials are back, but the old tab still runs on what the edit left it: its next run is refused.</summary>
+    [Theory, MemberData(nameof(WithTransactions))]
+    public async Task A_transaction_whose_tunnel_an_edit_closed_is_not_promised_another_run(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        await rig.BeginAsync();
+        rig.EditAndOpenAnotherTab();
+        Assert.False(rig.Forwards.Last.Tunnel.Alive);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal([ExecutionService.TunnelClosedReconnect, "The connection was lost; any open transaction was rolled back by the server."], warnings);
+        Assert.Equal((ExecState.Failed, ""), Text(await rig.Run(Select)));
+        Assert.Single(rig.Forwards.Opened);
+    }
+
+    /// <summary>The run still ends, says what is in doubt and leaves the tab usable.</summary>
+    /// <param name="answered">The tunnel goes after the last answer, where the run is already ending; else under the statement.</param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_profile_that_cannot_be_read_when_the_tunnel_closed_does_not_stop_the_run_from_ending(bool answered)
+    {
+        await using var rig = new Rig(Engine.Pg);
+        void Lose()
+        {
+            rig.Forwards.Last.Cut();
+            rig.Provider.Opened.Last().Break();
+            rig.LoseProfiles();
+        }
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (answered || !cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            Lose();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        if (answered) rig.Provider.AfterBatch = _ => { Lose(); return Task.CompletedTask; };
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(answered ? ExecState.Done : ExecState.Failed, state);
+        Assert.Equal(answered ? [ExecutionService.TunnelClosedReconnect] : [ExecutionService.TunnelClosedReconnect, ExecutionService.WriteOutcomeUnknown], warnings);
+
+        rig.FindProfiles();
+        rig.Provider.AfterBatch = null;
+        rig.Provider.Handler = (_, _) => Task.FromResult(FakeResult.None);
+        Assert.Equal((ExecState.Done, ""), Text(await rig.Run(Select)));
+    }
+
+    /// <summary>The path that has no error to go by: every statement was answered, and the connection is gone when its state is read.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_tunnel_lost_after_the_last_answer_is_told_too(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        rig.Provider.AfterBatch = _ =>
+        {
+            rig.Forwards.Last.Cut();
+            rig.Provider.Opened.Last().Break();
+            return Task.CompletedTask;
+        };
+        var (state, warnings) = await rig.Run(Select);
+        Assert.Equal(ExecState.Done, state);
+        Assert.Equal([ExecutionService.TunnelClosed], warnings);
+    }
+
+    /// <summary>Also when the socket fails before SSH has noticed its own end: nothing waits for that, and nothing is guessed.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_server_that_went_away_behind_a_tunnel_that_is_up_does_not_blame_the_tunnel(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var (state, warnings) = await rig.Run(Insert);
+        Assert.Equal(ExecState.Failed, state);
+        Assert.Equal([ExecutionService.WriteOutcomeUnknown], warnings);
+        Assert.Equal(ExecState.Failed, (await rig.Run(Select)).State);
+        Assert.Single(rig.Forwards.Opened);
+    }
+
+    /// <param name="stops">The driver obeys the cancel; else Core closes the connection.</param>
+    [Theory, MemberData(nameof(Cancels))]
+    public async Task A_cancel_does_not_blame_the_tunnel(Engine engine, bool stops)
+    {
+        await using var rig = new Rig(engine);
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return FakeResult.None;
+            asked.TrySetResult();
+            if (stops) await Task.Delay(Timeout.Infinite, ct);
+            while (cmd.Fake.State == System.Data.ConnectionState.Open) await Task.Delay(10, CancellationToken.None); // no answer until the connection is closed under it
+            throw new IOException("The connection was closed.");
+        };
+        var id = rig.Start(Select);
+        await asked.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        rig.Cancel(id);
+        var (state, warnings) = await rig.End(id);
+        Assert.Equal(ExecState.Cancelled, state);
+        Assert.DoesNotContain(ExecutionService.TunnelClosed, warnings);
+        Assert.Single(rig.Forwards.Opened);
+    }
+
+    // ---------------------------------------------------------------- ClickHouse, over HTTP
+
+    /// <summary>
+    /// ClickHouse's own provider against a server that answers over HTTP. Its connection still says "open" when the tunnel under a
+    /// request is gone. It opens further sockets later, so the forward here takes them for Querithm's, as Windows and Linux tell it.
+    /// </summary>
+    [Fact]
+    public async Task ClickHouse_names_a_lost_tunnel_too_and_nothing_else()
+    {
+        if (OperatingSystem.IsMacOS()) return; // refused there with an SSH tunnel (EngineRegistryTests)
+        var asked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<Task> loses = () => Task.CompletedTask;
+        await using var server = new FakeClickHouseServer();
+        server.Respond = async (request, stream, ct) =>
+        {
+            if (request.Sql.Contains("orders", StringComparison.Ordinal)) await loses(); // and hangs up without an answer
+            else await FakeClickHouseServer.WriteRowsAsync(stream, [("one", "UInt8")], [[[1]]], ct: ct);
+        };
+        await using var h = new TestClickHouse.Host();
+        using var forwards = new FakeForwards(h.Services.Sessions.Tunnels!, server.Port);
+        h.Services.Sessions.Tunnels!.IsOwn = (_, _) => true;
+        var sid = await h.OpenAsync(new Profile
+        {
+            Id = "", Name = "ch-ssh", Engine = Engine.ClickHouse, Host = "db.internal", Port = 8123, Auth = AuthKind.Password, Username = "u",
+            DatabaseDefault = "db", TlsMode = TlsMode.Disable, TimeoutS = 5, Ssh = FakeForwards.Bastion,
+        }, "pw");
+        async Task<(ExecState State, string[] Warnings)> Run(string sql) => Told(await h.RunAsync(sid, sql, timeoutMs: TestTime.Ms(30_000)));
+
+        // The server alone hangs up.
+        Assert.Equal((ExecState.Failed, WriteOnly), Text(await Run(Insert)));
+        Assert.Equal((ExecState.Failed, ""), Text(await Run(Select)));
+        Assert.Single(forwards.Opened);
+
+        loses = () => { forwards.Last.Cut(); return Task.CompletedTask; };
+        Assert.Equal((ExecState.Failed, $"{ExecutionService.TunnelClosed}|{WriteOnly}"), Text(await Run(Insert)));
+        Assert.Equal((ExecState.Failed, ExecutionService.TunnelClosed), Text(await Run(Select)));
+        var next = await h.RunAsync(sid, "SELECT 1", timeoutMs: TestTime.Ms(30_000));
+        Assert.True(next.Done.State == ExecState.Done, next.Why);
+        Assert.Empty(Told(next).Warnings);
+        Assert.Equal(3, forwards.Opened.Count);
+
+        // A cancel: ClickHouse is asked to stop on a socket of its own.
+        loses = async () => { asked.TrySetResult(); await Task.Delay(TestTime.Of(TimeSpan.FromSeconds(20))); };
+        var id = (await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = Select })).ExecutionId!;
+        await asked.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });
+        var (state, warnings) = Told(await h.WaitAsync(id, TestTime.Ms(30_000)));
+        Assert.Equal(ExecState.Cancelled, state);
+        Assert.DoesNotContain(ExecutionService.TunnelClosed, warnings);
+    }
+
+    const string WriteOnly = ExecutionService.WriteOutcomeUnknown;
+
+    static (ExecState State, string[] Warnings) Told(TestClickHouse.Host.Ran ran) =>
+        (ran.Done.State, [.. ran.Messages.Where(m => m.Severity == Severity.Warning).Select(m => m.Message)]);
+
+    static (ExecState, string) Text((ExecState State, string[] Warnings) told) => (told.State, string.Join('|', told.Warnings));
+}

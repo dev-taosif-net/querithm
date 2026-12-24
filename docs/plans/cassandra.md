@@ -323,7 +323,7 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 - **Hostile replies.** Limits on frame size (the protocol allows 256 MB), column count, type depth and cell size, each with a test. Lengths from the server never size a buffer unchecked: the buffer grows as bytes arrive (a page of 10 rows can rightly reach 160 MB). An error may come on stream 0 instead of the request's. Paging state is opaque, never stored or logged.
 - **Redaction.** `PASSWORD = '…'` and `HASHED PASSWORD = '…'` should already be covered; test it. Add `OPTIONS = {'password': '…'}`, `LOGIN user 'pw'`, `$$…$$` values and `//` comments.
 - **Logs.** No query text and no row values.
-- **SSH (S8).** One socket per open, so the forward should admit it on macOS too, as for PostgreSQL. Prove it there; otherwise refuse macOS as ClickHouse does.
+- **SSH (S8, done).** One socket per open and none to cancel, so the forward admits it on macOS too, as for PostgreSQL. Verify full checks the server's own name.
 - **Not in the first version:** client certificates ("Signing in with a client certificate is not available for Cassandra yet."), Astra bundles ("Querithm cannot open an Astra secure connect bundle yet."), Kerberos, AWS SigV4.
 
 ## 9. When things fail
@@ -339,7 +339,8 @@ Tables that will **not** fail to compile and must be checked by hand: every `Par
 | Nodes disagree after DDL | Done, but not every node has it yet | Kept |
 | No clear answer to `USE`, or one that names another keyspace | The server sent a reply Querithm cannot read; the next run opens in the last keyspace it confirmed | Dropped |
 | Password changed or expired | Sign-in failed | Dropped |
-| SSH tunnel lost | The tunnel closed; the next run opens it again | Dropped |
+| SSH tunnel lost | The connection's error, then "The SSH tunnel closed. The next run opens it again." | Dropped |
+| Node not reachable from the SSH server | "The connection closed before host:port answered. The SSH server may not reach that address: …" No advice about encryption | – |
 | Malformed or oversized reply | The server sent a reply Querithm cannot read | Dropped |
 | Sidecar stops or restarts | §4 of the architecture, as for every engine | – |
 
@@ -367,7 +368,7 @@ other test runs: the times are noisy (up to about 2×), the yes/no answers are n
 | 9 | Tokenizer parity | 177 probes, **the same answer on both versions for all of them** (104 parse, 73 do not). §10.4 |
 | 10 | Is the missing-partition-key check ever wrong? | **Only on virtual tables of 5.0**, where filtering needs no `ALLOW FILTERING`: 12 false alarms in 113 statements. 4.1: 0 in 103, virtual tables included. Static columns, `IN`, `token()`, multi-column relations, views, old indexes, SASI and SAI: never wrong. **Ship it, silent on `system_views`, `system_virtual_schema` and any keyspace listed in `system_virtual_schema.keyspaces`** |
 | 11 | What can a read-only role read? | §10.5. All of `system_schema`, `system.local`, `system.peers`, `system_virtual_schema`, `system_traces` and every `DESCRIBE`, also for keyspaces it has no rights on. Not `system_views.*` |
-| 12 | Memory, start, 600 tables | **Memory:** 1.41–1.43 GiB (4.1) and 1.56–1.66 GiB (5.0) right after start; 1.76 and 1.94 of 2 GiB after the load tests. Both nodes fit in 4 GB. **Start:** 5.0 five cold starts: port open after 63–72 s, sign-in after 73–80 s; 4.1 two: 64–68 s and 75–80 s. **With three start options: 8–11 s until sign-in** (§10.6). **600 tables of 15 columns:** 314 s on 5.0, 250 s on 4.1 (about 0.5 s each; 8 connections do not help: 334 and 237 s). **With schema flushing off: 200 tables in 3.7 s and 3.9 s**, over 8 connections 2.5 s and 2.8 s. The metadata of 600 tables reads in 54–84 ms (9,000 columns, 532 KiB, one query). **S1 fixture:** first start with roles and 1M rows until healthy 58 s (5.0) and 47 s (4.1), later starts 13 s, 1.66–1.68 GiB each. 600 tables with schema flushing off, then `nodetool flush` and a restart: 18.4 s + 1.9 s + 20 s, all there afterwards |
+| 12 | Memory, start, 600 tables | **Memory:** 1.41–1.43 GiB (4.1) and 1.56–1.66 GiB (5.0) right after start; 1.76 and 1.94 of 2 GiB after the load tests. Both nodes fit in 4 GB. **Start:** 5.0 five cold starts: port open after 63–72 s, sign-in after 73–80 s; 4.1 two: 64–68 s and 75–80 s. **With three start options: 8–11 s until sign-in** (§10.6). **600 tables of 15 columns:** 314 s on 5.0, 250 s on 4.1 (about 0.5 s each; 8 connections do not help: 334 and 237 s). **With schema flushing off: 200 tables in 3.7 s and 3.9 s**, over 8 connections 2.5 s and 2.8 s. The metadata of 600 tables reads in 54–84 ms (9,000 columns, 532 KiB, one query). **S1 fixture:** first start with roles and 1M rows until healthy 58 s (5.0) and 47 s (4.1), later starts 13 s, 1.66–1.68 GiB each. 600 tables with schema flushing off, then `nodetool flush` and a restart: 18.4 s + 1.9 s + 20 s, all there afterwards. **S8 cluster:** three 5.0.9 nodes with a 512 MB heap: 1.08–1.09 GiB each right after start, 1.06–1.14 GiB during and after the suite, about 3.3 GiB together (limit 1.5 GiB each); 306 s until all three are healthy, since they join one after another |
 
 ### 10.2 How v4 describes types, and value bytes the spec does not say
 
@@ -511,7 +512,7 @@ A batch works as one QUERY text, with or without `;` between its statements, and
 
 ### 10.8 Not answered
 
-- Three nodes: agreement after DDL, down replicas, `LOCAL_QUORUM` (S8's cluster). `required`/`alive` was read from a one-node refusal only.
+- Three nodes: answered by S8 (`CassandraClusterTests`): down replicas with needed and alive, a partly written unlogged batch, a silent replica, a schema change one node has not seen. A counter update at ALL can come back as done although one replica stayed silent (5.0.9, `cqlsh` too). Not tried: `LOCAL_QUORUM` over two datacenters.
 - 4.0: not started. O2 lets it connect, CI does not cover it.
 - All times come from a shared, busy machine. Measure §13's targets again on the S1 fixture.
 
@@ -590,10 +591,10 @@ Updated after every merge into `dev`. A new session continues from here alone.
 | S4 | **Merged 2026-12-24** (`4951146`) | `cassandra/s4-engine` | On the branch: 4,830 sidecar tests of the touched suites passed, 0 failed, 166 skipped (they need servers); `CassandraIntegrationTests` and `CassandraClientTests` 38 of 38 on real 5.0.9 (TLS) and 4.1.12; Vitest `src` 11,782 passed, then the four folders of the last fix 8,079; `tsc` clean. Trimmed win-x64 publish: `cassandra ok`, exit 0; trim warnings 33 of 33. Published sidecar: linux-x64 +0.13 MiB, win-x64 +0.31 MiB (O5 allows 3). Not in the picker (`EngineRegistryTests`, `engines.test.ts`). Three review rounds: two important findings, both fixed (Run current statement sent one write out of a batch; an `AS$$` body was cut). On `dev` after the merge, the full gate: Vitest 12,068 passed; `dotnet test sidecar` 12,647 passed, 0 failed, 726 skipped (they need servers); `tsc` clean; completion baseline measured again, no accuracy lost |
 | S5 | **Merged 2026-12-24** | `cassandra/s5-metadata` | A refresh sends 16 statements for 1 and for 600 tables of 15 columns (`CassandraMetadataTests`); it was not timed. On the branch: 2,219 sidecar tests of the touched suites passed, 0 failed, 67 skipped (integration, run on their own); `CassandraIntegrationTests` 25 and `CassandraMetadataIntegrationTests` 12 on real 5.0.9 and 4.1.12; Vitest: explorer, menus, engines and Expand * 489 passed, ER diagram 233 passed; `tsc` clean. Three review rounds; the last round's fixes were read by the integrator. The other nine engines' integration suites run in CI |
 | S7 | **Merged 2026-12-24** | `cassandra/s7-consistency` | On the branch: 3,622 and 1,140 sidecar tests of the touched suites passed (a few are in both runs), 0 failed, 79 skipped (they need servers); `CassandraIntegrationTests` and `CassandraClientTests` 50 of 50 on real 5.0.9 and 4.1.12; Vitest 173 files, 4,477 passed; `tsc` clean. Three review rounds; the last round's fixes were read by the integrator. With it for every engine: the rows read before an error reach the grid (10 cases failed on the old loop). `PendingRowsIntegrationTests` for the server engines runs in CI first |
-| S8 | Started 2026-12-24 | `cassandra/s8-ssh-cluster` | – |
+| S8 | **Merged 2026-12-24** | `cassandra/s8-ssh-cluster` | On the branch: 2,822 sidecar tests of the touched suites passed, 0 failed, 99 skipped (95 need Docker with their flag); 45 of 45 on real 5.0.9 (TLS) and 4.1.12 (plain), 7 of them through the real bastion; `CassandraClusterTests` 6 of 6 on three nodes, after one test's expectation was corrected (§10.8). Three review rounds; the last two commits (fixture and cluster suite only) were read by the integrator. Linux, macOS and the job `cassandra-cluster`: CI only |
 | S6, S9–S11 | Not started | – | – |
 
-**Next:** S6 (`cassandra/s6-editor`), and merge S8 (`cassandra/s8-ssh-cluster`), whose cluster run is its last step; then the full gate on `dev`. CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
+**Next:** S6 (`cassandra/s6-editor`, being built since 2026-12-24) and the full gate on `dev` for S5, S7 and S8. Then S9. CI has `--profile cassandra` and `check.sh`, so `dev` may be pushed.
 
 How it is run: one integrator plus up to four slice agents, each on its own branch and worktree. Slices run only the
 suites they touch; the full `pnpm test` runs on `dev` after each wave (owner's instruction for this phase).
@@ -616,7 +617,7 @@ Targets copied from the existing metrics. **Nothing is measured.**
 ## 14. Fixture, CI and packaging
 
 - **Image.** `cassandra:5.0.9` and `cassandra:4.1.12`, pinned by digest, since tags are rebuilt. Not `latest`.
-- **Ports.** 19042 (5.0, TLS only), 19043 (4.1, plain), 19044–19046 (cluster). None is used in `compose.yml` today.
+- **Ports.** 19042 (5.0, TLS only), 19043 (4.1, plain), 19044–19046 (the three nodes of the cluster, `cassandra-n1` to `-n3`).
 - **Setup.** The official image has no init folder and no sign-in variable, so the fixture needs its own `start.sh` (as `tidb/start.sh`): make a certificate, patch `cassandra.yaml` (password sign-in, authorizer, TLS, materialized views and functions on, `auto_snapshot: false`), start, create an admin and a read-only role, drop the default superuser, write a ready marker.
 - **Memory.** Start with a 1 GB heap and a 2 GB limit per node; measure in S0.
 - **Seed.** Cassandra has no `numbers()`: load a 1M-row table once, guarded by a marker.

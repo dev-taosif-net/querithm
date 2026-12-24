@@ -592,6 +592,11 @@ public sealed class ExecutionService : IAsyncDisposable
     /// <summary>The same for a statement whose text does not show whether it writes (EXEC, CALL, DO, a block).</summary>
     public const string MayWriteOutcomeUnknown = "If this statement writes, its changes may or may not have been applied. Check before running it again.";
 
+    /// <summary>§7: the connection went because its SSH tunnel did. Exact text (tests, docs).</summary>
+    public const string TunnelClosed = "The SSH tunnel closed. The next run opens it again.";
+    /// <summary>The same where the next run is refused: the profile was edited (which closes its tunnels) or its credentials are gone.</summary>
+    public const string TunnelClosedReconnect = "The SSH tunnel closed. Reconnect the tab to open it again.";
+
     /// <summary>Added when the statement would also have committed the transaction that was open (DDL on MySQL and Oracle).</summary>
     public const string AlsoCommitsOutcomeUnknown =
         "This statement also commits the open transaction, so whether the work done in it before was committed is unknown: the server may have rolled it back. Check the data before running that work again.";
@@ -625,6 +630,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var progress = new RunProgress();
         // The connection's loss was told of, and what it means for the tab's own transaction (null: nothing to say).
         var lossTold = false;
+        var tunnelTold = false;
         string? transactionGone = null;
 
         // After the error itself is reported: what of the run may stand although it failed, or its connection went (§7).
@@ -636,6 +642,12 @@ public sealed class ExecutionService : IAsyncDisposable
             var lost = closed || !conn.IsOpen || exec.Aborting;
             lossTold = lost;
             if (lost && session.InMemory) return; // the database is gone with its connection, and the run says so
+            // Asked apart from `lost`: an HTTP connection (ClickHouse) stays open when its socket goes.
+            if (!tunnelTold && !_sessions.TransportAlive(conn.Db))
+            {
+                tunnelTold = true;
+                Tell(_sessions.MayReconnect(session) ? TunnelClosed : TunnelClosedReconnect);
+            }
             // The rows a write returned could not be sent to the window: that says nothing about the write (and its error
             // asks for the query to be run again).
             var undelivered = cut != null && ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException;

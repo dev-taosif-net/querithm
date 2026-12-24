@@ -892,6 +892,12 @@ transactions (MyISAM); autocommit or NOEXEC set by an earlier run, or autocommit
 transaction is open. Tests: `OutcomeUnknownTests`, `CutRunPropertyTests`, `ProviderOutcomeTests`,
 `OutcomeUnknownIntegrationTests` (connections cut on real servers, and which statements commit there).
 
+**A tunnel that closed (2026-12-24).** When the connection went with its SSH tunnel, that is said before those
+sentences, once, on every engine: "The SSH tunnel closed. The next run opens it again.", or "The SSH tunnel closed.
+Reconnect the tab to open it again." where that run would be refused (an edit of the profile closes its tunnels). The
+tunnel is asked, not the connection's state: ClickHouse's connection stays open when its socket goes. A tunnel that is
+up is never named, and nothing waits for SSH to notice its own end. Tests: `SshTunnelLossTests`, `CassandraSshTests`.
+
 **Oracle (Phase D4).** `tx.begin` turns the driver's autocommit off and has the server allocate the transaction
 (`DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE)`, §16 "Oracle transactions"); a PL/SQL `BEGIN … END;` block is never taken
 for a transaction begin. DDL commits **before and after** the statement — also when it fails after parsing — so a DDL
@@ -917,7 +923,8 @@ client the row limit, from which it takes its page sizes, and what the text does
 sum, avg, min, max) reads all its rows in one server time limit, page by page inside the server: its page comes from
 `system.size_estimates`, 32 MiB of the table's mean partition, between 100 and 5,000 rows. Tests: `CassandraRunTests`,
 `CassandraKeyspaceTests`, `CassandraTraceTests`, `RunOptionRulesTests`,
-`CassandraIntegrationTests` (5.0 and 4.1).
+`CassandraIntegrationTests` (5.0 and 4.1), `CassandraSshTests`,
+`CassandraTunnelTests`, `CassandraClusterTests` (three nodes, on request).
 
 **Parameterized execution.** The editor recognizes `@name` (T-SQL) and `$1`/`:name`
 (PostgreSQL; CQL: `?` and `:name`) that are not declared in the script; the run dialog collects values and passes them
@@ -2847,7 +2854,10 @@ Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Se
    shared with ClickHouse (`Contract/Providers/ServerCertificate.cs`). Its handshake fetches no certificate from an address named in
    the server's certificate, which .NET does by default, so only the profile's address is ever dialled. "Prefer TLS" is
    refused, as for ClickHouse: a port speaks TLS or it does not. The profile takes one address, a list is refused, and no peer a
-   server names is dialled.
+   server names is dialled. Through an SSH tunnel only the socket goes to the forward: the certificate is checked against the
+   server's own name, and nothing but the TLS greeting is sent before that. A connection that closes there without an answer is
+   told as an address that the SSH server may not reach. No encryption mode is suggested for it: an outage looks the same, and
+   "choose Disable" would send the password unencrypted.
 3. **Auth kinds in v1:** SQL login, Windows integrated (Windows only), Kerberos, Microsoft Entra
    ID (interactive, device code, access token), PostgreSQL password/SCRAM. Entra interactive uses
    the system browser. `none` (Phase D0a) is reserved for file and memory databases: never a fallback (`sql` stays the
@@ -2860,6 +2870,7 @@ Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Se
    spawned (peer uid and pid / the pipe server's pid, §4, L3). The sidecar binds no TCP port, with one exception (§16):
    an SSH tunnel's forward on `127.0.0.1:<ephemeral>`, which drops every connection whose client socket
    does not belong to the sidecar process (Linux `/proc`, Windows TCP table; elsewhere a per-open connect window).
+   Cassandra opens one socket for a connection and none to cancel, so the connect window is enough for it on macOS.
 5. **Webview CSP:** `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src ipc:
    http://ipc.localhost; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:;
    worker-src 'self' blob:; form-action 'none'; base-uri 'none'; object-src 'none'; frame-src 'none'` (the dev CSP adds
@@ -3630,6 +3641,7 @@ answering the user's own @@ROWCOUNT, and result sets counted past a conditional 
 | CQL has its own tokenizer and flat statement reader (Phase D8 S2, 2026-12-23) | §7: engines share PostgreSQL's scanner and scope engine where they can | PostgreSQL's and ClickHouse's tokenizers nest comments and CQL does not: `/* /* */ DROP TABLE t` would hide the DROP from the guard. CQL also has one table per statement, so there is no scope to resolve. The lexer is checked against 177 texts that Cassandra 4.1 and 5.0 answered (`CqlTokenizerTests`, `cql-probes.json`); what the server's lexer refuses is a parse error, so Production asks. Batches are cut as one request and each statement inside is classified. The bundled function list carries versions (`SystemCatalog.Versions`), because no Cassandra lists its native functions |
 | Own Cassandra client, no driver (Phase D8 S3, 2026-12-23) | §2: a driver package per engine | Own CQL v4 client (`Querithm.Providers.Cassandra`): one TCP socket per connection, one request at a time, only the profile's address is dialled. Cancel and the command timeout close the socket, because the protocol has no cancel message; the timeout counts only the waiting for the server. Replies are untrusted: limits in `CassandraLimits` (frame 256 MB, 32,768 columns, type depth 32, cell 64 MB, …), and buffers grow with the bytes that arrive | The DataStax driver (3.23.0) shows wrong values (a null int in a tuple as 0, an empty int as stale bytes), dials every node it hears of and cannot cancel a read; numbers in docs/plans/cassandra.md §10 row 4 |
 | Cassandra lands hidden (Phase D8 S4, 2026-12-23) | CLAUDE.md §2: refuse with reasons and tests where not proven | `EngineSetup.BehindFlag` holds Cassandra: not in the picker, not in the paste ranking. Refused in the sidecar with the engine's reason and greyed in the UI: transactions, plans, grid edits, import, schema and data compare, the activity monitor, find usages and rename, trace and the debugger, client certificates and Astra bundles. A profile with an SSH tunnel is not refused: the certificate is checked against the real name, and slice S8 proves the tunnel on every system. Count rows is refused in the menu (it would read every partition of the cluster). `cassandra ok` in `--self-test` opens a connection over canned frames and reads ten types with nested ones, so trimming is proven without a server | Hidden until the release gate (plan §12, S10); a refusal says more than a server's error |
+| Cassandra over SSH, and the three-node fixture (Phase D8 S8, 2026-12-24) | §13 rule 4: SSH on macOS only for engines that dial while connecting; one Cassandra fixture | Allowed on every system: one socket per connection, a Cancel closes it and opens none. Proven without a Mac by macOS's own rule (no owner known, the connect window alone) in `CassandraSshTests`, which CI runs on macOS too, and through the real bastion on Windows. Three nodes of 5.0.9 (`--profile cassandra-cluster`, 127.0.0.1:19044-19046, 512 MB heap, 1.5 GB limit each, plain text, no data kept) for what one node cannot show; `QUERITHM_IT_CASSANDRA_CLUSTER=1`, locally and in CI's opt-in job `cassandra-cluster` | Only a node that is down, killed or paused shows what is refused, what is lost, and that no other node is ever asked |
 | Traits that ask instead of an engine's name (Phase D8 S4, 2026-12-23) | `EngineTraits` / `DialectTraits` hold what differs between engines | New in the webview: `databaseNoun` (database or keyspace), `consistency`, `queryTracing` (S7), `selectTopRows`, `countRowsRefusal`, `sharedSnippets`, `foreignKeysRefusal` and `typeFields` (S5). `selectTopRows` made the explorer's label true: SQLite, MySQL, TiDB, DuckDB and ClickHouse script 100 rows, and the menu said 1000. New in the sidecar: `EngineTraits.AnswerSettlesStatement` and the `PrepareCommand` overload with the run's options, both without effect on the other engines | No `engine === "cassandra"` in shared code where a trait can say it. CQL's words stay out of the word lists the SQL engines share (`alias.ts`, `recognise.ts`): PER, TOKEN and BATCH are plain names there |
 | Trace as messages, and commands that may be left out (Phase D8 S7, 2026-12-24) | §12: Messages show what the server sent; the palette lists every command | Cassandra's trace is read after the run and shown in Messages; its lines do not count toward the 20,000 of a run, and the webview keeps 21,200. A palette command may carry `enabled`: one that none of the connections could use is listed neither in the palette nor on the Keyboard page (`query.consistency`) | A user who asked for a trace must see it, also after a flood of warnings. "Consistency level…" says nothing to a user without Cassandra |
 

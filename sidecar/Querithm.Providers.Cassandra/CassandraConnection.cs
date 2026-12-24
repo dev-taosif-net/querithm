@@ -201,7 +201,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         {
             throw new CassandraConnectException(settings.Endpoint.Tls
                 ? "The server closed the connection right after the TLS handshake. It may ask for a client certificate. " + CassandraErrors.NoClientCertificate
-                : CassandraErrors.MayNeedTls, ex);
+                : settings.Endpoint.Dial != null ? CassandraTls.NoAnswerThroughTunnel(settings.Endpoint) : CassandraErrors.MayNeedTls, ex);
         }
         catch (CassandraProtocolException ex) when (ex.FirstByte is { } first)
         {

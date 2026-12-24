@@ -238,13 +238,15 @@ public class EngineRegistryTests
         {
             Engine.TiDb => Querithm.Providers.MySql.TiDbProvider.SshRefusal,
             Engine.CockroachDb => Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider.SshRefusal,
-            _ => Querithm.Providers.ClickHouse.ClickHouseProvider.SshRefusal,
+            Engine.ClickHouse => Querithm.Providers.ClickHouse.ClickHouseProvider.SshRefusal,
+            _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, null),
         };
         Querithm.Contract.Providers.IDbProvider provider = engine switch
         {
             Engine.TiDb => new Querithm.Providers.MySql.TiDbProvider(),
             Engine.CockroachDb => new Querithm.Providers.Postgres.CockroachDb.CockroachDbProvider(),
-            _ => new Querithm.Providers.ClickHouse.ClickHouseProvider(),
+            Engine.ClickHouse => new Querithm.Providers.ClickHouse.ClickHouseProvider(),
+            _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, null),
         };
         var why = refusal(profile, true);
         Assert.NotNull(why);
@@ -255,6 +257,29 @@ public class EngineRegistryTests
         // The provider applies it on this computer's OS, and the profile rules pass it on as the reason.
         Assert.Equal(OperatingSystem.IsMacOS() ? why : null, provider.ValidateProfile(profile));
         Assert.Equal(OperatingSystem.IsMacOS() ? why : null, ProfileRules.Check(profile, provider)?.Message);
+    }
+
+    /// <summary>
+    /// Cassandra is not among them: a connection is one socket, and a Cancel closes it instead of opening another. So the profile
+    /// is fine on macOS too, with one connection in each window (<see cref="CassandraSshTests"/> runs through such a window).
+    /// </summary>
+    [Fact]
+    public void SSH_is_allowed_on_every_system_for_Cassandra_which_opens_one_socket_for_a_connection()
+    {
+        Querithm.Contract.Providers.IDbProvider provider = new Querithm.Providers.Cassandra.CassandraProvider();
+        var ssh = new SshSettings { Host = "bastion.example.test", Port = 22, Username = "u", Auth = SshAuthKind.Password };
+        foreach (var tls in new[] { TlsMode.Default, TlsMode.VerifyFull, TlsMode.VerifyCa, TlsMode.Require, TlsMode.Disable })
+        {
+            var profile = new Profile { Id = "p", Name = "n", Engine = Engine.Cassandra, Host = "db.example.test", Port = 9142, Auth = AuthKind.Password, TlsMode = tls, Ssh = ssh };
+            Assert.Null(provider.ValidateProfile(profile));
+            Assert.Null(ProfileRules.Check(profile, provider, input: true));
+            Assert.Equal(("db.example.test", 9142, null), provider.TunnelTarget(profile));
+            var (routed, note) = provider.RouteThrough(profile, "127.0.0.1", 40001);
+            Assert.Null(note);
+            Assert.Equal(("127.0.0.1", 40001, 1), (routed.Host, routed.Port, provider.TunnelConnectsPerOpen(routed)));
+            // The marks of a routed profile are Core's: one that comes from the window with them is refused.
+            Assert.Contains("is not a connection option Querithm knows", ProfileRules.Check(routed, provider, input: true)?.Message);
+        }
     }
 
     /// <summary>libpq reads host and port from the query too, overriding the authority (OPEN-ITEMS 2026-12-14): pasted as such.</summary>

@@ -31,7 +31,10 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         public volatile bool Dead;
 
         public IPEndPoint Local => new(IPAddress.Loopback, (int)Forward.BoundPort);
-        public bool Alive => !Dead && Client.IsConnected && Forward.IsStarted;
+        public bool Alive => !Dead && (Up?.Invoke() ?? (Client.IsConnected && Forward.IsStarted));
+
+        /// <summary>Tests: a tunnel without a bastion has no SSH connection to ask.</summary>
+        internal Func<bool>? Up { get; init; }
 
         internal sealed class Ticket { public bool Used; }
 
@@ -80,6 +83,12 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
 
     readonly ConcurrentDictionary<string, Tunnel> _tunnels = new();
     readonly SemaphoreSlim _gate = new(1, 1);
+
+    /// <summary>Test seam: who owns a connection's client end. A test answers null, "the OS cannot tell", as on macOS.</summary>
+    internal Func<IPEndPoint, IPEndPoint, bool?> IsOwn { get; set; } = PeerOwnership.IsOwnConnection;
+
+    /// <summary>Test seam: makes the tunnel to a target instead of a bastion.</summary>
+    internal Func<Profile, string, int, Tunnel>? OpenSeam { get; set; }
 
     public KnownHosts KnownHosts => known;
 
@@ -133,6 +142,7 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
     async Task<Tunnel> OpenAsync(Profile p, string? sshSecret, string targetHost, int targetPort, string key, CancellationToken ct)
     {
         var s = p.Ssh ?? throw QuerithmException.Invalid("The profile has no SSH settings.");
+        if (OpenSeam != null) return OpenSeam(p, targetHost, targetPort);
         var port = s.Port is > 0 ? s.Port.Value : 22;
         LogScrubber.RegisterSecret(sshSecret);
         var owned = new List<IDisposable>();
@@ -334,10 +344,11 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         return false;
     }
 
-    void Admit(Tunnel t, string host, uint port)
+    /// <summary>Lets a connection to the forward through, or throws: before a channel to the server opens for it.</summary>
+    internal void Admit(Tunnel t, string host, uint port)
     {
         var client = PeerOwnership.Endpoint(host, port);
-        var allowed = client != null && IPAddress.IsLoopback(client.Address) && (PeerOwnership.IsOwnConnection(client, t.Local) ?? t.TakeTicket());
+        var allowed = client != null && IPAddress.IsLoopback(client.Address) && (IsOwn(client, t.Local) ?? t.TakeTicket());
         if (allowed) return;
         Interlocked.Increment(ref t.Refused);
         log.LogWarning("SSH forward {Local}: refused a connection from {Host}:{Port} that did not come from Querithm", t.Local, host, port);

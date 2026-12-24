@@ -14,6 +14,10 @@ on:
         description: "Also run the TiDB PD / TiKV cluster suite (about 3 min, 2.6 GB)"
         type: boolean
         default: false
+      cassandra_cluster:
+        description: "Also run the Cassandra three-node suite (Phase D8; about 10 min, up to 4.5 GB)"
+        type: boolean
+        default: false
       monitor_extra:
         description: "Also run the activity monitor's extra fixture tests (MonitorExtraTests: 1,000+ sessions, replication lag, skewed clocks)"
         type: boolean
@@ -204,6 +208,38 @@ jobs:
             echo "::group::$s: fatal and error lines"; $f logs --no-color "$s" 2>&1 | grep -E '\[(FATAL|ERROR)\]' | tail -40 || true; echo "::endgroup::"
           done
           for s in pd tikv tidb-cluster tidb-cluster-2; do echo "::group::$s: last 80 lines"; $f logs --no-color --tail 80 "$s"; echo "::endgroup::"; done
+
+  # D8: Cassandra with nodes that are down, killed or paused (CassandraClusterTests) on three nodes of 5.0. Opt-in like
+  # tidb-cluster, on a runner of its own: the nodes join one after another, and the suite brings them back before each case.
+  # Run it from the Actions tab with cassandra_cluster.
+  cassandra-cluster:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.cassandra_cluster }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with: { dotnet-version: 10.0.x }
+      # The project name is the one in the container names the suite stops and starts (querithm-fixture-cassandra-n1-1).
+      - run: docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra-cluster up -d --wait cassandra-n1 cassandra-n2 cassandra-n3
+      - name: Check the cluster
+        run: |
+          f="docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra-cluster"
+          for s in cassandra-n1 cassandra-n2 cassandra-n3; do $f exec -T "$s" bash /opt/querithm/check.sh; done
+      - run: QUERITHM_IT=1 QUERITHM_IT_CASSANDRA_CLUSTER=1 dotnet test sidecar/Querithm.Tests --filter "FullyQualifiedName~CassandraClusterTests"
+      - if: always()
+        name: Memory of each node
+        run: docker stats --no-stream
+      - if: failure()
+        name: Cluster state and logs
+        run: |
+          f="docker compose -p querithm-fixture -f scripts/bench/docker/compose.yml --profile cassandra-cluster"
+          $f ps -a
+          for s in cassandra-n1 cassandra-n2 cassandra-n3; do
+            echo "::group::$s: warnings and errors"; $f logs --no-color "$s" 2>&1 | grep -E '(WARN|ERROR) |querithm:' | tail -40 || true; echo "::endgroup::"
+            echo "::group::$s: last 80 lines"; $f logs --no-color --tail 80 "$s"; echo "::endgroup::"
+          done
 
   # Activity monitor cases with a fixture of their own (MonitorExtraTests): more than 1,000 PostgreSQL sessions (S2), a
   # PostgreSQL standby and a SQL Server availability group that fall behind (HE6), and a server (PostgreSQL) or a client
