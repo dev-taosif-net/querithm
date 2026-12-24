@@ -6,7 +6,8 @@
 #      GRANT soon. Not 0: the server then reads the roles again for every statement of a batch;
 #   2. with QUERITHM_TLS_SAN set, makes a CA and a server certificate for those names (once, kept in the data volume) and
 #      lets port 9042 accept TLS only. Nothing is committed; tests read the CA with `docker exec … cat $tls/ca.crt`;
-#   3. starts the image's own entrypoint, and setup.sh beside it: roles, seed data, then the ready marker.
+#   3. starts the image's own entrypoint, and setup.sh beside it: roles, seed data, then the ready marker. The 600 tables of the
+#      benchmarks are made in a start of their own before that one, with an option that must never stay on (below).
 # With QUERITHM_CLUSTER set the container is one node of the three-node cluster, and signs users in with the other two down.
 # It stays the first process on purpose. Cassandra answers an out-of-memory error with `kill -9` on itself, and Linux ignores
 # that signal for a container's first process: the broken node would stay up. This way the container ends when Java ends.
@@ -17,7 +18,7 @@ data=/var/lib/cassandra
 tls=$data/querithm-tls
 yaml=$CASSANDRA_CONF/cassandra.yaml
 trap 'exit 143' TERM INT # until the server runs: Linux ignores a signal the first process has no handler for
-rm -f /tmp/querithm-ready /tmp/querithm-failed
+rm -f /tmp/querithm-ready /tmp/querithm-failed /tmp/querithm-again
 # Always from the image's own file: the image's entrypoint rewrites the yaml in place, and a kill meanwhile leaves it empty.
 [ -f "$yaml.image" ] || { cp "$yaml" "$yaml.new"; mv "$yaml.new" "$yaml.image"; }
 cp "$yaml.image" "$yaml"
@@ -81,18 +82,47 @@ if [ -n "${QUERITHM_TLS_SAN:-}" ]; then
 fi
 
 # No heap dump on out-of-memory: 600 MB and more in the container's own layer, and nobody reads it.
-export JVM_EXTRA_OPTS="${JVM_EXTRA_OPTS:-} -XX:-HeapDumpOnOutOfMemoryError"
-docker-entrypoint.sh cassandra -f &
-server=$!
-stopping=
-trap 'stopping=1; kill -TERM "$server" 2>/dev/null || true' TERM INT
-# A failed setup ends the container, so `up --wait` reports it at once instead of waiting out the health check. A server that
-# does not end within 30 s is killed.
-{ bash /opt/querithm/setup.sh || { touch /tmp/querithm-failed; kill -TERM "$server"; sleep 30; kill -KILL "$server"; }; } &
+options="${JVM_EXTRA_OPTS:-} -XX:-HeapDumpOnOutOfMemoryError"
+server= stopping=
+trap 'stopping=1; [ -z "$server" ] || kill -TERM "$server" 2>/dev/null || true' TERM INT
 
-code=0
-wait "$server" || code=$?
-while kill -0 "$server" 2>/dev/null; do code=0; wait "$server" || code=$?; done # a trapped signal ends `wait` early
+# Runs the server with setup.sh beside it, until the server ends. setup.sh ends with 75 when another start must follow, and any
+# other failure ends the container, so `up --wait` reports it at once instead of waiting out the health check. A server that does
+# not end within 30 s is killed.
+run_server() {
+  rm -f /tmp/querithm-again
+  docker-entrypoint.sh cassandra -f &
+  server=$!
+  [ -z "$stopping" ] || kill -TERM "$server" # the stop came between two starts
+  {
+    result=0
+    bash /opt/querithm/setup.sh || result=$?
+    if [ "$result" != 0 ]; then
+      if [ "$result" = 75 ]; then touch /tmp/querithm-again; else touch /tmp/querithm-failed; fi
+      kill -TERM "$server"
+      for ((i = 0; i < 30; i++)); do sleep 1; kill -0 "$server" 2>/dev/null || exit 0; done
+      kill -KILL "$server"
+    fi
+  } &
+  code=0
+  wait "$server" || code=$?
+  while kill -0 "$server" 2>/dev/null; do code=0; wait "$server" || code=$?; done # a trapped signal ends `wait` early
+}
+
+# A table takes about 0.5 s to make, since the server writes each schema change to disk; kept in memory it takes 0.02 s, but a
+# server that ends before `nodetool flush` then forgets its whole schema. So the 600 tables get a start of their own: setup.sh
+# makes them, flushes, writes their mark and asks for the start that serves. Killed at any moment, no mark is left without its
+# tables, and a start that serves never has the option (check.sh looks). Three starts are the most: one that finds the tables
+# changed, one that makes them, one that serves.
+for starts in 1 2 3; do
+  export JVM_EXTRA_OPTS=$options QUERITHM_SEEDING=
+  if [ -z "${QUERITHM_CLUSTER:-}" ] && [ ! -f "$data/querithm-seed/tables" ]; then
+    export JVM_EXTRA_OPTS="$options -Dcassandra.test.flush_local_schema_changes=false" QUERITHM_SEEDING=1
+  fi
+  run_server
+  [ -f /tmp/querithm-again ] && [ -z "$stopping" ] || break
+  [ "$starts" -lt 3 ] || { echo "querithm: the 600 tables are not as they were made, after three starts" >&2; touch /tmp/querithm-failed; }
+done
 [ ! -f /tmp/querithm-failed ] || [ -n "$stopping" ] || code=1 # a stop from outside makes a running setup fail too
 echo "querithm: Cassandra ended with code $code"
 exit "$code"

@@ -199,7 +199,7 @@ public sealed class CassandraClientTests
     public Task Pages_limits_conditions_warnings_and_errors(string version) => WithKeyspaceAsync(version, async (c, messages) =>
     {
         await ReadAsync(Command(c, "CREATE TABLE n (p int, k int, v text, PRIMARY KEY (p, k))"));
-        Assert.Empty(messages);
+        Assert.All(messages, m => Assert.StartsWith("Cluster already contains ", m)); // 4.1's own warning: the fixture has 615 tables
         for (var from = 0; from < 1_200; from += 100)
             await ReadAsync(Command(c, "BEGIN UNLOGGED BATCH " + string.Concat(Enumerable.Range(from, 100).Select(i => $"INSERT INTO n (p, k, v) VALUES (1, {i}, 'row {i}'); ")) + "APPLY BATCH"));
         Assert.Equal(Enumerable.Range(0, 1_200), (await ReadAsync(Command(c, "SELECT k, v FROM n WHERE p = 1 -- all"))).Select(r => (int)r[0]));
