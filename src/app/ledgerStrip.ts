@@ -164,6 +164,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       setFit(NO_FIT);
       return;
     }
+    anchor.current = undefined; // what an earlier strip showed
     let raf = 0;
     let revealPending = false;
     const measure = () => {
@@ -273,9 +274,10 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
   // from run to run), so it starts at its start with the selected chip shown.
   const prev = useRef<{ sel?: string; marks?: string }>({});
   useLayoutEffect(() => {
-    const { on, selectedKey, selectedIndex, scroller, errors, compared } = latest.current;
+    const { on, selectedKey, selectedIndex, scroller, tablist, errors, compared, count } = latest.current;
     const p = prev.current;
-    const marks = `${errors.join(",")}|${compared}`;
+    // Chips that arrive widen the tablist (the observer measures), unless only a part of them is drawn.
+    const marks = `${errors.join(",")}|${compared}|${count > (tablist.current?.children.length ?? count) ? count : ""}`;
     prev.current = { sel: selectedKey, marks };
     const s = scroller.current;
     if (!on || !s) return;

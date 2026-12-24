@@ -1292,19 +1292,24 @@ export const MESSAGE_LIMIT = 21_200;
 // once and owned from then on; the view object is new on every append, so every subscriber still re-renders.
 const ownedMessages = new WeakSet<ServerMessage[]>();
 
-/** Appends one batch of a run's messages (query.messages, or a lone query.message); false when nothing was kept. */
+/**
+ * Appends one batch of a run's messages (query.messages, or a lone query.message); false when nothing was kept. While
+ * result sets of the run wait, the messages show with them: a statement that sends both would else draw the panel for
+ * each. Never an error: it is shown at once.
+ */
 function appendMessages(executionId: string, batch: readonly ServerMessage[]): boolean {
-  flushResultSets(executionId); // the sets that began before these messages keep their place in the log
+  if (batch.some((m) => m.severity === "error")) flushResultSets(executionId);
   const v = useExecutions.getState().views[executionId];
   if (!v || batch.length === 0 || v.messages.length >= MESSAGE_LIMIT) return false;
   let list = v.messages;
+  const wait = ownedMessages.has(list) && waitingSets.has(executionId);
   if (!ownedMessages.has(list)) {
     list = list.slice();
     ownedMessages.add(list);
   }
   const room = MESSAGE_LIMIT - list.length;
   for (let i = 0; i < batch.length && i < room; i++) list.push(batch[i]);
-  useExecutions.getState().patch(executionId, { messages: list });
+  if (!wait) useExecutions.getState().patch(executionId, { messages: list });
   return true;
 }
 
@@ -1321,21 +1326,24 @@ function receiveMessages(executionId: string, batch: readonly ServerMessage[]) {
 
 /**
  * A run's first result sets reach its view one by one; past this many they are applied together, at most every
- * CHROME_UPDATE_MS and always before anything else the run sends. Each view change draws the panel again and copies the
- * run's per-set records, so 10,000 sets applied one by one held the window for minutes (performance stress 2026-12-25).
+ * CHROME_UPDATE_MS and always before an error, a plan or the end of the run. Each view change draws the panel again and
+ * copies the run's per-set records, so 10,000 sets applied one by one held the window for minutes (performance stress
+ * 2026-12-25).
  */
 export const SETS_ONE_BY_ONE = 100;
-type SetBegan = { resultIndex: number; edit?: ResultEditInfo | null };
+/** `after`: the messages that had arrived when the set began. */
+type SetBegan = { resultIndex: number; after: number; edit?: ResultEditInfo | null };
 const waitingSets = new Map<string, { sets: SetBegan[]; timer: ReturnType<typeof setTimeout> }>();
 
-function receiveResultSet(executionId: string, set: SetBegan) {
+function receiveResultSet(executionId: string, resultIndex: number, edit: ResultEditInfo | null | undefined) {
+  const set = { resultIndex, edit, after: useExecutions.getState().views[executionId]?.messages.length ?? 0 };
   const waiting = waitingSets.get(executionId);
   if (waiting) waiting.sets.push(set);
   else if (set.resultIndex < SETS_ONE_BY_ONE) applyResultSets(executionId, [set]);
   else waitingSets.set(executionId, { sets: [set], timer: setTimeout(() => flushResultSets(executionId), CHROME_UPDATE_MS) });
 }
 
-/** Applies the sets of a run that still wait. Call it before the run's view takes anything that came after them. */
+/** Applies the sets of a run that still wait. Call it before the run's view takes what replaces or ends them. */
 function flushResultSets(executionId: string) {
   const waiting = waitingSets.get(executionId);
   if (!waiting) return;
@@ -1353,8 +1361,8 @@ function applyResultSets(executionId: string, sets: readonly SetBegan[]) {
     const setAfter = { ...v.setAfter };
     let count = v.resultSetCount;
     let edits = v.edits;
-    for (const { resultIndex, edit } of sets) {
-      setAfter[resultIndex] = v.messages.length;
+    for (const { resultIndex, edit, after } of sets) {
+      setAfter[resultIndex] = Math.min(after, v.messages.length); // fewer when the user cleared the log meanwhile
       count = Math.max(count, resultIndex + 1);
       // Always (re)written: a set that arrives without edit info must never inherit an earlier set's at its index.
       if (!edit && !edits?.[resultIndex]) continue;
@@ -1395,7 +1403,7 @@ export function installExecutionListeners() {
     // M13: the sidecar sends a run's messages coalesced; the single-message form stays readable during the transition.
     onNotify("query.messages", (e) => whenView(e.executionId, () => receiveMessages(e.executionId, e.messages))),
     onNotify("query.message", (m) => whenView(m.executionId, () => receiveMessages(m.executionId, [m]))),
-    onNotify("query.resultSet", (e) => whenView(e.executionId, () => receiveResultSet(e.executionId, e))),
+    onNotify("query.resultSet", (e) => whenView(e.executionId, () => receiveResultSet(e.executionId, e.resultIndex, e.edit))),
     // The final verdict of a result set whose first one was `rechecking`: the sidecar read the metadata again after the
     // run (a table created or altered since the cache was read) and decided once more. It may arrive after query.done.
     onNotify("query.resultEdit", (e) =>
@@ -1405,7 +1413,10 @@ export function installExecutionListeners() {
       }),
     ),
     onNotify("query.plan", (e) =>
-      whenView(e.executionId, () => ex().patch(e.executionId, (v) => ({ plans: [...v.plans, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw }] }))),
+      whenView(e.executionId, () => {
+        flushResultSets(e.executionId);
+        ex().patch(e.executionId, (v) => ({ plans: [...v.plans, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw }] }));
+      }),
     ),
     onNotify("query.done", (e) =>
       whenView(e.executionId, () => {

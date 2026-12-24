@@ -1322,6 +1322,38 @@ describe("execution notifications", () => {
       vi.useRealTimers();
     }
   });
+  it("a statement that sends a message with its result set does not draw the panel for each of them; an error shows at once", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    try {
+      const say = (i: number, severity = "info") => fire("query.messages", { executionId: "e1", messages: [{ executionId: "e1", severity, message: `m${i}` }] });
+      const view = () => useExecutions.getState().views.e1;
+      say(-1);
+      for (let i = 0; i < A.SETS_ONE_BY_ONE; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
+      const stop = useExecutions.subscribe(() => void changes++);
+      for (let i = A.SETS_ONE_BY_ONE; i < 5_000; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
+      expect(changes).toBe(0);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(1);
+      expect(view().messages).toHaveLength(5_001);
+      expect([0, 99, 100, 101, 4_999].map((i) => view().setAfter![i])).toEqual([1, 100, 101, 102, 5_000]);
+      fire("query.resultSet", { executionId: "e1", resultIndex: 5_000 });
+      say(5_000);
+      say(5_001, "error");
+      expect(view()).toMatchObject({ resultSetCount: 5_001 });
+      expect(view().setAfter![5_000]).toBe(5_001);
+      expect(view().messages.at(-1)!.message).toBe("m5001");
+      // The user clears the log while a set waits: the set begins at the log's start.
+      fire("query.resultSet", { executionId: "e1", resultIndex: 5_001 });
+      useExecutions.getState().patch("e1", { messages: [] });
+      fire("query.plan", { executionId: "e1", batchIndex: 0, plan: { root: 1 }, raw: "<x/>" });
+      expect(view().setAfter![5_001]).toBe(0);
+      expect(view().plans).toHaveLength(1);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("result sets that still wait when their run is closed bring nothing back", () => {
     vi.useFakeTimers();
     try {

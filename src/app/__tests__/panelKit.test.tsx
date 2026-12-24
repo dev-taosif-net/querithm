@@ -723,6 +723,36 @@ describe("Chips: a ledger of thousands draws the chips around the view", () => {
     expect(lay.inView()[0]).toBe("s300");
   });
 
+  it("chips that arrive past the drawn ones count at once, and after End the wheel still reaches them", () => {
+    const wrap = (n: number, sel = "s0") => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={many(n)} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap(1_000));
+    lay.flush();
+    expect(document.querySelector("[data-q-ledger-list]")!.textContent).toBe("998");
+    rerender(wrap(N));
+    lay.flush();
+    expect(document.querySelector("[data-q-ledger-list]")!.textContent).toBe(String(N - 2));
+    rerender(wrap(N, `s${N - 1}`));
+    lay.flush();
+    expect(drawn()).toEqual(keys(N - CHIPS_DRAWN));
+    rerender(wrap(N + 1_000, `s${N - 1}`));
+    lay.flush();
+    expect(lay.inView()).toContain(`s${N - 1}`);
+    expect(drawn()).toContain(`s${N + 20}`);
+  });
+
+  it("the strip set up again (edits applied, the panel widened) shows the selected chip", () => {
+    const wrap = (locked?: string, width: PanelWidth = "wide") => <PanelWidthContext.Provider value={width}><Chips label="L" chips={many(N)} selected="s0" onSelect={() => {}} locked={locked} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap());
+    for (const again of [() => rerender(wrap("Apply or discard the staged changes")), () => rerender(wrap(undefined, "narrow"))]) {
+      for (let i = 0; i < 160; i++) lay.scrollTo(lay.scroller().scrollLeft + 104); // the drawn part has moved on, and s0 is not in it
+      expect(drawn()).not.toContain("s0");
+      again();
+      rerender(wrap());
+      lay.flush();
+      expect(lay.inView()).toContain("s0");
+    }
+  });
+
   it("the list holds the drawn chips and the others as groups; a group and the error pin go to chips that are not drawn", () => {
     render(<Ledger items={many(N, [12_345])} start="s0" />);
     lay.flush();

@@ -301,6 +301,8 @@ export interface ChipModel {
   title?: string;
 }
 
+const fmt = new Intl.NumberFormat();
+
 /**
  * The list of every chip, as the "≡ N" button and the narrow fold open it: `n · text`, the chip's detail, "Error" on an
  * error chip whose text does not say so and "compared" on the compared one, a check on the selected one. A pick only
@@ -308,11 +310,12 @@ export interface ChipModel {
  * a part of its chips (`drawn`) lists that part, and the others as groups; a pick on a group goes to its first chip.
  */
 export function ledgerListItems(chips: readonly ChipModel[], selected: string | undefined, compared: string | undefined, pick: (key: string, index: number) => void, drawn = { from: 0, to: chips.length }): MenuEntry[] {
+  const all = fmt.format(chips.length);
   const groups = (from: number, to: number): MenuEntry[] => {
     const out: MenuEntry[] = [];
     for (let i = from; i < to; i += CHIPS_DRAWN) {
       const last = Math.min(to, i + CHIPS_DRAWN);
-      out.push({ label: `${(i + 1).toLocaleString()} to ${last.toLocaleString()} of ${chips.length.toLocaleString()}`, detail: "go to the first of them", run: () => pick(chips[i].key, i) });
+      out.push({ label: `${fmt.format(i + 1)} to ${fmt.format(last)} of ${all}`, detail: "go to the first of them", run: () => pick(chips[i].key, i) });
     }
     return out;
   };
@@ -374,26 +377,26 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   });
   const many = chips.length > CHIPS_ALL;
   const drawFrom = (at: number) => Math.max(0, Math.min(chips.length - CHIPS_DRAWN, at - CHIPS_DRAWN / 2));
-  // The first chip drawn, and the selection it was chosen for.
-  const [part, setPart] = useState<{ from: number; sel?: string }>({ from: 0 });
+  const stripOn = !!chips.length && !locked && width !== "narrow";
+  // The first chip drawn, and the selection it was chosen for; the strip was drawn then or not (locked, narrow).
+  const [part, setPart] = useState<{ from: number; sel?: string; on?: boolean }>({ from: 0 });
   const inView = useRef<number | undefined>(undefined);
   let from = many ? Math.min(part.from, chips.length - CHIPS_DRAWN) : 0;
   const selKey = chips[curIndex]?.key;
-  if (many && part.sel !== selKey) {
-    // Selected elsewhere (Alt+PageDown, F4, the palette), or the first draw as a part: the chips around the selected one,
-    // or, when only the number of chips grew, around what the strip shows.
-    if (part.sel !== undefined || inView.current === undefined) {
-      if (curIndex < from || curIndex >= from + CHIPS_DRAWN) from = drawFrom(curIndex);
-    } else from = drawFrom(inView.current);
-    setPart({ from, sel: selKey });
+  if (many && (part.sel !== selKey || part.on !== stripOn)) {
+    // The first draw as a part when only the number of chips grew: the chips around what the strip shows. Else (selected
+    // elsewhere: Alt+PageDown, F4, the palette; or the strip is set up again) the selected one is among the drawn.
+    if (part.sel === undefined && inView.current !== undefined) from = drawFrom(inView.current);
+    else if (curIndex < from || curIndex >= from + CHIPS_DRAWN) from = drawFrom(curIndex);
+    setPart({ from, sel: selKey, on: stripOn });
   }
   const to = many ? from + CHIPS_DRAWN : chips.length;
   /** Draws the chips around chip `i` unless it is drawn, at once: the caller focuses or reveals it next. */
   const bring = (i: number) => {
-    if (many && (i < from || i >= to)) flushSync(() => setPart({ from: drawFrom(i), sel: selKey }));
+    if (many && (i < from || i >= to)) flushSync(() => setPart({ from: drawFrom(i), sel: selKey, on: stripOn }));
   };
   const { fit, reveal } = useLedgerStrip({
-    on: !!chips.length && !locked && width !== "narrow",
+    on: stripOn,
     scroller, frame, tablist,
     count: chips.length,
     selectedKey: chips[curIndex]?.key,
@@ -404,7 +407,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     inView,
     onEdge: (i) => {
       const next = drawFrom(i);
-      if (many && next !== from) setPart({ from: next, sel: selKey });
+      if (many && next !== from) setPart({ from: next, sel: selKey, on: stripOn });
     },
   });
   // A list left open while it cannot be drawn (a new run empties the ledger, edits lock it) must not pop up again later.
