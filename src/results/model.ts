@@ -796,6 +796,9 @@ export interface RunSource {
   profileId: string | undefined;
   /** The tab's database when the run was sent: the text runs again only there (a USE in it moves on from there). */
   database: string | undefined;
+  /** The levels it asked for (null = the connection's own): the rows are read again the way they were read first. */
+  consistency?: string | null;
+  serialConsistency?: string | null;
 }
 
 /** Per-execution data outside React: result sets in order of arrival. */

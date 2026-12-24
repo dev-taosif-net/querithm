@@ -31,6 +31,9 @@ import { stepUiScale } from "./uiScale";
 import { GOTO_COLUMN, GOTO_COLUMN_KEYS, openGoToColumn } from "../results/goToColumn";
 import { applyReadability, openFontSettings, stepFontSize } from "../settings/fontSettings";
 import { openRowLimitMenu, ROW_LIMIT_NOT_SHOWING } from "./rowLimit";
+import { CONSISTENCY_NOT_SHOWING, openConsistencyMenu } from "./consistency";
+import { engineTraits } from "../engines";
+import { useProfiles } from "../store/profiles";
 import { toggleActualPlan } from "./runRefusal";
 
 export interface Command {
@@ -39,6 +42,7 @@ export interface Command {
   keys?: string[];
   category?: string;
   run: () => void | Promise<void>;
+  /** False: the palette and the Keyboard page leave the command out (no connection it could be for). */
   enabled?: () => boolean;
   /** Only while focus is inside the matching area (its keys mean something else elsewhere). */
   scope?: "results" | "editor";
@@ -72,6 +76,12 @@ export const commands: Command[] = [
     id: "query.rowLimit", title: "Row limit…", category: "Query", keywords: ["max rows", "maximum rows", "unlimited", "rows fetched", "rows read", "fetch", "result size"],
     // The menu is the toolbar's: with no toolbar showing, say so rather than do nothing.
     run: () => void (openRowLimitMenu() || toast("info", ROW_LIMIT_NOT_SHOWING)),
+  },
+  // As the row limit: the level is set from the toolbar's button, which only a Cassandra tab shows (Phase D8 S7).
+  {
+    id: "query.consistency", title: "Consistency level…", category: "Query", keywords: ["serial", "quorum", "replicas", "local_one", "cassandra"],
+    enabled: () => useProfiles.getState().profiles.some((p) => engineTraits(p.engine).consistency),
+    run: () => void (openConsistencyMenu() || toast("info", CONSISTENCY_NOT_SHOWING)),
   },
   { id: "query.format", title: "Format document", keys: ["Ctrl+Shift+F"], category: "Editor", run: withTab(formatTab) },
   { id: "editor.toggleComment", title: "Toggle line comment", keys: ["Ctrl+/"], category: "Editor", run: withTab((id) => commentLines(id, "toggle")) },

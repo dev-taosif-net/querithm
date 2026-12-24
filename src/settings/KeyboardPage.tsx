@@ -13,11 +13,14 @@ import { PageHeader } from "./SettingRow";
 const shownKeys = (c: Command) => keysFor(c).filter((k) => isMac || !k.includes("MacCtrl"));
 const norm = (t: string) => t.toLowerCase().replace(/\s+/g, " ").trim();
 
+/** The commands this page lists: not one that none of the user's connections could use. */
+const offered = () => commands.filter((c) => c.enabled?.() !== false);
+
 /** Commands whose title, category or shortcuts contain every word of the query. */
 export function searchCommands(query: string): Command[] {
   const words = norm(query).split(" ").filter(Boolean);
   if (!words.length) return [];
-  return commands.filter((c) => {
+  return offered().filter((c) => {
     const keys = shownKeys(c);
     const hay = norm([c.title, c.category ?? "", ...keys, ...keys.map(displayKeys)].join(" "));
     return words.every((w) => hay.includes(w));
@@ -49,7 +52,7 @@ export function KeyboardPage({ query, setQuery, announce }: { query: string; set
   const [conflict, setConflict] = useState<{ sc: string; owner: Command } | null>(null);
   const [askReset, setAskReset] = useState(false);
   const reassignRef = useRef<HTMLButtonElement>(null);
-  const shown = useMemo(() => (query.trim() ? searchCommands(query) : commands), [query, keybindings]); // eslint-disable-line react-hooks/exhaustive-deps
+  const shown = useMemo(() => (query.trim() ? searchCommands(query) : offered()), [query, keybindings]); // eslint-disable-line react-hooks/exhaustive-deps
   const categories = [...new Set(shown.map((c) => c.category ?? "Other"))];
   const overridden = Object.keys(keybindings).length;
 

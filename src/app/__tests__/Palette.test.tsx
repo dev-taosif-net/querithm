@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
   pick: vi.fn(),
   closeTool: vi.fn(),
   models: {} as Record<string, string>,
+  offered: false,
 }));
 
 vi.mock("../../editor/editors", () => ({
@@ -27,6 +28,7 @@ vi.mock("../commands", () => ({
     { id: "c", title: "Row limit…", category: "Query", keys: [], keywords: ["max rows", "unlimited", "rows fetched"], run: () => h.cmdRun("c") },
     { id: "a", title: "Format document", category: "Edit", keys: ["Ctrl+K"], run: () => h.cmdRun("a") },
     { id: "b", title: "Run query", category: "Query", keys: ["F5"], run: () => { throw new Error("kaboom"); } },
+    { id: "d", title: "Consistency level…", category: "Query", keys: [], enabled: () => h.offered, run: () => h.cmdRun("d") },
   ],
   keysFor: (c: any) => c.keys,
   displayKeys: (k: string) => k,
@@ -99,6 +101,17 @@ describe("Palette", () => {
     await user.keyboard("{Enter}");
     expect(h.cmdRun).toHaveBeenCalledWith("a");
     expect(useUi.getState().palette).toBeNull();
+  });
+
+  it("leaves out a command that nothing here could use, until something could", () => {
+    render(<Palette />);
+    open({ mode: "commands" });
+    expect(screen.queryByText("Consistency level…")).toBeNull();
+    open(null);
+    h.offered = true;
+    open({ mode: "commands" });
+    expect(screen.getByText("Consistency level…")).toBeInTheDocument();
+    h.offered = false;
   });
 
   it("navigates with arrows and reports a throwing command as an error toast", async () => {

@@ -516,6 +516,27 @@ describe("saveWorkspaceNow (before an update restart)", () => {
     expect(newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ id: "b", resultLayout: undefined }));
   });
 
+  it("a tab's consistency levels are saved and restored, tracing is not, and an unknown level in the file is dropped", async () => {
+    useTabs.setState({
+      tabs: { a: { id: "a", title: "a.cql", consistency: "QUORUM", serialConsistency: "SERIAL", tracing: true } as any, b: { id: "b", title: "b.cql" } as any },
+      order: ["a", "b"], activeId: "a",
+    });
+    h.models.set("a", mkModel("select 1"));
+    h.models.set("b", mkModel("select 2"));
+    await saveWorkspaceNow();
+    const ws = JSON.parse(localStorage.getItem("querithm.workspace")!);
+    expect(ws.tabs[0]).toMatchObject({ consistency: "QUORUM", serialConsistency: "SERIAL" });
+    expect(JSON.stringify(ws)).not.toContain("tracing");
+    Object.assign(ws.tabs[1], { consistency: "<script>", serialConsistency: "ONE" });
+    localStorage.setItem("querithm.workspace", JSON.stringify(ws));
+    useTabs.setState({ tabs: {}, order: [], activeId: undefined });
+    expect(await restoreWorkspace()).toBe(true);
+    const restored = (id: string) => newQueryTab.mock.calls.map((c: any[]) => c[0]).filter((o: any) => o.id === id).at(-1);
+    expect(restored("a")).toMatchObject({ consistency: "QUORUM", serialConsistency: "SERIAL" });
+    expect(restored("b").consistency).toBeUndefined();
+    expect(restored("b").serialConsistency).toBeUndefined();
+  });
+
   it("writes through the app-data files in the app", async () => {
     h.tauri = true;
     tabs();
@@ -558,6 +579,20 @@ describe("notebooks (Phase C3)", () => {
     expect(await restoreWorkspace()).toBe(true);
     expect(nb.openNotebookText).toHaveBeenCalledWith("DOC", expect.objectContaining({ id: "n1", profileId: "p1", database: "Sales", dirty: true, activate: true, atEnd: true }));
     expect(newQueryTab).not.toHaveBeenCalled();
+  });
+
+  it("a notebook's consistency levels come back too, from its copy or as an empty notebook", async () => {
+    useProfiles.setState({ byId: (id?: string) => (id === "p1" ? ({ id } as any) : undefined) } as any);
+    const saved = (id: string) => ({ id, title: `${id}.sqlbook`, notebook: true, profileId: "p1", consistency: "ALL", serialConsistency: "nonsense" });
+    localStorage.setItem("querithm.workspace", JSON.stringify({ version: 1, tabs: [saved("n1"), saved("n2")] }));
+    localStorage.setItem("querithm.notebook.n1", "DOC");
+    nb.openNotebookText.mockImplementationOnce(((_: string, o: any) => (useTabs.getState().add({ id: o.id, title: "x", notebook: true } as never), o.id)) as never);
+    nb.newNotebookTab.mockImplementationOnce(((o: any) => (useTabs.getState().add({ id: o.id, title: "x", notebook: true } as never), o.id)) as never);
+    await restoreWorkspace();
+    for (const id of ["n1", "n2"]) {
+      expect(useTabs.getState().tabs[id].consistency).toBe("ALL");
+      expect(useTabs.getState().tabs[id].serialConsistency).toBeUndefined();
+    }
   });
 
   it("a missing or unreadable copy opens an empty notebook that says so; a deleted profile opens it disconnected", async () => {

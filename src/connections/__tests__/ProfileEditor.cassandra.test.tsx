@@ -29,7 +29,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: m.openDialog }));
 vi.mock("../engineInfo", async (orig) => ({ ...(await orig<typeof import("../engineInfo")>()), loadEngineInfo: async () => m.engines }));
 vi.mock("../fileGrants", () => ({ pickDatabaseFile: m.pick, requestWriteAccess: m.allowWrites, needsRepick: () => false }));
 
-import { AUTH_UNAVAILABLE, CONSISTENCY_LEVELS, CONSISTENCY_OPTION, ProfileEditor, profileFieldErrors } from "../ProfileEditor";
+import { CONSISTENCY_LEVELS, CONSISTENCY_OPTION } from "../../app/consistency";
+import { AUTH_UNAVAILABLE, ProfileEditor, profileFieldErrors } from "../ProfileEditor";
 import { useConnections } from "../../store/connections";
 import { useProfiles } from "../../store/profiles";
 import { useUi } from "../../store/ui";

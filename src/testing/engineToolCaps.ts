@@ -72,7 +72,7 @@ export const ENGINE_RUN_CAPS: Record<Engine, RunCaps> = {
     transactions: no(
       "Cassandra has no transactions that can be rolled back: each statement takes effect when it runs. Use BEGIN BATCH … APPLY BATCH to send writes together.",
     ),
-    estimatedPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show."),
-    actualPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show."),
+    estimatedPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did."),
+    actualPlan: no("Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did."),
   },
 };

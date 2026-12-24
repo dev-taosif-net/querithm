@@ -12,6 +12,9 @@ export interface ClosedTabSnapshot {
   filePath?: string;
   boundObject?: BoundObject;
   readOnly?: boolean;
+  /** The levels chosen for the tab's runs (TabState.consistency). */
+  consistency?: string;
+  serialConsistency?: string;
   /** The file-backed tab had changes not saved to its file. */
   dirty?: boolean;
   /** Tabs closed together by one bulk close share this id: they are one "Reopen 29 tabs" entry (D28). */
@@ -84,6 +87,7 @@ export function snapshotOf(t: TabState, sql: string, now = Date.now()): ClosedTa
   return {
     closedAt: now, title: t.title, profileId: t.profileId, database: t.database, sql,
     filePath: t.filePath, boundObject: t.boundObject, readOnly: t.readOnly, dirty: t.dirty || undefined,
+    consistency: t.consistency, serialConsistency: t.serialConsistency,
   };
 }
 

@@ -396,6 +396,43 @@ describe("MessagesPanel", () => {
   });
 });
 
+// Phase D8 S7: Cassandra's Messages have the per-tab Tracing toggle.
+describe("MessagesPanel: Cassandra", () => {
+  beforeEach(() => {
+    useProfiles.setState({ profiles: [{ id: "ca", engine: "cassandra", environment: "dev" } as never, { id: "ora", engine: "oracle", environment: "dev" } as never, { id: "ms", engine: "mssql", environment: "dev" } as never] });
+    useTabs.setState({ tabs: { tab1: { id: "tab1", profileId: "ca", actualPlan: false } as never } });
+  });
+  const toggle = () => document.querySelector("[data-q-tracing]") as HTMLButtonElement;
+
+  it("shows Tracing before the first run, off by default, that flips the tab's setting and says what it costs", () => {
+    useExecutions.setState({ views: {} });
+    const { rerender } = render(<MessagesPanel tab={tab({ activeExecutionId: undefined, profileId: "ca" })} />);
+    expect(toggle().textContent).toBe("Tracing off");
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    expect(toggle().title).toMatch(/costs work on the cluster/);
+    expect(document.querySelector("[data-q-server-output]")).toBeNull();
+    fireEvent.click(toggle());
+    expect(useTabs.getState().tabs.tab1.tracing).toBe(true);
+    rerender(<MessagesPanel tab={tab({ activeExecutionId: undefined, profileId: "ca", tracing: true })} />);
+    expect(toggle().textContent).toBe("Tracing on");
+    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+    expect(toggle().title).toMatch(/costs work on the cluster/);
+    fireEvent.click(toggle());
+    expect(useTabs.getState().tabs.tab1.tracing).toBe(false);
+  });
+
+  it("keeps the toggle in the tool row once a run is shown; other engines have none, before or after a run", () => {
+    useExecutions.setState({ views: { e1: view("e1", { messages: [msg({ message: "Trace of statement 1" })] }) } });
+    render(<MessagesPanel tab={tab({ profileId: "ca" })} />);
+    expect(toggle()).toBeTruthy();
+    for (const profileId of ["ora", "ms"]) for (const run of [{}, { activeExecutionId: undefined }]) {
+      cleanup();
+      render(<MessagesPanel tab={tab({ profileId, ...run })} />);
+      expect(toggle()).toBeNull();
+    }
+  });
+});
+
 // D4 S06: Oracle's Messages — the per-tab DBMS_OUTPUT toggle and compile errors that jump to their line and column.
 describe("MessagesPanel: Oracle", () => {
   beforeEach(() => {

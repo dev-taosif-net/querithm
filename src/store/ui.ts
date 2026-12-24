@@ -48,7 +48,8 @@ export type Dialog =
   | { kind: "password"; profileId: string; resolve: (secret: string | null) => void; error?: string; ssh?: boolean }
   | { kind: "hostKey"; hostKey: SshHostKey; resolve: (trust: boolean) => void }
   | { kind: "tlsCert"; profileId: string; cert: TlsCertError; resolve: (choice: "trust" | "switchMandatoryTrust" | "switchRequire" | "edit" | "cancel") => void }
-  | { kind: "guard"; block: GuardBlock; resolve: (ok: boolean) => void }
+  /** `note`: what the engine's writes mean, under the target (engineNotes.ts). */
+  | { kind: "guard"; block: GuardBlock; note?: string; resolve: (ok: boolean) => void }
   /** `quit`: asked while the app closes (H4), not for one tab. */
   | { kind: "txClose"; tabId: string; quit?: boolean; resolve: (choice: "commit" | "rollback" | "cancel") => void }
   /** Closing a tab whose query is still running: true = cancel the query and close, false = keep the tab. */

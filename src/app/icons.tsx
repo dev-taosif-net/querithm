@@ -176,6 +176,15 @@ const paths = {
       <path d="M3.5 19h17" strokeWidth="3" />
     </>
   ),
+  /** The consistency level (top bar): three replicas joined to each other. */
+  consistency: (
+    <>
+      <circle cx="12" cy="5" r="2.5" />
+      <circle cx="5" cy="18" r="2.5" />
+      <circle cx="19" cy="18" r="2.5" />
+      <path d="M10.8 7.2L6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9" />
+    </>
+  ),
   /** The editor's selection bar (status bar toggle): lines of text with a small bar under them; crossed out when off. */
   selectionBar: <path d="M3 5h18M3 9.5h9M10 13.5h9a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2zM12 17h.01M17 17h.01" />,
   selectionBarOff: <path d="M3 5h18M3 9.5h9M10 13.5h9a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2zM3 21L21 3" />,

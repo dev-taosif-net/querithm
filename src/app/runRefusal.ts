@@ -21,7 +21,9 @@ export const txRefusal = (servers: Servers, profileId: string | undefined): stri
 const PLAN_PERMISSION_PER_DATABASE: readonly Engine[] = ["mssql"];
 
 /** Engines without any plan, estimated or actual, with the sidecar's own words: known before a server has said them. */
-const NO_PLANS: Partial<Record<Engine, string>> = { cassandra: "Cassandra has no EXPLAIN, so there is no query plan to show." };
+const NO_PLANS: Partial<Record<Engine, string>> = {
+  cassandra: "Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in Messages to see what a query did.",
+};
 
 /** What an engine with estimated plans only says of itself before its server has said why. */
 export const estimatedPlanOnly = (engine: Engine) => `${engineTraits(engine).shortLabel} shows the estimated plan only`;

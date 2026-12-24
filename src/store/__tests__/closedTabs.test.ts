@@ -110,6 +110,12 @@ describe("snapshotOf", () => {
     expect(snapshotOf(tab({ boundObject: bound }), "")?.boundObject).toEqual(bound);
   });
 
+  it("keeps the tab's consistency levels, and not that it was traced", () => {
+    const s = snapshotOf(tab({ profileId: "ca1", consistency: "QUORUM", serialConsistency: "SERIAL", tracing: true }), "select 1");
+    expect(s).toMatchObject({ consistency: "QUORUM", serialConsistency: "SERIAL" });
+    expect(s).not.toHaveProperty("tracing");
+  });
+
   it.each([
     ["SqlServer", "ms1", "Sales", "SELECT TOP 1 * FROM [dbo].[t]"],
     ["Postgres", "pg1", "app", 'SELECT * FROM "public"."t" LIMIT 1'],

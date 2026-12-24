@@ -268,6 +268,18 @@ describe("tab actions: reopen a closed tab", () => {
     expect(newQueryTab).not.toHaveBeenCalled();
   });
 
+  it("a reopened notebook gets its consistency levels back, unless its connection is gone", async () => {
+    const { notebookHooks } = await import("../../notebook/hooks");
+    notebookHooks.reopen = vi.fn(() => "new1");
+    const closed = { closedAt: 2, title: "r.sqlbook", sql: "{}", notebook: true, consistency: "QUORUM", serialConsistency: "SERIAL" };
+    useClosedTabs.getState().push({ ...closed, profileId: "deleted" });
+    reopenClosed();
+    expect(useTabs.getState().tabs.new1.consistency).toBeUndefined();
+    useClosedTabs.getState().push({ ...closed, profileId: "pg1" });
+    reopenClosed();
+    expect(useTabs.getState().tabs.new1).toMatchObject({ consistency: "QUORUM", serialConsistency: "SERIAL" });
+  });
+
   it("does nothing when no tab was closed", () => {
     expect(reopenClosed()).toBeUndefined();
     expect(newQueryTab).not.toHaveBeenCalled();
@@ -283,6 +295,17 @@ describe("tab actions: reopen a closed tab", () => {
     expect(newQueryTab).toHaveBeenCalledWith({ profileId, database, text: sql, title: "q.sql", filePath: "/w/q.sql", boundObject, readOnly: true, activate: true, atEnd: false });
     expect(useClosedTabs.getState().list.map((s) => s.title)).toEqual(["old.sql"]);
     expect(useUi.getState().toasts).toEqual([]);
+  });
+
+  it("a reopened tab gets its consistency levels back, unless its connection is gone", () => {
+    const closed = { closedAt: 2, title: "q.cql", database: "shop", sql: "select 1", consistency: "QUORUM", serialConsistency: "SERIAL" };
+    useClosedTabs.getState().push({ ...closed, profileId: "pg1" });
+    reopenClosed();
+    expect(newQueryTab.mock.calls.at(-1)![0]).toMatchObject({ consistency: "QUORUM", serialConsistency: "SERIAL" });
+    useClosedTabs.getState().push({ ...closed, profileId: "deleted" });
+    reopenClosed();
+    expect(newQueryTab.mock.calls.at(-1)![0]).not.toHaveProperty("consistency");
+    expect(newQueryTab.mock.calls.at(-1)![0]).not.toHaveProperty("serialConsistency");
   });
 
   it("N-W3: a script kept only in part comes back unlinked from its file and object, marked changed, with a warning", () => {

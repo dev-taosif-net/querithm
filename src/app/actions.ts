@@ -20,6 +20,8 @@ import { announce } from "../store/announce";
 import { announceQueryDone } from "./announcements";
 import { ensureTabSnapshot, sessionParam, tabScope, tabSnapshot, useSnapshots } from "../store/snapshots";
 import { snapshotOf, useClosedTabs } from "../store/closedTabs";
+import { tabRunOptions } from "./consistency";
+import { WRITE_NOTE } from "./engineNotes";
 import { useSettings } from "../store/settings";
 import { ask, toast, useUi } from "../store/ui";
 import { createModel, disposeModel, editorForTab, executableText, getModel, languageFor, setModelLanguage } from "../editor/editors";
@@ -75,6 +77,8 @@ export interface NewTabOptions {
   preview?: boolean;
   charts?: TabState["charts"];
   resultLayout?: TabState["resultLayout"];
+  consistency?: TabState["consistency"];
+  serialConsistency?: TabState["serialConsistency"];
 }
 
 /**
@@ -114,6 +118,7 @@ export function newQueryTab(o: NewTabOptions = {}): string {
   useTabs.getState().add({
     id, title: o.title ?? `SQLQuery${++untitled}.sql`, profileId, database, readOnly: o.readOnly, boundObject: o.boundObject, filePath: o.filePath, pinned: o.pinned,
     definitionOf: o.definitionOf, preview: o.preview, charts: o.charts, resultLayout: o.resultLayout,
+    consistency: o.consistency, serialConsistency: o.serialConsistency,
   });
   ensureTabSnapshot(tab(id));
   workspaceHooks.onTabAdded?.(id, o.activate !== false, !!o.atEnd);
@@ -132,6 +137,8 @@ export function duplicateTab(tabId: string): string | undefined {
     database: t.database,
     text,
     title: `${base} (copy)${ext}`,
+    consistency: t.consistency,
+    serialConsistency: t.serialConsistency,
   });
 }
 
@@ -499,7 +506,11 @@ export async function changeConnection(tabId: string, profileId: string, databas
   const profile = useProfiles.getState().byId(profileId);
   const db = database ?? profile?.databaseDefault ?? undefined;
   setModelLanguage(tabId, languageFor(profile?.engine));
-  useTabs.getState().update(tabId, { profileId, database: db, sessionId: undefined, txState: "none", txStartedAt: undefined, spid: undefined });
+  useTabs.getState().update(tabId, {
+    profileId, database: db, sessionId: undefined, txState: "none", txStartedAt: undefined, spid: undefined,
+    // Chosen for the connection the tab leaves: a level another cluster may not meet, and work it was not asked to do.
+    ...(profileId === t.profileId ? {} : { consistency: undefined, serialConsistency: undefined, tracing: undefined }),
+  });
   ensureTabSnapshot(tab(tabId));
   if (!useConnections.getState().servers[profileId]) void useConnections.getState().connect(profileId);
 }
@@ -621,8 +632,10 @@ async function collectParameters(sql: string, dialect: Dialect): Promise<QueryPa
   return values.map((v) => ({ name: v.name, value: v.isNull ? null : v.value, isNull: v.isNull, type: v.type ?? null }));
 }
 
-async function guard(block: GuardBlock): Promise<boolean> {
-  return ask<boolean>((resolve) => ({ kind: "guard", block, resolve }));
+async function guard(block: GuardBlock, engine: Engine | undefined): Promise<boolean> {
+  // The first query on a database is asked about whatever it does; the others are about a change.
+  const note = engine && block.reason !== "prodFirstRun" ? WRITE_NOTE[engine] : undefined;
+  return ask<boolean>((resolve) => ({ kind: "guard", block, note, resolve }));
 }
 
 /** Which text a run or a plan would send: the selection, the statement at the cursor, the whole script, or a caller's. */
@@ -716,7 +729,8 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
     if (!run) return;
     // A run without a row limit is never cut, so there is nothing to fetch again. Where it went is the session's place
     // when it was sent, not the tab's now (a USE in the run may already have moved the tab).
-    const source = (run.options.maxRows ?? 0) > 0 ? { sql, lineOffset, ...run.target } : undefined;
+    const { consistency, serialConsistency } = run.options;
+    const source = (run.options.maxRows ?? 0) > 0 ? { sql, lineOffset, ...run.target, consistency, serialConsistency } : undefined;
     startExecutionView(tabId, run.sessionId, run.executionId, sql, lineOffset, o.bottomTab ?? (run.options.actualPlan ? "plan" : "results"), run.notes, source);
     return run.executionId;
   } finally {
@@ -726,7 +740,8 @@ export async function runQuery(tabId: string, o: RunOptions = {}): Promise<strin
 
 /**
  * The row-limit notice's "Fetch all rows": runs the cut-off run's own text again, once, with no row limit (the next F5
- * reads with the limit again). Never the editor's text now, which may be another selection or an edited script. The
+ * reads with the limit again). Never the editor's text now, which may be another selection or an edited script, and at
+ * the consistency levels that run asked for, not the ones the tab was set to since. The
  * one guarded path, as any run: Production and destructive confirmations are asked again. Only where that run started:
  * a tab now on another connection or database is told which to go back to and runs nothing. That includes a tab the
  * run's own USE moved: the statements before the USE would act on the new database.
@@ -747,7 +762,7 @@ export async function fetchAllRows(tabId: string, executionId: string): Promise<
     toast("info", `This tab is now on another database than the run that was cut off${src.database ? ` (${src.database})` : ""}, so Fetch all rows did not run it there. Switch back to run it again.`);
     return;
   }
-  return runQuery(tabId, { sql: src.sql, lineOffset: src.lineOffset, options: { maxRows: 0 } });
+  return runQuery(tabId, { sql: src.sql, lineOffset: src.lineOffset, options: { maxRows: 0, consistency: src.consistency, serialConsistency: src.serialConsistency } });
 }
 
 /** Tabs whose run is between F5 and the execution the sidecar accepted. */
@@ -848,6 +863,8 @@ async function sendRun(
     statisticsTime: engine.statisticsTime && s.statisticsTime,
     actualPlan: actualPlanWithRun(profile.engine) && t.actualPlan,
     serverOutput: tabServerOutput(t, profile.engine),
+    // Read now, not when the run began: the level may have been set while the session opened or a value was asked for.
+    ...tabRunOptions(tab(tabId), profile.engine),
     confirmedDestructive: false,
     confirmedProd: false,
     noHistory: false,
@@ -906,7 +923,7 @@ async function sendRun(
       return;
     }
     if (!result.blocked) break;
-    if (!(await guard(result.blocked))) return;
+    if (!(await guard(result.blocked, profile.engine))) return;
     if (result.blocked.reason === "prodFirstRun") options.confirmedProd = true;
     else options.confirmedDestructive = true;
     result = undefined;
@@ -2035,7 +2052,7 @@ async function planNow(tabId: string, sql: string, lineOffset: number, mode: "es
       return;
     }
     if (!result.blocked) break;
-    if (!(await guard(result.blocked))) return;
+    if (!(await guard(result.blocked, profileOf(tab(tabId))?.engine))) return;
     if (result.blocked.reason === "prodFirstRun") params.confirmedProd = true;
     else params.confirmedDestructive = true;
     result = undefined;

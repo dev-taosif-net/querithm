@@ -33,7 +33,16 @@ export function MessagesPanel({ tab }: { tab: TabState }) {
   const [errorsOnly, setErrorsOnly] = useState(false);
   const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
   if (!view) {
-    if (!engineTraits(engine).serverOutput) return <Empty text="Messages from the server (PRINT, RAISERROR, NOTICE, errors, row counts) appear here." />;
+    const traits = engineTraits(engine);
+    if (traits.queryTracing) {
+      return (
+        <div className="flex-1 flex flex-col min-h-0" data-q-messages-view>
+          <PanelRow label="Message tools" tools={<TracingToggle tab={tab} />} />
+          <Empty text="Messages from the server (errors with their line and column, warnings, the trace of a run) appear here." />
+        </div>
+      );
+    }
+    if (!traits.serverOutput) return <Empty text="Messages from the server (PRINT, RAISERROR, NOTICE, errors, row counts) appear here." />;
     return (
       <div className="flex-1 flex flex-col min-h-0" data-q-messages-view>
         <PanelRow label="Message tools" tools={<ServerOutputToggle tab={tab} />} />
@@ -75,6 +84,7 @@ export function MessagesPanel({ tab }: { tab: TabState }) {
         tools={
           <>
             <ServerOutputToggle tab={tab} />
+            <TracingToggle tab={tab} />
             <Seg
               label="Show"
               value={errorsOnly ? "errors" : "all"}
@@ -120,6 +130,30 @@ export function ServerOutputToggle({ tab }: { tab: TabState }) {
       onClick={() => useTabs.getState().update(tab.id, { serverOutput: !on })}
     >
       DBMS_OUTPUT {on ? "on" : "off"}
+    </button>
+  );
+}
+
+/**
+ * Cassandra's tracing for this tab (EngineTraits.queryTracing), sent with every run (ExecuteOptions.tracing); unset is
+ * off, as it costs work on the cluster. Nothing on an engine without it.
+ */
+export function TracingToggle({ tab }: { tab: TabState }) {
+  const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
+  if (!engineTraits(engine).queryTracing) return null;
+  const on = tab.tracing ?? false;
+  return (
+    <button
+      type="button"
+      className={`q-btn h-[22px] px-2 shrink-0 ${on ? "" : "text-muted"}`}
+      aria-pressed={on}
+      data-q-tracing
+      title={on
+        ? "The server records the steps of each statement of this tab's runs, and they are shown here after the run. This costs work on the cluster. Click to turn it off."
+        : "Tracing is off for this tab's runs. Click to see the steps and the nodes a statement needed. It costs work on the cluster."}
+      onClick={() => useTabs.getState().update(tab.id, { tracing: !on })}
+    >
+      Tracing {on ? "on" : "off"}
     </button>
   );
 }

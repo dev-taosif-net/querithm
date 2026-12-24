@@ -366,6 +366,13 @@ describe("guard", () => {
     expect(resolve).toHaveBeenLastCalledWith(false);
   });
 
+  it.each([["Each write takes effect at once and cannot be rolled back.", 1], [undefined, 0]])("shows the engine's note about its writes: %s", (note, shown) => {
+    render(<Dialogs />);
+    show({ kind: "guard", block: block("destructive"), note, resolve: vi.fn() });
+    expect(screen.getByText("⚠ Destructive statement on PRODUCTION")).toBeInTheDocument();
+    expect(screen.queryAllByText(/^Each write takes effect at once and cannot be rolled back\.$/)).toHaveLength(shown);
+  });
+
   it("Safety settings link cancels the blocked run and opens Production confirmations once even on rapid clicks", async () => {
     const resolve = vi.fn();
     render(<Dialogs />);

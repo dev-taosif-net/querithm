@@ -386,6 +386,7 @@ function GuardDialog({ d }: { d: Extract<Dialog, { kind: "guard" }> }) {
           )}
         </p>
         <GuardTarget block={b} tone={firstRun ? "warn" : "danger"} />
+        {d.note && <p className="text-fg leading-relaxed">{d.note}</p>}
         {firstRun && (
           <p className="text-[11px] text-muted">
             Shown once per database in Strict safety mode. Switch to <b>Risky only</b> in Safety settings to let SELECT queries run without asking.

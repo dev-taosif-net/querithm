@@ -48,6 +48,8 @@ const { gotoColumn } = vi.hoisted(() => ({ gotoColumn: vi.fn() }));
 vi.mock("../../results/goToColumn", async (orig) => ({ ...(await orig<typeof import("../../results/goToColumn")>()), openGoToColumn: gotoColumn }));
 const { rowLimit } = vi.hoisted(() => ({ rowLimit: { openRowLimitMenu: vi.fn(() => true), ROW_LIMIT_NOT_SHOWING: "no row-limit button" } }));
 vi.mock("../rowLimit", () => rowLimit);
+const { consistency } = vi.hoisted(() => ({ consistency: { openConsistencyMenu: vi.fn(() => true), CONSISTENCY_NOT_SHOWING: "no consistency button" } }));
+vi.mock("../consistency", () => consistency);
 
 type KeyInit = Partial<Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "isComposing">> & { target?: unknown };
 const key = (o: KeyInit) => ({
@@ -115,6 +117,32 @@ describe("commands: Row limit…", () => {
     rowLimit.openRowLimitMenu.mockReturnValueOnce(false);
     void cmd("query.rowLimit").run();
     expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["no row-limit button"]);
+  });
+});
+
+// Phase D8 S7: the level is set from the toolbar's button, which a Cassandra tab shows.
+describe("commands: Consistency level…", () => {
+  const c = cmd("query.consistency");
+  it("is offered only when some connection could use it", () => {
+    const having = (...engines: string[]) => useProfiles.setState({ profiles: engines.map((engine, i) => ({ id: `p${i}`, engine })) } as never);
+    having("mssql", "pg", "clickHouse");
+    expect(c.enabled!()).toBe(false);
+    having("mssql", "cassandra");
+    expect(c.enabled!()).toBe(true);
+    having();
+    expect(c.enabled!()).toBe(false);
+    // Every other command is always offered.
+    expect(commands.filter((x) => x.enabled).map((x) => x.id)).toEqual(["query.consistency"]);
+  });
+
+  it("opens the button's menu, and says why where there is no button", () => {
+    useUi.setState({ toasts: [] });
+    void c.run();
+    expect(consistency.openConsistencyMenu).toHaveBeenCalledTimes(1);
+    expect(useUi.getState().toasts).toEqual([]);
+    consistency.openConsistencyMenu.mockReturnValueOnce(false);
+    void c.run();
+    expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["no consistency button"]);
   });
 });
 

@@ -80,6 +80,17 @@ export interface TabState {
    * (EngineTraits.serverOutput); unset is on. SET SERVEROUTPUT in a script changes it for the rest of that run only.
    */
   serverOutput?: boolean;
+  /**
+   * Phase D8: the consistency level this tab's runs ask for (EngineTraits.consistency), and the one of their IF
+   * conditions; unset = the connection's level, and none. Chosen for one connection: moving the tab to another drops them.
+   */
+  consistency?: string;
+  serialConsistency?: string;
+  /**
+   * Phase D8: this tab's runs are traced (EngineTraits.queryTracing) and the trace shown in Messages; unset is off. It
+   * costs work on the cluster, so it is neither saved with the tab nor taken along to another connection.
+   */
+  tracing?: boolean;
   traceId?: string;
   debugId?: string;
   sessionError?: string;

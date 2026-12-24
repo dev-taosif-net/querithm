@@ -19,6 +19,7 @@ import { newQueryTab, activeTabState, workspaceHooks } from "./actions";
 import { restoreExpansion, savedExpansion, useExplorer } from "../explorer/explorerState";
 import { cleanCharts } from "../results/resultViews";
 import { cleanLayout } from "../results/resultLayout";
+import { cleanLevels } from "./consistency";
 import { notebookOf, useNotebooks } from "../notebook/store";
 import { markDirty, newNotebookTab, ownerOfKey, serializeTab } from "../notebook/runtime";
 import { openNotebookPath, openNotebookText, saveNotebook } from "../notebook/files";
@@ -45,6 +46,9 @@ interface SavedTab {
   charts?: TabState["charts"];
   /** The tab's own layout for several result sets (unset = the Settings default). */
   resultLayout?: TabState["resultLayout"];
+  /** The levels chosen for the tab's runs (unset = the connection's). Tracing is not kept: it starts off again. */
+  consistency?: string;
+  serialConsistency?: string;
   /** A notebook: its document is the recovery copy <id>.sqlbook. */
   notebook?: boolean;
   /** A notebook changed since it was last saved to its file. */
@@ -309,6 +313,8 @@ function snapshotWorkspace(): WorkspaceFile {
         pinned: t.pinned || undefined,
         charts: t.charts,
         resultLayout: t.resultLayout,
+        consistency: t.consistency,
+        serialConsistency: t.serialConsistency,
         notebook: t.notebook || undefined,
         dirty: (t.notebook && t.dirty) || undefined,
         cursorLine: editorForTab(t.id)?.getPosition()?.lineNumber,
@@ -367,7 +373,7 @@ export async function restoreWorkspace(): Promise<boolean> {
       // "" = no connection. Left undefined, a tab saved without one inherited the tab restored before it (each restored
       // tab is the active one while the next is added).
       id: t.id, title: t.title, profileId: typeof t.profileId === "string" ? t.profileId : "", database: t.database, boundObject: t.boundObject, filePath: t.filePath, readOnly: t.readOnly, pinned: t.pinned, text,
-      charts: cleanCharts(t.charts), resultLayout: cleanLayout(t.resultLayout), activate: t.id === w.activeId, atEnd: true,
+      charts: cleanCharts(t.charts), resultLayout: cleanLayout(t.resultLayout), ...cleanLevels(t), activate: t.id === w.activeId, atEnd: true,
     });
   }
   if (w.activeId && useTabs.getState().tabs[w.activeId]) useTabs.getState().setActive(w.activeId);
@@ -457,8 +463,10 @@ async function restoreNotebook(t: SavedTab, activate: boolean) {
   const profileId = t.profileId && useProfiles.getState().byId(t.profileId) ? t.profileId : "";
   const o = { id: t.id, title: t.title, filePath: t.filePath, profileId, database: profileId ? t.database : undefined, dirty: t.dirty, activate, atEnd: true, pinned: t.pinned };
   const text = await readScript(t.id, "sqlbook");
-  if (text != null && openNotebookText(text, o)) return;
+  const levels = () => useTabs.getState().update(t.id, cleanLevels(t));
+  if (text != null && openNotebookText(text, o)) return levels();
   newNotebookTab({ ...o, notices: [text == null ? "The recovery copy of this notebook was not found; it opened empty." : "The recovery copy of this notebook could not be read; it opened empty."] });
+  levels();
 }
 
 /** Set while autosave is installed: writes what still waits on its debounce (scripts, notebooks), then the workspace. */

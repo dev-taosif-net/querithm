@@ -11,6 +11,7 @@ const h = vi.hoisted(() => ({
   status: vi.fn(async (): Promise<any> => ({ state: "running", pid: 4242, restarts: 0 })),
   explorerAction: vi.fn(),
   tauri: true,
+  offered: false,
 }));
 
 vi.mock("../../ipc/client", () => ({ rpc: (...a: any[]) => h.rpc(...a), shell: { appInfo: () => h.appInfo(), updateCheck: () => h.updateCheck(), status: () => h.status() }, onUpdateProgress: () => () => {} }));
@@ -25,6 +26,7 @@ vi.mock("../../app/commands", async () => {
     { id: "query.actualPlan", title: "Run with actual plan", category: "Query" },
     { id: "editor.comment", title: "Comment selected lines", keys: ["Ctrl+K Ctrl+C"], category: "Editor" },
     { id: "tab.switchRecent", title: "Switch to recent tab", keys: ["Ctrl+Tab", "MacCtrl+Tab"], category: "Tabs" },
+    { id: "query.consistency", title: "Consistency level…", category: "Query", enabled: () => h.offered },
   ];
   const keysFor = (c: any) => {
     const o = useSettings.getState().keybindings[c.id];
@@ -434,6 +436,20 @@ describe("Settings: keyboard shortcuts", () => {
     await user.click(screen.getByRole("button", { name: "Reset all shortcuts" }));
     await user.click(screen.getByRole("button", { name: "Reset all" }));
     expect(useSettings.getState().keybindings).toEqual({});
+  });
+
+  // Phase D8 S7: "Consistency level…" is for Cassandra only.
+  it.each([false, true])("a command none of the connections could use is neither listed nor found (offered: %s)", async (offered) => {
+    h.offered = offered;
+    try {
+      await openKeyboard();
+      const listed = () => [...document.querySelectorAll("tr[data-command]")].map((r) => r.getAttribute("data-command"));
+      expect(listed().includes("query.consistency")).toBe(offered);
+      await userEvent.setup().type(screen.getByRole("searchbox", { name: "Search shortcuts by command or key" }), "consistency");
+      expect(listed()).toEqual(offered ? ["query.consistency"] : []);
+    } finally {
+      h.offered = false;
+    }
   });
 
   it("search filters by command or key, and its Escape clears it first", async () => {
