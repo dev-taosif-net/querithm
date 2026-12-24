@@ -188,7 +188,7 @@ internal static class CqlChecks
         var where = s.Clauses.FirstOrDefault(c => c.Clause == CqlClause.Where);
         if (where.Clause != CqlClause.Where || s.Clauses.Any(c => c.Clause == CqlClause.Filtering)) return;
         var select = s.Verb == "SELECT";
-        if (select && (key.HasIndex || !whole)) return; // a refresh that could not read everything may have missed an index
+        if (select && (key.HasIndex || !whole)) return; // not every index may be known (a refresh with notes), or another product may serve such a read
         var named = s.Columns.Where(c => c.Clause == CqlClause.Where).ToList();
         // A name the table does not have may be the key column, misspelt: that is said already.
         if (named.Count == 0 || named.Any(c => column(c.Name) == null)) return;

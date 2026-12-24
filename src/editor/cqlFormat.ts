@@ -38,7 +38,7 @@ function dialect(name: string, oneLine: string[], phrases: string[]): DialectOpt
       reservedSelect: ["SELECT", "SELECT DISTINCT", "SELECT JSON", "SELECT JSON DISTINCT"],
       reservedClauses: [...CLAUSES, ...clauses], reservedSetOperations: [], reservedJoins: [], reservedKeywordPhrases: [...PHRASES, ...phrases],
       reservedFunctionNames: FUNCTIONS, reservedDataTypes: [], reservedKeywords: ["AND", "AS", "IN", "CONTAINS", "LIKE", "NOT", "NULL", "ON", "TOKEN"],
-      stringTypes: ["''-qq"], identTypes: ['""-qq'], extraParens: ["[]", "{}"], lineCommentTypes: ["--"], operators: ["+=", "-=", "!=", ":"],
+      stringTypes: ["''-qq"], identTypes: ['""-qq'], extraParens: ["[]", "{}"], lineCommentTypes: ["--"], operators: ["+=", "-=", "!=", ":", "%"],
     },
     formatOptions: { onelineClauses: clauses, tabularOnelineClauses: [] },
   };
@@ -136,6 +136,9 @@ function mapColons(src: string, all: readonly Token[]): Token[] {
   });
 }
 
+/** A number to the server; the lexer gives NaN and Infinity as words. */
+const isNumber = (t: Token): boolean => t.kind === "number" || is(t, "NAN", "INFINITY");
+
 const standIn = (letter: string, length: number): string => letter.repeat(Math.max(1, Math.min(LONGEST, length)));
 
 const LINE = "--";
@@ -151,9 +154,10 @@ function piecesOf(src: string, tokens: readonly Token[], cased: (word: string) =
     const prev = T[i - 1], next = T[i + 1], touches = !!next && next.start === t.end;
     if (is(t, "USING")) using = true;
     else if (is(t, "SET", "WHERE")) using = false;
-    // -5 and -1h30m: the server takes a minus that touches the digits into the number, whatever stands before it (`(int)-5`).
-    // `::v`: a marker right after a map's colon. `list<text>`: a type.
-    const to = touches && ((sign(t) === "-" && next.kind === "number") || (sign(t) === ":" && sign(prev) === ":" && isWord(next))) ? i + 1 : Math.max(typeEnd(T, i), sliceEnd(src, T, i));
+    // -5, -1h30m and -NaN: the server takes a minus that touches the number into it, whatever stands before it (`(int)-5`).
+    // `::v`: a marker right after a map's colon. `list<text>`: a type. A slice may start with such a number.
+    const one = touches && ((sign(t) === "-" && isNumber(next)) || (sign(t) === ":" && sign(prev) === ":" && isWord(next)));
+    const to = Math.max(one ? i + 1 : i, typeEnd(T, i), sliceEnd(src, T, i));
     if (to > i) {
       const { end } = T[to];
       out.push({ start: t.start, end, shown: standIn("q", end - t.start), text: src.slice(t.start, end) });
@@ -205,12 +209,12 @@ const OPEN = "This script stays as it is: a string, a quoted name or a comment i
 
 /**
  * What a text says apart from its layout: every token as written, unquoted words in one case (`: :v` is `::v`). The server's
- * lexer reads `-5`, `..` and `1..3` as one where the editor's gives two, so there it counts that nothing stands between them.
+ * lexer reads `-5`, `-NaN`, `..` and `1..3` as one where the editor's gives two, so there it counts that nothing stands between them.
  */
 function meaning(text: string): string[] {
   return lex(text).flatMap((t, i, all) => {
     const s = text.slice(t.start, t.end), before = all[i - 1]?.end === t.start ? text[t.start - 1] : "";
-    if ((t.kind === "number" && (before === "-" || before === ".")) || (s === "." && before === ".")) return ["", s];
+    if ((isNumber(t) && before === "-") || ((t.kind === "number" || s === ".") && before === ".")) return ["", isWord(t) ? s.toUpperCase() : s];
     if (t.kind === "param" && s.length > 1 && s[0] === ":") return [":", s.slice(1).toUpperCase()];
     return [isWord(t) ? s.toUpperCase() : s];
   });

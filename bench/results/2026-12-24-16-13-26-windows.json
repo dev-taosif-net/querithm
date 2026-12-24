@@ -1,0 +1,247 @@
+{
+  "date": "2026-12-24T16:13:26.490Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "3.cassandra": {
+      "metric": "Cassandra: execute → first batch of SELECT * from the stored 1,000,000-row table (median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 50.48,
+      "pass": true,
+      "samples": [
+        48.6,
+        50.5,
+        71.8,
+        50.5,
+        44.7
+      ],
+      "wholeReadMedianMs": 3531,
+      "wholeSamples": [
+        3531,
+        3733,
+        3976,
+        3249,
+        3405
+      ],
+      "sidecarMemoryMb": [
+        {
+          "before": 94,
+          "peak": 99
+        },
+        {
+          "before": 91,
+          "peak": 97
+        },
+        {
+          "before": 92,
+          "peak": 93
+        },
+        {
+          "before": 91,
+          "peak": 96
+        },
+        {
+          "before": 96,
+          "peak": 96
+        }
+      ]
+    },
+    "15.cassandra": {
+      "metric": "Cassandra: cancel latency (query.cancel 200 ms after the first batch of that read → query.done cancelled; the socket is closed)",
+      "unit": "ms",
+      "target": 500,
+      "value": 1.96,
+      "pass": true,
+      "samples": [
+        38.4,
+        2,
+        1,
+        0.9,
+        3.3
+      ],
+      "serverIdleAfterMs": [
+        43.5,
+        10.7,
+        6.7,
+        4.2,
+        6.7
+      ],
+      "busyLooks": 79
+    },
+    "9.cassandra": {
+      "metric": "Cassandra: full metadata refresh of 600 tables × 15 columns",
+      "unit": "ms",
+      "target": 3000,
+      "value": 287.26,
+      "pass": true,
+      "samples": [
+        308.8,
+        366.8,
+        221.9,
+        255.6,
+        287.3
+      ],
+      "tables": 600
+    },
+    "9b.cassandra": {
+      "metric": "Cassandra: metadata refresh after one ALTER TABLE among those 600",
+      "unit": "ms",
+      "target": 2000,
+      "value": 145.81,
+      "pass": true,
+      "samples": [
+        178.5,
+        146.9,
+        131.9,
+        132.8,
+        162,
+        145.8,
+        160.5,
+        133.5,
+        123.7,
+        150.1
+      ]
+    },
+    "5.cassandra": {
+      "metric": "Cassandra: tier-2 completion latency, 10k-line script on the 600-table keyspace (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 15.85,
+      "pass": true,
+      "p95": 15.845499999995809,
+      "medianMs": 11.6,
+      "firstRequestMs": 75,
+      "lines": 10000,
+      "scriptKb": 728,
+      "samples": 60
+    },
+    "11cold.cassandra": {
+      "metric": "Cassandra: execute → first batch on a new session's cold connection (TCP, sign-in, product read, one row of system.local; median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 65.43,
+      "pass": true,
+      "samples": [
+        65.3,
+        65.1,
+        63.8,
+        68.6,
+        66.6,
+        68.2,
+        70,
+        66.2,
+        63.9,
+        70,
+        65.2,
+        65.4,
+        68.4,
+        64.7,
+        65.4
+      ]
+    },
+    "11lat.cassandra": {
+      "metric": "Cassandra, 10 ms away: execute → first batch of SELECT … LIMIT 100 on an open connection (median)",
+      "unit": "ms",
+      "target": 100,
+      "value": 25.4,
+      "pass": true,
+      "samples": [
+        24.6,
+        24.9,
+        24.9,
+        24.8,
+        24.4,
+        24.3,
+        26.2,
+        26.1,
+        26.4,
+        26.7,
+        25.9,
+        25.4,
+        25.5,
+        25.2,
+        29.2
+      ],
+      "roundTrips": 2,
+      "coldMedianMs": 128,
+      "coldRoundTrips": 5
+    },
+    "9lat15.cassandra": {
+      "metric": "Cassandra, 10 ms away: full metadata refresh of 15 tables × 15 columns (median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 375.3,
+      "pass": true,
+      "samples": [
+        390.3,
+        375.3,
+        374.2,
+        386.9,
+        372.9
+      ],
+      "roundTrips": 32,
+      "unchangedMedianMs": 188,
+      "unchangedRoundTrips": 16
+    },
+    "9lat.cassandra": {
+      "metric": "Cassandra, 10 ms away: full metadata refresh of 600 tables × 15 columns (median)",
+      "unit": "ms",
+      "target": 3000,
+      "value": 594.41,
+      "pass": true,
+      "samples": [
+        651.9,
+        594.4,
+        592.6,
+        571.7,
+        600.7
+      ],
+      "roundTrips": 34,
+      "unchangedMedianMs": 248,
+      "unchangedRoundTrips": 17
+    },
+    "3tls.cassandra": {
+      "metric": "Cassandra 5.0 over TLS (Verify full): execute → first batch of the same table (median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 45.95,
+      "pass": true,
+      "samples": [
+        52.3,
+        40.4,
+        45.9
+      ],
+      "wholeReadMedianMs": 3074,
+      "wholeSamples": [
+        3074,
+        3145,
+        3052
+      ],
+      "sidecarMemoryMb": [
+        {
+          "before": 132,
+          "peak": 133
+        },
+        {
+          "before": 121,
+          "peak": 121
+        },
+        {
+          "before": 119,
+          "peak": 120
+        }
+      ],
+      "coldMedianMs": 78,
+      "coldSamples": [
+        86.4,
+        77.6,
+        75.5,
+        81.2,
+        74
+      ]
+    }
+  }
+}

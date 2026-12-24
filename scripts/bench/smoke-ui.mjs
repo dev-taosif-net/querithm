@@ -1,20 +1,25 @@
 #!/usr/bin/env node
 // UI smoke test: built webview + dev bridge + real sidecar + docker fixture, driven by headless Chrome.
-// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb | --clickhouse]
+// Captures console errors and screenshots of the main screens.  node scripts/bench/smoke-ui.mjs <out-dir> [--oracle | --cockroach | --tidb | --clickhouse | --cassandra]
 // --cockroach (Phase D6): only the CockroachDB workflow, on the fixture's single node alone (--profile cockroach).
 // --oracle (Phase D4): only the Oracle workflow, on the Oracle Free fixture alone (a default build: Oracle left the
 // hidden-engine flag on 2026-11-15).
 // --tidb (Phase D7): only the TiDB workflow, on the TiDB single server alone (docker compose --profile tidb up -d --wait tidb).
 // --clickhouse (Phase D5): only the ClickHouse workflow, on the ClickHouse fixture alone.
-// Every run is a default build: CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14.
+// --cassandra (Phase D8): only the Cassandra workflow (smoke-cassandra.mjs), on the 4.1 and 5.0 nodes alone (--profile cassandra).
+// Cassandra is still behind the hidden-engine flag, so that run sets it.
+// Every other run is a default build: CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import puppeteer from "puppeteer-core";
 import { collectLayout, findLayoutIssues } from "./layout-check.mjs";
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
+import { removeWhenGone } from "./harness.mjs";
+import { cassandraSmoke } from "./smoke-cassandra.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // The fixture's passwords, read from scripts/bench/docker/compose.yml (L33); passed to the page as arguments, never logged.
@@ -30,10 +35,16 @@ const COCKROACH_PW = cockroachOnly ? fixturePassword("cockroach") : "";
 const tidbOnly = process.argv.includes("--tidb");
 const TIDB_PW = tidbOnly ? fixturePassword("tidb") : "";
 const clickhouseOnly = process.argv.includes("--clickhouse");
+const cassandraOnly = process.argv.includes("--cassandra");
 const appVersion = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8")).version;
 const out = path.resolve(process.argv.slice(2).find((a) => !a.startsWith("--")) ?? path.join(os.tmpdir(), "querithm-smoke"));
 mkdirSync(out, { recursive: true });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Whether something takes connections on a port of this machine. */
+const listens = (port) => new Promise((resolve) => {
+  const c = net.createConnection(port, "127.0.0.1", () => { c.destroy(); resolve(true); });
+  c.once("error", () => resolve(false));
+});
 /**
  * Names checked while typing (completion Phase 2 slice 5): a misspelt column gets a warning mark from the cached schema,
  * Ctrl+. on it offers the real name, and Enter writes it. `sql` holds the column `wrong` once; `table` is already listed
@@ -121,12 +132,13 @@ if (!process.argv.includes("--no-build") || !existsSync(path.join(root, "dist", 
   if (built.status !== 0) throw new Error(`pnpm build:web failed (${built.error?.message ?? `exit ${built.status}`})`);
 }
 
+const dataDir = mkdtempSync(path.join(os.tmpdir(), "qsmoke-"));
 const bridge = spawn(process.execPath, [path.join(root, "scripts", "dev-bridge.mjs")], {
   // QUERITHM_FAKE_UPDATE: the bridge offers a fake release whose install fails (see dev-bridge.mjs). QUERITHM_DEV_ENGINES is
-  // cleared, so every run is a default build: the engine picker must offer SQLite, MySQL and DuckDB (they left the
+  // cleared (but for --cassandra, whose engine is still hidden), so every run is a default build: the engine picker must offer SQLite, MySQL and DuckDB (they left the
   // hidden-engine flag in 0.2.0), Oracle (2026-11-15) and CockroachDB, TiDB and ClickHouse (2026-12-14); the default run
   // and the --oracle run check that it does.
-  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: "", QUERITHM_DATA_DIR: mkdtempSync(path.join(os.tmpdir(), "qsmoke-")) }, stdio: ["ignore", "inherit", "inherit"],
+  env: { ...process.env, QUERITHM_BENCH: "1", QUERITHM_FAKE_UPDATE: "9.9.9", QUERITHM_DEV_ENGINES: cassandraOnly ? "cassandra" : "", QUERITHM_DATA_DIR: dataDir }, stdio: ["ignore", "inherit", "inherit"],
 });
 const preview = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.resolve("vite/package.json"))), "bin", "vite.js"), "preview", "--port", String(uiPort), "--strictPort", "--host", "127.0.0.1"], { cwd: root, stdio: "ignore" });
 const errors = [];
@@ -192,6 +204,13 @@ try {
     if (preview.exitCode !== null) throw new Error(`the preview server on port ${uiPort} exited`);
     if (await fetch(`http://127.0.0.1:${uiPort}/`).then((r) => r.ok, () => false)) break;
     if (Date.now() > end) throw new Error(`the preview server did not answer on port ${uiPort} within 60 s`);
+  }
+  // The bridge listens once its sidecar is there; in a fresh checkout it builds that first. A page loaded earlier meets a refused
+  // connection and never becomes ready.
+  for (const end = Date.now() + 300_000; ; await sleep(500)) {
+    if (bridge.exitCode !== null) throw new Error("the dev bridge exited");
+    if (await listens(bridgePort)) break;
+    if (Date.now() > end) throw new Error(`the dev bridge did not listen on port ${bridgePort} within 5 minutes`);
   }
   const chrome = ["/usr/bin/google-chrome", "/usr/bin/chromium", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"].find(existsSync);
   browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--window-size=1440,900"], defaultViewport: { width: 1440, height: 900 } });
@@ -1134,6 +1153,8 @@ try {
         .catch(async () => errors.push(`clickhouse: Tables does not list smoke_ch_t: ${await rows()}`));
       await shot("28d-clickhouse-explorer");
     }
+  } else if (cassandraOnly) {
+    await cassandraSmoke({ page, errors, shot, closeDialogs, openDialogText, clickButton, dir: dataDir });
   } else {
   // (Not re-indented: the full run below is unchanged.)
   // Settings (redesign 2026-10-30): every page is audited in both themes and at 960×560; About shows the version the
@@ -3730,6 +3751,7 @@ try {
   try { await browser?.close(); } catch (e) { errors.push(`closing browser: ${e.message}`); }
   try { preview.kill(); } catch (e) { errors.push(`stopping preview: ${e.message}`); }
   try { bridge.kill(); } catch (e) { errors.push(`stopping bridge: ${e.message}`); }
+  await removeWhenGone(bridge, [dataDir]); // the sidecar ends with the bridge and may hold its files a little longer
   for (const db of databasesToDrop) {
     sqlNow(`IF DB_ID(N'${db}') IS NOT NULL BEGIN ALTER DATABASE [${db}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [${db}]; END;`, "master");
     if (sqlNow(`SELECT COUNT(*) FROM sys.databases WHERE name = N'${db}'`, "master") !== "0") errors.push(`test database ${db} was not dropped`);

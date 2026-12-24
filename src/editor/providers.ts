@@ -10,7 +10,7 @@ import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf } from "./completion/complete";
 import { escapeSnippetText } from "./completion/surround";
-import { getStream, isNameChar, retainTokenStreams, withLexOptions } from "./completion/lexer";
+import { getStream, isNameChar, retainTokenStreams, tokenize, withLexOptions } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
   GUESSES_ROW, guessesOnTop, offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, tableColumns, triggerCharacters, wordEndAt, wordRange, type ListRow,
@@ -900,27 +900,66 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
   }
 }
 
-/** The first line of sql-formatter's message names the place; after it comes its whole grammar, about 75,000 characters. */
+/**
+ * sql-formatter's message up to the place it names; its whole grammar comes after that, about 75,000 characters. Before the
+ * place it may quote the text it stopped at, with the line breaks in it.
+ */
 function inOneSentence(message: string): string {
-  const [first] = message.split("\n", 1);
+  const first = (/^.*? at line \d+ column \d+/s.exec(message)?.[0] ?? message.split("\n", 1)[0]).replace(/\s+/g, " ");
   return first.length > 160 ? `${first.slice(0, 159)}…` : first;
 }
 
 const warn = async (reason: string) => (await import("../store/ui")).toast("warn", reason);
 
+const STARTS_INSIDE = "The selection starts inside a comment or a string. Select whole statements to format them.";
+
 /**
- * Whether a selection from `offset` on leaves the start of a comment, a string or a quoted name behind: laid out alone, the
- * rest of the comment would be code, and between two strings the quotes would pair up the wrong way round.
+ * Why the text from `from` to `to` cannot be laid out alone, or undefined. When it leaves the start of a comment behind, the rest
+ * of the comment would be code, and between two strings the quotes would pair up the wrong way round.
+ *
+ * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none: a SQL*Plus PROMPT with an apostrophe,
+ * the rows after FORMAT TSV, a `$$` body it does not know. So a selection that starts in the body of a `$$`, or on a later line of
+ * a string, is read again from there. Which of the two readings of a string is right is not known, so a comment in either refuses,
+ * and so does a line that is a comment before the selection when it is read alone.
  */
-function startsInside(text: string, offset: number, dialect: Dialect): boolean {
-  const region = sqlRegionAtOffset(text, offset, dialect), { code, comments } = getStream(region.text, dialect);
-  const c = comments[lastStartingBefore(comments, region.offset)], t = code[lastStartingBefore(code, region.offset)];
-  return (!!c && (region.offset < c.end || (region.offset === c.end && !!(c.line || c.open)))) || (!!t && region.offset < t.end && (t.kind === "string" || t.kind === "qident"));
+function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
+  const region = sqlRegionAtOffset(text, from, dialect);
+  if (to - region.base > region.text.length) return STARTS_INSIDE; // out of a `$$` body
+  if (dialect !== "cql" && !/[\r\n]/.test(text[from] ?? "\n")) {
+    const comments = getStream(region.text, dialect).comments, last = comments[lastStartingBefore(comments, region.offset)];
+    // From the start of the line, or from the end of a block comment that ends on it.
+    const line = Math.max(region.text.lastIndexOf("\n", region.offset - 1) + 1, last && !last.line && last.end <= region.offset ? last.end : 0);
+    const before = tokenize(region.text.slice(line, region.offset), dialect).at(-1);
+    if (before?.kind === "comment" && (before.line || before.open)) return STARTS_INSIDE;
+  }
+  let code = region.text, start = region.offset, end = to - from + start, doubt = false, comment = false;
+  // Few rounds: thousands of rows with a quote in each would take one each.
+  for (let round = 0; round < 4; round++) {
+    const s = getStream(code, dialect), t = s.code[lastStartingBefore(s.code, start)];
+    const c = s.comments[lastStartingBefore(s.comments, start)], last = s.comments[lastStartingBefore(s.comments, end)];
+    if (c && start < c.end) return STARTS_INSIDE;
+    // The end of a `--` comment may be left out: what is there of it is still a comment.
+    if (last && !last.line && end < last.end) return "The selection ends inside a comment. Select whole statements to format them.";
+    comment ||= !!last && last.end > start;
+    if (!t || start >= t.end || (t.kind !== "string" && t.kind !== "qident")) return doubt && comment ? STARTS_INSIDE : undefined;
+    const dollar = code[t.start] === "$", body = (dollar ? code.indexOf("$", t.start + 1) : code.indexOf("\n", t.start)) + 1;
+    if (dialect === "cql" || body <= t.start || body > start || (dollar && end > t.end)) return STARTS_INSIDE;
+    doubt ||= !dollar;
+    code = code.slice(body);
+    start -= body;
+    end -= body;
+  }
+  return STARTS_INSIDE;
 }
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
   const s = useSettings.getState();
+  // sql-formatter takes a comment without an end for code. The other three say it themselves or leave the comment as it is.
+  if (dialect !== "tsql" && dialect !== "oracle" && dialect !== "cql") {
+    const last = getStream(text, dialect).comments.at(-1);
+    if (last?.open && !last.line) return { text, error: "The last comment has no end. Close it with */ to format the text." };
+  }
   switch (dialect) {
     case "pg":
     case "cockroachDb":
@@ -1017,16 +1056,24 @@ export function installProviders() {
       async provideDocumentRangeFormattingEdits(model, range) {
         const ctx = docContext(model);
         if (!ctx) return [];
-        if (startsInside(model.getValue(), model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn }), ctx.dialect)) {
-          await warn("The selection starts inside a comment or a string. Select whole statements to format them.");
+        const offset = (lineNumber: number, column: number) => model.getOffsetAt({ lineNumber, column }), selected = model.getValueInRange(range);
+        if (selected.trim() === "") return [];
+        const text = model.getValue(), from = offset(range.startLineNumber, range.startColumn);
+        const cut = cutBySelection(text, from, offset(range.endLineNumber, range.endColumn), ctx.dialect);
+        if (cut) {
+          await warn(cut);
           return [];
         }
-        const r = await formatText(model.getValueInRange(range), ctx.dialect);
+        const r = await formatText(selected, ctx.dialect);
         if (r.error) {
           await warn(r.error);
           return [];
         }
-        return [{ range, text: r.text }];
+        // Most formatters drop the blanks around the text. Without them two words would join, or the next statement the line, even behind
+        // a `--`. Only the first line's indentation goes: the formatter takes it from the other lines too.
+        const blanks = selected.slice(0, selected.length - selected.trimStart().length), startsLine = text.slice(text.lastIndexOf("\n", from - 1) + 1, from).trim() === "";
+        const before = blanks.slice(0, blanks.lastIndexOf("\n") + 1) || (startsLine ? "" : blanks);
+        return [{ range, text: before + r.text.trim() + selected.slice(selected.trimEnd().length) }];
       },
     });
     monaco.languages.registerDocumentHighlightProvider(lang, {

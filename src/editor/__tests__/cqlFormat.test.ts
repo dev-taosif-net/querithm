@@ -17,7 +17,7 @@ const formatted = (text: string) => { const r = run(text); expect(r.error, text)
  */
 const tokens = (text: string, exact = false) => tokenize(text, "cql", { longNames: true }).flatMap((t, i, all) => {
   const s = text.slice(t.start, t.end), before = all[i - 1]?.end === t.start ? text[t.start - 1] : "";
-  if ((t.kind === "number" && (before === "-" || before === ".")) || (s === "." && before === ".")) return ["touches", s];
+  if ((t.kind === "number" && (before === "-" || before === ".")) || (/^(nan|infinity)$/i.test(s) && before === "-") || (s === "." && before === ".")) return ["touches", s.toLowerCase()];
   if (t.kind === "param" && s.length > 1 && s[0] === ":") return [":", exact ? s.slice(1) : s.slice(1).toLowerCase()];
   return [!exact && (t.kind === "keyword" || t.kind === "ident") ? s.toLowerCase() : s];
 });
@@ -64,6 +64,11 @@ describe("the layout", () => {
     ["select m['a'][1..3], f(x)[1..], m['a' .. 'c'] from t;", "SELECT\n  m['a'] [1..3],\n  f(x) [1..],\n  m['a' .. 'c']\nFROM\n  t;"],
     // The server takes a minus that touches the digits into the number: `(int) - 5` is no value.
     ["insert into t (a, b) values ((int)-5, -1h30m);", "INSERT INTO t (a, b)\nVALUES\n  ((int) -5, -1h30m);"],
+    ["insert into t (a, b) values ((double)-Infinity, (double)-NaN);", "INSERT INTO t (a, b)\nVALUES\n  ((double) -Infinity, (double) -NaN);"],
+    // A slice from a negative number on.
+    ["select s[-5..3], s[-5..], s[-5 .. 3], s[-5..-3] from t;", "SELECT\n  s[-5..3],\n  s[-5..],\n  s[-5 .. 3],\n  s[-5..-3]\nFROM\n  t;"],
+    ["delete s[-1..2] from t where a = 1;", "DELETE\n  s[-1..2]\nFROM\n  t\nWHERE\n  a = 1;"],
+    ["select a%5, a % 5 from t;", "SELECT\n  a % 5,\n  a % 5\nFROM\n  t;"],
     ["select a from t where token(id)>(bigint)-5 and s contains -5 and m contains key -5;", "SELECT\n  a\nFROM\n  t\nWHERE\n  token(id) > (bigint) -5\n  AND s CONTAINS -5\n  AND m CONTAINS KEY -5;"],
     ["select a from t order by v ann of [0.1,0.2] limit 3;", "SELECT\n  a\nFROM\n  t\nORDER BY\n  v ANN OF [0.1, 0.2]\nLIMIT\n  3;"],
     ["describe orders;", "DESCRIBE orders;"],
@@ -103,6 +108,7 @@ const HOSTILE = [
   "select * from t where a < 1 and b > 2 and list < 3 and map > 4", "select a from t where a in ('x') and (b,c) in ((1,2),(3,4)) and d contains key 'k' and e contains 1 and f like '%x%'",
   "begin batch insert into t (a) values (1) insert into t (a) values (2); ; -- one\n /* two */ -- three\n apply batch; begin counter batch update c set n+=1 where id=1;apply batch",
   "begin batch apply batch", "begin batch -- only a comment\n apply batch;", "begin batch; insert into t (a) values (1)", "apply batch", ";;; select 1 ;; -- x\n ;", "", "   \n\t", "-- only", "select", "from where and", "select * from t where a = ? and b = :b and c in ? and d in :ds",
+  "select s[-5..3], s[-5..], s [-5 .. 3], l[-1..2], s[ -5..-3 ], [-5, 3], [-5] from t; update t set l[-1..2] = 5 where a=1", "select (double)-Infinity, (double)-NaN, (double) - infinity, a-nan, - NaN, -infinity from t", "select a%5, a % 5, -5%-3 from t where b = 7%:m",
   "select s [1..3], m['a'] [1..3], f(x)[1..3], m ['a'..'c'], l[..3], l[1 .. 3], [1., 2.5, -3.] from t", "select (int)-5, (int) -5, (int) - 5, (bigint)-1h30m, -P1Y2M, 5-3, a -1, a- 1 from t where a>-5 and b=-5 and c in (-1,-2)",
   "select 1\r\nfrom t -- c\r\nwhere a = 'x\r\ny';\r\nselect 2", "USE \"Shop\"; use shop", "drop table if exists t; truncate t; describe tables; list roles", "select /* sql-formatter-disable */ a,b /* sql-formatter-enable */ from t",
   "select q, qq, f(a), ff(q), \"q\" from q where f = 'q' and qq = 1", "insert into t json '{\"a\": 1}' default unset", "insert into t json :j using ttl :t and timestamp :ts", "select ünï, \"日本\", '日本語', $$ß$$ from t", "select a from t where b = 'x' order by v ann of [0.1, -0.2] limit 5",

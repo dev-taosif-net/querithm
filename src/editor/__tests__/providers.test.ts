@@ -50,13 +50,18 @@ vi.mock("../rowCounts", () => ({ rowCountsFor: () => undefined, onRowCounts: () 
 
 const P = await import("../providers");
 
-type Engine = "tsql" | "pg" | "mySql" | "cql";
+type Engine = "tsql" | "pg" | "mySql" | "cql" | "oracle" | "clickHouse" | "sqlite" | "duckDb" | "cockroachDb";
 const CONF: Record<Engine, { lang: string; idx: typeof IDX; profile: string; db: string }> = {
   tsql: { lang: "tsql", idx: IDX, profile: "p1", db: "SalesDB" },
   pg: { lang: "pgsql", idx: PG_IDX, profile: "p2", db: "shop" },
   // Only for what the language alone decides (Format).
   mySql: { lang: "mysql", idx: PG_IDX, profile: "p2", db: "shop" },
   cql: { lang: "cql", idx: PG_IDX, profile: "p2", db: "shop" },
+  oracle: { lang: "oracle", idx: PG_IDX, profile: "p2", db: "shop" },
+  clickHouse: { lang: "clickhouse", idx: PG_IDX, profile: "p2", db: "shop" },
+  sqlite: { lang: "sqlite", idx: PG_IDX, profile: "p2", db: "shop" },
+  duckDb: { lang: "duckdb", idx: PG_IDX, profile: "p2", db: "shop" },
+  cockroachDb: { lang: "cockroachdb", idx: PG_IDX, profile: "p2", db: "shop" },
 };
 let seq = 0;
 function doc(engine: Engine, text: string, tabId = `pt${++seq}`) {
@@ -1016,8 +1021,6 @@ describe("formatting providers", () => {
   it.each([
     ["tsql", "tsql", "-- delete from a; delete from b\nselect 1", 4], ["pg", "pgsql", "-- delete from a; delete from b\nselect 1", 4], ["cql", "cql", "// delete from a; delete from b\nselect 1", 4],
     ["mySql", "mysql", "/* delete from a; delete from b */ select 1", 4], ["pg", "pgsql", "create function f() returns int as $$\n-- delete from a; delete from b\n$$ language sql", 42],
-    // Its line break is part of the selection: without it the statement would join the comment.
-    ["cql", "cql", "-- a note\nselect 1", 9],
     // From one string into another the quotes still pair up, and what stands inside them would be laid out.
     ["tsql", "tsql", "select 'a  b' , 'c  d'", 10, 19], ["pg", "pgsql", "select 'a  b' , 'c  d'", 10, 19], ["mySql", "mysql", "select `a  b` , `c  d`", 10, 19], ["cql", "cql", "select \"a  b\" , \"c  d\" from t", 10, 19],
   ] as const)("does not format a selection that starts inside a comment or a string: %s %s", async (dialect, lang, text, from, to: number = text.length) => {
@@ -1027,6 +1030,89 @@ describe("formatting providers", () => {
     expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
     expect(toast).toHaveBeenCalledWith("warn", "The selection starts inside a comment or a string. Select whole statements to format them.");
     expect(rpc).not.toHaveBeenCalled();
+  });
+
+  // Its first words would be code, and the opener of the comment is gone.
+  const ALL = [["tsql", "tsql"], ["pg", "pgsql"], ["cockroachDb", "cockroachdb"], ["sqlite", "sqlite"], ["mySql", "mysql"], ["duckDb", "duckdb"], ["oracle", "oracle"], ["clickHouse", "clickhouse"], ["cql", "cql"]] as const;
+  it.each(ALL)("does not format a selection that ends inside a comment: %s", async (dialect, lang) => {
+    const text = "select 1 /* old, delete from t */", m = doc(dialect, text), b = m.getPositionAt(23);
+    toast.mockClear();
+    rpc.mockClear();
+    expect(await range(lang)(m, new fake.monaco.Range(1, 1, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", "The selection ends inside a comment. Select whole statements to format them.");
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  // Without it the next statement joins the line, here behind the dashes of a comment.
+  it.each(ALL)("keeps the line break that ends a selection: %s", async (dialect, lang) => {
+    const m = doc(dialect, "select 1 -- one\nselect 2");
+    rpc.mockResolvedValue({ text: "SELECT 1; -- one" });
+    expect((await range(lang)(m, new fake.monaco.Range(1, 1, 2, 1)))[0].text).toMatch(/-- one\n$/);
+  });
+
+  // ScriptDom gives what stands behind the last statement back as it is; the others drop it.
+  it.each(ALL)("keeps the blanks a selection starts and ends with, once: %s", async (dialect, lang) => {
+    // `x` stands before the selection. The indentation of its first line goes, as that of the others does.
+    for (const [x, before, end, kept] of [["", "", "\n", ""], ["", "", "\n    ", ""], ["", "", "\r\n  ", ""], ["select 1;", " ", " ", " "], ["select 1;", "\n  ", "", "\n"], ["-- note", "\r\n  ", "\r\n", "\r\n"], ["", "    ", "", ""], ["  ", "  ", "\n", ""], ["", "\n\n  ", "", "\n\n"]]) {
+      const text = `${x}${before}select a from t;${end}`, m = doc(dialect, text), last = m.getPositionAt(text.length);
+      rpc.mockResolvedValue({ text: `SELECT a\nFROM t;${end}` });
+      const [edit] = await range(lang)(m, new fake.monaco.Range(1, x.length + 1, last.lineNumber, last.column));
+      expect(edit.text.replace(/\s+/g, " ").trim()).toMatch(/^select a from t;$/i);
+      expect([/^\s*/.exec(edit.text)![0], /\s*$/.exec(edit.text)![0]], JSON.stringify(text)).toEqual([kept, end]);
+    }
+    const blank = doc(dialect, "select 1;\n  \nselect 2;");
+    expect(await range(lang)(blank, new fake.monaco.Range(1, 10, 3, 1))).toEqual([]);
+  });
+
+  // The lexer has no comments inside what it takes for a string: laid out, the second statement would run.
+  it.each([
+    ["pg", "pgsql", "DO LANGUAGE plpgsql $$\nbegin\n-- @delete from a; delete from b\n@end $$;"], ["cockroachDb", "cockroachdb", "DO LANGUAGE plpgsql $$\nbegin\n-- @delete from a; delete from b\n@end $$;"],
+    ["pg", "pgsql", "DO LANGUAGE plpgsql $$ begin @select 1 /* old, delete@ from t */; end $$;"], ["pg", "pgsql", "create function f() returns void as $x$ begin execute $q$\n-- @delete from a; delete from b\n@$q$; end $x$ language plpgsql"],
+    ["pg", "pgsql", "execute 'select 2\n-- @delete from a; delete from b\n@select 1'"], ["mySql", "mysql", "set @s = 'select 2\n-- ~delete from a; delete from b\n~select 1'"], ["tsql", "tsql", "exec('select 2\n-- @delete from a; delete from b\n@select 1')"],
+    // The lexer is right here, and the text alone would be read wrongly.
+    ["pg", "pgsql", "select 'a\n@b' /* it's old; delete from b@ */ from t;"], ["pg", "pgsql", "select 'a\n@b' from t; -- don't; delete from b\nselect 2;@"], ["mySql", "mysql", "select 'a\n@b' from t; -- don't; delete from b\nselect 2;@"],
+    ["pg", "pgsql", "do language sql $$ select @1; $$; -- don't; delete from b\nselect 2;@"],
+    // The apostrophe in the comment ends the lexer's string: what follows looks like code.
+    ["oracle", "oracle", "PROMPT Let's go\n-- it's @delete from a; delete from b\nselect 1 from dual@;"], ["pg", "pgsql", "\\echo it's\n-- it's @delete from a; delete from b\nselect 1@;"],
+    ["mySql", "mysql", "\\! echo it's\n-- it's @delete from a; delete from b\nselect 1@;"], ["sqlite", "sqlite", ".print it's\n-- it's @delete from a; delete from b\nselect 1@;"],
+    ["duckDb", "duckdb", ".print it's\n/* it's @delete from a; delete from b */ select 1@;"], ["clickHouse", "clickhouse", "select $$it's$$;\n-- it's @delete from a; delete from b\nselect 1@;"],
+    // Out of the body of a function or of a DO block, into what stands behind it.
+    ["pg", "pgsql", "create function f() returns int as $$\n@select 1;\n$$ language sql;\nselect 2 /* old; delete@ from t */;"], ["cockroachDb", "cockroachdb", "DO $$ begin select @1; end $$; -- see $$; delete from b@"],
+    ["oracle", "oracle", "PROMPT Let's go\n-- @delete from a; delete from b\n@select 1 from dual;"], ["clickHouse", "clickhouse", "select $$it's$$;\n-- @delete from a; delete from b\n@select 1;"],
+  ] as const)("does not format out of a comment that stands in what looks like a string: %s %s", async (dialect, lang, marked) => {
+    const mark = marked.includes("~") ? "~" : "@", [before, selected, after] = marked.split(mark), m = doc(dialect, before + selected + after);
+    const a = m.getPositionAt(before.length), b = m.getPositionAt(before.length + selected.length);
+    toast.mockClear();
+    rpc.mockClear();
+    expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The selection (starts inside a comment or a string|ends inside a comment)\. /));
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  // What stands before the selection on its line is the end of a block comment, though alone it reads as a `--` or a `#`.
+  it.each([["tsql", "tsql", "--"], ["pg", "pgsql", "--"], ["cockroachDb", "cockroachdb", "--"], ["sqlite", "sqlite", "--"], ["mySql", "mysql", "#"], ["duckDb", "duckdb", "--"], ["oracle", "oracle", "--"], ["clickHouse", "clickhouse", "--"], ["cql", "cql", "--"]] as const)(
+    "lays out what stands behind a block comment that ends on the line: %s", async (dialect, lang, sign) => {
+      const before = `/* a note\n ${sign} old ${sign}*/ `, m = doc(dialect, `${before}select a from t;`);
+      rpc.mockResolvedValue({ text: "SELECT a\nFROM t;" });
+      const [edit] = await range(lang)(m, new fake.monaco.Range(2, before.length - before.indexOf("\n"), 2, before.length - before.indexOf("\n") + 16));
+      expect(edit.text.replace(/\s+/g, " ")).toMatch(/^select a from t;$/i);
+    });
+
+  // Each row turns the lexer's reading round once more.
+  it("is quick below thousands of rows with a quote in each", async () => {
+    const rows = "insert into t format TSV\n" + "1\tit\\'s a row\n".repeat(20_000) + ";\n", m = doc("clickHouse", rows + "select a from t;"), a = m.getPositionAt(rows.length);
+    const t = performance.now();
+    await range("clickhouse")(m, new fake.monaco.Range(a.lineNumber, 1, a.lineNumber, 17));
+    expect(performance.now() - t).toBeLessThan(2_000);
+  });
+
+  // What the lexer takes for a string there is none: a SQL*Plus line, a body it does not know, a heredoc.
+  it.each([
+    ["oracle", "oracle", "PROMPT Let's go\nselect a from t;\nselect 'x' from dual;"], ["oracle", "oracle", "REM don't run twice\nselect a from t;\nselect 'x' from dual;"],
+    ["pg", "pgsql", "DO LANGUAGE plpgsql $$ begin select a from t; end $$;"], ["clickHouse", "clickhouse", "select $$it's$$;\nselect a from t;\nselect 'x';"],
+  ] as const)("formats a statement below or inside what only looks like a string: %s %s", async (dialect, lang, text) => {
+    const m = doc(dialect, text), at = text.indexOf("select a from t"), a = m.getPositionAt(at), b = m.getPositionAt(at + 15);
+    expect((await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)))[0].text).toMatch(/^SELECT\s+a\s+FROM\s+t$/);
   });
 
   it("formats a selection that starts with a comment, or in a function's body", async () => {

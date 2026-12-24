@@ -39,6 +39,11 @@ check "querithm_ro is refused querithm_private" "has no SELECT permission" cql r
 
 count_rows() { cql admin -f /tmp/querithm/rows_summary.cql | awk '/[Ee]rr/ { print } $2 == "|" && $1 ~ /^[0-9]+$/ { n += $1 } END { print "[" n "]" }'; } # setup.sh wrote the file
 check "the 1,000,000-row table is complete" "[1000000]" count_rows
+check "the 600 tables of 15 columns" "9000" cql admin -e "SELECT COUNT(*) FROM system_schema.columns WHERE keyspace_name = 'querithm_600'"
+# The option that makes them quickly belongs to the start that makes them: with it a server forgets its schema when it is killed.
+# [another option was seen, this one was seen]
+server_options() { tr '\0' '\n' < "$(grep -l 'CassandraDaemo[n]' /proc/[0-9]*/cmdline)" | awk '/superuser_setup_delay_ms/ { s = 1 } /flush_local_schema_changes/ { f = 1 } END { print "[" s+0 " " f+0 "]" }'; }
+check "the server writes schema changes to disk" "[1 0]" server_options
 check "seven rows of every type" "(7 rows)" cql admin -e 'SELECT id FROM querithm.all_types'
 check "counters" "-7" cql admin -e "SELECT hits FROM querithm.page_hits WHERE page = '/home'"
 check "the materialized view" "(2 rows)" cql admin -e "SELECT name FROM querithm.customers_by_city WHERE city = 'Dhaka'"

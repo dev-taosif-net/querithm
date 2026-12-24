@@ -38,6 +38,17 @@ describe("formatText per engine", () => {
     expect(r.error).toMatch(/line 1\b/);
     expect(r.error!.length).toBeLessThan(200);
   });
+  // The library quotes the next ten characters, and names the place after them.
+  it.each(["pg", "cockroachDb", "sqlite", "mySql", "duckDb", "oracle", "clickHouse"] as const)("%s names the place when a line ends within the text it quotes", async (dialect) => {
+    const r = await formatText('select 1;\nselect "a\nb from t', dialect);
+    expect(r.text).toBe('select 1;\nselect "a\nb from t');
+    expect(r.error).toMatch(/^[^\n]* at line \d+ column \d+$/);
+  });
+  it.each(["pg", "cockroachDb", "sqlite", "mySql", "duckDb", "clickHouse"] as const)("%s leaves a text alone whose last comment has no end", async (dialect) => {
+    const text = "select 1;\nselect 2 from t; /* old; delete from b";
+    expect(await formatText(text, dialect)).toEqual({ text, error: "The last comment has no end. Close it with */ to format the text." });
+    expect((await formatText("select 1; -- old; delete from b", dialect)).error).toBeUndefined();
+  });
   it("tsql formats in the sidecar (ScriptDom)", async () => {
     rpc.mockResolvedValueOnce({ text: "SELECT 1;" });
     expect(await formatText("select 1;", "tsql")).toEqual({ text: "SELECT 1;" });

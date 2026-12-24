@@ -38,6 +38,12 @@ id = "generic-api-key"
   # fixture files, and the class matches the same text.
   regexes = ['''^Querithm_R[o]_2026!?$''']
 
+  [[rules.allowlists]]
+  description = "Made-up passwords typed without quotes, in the tests of what a server's error may show of one (D8)"
+  condition = "AND"
+  paths = ['''^sidecar/Querithm\.Tests/Security/SecretRedactionTests\.cs$''']
+  regexes = ['''^Summer2026\-prod$''', '''^Hunter2\-\-Xy99z8$''', '''^Hunter2\-x9y8zz$''']
+
 # The private-key rule, for one test file and one fake body only: SshSignInMatrixTests writes an encrypted PEM header
 # over a body that is not base64 ("not*base64*at*all"), which never parses as a key — the test checks that such a file
 # still asks for, or blames, the passphrase. Any real key, there or anywhere else, still fails the scan.
