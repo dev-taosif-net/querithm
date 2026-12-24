@@ -1,6 +1,7 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core.Metadata;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -18,7 +19,7 @@ namespace Querithm.Tests;
 /// </summary>
 public class Tier2ColumnTests
 {
-    static readonly string[] Engines = ["tsql", "pg", "cockroach", "mysql", "tidb", "oracle", "sqlite", "duckdb", "clickhouse"];
+    static readonly string[] Engines = ["tsql", "pg", "cockroach", "mysql", "tidb", "oracle", "sqlite", "duckdb", "clickhouse", "cassandra"];
 
     /// <param name="Must">Labels as PostgreSQL spells them; <see cref="Label"/> gives each engine's.</param>
     public sealed record Case(string Id, string Sql, string[] Must, string[] MustNot);
@@ -34,6 +35,7 @@ public class Tier2ColumnTests
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite, "main"),
         "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb, "main"),
         "clickhouse" => (new ClickHouseLanguageService(), Dialect.ClickHouse, "shop"),
+        "cassandra" => (new CassandraLanguageService(), Dialect.Cql, "shop"),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
@@ -62,8 +64,32 @@ public class Tier2ColumnTests
         };
     }
 
+    /// <summary>
+    /// CQL names one table a statement and never a column with its table: the slots a column stands in there, with the other
+    /// keyspace's columns bare. (Which part of a key goes first is CqlCompletionTests'; these tables have none.)
+    /// </summary>
+    static IEnumerable<Case> CqlCases()
+    {
+        yield return new("SELECT |", "SELECT | FROM saas.employee", ["emp_id", "full_name", "dept_id"], ["order_no", "status", "title"]);
+        yield return new("WHERE |", "SELECT * FROM saas.employee WHERE |", ["emp_id", "full_name"], ["order_no", "status"]);
+        yield return new("AND |", "SELECT * FROM saas.employee WHERE emp_id = 1 AND |", ["full_name"], ["order_no", "status"]);
+        yield return new("SET |", "UPDATE saas.employee SET |", ["full_name", "dept_id"], ["order_no", "status"]);
+        yield return new("INSERT (|", "INSERT INTO saas.employee (|", ["emp_id", "full_name"], ["order_no", "status"]);
+        yield return new("DELETE |", "DELETE | FROM saas.employee", ["full_name"], ["order_no", "status"]);
+        yield return new("a word typed: WHERE full|", "SELECT * FROM saas.employee WHERE full|", ["full_name"], ["status"]);
+        yield return new("a wide table: the typed word is kept", "SELECT * FROM saas.wide WHERE c599|", ["c599"], ["status"]);
+        yield return new("upper case: SELECT |", "SELECT | FROM SAAS.EMPLOYEE", ["emp_id"], ["status"]);
+        yield return new("upper case: the tab's keyspace", "SELECT | FROM ORDERS", ["order_no", "status"], ["emp_id"]);
+        yield return new("quoted, in another case: no table", "SELECT | FROM \"ORDERS\"", [], ["order_no", "status"]);
+    }
+
     static IEnumerable<Case> CasesOf(string engine)
     {
+        if (engine == "cassandra")
+        {
+            foreach (var c in CqlCases()) yield return c;
+            yield break;
+        }
         yield return new("alias dot", "SELECT ebi.| FROM saas.employee ebi", ["emp_id", "full_name", "dept_id"], ["status", "title"]);
         yield return new("SELECT |", "SELECT | FROM saas.employee ebi", ["ebi.emp_id", "ebi.full_name"], ["order_no", "status"]);
         yield return new("WHERE |", "SELECT * FROM saas.employee ebi WHERE |", ["ebi.emp_id", "ebi.full_name"], ["order_no", "status"]);
@@ -109,7 +135,7 @@ public class Tier2ColumnTests
         {
             DocId = $"columns-{engine}-{Guid.NewGuid()}", Text = text, Offset = at, Dialect = dialect, ProfileId = "p", Database = "shop",
             Schema = engine == "oracle" ? main : null,
-        }, new FakeSchema(Snapshot(engine), "shop"), CancellationToken.None);
+        }, engine == "cassandra" ? new FakeSchema(Snapshot(engine), "shop", "saas") : new FakeSchema(Snapshot(engine), "shop"), CancellationToken.None);
         return (items, text, at);
     }
 
@@ -140,7 +166,7 @@ public class Tier2ColumnTests
         // What "beside a wide table" relies on: without a typed word the answer is longer than the filter sends.
         foreach (var e in Engines)
         {
-            var (items, text, at) = Complete(e, "SELECT * FROM saas.wide w JOIN saas.employee ebi ON 1 = 1 WHERE |");
+            var (items, text, at) = Complete(e, e == "cassandra" ? "SELECT * FROM saas.wide WHERE |" : "SELECT * FROM saas.wide w JOIN saas.employee ebi ON 1 = 1 WHERE |");
             Assert.True(items.Length > CompletionFilter.MaxItems, $"{e}: {items.Length} items");
             Assert.Equal(CompletionFilter.MaxItems, CompletionFilter.Apply(items, text, at, CancellationToken.None).Length);
         }

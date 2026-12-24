@@ -82,7 +82,7 @@ public sealed class LiveCheckTimingTests(ITestOutputHelper output)
     /// </summary>
     [Theory]
     [Trait("Category", "Measure")]
-    [MemberData(nameof(LiveCheckRuleTests.Engines), MemberType = typeof(LiveCheckRuleTests))]
+    [MemberData(nameof(LiveCheckRuleTests.EnginesAndCassandra), MemberType = typeof(LiveCheckRuleTests))]
     public void Many_unknown_tables_in_a_large_schema_are_all_answered(string engine)
     {
         string N(string n) => engine == "oracle" ? n.ToUpperInvariant() : n;

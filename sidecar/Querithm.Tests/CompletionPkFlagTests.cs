@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.Cassandra;
 using Querithm.Intelligence.ClickHouse;
 using Querithm.Intelligence.DuckDb;
 using Querithm.Intelligence.MySql;
@@ -16,7 +17,7 @@ namespace Querithm.Tests;
 /// </summary>
 public class CompletionPkFlagTests
 {
-    public static TheoryData<string> Engines => ["tsql", "pg", "cockroach", "mysql", "tidb", "oracle", "sqlite", "duckdb", "clickhouse"];
+    public static TheoryData<string> Engines => ["tsql", "pg", "cockroach", "mysql", "tidb", "oracle", "sqlite", "duckdb", "clickhouse", "cassandra"];
 
     static (IDialectService Service, Dialect Dialect) Of(string engine) => engine switch
     {
@@ -29,6 +30,7 @@ public class CompletionPkFlagTests
         "sqlite" => (new SqliteLanguageService(), Dialect.Sqlite),
         "duckdb" => (new DuckDbLanguageService(), Dialect.DuckDb),
         "clickhouse" => (new ClickHouseLanguageService(), Dialect.ClickHouse),
+        "cassandra" => (new CassandraLanguageService(), Dialect.Cql),
         _ => throw new ArgumentOutOfRangeException(nameof(engine), engine, "a new engine: add it here"),
     };
 
@@ -46,15 +48,16 @@ public class CompletionPkFlagTests
             [
                 new SnapObject
                 {
-                    Id = 1, Schema = N("s"), Name = N("orders"), Kind = ObjectKind.Table,
+                    Id = 1, Schema = engine == "cassandra" ? "db" : N("s"), Name = N("orders"), Kind = ObjectKind.Table,
                     Columns = [new SnapColumn { Name = N("note"), Type = "text" }, new SnapColumn { Name = N("id"), Type = "int", Pk = true }],
                 },
             ],
         };
-        const string text = "SELECT o. FROM s.orders o";
+        // CQL: the tab's keyspace, and a column by its own name.
+        var (text, at) = engine == "cassandra" ? ("SELECT  FROM orders", 7) : ("SELECT o. FROM s.orders o", 9);
         var items = service.Complete(new CompleteParams
         {
-            DocId = $"pk-{engine}-{Guid.NewGuid()}", Text = text, Offset = text.IndexOf("o.", StringComparison.Ordinal) + 2, Dialect = dialect,
+            DocId = $"pk-{engine}-{Guid.NewGuid()}", Text = text, Offset = at, Dialect = dialect,
             ProfileId = "p", Database = "db",
         }, new FakeSchema(snap, "db"), CancellationToken.None);
         var columns = items.Where(i => i.Kind == CompletionKind.Column).ToList();
