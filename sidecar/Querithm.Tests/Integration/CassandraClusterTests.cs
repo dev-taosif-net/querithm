@@ -295,7 +295,7 @@ public sealed class CassandraClusterTests
         await DockerAsync("pause", Container(2));
         var ids = new List<string>();
         foreach (var (tab, cql) in tabs) ids.Add(await h.StartAsync(tab, cql));
-        await Task.Delay(1000);
+        await Task.Delay(500);
         await DockerAsync("kill", Container(1));
         foreach (var id in ids)
         {

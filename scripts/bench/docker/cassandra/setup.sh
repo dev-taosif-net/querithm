@@ -54,9 +54,12 @@ CREATE ROLE querithm_ro WITH PASSWORD = '$(quoted "$QUERITHM_RO_PASSWORD")' AND 
 CQL
 if [ -n "${QUERITHM_CLUSTER:-}" ]; then
   # Once: a node that starts again may be the only one up, and a role is written only when two replicas of three take it.
-  if [ "$QUERITHM_CLUSTER" = first ] && ! cql admin -e "DESCRIBE KEYSPACE system_auth" | grep "^CREATE KEYSPACE" | grep -q NetworkTopologyStrategy; then
-    cql admin -f "$work/roles.cql"
-    cql admin -e "ALTER KEYSPACE system_auth WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 3}"
+  if [ "$QUERITHM_CLUSTER" = first ]; then
+    until auth=$(cql admin -e "DESCRIBE KEYSPACE system_auth"); do [ "$SECONDS" -lt 600 ] || fail "system_auth cannot be read"; sleep 1; done
+    if [[ $auth != *NetworkTopologyStrategy* ]]; then
+      cql admin -f "$work/roles.cql"
+      cql admin -e "ALTER KEYSPACE system_auth WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 3}"
+    fi
   fi
   touch /tmp/querithm-ready
   say "ready"
