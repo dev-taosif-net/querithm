@@ -74,7 +74,7 @@ const OFFERED: Record<"mssql" | "pg" | "mySql" | "cassandra", TlsMode[]> = {
   cassandra: ["default", "verifyCa", "require", "disable"],
 };
 /** Said under Cassandra's Require only (§8 of the plan): its sign-in sends the password itself. */
-const IN_THE_MIDDLE = "The certificate is not checked, so someone in the middle can read the password and every result.";
+const IN_THE_MIDDLE = "With Require, the certificate is not checked, so someone in the middle can read the password and every result.";
 
 const info = (engine: Engine, locations: EngineInfo["locations"] = ["server"]): EngineInfo => ({
   engine, dialect: engine === "mssql" ? "tsql" : engine === "tiDb" ? "mySql" : engine === "cassandra" ? "cql" : engine, name: engine, exposed: true, defaultAuth: "none", authKinds: [], locations,

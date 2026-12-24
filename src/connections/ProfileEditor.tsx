@@ -1259,6 +1259,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
               Continuing skips certificate verification on this Production connection (traffic remains TLS-encrypted).
             </p>
           )}
+          {certOffer.cert.canSwitchToRequire && UNCHECKED_CERTIFICATE_NOTE[certOffer.cert.engine] && <p className="text-[11px] text-warn">{UNCHECKED_CERTIFICATE_NOTE[certOffer.cert.engine]}</p>}
           <div className="flex flex-wrap items-center gap-2 pt-0.5">
             {certOffer.cert.canTrustCert && (
               <button type="button" className={`${BTN} ${certIsProd ? "q-btn-danger" : "q-btn-primary"} h-7`} disabled={busy} onClick={() => applyCertRecovery("trust")}>

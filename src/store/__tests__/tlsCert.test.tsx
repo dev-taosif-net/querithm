@@ -81,6 +81,23 @@ describe("TLS certificate recovery on Connect (TlsCertDialog + connections store
     expect(rpc).toHaveBeenCalledWith("session.close", { sessionId: "s1", force: true });
   });
 
+  it.each([
+    ["cassandra", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["mySql", null],
+  ] as const)("%s: the dialog that offers Require says who could read the password", async (engine, note) => {
+    const cert: TlsCertError = { ...certErr, engine, canTrustCert: false, canSwitchToRequire: true, supportsCaPath: true };
+    useProfiles.setState({ profiles: [mssqlProfile({ engine })], groups: [] });
+    setupServer(new RpcError(cert.message, -32001, "tlsCertificateUntrusted", cert));
+    render(<Dialogs />);
+
+    const connecting = useConnections.getState().connect("p1");
+    await screen.findByRole("button", { name: "Switch to Require & connect" });
+    if (note) expect(screen.getByText(note)).toBeTruthy();
+    else expect(screen.queryByText(/someone in the middle/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await connecting).toBe(false);
+  });
+
   it("cancelling TlsCertDialog leaves profile unchanged and server in error", async () => {
     setupServer(new RpcError(certErr.message, -32001, "tlsCertificateUntrusted", certErr));
     render(<Dialogs />);
