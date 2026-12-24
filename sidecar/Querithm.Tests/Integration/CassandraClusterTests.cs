@@ -14,8 +14,9 @@ public sealed class CassandraClusterCollection;
 /// Phase D8, what one node cannot show (QUERITHM_IT=1 and QUERITHM_IT_CASSANDRA_CLUSTER=1, compose profile <c>cassandra-cluster</c>;
 /// the commands are in compose.yml): replicas that are down, a node that dies under a run, nodes that disagree about the schema.
 /// Querithm talks to <c>cassandra-n1</c> only. Everything these tests want to know of a node is asked inside its container, so any
-/// other client the second or third node ever had was Querithm's doing (<see cref="NobodyElseWasAskedAsync"/>). The tests stop,
-/// kill and pause the containers; each begins by bringing all three back.
+/// other client the second or third node ever had was Querithm's doing (<see cref="NobodyElseWasAskedAsync"/>). That check says
+/// something on Linux only: Docker Desktop does not route the nodes' own addresses, so a connection to one would never arrive.
+/// The tests stop, kill and pause the containers; each begins by bringing all three back.
 /// </summary>
 [Collection("cassandra-cluster")]
 public sealed class CassandraClusterTests
