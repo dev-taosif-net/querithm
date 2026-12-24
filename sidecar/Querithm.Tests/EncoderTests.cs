@@ -86,6 +86,31 @@ public class EncoderTests
         Assert.Equal("short", last.GetString(1)); // the next row starts anew
     }
 
+    /// <summary>The encoder of a column whose cells may be of any type (every one of SQLite, ClickHouse's String), and bytes.</summary>
+    [Theory]
+    [InlineData("sqlite", false)]
+    [InlineData("sqlite", true)]
+    [InlineData("clickhouse", false)]
+    [InlineData("mssql", true)]
+    public void The_size_of_a_row_holds_for_every_kind_of_cell(string engine, bool bytes)
+    {
+        var columns = bytes ? 1_200 : 80;
+        object value = bytes ? new byte[60_000] : new string('x', ResultSetEncoder.TextLimitChars);
+        using var t = new DataTable();
+        for (var i = 0; i < columns; i++) t.Columns.Add("c" + i, value.GetType());
+        t.Rows.Add([.. Enumerable.Repeat(value, columns)]);
+        using var r = t.CreateDataReader();
+        Querithm.Contract.Providers.IDbProvider provider = engine switch { "sqlite" => new Querithm.Providers.Sqlite.SqliteProvider(), "clickhouse" => new Querithm.Providers.ClickHouse.ClickHouseProvider(), _ => new SqlServerProvider() };
+        var enc = new ResultSetEncoder(r, provider, new TruncatedCellStore(), 0);
+        Assert.True(r.Read());
+        enc.AppendRow(r, 0);
+        Assert.True(enc.RowTooLarge);
+        Assert.InRange(enc.EstimatedBytes, 60_000_000, 80_000_000);
+        using var batch = enc.Flush();
+        Assert.True(((BooleanArray)batch.Column($"c{columns - 1}__truncated")).GetValue(0));
+        Assert.False(((BooleanArray)batch.Column("c0__truncated")).GetValue(0));
+    }
+
     [Fact]
     public void Schema_frame_decodes_without_rows()
     {

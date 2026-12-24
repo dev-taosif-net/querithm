@@ -300,9 +300,10 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 !string.Equals(Provider.CurrentDatabase(conn.Db), db, StringComparison.Ordinal)))
                 await Provider.ChangeDatabaseAsync(conn.Db, db, ct).ConfigureAwait(false);
         }
-        catch
+        catch (Exception ex)
         {
             // Cancelled or failed while probing: an open connection goes back for the next borrower, a broken one is dropped.
+            conn.OpenAfter(ex);
             if (conn.Move(ConnLifecycle.Probing, ConnLifecycle.Leased)) Return(conn);
             throw;
         }

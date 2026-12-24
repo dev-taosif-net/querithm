@@ -365,10 +365,13 @@ public sealed class FakeDbProvider : IDbProvider
         return r;
     }
 
+    public Exception? ChangeDatabaseError { get; set; }
+
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
     {
         FakeDbInvariants.CheckNoLock("changeDatabase");
         ((FakeDbConnection)connection).Log.Enqueue($"USE {database}");
+        if (ChangeDatabaseError is { } error) throw error;
         connection.ChangeDatabase(CanonicalDatabase(database));
         return Task.CompletedTask;
     }

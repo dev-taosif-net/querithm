@@ -609,7 +609,7 @@ public sealed class CassandraConnectionTests
         Assert.Equal(["Querithm connects to one node: a.example.com is used, and not b.example.com."], r.Notes);
         Assert.Equal(["Port (invalid value)"], CassandraConnections.ParseConnectionString("Contact Points=a;Port=99999", Profile()).Unknown);
         // A contact point is a name or an address: a password in front of it must not become the host, which is saved in plain text.
-        foreach (var point in new[] { "cassandra://u:Hunter2!@h1", "u:Hunter2!@h1", "cassandra://u:Hunter2!@h1/ks?x=1" })
+        foreach (var point in new[] { "cassandra://u:Hunter2!@h1", "u:Hunter2!@h1", "cassandra://u:Hunter2!@h1/ks?x=1", "cassandra://u:Hun@Hunter2!@h1" })
         {
             var pasted = CassandraConnections.ParseConnectionString($"Contact Points={point},u:Hunter3!@h2;Username=ann", Profile());
             Assert.Equal(("h1", "ann", (string?)null), (pasted.Profile.Host, pasted.Profile.Username, pasted.Secret));

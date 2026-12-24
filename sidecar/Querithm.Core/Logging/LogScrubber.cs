@@ -118,8 +118,12 @@ public static partial class LogScrubber
         {
             // Cut only after it was looked through a little further: a secret at the cut is then still whole, or one a pattern knows.
             var further = KnownSecrets.Keys.Concat(KnownPaths.Keys).Aggregate(1_000, (most, s) => Math.Max(most, s.Length));
-            var start = Whole(text[..Math.Min(text.Length, MaxChars + further)]);
-            return start.Length <= MaxChars ? start : string.Concat(start.AsSpan(0, MaxChars), "…");
+            var cut = text.Length > MaxChars + further;
+            var start = Whole(cut ? text[..(MaxChars + further)] : text);
+            // What stands at the cut may be the start of a secret, which nothing knows: it never comes with the text, however short the
+            // rest became.
+            var most = Math.Min(MaxChars, cut ? Math.Max(0, start.Length - further) : start.Length);
+            return !cut && most == start.Length ? start : string.Concat(start.AsSpan(0, most), "…");
         }
         return Whole(text);
     }
@@ -144,6 +148,9 @@ public static partial class LogScrubber
         }
         return s;
     }
+
+    /// <summary>The secrets the sidecar was given, for a caller that masks them together with others.</summary>
+    internal static IEnumerable<string> Registered => KnownSecrets.Keys;
 
     /// <summary>The secrets the sidecar was given (<see cref="RegisterSecret"/>) wherever they stand, longest first; the rest stays as it is.</summary>
     public static string MaskRegistered(string s)

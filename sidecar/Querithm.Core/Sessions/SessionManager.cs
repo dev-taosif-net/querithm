@@ -885,7 +885,13 @@ public sealed class SessionManager : IAsyncDisposable
             {
                 if (s.Pinned is { } pinned) // else its transaction ended meanwhile: switched as a tab without one, below
                 {
-                    await s.Provider.ChangeDatabaseAsync(pinned.Db, p.Database, linked.Token).ConfigureAwait(false);
+                    try { await s.Provider.ChangeDatabaseAsync(pinned.Db, p.Database, linked.Token).ConfigureAwait(false); }
+                    catch (Exception ex) when (!pinned.OpenAfter(ex))
+                    {
+                        await ConnectionLostAsync(s, pinned).ConfigureAwait(false);
+                        _notifier.Notify("session.stateChanged", s.State());
+                        throw;
+                    }
                     s.Database = s.Provider.CurrentDatabase(pinned.Db) ?? p.Database;
                     switched = true;
                 }
@@ -1186,10 +1192,11 @@ public sealed class SessionManager : IAsyncDisposable
             // The tab is closing and takes the connection, and what is open on it, with it: nothing to undo or read.
             if (s.Closed) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
-            if (!guarded && !cancelled) throw;
+            var open = conn.OpenAfter(ex);
+            if (open && !guarded && !cancelled) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
-            if (conn.OpenAfter(ex) && guarded)
+            if (open && guarded)
                 try
                 {
                     await tx.RollbackToSavepointAsync(conn.Db, ReadSavepoint, limit.Token).ConfigureAwait(false);

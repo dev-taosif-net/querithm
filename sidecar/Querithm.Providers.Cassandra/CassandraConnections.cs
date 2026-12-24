@@ -155,6 +155,7 @@ internal static class CassandraConnections
             var scheme = rest.IndexOf("://", StringComparison.Ordinal);
             var from = at >= 0 ? at + 1 : scheme >= 0 ? scheme + 3 : 0;
             var end = rest.IndexOf(',', from);
+            if (at >= 0) from = (end < 0 ? rest : rest[..end]).LastIndexOf('@') + 1; // the password may hold one too
             var host = (end < 0 ? rest[from..] : rest[from..end]).Split('/', '?', '#')[0].Trim();
             if (host.Length > 0) hosts.Add(host);
             rest = end < 0 ? "" : rest[(end + 1)..];

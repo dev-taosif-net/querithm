@@ -866,7 +866,7 @@ public sealed class ExecutionService : IAsyncDisposable
                         using var cleanup = Contract.Providers.Cleanup.Start();
                         await ExecuteNonQueryAsync(conn.Db, after, cleanup.Token).ConfigureAwait(false);
                     }
-                    catch { /* best effort */ }
+                    catch (Exception ex) { conn.OpenAfter(ex); /* best effort; a connection it says is gone is not kept */ }
             }
             sw.Stop(); // the statements' time, without what is read about them now
             if (conn.IsOpen) await AfterRunAsync(exec, session, conn.Db, Math.Clamp(batchIndex, 0, Math.Max(0, batches.Length - 1)), ct).ConfigureAwait(false);
@@ -1469,13 +1469,18 @@ public sealed class ExecutionService : IAsyncDisposable
         FlushMessages(exec);
         _notifier.Notify("query.resultSet", new QueryResultSetEvent { ExecutionId = exec.IdText, ResultIndex = resultIndex, Schema = enc.Columns, BatchIndex = batchIndex, Edit = edit });
         long row = 0, sent = 0; // rows begun, rows taken for a frame
-        var truncated = false;
+        var (truncated, large) = (false, false);
         try
         {
             while (await reader.ReadAsync(driverCt).ConfigureAwait(false))
             {
                 if (maxRows > 0 && row >= maxRows) { truncated = true; break; }
                 enc.AppendRow(reader, row++, ct);
+                if (enc.RowTooLarge && !large)
+                {
+                    large = true;
+                    Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, BatchIndex = batchIndex, Ts = Time.NowMs(), Message = LargeRowMessage(row) }, server: false);
+                }
                 if (enc.ShouldFlush)
                 {
                     sent += enc.PendingRows;
@@ -1857,6 +1862,9 @@ public sealed class ExecutionService : IAsyncDisposable
         }
     }
 
+    static string LargeRowMessage(long row) => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"Row {row:N0} of this result holds more than 64 MB. Behind that, each further value of the row is cut at 1,000 characters. Select fewer columns to see them whole.");
+
     /// <summary>
     /// L4: history keeps the statement with its secret literals masked on the engine's tokens (a password typed in ALTER
     /// LOGIN, IDENTIFIED BY, CREATE SECRET …), and the error without those literals (a syntax error may quote them). An error
@@ -1866,9 +1874,13 @@ public sealed class ExecutionService : IAsyncDisposable
     void AddHistory(Session session, string sql, double elapsedMs, long? rows, string status, string? error, IReadOnlyList<QueryParameter>? parameters = null)
     {
         var redacted = session.Provider.Language.RedactSecrets(sql);
-        if (error != null && parameters != null)
-            error = new Contract.Providers.Redaction("", [.. parameters.Where(p => !p.IsNull && p.Value is { Length: >= Logging.LogScrubber.MinRegisteredLength }).Select(p => p.Value!).Distinct().OrderByDescending(v => v.Length)]).Mask(error);
-        _history.Add(session.Profile.Id, session.Database, redacted.Text, elapsedMs, rows, status, error == null ? null : Logging.LogScrubber.MaskRegistered(redacted.Mask(error)!));
+        if (error != null)
+        {
+            // All in one pass: masked one kind after the other, a bound value that is the start of a password would leave its rest.
+            var bound = parameters?.Where(p => !p.IsNull && p.Value is { Length: >= Logging.LogScrubber.MinRegisteredLength }).Select(p => p.Value!) ?? [];
+            error = new Contract.Providers.Redaction("", [.. bound.Concat(redacted.Secrets).Concat(Logging.LogScrubber.Registered).Distinct()]).Mask(error);
+        }
+        _history.Add(session.Profile.Id, session.Database, redacted.Text, elapsedMs, rows, status, error);
     }
 
     /// <summary>

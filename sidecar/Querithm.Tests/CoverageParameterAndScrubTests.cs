@@ -188,11 +188,6 @@ public class LogScrubberShapesTests
         }
     }
 
-    /// <summary>
-    /// Every log line and every error of a server passes through the scrubber: a text made to be slow must not stop the sidecar.
-    /// What grows with the square of the text takes seconds to hours here: "-_" 39 s at 20,000 characters, many different passwords
-    /// 23 s at this length.
-    /// </summary>
     [Fact]
     public void Thousands_of_values_are_masked_in_one_pass()
     {
@@ -220,8 +215,21 @@ public class LogScrubberShapesTests
             }
         }
         Assert.Equal(3_000, LogScrubber.Scrub(new string('a', 3_000)).Length);
+        // The place where the text was cut, near enough for the rest to be kept: a value before it became ***.
+        for (var at = 12; at < 20; at++)
+        {
+            var text = "password=" + new string('p', 900_000) + ";" + new string(' ', cut + 1_000 - 900_010 - at) + "Tr0ub4dor-at-the-cut" + new string(' ', 3_000_000);
+            var shown = LogScrubber.Scrub(text);
+            Assert.DoesNotContain("Tr0", shown, StringComparison.Ordinal);
+            Assert.EndsWith("…", shown, StringComparison.Ordinal);
+        }
     }
 
+    /// <summary>
+    /// Every log line and every error of a server passes through the scrubber: a text made to be slow must not stop the sidecar.
+    /// What grows with the square of the text takes seconds to hours here: "-_" 39 s at 20,000 characters, many different passwords
+    /// 23 s at this length.
+    /// </summary>
     [Fact]
     public void A_long_text_takes_no_longer_than_its_length()
     {

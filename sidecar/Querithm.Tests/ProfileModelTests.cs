@@ -296,7 +296,7 @@ public class ProfileModelTests
         var longHost = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, new string('h', ProfileRules.MaxHostLength + 1))));
         Assert.Equal("host", FieldOf(longHost));
         // S10: a pasted address with a password in it was saved as the host, in plain text.
-        foreach (var address in new[] { "scheme://u:Hunter2!@db", "u:Hunter2!@db", "https://db" })
+        foreach (var address in new[] { "scheme://u:Hunter2!@db", "u:Hunter2!@db", "https://db", "//u:Hunter2!@db:5432/shop" })
         {
             var pasted = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileSave(P(null, address)));
             Assert.Equal(("invalidProfile", "host"), (pasted.Code, FieldOf(pasted)));

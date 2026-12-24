@@ -157,11 +157,14 @@ public sealed class ResultSetEncoder
 
     /// <summary>
     /// A row is whole before its batch goes out, so its size is this process's memory (Phase D8 S10): behind the first 64 MB each
-    /// further large text of the row is cut at <see cref="CutTextChars"/>, and behind 1 MB a Cancel is looked for between two cells.
+    /// further text or binary value of the row is cut at <see cref="CutTextChars"/>, and behind 1 MB a Cancel is looked for between two cells.
     /// </summary>
     const long LongRowBytes = 1024 * 1024, MaxRowBytes = 64 * 1024 * 1024;
     const int CutTextChars = 1_000;
     bool _cut;
+
+    /// <summary>A row so far held more than <see cref="MaxRowBytes"/>, so its last values are cut shorter than usual.</summary>
+    public bool RowTooLarge { get; private set; }
 
     /// <summary>Appends the reader's current row. After an exception the encoder's columns differ in length: nothing of its batch may be sent.</summary>
     public void AppendRow(DbDataReader reader, long rowIndex, CancellationToken ct = default)
@@ -177,7 +180,7 @@ public sealed class ResultSetEncoder
             if (row > LongRowBytes)
             {
                 ct.ThrowIfCancellationRequested();
-                if (row > MaxRowBytes) (e.TextLimit, _cut) = (CutTextChars, true);
+                if (row > MaxRowBytes) (e.TextLimit, _cut, RowTooLarge) = (CutTextChars, true, true);
             }
             var before = e.Bytes;
             e.Append(reader, rowIndex);
@@ -767,7 +770,8 @@ sealed class BinaryEncoder(int ordinal, TruncatedCellStore cells, int resultInde
             ms.SetLength(0);
             // The whole value is buffered for query.cell only while the per-execution budget has room for it. Past that it
             // could never be stored (N-S8), so only the shown prefix is kept and the rest is drained.
-            var room = Math.Max(cells.Remaining, ResultSetEncoder.BinaryLimitBytes + 1);
+            var limit = Math.Min(TextLimit, ResultSetEncoder.BinaryLimitBytes);
+            var room = Math.Max(cells.Remaining, limit + 1);
             var keep = true;
             long total = 0;
             int n;
@@ -777,12 +781,12 @@ sealed class BinaryEncoder(int ordinal, TruncatedCellStore cells, int resultInde
                 total += n;
                 if (keep && ms.Length + n > room) keep = false;
                 if (keep) ms.Write(buf, 0, n);
-                else if (ms.Length <= ResultSetEncoder.BinaryLimitBytes)
-                    ms.Write(buf, 0, (int)Math.Min(n, ResultSetEncoder.BinaryLimitBytes + 1 - ms.Length));
+                else if (ms.Length <= limit)
+                    ms.Write(buf, 0, (int)Math.Min(n, limit + 1 - ms.Length));
             }
-            var truncated = total > ResultSetEncoder.BinaryLimitBytes;
+            var truncated = total > limit;
             if (truncated && keep) cells.TryAdd(resultIndex, rowIndex, Ordinal, ms.ToArray(), total);
-            var value = ms.GetBuffer().AsSpan(0, (int)Math.Min(ms.Length, ResultSetEncoder.BinaryLimitBytes));
+            var value = ms.GetBuffer().AsSpan(0, (int)Math.Min(ms.Length, limit));
             _b.Append(value);
             _flag.Append(truncated);
             Bytes += value.Length + 5;
@@ -808,7 +812,7 @@ sealed class ProviderStringEncoder(int ordinal, IDbProvider provider) : ColumnEn
     {
         if (r.IsDBNull(Ordinal)) { _b.AppendNull(); return; }
         var s = provider.ReadAsString(r, Ordinal) ?? "";
-        if (s.Length > ResultSetEncoder.TextLimitChars) s = s[..ResultSetEncoder.TextLimitChars];
+        if (s.Length > TextLimit) s = s[..TextLimit];
         _b.Append(s);
         Bytes += s.Length * 2 + 4;
     }
@@ -851,10 +855,10 @@ sealed class DynamicEncoder(int ordinal, TruncatedCellStore cells, int resultInd
         var (cls, text) = Encode(r.IsDBNull(Ordinal) ? null : read != null ? read(r, Ordinal) : r.GetValue(Ordinal));
         _c.Append((byte)cls);
         if (text == null) { _b.AppendNull(); _f.Append(false); Bytes += 2; return; }
-        if (text.Length > ResultSetEncoder.TextLimitChars)
+        if (text.Length > TextLimit)
         {
             cells.TryAdd(resultIndex, rowIndex, Ordinal, text, text.Length * 2L);
-            text = text[..ResultSetEncoder.TextLimitChars];
+            text = text[..TextLimit];
             _f.Append(true);
         }
         else _f.Append(false);

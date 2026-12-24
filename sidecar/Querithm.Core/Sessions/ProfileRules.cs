@@ -260,7 +260,7 @@ public static class ProfileRules
     {
         if (p.Port is { } port && !ValidPort(port)) return new("The port must be a whole number from 1 to 65535.", "port");
         if (p.Host is { } host && !ValidHost(host)) return new(HostRule("host"), "host");
-        if (p.Host is not ['/', ..] && IsAddress(p.Host is ['@', .. var socket] ? socket : p.Host)) return new(NameOnly("host"), "host");
+        if (p.Host is not (['/'] or ['/', not '/', ..]) && IsAddress(p.Host is ['@', .. var socket] ? socket : p.Host)) return new(NameOnly("host"), "host");
         if (p.Ssh is { } ssh)
         {
             if (ssh.Port is { } sp && !ValidPort(sp)) return new("The SSH port must be a whole number from 1 to 65535.", "sshPort");
