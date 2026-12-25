@@ -144,7 +144,7 @@ public sealed class CockroachDbLanguageService : IDialectService
         var findings = new List<DestructiveFinding>();
         string? refusal = null;
         var ddl = false;
-        foreach (var stmt in PgTokenizer.Statements(PgTokenizer.Tokenize(text), cockroach: true))
+        foreach (var stmt in PgTokenizer.Statements(PgTokenizer.Script(text), cockroach: true))
         {
             var outer = stmt.Where(t => !t.IsTrivia).ToList();
             if (outer.Count == 0) continue;

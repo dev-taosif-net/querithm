@@ -1410,6 +1410,24 @@ strings, comments, numbers, operators, `@variables`, `$n` params). From the toke
 computes a `CursorContext` (clause, statementStart, tablesInScope, ctes, variables, qualifier,
 prefix, execTarget).
 
+**Lines and rows that are no SQL (both tiers, Format, the splitters and the write guard).** A script may hold lines that only a
+command-line client reads: SQL\*Plus `REM don't` or `PROMPT it's` (a trailing `-` adds the next line), psql `\echo it's`, mysql
+`\! echo it's`, `source it's.sql` or `DELIMITER //` (behind which `//` ends a statement, and a `;` ends none), `.print it's` in the
+SQLite and DuckDB shells. An apostrophe there begins no string. A
+string or a comment that starts on such a line ends with it, and the line's words stay ordinary tokens
+(`src/editor/completion/clientLines.ts`; sidecar `ClientLines.cs`, Oracle in `OracleSplitter`, where a quoted name ends there too).
+Read on to the next apostrophe, the string ended in a comment below, whose words then were code, or it held a real `DELETE`, which
+the guard did not see. Nothing that runs is hidden this way: Oracle's client lines are never sent, and the other servers refuse the
+statement with such a line in it, which stops the run. The rows behind ClickHouse's `INSERT … FORMAT name` are one string token, to
+the first `;` that ends its line or starts it (rows on FORMAT's own line: to the first `;`); in CSV and JSON a `;` in `"…"` is a
+value's. To the server everything behind the name is data. `FORMAT Values` is SQL's literals and is read as before; an INSERT from a
+SELECT has such rows only when it reads them through `input('…')`. Secrets are
+masked inside the rows too: a statement below them without the `;` between is a part of them. The rows below PostgreSQL's
+`COPY … FROM STDIN` (ended by `;` or `\g`) and psql's `\copy … from stdin`, up to `\.`, are one token in the webview only (§16). An edit inside rows that leaves their
+end in place moves that end and what stands behind it, no more (467 KB script, 30 rows at its end: 0.3 to 0.4 ms per key at the
+median, 0.7 ms at p95). One fixture holds both sides to the same reading
+(`client-lines.json`: `clientLines.test.ts`, `ClientLinesTests`).
+
 Rules: statement boundaries are `;`, `GO`, and a statement-starting keyword at depth 0 — never after `.`, inside
 parentheses or before `(` (a column or function named like a verb, audit H6), except that a reserved SELECT, INSERT,
 UPDATE, DELETE, MERGE, WITH, CREATE, ALTER, DROP, TRUNCATE, DECLARE, EXEC, EXECUTE, CALL or SET that begins a new line
@@ -2100,13 +2118,24 @@ module; on PostgreSQL it is `ALTER … RENAME` plus `CREATE OR REPLACE` for text
 in a query tab on the database; open tabs get their edits as one undo step.
 
 **Formatting.** `lang.format` uses ScriptDom's script generator with settings (keyword case,
-indent, comma position, newline before JOIN). PostgreSQL uses sql-formatter in the webview.
-Cassandra too, with a dialect of its own (`src/editor/cqlFormat.ts`, §9).
+indent, comma position, newline before JOIN). The other engines use sql-formatter in the
+webview, Oracle one statement at a time (§16) and Cassandra with a dialect of its own (`src/editor/cqlFormat.ts`, §9). A
+command-line client's lines, a statement with rows below it (§9) and what stands between mysql's `DELIMITER //` and `DELIMITER ;`
+stay as written; the SQL between them is laid out
+(`src/editor/formatParts.ts`). What comes back must hold the same comments, strings and quoted names in the same order: when one
+is gone or new, the script stays as it is and says so. So it does when an apostrophe seems to have opened a string on a line the lexer
+does not know for a client's (`strayQuote`). The script then has a string over several lines, and some string in it either has a
+word that is no keyword directly behind it, or ends inside a comment when its text is read alone, while a string over several lines
+begins directly behind a word (`it's`) or that comment goes on behind the string: with a `*/`, with a statement's first word, or
+with a `;` and more code (not on SQL Server, whose scripts often hold SQL in strings). A `*/` that ends no comment is such a sign
+too. Parts that Format leaves as they are do not count: a client's lines, a `DELIMITER` block, a PL/SQL unit. CQL has both checks too.
 A text the library cannot read stays as it is, with the first line of its message (the rest is its grammar). Format Selection
-refuses, on every engine, a selection that starts inside a comment or a string or ends inside a comment: laid out alone, the rest of
-a comment would be code. Outside CQL the lexer may see a string where there is none, so there a selection is laid out that starts in
-the body of a `$$`, or on a later line of a string and has no comment in it. The blanks around a selection stay, but for the
-indentation of its first line. A text whose last comment has no end is not laid out (Oracle: the comment stays as it is).
+refuses, on every engine, a selection that starts or ends inside a comment, a string or a quoted name: laid out alone, the rest of
+a comment would be code. The `$$` body of a PostgreSQL or CockroachDB function or DO block is SQL and may be selected in part; any
+other `$$ … $$` is a value. A selection below such a misplaced quote is refused as well, and one whose line, up to it and read
+alone, ends in a comment. A selection that cuts a client's line
+or rows, or holds rows without their statement, is refused too. The blanks around a selection stay, but for the indentation of
+its first line. A text whose last comment has no end is not laid out (Oracle: the comment stays as it is).
 Format on save is off by default.
 
 **Local scripts.** Tabs autosave to `app-data/scripts/<tabId>.sql` every 2 s after a change and
@@ -3752,6 +3781,7 @@ answering the user's own @@ROWCOUNT, and result sets counted past a conditional 
 | CQL completion without the scanner and the scope engine (Phase D8 S6, 2026-12-24) | §9: tier 1 is one scanner with a table per dialect, tier 2 shares the scope engine | Trait `singleTableQueries`: a flat reader per tier (`singleTable.ts`, `CqlCompletion`), held together by `fixtures/cql-places.json`. The scanner starts a statement at words such as IF, offers aliases, joins, CASE and OR, and reads `{'k': v}` as other things; each would have needed an exception in shared code. No other engine's path changed: the check is one line at the scanner's entry |
 | Checks beyond names (Phase D8 S6, 2026-12-24) | §9 "Names checked while typing": names only | Three codes only CQL gives: `partial-partition-key`, `order-by-column`, `key-column-set`. They follow from the cached key and the server refuses each of them; tried on 4.1 and 5.0 (`CassandraEditorIntegrationTests`). While the statement at the cursor has no end yet, a missing part of the key is not reported |
 | Traits `singleTableQueries` and `databaseOptional` (Phase D8 S6, 2026-12-24) | `DialectTraits` / `EngineTraits` hold what differs between engines | `singleTableQueries`: see above. `databaseOptional`: a tab often has no database, so completion knows the server's list there and follows a `USE` that has not run yet. True for Cassandra only; MySQL, TiDB and ClickHouse tabs without a database could take it too (not tried) |
+| Lines and rows that are no SQL (2026-12-25, §9) | §9: the two lexers read a text the same way, as the server does | A string, comment or quoted name that starts on a command-line client's line ends with it, on both sides, though the server would read on. COPY's rows are one token in the webview only | The server refuses such a line, so what it would make of the string is never run, and what stands below has to be seen as what it is. COPY's rows are different: Querithm sends them to PostgreSQL as SQL (it has no COPY protocol for a script), so the sidecar's splitter and guard go on reading them as what the server gets |
 
 ### TiDB release gate (Phase D7, exposed 2026-12-14)
 

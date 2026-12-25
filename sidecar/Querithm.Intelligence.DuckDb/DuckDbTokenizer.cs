@@ -6,7 +6,8 @@ namespace Querithm.Intelligence.DuckDb;
 /// DuckDB tokens (Phase D3): the keyword-free <see cref="PgTokenizer"/> plus DuckDB's lexical differences, each covered by a
 /// parity test — <c>$name</c> is one named parameter (PostgreSQL reads <c>$</c> then a word); <c>//</c> (integer division),
 /// <c>==</c>, <c>-&gt;</c>, <c>::</c>, struct and list literals, E'' strings, dollar quoting and nested block comments read
-/// the same as in PostgreSQL. Never throws.
+/// the same as in PostgreSQL. What starts on one of the shell's lines (<c>.print don't</c>) ends with it
+/// (<see cref="ClientLines"/>). Never throws.
 /// </summary>
 public static class DuckDbTokenizer
 {
@@ -15,7 +16,7 @@ public static class DuckDbTokenizer
         // PT7-1: DuckDB maps some Unicode spaces to ASCII spaces before its (PostgreSQL) scanner runs; every other character
         // from U+0080 up is an identifier character to it, as to PgTokenizer. Tokens keep the text as written.
         var mapped = MapUnicodeSpaces(s);
-        var raw = PgTokenizer.Tokenize(mapped);
+        var raw = PgTokenizer.Tokenize(mapped, standardStrings: true, ClientSyntax.Dot);
         var list = new List<PgToken>(raw.Count);
         for (var i = 0; i < raw.Count; i++)
         {

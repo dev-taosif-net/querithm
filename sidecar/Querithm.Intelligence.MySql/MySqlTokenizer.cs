@@ -43,7 +43,8 @@ public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscap
 /// NO_BACKSLASH_ESCAPES; comments "#…", "-- " (the dashes must be followed by whitespace or end) and /* */. Executable
 /// comments — /*! … */, /*!80000 … */ and MariaDB's /*M! … */ — are code: their opening and closing markers are trivia and
 /// the text between them is tokenized like any other, so the classifier sees inside them. /*+ … */ is an optimizer hint.
-/// @x is a user variable, @@x a system variable; ? a parameter.
+/// @x is a user variable, @@x a system variable; ? a parameter. What starts on one of the mysql client's lines
+/// (<c>\! echo don't</c>, <c>source it's.sql</c>) ends with it (<see cref="ClientLines"/>).
 /// </summary>
 public static class MySqlTokenizer
 {
@@ -58,10 +59,12 @@ public static class MySqlTokenizer
     /// The tokens from offset <paramref name="i"/> (on line <paramref name="line"/>) to the end, one at a time, so a caller
     /// can stop at what it looks for (<see cref="MySqlSplitter"/> stops at each delimiter).
     /// </summary>
-    /// <summary>What lexing carries from one statement to the next: the executable comments still open.</summary>
+    /// <summary>What lexing carries from one statement to the next: the executable comments still open, and the client's line it is on.</summary>
     public sealed class LexState
     {
         public int InExecutable;
+        /// <summary>The mysql client's lines. A ';' in a body kept whole by a DELIMITER starts no statement of the script's.</summary>
+        internal readonly ClientLines Lines = new(ClientSyntax.MySql);
     }
 
     /// <param name="state">
@@ -71,6 +74,7 @@ public static class MySqlTokenizer
     public static IEnumerable<MySqlToken> Lex(string s, int i, int line, MySqlLexMode mode, LexState? state = null)
     {
         var st = state ?? new LexState(); // open executable comments: their "*/" closes the marker, not a comment
+        var lines = st.Lines;
         var lexed = 0;
         while (i < s.Length)
         {
@@ -78,6 +82,7 @@ public static class MySqlTokenizer
             var start = i;
             var startLine = line;
             var c = s[i];
+            var to = lines.Limit(s, i);
             MySqlTokenKind kind;
             // PT7-1: the server's character classes (SqlChars) — ASCII whitespace only, every multibyte character an
             // identifier character (utf8mb4), so "a<U+00A0>WHERE" is one name here as it is to the server.
@@ -97,7 +102,7 @@ public static class MySqlTokenizer
                 while (i < s.Length && s[i] != '\n') i++;
                 kind = MySqlTokenKind.Comment;
             }
-            else if (c == '/' && At(s, i + 1) == '*' && Executable(s, i, mode.TiDb) is { } marker)
+            else if (c == '/' && At(s, i + 1) == '*' && !lines.Holds(i) && Executable(s, i, mode.TiDb) is { } marker)
             {
                 if (mode.Runs(marker.Maria, marker.Version))
                 {
@@ -116,18 +121,18 @@ public static class MySqlTokenizer
             {
                 var hint = At(s, i + 2) == '+';
                 i += 2;
-                while (i < s.Length && !(s[i] == '*' && At(s, i + 1) == '/')) { if (s[i] == '\n') line++; i++; }
-                i = Math.Min(s.Length, i + 2);
+                while (i < to && !(s[i] == '*' && At(s, i + 1) == '/')) { if (s[i] == '\n') line++; i++; }
+                i = Math.Min(to, i + 2);
                 kind = hint ? MySqlTokenKind.Hint : MySqlTokenKind.Comment;
             }
             else if (c == '`' || (c == '"' && mode.AnsiQuotes))
             {
-                i = Quoted(s, i, c, false, ref line);
+                i = Quoted(s, i, to, c, false, ref line);
                 kind = MySqlTokenKind.QuotedIdent;
             }
             else if (c is '\'' or '"')
             {
-                i = Quoted(s, i, c, !mode.NoBackslashEscapes, ref line);
+                i = Quoted(s, i, to, c, !mode.NoBackslashEscapes, ref line);
                 kind = MySqlTokenKind.String;
             }
             else if (c == '@' && At(s, i + 1) == '@')
@@ -142,7 +147,7 @@ public static class MySqlTokenizer
                 // @'x' / @"x" (and 'u'@'h'): the quoted part is read like a string of this reading, backslash escapes included
                 // (third round: `SELECT @'\' ' ; DROP TABLE t; -- '` hid a DROP); `x` and ANSI_QUOTES "x" are names.
                 if (i < s.Length && s[i] is '`' or '\'' or '"')
-                    i = Quoted(s, i, s[i], !mode.NoBackslashEscapes && (s[i] == '\'' || (s[i] == '"' && !mode.AnsiQuotes)), ref line);
+                    i = Quoted(s, i, to, s[i], !mode.NoBackslashEscapes && (s[i] == '\'' || (s[i] == '"' && !mode.AnsiQuotes)), ref line);
                 else while (i < s.Length && (SqlChars.IsIdentPart(s[i]) || s[i] == '.')) i++;
                 kind = MySqlTokenKind.Variable;
             }
@@ -178,21 +183,44 @@ public static class MySqlTokenizer
                 if (i == start) i++;
                 kind = MySqlTokenKind.Operator;
             }
+            if (kind is not (MySqlTokenKind.Whitespace or MySqlTokenKind.Comment or MySqlTokenKind.Hint))
+            {
+                // `prompt: BEGIN …` is a label, whatever stands before its ':' (a comment may).
+                lines.Pass(s, start, i, kind == MySqlTokenKind.Word && lines.IsWord(s, start, i) && !IsLabel(s, i, line, mode));
+                if (state != null) lines.Fresh &= s[start] != ';'; // the splitter says where its statements start
+            }
             yield return new MySqlToken(kind, start, i - start, startLine, s.Substring(start, i - start));
         }
     }
 
-    static int Quoted(string s, int i, char q, bool backslash, ref int line)
+    /// <summary>
+    /// Whether the word that ends at <paramref name="i"/> is a label or a variable (MariaDB's Oracle mode): a ':' follows it. Before
+    /// a block comment, which may run over the line's end or be code, it is taken for one, and the line is read as SQL.
+    /// </summary>
+    static bool IsLabel(string s, int i, int line, MySqlLexMode mode)
+    {
+        var ahead = new LexState();
+        ahead.Lines.Take(s, i);
+        foreach (var t in Lex(s, i, line, mode, ahead))
+        {
+            if (!ahead.Lines.Holds(t.Offset)) return false;
+            if (t.Text.StartsWith("/*", StringComparison.Ordinal)) return true;
+            if (!t.IsTrivia) return t.Text[0] == ':';
+        }
+        return false;
+    }
+
+    static int Quoted(string s, int i, int to, char q, bool backslash, ref int line)
     {
         i++;
-        while (i < s.Length)
+        while (i < to)
         {
             if (backslash && s[i] == '\\') { i += 2; continue; }
             if (s[i] == q) { if (At(s, i + 1) == q) { i += 2; continue; } return i + 1; }
             if (s[i] == '\n') line++;
             i++;
         }
-        return Math.Min(i, s.Length);
+        return Math.Min(i, to);
     }
 
     static char At(string s, int i) => i < s.Length ? s[i] : '\0';
@@ -427,6 +455,7 @@ public static class MySqlSplitter
             int? end = null, command = null;
             var startedCode = false;
             var inComment = lexState.InExecutable > 0;
+            lexState.Lines.Fresh = true;
             foreach (var t in MySqlTokenizer.Lex(text, pos, line, mode ?? MySqlLexMode.Default, lexState))
             {
                 var abs = t;

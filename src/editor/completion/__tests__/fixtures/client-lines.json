@@ -1,0 +1,627 @@
+[
+  {
+    "name": "psql: an apostrophe",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "\\echo don't run twice\n-- it's old; delete from b;\nselect 1;",
+    "literals": [
+      "'t run twice",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "psql: a real DELETE below is still one",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "\\echo don't run twice\ndelete from c;\nselect 'x';",
+    "literals": [
+      "'t run twice",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "psql: CRLF",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "\\echo don't\r\ndelete from c;\r\nselect 'x';",
+    "literals": [
+      "'t",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "psql: a quote, a dollar sign, a comment",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "\\echo \"don't $$ run\n\\echo $$ x\n\\! ls /* a\ndelete from c;",
+    "literals": [
+      "\"don't $$ run",
+      "$$ x",
+      "/* a"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "psql: behind a statement on the line",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "select 1 \\gset it's\n-- it's old; delete from b;",
+    "literals": [
+      "'s",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "psql: an argument that ends on the line",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "\\set x 'a b' it's\ndelete from c;",
+    "literals": [
+      "'a b'",
+      "'s"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "psql: \\\\ goes back to SQL",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "\\pset x 1 \\\\ select 'a\nb';",
+    "literals": [
+      "'a\nb'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "psql: \\; and \\: are SQL's",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "select 1\\; select 'a\nb', \\:x 'c\nd';",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "PostgreSQL: a \\ in a string is none",
+    "engines": [
+      "pg",
+      "cockroachDb"
+    ],
+    "text": "select '\\echo', E'\\'\\\\', 'a\nb';",
+    "literals": [
+      "'\\echo'",
+      "E'\\'\\\\'",
+      "'a\nb'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "mysql: \\!",
+    "engines": [
+      "mySql"
+    ],
+    "text": "\\! echo don't run twice\n-- it's old; delete from b;\nselect 1;",
+    "literals": [
+      "'t run twice",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "mysql: a real DELETE below is still one",
+    "engines": [
+      "mySql"
+    ],
+    "text": "\\! echo don't run twice\nselect 1;\ndelete from c;\nselect 'x';",
+    "literals": [
+      "'t run twice",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "mysql: system, source, prompt, pager, tee",
+    "engines": [
+      "mySql"
+    ],
+    "text": "system echo it's\nSOURCE it's\nprompt \"it's\npager `x\nselect 1;\ndelete from c;\ntee a /* x\nselect 1;\ndelete from c;",
+    "literals": [
+      "'s",
+      "'s",
+      "\"it's",
+      "`x",
+      "/* x"
+    ],
+    "destructive": 2
+  },
+  {
+    "name": "mysql: \\G and \\g end a statement, SQL goes on",
+    "engines": [
+      "mySql"
+    ],
+    "text": "select 1\\G select 'a\nb' \\g select 'c\nd';",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "mysql: \\N is NULL",
+    "engines": [
+      "mySql"
+    ],
+    "text": "select \\N, 'a\nb';",
+    "literals": [
+      "'a\nb'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "MySQL: no label behind a comment is ruled out",
+    "engines": [
+      "mySql"
+    ],
+    "text": "prompt /* a\nb */ : begin end;\nsource /* it's */ x;",
+    "literals": [
+      "/* a\nb */",
+      "/* it's */"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "MySQL: a path behind the word",
+    "engines": [
+      "mySql"
+    ],
+    "text": "source /home/it's.sql\nselect 1;\ndelete from c;",
+    "literals": [
+      "'s.sql"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "MySQL: a label, and a word inside a statement",
+    "engines": [
+      "mySql"
+    ],
+    "text": "prompt: begin\nset x = 'a\nb'; end;\nselect\nsystem, 'c\nd';",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "shell: .print",
+    "engines": [
+      "sqlite",
+      "duckDb"
+    ],
+    "text": ".print don't run twice\n-- it's old; delete from b;\nselect 1;",
+    "literals": [
+      "'t run twice",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "shell: a real DELETE below is still one",
+    "engines": [
+      "sqlite",
+      "duckDb"
+    ],
+    "text": ".print don't run twice\nselect 1;\ndelete from c;\nselect 'x';",
+    "literals": [
+      "'t run twice",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "shell: line after line",
+    "engines": [
+      "sqlite",
+      "duckDb"
+    ],
+    "text": ".mode csv\n  .print \"it's\n.print /* x\nselect 1;\ndelete from c;",
+    "literals": [
+      "\"it's",
+      "/* x"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "shell: a line that starts with a member",
+    "engines": [
+      "sqlite",
+      "duckDb"
+    ],
+    "text": "select t\n.a, 'a\nb';",
+    "literals": [
+      "'a\nb'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "shell: a number",
+    "engines": [
+      "sqlite",
+      "duckDb"
+    ],
+    "text": ".5 'a\nb';",
+    "literals": [
+      "'a\nb'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "DuckDB: $$ on the line",
+    "engines": [
+      "duckDb"
+    ],
+    "text": ".print it $$ x\nselect 1;\ndelete from c;",
+    "literals": [
+      "$$ x"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "SQL*Plus: REM",
+    "engines": [
+      "oracle"
+    ],
+    "text": "REM don't run twice\n-- it's old; delete from b;\nselect 1 from dual;",
+    "literals": [
+      "'t run twice",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "SQL*Plus: a real DELETE below is still one",
+    "engines": [
+      "oracle"
+    ],
+    "text": "PROMPT don't run twice\ndelete from c;\nselect 'x' from dual;",
+    "literals": [
+      "'t run twice",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "SQL*Plus: line after line",
+    "engines": [
+      "oracle"
+    ],
+    "text": "REMARK it's\nREM q'[it\nrem \"it\nPROMPT /* it\ndelete from c;",
+    "literals": [
+      "'s",
+      "q'[it",
+      "\"it",
+      "/* it"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "SQL*Plus: a - goes on on the next line, -- does not",
+    "engines": [
+      "oracle"
+    ],
+    "text": "PROMPT it's -\n one line's\nREM ---- it's --\ndelete from c;",
+    "literals": [
+      "'s -\n one line'",
+      "---- it's --"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "SQL*Plus: a command's word inside a unit",
+    "engines": [
+      "oracle"
+    ],
+    "text": "begin\n  execute immediate 'a\nb';\nend;\n/\nset transaction name 'c\nd';",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "SQL*Plus: SET is SQL's before TRANSACTION, ROLE and a comment over several lines",
+    "engines": [
+      "oracle"
+    ],
+    "text": "set role r identified by 'a\nb';\nset\ntransaction name 'c\nd';\nset /* it's\nx */ transaction read only;\nset echo on 'e\ndelete from c;",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'",
+      "/* it's\nx */",
+      "'e"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "SQL*Plus: CRLF",
+    "engines": [
+      "oracle"
+    ],
+    "text": "REM don't\r\ndelete from c;\r\nselect 'x' from dual;",
+    "literals": [
+      "'t",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "ClickHouse: rows",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format TSV\n1\tdon't run\n2\ttwice; a\n;\n-- it's old; delete from b;\nselect 1;",
+    "literals": [
+      "1\tdon't run\n2\ttwice; a",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: a real DROP below rows is still one",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format TSV\n1\tdon't\n;\ndrop table c;\nselect 'x';",
+    "literals": [
+      "1\tdon't",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "ClickHouse: rows on the line, a ; in quotes",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t (a, b) settings x = 1 format JSONEachRow {\"a\": \"it's; b\"}; select 'x';",
+    "literals": [
+      "{\"a\": \"it's; b\"}",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: rows and a comment behind their ;",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "INSERT INTO db.t FORMAT CSV\r\n1,'it'\r\n2,\"it's\"; -- note\r\nselect 'x';",
+    "literals": [
+      "1,'it'\r\n2,\"it's\"",
+      "-- note",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: rows to the end",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format LineAsString\n it's\n\n",
+    "literals": [
+      "it's"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: FORMAT without rows",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format TSV;\nselect 'a\nb';",
+    "literals": [
+      "'a\nb'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: Values, a column and a table named format",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format Values ('a\nb');\ninsert into t (format, b) values ('c\nd');\ninsert into format select 'e\nf';",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'",
+      "'e\nf'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: rows from a SELECT",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t select 'a\nb' format TSV 'c\nd';",
+    "literals": [
+      "'a\nb'",
+      "'c\nd'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: $tag$ strings",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "select $$it's$$, $a$don't$$ $a$, $b, 'x';\n-- it's old; delete from b;",
+    "literals": [
+      "$$it's$$",
+      "$a$don't$$ $a$",
+      "'x'",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "SQL*Plus: every length of a command's word",
+    "engines": [
+      "oracle"
+    ],
+    "text": "PROM don't run twice\ndelete from c;\nREMA it's\nexecu it's\nsel 'x' from dual;",
+    "literals": [
+      "'t run twice",
+      "'s",
+      "'s",
+      "'x'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "SQL*Plus: SET and a comment over several lines are SQL's, whatever follows",
+    "engines": [
+      "oracle"
+    ],
+    "text": "set /* a */ /* it's\nb */ echo on 'c\nd';",
+    "literals": [
+      "/* a */",
+      "/* it's\nb */",
+      "'c\nd'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: a CSV value over several lines",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format CSV\n1,\"a;\nit's \"\"b\"\";\n\"\n;\n-- it's old; delete from b;",
+    "literals": [
+      "1,\"a;\nit's \"\"b\"\";\n\"",
+      "-- it's old; delete from b;"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: a \" in a CSV value, and a \\ before one",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format CSVWithNames\na,b\n5\" x,\"it's\\\"\n;\nselect 'x';",
+    "literals": [
+      "a,b\n5\" x,\"it's\\\"",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: a \" that nothing closes",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format CSV\n1,\"it's\n;\nselect 'x';",
+    "literals": [
+      "1,\"it's",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: a \" in TSV is a \"",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format TSV 5\" it's; select 'x';",
+    "literals": [
+      "5\" it's",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: JSON escapes a \"",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format JSONEachRow {\"a\": \"it's \\\"; b\"}; select 'x';",
+    "literals": [
+      "{\"a\": \"it's \\\"; b\"}",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: rows read through input()",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t select format('{}', a) from (select * from input('a String')) where format = 1 format CSV\nusers' table\n;\n-- the users' table; drop table b;\nselect 'x';",
+    "literals": [
+      "'{}'",
+      "'a String'",
+      "users' table",
+      "-- the users' table; drop table b;",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: an INSERT from a SELECT has no rows",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t select input, 'a' from s format CSV;\nselect 'x';",
+    "literals": [
+      "'a'",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "SQL*Plus: HISTORY",
+    "engines": [
+      "oracle"
+    ],
+    "text": "HIST users'\ndelete from c;",
+    "literals": [
+      "'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "ClickHouse: an escaped quote outside a JSON value opens none",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format JSONEachRow \\\"{\"a\": \"x;\ny\"}\n;\nselect 'x', \"b\";",
+    "literals": [
+      "\\\"{\"a\": \"x;\ny\"}",
+      "'x'",
+      "\"b\""
+    ],
+    "destructive": 0
+  }
+]

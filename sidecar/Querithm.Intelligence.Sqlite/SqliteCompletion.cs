@@ -210,7 +210,7 @@ public static class SqliteCompletion
     {
         Id = "sqlite", Dialect = Dialect.Sqlite, AliasHasSchema = true, Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = "main",
         IsReserved = Keywords.Contains, IsPlain = Plain, DollarBodiesAreCode = false,
-        Tokenize = s => Tier2Cancellation.Map(SqliteTokenizer.Tokenize(s), ToPg), Statements = (_, tokens) => Statements(tokens),
+        Client = ClientSyntax.Dot, Tokenize = s => Tier2Cancellation.Map(SqliteTokenizer.Tokenize(s), ToPg), Statements = (_, tokens) => Statements(tokens),
         Unquote = Unquote, Delimit = SqliteTokenizer.Quote, NamedArguments = false, BuiltinRoutines = Builtins,
         // Phase 1 item 6: sqlite_schema and the pragma table-valued functions, reached without a schema.
         SystemRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("sqlite"), UnqualifiedSystemSchemas = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "main", "temp" },

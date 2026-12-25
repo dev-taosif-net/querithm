@@ -10,7 +10,7 @@ const one = (text: string, dialect: Dialect = "tsql"): Token => {
   expect(toks).toHaveLength(1);
   return toks[0];
 };
-const shape = (toks: Token[]) => toks.map((t) => `${t.kind}:${t.start}:${t.end}:${t.open ? 1 : 0}`);
+const shape = (toks: Token[]) => toks.map((t) => `${t.kind}:${t.start}:${t.end}:${t.open ? 1 : 0}${t.cut ? ":cut" : ""}${t.data ? ":data" : ""}`);
 
 describe("lexer: comments", () => {
   it("line comment stops before CRLF", () => {
@@ -264,9 +264,121 @@ describe("lexer: token stream cache", () => {
         const s = getStream(text, d);
         const fresh = tokenize(text, d);
         expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start)), `${d} edit ${e} at ${pos}: -${del} +${JSON.stringify(ins)}`).toEqual(shape(fresh));
-        const marks = fresh.filter((t) => t.kind === "go" || ((t.kind === "keyword" || t.kind === "ident") && ["DECLARE", "CREATE", "ALTER", ...(d === "cql" ? ["BATCH"] : [])].includes(t.upper)));
+        const marks = fresh.filter((t) => t.kind === "go" || ((t.kind === "keyword" || t.kind === "ident") && ["DECLARE", "CREATE", "ALTER", ...(d === "cql" ? ["BATCH"] : d === "clickHouse" ? ["FORMAT"] : d === "pg" ? ["STDIN"] : [])].includes(t.upper)));
         expect(s.marks.map((t) => t.start), `${d} marks after edit ${e}`).toEqual(marks.map((t) => t.start));
       }
+    }
+  });
+  // What a client's line and rows make of an edit far from them: a `;` above, the line's first word, the `\\.` or the `;` that ends rows,
+  // a `$tag$`'s partner. The texts are full of such lines, and each edit adds or takes a piece of one.
+  it.each([
+    ["pg", "\\echo it's\nselect 'a\nb';\n", "copy t (a) from stdin;\n1\tit's\n\\.\nselect 1;\n", ["\\", "\\echo ", "\\\\", "\\;", "--", "\n-- ", "copy ", "copy t from stdin;\n", " stdin", "\\copy t from stdin\n", "\\g\n", "\n\\.\n", "\\.", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["mySql", "\\! echo it's\nselect 'a\nb' \\G\n", "system echo it's\nselect \\N, 'a\nb';\n", ["\\", "\ndelimiter //\n", "//", "\ndelimiter ;\n", "\\G", "\\N", "\\! ", "system ", "\nsource ", ":", ";", "'", "\"", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["sqlite", ".print it's\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["duckDb", ".print it's $$\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["oracle", "REM it's\nselect 'a\nb' from dual;\nprompt it's -\n it's more\n", "begin\n  execute immediate 'a\nb';\n  exit when x = 'a\nb';\nend;\n/\nset x 'y\n", ["REM ", "\nREM ", "begin ", "create or replace procedure ", "\n/\n", "/", "-", " -\n", "--", ";", "'", "q'[", "/*", "*/", "set ", " role ", "@", "\n", "\r\n", " ", "x"]],
+    ["clickHouse", "insert into t format TSV\n1\tit's; a\n2\n;\nselect $$it's$$;\ninsert into t select * from input('a String') format CSV\nit's\n;\n", "insert into t (a) format JSONEachRow {\"a\": \"it's; b\"}; select 1 format CSV;\n", [" format ", "format", "insert into t ", "TSV", "CSV\n", "CSV 1,\"a;\nb\";", "JSONEachRow ", ";", ";\n", "\n;", "-- x", "$$", "$", "$a$", "a", "'", "\"", "\\", "/*", "*/", "\n", "\r\n", " ", "(", ")", "select "]],
+  ] as const)("incremental re-lex of client lines and rows matches a fresh tokenization (random edits): %s", (d, a, b, pieces) => {
+    let seed = 11;
+    const rnd = (n: number) => {
+      // Math.imul: a product over 2^53 loses its low bits, and the texts soon repeat.
+      seed = (seed + 0x6d2b79f5) | 0;
+      const x = Math.imul(seed ^ (seed >>> 15), 1 | seed), y = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
+      return ((y ^ (y >>> 14)) >>> 0) % n;
+    };
+    for (let round = 0; round < 12; round++) {
+      clearTokenCache();
+      // Every third script is long enough for the states kept on the way (ClientLines.checks).
+      let text = Array.from({ length: round % 3 === 2 ? 150 : 12 }, (_, i) => (i % 3 === 0 ? `select a${i}, 'v ${i}' from t${i};\n` : rnd(2) ? a : b)).join("") + `-- ${"x".repeat(2000)}\n`;
+      getStream(text, d);
+      for (let e = 0; e < 60; e++) {
+        const pos = rnd(text.length - 1900), del = rnd(3) === 0 ? 1 + rnd(8) : 0, ins = del && rnd(2) ? "" : pieces[rnd(pieces.length)];
+        text = text.slice(0, pos) + ins + text.slice(pos + del);
+        const s = getStream(text, d), got = shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start)), fresh = shape(tokenize(text, d));
+        if (got.join() !== fresh.join()) expect(got, `${d} round ${round} edit ${e} at ${pos}: -${del} +${JSON.stringify(ins)} in ${JSON.stringify(text.slice(Math.max(0, pos - 80), pos + 80))}`).toEqual(fresh);
+      }
+    }
+  });
+  // Found by random edits: [before the edit, what it takes, what it adds, behind it].
+  it.each([
+    ["clickHouse", "insert into t format JSONEachRow {\"a\": \"b;\nselect 1 format CSV;\nselect ", "", "\"", ";"],
+    ["clickHouse", "insert into t format CSV\n1,\"b\n;\nselect 1 format CSV;\nselect \"", "", "x", "\";"],
+    ["pg", "co", "", ";", "py from stdin\\\n'';s\n\\."],
+    ["pg", ",", "", "\\.", "0;\ncopy t from stdin;c\n\\."],
+    ["pg", "e\\", "", "\\\\", "n;\n\\s\ncopy t from stdin;\n1\n\\."],
+    ["pg", "copy t from stdin;stdin\\ ", "s\n\\.\n", "\\.", "1$\n\\."],
+    ["pg", "\\", "", "\n", "$o\ncopy t from stdin; select 2\n1\n\\."],
+  ] as const)("incremental re-lex: an edit far from rows decides where they are: %s, %j", (d, head, del, ins, tail) => {
+    clearTokenCache();
+    const behind = `${tail}\n;\n-- ${"x".repeat(2100)}\n`;
+    getStream(head + del + behind, d);
+    const text = head + ins + behind, s = getStream(text, d);
+    expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(text, d)));
+  });
+  // Commented out, a COPY has no rows any more: its line holds no code then, and the rows stayed a comment.
+  it.each([
+    ["copy t from stdin;", ""], ["\\copy t from stdin", ""], ["copy t from stdin;", "select 1; -- it's old; delete from b;\nselect 2;\n"], ["\\copy t from stdin", "select 1;\n"],
+  ])("incremental re-lex: a COPY that is commented out leaves no rows behind: %j, %j", (copy, below) => {
+    const above = "select a, b from tt;\n".repeat(110), rest = `${copy}\n1\tit's\n\\.\n${below}`;
+    for (const [before, after] of [["", "-- "], ["-- ", ""]]) {
+      clearTokenCache();
+      getStream(above + before + rest, "pg");
+      const text = above + after + rest, s = getStream(text, "pg");
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(text, "pg")));
+      expect(s.rows).toHaveLength(after ? 0 : 1);
+    }
+  });
+  it("incremental re-lex: a format's name that is changed decides whether a quote in its rows is open", () => {
+    clearTokenCache();
+    const text = (format: string, quote: string) => `insert into t format ${format}\n1,"b\n;\nselect 1 format JSON;\n${"select a, b from tt;\n".repeat(110)}select ${quote}x from y;`;
+    for (const t of [text("TSV", ""), text("CSV", ""), text("CSV", '"')]) {
+      const s = getStream(t, "clickHouse");
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(t, "clickHouse")));
+      expect(s.rows.map((r) => !!r.unclosed)).toEqual(t.includes("CSV") ? [!t.includes('"x')] : [false]);
+    }
+  });
+  // Typing in a row re-lexed the whole script on every key: 72 ms (p50) at 482 KB.
+  it.each([
+    ["pg", "copy t from stdin;\n", "1\tit's\n", "\\.\n"], ["pg", "\\copy t from stdin\n", "1\tit's\n", "\\.\n"],
+    ["clickHouse", "insert into t format CSV\n", "1,\"it's; a\"\n", ";\n"],
+  ] as const)("incremental re-lex: typing in rows moves only their end: %s, %j", (d, head, row, end) => {
+    clearTokenCache();
+    const plain = "select a, 'b' from t where c = 1;\n".repeat(2_000), start = plain + head + row.repeat(20);
+    let text = start + row.repeat(20) + end + plain;
+    let s = getStream(text, d);
+    const kept = s.code[0], last = s.code[s.code.length - 1];
+    for (const [typed, taken] of [["7", 0], [" ", 0], ["x\n8", 0], ["", 2], ["$", 0]] as const) {
+      text = text.slice(0, start.length + 1) + typed + text.slice(start.length + 1 + taken);
+      s = getStream(text, d);
+      // A `$` may close a ClickHouse `$tag$` far above.
+      if (typed !== "$" || d === "pg") expect([s.code[0], s.code[s.code.length - 1]].map((t, i) => t === [kept, last][i]), typed).toEqual([true, true]);
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(text, d)));
+      expect(s.rows).toHaveLength(1);
+      expect(s.code.concat(s.comments)).toContain(s.rows[0]);
+    }
+  });
+  it.each(["select $$it's @$$;", "select $$it's$$@;", "select $a$it's @$a$;"])("incremental re-lex: typing beside a $tag$ that stays leaves the text above alone: %s", (line) => {
+    clearTokenCache();
+    const above = "select a, 'b' from t where c = 1;\n".repeat(2_000), at = above.length + line.indexOf("@");
+    let text = above + line.replace("@", "");
+    const kept = getStream(text, "clickHouse").code[0];
+    for (const typed of ["x", "7", " "]) {
+      text = text.slice(0, at) + typed + text.slice(at);
+      const s = getStream(text, "clickHouse");
+      expect(s.code[0] === kept, typed).toBe(true);
+      expect(shape(s.code)).toEqual(shape(tokenize(text, "clickHouse")));
+    }
+  });
+  it("incremental re-lex: a PL/SQL unit opened or closed far above decides whether a line is SQL*Plus's", () => {
+    // Over 256 tokens between the edit and the line, so that the states kept on the way (ClientLines.checks) decide.
+    const body = "  x := x + 1;\n".repeat(400), lines = "REM it's old\nselect 'a\nb' from dual;\nPROMPT it's new\n".repeat(3);
+    const whole = (text: string) => { const s = getStream(text, "oracle"); return shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start)); };
+    const plain = `select 1 from dual;\n${body}${lines}${body}/\n${lines}`;
+    for (const [open, close] of [["begin\n", ""], ["create procedure p is ", ""], ["begin null; end;\n", "/\n"]]) {
+      clearTokenCache();
+      expect(whole(plain)).toEqual(shape(tokenize(plain, "oracle")));
+      for (const text of [open + plain, open + close + plain, open + plain, plain]) expect(whole(text)).toEqual(shape(tokenize(text, "oracle")));
+      expect(shape(tokenize(open + plain, "oracle"))).not.toEqual(shape(tokenize(open + close + "/\n" + plain, "oracle")));
     }
   });
   it("incremental re-lex: an unterminated name or a -- comment at a line's end is lengthened by what is typed after it", () => {

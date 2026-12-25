@@ -26,7 +26,7 @@ public sealed class PostgresPlans : IPlanProvider
     public string? Refusal(string sql, PlanMode mode)
     {
         if (sql.IndexOf('\\') < 0) return null;
-        return Spans(PgTokenizer.Tokenize(sql)).SequenceEqual(Spans(PgTokenizer.Tokenize(sql, standardStrings: false))) ? null : ReadingRefusal;
+        return Spans(PgTokenizer.Script(sql)).SequenceEqual(Spans(PgTokenizer.Script(sql, standardStrings: false))) ? null : ReadingRefusal;
     }
 
     static List<(int, int)> Spans(List<PgToken> tokens) =>
@@ -37,7 +37,7 @@ public sealed class PostgresPlans : IPlanProvider
     {
         // Core asks Refusal first; checked again here, so no caller sends a text that splits two ways.
         if (Refusal(sql, mode) is { } refusal) throw new NotSupportedException(refusal);
-        var tokens = PgTokenizer.Tokenize(sql);
+        var tokens = PgTokenizer.Script(sql);
         var statements = PgTokenizer.Statements(tokens)
             .Select(st => st.Where(t => !t.IsTrivia).ToList())
             .Where(st => st.Count > 0)

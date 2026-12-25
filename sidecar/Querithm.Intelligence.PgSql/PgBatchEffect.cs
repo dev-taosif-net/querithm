@@ -22,7 +22,7 @@ static class PgBatchEffect
 
     public static void Read(string text, bool cockroach, BatchEffect effect)
     {
-        foreach (var st in PgTokenizer.Statements(PgTokenizer.Tokenize(text), cockroach))
+        foreach (var st in PgTokenizer.Statements(PgTokenizer.Script(text), cockroach))
         {
             var words = st.Where(t => !t.IsTrivia).ToList();
             if (words.Count > 0 && words[^1] is { Kind: PgTokenKind.Punct, Text: ";" }) words.RemoveAt(words.Count - 1);

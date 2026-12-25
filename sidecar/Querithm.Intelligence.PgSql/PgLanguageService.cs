@@ -42,9 +42,9 @@ public sealed class PgLanguageService : IDialectService
     public Classification Classify(string text)
     {
         var mayMisread = text.IndexOf('\\') >= 0;
-        var standard = Classify(text, PgTokenizer.Tokenize(text), standardStrings: true, mayMisread, withBatches: true, _cockroach);
+        var standard = Classify(text, PgTokenizer.Script(text), standardStrings: true, mayMisread, withBatches: true, _cockroach);
         if (!mayMisread) return standard;
-        var other = Classify(text, PgTokenizer.Tokenize(text, standardStrings: false), standardStrings: false, flagReadingChanges: true, withBatches: false, _cockroach);
+        var other = Classify(text, PgTokenizer.Script(text, standardStrings: false), standardStrings: false, flagReadingChanges: true, withBatches: false, _cockroach);
         var findings = standard.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(f => (f.Rule, f.Line, f.Statement)));
         foreach (var f in other.Destructive)
@@ -571,7 +571,7 @@ public sealed class PgLanguageService : IDialectService
 
     public FoldingRange[] Folding(FoldingParams p)
     {
-        var tokens = PgTokenizer.Tokenize(p.Text);
+        var tokens = PgTokenizer.Script(p.Text);
         var list = new List<FoldingRange>();
         var stack = new Stack<int>();
         foreach (var t in tokens)
