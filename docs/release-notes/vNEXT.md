@@ -25,7 +25,7 @@ Running queries
 
 - **When a query fails part-way, the grid now shows the rows that arrived before the error.** Before, up to 9,999 of the last ones were missing.
 - **When an SSH tunnel closes while a query runs, the message now says so and what to do next.** Before, it named only the lost database connection.
-- **SQLite and DuckDB: Cancel works also when many long queries run at once.** Before, with about as many long queries as your computer has processor cores, or more, Cancel could do nothing for almost a minute on SQLite and for about 8 seconds on DuckDB, and other tabs waited too. In our test with 24 long queries on 12 cores, Cancel now took 0.2 seconds at most.
+- **SQLite and DuckDB: Cancel works also when many long queries run at once.** Before, with about as many long queries as your computer has processor cores, or more, Cancel could do nothing for almost a minute on SQLite and for about 8 seconds on DuckDB, and other tabs waited too. In our test with 24 long queries on 12 cores, Cancel now took about 0.1 seconds, and never more than half a second.
 - **CockroachDB, MySQL, MariaDB, TiDB and Oracle: Querithm knows more statements that save your open transaction by themselves**, and says so when a run is stopped half-way.
 - **Messages no longer sends you to an actual plan on SQLite, MySQL and ClickHouse**, where Querithm shows none.
 - **A script with thousands of SELECTs no longer holds the window.** In our test with Cassandra, 10,000 of them took 142 seconds, and the window hardly answered. Now they take about 26 seconds, and the window keeps up. The change is the same for every database.
