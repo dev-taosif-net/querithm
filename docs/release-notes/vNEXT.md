@@ -48,6 +48,7 @@ Editor and results
 - **PostgreSQL, CockroachDB, SQL Server and Oracle: Apply now asks the server whether the table is still the same one.** If another program renamed or replaced it after you ran the SELECT, nothing is written, and you are asked to refresh and run the query again.
 - **Oracle: a table you make under the name of a public synonym is no longer taken for the synonym's table.** After such a CREATE TABLE, run the SELECT on its own to edit its rows.
 - **DuckDB: after `USE`, a table that was made a moment ago in that schema can now be edited**, also when `main` has a table of the same name.
+- **MySQL, MariaDB and TiDB: a table that was renamed and created again no longer stays read-only.** In rare cases Querithm missed its primary key and said "has no primary key" until you chose "Full metadata reload". If you have such a table now, choose it once.
 - **Expand \* finds a table that has the same name as a type or a function.**
 
 Object Explorer and status bar

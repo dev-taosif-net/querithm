@@ -755,12 +755,14 @@ public sealed class MetadataService
             // A connection's temporary objects belong to its session's view only; without a session there is nobody to show them to.
             var local = !inMemory && session != null ? stamps.Where(x => x.SessionLocal).ToList() : [];
             var main = inMemory ? stamps.ToList() : stamps.Where(x => !x.SessionLocal).ToList();
-            var (mainChanged, mainRemoved) = Diff(mainStore.GetMarkers(p.ProfileId, mainDb), main, p.Full);
+            var mainMarkers = mainStore.GetMarkers(p.ProfileId, mainDb);
+            var (mainChanged, mainRemoved) = Diff(mainMarkers, main, p.Full);
             var localDb = session != null ? SchemaCache.SessionDatabase(p.Database, session.Id) : null;
-            var (localChanged, localRemoved) = localDb != null && !inMemory ? Diff(_cache.Ephemeral.GetMarkers(p.ProfileId, localDb), local, p.Full) : ([], []);
+            var localMarkers = localDb != null && !inMemory ? _cache.Ephemeral.GetMarkers(p.ProfileId, localDb) : [];
+            var (localChanged, localRemoved) = localDb != null && !inMemory ? Diff(localMarkers, local, p.Full) : ([], []);
             var wanted = mainChanged.Concat(localChanged).Select(c => c.Id).ToList();
             var details = wanted.Count == 0 ? new MetadataBundle([], [], [], []) : await provider.Metadata.GetDetailsAsync(db, wanted, ct).ConfigureAwait(false);
-            (mainChanged, localChanged) = (Reread(mainChanged, details), Reread(localChanged, details));
+            (mainChanged, localChanged) = (Reread(mainChanged, details, mainMarkers), Reread(localChanged, details, localMarkers));
             // What the login could not read (Phase D4, Oracle): kept with the snapshot and shown, instead of failing the refresh.
             var notes = provider.Metadata.Notes(db).ToArray();
             // M6: where unqualified names resolve for this login. Only for the shared snapshot (a session's own view has
@@ -909,12 +911,16 @@ public sealed class MetadataService
 
     /// <summary>
     /// The markers and the columns are read by two statements: a table renamed or dropped between them has a marker and no
-    /// columns. That marker is not kept, so that the next refresh finds the table changed and reads it.
+    /// columns, or parts that do not fit together (<see cref="MetadataBundle.ReadAgain"/>). That marker is not kept, so that the next
+    /// refresh finds the table changed and reads it. It is asked once more only: parts that never fit are what this login may
+    /// see of the table (MariaDB lists no index where one column is granted), and would be read at every refresh.
     /// </summary>
-    static List<ObjectStamp> Reread(List<ObjectStamp> changed, MetadataBundle details)
+    /// <param name="before">The markers kept by the last refresh.</param>
+    static List<ObjectStamp> Reread(List<ObjectStamp> changed, MetadataBundle details, Dictionary<long, long> before)
     {
         var read = details.Columns.Select(c => c.ObjectId).ToHashSet();
-        return [.. changed.Select(s => s.Kind == ObjectKind.Table && !read.Contains(s.Id) ? s with { Marker = ~s.Marker } : s)];
+        bool Torn(ObjectStamp s) => details.ReadAgain?.Contains(s.Id) == true && !(before.TryGetValue(s.Id, out var kept) && kept == ~s.Marker);
+        return [.. changed.Select(s => s.Kind == ObjectKind.Table && (!read.Contains(s.Id) || Torn(s)) ? s with { Marker = ~s.Marker } : s)];
     }
 
     static (List<ObjectStamp> Changed, List<long> Removed) Diff(Dictionary<long, long> markers, List<ObjectStamp> stamps, bool full)

@@ -151,12 +151,15 @@ public class MySqlMetadata : IMetadataProvider
         // An empty name set (no table or view among the wanted ids): the relation reads have nothing to find.
         var relations = names is not { Count: 0 };
         var columns = new List<ColumnRow>();
+        // Tables with a key by their columns. One without an index then was replaced between the two reads (RENAME and CREATE TABLE, DROP and
+        // CREATE): the marker is made of the definition, so the new table's may be the same, and nothing else would ever read the index again.
+        var keyed = new HashSet<long>();
         if (relations)
         await using (var cmd = connection.CreateCommand())
         {
             cmd.CommandText = $"""
                 SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE,
-                       IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, ''), COLUMN_COMMENT
+                       IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, ''), COLUMN_COMMENT, COLUMN_KEY
                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE(){NameFilter(cmd, names)} ORDER BY TABLE_NAME, ORDINAL_POSITION
                 """;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -165,6 +168,7 @@ public class MySqlMetadata : IMetadataProvider
                 var id = IdOf(schema, "rel", r.GetString(0));
                 if (!wanted.Contains(id)) continue;
                 var extra = r.IsDBNull(8) ? "" : r.GetString(8);
+                if (!r.IsDBNull(12) && r.GetString(12).Length > 0) keyed.Add(id);
                 columns.Add(new ColumnRow(id, Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture), r.GetString(2), r.GetString(3),
                     r.IsDBNull(4) ? null : (int)Math.Min(int.MaxValue, Convert.ToInt64(r.GetValue(4), CultureInfo.InvariantCulture)),
                     r.IsDBNull(5) ? null : Convert.ToInt32(r.GetValue(5), CultureInfo.InvariantCulture), r.IsDBNull(6) ? null : Convert.ToInt32(r.GetValue(6), CultureInfo.InvariantCulture),
@@ -189,6 +193,7 @@ public class MySqlMetadata : IMetadataProvider
                 indexes.Add(new IndexRow(g.Key.Id, g.Key.Index, g.First().Unique, g.Key.Index == "PRIMARY", g.Select(x => x.Column).ToArray(),
                     NotAKey: g.Any(x => x.Column == "(expression)"))); // a functional key part is never a grid row key
         }
+        keyed.ExceptWith(indexes.Select(i => i.ObjectId));
         var fks = new List<FkRow>();
         if (relations)
         await using (var cmd = connection.CreateCommand())
@@ -248,7 +253,7 @@ public class MySqlMetadata : IMetadataProvider
                 if (wanted.Contains(id)) comments.Add(new ObjectNote(id, r.GetString(2)));
             }
         }
-        return new MetadataBundle(columns, parms, indexes, fks, Comments: comments);
+        return new MetadataBundle(columns, parms, indexes, fks, Comments: comments, ReadAgain: keyed);
     }
 
     static string ShowCreateKind(ObjectKind k) => k switch

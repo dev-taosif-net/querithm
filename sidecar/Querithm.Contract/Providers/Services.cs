@@ -120,6 +120,9 @@ public sealed record FkRow(string Name, long Parent, long Referenced, FkColumnPa
 /// What could not be read of an object, found while reading its details (a SQLite view over a dropped table): kept as
 /// the object's <see cref="SnapObject.Note"/> until it is read again, unless its stamp carries a note of its own.
 /// </param>
+/// <param name="ReadAgain">
+/// Tables whose parts do not fit together: replaced between two of the reads. The next refresh reads them once more, though their stamp is the same.
+/// </param>
 public sealed record MetadataBundle(
     IReadOnlyList<ColumnRow> Columns,
     IReadOnlyList<ParamRow> Params,
@@ -127,7 +130,8 @@ public sealed record MetadataBundle(
     IReadOnlyList<FkRow> Fks,
     IReadOnlyList<MemberRow>? Members = null,
     IReadOnlyList<ObjectNote>? Notes = null,
-    IReadOnlyList<ObjectNote>? Comments = null);
+    IReadOnlyList<ObjectNote>? Comments = null,
+    IReadOnlyCollection<long>? ReadAgain = null);
 
 /// <summary>
 /// A note on one object from its detail read (<see cref="MetadataBundle.Notes"/>), or its description
