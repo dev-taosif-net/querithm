@@ -1,0 +1,133 @@
+{
+  "date": "2026-12-25T14:51:19.002Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "3.clickhouse": {
+      "metric": "ClickHouse: execute → first batch of SELECT number, toString(number) FROM numbers(1000000) (median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 43.79,
+      "pass": true,
+      "samples": [
+        1728,
+        54,
+        40,
+        44,
+        39
+      ],
+      "wholeReadMedianMs": 716,
+      "wholeSamples": [
+        4161,
+        731,
+        716,
+        699,
+        647
+      ]
+    },
+    "15.clickhouse": {
+      "metric": "ClickHouse: cancel latency (query.cancel 200 ms into a running sum over 10^11 rows → query.done cancelled; reads cut, KILL QUERY by query id)",
+      "unit": "ms",
+      "target": 500,
+      "value": 2.4,
+      "pass": true,
+      "samples": [
+        16.4,
+        2.6,
+        2.4,
+        1.8,
+        1.6
+      ]
+    },
+    "9.clickhouse": {
+      "metric": "ClickHouse: full metadata refresh of 600 tables × 15 columns",
+      "unit": "ms",
+      "target": 3000,
+      "value": 334.78,
+      "pass": true,
+      "samples": [
+        342,
+        379,
+        316,
+        335,
+        279
+      ],
+      "objects": 600
+    },
+    "9b.clickhouse": {
+      "metric": "ClickHouse: metadata refresh after 1 of those 600 tables changed (details read for that table only)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 91.82,
+      "pass": true,
+      "samples": [
+        112,
+        119,
+        77,
+        92,
+        86
+      ]
+    },
+    "11cold.clickhouse": {
+      "metric": "ClickHouse: execute → first batch on a new session's cold connection (open with its kill-grant probe, the identity read, SELECT 1; median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 20.85,
+      "pass": true,
+      "samples": [
+        16.3,
+        13.4,
+        15.2,
+        23.8,
+        16.2,
+        23.8,
+        32.1,
+        30.7,
+        22.9,
+        28.1,
+        20.5,
+        16.4,
+        20.8,
+        15.3,
+        21.8
+      ]
+    },
+    "16m.clickhouse": {
+      "metric": "ClickHouse: monitor.start → first snapshot with the sessions pane read (probe, then processes, metrics and events; median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 43.48,
+      "pass": true,
+      "samples": [
+        488,
+        37,
+        36,
+        43,
+        46
+      ]
+    },
+    "9f.clickhouse": {
+      "metric": "ClickHouse: the system.functions read (first full refresh of a small database in a new sidecar minus the second; median)",
+      "unit": "ms",
+      "target": 1000,
+      "value": 803.01,
+      "pass": true,
+      "samples": [
+        792,
+        803,
+        770,
+        813,
+        842
+      ],
+      "firstRefreshSamples": [
+        824,
+        850,
+        803,
+        854,
+        879
+      ]
+    }
+  }
+}
