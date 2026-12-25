@@ -1,5 +1,5 @@
-// Format: which parts of a script the bundled sql-formatter gets and whether what it gives back still means the same (all engines
-// but SQL Server and CQL), and whether a quote looks misplaced (`strayQuote`, every engine). The formatter reads a client's own
+// Format: which parts of a script the bundled sql-formatter gets (all engines but SQL Server and CQL), whether what it gives back
+// still means the same (CQL too), and whether a quote looks misplaced (`strayQuote`, every engine). The formatter reads a client's own
 // lines (clientLines.ts) and the rows below a statement as SQL, so they stay as written and only the SQL between them is laid
 // out. The boundaries are the tier-1 lexer's (§15 rule 6).
 import type { Dialect } from "../ipc/contract";
