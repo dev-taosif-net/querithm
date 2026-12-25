@@ -267,6 +267,20 @@ public sealed class TableMovesTests
         Assert.Equal("*", Said(new MySqlProvider().MovesTables(Insert("create; b"), -1, null)));
     }
 
+    /// <summary>MySQL: under NO_BACKSLASH_ESCAPES a string ends at \', and what looks like its rest runs. The session's mode is not known here.</summary>
+    [Theory]
+    [InlineData(@"INSERT INTO log VALUES ('a\'); DROP TABLE emp; CREATE TABLE emp (id INT PRIMARY KEY, v VARCHAR(9) DEFAULT 'x')", "emp")]
+    [InlineData(@"INSERT INTO log VALUES ('a\'); INSERT INTO log VALUES ('; DROP TABLE emp; SELECT ')", "emp")] // the other way round: run where \ escapes
+    [InlineData(@"INSERT INTO log (""c\"") VALUES ('it\'s'); DROP TABLE emp; CREATE TABLE emp (id INT)", "emp")] // ANSI_QUOTES, and \ escapes in '…' only
+    [InlineData(@"INSERT INTO log VALUES ('it\'s a; b\'s created'); CALL p()", "*")]
+    [InlineData(@"INSERT INTO log VALUES ('it\'s'), ('that\'s created; fine')", "")] // read both ways, and nothing moves in either
+    [InlineData(@"INSERT INTO log VALUES ('C:\dir; created')", "")]
+    [InlineData(@"INSERT INTO log VALUES ('it\'s created; fine')", "*")] // prose that reads as a statement: the safe side, it costs an edit
+    public void Mysql_a_backslash_before_a_quote_is_read_every_way(string batch, string said)
+    {
+        foreach (var engine in new[] { "mysql", "tidb" }) Assert.Equal(said, Said(Provider(engine).MovesTables(batch, -1, null)));
+    }
+
     /// <summary>
     /// Second review: each result of a batch asks what stands behind it, and the whole batch was walked for each. It is read once: every
     /// result of a batch with many gets its own answer, and asking again for the same text object reads nothing.

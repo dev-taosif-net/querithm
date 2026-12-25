@@ -54,10 +54,24 @@ public sealed class MySqlResultShape
 
     /// <summary>
     /// Which table names the batch may give to another table (<see cref="IDbProvider.MovesTables"/>); a ROLLBACK undoes no DDL here.
-    /// What an executable comment holds is not read.
+    /// What an executable comment holds is not read. With a backslash before a quote, the names of every reading count: under
+    /// NO_BACKSLASH_ESCAPES a string ends there, and what looks like its rest runs. (Prose read so can cost an edit.)
     /// </summary>
-    public static TableMoves MovesTables(string batch) =>
-        Executable.Any(c => batch.Contains(c, StringComparison.OrdinalIgnoreCase)) ? TableMoves.Unknown : TableMovesReader.Read(batch, t => Lexed(t).ToList(), Rowwise, several: true);
+    public static TableMoves MovesTables(string batch)
+    {
+        if (Executable.Any(c => batch.Contains(c, StringComparison.OrdinalIgnoreCase))) return TableMoves.Unknown;
+        var read = Moved(new MySqlLexMode());
+        if (!batch.Contains("\\'") && !batch.Contains("\\\"")) return read; // the readings part nowhere else
+        foreach (var mode in Modes(batch).Skip(1)) // the first is the one above
+        {
+            if (read.Any) return TableMoves.Unknown;
+            var other = Moved(mode);
+            if (other.Moves) read = read with { Names = [.. read.Names.Union(other.Names)], Any = other.Any };
+        }
+        return read;
+
+        TableMoves Moved(MySqlLexMode mode) => TableMovesReader.Read(batch, t => Code(t, mode), Rowwise, several: true);
+    }
 
     /// <summary>
     /// ROW_COUNT() is the count of the last statement, whatever it was: SHOW WARNINGS makes it -1 (measured on MySQL 8.4 and MariaDB
