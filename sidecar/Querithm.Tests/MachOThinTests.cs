@@ -8,7 +8,7 @@ public sealed class MachOThinTests : IDisposable
 {
     readonly string _dir = Directory.CreateTempSubdirectory("qthin-").FullName;
 
-    public void Dispose() => Directory.Delete(_dir, true);
+    public void Dispose() => Assert.True(TestFolder.Delete(_dir), "a file was left open");
 
     /// <summary>A Mach-O image header (magic, CPU type) followed by filler bytes that identify the slice.</summary>
     static byte[] Image(int cpu, int length, byte fill)

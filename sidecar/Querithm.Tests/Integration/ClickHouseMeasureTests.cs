@@ -6,7 +6,7 @@ using Querithm.Contract;
 namespace Querithm.Tests.Integration;
 
 /// <summary>
-/// Phase D5, §14 rows 3.clickhouse / 9.clickhouse / 15.clickhouse (QUERITHM_IT=1 QUERITHM_PERF=1): on the pinned ClickHouse
+/// Phase D5, §14 rows 3.clickhouse / 9.clickhouse / 15.clickhouse (DOTNET_gcServer=0 QUERITHM_IT=1 QUERITHM_PERF=1): on the pinned ClickHouse
 /// 26.8 fixture over plain HTTP, through the RPC surface as the webview drives it. Execute → first batch and the whole
 /// 1M-row read; Cancel of a running aggregation until the run is Cancelled and until the server no longer lists the query;
 /// a metadata refresh of 600 tables × 15 columns. Medians of five runs, written to querithm-clickhouse-measure.txt in the
@@ -20,6 +20,7 @@ public sealed class ClickHouseMeasureTests
     [IntegrationFact("QUERITHM_PERF")]
     public async Task Measure_first_batch_full_read_cancel_and_metadata()
     {
+        Work.NeedsTheProductsCollector();
         var report = new StringBuilder();
         void Line(string s) => report.AppendLine(s);
         await using var h = new TestClickHouse.Host();

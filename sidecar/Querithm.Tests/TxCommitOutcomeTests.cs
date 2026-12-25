@@ -79,7 +79,7 @@ public class TxCommitOutcomeTests
             if (sessionOwned) Provider.Lifetime = ConnectionLifetime.SessionOwned;
             var profiles = new ProfileStore(LocalStore.InMemory());
             _profile = profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
-            Sessions = new SessionManager(profiles, new ProviderRegistry([Provider]), Notifier, Log.Null) { TxEndLimit = TimeSpan.FromMilliseconds(300) };
+            Sessions = new SessionManager(profiles, new ProviderRegistry([Provider]), Notifier, Log.Null);
             Sessions.RememberSecret(_profile.Id, "x");
         }
 
@@ -96,16 +96,24 @@ public class TxCommitOutcomeTests
         public Task<SessionState> Commit(Session s) => Sessions.TxAsync(s.Id, "commit", default).WaitAsync(Wait);
         public Task<SessionState> Rollback(Session s) => Sessions.TxAsync(s.Id, "rollback", default).WaitAsync(Wait);
 
-        /// <summary>COMMIT waits until it is cancelled; then the server has done <paramref name="onCancel"/>.</summary>
-        public void CommitHangs(Action<FakeDbCommand> onCancel) => Provider.Handler = async (cmd, ct) =>
+        /// <summary>
+        /// COMMIT waits until it is cancelled; then the server has done <paramref name="onCancel"/>. The short limit that cancels it
+        /// holds for that one call: a call that is to succeed must not lose a race against 300 ms on a busy machine.
+        /// </summary>
+        public void CommitHangs(Action<FakeDbCommand> onCancel)
         {
-            if (cmd.CommandText is "COMMIT" or "ROLLBACK")
+            var usual = Sessions.TxEndLimit;
+            Sessions.TxEndLimit = TimeSpan.FromMilliseconds(300);
+            Provider.Handler = async (cmd, ct) =>
             {
-                try { await Task.Delay(Timeout.Infinite, ct); }
-                catch (OperationCanceledException) { onCancel(cmd); throw; }
-            }
-            return FakeResult.None;
-        };
+                if (cmd.CommandText is "COMMIT" or "ROLLBACK")
+                {
+                    try { await Task.Delay(Timeout.Infinite, ct); }
+                    catch (OperationCanceledException) { Sessions.TxEndLimit = usual; onCancel(cmd); throw; }
+                }
+                return FakeResult.None;
+            };
+        }
 
         public int Commits => Provider.Opened.Sum(c => c.Log.Count(l => l == "COMMIT"));
 
@@ -246,7 +254,6 @@ public class TxCommitOutcomeTests
     public async Task Forcing_the_tab_closed_ends_a_commit_waiting_on_the_server()
     {
         await using var rig = new Rig(lenientCommit: false, sessionOwned: false);
-        rig.Sessions.TxEndLimit = TimeSpan.FromMinutes(30);
         var s = await rig.OpenInTransaction();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         rig.Provider.Handler = async (cmd, ct) =>

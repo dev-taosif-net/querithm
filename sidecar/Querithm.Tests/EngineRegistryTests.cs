@@ -90,7 +90,7 @@ public class EngineRegistryTests
             Assert.Equal(Engine.MySql, three.ForDialect(Dialect.MySql)!.Engine);
             Assert.IsType<Querithm.Providers.MySql.TiDbProvider>(three.TryGet(Engine.TiDb));
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [Fact]
@@ -168,7 +168,7 @@ public class EngineRegistryTests
                 Assert.Equal(Engine.MySql, my.Profile.Engine);
             }
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     /// <summary>
@@ -333,7 +333,7 @@ public class EngineRegistryTests
                 }
             }
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     /// <summary>The shipped providers with Oracle named behind the flag, as it shipped until 2026-11-15.</summary>

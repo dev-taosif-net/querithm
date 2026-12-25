@@ -105,7 +105,7 @@ public sealed class CassandraRunTests
             Assert.True(settles[Engine.Cassandra]);
             Assert.Equal(10, settles.Count); // a new engine: decide here
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     /// <summary>The server's error is an answer too, and one that settles nothing: its replicas may have the write, or part of it.</summary>
@@ -386,7 +386,7 @@ public sealed class CassandraRunTests
             }
             Assert.Equal([Engine.Cassandra], EngineSetup.Providers(dir).Where(Overrides).Select(p => p.Engine));
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
         var fake = new FakeDbProvider();
         using var command = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)).CreateCommand();
         command.CommandText = "SELECT 1";

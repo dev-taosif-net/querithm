@@ -6,15 +6,19 @@ public static class TestFolder
     /// <summary>
     /// On Windows a file that is still open cannot be deleted, and the test is not always the one that holds it: a virus scanner
     /// reads new files, and <c>SqliteConnection.ClearAllPools</c> of a test beside it may be closing this one's connection. So it
-    /// is tried again for about a second, and a folder that stays is left to the system: it says nothing of what was tested.
+    /// is tried again for three seconds, and a folder that stays is left to the system.
     /// </summary>
-    public static void Delete(string path)
+    /// <returns>False when it stayed. A test asserts this where the product had the files open: then a handle leaked.</returns>
+    public static bool Delete(string path)
     {
-        for (var attempt = 0; attempt < 20; attempt++)
+        for (var tried = System.Diagnostics.Stopwatch.StartNew(); ; Thread.Sleep(50))
         {
-            try { Directory.Delete(path, true); return; }
-            catch (DirectoryNotFoundException) { return; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Thread.Sleep(50); }
+            try { Directory.Delete(path, true); return true; }
+            catch (DirectoryNotFoundException) { return true; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (tried.Elapsed > TestTime.Of(TimeSpan.FromSeconds(3))) return false;
+            }
         }
     }
 }
@@ -28,8 +32,17 @@ public class TestFolderTests
         var dir = Directory.CreateTempSubdirectory("qfold-").FullName;
         var held = new FileStream(Path.Combine(dir, "v3.db"), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
         var released = Task.Run(async () => { await Task.Delay(120); held.Dispose(); });
-        TestFolder.Delete(dir);
+        Assert.True(TestFolder.Delete(dir));
         await released;
         Assert.False(Directory.Exists(dir));
+    }
+
+    [Fact]
+    public void A_folder_whose_file_stays_open_is_reported()
+    {
+        if (!OperatingSystem.IsWindows()) return; // elsewhere an open file can be deleted
+        var dir = Directory.CreateTempSubdirectory("qfold-").FullName;
+        using (new FileStream(Path.Combine(dir, "v3.db"), FileMode.Create, FileAccess.ReadWrite, FileShare.None)) Assert.False(TestFolder.Delete(dir));
+        Assert.True(TestFolder.Delete(dir));
     }
 }

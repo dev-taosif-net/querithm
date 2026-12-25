@@ -4,13 +4,14 @@ using Xunit.Abstractions;
 
 namespace Querithm.Tests.Integration;
 
-/// <summary>Timing probe for §14 metric 24 (QUERITHM_IT=1 and QUERITHM_PERF=1): find usages over the fixture's ~550 modules.</summary>
+/// <summary>Timing probe for §14 metric 24 (DOTNET_gcServer=0, QUERITHM_IT=1 and QUERITHM_PERF=1): find usages over the fixture's ~550 modules.</summary>
 [Collection("refactor")]
 public class RefactorPerfProbe(ITestOutputHelper output)
 {
     [IntegrationFact("QUERITHM_PERF")]
     public async Task Find_usages_timings_on_the_fixture()
     {
+        Work.NeedsTheProductsCollector();
         await using var h = new TestHost();
         var (p, sid) = await h.OpenMssqlAsync("SalesDB");
         h.Services.Metadata.Refresh(new RefreshParams { ProfileId = p.Id, Database = "SalesDB", Full = true });

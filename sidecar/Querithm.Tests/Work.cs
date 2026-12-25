@@ -7,12 +7,28 @@ namespace Querithm.Tests;
 /// machine (measured 2026-12-16), where its time moved 5x on a developer's machine and more on a shared CI runner. Parsing,
 /// tokenizing and resolving all allocate, so "parsed everything again" or "a level resolved twice" shows here as a multiple.
 /// A test states it as a ratio of two calls in one run, never as a number of bytes. The times of §14 are the bench's, and
-/// these tests' own with QUERITHM_PERF_STRICT=1 (as in Vitest, perf.test.ts).
+/// these tests' own with QUERITHM_PERF_STRICT=1 (as in Vitest, perf.test.ts) and DOTNET_gcServer=0, the product's collector.
 /// </summary>
 static class Work
 {
-    /// <summary>Whether the wall-clock targets are asserted too: on a quiet machine only.</summary>
-    public static bool Strict { get; } = Environment.GetEnvironmentVariable("QUERITHM_PERF_STRICT") == "1";
+    /// <summary>Whether the wall-clock targets are asserted too: on a quiet machine only, and with the product's collector.</summary>
+    public static bool Strict
+    {
+        get
+        {
+            if (Environment.GetEnvironmentVariable("QUERITHM_PERF_STRICT") != "1") return false;
+            NeedsTheProductsCollector();
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// For a benchmark that times the product inside the test process: the project's own runs use the server garbage collector
+    /// (Querithm.Tests.csproj), the sidecar the workstation one, and #5e read a quarter less with the first (2026-12-25).
+    /// The sidecar also sets <c>System.GC.ConserveMemory</c> (Querithm.Host.csproj), which these benchmarks have never had.
+    /// </summary>
+    public static void NeedsTheProductsCollector() =>
+        Assert.False(System.Runtime.GCSettings.IsServerGC, "Set DOTNET_gcServer=0: the sidecar runs with the workstation garbage collector.");
 
     /// <summary>
     /// Bytes <paramref name="work"/> allocates. On one deep-stack thread, where SQL Server's analysis runs without starting
@@ -24,6 +40,17 @@ static class Work
         work();
         return GC.GetAllocatedBytesForCurrentThread() - before;
     });
+
+    /// <summary>
+    /// Bytes every thread of the process allocates while <paramref name="work"/> runs, for work that hands a part to another
+    /// thread (a script of two million characters or more is read on one). Only in the "timing" collection: nothing else runs.
+    /// </summary>
+    public static long OfProcess(Action work)
+    {
+        var before = GC.GetTotalAllocatedBytes(precise: true);
+        work();
+        return GC.GetTotalAllocatedBytes(precise: true) - before;
+    }
 
     /// <summary>
     /// The least <see cref="Bytes"/> of three calls, for work that can be asked again. A table the whole process shares is

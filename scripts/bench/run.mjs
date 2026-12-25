@@ -94,7 +94,7 @@ const TARGETS = {
   24: ["Find usages of a column all ~550 cached modules mention + 5 open tabs (p50, SQL Server)", "ms", 120],
   27: ["Tier-2 completion latency, PostgreSQL, 10k-line PL/pgSQL function (p95)", "ms", 150],
   // Activity monitor (Phase B): the webview half of metric 28; the server/sidecar halves and 29–32 are measured by
-  // QUERITHM_BENCH_MONITOR=1 dotnet test sidecar --filter MonitorBench (bench/results/<date>-monitor-<os>.json).
+  // DOTNET_gcServer=0 QUERITHM_BENCH_MONITOR=1 dotnet test sidecar --filter MonitorBench (bench/results/<date>-monitor-<os>.json).
   "28ui": ["Activity snapshot, 500 sessions: parse + apply + cell damage in the webview (p95)", "ms", 16],
   "28first": ["Activity first snapshot, 500 sessions with texts: parse + apply in the webview", "ms", 50],
   "30list": ["Deadlock history: first paint of the 200-event list after the events arrive", "ms", 100],
@@ -2903,6 +2903,7 @@ if (only === "all" || only === "tier1") await tier1Metrics().catch((e) => {
 });
 if (only === "all" || only === "completion") {
   console.log("completion corpus (tier 1, tier 2 and Monaco's ranking, every engine)");
+  process.env.DOTNET_gcServer = "0"; // its tier 2 runs in the test process, which has another garbage collector than the sidecar
   await runCompletionBench().then((run) => {
     for (const [id, value, extra] of completionResults(run)) record(id, value, extra);
     holdout = holdoutOfRun(run);

@@ -11,11 +11,13 @@ namespace Querithm.Tests.Integration;
 /// new SQL text on every statement, a standing blocking pair), for QUERITHM_SOAK_MINUTES. Every 30 s it samples the
 /// monitor connections on each server, threads, thread-pool backlog, managed heap, working set and the connection
 /// registry, and asserts they stay flat; afterwards nothing may be left on either server.
-/// Opt-in: QUERITHM_IT=1 QUERITHM_SOAK_MINUTES=&lt;n&gt;. Writes bench/results/&lt;date&gt;-monitor-soak-&lt;os&gt;.json.
+/// Opt-in: DOTNET_gcServer=0 QUERITHM_IT=1 QUERITHM_SOAK_MINUTES=&lt;n&gt;. Writes bench/results/&lt;date&gt;-monitor-soak-&lt;os&gt;.json.
 /// </summary>
 [Collection("monitor-bench")]
 public class MonitorSoak
 {
+    public MonitorSoak() => Work.NeedsTheProductsCollector();
+
     static string Root => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
 
     static async Task<long> MonitorConnectionsAsync(Engine engine)
@@ -85,10 +87,10 @@ public class MonitorSoak
                 var snaps = new List<MonitorSnapshot>();
                 while (host.Notifier.All.TryDequeue(out var n)) if (n.Payload is MonitorSnapshot s) snaps.Add(s);
                 if (snaps.SelectMany(x => (x.Sessions ?? []).Select(r => (x.MonitorId, r))).LastOrDefault(t => t.r.Program == "soak-p2") is { r: not null } hit) (p2Monitor, p2Key) = (hit.MonitorId, hit.r.Key);
-                GC.Collect(); GC.WaitForPendingFinalizers(); GC.Collect();
+                var live = Heap.LiveBytes();
                 proc.Refresh();
                 samples.Add(new Sample(Math.Round(wall.Elapsed.TotalMinutes, 2), await MonitorConnectionsAsync(Engine.Mssql), await MonitorConnectionsAsync(Engine.Pg),
-                    proc.Threads.Count, ThreadPool.ThreadCount, ThreadPool.PendingWorkItemCount, GC.GetTotalMemory(true),
+                    proc.Threads.Count, ThreadPool.ThreadCount, ThreadPool.PendingWorkItemCount, live,
                     ids.Sum(id => host.Services.Monitors.Get(id).GetHistory(null).Bytes), proc.WorkingSet64,
                     host.Services.Sessions.Registry.Count, snaps.Count,
                     snaps.Sum(s => s.Status.Count(st => st.State == PaneState.Error)),
@@ -99,8 +101,8 @@ public class MonitorSoak
                         .ToDictionary(g => g.Key, g => $"{g.Count()}× {g.Last().Reason}"),
                     // Working set vs what the GC holds: if the working set grows and these do not, the growth is native.
                     GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetGCMemoryInfo().HeapSizeBytes, proc.PrivateMemorySize64,
-                    // HeapBytes counts free space between large objects too (a heap dump held 16.5 MB where it read 92 MB):
-                    // fragmentation after the sample's full GC, so growth in HeapBytes can be told apart from reachable growth.
+                    // HeapBytes leaves the free space between objects out (GC.GetTotalMemory, read here until 2026-12-25, counted it:
+                    // 92 MB where a heap dump held 16.5 MB); this is that space after the sample's full collection.
                     GC.GetGCMemoryInfo().FragmentedBytes));
                 Assert.All(ids, id => Assert.Contains(snaps, s => s.MonitorId == id)); // every monitor still ticks
             }

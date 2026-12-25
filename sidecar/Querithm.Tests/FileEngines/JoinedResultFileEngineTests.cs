@@ -371,6 +371,8 @@ public sealed class JoinedResultFileEngineTests
         string Script(bool reads)
         {
             var dir = Directory.CreateTempSubdirectory("qstate-").FullName;
+            var log = new List<string>();
+            bool deleted;
             try
             {
                 var duck = engine == "duckdb";
@@ -383,7 +385,6 @@ public sealed class JoinedResultFileEngineTests
                 IDbProvider provider = duck ? new Querithm.Providers.DuckDb.DuckDbProvider() : new Querithm.Providers.Sqlite.SqliteProvider();
                 using var mine = Connect();
                 using var other = Connect();
-                var log = new List<string>();
                 // As a run does it: the statement, and the read while its result set is open.
                 void Run(DbConnection c, string sql)
                 {
@@ -425,9 +426,10 @@ public sealed class JoinedResultFileEngineTests
                 Run(mine, end);
                 Run(mine, "SELECT id, a FROM t ORDER BY id");
                 Run(other, "SELECT id, a FROM t ORDER BY id");
-                return string.Join("\n", log);
             }
-            finally { Directory.Delete(dir, true); }
+            finally { deleted = TestFolder.Delete(dir); }
+            Assert.True(deleted, "the read left the database open");
+            return string.Join("\n", log);
         }
         var plain = Script(reads: false);
         Assert.Equal(plain, Script(reads: true));

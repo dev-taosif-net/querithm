@@ -6,7 +6,7 @@ using static Querithm.Tests.Integration.OracleScriptIntegrationTests;
 namespace Querithm.Tests.Integration;
 
 /// <summary>
-/// Timing probe for §14 metric 22.oracle (QUERITHM_IT=1 and QUERITHM_PERF=1): the bench's 100k × 10 data compare against a
+/// Timing probe for §14 metric 22.oracle (DOTNET_gcServer=0, QUERITHM_IT=1 and QUERITHM_PERF=1): the bench's 100k × 10 data compare against a
 /// copy with 1,000 changed rows, run in-process so the wall time splits into this process's CPU time (the sidecar's work:
 /// fetch, decode, merge) and the rest (server and network). The tables are left in place for a V$SQL read afterwards.
 /// </summary>
@@ -15,6 +15,7 @@ public class OracleComparePerfProbe(ITestOutputHelper output)
     [IntegrationFact("QUERITHM_PERF")]
     public async Task Data_compare_100k_split_into_sidecar_cpu_and_the_rest()
     {
+        Work.NeedsTheProductsCollector();
         await using (var c = await OpenAsync())
         {
             foreach (var t in new[] { "q_bench_dc_a", "q_bench_dc_b" }) await DropAsync(c, "TABLE", t);

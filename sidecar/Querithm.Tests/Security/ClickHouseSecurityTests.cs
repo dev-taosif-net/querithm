@@ -155,7 +155,7 @@ public sealed class ClickHouseSecurityTests
             var ex = Assert.Throws<QuerithmException>(() => registry.Get(Engine.ClickHouse));
             Assert.Equal("unsupportedProfile", ex.Code);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [Fact]

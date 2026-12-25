@@ -18,7 +18,7 @@ public sealed class SqliteMetadataTests(Xunit.Abstractions.ITestOutputHelper out
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();
-        try { Directory.Delete(_dir, true); } catch (IOException) { /* a handle the OS still closes */ }
+        TestFolder.Delete(_dir);
     }
 
     async Task<SqliteConnection> Open(string setup)

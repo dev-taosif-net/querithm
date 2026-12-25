@@ -41,7 +41,7 @@ public sealed class RunOptionRulesTests
                 }
             });
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     /// <summary>The names are exact: <c>CqlConsistencies.Parse</c> would take more. The value itself is never repeated to the user or a log.</summary>

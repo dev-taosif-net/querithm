@@ -22,7 +22,7 @@ namespace Querithm.Tests.Security;
 public sealed class CassandraSecurityTests : IDisposable
 {
     readonly string _dir = Directory.CreateTempSubdirectory("querithm-cassandra-").FullName;
-    public void Dispose() => Directory.Delete(_dir, true);
+    public void Dispose() => Assert.True(TestFolder.Delete(_dir), "a file was left open");
 
     static Profile Profile(FakeCassandraServer server, Func<Profile, Profile>? with = null) => (with ?? (p => p))(new Profile
     { Id = "p", Name = "p", Engine = Engine.Cassandra, Host = "localhost", Port = server.Port, Auth = AuthKind.Password, Username = "tester", TimeoutS = 20 });

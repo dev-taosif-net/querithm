@@ -135,7 +135,7 @@ public sealed class OracleProviderIntegrationTests
             Assert.Contains("Oracle", state.Product?.Name);
             Assert.StartsWith("23.", state.Product?.Version);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [IntegrationFact]
@@ -185,7 +185,7 @@ public sealed class OracleProviderIntegrationTests
             var named = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Tcps(ca), Secret = AppPassword });
             Assert.True(named.Ok, named.Error);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [IntegrationFact]

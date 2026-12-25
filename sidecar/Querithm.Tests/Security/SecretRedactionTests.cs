@@ -730,7 +730,7 @@ public class SecretRedactionTests
             Assert.Equal(PrivateFiles.FileMode, Mode(db));
             Assert.Equal(PrivateFiles.FileMode, Mode(db + "-wal"));
         }
-        finally { Directory.Delete(root, true); }
+        finally { TestFolder.Delete(root); }
     }
 
     [Fact]
@@ -747,6 +747,6 @@ public class SecretRedactionTests
             var file = Assert.Single(Directory.GetFiles(logs));
             Assert.Equal(PrivateFiles.FileMode, Mode(file));
         }
-        finally { Directory.Delete(root, true); }
+        finally { TestFolder.Delete(root); }
     }
 }

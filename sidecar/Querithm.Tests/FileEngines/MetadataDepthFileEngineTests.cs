@@ -19,7 +19,7 @@ public sealed class MetadataDepthFileEngineTests : IDisposable
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();
-        try { Directory.Delete(_dir, true); } catch (IOException) { /* a handle the OS still closes */ }
+        TestFolder.Delete(_dir);
     }
 
     static void Exec(System.Data.Common.DbConnection c, string sql)

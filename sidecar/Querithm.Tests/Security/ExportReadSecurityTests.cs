@@ -16,7 +16,8 @@ public class ExportReadSecurityTests : IDisposable
 
     public void Dispose()
     {
-        TestFolder.Delete(_root);
+        // The exporter read and wrote in it: a file that it left open would keep a user's rows on the disk.
+        Assert.True(TestFolder.Delete(_root));
         TestFolder.Delete(_outside);
     }
 

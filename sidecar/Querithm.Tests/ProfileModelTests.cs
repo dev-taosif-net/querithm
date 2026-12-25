@@ -246,7 +246,7 @@ public class ProfileModelTests
             (p.Name, p.Engine, p.Host, p.Auth, p.Environment, p.Location, p.Unsupported));
         Assert.Equal((long)LocalStore.Version, Scalar(store, "PRAGMA user_version", ""));
         SqliteConnection.ClearAllPools();
-        TestFolder.Delete(dir);
+        Assert.True(TestFolder.Delete(dir)); // the migration left no connection open
     }
 
     // ---------------------------------------------------------------------------------------------- validation

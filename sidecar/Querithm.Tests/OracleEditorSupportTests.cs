@@ -72,7 +72,7 @@ public class OracleEditorSupportTests
             var open = Assert.Throws<QuerithmException>(() => services.Sessions.Open(new SessionOpenParams { ProfileId = stored.Id }));
             Assert.Contains("Intel Macs", open.Message);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     // ---- editor columns ----

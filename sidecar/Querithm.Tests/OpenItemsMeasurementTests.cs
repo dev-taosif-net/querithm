@@ -95,12 +95,13 @@ public class OpenItemsMeasurementTests(Xunit.Abstractions.ITestOutputHelper outp
     /// <summary>
     /// OPEN-ITEMS 2026-12-07 (DuckDB): a script holding a U+00A0 is encoded to UTF-8 whole on each keystroke (a large-object
     /// heap array, freed by gen-2 collections only). Gen-2 collections over 100 keystrokes in a 1 MB script with and without
-    /// such a character, no collection forced in between.
+    /// such a character, no collection forced in between, and the memory a keystroke allocates: how often a collection runs
+    /// is the collector's choice, and the tests run with another one than the product (Querithm.Tests.csproj).
     /// </summary>
     [Fact]
     public void Duckdb_gen2_collections_over_100_keystrokes_with_and_without_a_mapped_space()
     {
-        int Gen2(bool nbsp)
+        (int Gen2, long Key, int Chars) Keys(bool nbsp)
         {
             var sb = new StringBuilder();
             if (nbsp) sb.Append("SELECT 1 AS x;\n");
@@ -123,17 +124,21 @@ public class OpenItemsMeasurementTests(Xunit.Abstractions.ITestOutputHelper outp
             GC.Collect();
             GC.WaitForPendingFinalizers();
             var before = GC.CollectionCount(2);
+            var bytes = 0L;
             for (var k = 0; k < 100; k++)
             {
                 text = k % 2 == 0 ? text.Insert(offset, "i") : text.Remove(offset, 1);
-                svc.Complete(At(text, offset + (k % 2 == 0 ? 1 : 0)), schema, CancellationToken.None);
+                var at = At(text, offset + (k % 2 == 0 ? 1 : 0));
+                bytes += Work.Bytes(() => svc.Complete(at, schema, CancellationToken.None));
             }
-            return GC.CollectionCount(2) - before;
+            return (GC.CollectionCount(2) - before, bytes / 100, text.Length);
         }
-        var without = Gen2(false);
-        var with = Gen2(true);
-        output.WriteLine($"duckdb, 100 keystrokes in a 1 MB script: gen-2 collections {without} without a U+00A0, {with} with one");
-        Assert.True(with <= without + 50, $"{with} gen-2 collections with a U+00A0 against {without} without");
+        var without = Keys(false);
+        var with = Keys(true);
+        output.WriteLine($"duckdb, 100 keystrokes in a 1 MB script: gen-2 collections {without.Gen2} without a U+00A0, {with.Gen2} with one; a key allocates {without.Key >> 10} / {with.Key >> 10} KiB");
+        Assert.True(with.Gen2 <= without.Gen2 + 50, $"{with.Gen2} gen-2 collections with a U+00A0 against {without.Gen2} without");
+        // The script encoded once a key, not twice: a byte a character more than without.
+        Assert.True(with.Key < without.Key + 1.5 * with.Chars, $"a key allocates {with.Key >> 10} KiB with a U+00A0 against {without.Key >> 10} KiB without");
     }
 
     /// <summary>

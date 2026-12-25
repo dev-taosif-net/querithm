@@ -450,7 +450,7 @@ public sealed class GroupStoreTimingTests(Xunit.Abstractions.ITestOutputHelper o
     {
         var dir = Directory.CreateTempSubdirectory("q-groups-").FullName;
         try { Run(dir); }
-        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); try { Directory.Delete(dir, true); } catch (IOException) { /* a temp folder */ } }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); TestFolder.Delete(dir); }
     }
 
     void Run(string dir)

@@ -15,13 +15,15 @@ namespace Querithm.Tests.Integration;
 /// <summary>
 /// Activity-monitor benchmarks (§14 metrics 28–32) on the Docker fixture, with idle and active workloads: SQL Server,
 /// PostgreSQL and MySQL 8.4 (Phase D2; deadlock history, metric 30, is SQL Server only — MySQL degrades that pane).
-/// Opt-in: QUERITHM_BENCH_MONITOR=1 (opens 500 connections, fills the plan cache, seeds deadlocks; minutes).
+/// Opt-in: DOTNET_gcServer=0 QUERITHM_BENCH_MONITOR=1 (opens 500 connections, fills the plan cache, seeds deadlocks; minutes).
 /// Writes bench/results/&lt;date&gt;-monitor-&lt;os&gt;.json. The webview half of metric 28 (parse + Glide) is measured by
 /// scripts/bench/run.mjs --ui (monitorApply).
 /// </summary>
 [Collection("monitor-bench")]
 public class MonitorBench
 {
+    public MonitorBench() => Work.NeedsTheProductsCollector();
+
     static readonly Dictionary<string, object> Results = new();
     static List<double> Polls = [];
     static string Root => Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));

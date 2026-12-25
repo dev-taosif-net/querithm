@@ -430,7 +430,7 @@ public class CockroachDbTests
             Assert.Equal("filter", CockroachDbPlans.ParseOne("• filter\n│ filter: name = '•'\n", null).Root!.Operator);
             Assert.Throws<FormatException>(() => CockroachDbPlans.ParseOne("• scan\n• scan\n", null));
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [Theory]

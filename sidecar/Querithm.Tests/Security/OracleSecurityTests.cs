@@ -125,7 +125,7 @@ public sealed class OracleSecurityTests
             Assert.Contains("(PROTOCOL=TCPS)", ds);
             Assert.Contains("(SSL_SERVER_DN_MATCH=TRUE)", ds);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [Theory]
@@ -146,7 +146,7 @@ public sealed class OracleSecurityTests
             var cs = TestOracle.Supported(dir).BuildConnectionString(p, "fake ora;spaced=pw", null);
             Assert.DoesNotContain("fake ora", LogScrubber.Scrub(cs));
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [Theory]

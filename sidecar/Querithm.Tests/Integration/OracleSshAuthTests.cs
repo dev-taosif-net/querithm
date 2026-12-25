@@ -96,7 +96,7 @@ public sealed class OracleSshAuthTests
             Assert.False(full.Ok);
             Assert.Contains("not issued for oracle", full.Error);
         }
-        finally { Directory.Delete(dir, true); }
+        finally { TestFolder.Delete(dir); }
     }
 
     [IntegrationFact]
