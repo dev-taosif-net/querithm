@@ -297,8 +297,8 @@ const fmt = new Intl.NumberFormat();
 
 /** STATISTICS IO / TIME (SQL Server) and Diagnostics, collapsed to one summary line each. */
 function RunSections({ tab, view, data }: { tab: TabState; view: ExecutionView; data: ExecutionData | undefined }) {
-  const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
-  const traits = engineTraits(engine);
+  const now = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
+  const traits = engineTraits(view.engine ?? now); // the run's own engine: the tab may have moved since
   const io = view.statistics.filter((s) => s.kind === "io");
   const times = view.statistics.filter((s) => s.kind !== "io");
   // Performance stress 2026-11-30 P1: the engine sends at most 1,000 rows and exact totals over all of them.

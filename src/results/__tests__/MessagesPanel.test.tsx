@@ -244,6 +244,18 @@ describe("MessagesPanel", () => {
       .toBe(`Read statistics are SQL Server only (STATISTICS IO / TIME)${instead[engine] ?? `; on ${name}, Plan › Actual shows the work per operator.`}`);
   });
 
+  it("the line about read statistics speaks of the run's engine, not of the one the tab moved to", () => {
+    useProfiles.setState({ profiles: [{ id: "p", engine: "cassandra", environment: "dev" } as never] });
+    const line = () => document.querySelector("[data-q-capability='statistics']")?.textContent;
+    useExecutions.setState({ views: { e1: view("e1", { engine: "mssql", messages: [msg({ message: "printed" })] }) } });
+    const { unmount } = render(<MessagesPanel tab={tab({ profileId: "p" })} />);
+    expect(line()).toBeUndefined();
+    unmount();
+    useExecutions.setState({ views: { e1: view("e1", { engine: "pg", messages: [msg({ message: "printed" })] }) } });
+    render(<MessagesPanel tab={tab({ profileId: "p" })} />);
+    expect(line()).toMatch(/on PostgreSQL, Plan › Actual/);
+  });
+
   it("STATISTICS IO / TIME and Diagnostics collapse to one summary line each", () => {
     useExecutions.setState({
       views: {

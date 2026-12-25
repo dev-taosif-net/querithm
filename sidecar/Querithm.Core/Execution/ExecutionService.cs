@@ -660,7 +660,7 @@ public sealed class ExecutionService : IAsyncDisposable
             try { effect = CutRun.Read(session.Provider.Language, exec.Sql, at, txBefore); }
             catch (Exception readEx)
             {
-                _log.LogWarning("Execution {Id}: reading what the run may have written failed: {Message}", exec.IdText, readEx.Message);
+                _log.LogWarning("Execution {Id}: reading what the run may have written failed: {Error}", exec.IdText, readEx.GetType().Name); // its text may quote the statement
                 effect = CutRun.Unreadable();
             }
             var commits = effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork;

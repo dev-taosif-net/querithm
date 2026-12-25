@@ -293,6 +293,17 @@ describe("ResultsPanel with data", () => {
     expect(screen.getByText("Fetch all rows").title).toBe(title);
   });
 
+  it("Fetch all rows speaks of the run's engine, not of the one the tab moved to", async () => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine: "cassandra", environment: "dev" } as never] });
+    const rs = ordersSet(0, false);
+    rs.finish(true);
+    setup([rs]);
+    useExecutions.setState({ views: { e1: view("e1", { ...useExecutions.getState().views.e1, engine: "pg" }) } });
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    expect(screen.getByText("Fetch all rows").title).toBe("");
+  });
+
   it("a chip shows the change in rows since the previous run of the same SQL", async () => {
     useExecutions.setState({ views: { e0: view("e0", { sql: "select * from orders" }), e1: view("e1", { sql: "select * from orders" }) } });
     const before = new (ordersSet().constructor as typeof import("../model").ArrowResultSet)(0);

@@ -198,7 +198,7 @@ const TARGETS = {
   // Completion Phase 2 slice 7: the same with 100,000 objects, the names alone (the large-schema mode).
   "4f": ["Tier-1 completion on a schema of 100,000 objects: FROM | / FROM c| / FROM cust| / JOIN | / WHERE | / sales.|, slowest engine and statement (p95, node)", "ms", 5],
   "4h": ["List rows (listRow, the table cells) for #4f's 500 items, slowest engine and statement (p95, node)", "ms", 1],
-  // Completion Phase 2 slice 0 (scripts/bench/completion): a corpus of real-world queries on nine engines, typed one
+  // Completion Phase 2 slice 0 (scripts/bench/completion): a corpus of real-world queries on every engine, typed one
   // character at a time. Each value is the bad part, so that "more" is worse; the targets are Phase 2's goals (§14). Held to
   // the committed bench/completion-baseline.json, not to the last run.
   "43start": ["Completion corpus: places where a name starts and the right row is not the first", "%", 75],
@@ -1877,7 +1877,7 @@ async function clickhouseMetrics() {
 /**
  * Phase D8 per-engine metrics for Cassandra (docs/plans/cassandra.md §13), on the fixture (docker compose --profile cassandra).
  * The rows and tables stand there already (scripts/bench/docker/cassandra/seed): making 600 tables takes minutes in a normal
- * start. The engine is hidden, so the sidecar gets the dev flag. A step that breaks off names its metrics as failed, with the
+ * start. A step that breaks off names its metrics as failed, with the
  * reason, and the next ones still run; the returned list makes the whole run fail.
  */
 async function cassandraMetrics() {
@@ -2902,7 +2902,7 @@ if (only === "all" || only === "tier1") await tier1Metrics().catch((e) => {
   console.log(`  tier-1 metrics failed: ${e.message}`);
 });
 if (only === "all" || only === "completion") {
-  console.log("completion corpus (tier 1, tier 2 and Monaco's ranking, nine engines)");
+  console.log("completion corpus (tier 1, tier 2 and Monaco's ranking, every engine)");
   await runCompletionBench().then((run) => {
     for (const [id, value, extra] of completionResults(run)) record(id, value, extra);
     holdout = holdoutOfRun(run);

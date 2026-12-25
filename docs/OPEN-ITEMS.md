@@ -99,6 +99,24 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 - **2026-12-25 · Release · the notes of the next release are a draft in [release-notes/vNEXT.md](release-notes/vNEXT.md).** Written for v0.1.11, checked against the code by a review. Next: at the release, add what came after it, rename the file, delete its first line (the update window would show it) and remove this entry.
 - **2026-12-25 · Connections, Cassandra · a server without sign-in still asks for a password when none was saved.** The dialog fills in the name `cassandra`, and the prompt says nothing of such a server; any value works, because it is not sent. Next: a sign-in choice "None" in the dialog; a case in `ProfileEditor.cassandra.test.tsx`.
 
+## Left by the last review of Phase D8 (2026-12-25)
+
+Two reviewers read the shared code of all slices in one piece, `676c154^1..658236a`. Nothing important; what stays:
+
+- **2026-12-25 · History, all engines · a short password also masks the same word in a kept error.** The history hides every secret
+  that Querithm holds in the text of an error, from 3 characters up. With the password `postgres`, `permission denied for database
+  "postgres"` is kept as `… database "***"`. The message of the run itself is unchanged. Accepted: the other way round a password could
+  stay in the store. Where: `AddHistory` in [ExecutionService.cs](../sidecar/Querithm.Core/Execution/ExecutionService.cs). Next: only if
+  users miss the word; then mask such a secret only next to a word that names one, with cases in `SecretRedactionTests`.
+- **2026-12-25 · SQL Server · a tab with a live trace does not say that its connection was lost when no transaction was open** (read in
+  code, not reproduced). The connection goes after the last answer, and nothing was open: the run ends as done, and the tab's temporary
+  tables are gone without a word. Before Phase D8 it said that any open transaction was rolled back, which was not true either. Where:
+  the end of a run in `ExecutionService.cs` (`transactionGone` is null), with `session.TracePinned`. Next: a sentence of its own for that
+  tab, with a case beside `OutcomeUnknownTests.A_connection_lost_after_the_last_answer_is_told_by_what_the_run_did`.
+- **2026-12-25 · Connection dialog · the engines that show the CA certificate field with TLS "Default" are named in the condition.** A
+  new engine misses the field without an error. Where: [ProfileEditor.tsx](../src/connections/ProfileEditor.tsx), the row "CA
+  certificate". Next: a flag in the same file's `FIELDS`, with a case for each engine.
+
 ## Left by Cassandra slice S10, the security and stress tests (2026-12-25)
 
 The reports: [security](AuditReport/security-audit-2026-12-25-cassandra.md), [stress](AuditReport/performance-stress-postmortem-2026-12-25-cassandra.md).

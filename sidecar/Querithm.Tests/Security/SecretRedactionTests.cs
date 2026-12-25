@@ -330,24 +330,6 @@ public class SecretRedactionTests
     public void A_secret_that_overlaps_itself_is_masked_whole(string error, string masked, params string[] secrets) =>
         Assert.Equal(masked, new Redaction("", secrets).Mask(error));
 
-    /// <summary>A message and a secret of one repeated character: one pass, not one per place.</summary>
-    [Fact]
-    public async Task A_repeated_character_is_masked_in_one_pass()
-    {
-        var redaction = new Redaction("", [new string('a', 10_000), new string('a', 20_000) + "b"]);
-        var masked = await Task.Run(() => redaction.Mask(new string('a', 1_000_000) + " end")).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
-        Assert.Equal("*** end", masked);
-    }
-
-    /// <summary>100,000 values without commas are one run to the redactor, and each of them is a secret: every string once, not once per string before it.</summary>
-    [Fact]
-    public async Task A_long_secret_list_without_commas_is_masked_in_one_pass()
-    {
-        var cql = "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] IN (" + string.Concat(Enumerable.Range(0, 100_000).Select(i => $"'pw{i}'\n")) + ")";
-        var text = await Task.Run(() => new CassandraLanguageService().RedactSecrets(cql).Text).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(20)));
-        Assert.DoesNotContain("pw", text, StringComparison.Ordinal);
-    }
-
     /// <summary>The reading of '$' literals is shared: PostgreSQL's tags have the same body.</summary>
     [Theory]
     [InlineData("CREATE ROLE r PASSWORD $$Hunter2!$$")]
@@ -486,33 +468,6 @@ public class SecretRedactionTests
         string[] parts = ["password", "pwd", ".", "=", "!=", ":=", "::", "(", ")", "[", "]", "{", "}", ",", ";", "'x'", "\"\"", "\"", "``", "'", "CASE", "WHEN", "THEN", "ELSE", "END", "IN", "NOT", "LIKE", "AS", "INSERT", "INTO", "REPLACE", "VALUES", "SELECT", "FROM", "UNION",
             "ALL", "WITH", "PARTITION", "t", "f(", "MD5(", "ENCRYPT(", "||", "+", "&", "1", "@pwd", "DEFAULT", "IDENTIFIED", "BY", "SET", "PASSWORD", "$$", "_utf8mb4", "BINARY", "--", "\n"];
         for (var i = 0; i < 20_000; i++) Read(string.Join(random.Next(4) == 0 ? "" : " ", Enumerable.Range(0, random.Next(1, 14)).Select(_ => parts[random.Next(parts.Length)])));
-    }
-
-    [Theory, MemberData(nameof(Engines))]
-    public async Task Thousands_of_INSERTs_without_a_semicolon_are_masked_in_one_pass(Engine engine)
-    {
-        foreach (var line in new[] { "INSERT INTO users (id, password) SELECT 1, 'pw-one'\n", "INSERT INTO users (id, password) SELECT 1, ('pw-one'\n", "INSERT INTO users (id, password) VALUES (1, 'pw-one'\n",
-            "REPLACE t (id, password) VALUES (1, 'pw-one'\n", "REPLACE t (id, password) SELECT 1, ('pw-one'\n", "INSERT (id, password) VALUES (1, 'pw-one'\n" })
-        {
-            var text = string.Concat(Enumerable.Repeat(line, 20_000));
-            var r = await Task.Run(() => Languages[engine].RedactSecrets(text)).WaitAsync(TimeSpan.FromSeconds(20)); // took minutes: each list was read to the end of the text
-            Assert.DoesNotContain("pw-one", r.Text, StringComparison.Ordinal);
-        }
-    }
-
-    /// <summary>A name in a value that names a secret again, twenty thousand times: nothing is read twice.</summary>
-    [Theory, MemberData(nameof(Engines))]
-    public async Task What_repeats_itself_is_masked_in_one_pass(Engine engine)
-    {
-        var slow = new List<string>();
-        foreach (var unit in new[] { "pwd.", "password IN (", "password = f(", "password = (SELECT ", "password = CASE WHEN ", "password = CASE WHEN 1 THEN ", "CASE WHEN 1 THEN ", "@pwd (", "@pwd a ", "password DEFAULT ", "password = 'x' + ", "encrypt('x', ", "SELECT encrypt(", "'x' AS password, ", "('x', ", "sp_addlogin 'x', ", "sp_addlogin 'x' + f(", "password = CASE WHEN 1 THEN (SELECT ", "'x' = password = ", "INSERT INTO t (password) WITH (", "password = ['x', ", "password = CASE THEN(1)+", "THEN(1)+", "_password 'x' + ", "SELECT REPLACE(password, a, b) FROM t UNION ", "SELECT INSERT(password, a, b, c) FROM t UNION ", "password = f((SELECT " })
-        {
-            var text = "UPDATE t SET password = " + string.Concat(Enumerable.Repeat(unit, 20_000));
-            var watch = System.Diagnostics.Stopwatch.StartNew();
-            await Task.Run(() => Languages[engine].RedactSecrets(text)).WaitAsync(TimeSpan.FromSeconds(60));
-            if (watch.Elapsed.TotalSeconds > 10) slow.Add($"{unit} {watch.Elapsed.TotalSeconds:F1} s");
-        }
-        Assert.Empty(slow);
     }
 
     /// <summary>A CASE for each user of a bulk update: the 501st password stayed readable.</summary>

@@ -29,7 +29,7 @@ export function RunNotice({ tab, view, data, skip = [] }: { tab: TabState; view:
       data-q-notice={n.kind}
       className={`h-[24px] pl-2 pr-1 flex items-center gap-2 text-[12px] shrink-0 whitespace-nowrap overflow-hidden border-b q-hl ${tone === "err" ? "bg-err/(--q-err-row-alpha) border-err/35 border-l-2 border-l-err text-fg" : "bg-warn/(--q-warn-row-alpha) border-warn/35 border-l-2 border-l-warn text-fg"}`}
     >
-      <NoticeBody tab={tab} notice={n} executionId={view.id} />
+      <NoticeBody tab={tab} notice={n} view={view} />
       <span className="flex-1" />
       {list.length > 1 && (
         <button type="button" className="q-mono text-[11px] text-muted hover:text-fg flex items-center gap-0.5 shrink-0" title="Next notice" onClick={() => setAt((at + 1) % list.length)}>
@@ -52,8 +52,9 @@ export function RunNotice({ tab, view, data, skip = [] }: { tab: TabState; view:
   );
 }
 
-function NoticeBody({ tab, notice: n, executionId }: { tab: TabState; notice: Notice; executionId: string }) {
-  const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
+function NoticeBody({ tab, notice: n, view }: { tab: TabState; notice: Notice; view: ExecutionView }) {
+  const now = useProfiles((s) => s.profiles.find((p) => p.id === tab.profileId)?.engine);
+  const engine = view.engine ?? now; // the run's own engine: the tab may have moved since
   const link = "text-accent font-semibold hover:underline shrink-0 flex items-center gap-1";
   if (n.kind === "older") {
     const latest = tab.executions[tab.executions.length - 1];
@@ -96,7 +97,7 @@ function NoticeBody({ tab, notice: n, executionId }: { tab: TabState; notice: No
         onClick={() => {
           // The cut-off run's own text, this run only: the next F5 reads with the row limit again, as the toolbar's
           // row-limit button shows it.
-          void fetchAllRows(tab.id, executionId);
+          void fetchAllRows(tab.id, view.id);
         }}
       >
         Fetch all rows
