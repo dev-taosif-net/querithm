@@ -371,6 +371,7 @@ services:
       QUERITHM_RO_PASSWORD: "Querithm_Ro_2026"
       CASSANDRA_CLUSTER_NAME: "querithm"
       MAX_HEAP_SIZE: "1G"
+      HEAP_NEWSIZE: "256M" # not used with G1 (start.sh), but 4.1's nodetool refuses to run when only one of the two is set
       JVM_EXTRA_OPTS: "-Dcassandra.superuser_setup_delay_ms=0 -Dcassandra.skip_wait_for_gossip_to_settle=0 -Dcassandra.ring_delay_ms=1000"
     mem_limit: 2g
     volumes: ["./cassandra:/opt/querithm:ro", "cassandra41-data:/var/lib/cassandra"]
