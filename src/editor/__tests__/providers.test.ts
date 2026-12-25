@@ -1186,12 +1186,15 @@ describe("formatting providers", () => {
     }
   });
   it("refuses a selection between two lines with an apostrophe each, and lays out one below them", async () => {
-    const text = "print don't run this\nselect a from t where a like '%a   b%';\nprint the users' list;\nselect 1,2 from t;", m = doc("duckDb", text);
+    const text = "select 0;\nprint don't run this\nselect a from t where a like '%a   b%';\nprint the users' list;\nselect 1,2 from t;", m = doc("duckDb", text);
     const select = (part: string) => { const a = m.getPositionAt(text.indexOf(part)), b = m.getPositionAt(text.indexOf(part) + part.length); return range("duckdb")(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)); };
     toast.mockClear();
     expect(await select("select a from t where a like '%a   b%';")).toEqual([]);
     expect(await select("print the users' list;\nselect 1,2 from t;")).toEqual([]);
     expect(toast).toHaveBeenCalledTimes(2);
+    // From above the first line: it starts in no string, and only the apostrophes tell.
+    expect(await select("select 0;\nprint don't run this\nselect a from t where a like '%a   b%';\nprint the users' list;")).toEqual([]);
+    expect(toast).toHaveBeenLastCalledWith("warn", expect.stringMatching(/^The quote on line 3 ends a text that starts on line 2, /));
     expect((await select("select 1,2 from t;"))[0].text).toMatch(/^SELECT\s+1,\s+2\s+FROM\s+t;$/);
   });
   it("sees a misplaced quote by what stands below the selection too", async () => {
