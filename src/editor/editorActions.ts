@@ -176,9 +176,9 @@ export async function rememberJoinAtCursor(tabId: string) {
 /** "Remembered joins…": the list of the tab's database. */
 export function openRememberedJoins(tabId: string) {
   const tab = useTabs.getState().tabs[tabId];
+  const engine = useProfiles.getState().profiles.find((p) => p.id === tab?.profileId)?.engine;
+  if (engine && DIALECTS[engineTraits(engine).dialect].singleTableQueries) return toast("info", NO_JOINS);
   if (!tab?.profileId || !tab.database) return toast("info", "Connect the tab to a database first.");
-  const engine = useProfiles.getState().profiles.find((p) => p.id === tab.profileId)?.engine;
-  if (DIALECTS[engineTraits(engine).dialect].singleTableQueries) return toast("info", NO_JOINS);
   useUi.getState().openDialog({ kind: "userJoins", profileId: tab.profileId, database: tab.database });
 }
 

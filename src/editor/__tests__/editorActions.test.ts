@@ -380,9 +380,11 @@ describe("the commands for remembered joins", () => {
     await rememberJoinAtCursor("t");
     expect(toast.mock.calls).toEqual([NONE]);
     useProfiles.setState({ profiles: [{ id: "c", engine: "cassandra" } as never, { id: "p", engine: "pg" } as never] });
-    useTabs.setState({ tabs: { t: { id: "t", profileId: "c", database: "shop" } as never } });
-    openRememberedJoins("t");
-    expect(toast.mock.calls).toEqual([NONE, NONE]);
+    for (const database of ["shop", null]) { // a tab without a keyspace is connected too
+      useTabs.setState({ tabs: { t: { id: "t", profileId: "c", database } as never } });
+      openRememberedJoins("t");
+    }
+    expect(toast.mock.calls).toEqual([NONE, NONE, NONE]);
     expect(openDialog).not.toHaveBeenCalled();
   });
 
