@@ -32,7 +32,7 @@ public static class BatchMoves
     /// one that is in the list for what it means elsewhere (SOURCE, TYPE, FIRST).
     /// </summary>
     static readonly FrozenSet<string> Openers = FrozenSet.Create(
-        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE",
+        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "END", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE",
         "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "THROW", "RAISERROR", "USE", "BREAK", "CONTINUE", "GOTO", "WAITFOR", "GRANT", "REVOKE", "DENY", "COMMIT", "ROLLBACK", "SAVE", "DBCC", "BACKUP",
         "RESTORE", "CHECKPOINT", "KILL", "BULK", "REVERT", "ENABLE", "DISABLE", "ADD");
 
@@ -127,7 +127,8 @@ public static class BatchMoves
                     break;
                 case "SELECT": selects = true; break;
                 // Not the join hint or the function {fn INSERT(…)}.
-                case "INSERT" or "UPDATE" or "DELETE" or "MERGE": selects &= Is(i + 1, "JOIN") || Is(i - 1, "FN"); break;
+                case "INSERT" or "UPDATE" or "DELETE" or "MERGE": selects &= Is(i + 1, "JOIN") || Is(i - 1, "FN") && i > 1 && batch[tokens[i - 2].Start] == '{'; break;
+                case "OUTPUT": selects &= !((Is(i + 1, "INSERTED") || Is(i + 1, "DELETED")) && Dot(i + 2) || Is(i + 1, "$ACTION")); break; // not a column of that name
                 case "WHILE" or "TRY" or "RETURN": branches = true; break;
                 case "IF": branches |= !(Is(i + 1, "EXISTS") && i + 2 < tokens.Count && batch[tokens[i + 2].Start] != '('); break; // DROP … IF EXISTS name
                 case "GOTO": moves.Add(new(at, What.Goto)); branches = true; break;
@@ -168,10 +169,11 @@ public static class BatchMoves
             {
                 var start = at + found;
                 for (at = start; at < batch.Length && SqlLexer.IsWordChar(batch[at]);) at++;
-                // Within a word, unless that begins as a number: 1DROP and 0xDROP are two tokens.
+                // Within a word, unless that begins as a number, and the lexer ends the number there: 1DROP is two tokens, and so is 1_DROP.
                 var word = start;
                 while (word > 0 && SqlLexer.IsWordChar(batch[word - 1])) word--;
-                if (word < start && !char.IsDigit(batch[word]) && batch[word] != '$') continue;
+                if (word < start && batch[word] == '$') word++;
+                if (word < start && (!char.IsDigit(batch[word]) || word + SqlLexer.Lex(batch[word..at]).Tokens[^1].Start != start)) continue;
                 if (Told.TryGetValue(batch.AsSpan(start, at - start), out var what)) said.Add(what);
             }
             if (!batch.Contains("BEGIN", StringComparison.OrdinalIgnoreCase)) said.Remove(What.Begin);
