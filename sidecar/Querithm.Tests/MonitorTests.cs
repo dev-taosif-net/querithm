@@ -568,6 +568,28 @@ public class MonitorTests
         Assert.False(ev.Partial);
     }
 
+    /// <summary>Deadlocks that form together come as one report: every victim is kept, and marked on its own process.</summary>
+    [Fact]
+    public void A_report_of_two_deadlocks_keeps_both_victims()
+    {
+        var ev = Assert.Single(SqlServerDeadlocks.Parse(Deadlock
+            .Replace("""<victimProcess id="process1"/>""", """<victimProcess id="process1"/><victimProcess id="process3"/>""")
+            .Replace("</process-list>", """
+                <process id="process3" spid="57" currentdb="6" currentdbname="HrDB"><inputbuf>UPDATE u SET v = 3 WHERE id = 4</inputbuf></process>
+                <process id="process4" spid="58" currentdb="6" currentdbname="HrDB"><inputbuf>UPDATE u SET v = 4 WHERE id = 3</inputbuf></process></process-list>
+                """)
+            .Replace("</resource-list>", """
+                <keylock hobtid="2" dbid="6" objectname="HrDB.dbo.u" id="lock3" mode="X"><owner-list><owner id="process4" mode="X"/></owner-list><waiter-list><waiter id="process3" mode="U"/></waiter-list></keylock></resource-list>
+                """), "ring buffer"));
+        Assert.Equal(["process1", "process3"], ev.Victims.Select(v => v.ProcessId));
+        Assert.Equal([55L, 57L], ev.Processes.Where(p => p.Victim).Select(p => p.Spid!.Value));
+        Assert.Equal(4, ev.Processes.Length);
+        Assert.Equal("UPDATE u SET v = 3 WHERE id = 4", ev.Processes.Single(p => p.Spid == 57).Text);
+        var second = Assert.Single(ev.Resources, r => r.Database == "HrDB");
+        Assert.Equal(["process4", "process3"], second.Owners.Select(o => o.ProcessId));
+        Assert.False(ev.Partial);
+    }
+
     [Fact]
     public void X3_X4_X5_cut_off_and_dtd_xml_and_oversized_events()
     {

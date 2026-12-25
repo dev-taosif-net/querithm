@@ -555,22 +555,35 @@ public class MonitorIntegrationTests
             var m = await StartAsync(MonitorPane.Sessions, MonitorPane.Deadlocks);
             var a = await OpenForeignAsync("it-dl-a");
             var b = await OpenForeignAsync("it-dl-b");
+            long spidA = Spid(a), spidB = Spid(b);
+            // By name too: an older deadlock can hold the same two session numbers.
+            bool Ours(DeadlockEvent e) => e.Processes.Any(p => p.Spid == spidA && p.Program == "it-dl-a") && e.Processes.Any(p => p.Spid == spidB && p.Program == "it-dl-b");
+            // True when the server ended this session's transaction: the one its report has to call the victim.
+            async Task<bool> LostAsync(DbConnection c, string sql)
+            {
+                try { await ExecAsync(c, sql); return false; }
+                catch (SqlException e) when (e.Number == 1205) { return true; }
+            }
             await ExecAsync(a, "BEGIN TRAN; UPDATE dbo.monitor_it SET v = v WHERE id = 1;");
             await ExecAsync(b, "BEGIN TRAN; UPDATE dbo.monitor_it SET v = v WHERE id = 2;");
-            var ta = Task.Run(async () => { try { await ExecAsync(a, "UPDATE dbo.monitor_it SET v = v WHERE id = 2; COMMIT;"); } catch { } });
+            var ta = Task.Run(() => LostAsync(a, "UPDATE dbo.monitor_it SET v = v WHERE id = 2; COMMIT;"));
             await Task.Delay(300);
-            var tb = Task.Run(async () => { try { await ExecAsync(b, "UPDATE dbo.monitor_it SET v = v WHERE id = 1; COMMIT;"); } catch { } });
-            await Task.WhenAll(ta, tb).WaitAsync(TimeSpan.FromSeconds(30));
+            var tb = Task.Run(() => LostAsync(b, "UPDATE dbo.monitor_it SET v = v WHERE id = 1; COMMIT;"));
+            var lost = await Task.WhenAll(ta, tb).WaitAsync(TimeSpan.FromSeconds(30));
+            Assert.Single(lost, x => x);
             DeadlocksResult? r = null;
             for (var i = 0; i < 30; i++)
             {
                 r = await Host.Rpc.MonitorDeadlocks(new DeadlocksParams { MonitorId = m.MonitorId, FromMs = Querithm.Core.Time.NowMs() - 120_000 });
-                if (r.Events.Any(e => e.Processes.Any(p => p.Spid == Spid(a)) && e.Processes.Any(p => p.Spid == Spid(b)))) break;
+                if (r.Events.Any(Ours)) break;
                 await Task.Delay(1_000);
             }
-            var ev = r!.Events.First(e => e.Processes.Any(p => p.Spid == Spid(a)) && e.Processes.Any(p => p.Spid == Spid(b)));
-            Assert.Single(ev.Victims);
-            Assert.Contains(ev.Processes, p => p.Victim);
+            var ev = r!.Events.First(Ours);
+            // One victim of these two, the one that got the error. The report can hold more: SQL Server resolves deadlocks that form
+            // together in one pass and reports them as one event, and another test class makes one of its own (CI, 2026-12-25: two victims).
+            Assert.Equal(lost[0] ? spidA : spidB, Assert.Single(ev.Processes, p => p.Victim && (p.Spid == spidA || p.Spid == spidB)).Spid);
+            Assert.All(ev.Victims, v => Assert.Contains(ev.Processes, p => p.Victim && p.Id == v.ProcessId));
+            Assert.Equal(ev.Victims.Length, ev.Victims.Select(v => v.ProcessId).Distinct().Count());
             // X16: the 30 s poll delivers it too (as a new deadlock), even when the ring buffer's XML is full and leaves out
             // the newest events (B0 row 15) — the poll resumes in the event files.
             var polled = DateTime.UtcNow.AddSeconds(45);
