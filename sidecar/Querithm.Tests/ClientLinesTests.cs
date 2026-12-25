@@ -123,7 +123,10 @@ public sealed class ClientLinesTests
         if (engine == "mySql") Assert.DoesNotContain("geheim", new TiDbLanguageService().RedactSecrets(text).Text, StringComparison.Ordinal);
     }
 
-    /// <summary>Each line opens a comment or string that nothing closes: read to the script's end from every one, this took quadratic time.</summary>
+    /// <summary>
+    /// Each line opens a comment or string that nothing closes: read to the script's end from every one, this took quadratic time. So did
+    /// the search for the line's end by each INSERT of one line (60,000: 5 s, then 0.4 s).
+    /// </summary>
     [Theory]
     [InlineData("pg", "\\echo /* it's\n", "/* it's")]
     [InlineData("pg", "\\x 'a' \\\\ ", "'a'")] // all on one line
@@ -133,9 +136,10 @@ public sealed class ClientLinesTests
     [InlineData("oracle", "REM /* it's\n", "/* it's")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n;\n", "1\tit's")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT JSON \\\"\n;\n", "\\\"")]
+    [InlineData("clickHouse", "INSERT INTO t FORMAT TSV it's; ", "it's")] // all on one line
     public void Many_such_lines_are_each_read_once(string engine, string line, string literal)
     {
-        const int lines = 60_000;
+        const int lines = 120_000;
         var text = string.Concat(Enumerable.Repeat(line, lines));
         var clock = System.Diagnostics.Stopwatch.StartNew();
         var literals = Literals(Tokens(engine, text));

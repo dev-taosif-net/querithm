@@ -91,7 +91,9 @@ public sealed class ClientLines(ClientSyntax syntax)
     /// <summary>
     /// Whether a client's line may run over <paramref name="offset"/>: a text read from there on its own would not know it.
     /// </summary>
-    public static bool MayRunOver(string s, int offset, ClientSyntax syntax)
+    /// <param name="hasBackslash">Whether a <c>\</c> that is a token of its own (<see cref="IsBackslash"/>) stands from the one offset up to
+    /// the other: those in a string or a comment start no command. Asked only where the line has any <c>\</c>.</param>
+    public static bool MayRunOver(string s, int offset, ClientSyntax syntax, Func<int, int, bool> hasBackslash)
     {
         if (syntax == ClientSyntax.None || offset == 0) return false;
         for (var k = offset; ; k++)
@@ -101,7 +103,7 @@ public sealed class ClientLines(ClientSyntax syntax)
         }
         var from = s.LastIndexOf('\n', offset - 1) + 1;
         var line = s.AsSpan(from, offset - from);
-        if (syntax != ClientSyntax.Dot && line.Contains('\\')) return true;
+        if (syntax != ClientSyntax.Dot && line.Contains('\\') && hasBackslash(from, offset)) return true;
         var i = 0;
         while (i < line.Length && line[i] is ' ' or '\t' or '\r') i++;
         if (syntax == ClientSyntax.Dot) return i + 1 < line.Length && line[i] == '.' && SqlChars.IsAsciiLetter(line[i + 1]);
@@ -109,6 +111,9 @@ public sealed class ClientLines(ClientSyntax syntax)
         while (end < line.Length && SqlChars.IsAsciiLetter(line[end])) end++;
         return syntax == ClientSyntax.MySql && end - i is >= 3 and <= 6 && MySqlWords.Contains(line[i..end].ToString());
     }
+
+    /// <summary>The token may start a command, whichever client's.</summary>
+    public static bool IsBackslash(PgToken t) => t is { Length: 1, Text: "\\" };
 
     /// <summary>Only spaces, tabs and carriage returns between <paramref name="offset"/> and the start of its line.</summary>
     public static bool StartsLine(string s, int offset)

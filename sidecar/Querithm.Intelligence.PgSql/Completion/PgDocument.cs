@@ -210,7 +210,7 @@ sealed class PgDocument
         // Left: the last block start at least Margin before the change, then one block further back.
         var a = Math.Max(0, LastAtOrBefore(offsets, p - Margin) - 1);
         var from = offsets[a];
-        if (ClientLines.MayRunOver(text, from, rules.Client)) return null;
+        if (ClientLines.MayRunOver(text, from, rules.Client, old.HasBackslash)) return null; // the same text up to there
 
         // Right: the first block start at least Margin after the change; that block must be read again exactly as it was.
         var b = Math.Max(a + 1, FirstAtOrAfter(offsets, o.Length - s + Margin));
@@ -221,10 +221,11 @@ sealed class PgDocument
             // A pass over the whole text before tokenizing (DuckDB's Unicode spaces) must see the region and the text after it
             // as it did; checked first, as it is cheaper than the region's read (external review 2026-12-03 item 2).
             if (rules.SameInPart?.Invoke(o, text, from, to) == false) return null;
-            if (ClientLines.MayRunOver(text, to, rules.Client) || ClientLines.MayRunOver(o, to - delta, rules.Client)) return null;
+            if (ClientLines.MayRunOver(o, to - delta, rules.Client, old.HasBackslash)) return null;
             var middle = Read(text, from, to, old._lines[a] + 1, a == 0 ? "" : blocks[a].State(0)!, rules);
             if (middle == null) return null;
             var (raw, statements, starts) = middle.Value;
+            if (ClientLines.MayRunOver(text, to, rules.Client, (line, end) => old.HasBackslash(line, from) || raw.Exists(t => t.Offset >= line && t.Offset < end && ClientLines.IsBackslash(t)))) return null;
             if (rules.ClosedBy is { } closedBy && Closes(text, from, to, blocks.AsSpan(0, a), raw, closedBy)) return null;
             // The first statements read again must come out as they were (review 2026-12-02: read on its own, a region starting at an
             // Oracle statement that began mid-line made a client command of `SET …`, which a whole read keeps as SQL).
@@ -265,22 +266,34 @@ sealed class PgDocument
         return null;
     }
 
+    /// <summary>A token from <paramref name="from"/> up to <paramref name="to"/> may start a client's command (<see cref="ClientLines.IsBackslash"/>).</summary>
+    bool HasBackslash(int from, int to)
+    {
+        for (var i = Math.Max(0, LastAtOrBefore(_offsets, from)); i < _blocks.Length && _offsets[i] < to; i++)
+        {
+            if (!_blocks[i].HasBackslash) continue;
+            foreach (ref readonly var t in _blocks[i].Raw)
+                if (ClientLines.IsBackslash(t) && t.Offset + _offsets[i] >= from && t.Offset + _offsets[i] < to) return true;
+        }
+        return false;
+    }
+
     /// <summary>
     /// A token kept before the region, or read in it, is another one in the whole text: what would close it
     /// (<see cref="PgCompletionRules.ClosedBy"/>) stands in the region, or after it. (A token kept after the region was read
     /// with the same text behind it.)
     /// </summary>
-    static bool Closes(string text, int from, int to, ReadOnlySpan<DocumentBlock> before, List<PgToken> raw, Func<PgToken, string?> closedBy)
+    static bool Closes(string text, int from, int to, ReadOnlySpan<DocumentBlock> before, List<PgToken> raw, Func<IReadOnlyList<PgToken>, int, string?> closedBy)
     {
         foreach (var block in before)
             foreach (var close in block.ClosedBy ?? [])
                 if (text.AsSpan(0, to)[Math.Max(0, from - close.Length)..].Contains(close, StringComparison.Ordinal)) return true;
         var seen = 0;
-        foreach (var t in raw)
+        for (var i = 0; i < raw.Count; i++)
         {
-            if (closedBy(t) is not { } close) continue;
+            if (closedBy(raw, i) is not { } close) continue;
             // Each looks through the rest of the text: a region with many reads the text whole, which looks no less.
-            if (++seen > 16 || text.AsSpan(Math.Max(t.Offset + close.Length, to - close.Length)).Contains(close, StringComparison.Ordinal)) return true;
+            if (++seen > 16 || text.AsSpan(Math.Max(raw[i].Offset + close.Length, to - close.Length)).Contains(close, StringComparison.Ordinal)) return true;
         }
         return false;
     }

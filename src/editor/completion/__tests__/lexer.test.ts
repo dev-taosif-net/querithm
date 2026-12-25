@@ -357,6 +357,26 @@ describe("lexer: token stream cache", () => {
       expect(s.code.concat(s.comments)).toContain(s.rows[0]);
     }
   });
+  // At the last row's end the whole script was lexed again on every key: 38 to 51 ms (p50) at 468 KB.
+  it.each([
+    ["TSV", "1\ta", "\n;\n"], ["TSV", "1\ta", ";\n"], ["TSV", "1\ta\n", ";\n"], ["TSV", "1\ta", ""], ["TSV", "1\ta\n", "\n\n"], ["TSV", "1\ta", "\n; -- it's b\n"],
+    ["CSV", "1,\"it's; a\"", "\n;\n"], ["JSONEachRow", "{\"a\":\"it's; a\"}", "\n;\n"], ["TSV", "1\ta", "\n"],
+  ])("incremental re-lex: typing at the end of the last row leaves the rest alone: %s, %j, %j", (format, row, end) => {
+    clearTokenCache();
+    const plain = "select a, 'b' from t where c = 1;\n".repeat(2_000), start = `${plain}insert into t format ${format}\n${row}`;
+    let text = start + end + (end.includes(";") ? plain : ""), at = start.length;
+    const kept = getStream(text, "clickHouse").code[0];
+    // Typed, a blank, a new row, Backspace over all of it, and a paste over the blanks behind the row.
+    for (const [taken, typed, over] of [[0, "7", 0], [0, "'", 0], [0, " ", 0], [0, "8", 0], [0, "\n", 0], [0, "9\tit's", 0], [1, "", 0], [6, "", 0], [2, "", 0], [2, "", 0], [0, "5", end.startsWith("\n") ? 1 : 0]] as const) {
+      text = text.slice(0, at - taken) + typed + text.slice(at + over);
+      at += typed.length - taken;
+      const s = getStream(text, "clickHouse");
+      expect(s.code[0] === kept, JSON.stringify([taken, typed])).toBe(true);
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(text, "clickHouse")));
+      expect(s.rows).toHaveLength(1);
+      expect(s.code).toContain(s.rows[0]);
+    }
+  });
   it.each(["select $$it's @$$;", "select $$it's$$@;", "select $a$it's @$a$;"])("incremental re-lex: typing beside a $tag$ that stays leaves the text above alone: %s", (line) => {
     clearTokenCache();
     const above = "select a, 'b' from t where c = 1;\n".repeat(2_000), at = above.length + line.indexOf("@");
@@ -380,6 +400,20 @@ describe("lexer: token stream cache", () => {
       for (const text of [open + plain, open + close + plain, open + plain, plain]) expect(whole(text)).toEqual(shape(tokenize(text, "oracle")));
       expect(shape(tokenize(open + plain, "oracle"))).not.toEqual(shape(tokenize(open + close + "/\n" + plain, "oracle")));
     }
+  });
+  // Typed below a script that had no such line, it read every token above it again on each key: 16 to 20 ms (p50) at 468 KB.
+  it.each([["oracle", "REM don't"], ["sqlite", ".print don't"], ["duckDb", ".print don't"], ["mySql", "system don't"]] as const)("incremental re-lex: typing on a client's line keeps what is known of the text above: %s", (d, line) => {
+    clearTokenCache();
+    let text = "select a, b from t where c = 1;\n".repeat(500) + "\n";
+    getStream(text, d);
+    for (const c of `${line} run`) {
+      text = `${text.slice(0, -1)}${c}\n`;
+      expect(shape(getStream(text, d).code)).toEqual(shape(tokenize(text, d)));
+    }
+    const { checks, code } = getStream(text, d);
+    // One every 256 tokens.
+    expect(checks.length).toBe(Math.floor(code.length / 256));
+    expect(checks.every((c, i) => c.token === code[256 * (i + 1)])).toBe(true);
   });
   it("incremental re-lex: an unterminated name or a -- comment at a line's end is lengthened by what is typed after it", () => {
     const filler = "SELECT a, b FROM t; ".repeat(150); // over the incremental re-lex's 2,000 characters

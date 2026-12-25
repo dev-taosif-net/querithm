@@ -432,7 +432,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
   const limits = !rules.client ? undefined
     : sync ? new ClientLimits(text, rules.client, (i) => (i < sync.keep ? sync.oldCode[i] : code[i - sync.keep]), sync.checks, sync.oldCode, pos)
     : new ClientLimits(text, rules.client, (i) => code[i]);
-  if (limits && !sync) out.checks = limits.lines.checks;
+  if (limits) out.checks = limits.lines.checks;
   // A string or a comment ends with the client's line it starts on. Whether it stands on one is asked where it runs over its own
   // line's end (`goesOn`), before the text behind is read: a script of many such lines is read once, not from each of them on.
   /** As far as the string or comment being read may go, for all that is known. */
@@ -1009,7 +1009,8 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
   };
   const marks = splice(old.marks, newC.filter((t) => isMark(t, old.dialect)));
   const asked = splice(old.asked, out.asked), rows = splice(old.rows, out.rows);
-  const checks = old.checks.slice(0, checksBefore(old.checks, r)), behind = old.checks.slice(checksBefore(old.checks, oldTarget));
+  // What was read above the edit just now is kept too, or each key on a new line of a client's reads it again.
+  const checks = [old.checks, out.checks].flatMap((l) => l.slice(0, checksBefore(l, r))), behind = old.checks.slice(checksBefore(old.checks, oldTarget));
   if (sync.at >= 0) {
     // Splice in place: the old stream is evicted from the cache, so its arrays can be reused.
     code = spliceShift(old.code, keepC, sync.ci, newC, delta);
@@ -1023,19 +1024,25 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
   return outdated(stream, rules, r, sync.at, behind) ? fullLex(text, old.dialect, !!old.ansi) : stream;
 }
 
-/** The stream after an edit inside rows that ends them at the same place: only their token changes, and what stands behind it moves. */
+/**
+ * The stream after an edit inside rows, or in the blanks behind them, that leaves the token behind them the first one there: only
+ * the rows' token changes, and what stands behind it moves.
+ */
 function withinRows(old: TokenStream, rules: LexRules, text: string, p: number, s: number): TokenStream | undefined {
   const { code, comments } = old, row = old.rows[firstStartingAtOrAfter(old.rows, p) - 1];
-  if (!row || old.text.length - s >= row.end) return undefined;
+  if (!row) return undefined;
+  const c = firstStartingAtOrAfter(code, row.end), m = firstStartingAtOrAfter(comments, row.end);
+  const next = Math.min(code[c]?.start ?? old.text.length, comments[m]?.start ?? old.text.length);
+  if (old.text.length - s > next) return undefined;
   const at: TokenAt = (i) => code[i], n = firstStartingAtOrAfter(code, row.start);
   // COPY's rows stand below the whole line of its `;`.
   let i = statementStart(text, at, rules.rowsWord === "STDIN" ? firstStartingAtOrAfter(code, lineStart(text, code[n - 1].start)) : n - 1, rules.client);
   const reader = rowsReader(text, rules.rowsWord!, i), delta = text.length - old.text.length;
   let now: Rows | null = null;
   while (i < n) now = reader.read(at, ++i) ?? now;
-  if (!now || now.start !== row.start || now.end !== row.end + delta || now.unclosed !== row.unclosed) return undefined;
-  const c = firstStartingAtOrAfter(code, row.end), m = firstStartingAtOrAfter(comments, row.end);
-  row.end += delta;
+  if (!now || now.start !== row.start || now.end > next + delta || now.unclosed !== row.unclosed) return undefined;
+  for (let k = now.end; k < next + delta; k++) if (!isSpace(text.charCodeAt(k))) return undefined;
+  row.end = now.end;
   spliceShift(code, c, c, [], delta);
   spliceShift(comments, m, m, [], delta);
   return { ...old, text };

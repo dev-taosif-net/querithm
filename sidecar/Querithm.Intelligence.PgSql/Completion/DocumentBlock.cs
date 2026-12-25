@@ -23,6 +23,9 @@ sealed class DocumentBlock
     /// <summary>The texts that would change a token of the block if one followed (<see cref="PgCompletionRules.ClosedBy"/>); null for none.</summary>
     public string[]? ClosedBy { get; }
 
+    /// <summary>A token of the block may start a client's command (<see cref="ClientLines.IsBackslash"/>).</summary>
+    public bool HasBackslash { get; }
+
     /// <summary>
     /// A statement as a dialect's splitter gave it: <see cref="Count"/> tokens of the block from <see cref="First"/> on, then
     /// <see cref="Rest"/>: the ';' a dialect adds, or every token from the first one that is not the block's own.
@@ -33,7 +36,8 @@ sealed class DocumentBlock
     {
         _raw = raw;
         _statements = statements;
-        if (rules.ClosedBy is { } closedBy && raw.Select(closedBy).OfType<string>().Distinct().ToArray() is { Length: > 0 } texts) ClosedBy = texts;
+        if (rules.ClosedBy is { } closedBy && raw.Select((_, i) => closedBy(raw, i)).OfType<string>().Distinct().ToArray() is { Length: > 0 } texts) ClosedBy = texts;
+        HasBackslash = rules.Client is ClientSyntax.Psql or ClientSyntax.MySql && Array.Exists(raw, ClientLines.IsBackslash);
     }
 
     public ReadOnlySpan<PgToken> Raw => _raw;
