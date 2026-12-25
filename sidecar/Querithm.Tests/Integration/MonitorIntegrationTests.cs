@@ -553,11 +553,13 @@ public class MonitorIntegrationTests
         public async Task X1_X14_a_real_deadlock_appears_in_the_deadlock_history_with_its_victim_and_exports_inside_app_data()
         {
             var m = await StartAsync(MonitorPane.Sessions, MonitorPane.Deadlocks);
-            var a = await OpenForeignAsync("it-dl-a");
-            var b = await OpenForeignAsync("it-dl-b");
+            var run = Guid.NewGuid().ToString("N")[..8];
+            string appA = $"it-dl-a-{run}", appB = $"it-dl-b-{run}";
+            var a = await OpenForeignAsync(appA);
+            var b = await OpenForeignAsync(appB);
             long spidA = Spid(a), spidB = Spid(b);
-            // By name too: an older deadlock can hold the same two session numbers.
-            bool Ours(DeadlockEvent e) => e.Processes.Any(p => p.Spid == spidA && p.Program == "it-dl-a") && e.Processes.Any(p => p.Spid == spidB && p.Program == "it-dl-b");
+            // By a name of this run too: an older deadlock can hold the same two session numbers.
+            bool Ours(DeadlockEvent e) => e.Processes.Any(p => p.Spid == spidA && p.Program == appA) && e.Processes.Any(p => p.Spid == spidB && p.Program == appB);
             // True when the server ended this session's transaction: the one its report has to call the victim.
             async Task<bool> LostAsync(DbConnection c, string sql)
             {
