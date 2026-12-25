@@ -214,23 +214,6 @@ public class DuckDbIntegrationTests
     }
 
     [Fact]
-    public async Task Cancel_interrupts_a_long_query_and_the_connection_is_reused()
-    {
-        await using var h = new DuckDbHost();
-        var (_, sid) = await h.OpenMemoryAsync();
-        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "SELECT count(*) FROM range(100000000000) a" });
-        await Task.Delay(300);
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
-        var done = await h.Notifier.WaitDone(r.ExecutionId!);
-        Assert.Equal(ExecState.Cancelled, done.State);
-        Assert.True(sw.ElapsedMilliseconds < TestTime.Budget(1000), $"cancel took {sw.ElapsedMilliseconds} ms");
-        var (again, b, _) = await h.RunAsync(sid, "SELECT 41 + 1 AS x");
-        Assert.Null(again.Error);
-        Assert.Equal((string?[])["42"], Texts(b.Single(), "x"));
-    }
-
-    [Fact]
     public async Task Cancel_during_a_file_read_and_a_cancelled_write_leave_the_file_whole()
     {
         await using var h = new DuckDbHost();

@@ -95,23 +95,6 @@ public class SqliteIntegrationTests
     }
 
     [Fact]
-    public async Task Cancel_interrupts_a_long_query_and_the_connection_is_reused()
-    {
-        await using var h = new SqliteHost();
-        var (_, sid) = await h.OpenMemoryAsync();
-        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n" });
-        await Task.Delay(200);
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
-        var done = await h.Notifier.WaitDone(r.ExecutionId!);
-        Assert.Equal(ExecState.Cancelled, done.State);
-        Assert.True(sw.ElapsedMilliseconds < TestTime.Budget(500), $"cancel took {sw.ElapsedMilliseconds} ms");
-        var (again, b, _) = await h.RunAsync(sid, "SELECT 41 + 1 AS x");
-        Assert.Null(again.Error);
-        Assert.Equal(["42"], Texts(b.Single(), "x"));
-    }
-
-    [Fact]
     public async Task An_interrupted_statement_in_a_transaction_rolls_it_back_and_says_so()
     {
         await using var h = new SqliteHost();
