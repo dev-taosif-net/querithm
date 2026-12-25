@@ -967,10 +967,10 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         TimeSpan quarter = ReadNested(open, depth / 4), whole = ReadNested(open, depth);
         output.WriteLine($"{open}x {depth / 4}: {quarter.TotalMilliseconds:0.0} ms, x {depth}: {whole.TotalMilliseconds:0.0} ms");
         // Four times the depth takes four times as long; a second look at every level would take sixteen times.
-        Assert.InRange(whole, TimeSpan.Zero, TestTime.Of(8 * quarter + TimeSpan.FromMilliseconds(200)));
+        Assert.InRange(whole, TimeSpan.Zero, 8 * quarter + TestTime.Of(TimeSpan.FromMilliseconds(200)));
     }
 
-    /// <summary>The least of five readings: a pause of the machine lengthens one of them, not the work (CI, 2026-12-25: 259 ms once).</summary>
+    /// <summary>The least of five readings: a pause (the machine's, or a garbage collection's) lengthens one of them, not the work (CI, 2026-12-25: 259 ms once).</summary>
     static TimeSpan ReadNested(string open, int depth)
     {
         var close = open switch { "BEGIN " => " END", "BEGIN TRY " => " END TRY BEGIN CATCH PRINT 1 END CATCH", _ => "" };
