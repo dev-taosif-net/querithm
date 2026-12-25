@@ -266,21 +266,23 @@ public class TxCommitOutcomeTests
     [Fact]
     public async Task Commit_has_no_rpc_deadline()
     {
-        await using var h = new TestHostWithFake(TimeSpan.FromMilliseconds(200));
+        // Long enough for BEGIN beside the other tests: the whole process can stand still for some hundred milliseconds.
+        var (deadline, longer) = (TestTime.Of(TimeSpan.FromSeconds(1)), TestTime.Of(TimeSpan.FromSeconds(1.5)));
+        await using var h = new TestHostWithFake(deadline);
         var p = await h.Rpc.ProfileSave(new Profile { Id = "", Name = "srv", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
         var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = "x" })).SessionId;
         await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
         // A COMMIT that waits for a synchronous standby (or a large ROLLBACK) outlasts the interactive deadline and still ends as asked.
         h.Provider.Handler = async (cmd, ct) =>
         {
-            if (cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal)) await Task.Delay(700, ct);
+            if (cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal)) await Task.Delay(longer, ct);
             return FakeResult.None;
         };
         Assert.Equal(TxState.None, (await h.Rpc.TxCommit(new SessionRef { SessionId = sid }).WaitAsync(Wait)).TxState);
         await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
         h.Provider.Handler = async (cmd, ct) =>
         {
-            if (cmd.CommandText.Contains("ROLLBACK", StringComparison.Ordinal)) await Task.Delay(700, ct);
+            if (cmd.CommandText.Contains("ROLLBACK", StringComparison.Ordinal)) await Task.Delay(longer, ct);
             return FakeResult.None;
         };
         Assert.Equal(TxState.None, (await h.Rpc.TxRollback(new SessionRef { SessionId = sid }).WaitAsync(Wait)).TxState);

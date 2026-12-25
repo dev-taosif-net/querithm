@@ -4,6 +4,10 @@
     <IsTestProject>true</IsTestProject>
     <!-- build/MachOThin.cs without its MSBuild task class (the task needs MSBuild's own assemblies). -->
     <DefineConstants>$(DefineConstants);QUERITHM_TESTS</DefineConstants>
+    <!-- One collector thread for a dozen tests side by side stopped the whole process for 252 s of a 534 s run (12 cores,
+         2026-12-25), 120 times for more than 200 ms, so a test with a short deadline failed now and then. With one collector
+         per core: 73 s of 379 s, and 19 times. The product keeps the workstation collector (Querithm.Host.csproj). -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\build\MachOThin.cs" Link="Build\MachOThin.cs" />

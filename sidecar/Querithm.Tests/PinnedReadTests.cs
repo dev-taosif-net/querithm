@@ -13,6 +13,7 @@ namespace Querithm.Tests;
 /// statement aborts the block (25P02), so the read runs inside SAVEPOINT … RELEASE and is rolled back to; on every engine
 /// a stopped read re-reads the state, and a transaction the server ended (SQL Server XACT_ABORT ON) is said.
 /// </summary>
+[Collection("timing")] // the 300 ms deadline is the real one of BEGIN and the state reads too
 public class PinnedReadTests
 {
     static readonly TimeSpan Wait = TestTime.Of(TimeSpan.FromSeconds(10));
