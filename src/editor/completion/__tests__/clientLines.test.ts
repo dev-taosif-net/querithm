@@ -30,6 +30,7 @@ describe("lines and rows that are no SQL", () => {
     ["oracle", "*/ 1 /* -\n"],
     ["pg", "\\x a \\\\ "],
     ["clickHouse", "insert into t format JSONEachRow {\"a\": 1}; "],
+    ["clickHouse", "insert into t format JSON \\\"\n;\n"],
   ] as const)("many such lines are each read once: %s, %j", (dialect, line) => {
     const text = line.repeat(20_000);
     clearTokenCache();

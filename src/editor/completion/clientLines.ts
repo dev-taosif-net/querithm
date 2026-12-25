@@ -81,7 +81,7 @@ export function lineEnd(text: string, offset: number, nl = lineBreak(text, offse
 }
 
 /** The first line break from `offset` on, or the text's end. */
-const lineBreak = (text: string, offset: number): number => {
+export const lineBreak = (text: string, offset: number): number => {
   const nl = text.indexOf("\n", offset);
   return nl < 0 ? text.length : nl;
 };
@@ -390,7 +390,9 @@ function formatRows(text: string, name: Token, nl: number): Rows | null {
   let end = text.length, unclosed = false;
   for (let p = start; p < text.length; p++) {
     const c = text.charCodeAt(p);
-    if (c === 34 && quotes && (quotes === "json" || startsField(text, p, start))) {
+    // Outside a value a `\"` opens none: one that nothing closes would be read to the text's end by each statement.
+    if (c === 92 && quotes === "json" && '"\\'.includes(text[p + 1] ?? " ")) p++;
+    else if (c === 34 && quotes && (quotes === "json" || startsField(text, p, start))) {
       const close = closingQuote(text, p, quotes === "json");
       if (close >= 0) p = close;
       else {
@@ -415,13 +417,13 @@ function startsField(text: string, p: number, start: number): boolean {
 
 /** The `"` that closes the one at `open`, or -1: JSON escapes one with a `\`, CSV doubles it. */
 function closingQuote(text: string, open: number, json: boolean): number {
-  for (let i = open + 1; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (json && c === 92) i++;
-    else if (c === 34) {
-      if (json || text.charCodeAt(i + 1) !== 34) return i;
-      i++;
-    }
+  for (let i = text.indexOf('"', open + 1); i >= 0; i = text.indexOf('"', i + 1)) {
+    if (json) {
+      let from = i;
+      while (from > open + 1 && text.charCodeAt(from - 1) === 92) from--;
+      if ((i - from) % 2 === 0) return i;
+    } else if (text.charCodeAt(i + 1) !== 34) return i;
+    else i++;
   }
   return -1;
 }

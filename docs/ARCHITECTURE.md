@@ -2073,12 +2073,17 @@ webview, Oracle one statement at a time (§16) and Cassandra with a dialect of i
 command-line client's lines, a statement with rows below it (§9) and what stands between mysql's `DELIMITER //` and `DELIMITER ;`
 stay as written; the SQL between them is laid out
 (`src/editor/formatParts.ts`). What comes back must hold the same comments, strings and quoted names in the same order: when one
-is gone or new, the script stays as it is and says so. So it does when a string over several lines has a word that is no keyword directly
-behind its last `'`: that is an apostrophe on a line the lexer does not know for a client's (`strayQuote`).
+is gone or new, the script stays as it is and says so. So it does when an apostrophe seems to have opened a string on a line the lexer
+does not know for a client's (`strayQuote`). The script then has a string over several lines, and some string in it either has a
+word that is no keyword directly behind it, or ends inside a comment when its text is read alone, while a string over several lines
+begins directly behind a word (`it's`) or that comment goes on behind the string: with a `*/`, with a statement's first word, or
+with a `;` and more code (not on SQL Server, whose scripts often hold SQL in strings). A `*/` that ends no comment is such a sign
+too. Parts that Format leaves as they are do not count: a client's lines, a `DELIMITER` block, a PL/SQL unit. CQL has both checks too.
 A text the library cannot read stays as it is, with the first line of its message (the rest is its grammar). Format Selection
 refuses, on every engine, a selection that starts or ends inside a comment, a string or a quoted name: laid out alone, the rest of
 a comment would be code. The `$$` body of a PostgreSQL or CockroachDB function or DO block is SQL and may be selected in part; any
-other `$$ … $$` is a value. A selection that cuts a client's line
+other `$$ … $$` is a value. A selection below such a misplaced quote is refused as well, and one whose line, up to it and read
+alone, ends in a comment. A selection that cuts a client's line
 or rows, or holds rows without their statement, is refused too. The blanks around a selection stay, but for the indentation of
 its first line. A text whose last comment has no end is not laid out (Oracle: the comment stays as it is).
 Format on save is off by default.

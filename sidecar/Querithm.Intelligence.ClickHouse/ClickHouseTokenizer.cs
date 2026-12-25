@@ -229,7 +229,9 @@ public static class ClickHouseTokenizer
         var end = s.Length;
         for (var p = start; p < s.Length; p++)
         {
-            if (s[p] == '"' && quotes && (json || StartsField(s, p, start)))
+            // Outside a value a \" opens none: one that nothing closes would be read to the text's end by each statement.
+            if (s[p] == '\\' && json && quotes && At(s, p + 1) is '"' or '\\') p++;
+            else if (s[p] == '"' && quotes && (json || StartsField(s, p, start)))
             {
                 var close = ClosingQuote(s, p, json);
                 if (close < 0) quotes = false; // a '"' that opens nothing

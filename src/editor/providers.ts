@@ -35,6 +35,7 @@ import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields } from "../engines";
+import { lineStart } from "./completion/clientLines";
 import { CHANGED, clientLinesOf, formatBetween, isLiteral, keptParts, sameLiterals, strayQuote } from "./formatParts";
 import { formatOracleScript } from "./oracleFormat";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
@@ -914,16 +915,20 @@ const warn = async (reason: string) => (await import("../store/ui")).toast("warn
 
 const STARTS_INSIDE = "The selection starts inside a comment or a string. Select whole statements to format them.";
 const CUTS_NO_SQL = "The selection leaves out a part of a line or of rows that are no SQL. Select whole lines and statements to format them.";
+const BESIDE_COMMENT = "What stands before the selection on its line may be a comment. Select whole lines to format them.";
 const HELD: Partial<Record<Token["kind"], string>> = { comment: "a comment", string: "a string", qident: "a quoted name" };
 
 /**
  * Why the text from `from` to `to` cannot be laid out alone, or undefined. Read alone, its comments, strings and quoted names must
  * start and end where they do in the whole text: when the start of a comment stays behind, the rest of it would be code, and
- * between two strings the quotes would pair up the wrong way round.
+ * between two strings the quotes would pair up the wrong way round. Below a line the lexer misreads, both may take a comment for
+ * code: so a selection is refused too when the line before it, read alone, is a comment, and below a misplaced quote.
  */
 function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
   const region = sqlRegionAtOffset(text, from, dialect);
   let code = region.text, start = region.offset;
+  const stray = code === text ? undefined : strayQuote(text, dialect, from, to);
+  if (stray) return stray;
   // In a function's or DO block's `$$ … $$` the body is the text. Any other `$$ … $$` is a value.
   for (;;) {
     if (start + to - from > code.length) return STARTS_INSIDE; // out of a body
@@ -936,7 +941,15 @@ function cutBySelection(text: string, from: number, to: number, dialect: Dialect
     code = code.slice(body, end);
     start -= body;
   }
-  const end = start + to - from, alone = code.slice(start, end), inside = (t: { start: number }) => t.start >= start && t.start < end;
+  if (!"\r\n".includes(text[from] ?? "\n")) {
+    const { comments } = getStream(code, dialect), last = comments[lastStartingBefore(comments, start)];
+    // From the start of the line, or from the end of a block comment that ends on it.
+    const before = tokenize(code.slice(Math.max(lineStart(code, start), last && !last.line ? last.end : 0), start), dialect).at(-1);
+    if (before?.kind === "comment" && (before.line || before.open)) return BESIDE_COMMENT;
+  }
+  const end = start + to - from, misplaced = strayQuote(code, dialect, start, end, text.slice(0, from - start));
+  if (misplaced) return misplaced;
+  const alone = code.slice(start, end), inside = (t: { start: number }) => t.start >= start && t.start < end;
   const lines = clientLinesOf(code, dialect), aloneLines = new Set(clientLinesOf(alone, dialect).map((l) => l.start + start));
   if (lines.some((l) => (l.start < start && start < l.end) || (inside(l) && !aloneLines.has(l.start)))) return CUTS_NO_SQL;
   const there = tokenize(code, dialect).filter((t) => isLiteral(t) && inside(t)), here = tokenize(alone, dialect).filter(isLiteral);
@@ -976,8 +989,11 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
     case "clickHouse": return formatLocally(text, dialect, "clickhouse");
     // sql-formatter with a dialect of ours, on stand-ins for what it cannot read (cqlFormat.ts, Phase D8 S6).
     case "cql": {
+      const stray = strayQuote(text, dialect);
+      if (stray) return { text, error: stray };
       const [{ formatDialect }, { formatCqlScript }] = await Promise.all([import("sql-formatter"), import("./cqlFormat")]);
-      return formatCqlScript(text, { keywordCase: s.keywordCase, tabWidth: s.indentSize }, formatDialect);
+      const r = formatCqlScript(text, { keywordCase: s.keywordCase, tabWidth: s.indentSize }, formatDialect);
+      return r.error || sameLiterals(text, r.text, "cql") ? r : { text, error: CHANGED };
     }
     case "tsql":
       return rpc("lang.format", {

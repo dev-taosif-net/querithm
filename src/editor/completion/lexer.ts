@@ -1133,14 +1133,15 @@ function rowsChanged(stream: TokenStream, rules: LexRules, begin: number, until:
   const at: TokenAt = (i) => code[i];
   // COPY's rows stand below the whole line of its `;`: one before `begin` on the line counts too.
   let i = statementStart(text, at, firstStartingAtOrAfter(code, rules.rowsWord === "STDIN" ? lineStart(text, begin) : begin), rules.client);
-  if (i >= code.length) return false;
+  // The statement above rows may be a comment now, and the first token at hand one behind them.
+  let held = firstStartingAtOrAfter(rows, Math.min(begin, code[i]?.start ?? begin));
+  if (i >= code.length) return held < rows.length;
   const reader = rowsReader(text, rules.rowsWord!, i);
-  let held = firstStartingAtOrAfter(rows, code[i].start);
   for (; i < code.length; i++) {
     const inStatement = !reader.between, found = reader.read(at, i + 1);
     if (found) {
       const has = rows[held++];
-      if (!has || has.start !== found.start || has.end !== found.end) return true;
+      if (!has || has.start !== found.start || has.end !== found.end || !has.unclosed !== !found.unclosed) return true;
     }
     // Where a statement ends behind the edit, the old reading and the new one are the same again. COPY's rows stand below the whole
     // line of its `;`.

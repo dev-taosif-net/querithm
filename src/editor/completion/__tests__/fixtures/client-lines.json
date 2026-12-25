@@ -610,5 +610,18 @@
       "'"
     ],
     "destructive": 1
+  },
+  {
+    "name": "ClickHouse: an escaped quote outside a JSON value opens none",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format JSONEachRow \\\"{\"a\": \"x;\ny\"}\n;\nselect 'x', \"b\";",
+    "literals": [
+      "\\\"{\"a\": \"x;\ny\"}",
+      "'x'",
+      "\"b\""
+    ],
+    "destructive": 0
   }
 ]

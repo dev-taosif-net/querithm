@@ -177,6 +177,152 @@ describe("Format below a line that is no SQL", () => {
     expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(new RegExp(`^The quote on line ${at} ends a text that starts on line \\d, and a word follows it directly\\. `)) });
   });
 
+  // Here it ends in the comment with no word right behind it.
+  it.each([
+    ["oracle", "R it's"], ["oracle", "select 1 from dual\n\nREM don't"], ["mySql", "help it's"], ["clickHouse", "\\! echo it's"], ["clickHouse", "explain insert into t format TSV\n1\tit's\n;"],
+    ["pg", "copy t from stdin;\n1\tdon't"], ["cockroachDb", "print it's"], ["sqlite", "print it's"], ["duckDb", "print it's"],
+  ] as const)("%s refuses a script whose string ends in a comment below it: %j", async (dialect, line) => {
+    for (const note of ["-- the users' table; delete from b;", "-- the users'; delete from b;", "/* the users'\n   table; delete from b; */", "/* a\n the users' */ select 1;"]) {
+      const text = `${line}\nselect a from t;\n${note}\nselect 'x' from t;`;
+      expect(await formatText(text, dialect), note).toEqual({ text, error: expect.stringMatching(/^The quote on line \d ends a text that starts on line \d, but it may stand in a comment\. /) });
+    }
+  });
+
+  // A value between the line and the comment: the string that runs into the comment starts behind that value's blank or comma.
+  it.each([
+    ["oracle", "R it's"], ["oracle", "DOC\n it's here\n#"], ["mySql", "help it's"], ["pg", "copy t from stdin;\n1\tit's"], ["cockroachDb", "print it's"], ["sqlite", "select a from t\n.print it's"], ["duckDb", "select a from t\n.print it's"],
+    ["clickHouse", "\\! echo it's"], ["cql", "show it's"],
+  ] as const)("%s refuses a script whose comment is cut by a later string: %j", async (dialect, line) => {
+    for (const middle of ["select f(a, ', ', b) from t;", "select ' ' from t;", "select '%' from t; select '-' from t;", "select 'a  b', ' c ' from t;"]) for (const note of ["-- the users' table; delete from b;", "-- the users'; delete from b;", "/* the users' table; delete from b; */", "-- it's old; delete from b;"]) {
+      const text = `${line}\n${middle}\n${note}\nselect 1 from t;`, r = await formatText(text, dialect);
+      expect(r.text, middle + note).toBe(text);
+      expect(r.error).toBeTruthy();
+    }
+    // On the line of a value.
+    const text = `${line}\nselect f(a, ' b') from t; -- the users' table; delete from b;\nselect 1 from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: expect.any(String) });
+  });
+  // The apostrophe begins a word. What stands behind the comment's own one gives it away.
+  it.each([["mySql", "help 'til"], ["mySql", "help \"x"], ["oracle", "R 'til then"], ["oracle", "select 1 from dual\n\nREM the '90s"], ["pg", "copy t from stdin;\n1\t'til"], ["pg", "copy t from stdin;\n1\t$$"], ["sqlite", "print 'til"], ["duckDb", "print 'til"], ["clickHouse", "\\! echo 'til"], ["cql", "show 'til"]] as const)(
+    "%s refuses a script whose string begins a word and ends in a comment: %j", async (dialect, line) => {
+      const quote = line.includes('"') ? '"' : line.includes("$$") ? "$$" : "'";
+      for (const note of [`-- the users${quote} table; delete from b;`, `-- the users${quote}; delete from b;`, `/* the users${quote} table; delete from b; */`]) {
+        const text = `${line}\n${note}\nselect 1 from t;`, r = await formatText(text, dialect);
+        expect(r.text, note).toBe(text);
+        expect(r.error).toBeTruthy();
+      }
+    });
+
+  // Behind a statement, on its line: the string that ends in the comment is a short one.
+  it.each([["oracle", "R 'til"], ["oracle", "R O'Brien"], ["mySql", "help 'til"], ["mySql", "help o'clock"], ["pg", "copy t from stdin;\n1\tO'Brien"], ["cockroachDb", "print o'clock"], ["sqlite", "print 'til"], ["duckDb", "print l'heure"], ["clickHouse", "help x o'clock"], ["cql", "show o'clock"]] as const)(
+    "%s refuses a script whose comment behind a statement is cut: %j", async (dialect, line) => {
+      for (const statement of ["select a from t where n = '%x%';", "select f(a, ', ') from t;", "select a from t where n = '-' and b = 'c d';"]) for (const note of ["-- it's old; delete from b;", "-- the users' table; delete from b;", "/* the users' table; delete from b; */"]) {
+        const text = `${line}\n${statement} ${note}\nselect 1 from t;`, r = await formatText(text, dialect);
+        expect(r.text, statement + note).toBe(text);
+        expect(r.error).toBeTruthy();
+      }
+    });
+  it("refuses a script whose comment is cut: a `*/` behind a `--`, one letter, another kind of quote", async () => {
+    for (const [dialect, text] of [
+      ["mySql", "help 'til\n/* the users' table\ndelete from b; -- old */\nselect 1 from t;"], ["pg", "copy t from stdin;\n1\tO'Brien\n-- the users' table from b\nselect 1 from t;"],
+      ["mySql", "help it's\nhelp 5\" pipe\n-- the users' table; delete from b;\nselect 1 from t;"],
+    ] as const) expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(/^The quote on line \d /) });
+  });
+  it.each([["mySql", "help 'til"], ["pg", "copy t from stdin;\n1\t'til"], ["oracle", "R 'til then"], ["sqlite", "print 'til"], ["duckDb", "print 'til"], ["cql", "show 'til"]] as const)(
+    "%s refuses a script whose comment begins behind a value and is cut on its next line: %j", async (dialect, line) => {
+      const text = `${line}\nselect ', ' from t; /* a\n the users' x\n delete from b; */\nselect 1 from t;`;
+      expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(/^The quote on line \d ends .* may stand in a comment/) });
+    });
+  // The comment's own words begin a statement, or its end stands in code: nothing else shows that a quote is misplaced.
+  it.each([["mySql", "help 'til"], ["pg", "copy t from stdin;\n1\t'til"], ["cockroachDb", "print 'til"], ["oracle", "R 'til then"], ["sqlite", "print 'til"], ["duckDb", "print 'til"], ["cql", "show 'til"]] as const)(
+    "%s refuses a script whose cut comment holds a statement: %j", async (dialect, line) => {
+      for (const rest of ["-- the users' delete from b;", "-- the users' old drop table b", "select ' ' from t; -- the users' and update t set a = 1;", "-- the users' 'q' delete from b;", "-- the users' grant all on b to c;", "-- the users' x commit;", "-- the users' select f();", "select '%x%', '-----' from t; /* it's old the users'\ndelete from b; */"]) {
+        const text = `${line}\n${rest}\nselect 1 from t;`, r = await formatText(text, dialect);
+        expect(r.text, rest).toBe(text);
+        expect(r.error).toBeTruthy();
+      }
+    });
+  it.each([["mySql", "help 'til"], ["sqlite", "print 'til"]] as const)("%s refuses a script whose cut comment holds a REPLACE", async (dialect, line) => {
+    const text = `${line}\n-- the users' replace into b values (1);\nselect 1 from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: expect.any(String) });
+  });
+  // What Format leaves as it is may hold any quotes and comments: mysqldump's triggers, a PL/SQL unit.
+  const DUMP = "insert into t values (1),(2);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER `r` BEFORE INSERT ON `t` FOR EACH ROW BEGIN\n  /* keep it positive */\n  SET NEW.a = ABS(NEW.a);\nEND */;;\nDELIMITER ;\n";
+  it.each([
+    ["mySql", DUMP],
+    ["mySql", "delimiter //\ncreate procedure p() begin set @s = 'select 1\n-- all'; prepare x from @s; end//\ndelimiter ;\n"],
+    ["oracle", "begin\n  execute immediate 'select 1\n-- all'; commit;\n  x := 'a /* b\n'; y := '*/'; /* c */\nend;\n/\n"],
+  ] as const)("%s lays out what stands below a part that it keeps: %j", async (dialect, part) => {
+    const r = await formatText(`${part}select 1,2 from t;`, dialect);
+    expect(r.error).toBeFalsy();
+    expect(r.text).toContain("SELECT\n    1,\n    2\nFROM\n    t;");
+    expect(r.text).toContain(part.slice(part.toUpperCase().indexOf("DELIMITER") + 1).trimEnd());
+  });
+  it("mySql lays out what stands below an executable comment with a comment in it", async () => {
+    const { strayQuote } = await import("../formatParts");
+    expect(strayQuote("/*!50003 CREATE TABLE t (a int /* id */, b int /* x */, c int) */;\nselect 1;", "mySql")).toBeUndefined();
+    // MySQL's comments do not nest, PostgreSQL's do.
+    expect(strayQuote("/* a /* b */ c */ select 1;", "mySql")).toMatch(/^Line 1 ends a comment that begins nowhere\. /);
+    expect(strayQuote("/* a /* b */ c */ select 1;", "pg")).toBeUndefined();
+    expect(strayQuote("select 1 /* a */ , 2 */;", "mySql")).toMatch(/^Line 1 ends a comment that begins nowhere\. /);
+  });
+  it("refuses a script whose comment is cut: a `#` without a blank, a quoted name of CQL", async () => {
+    for (const [dialect, text] of [
+      ["mySql", "help 'til\n#the users' table; delete from b;\nselect 1 from t;"], ["cql", "show 5\" pipe\n-- 6\"; delete from b;\nselect 1 from t;"], ["cql", "show 5\" pipe\n/* 6\" pipe\n delete from b; */\nselect 1 from t;"],
+    ] as const) expect(await formatText(text, dialect), text).toEqual({ text, error: expect.any(String) });
+  });
+  it("names the line of a comment's end that has no beginning", async () => {
+    const text = "print it's\nselect '-----'; /* it's old\ndelete from b; */\nselect 1;";
+    expect(await formatText(text, "cockroachDb")).toEqual({ text, error: "Line 3 ends a comment that begins nowhere. Check the quotes and comments above it to format the text." });
+    expect((await formatText("prompt */ x\nselect 1,2 from dual;\nREM a */", "oracle")).text).toBe("prompt */ x\nSELECT\n    1,\n    2\nFROM\n    dual;\n\nREM a */");
+  });
+  // What a string holds, or what stands behind it, may look like a comment's end.
+  it.each([
+    ["pg", "alter table t add column a text default 'image/*,application/pdf';\ncreate function f() returns trigger as $$\nbegin\n  /* keep it */\n  return new;\nend;\n$$ language plpgsql;"],
+    ["pg", "insert into t (a) values ('a\n-- b') on conflict do update set a = 'x';\ncomment on table t is 'a\n-- b';"],
+    ["cql", "create table n (id int primary key) with comment = 'a\nb';\nbegin batch insert into l (id, url) values (1, 'https://x.y/z'); update l set a = 1 where id = 2; apply batch;\nupdate l set url = 'https://x.y/z' where id = 1; select * from l;"],
+    ["cql", "insert into l (id, url) values (1, 'a\nhttps://x.y/z'); update l set a = 1 where id = 2;"],
+    ["mySql", "select concat('select /*+ MAX_EXECUTION_TIME(', 1000, ') */ count(*)\nfrom ', name, ';') from t;"],
+    ...(["oracle", "pg", "sqlite", "duckDb"] as const).map((d) => [d, "select 'create view v_' || lower(name) || ' as\nselect /*+ parallel(' || degree || ') */ *\nfrom ' || name || ';'\nfrom t;"] as const),
+    ["mySql", "insert into t (a) values ('a\n-- b') on duplicate key update a = 'x';\nselect 'a\n-- b' from t for update;"],
+    ["pg", "select a from t where path like 'static /*.js';\ndo $$\nbegin\n  execute 'select 1 /* c */';\nend $$;"],
+    ["duckDb", "select * from read_parquet('s3://b/events /*.parquet');\n-- every: */15 * * * *\ncomment on view v is 'a\nb';"],
+    ...(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle"] as const).flatMap((d) => [
+      [d, "insert into c (id, v) values (1, 'a /*.log');\ninsert into c (id, v) values (2, 'b { }\n/* links */\na { }');"] as const,
+      [d, "insert into r values ('/api/*/users', 'a\nb'), ('/files /*.png', 'c\n/api/*/users');"] as const,
+      [d, "insert into r values ('a\nb'); insert into r values ('https://x.y/z#frag'); insert into r values ('a--b'); select 1;"] as const,
+      [d, "insert into r values ('a\nb'); insert into r values ('Apt. #4', 'https://x.y/#/a/b'); insert into r values ('Suite #6'); select 1;"] as const,
+      [d, "insert into r values ('User-agent: *\nDisallow: /tmp /*');\ninsert into r values ('Accept: */*\nHost: x');"] as const,
+      [d, "insert into r values ('a\n-- b', replace(c, 'x', 'y'));\nselect 'a\n-----'; select 1;"] as const,
+    ]),
+  ] as const)("%s formats a script whose strings hold a comment's signs: %j", async (dialect, text) => {
+    const r = await formatText(text, dialect);
+    expect(r.error).toBeFalsy();
+    expect(r.text).not.toBe(text);
+  });
+  it.each(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle"] as const)("%s lays out strings that hold a comment's signs, one below the other", async (dialect) => {
+    const text = "insert into h values ('User-agent: *\nDisallow: /tmp/*');\ninsert into h values ('Accept', '*/*');\ninsert into h values ('a -- b', '-- c');\nselect '*/5 * * * *';", r = await formatText(text, dialect);
+    expect(r.error).toBeFalsy();
+    for (const kept of ["'User-agent: *\nDisallow: /tmp/*'", "'*/*'", "'a -- b'", "'-- c'", "'*/5 * * * *'"]) expect(r.text).toContain(kept);
+  });
+
+  it("looks at the strings of a long line, or at many over two lines, once", async () => {
+    const { strayQuote } = await import("../formatParts");
+    const text = `insert into t values ${"(1, 'a', 'b -- c'), ".repeat(60_000)}(2, 'c');`, started = performance.now();
+    for (const dialect of ["pg", "mySql", "oracle"] as const) for (const t of [text, `R it's\n' ${text}`, `select 'a\nb'; ${text}`, "select '/usr/*\n/var/*';\n".repeat(40_000), "select 'a\n-- b', 1;\n".repeat(40_000), "/*!40101 SET a */;\n".repeat(10_000) + "/*!50001 create table t (a int /* x */) */;\n".repeat(10_000)]) strayQuote(t, dialect);
+    // Linear it is a few tenths of a second, the lexer's own reading included; quadratic it was 2 s for each.
+    expect(performance.now() - started).toBeLessThan(20_000);
+  }, 60_000);
+
+  // A string may hold what looks like a comment.
+  it.each(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle"] as const)("%s lays out a string over several lines that holds a comment's signs", async (dialect) => {
+    for (const value of ["'Hello\n-- Bob'", "'a\n-- it''s b\nc'", "'/usr/*\n/var/*'", "'a\n/* b */'"]) for (const rest of [";", ");", " as c;", " , 'x';\n/* it's */ select 1;", " , 'x' -- it's\n;"]) {
+      const r = await formatText(`select ${rest.startsWith(")") ? "f(" : ""}${value}${rest}`, dialect);
+      expect(r.error, value + rest).toBeFalsy();
+      expect(r.text).toContain(value);
+    }
+  });
+
   it.each([["mySql", "as c"], ["pg", "as c"], ["sqlite", "from dual"], ["oracle", "from dual"]] as const)("%s lays out a string over two lines with a keyword right behind it", async (dialect, rest) => {
     const r = await formatText(`select 'a\nb'${rest};`, dialect);
     expect(r.error).toBeFalsy();

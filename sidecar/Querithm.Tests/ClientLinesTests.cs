@@ -132,6 +132,7 @@ public sealed class ClientLinesTests
     [InlineData("duckDb", ".print $$ it's\n", "$$ it's")]
     [InlineData("oracle", "REM /* it's\n", "/* it's")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n;\n", "1\tit's")]
+    [InlineData("clickHouse", "INSERT INTO t FORMAT JSON \\\"\n;\n", "\\\"")]
     public void Many_such_lines_are_each_read_once(string engine, string line, string literal)
     {
         const int lines = 60_000;

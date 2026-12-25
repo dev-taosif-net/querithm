@@ -272,7 +272,7 @@ describe("lexer: token stream cache", () => {
   // What a client's line and rows make of an edit far from them: a `;` above, the line's first word, the `\\.` or the `;` that ends rows,
   // a `$tag$`'s partner. The texts are full of such lines, and each edit adds or takes a piece of one.
   it.each([
-    ["pg", "\\echo it's\nselect 'a\nb';\n", "copy t (a) from stdin;\n1\tit's\n\\.\nselect 1;\n", ["\\", "\\echo ", "\\\\", "\\;", "copy ", "copy t from stdin;\n", " stdin", "\\copy t from stdin\n", "\\g\n", "\n\\.\n", "\\.", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["pg", "\\echo it's\nselect 'a\nb';\n", "copy t (a) from stdin;\n1\tit's\n\\.\nselect 1;\n", ["\\", "\\echo ", "\\\\", "\\;", "--", "\n-- ", "copy ", "copy t from stdin;\n", " stdin", "\\copy t from stdin\n", "\\g\n", "\n\\.\n", "\\.", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["mySql", "\\! echo it's\nselect 'a\nb' \\G\n", "system echo it's\nselect \\N, 'a\nb';\n", ["\\", "\ndelimiter //\n", "//", "\ndelimiter ;\n", "\\G", "\\N", "\\! ", "system ", "\nsource ", ":", ";", "'", "\"", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["sqlite", ".print it's\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["duckDb", ".print it's $$\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
@@ -314,6 +314,28 @@ describe("lexer: token stream cache", () => {
     getStream(head + del + behind, d);
     const text = head + ins + behind, s = getStream(text, d);
     expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(text, d)));
+  });
+  // Commented out, a COPY has no rows any more: its line holds no code then, and the rows stayed a comment.
+  it.each([
+    ["copy t from stdin;", ""], ["\\copy t from stdin", ""], ["copy t from stdin;", "select 1; -- it's old; delete from b;\nselect 2;\n"], ["\\copy t from stdin", "select 1;\n"],
+  ])("incremental re-lex: a COPY that is commented out leaves no rows behind: %j, %j", (copy, below) => {
+    const above = "select a, b from tt;\n".repeat(110), rest = `${copy}\n1\tit's\n\\.\n${below}`;
+    for (const [before, after] of [["", "-- "], ["-- ", ""]]) {
+      clearTokenCache();
+      getStream(above + before + rest, "pg");
+      const text = above + after + rest, s = getStream(text, "pg");
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(text, "pg")));
+      expect(s.rows).toHaveLength(after ? 0 : 1);
+    }
+  });
+  it("incremental re-lex: a format's name that is changed decides whether a quote in its rows is open", () => {
+    clearTokenCache();
+    const text = (format: string, quote: string) => `insert into t format ${format}\n1,"b\n;\nselect 1 format JSON;\n${"select a, b from tt;\n".repeat(110)}select ${quote}x from y;`;
+    for (const t of [text("TSV", ""), text("CSV", ""), text("CSV", '"')]) {
+      const s = getStream(t, "clickHouse");
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start))).toEqual(shape(tokenize(t, "clickHouse")));
+      expect(s.rows.map((r) => !!r.unclosed)).toEqual(t.includes("CSV") ? [!t.includes('"x')] : [false]);
+    }
   });
   // Typing in a row re-lexed the whole script on every key: 72 ms (p50) at 482 KB.
   it.each([

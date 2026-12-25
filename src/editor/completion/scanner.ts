@@ -45,7 +45,7 @@ export function isNameTok(t: Token | undefined): boolean {
 }
 
 /** Index of the last token with start < pos (-1 if none). */
-export function lastStartingBefore(arr: Token[], pos: number): number {
+export function lastStartingBefore(arr: readonly { start: number }[], pos: number): number {
   let lo = 0, hi = arr.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;

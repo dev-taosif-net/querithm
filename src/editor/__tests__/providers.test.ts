@@ -1147,6 +1147,51 @@ describe("formatting providers", () => {
     expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The selection (starts inside a comment or a string|leaves out a part of a line or of rows that are no SQL)\. /));
   });
 
+  // The lexer does not know these lines and rows, so to it the comment below is in part a string and in part code.
+  const MISREAD = [
+    ["oracle", "oracle", "R it's"], ["oracle", "oracle", "select 1 from dual\n\nREM don't run twice"], ["mySql", "mysql", "help it's"], ["pg", "pgsql", "copy t from stdin;\n1\tit's"],
+    ["sqlite", "sqlite", "select a from t\n.print it's"], ["duckDb", "duckdb", "select a from t\n.print it's"], ["clickHouse", "clickhouse", "\\x it's"], ["clickHouse", "clickhouse", "explain insert into t format TSV\n1\tit's\n;"],
+  ] as const;
+  it.each(MISREAD)("does not format a selection that starts inside a comment below a line the lexer misreads: %s %j", async (dialect, lang, line) => {
+    for (const note of ["-- it's old; delete from b where a = 1;", "-- the users' old; delete from b where a = 1;", "/* it's\nold; delete from b where a = 1; */", "/* the users'\nold; delete from b where a = 1; */"]) {
+      const text = `${line}\n${note}\nselect 1 from dual;`, m = doc(dialect, text), b = m.getPositionAt(text.length);
+      for (const from of [text.indexOf("old;"), text.indexOf("delete"), text.indexOf("a = 1;")]) {
+        const a = m.getPositionAt(from);
+        toast.mockClear();
+        expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)), text.slice(from)).toEqual([]);
+        expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^What stands before the selection on its line may be a comment\. |^The selection (starts inside a comment or a string|leaves out a part of a line or of rows that are no SQL)\. |^The quote on line \d ends a text that starts on line \d, /));
+      }
+    }
+  });
+  it("sees a misplaced quote by what stands below the selection too", async () => {
+    const text = "help 'til\nselect '%' from t;\n-- the users' and dogs' food; delete from b;\nselect 1;", m = doc("mySql", text), a = m.getPositionAt(text.indexOf("'%'") + 1), b = m.getPositionAt(text.indexOf(" dogs"));
+    toast.mockClear();
+    expect(await range("mysql")(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The quote on line 3 ends a text that starts on line 2, but it may stand in a comment\. /));
+  });
+  it.each([
+    ["mySql", "mysql", "DELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER `r` BEFORE INSERT ON `t` FOR EACH ROW BEGIN\n  /* keep it */\n  SET NEW.a = 1;\nEND */;;\nDELIMITER ;\n"],
+    ["oracle", "oracle", "begin\n  execute immediate 'select 1\n-- all'; commit;\nend;\n/\n"],
+  ] as const)("%s formats a selection below a part that Format keeps", async (dialect, lang, part) => {
+    const text = `${part}select 1,2 from t`, m = doc(dialect, text), a = m.getPositionAt(part.length), b = m.getPositionAt(text.length), r = new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column);
+    expect(await range(lang)(m, r)).toEqual([{ range: r, text: "SELECT\n    1,\n    2\nFROM\n    t" }]);
+    // With the part in the selection, which stays as it is.
+    const all = m.getFullModelRange(), [edit] = await range(lang)(m, all);
+    expect(edit.text.endsWith("SELECT\n    1,\n    2\nFROM\n    t")).toBe(true);
+    expect(edit.text).toContain(part.trim());
+  });
+  it("formats a selection below SQL Server's dynamic SQL that ends in a comment", async () => {
+    const text = "declare @s nvarchar(max) = N'select 1\n-- where x = 1'; exec(@s);\nselect 1", m = doc("tsql", text), r = new fake.monaco.Range(3, 1, 3, 9);
+    rpc.mockResolvedValue({ text: "SELECT 1;" });
+    expect(await range("tsql")(m, r)).toEqual([{ range: r, text: "SELECT 1;" }]);
+  });
+  it("names the lines of a misplaced quote above the selection as they are in the whole text", async () => {
+    const text = "select 1;\ncreate function f() returns int as $$\nselect 'it\nit's, 2;\nselect 3;\n$$ language sql", m = doc("pg", text), a = m.getPositionAt(text.indexOf("select 3")), b = m.getPositionAt(text.indexOf("\n$$ language"));
+    toast.mockClear();
+    expect(await range("pgsql")(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The quote on line 4 ends a text that starts on line 3, /));
+  });
+
   it("does not format a selection that ends inside a string, a quoted name or rows", async () => {
     for (const [dialect, lang, text, what] of [
       ["pg", "pgsql", "select 'a  b@  c'", "a string"], ["tsql", "tsql", "select [a  b@  c]", "a quoted name"], ["mySql", "mysql", "select 'a -- b@  c'", "a string"], ["cql", "cql", "select \"a  b@  c\" from t", "a quoted name"],
