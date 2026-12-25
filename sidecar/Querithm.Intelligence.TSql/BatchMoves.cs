@@ -15,18 +15,19 @@ public static class BatchMoves
     static readonly System.Buffers.SearchValues<string> Words = System.Buffers.SearchValues.Create(
         ["CREATE", "INTO", "DROP", "TRAN", "EXEC", "COMMIT", "ROLLBACK", "GOTO", "IMPLICIT_", "ANSI_DEFAULTS", "NOEXEC", "PARSEONLY", "FMTONLY", "SHOWPLAN_"], StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>What a batch that is not read may do to transactions, by the words in it.</summary>
-    static readonly (string Word, What What)[] Told =
-    [
-        ("ROLLBACK", What.Rollback), ("COMMIT", What.Commit), ("TRAN", What.Begin), ("IMPLICIT_", What.Implicit), ("ANSI_DEFAULTS", What.Implicit),
-        ("NOEXEC", What.Skips), ("PARSEONLY", What.Skips), ("FMTONLY", What.Skips), ("SHOWPLAN_", What.Skips),
-    ];
+    /// <summary>What a batch that is not read may do, by the words in it (each begins with one of <see cref="Words"/>).</summary>
+    static readonly FrozenDictionary<string, What>.AlternateLookup<ReadOnlySpan<char>> Told = new Dictionary<string, What>
+    {
+        ["CREATE"] = What.Any, ["INTO"] = What.Any, ["DROP"] = What.Any, ["EXEC"] = What.Any, ["EXECUTE"] = What.Any, ["TRANSFER"] = What.Any, ["GOTO"] = What.Any,
+        ["ROLLBACK"] = What.Rollback, ["COMMIT"] = What.Commit, ["TRAN"] = What.Begin, ["TRANSACTION"] = What.Begin, ["IMPLICIT_TRANSACTIONS"] = What.Implicit, ["ANSI_DEFAULTS"] = What.Implicit,
+        ["NOEXEC"] = What.Skips, ["PARSEONLY"] = What.Skips, ["FMTONLY"] = What.Skips, ["SHOWPLAN_ALL"] = What.Skips, ["SHOWPLAN_TEXT"] = What.Skips, ["SHOWPLAN_XML"] = What.Skips,
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase).GetAlternateLookup<ReadOnlySpan<char>>();
 
     /// <summary>Reserved words that begin or end a statement: behind ROLLBACK none of them is the name of a savepoint.</summary>
     static readonly FrozenSet<string> Reserved = FrozenSet.Create(
         "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "END", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMIT", "ROLLBACK", "RAISERROR", "USE");
 
-    /// <summary>A longer batch is not read (a script of INSERTs, mostly): it may do anything.</summary>
+    /// <summary>A longer batch is not read (a script of INSERTs, mostly): it may do anything its words say.</summary>
     const int MaxText = 500_000;
 
     /// <summary>Ended: a ROLLBACK of all that is open, which no branch, jump or savepoint makes uncertain.</summary>
@@ -76,7 +77,8 @@ public static class BatchMoves
         Tok FirstOf(string text) => SqlLexer.Lex(text).Tokens.Find(t => t.Kind != TK.Punct || text[t.Start] != ';');
         var first = FirstOf(batch.Length > 4_096 ? batch[..4_096] : batch);
         if ((first.Length == 0 || first.End == 4_096) && batch.Length is > 4_096 and <= MaxText) first = FirstOf(batch); // behind a long comment, or cut
-        if (first.Length == 0 ? batch.Length > MaxText : first.Kind == TK.Quoted || first.Kind == TK.Word && first.Kw == null) moves.Add(new(0, What.Any));
+        var runs = first.Length == 0 ? batch.Length > MaxText : first.Kind == TK.Quoted || first.Kind == TK.Word && first.Kw == null;
+        if (runs) moves.Add(new(0, What.Any));
         if (!batch.AsSpan().ContainsAny(Words)) return moves;
         if (batch.Length > MaxText) return Unread();
         var tokens = SqlLexer.Lex(batch).Tokens;
@@ -105,8 +107,8 @@ public static class BatchMoves
                     else if ((Is(i, "NOEXEC") || Is(i, "PARSEONLY") || Is(i, "FMTONLY") || Is(i, "SHOWPLAN_ALL") || Is(i, "SHOWPLAN_TEXT") || Is(i, "SHOWPLAN_XML")) && On(i)) moves.Add(new(at, What.Skips));
                     break;
                 case "SELECT": selects = true; break;
-                case "INSERT" or "UPDATE" or "DELETE": selects = false; break;
-                case "MERGE": selects &= Is(i + 1, "JOIN"); break;
+                // Not the join hint or the function {fn INSERT(…)}.
+                case "INSERT" or "UPDATE" or "DELETE" or "MERGE": selects &= Is(i + 1, "JOIN") || i + 1 < tokens.Count && batch[tokens[i + 1].Start] == '('; break;
                 case "WHILE" or "TRY" or "RETURN": branches = true; break;
                 case "IF": branches |= !(Is(i + 1, "EXISTS") && i + 2 < tokens.Count && batch[tokens[i + 2].Start] != '('); break; // DROP … IF EXISTS name
                 case "GOTO": moves.Add(new(at, What.Goto)); branches = true; break;
@@ -138,13 +140,23 @@ public static class BatchMoves
         }
         return moves;
 
-        // Nothing is known but which words the batch has: it is too long, or the lexer lost its way in it.
+        // Nothing is known but which whole words the batch has, in a text or a comment too: it is too long, or the lexer lost its way in it.
         List<Move> Unread()
         {
-            List<Move> said = [new(0, What.Any), new(int.MaxValue, What.Any)];
-            foreach (var (word, what) in Told)
-                if (batch.Contains(word, StringComparison.OrdinalIgnoreCase)) said.Add(new(int.MaxValue, what));
-            return said;
+            var said = new HashSet<What>();
+            if (runs) said.Add(What.Any);
+            for (int found, at = 0; (found = batch.AsSpan(at).IndexOfAny(Words)) >= 0;)
+            {
+                var start = at + found;
+                for (at = start; at < batch.Length && SqlLexer.IsWordChar(batch[at]);) at++;
+                // Within a word, unless a number stands before it: 1DROP is two tokens.
+                if (start > 0 && SqlLexer.IsWordChar(batch[start - 1]) && !char.IsDigit(batch[start - 1])) continue;
+                if (Told.TryGetValue(batch.AsSpan(start, at - start), out var what)) said.Add(what);
+            }
+            if (!batch.Contains("BEGIN", StringComparison.OrdinalIgnoreCase)) said.Remove(What.Begin);
+            List<Move> all = [.. said.Select(what => new Move(int.MaxValue, what))];
+            if (said.Contains(What.Any)) all.Add(new(0, What.Any));
+            return all;
         }
 
         // A name in brackets may go on over the line's end, and so does a text in "…" under QUOTED_IDENTIFIER OFF: the lexer ends both there.

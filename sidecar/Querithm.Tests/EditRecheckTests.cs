@@ -536,6 +536,7 @@ public class EditRecheckTests
     [InlineData(false, "BEGIN TRAN; EXEC p", "PRINT \"to undo it:\nROLLBACK;\n\"", Select, "ROLLBACK")]
     [InlineData(false, "BEGIN TRAN; EXEC p", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
     [InlineData(true, "SET NOEXEC OFF", "BEGIN TRAN; EXEC p; ROLLBACK", Select)]
+    [InlineData(true, Select, "SELECT TransactionId AS [Txn\nno] FROM app.pay")] // seventh review
     public async Task Sql_server_only_the_transaction_the_rows_were_read_in_takes_their_edit(bool editable, params string[] batches)
     {
         await using var rig = SqlServerReader();

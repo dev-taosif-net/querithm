@@ -160,10 +160,16 @@ public sealed class TableMovesTests
             Add("mssql", $"SET {set} OFF", "");
         }
         Add("mssql", "ROLLBACK; SET PARSEONLY ON", "undone, skips"); // it acts while the batch is parsed
-        Add("mssql", "PRINT \"to undo it:\nROLLBACK;\n\"", "*, undone");
-        Add("mssql", "PRINT \"to undo it\"\"\nROLLBACK;\n\"", "*, undone");
+        Add("mssql", "PRINT \"to undo it:\nROLLBACK;\n\"", "undone");
+        Add("mssql", "PRINT \"to undo it\"\"\nROLLBACK;\n\"", "undone");
         // Behind such a text, or a name in brackets that goes over the line's end, nothing is known: only which words are there.
-        Add("mssql", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "*, skips");
+        Add("mssql", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "skips");
+        Add("mssql", "SELECT 1 AS [a\nb]; BEGIN /* x */ TRAN; ALTER SCHEMA b TRANSFER a.emp; COMMIT", "*, begins, commits");
+        Add("mssql", "SELECT 1 AS [a\nb], 1DROP TABLE emp", "*"); // a number and a word
+        Add("mssql", "sp_rename [a\nb], 'old'; COMMIT", "*, commits");
+        // Seventh review: words that only hold one of them, in a column's header over two lines, say nothing.
+        Add("mssql", "SELECT TransactionId AS [Txn\nno], drop_date, @into FROM app.pay -- transport", "");
+        Add("mssql", "SELECT id AS [Transaction\nno] FROM app.pay", "");
         Add("mssql", "PRINT \"x\nisn't\"; DROP TABLE emp; CREATE TABLE emp (id INT)", "*");
         Add("mssql", "PRINT \"a\nb\"", "");
         Add("mssql", "CREATE PROCEDURE p AS PRINT \"a\nb\"; EXEC q", "");
@@ -175,6 +181,7 @@ public sealed class TableMovesTests
         // Rows that go into a table that is there already.
         Add("mssql", "INSERT TOP (5) INTO emp SELECT * FROM x; UPDATE emp SET a = 1 OUTPUT inserted.id INTO log_emp; DELETE emp OUTPUT deleted.id INTO log_emp", "");
         Add("mssql", "SELECT id, (SELECT COUNT(*) FROM a INNER MERGE JOIN b ON a.id = b.id) AS n INTO emp FROM x", "emp");
+        Add("mssql", "SELECT {fn INSERT('abc', 1, 1, 'x')} AS a INTO emp FROM x", "emp");
         Add("mssql", "INSERT INTO log_emp OUTPUT inserted.id INTO ids SELECT id FROM x; SELECT id INTO emp FROM x", "emp");
         Add("mssql", "BEGIN DISTRIBUTED TRANSACTION; COMMIT TRANSACTION", "begins, commits");
         Add("mssql", "SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
