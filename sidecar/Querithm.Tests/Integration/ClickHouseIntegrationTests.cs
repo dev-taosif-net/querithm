@@ -346,13 +346,14 @@ public sealed class ClickHouseIntegrationTests
         var sid = await h.OpenAsync(TestClickHouse.Http());
         const string endless = "SELECT now64(9) AS t, number FROM system.numbers";
         const string wrapped = "SELECT * REPLACE (toString(`t`) AS `t`) FROM (\n" + endless + "\n)";
-        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = endless });
+        // Without a row limit: the default one ends the run by itself after 50,000 rows, on a quick server before the Cancel (CI, 2026-12-25).
+        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = endless, Options = new ExecuteOptions { MaxRows = 0 } });
         await WaitRunningAsync(wrapped);
         await WaitGoneAsync(endless, 3_000); // the first run, closed before its first row, is killed on the server
         var sw = Stopwatch.StartNew();
         await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
         var done = await h.Notifier.WaitDone(r.ExecutionId!, 30_000);
-        Assert.Equal(ExecState.Cancelled, done.State);
+        Assert.True(done.State == ExecState.Cancelled, $"{done.State}, truncated {done.Truncated}: {done.Error?.Message}");
         Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"cancel took {sw.Elapsed}");
         await WaitGoneAsync(wrapped);
         var next = await h.RunAsync(sid, "SELECT 'x' AS one");
