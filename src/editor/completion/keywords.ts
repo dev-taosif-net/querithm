@@ -139,6 +139,9 @@ export function reservedWords(dialect: Dialect): Set<string> {
   return RESERVED[dialect];
 }
 
+/** Every word that is reserved on some engine. */
+export const RESERVED_SOMEWHERE = new Set(Object.values(RESERVED).flatMap((words) => [...words]));
+
 /** Keywords that start a statement when met at paren depth 0 in the middle of another one (subject to context rules). */
 const TSQL_STMT = set(`
 SELECT INSERT UPDATE DELETE MERGE WITH DECLARE SET EXEC EXECUTE IF WHILE BEGIN END ELSE CREATE ALTER DROP USE

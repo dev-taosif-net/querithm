@@ -2077,8 +2077,14 @@ is gone or new, the script stays as it is and says so. So it does when an apostr
 does not know for a client's (`strayQuote`). The script then has a string over several lines, and some string in it either has a
 word that is no keyword directly behind it, or ends inside a comment when its text is read alone, while a string over several lines
 begins directly behind a word (`it's`) or that comment goes on behind the string: with a `*/`, with a statement's first word, or
-with a `;` and more code (not on SQL Server, whose scripts often hold SQL in strings). A `*/` that ends no comment is such a sign
-too. Parts that Format leaves as they are do not count: a client's lines, a `DELIMITER` block, a PL/SQL unit. CQL has both checks too.
+with a `;` and more code (not on SQL Server, whose scripts often hold SQL in strings). With both apostrophes on one line no
+string is a long one (`REM don't run, it's old; delete from b;`): there the script is refused when a word stands directly
+behind a string, or the string begins directly behind a word as an apostrophe does (`don't run, the users'`,
+`the users', the dogs'`), and the line goes on in such a way (a word that is reserved on some engine counts for neither, as
+in `like't%'escape'!'`, but for `the user's list`); when a word stands directly behind a string whose text ends in a comment;
+and on MySQL when that text goes on behind a `\'` that ends the string under NO_BACKSLASH_ESCAPES (`'C:\', 1 -- it's`). Of a
+selection only its own lines are looked at for these. A `*/` that ends no comment is such a sign too. Parts that Format
+leaves as they are do not count: a client's lines, a `DELIMITER` block, a PL/SQL unit. CQL has both checks too.
 A text the library cannot read stays as it is, with the first line of its message (the rest is its grammar). Format Selection
 refuses, on every engine, a selection that starts or ends inside a comment, a string or a quoted name: laid out alone, the rest of
 a comment would be code. The `$$` body of a PostgreSQL or CockroachDB function or DO block is SQL and may be selected in part; any

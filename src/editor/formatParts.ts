@@ -3,9 +3,9 @@
 // lines (clientLines.ts) and the rows below a statement as SQL, so they stay as written and only the SQL between them is laid
 // out. The boundaries are the tier-1 lexer's (§15 rule 6).
 import type { Dialect } from "../ipc/contract";
-import { ClientLines, lineBreak, rowsReader, type Span } from "./completion/clientLines";
-import { clientOf, firstStartingAtOrAfter, getStream, rowsWordOf, tokenize, type Token } from "./completion/lexer";
-import { NEWLINE_VERBS } from "./completion/keywords";
+import { ClientLines, lineEnd, rowsReader, type Span } from "./completion/clientLines";
+import { clientOf, firstStartingAtOrAfter, getStream, isSpace, rowsWordOf, tokenize, type Token } from "./completion/lexer";
+import { NEWLINE_VERBS, RESERVED_SOMEWHERE } from "./completion/keywords";
 import { oracleStatements } from "./completion/oracleStatements";
 import { lastStartingBefore } from "./completion/scanner";
 
@@ -99,13 +99,20 @@ export function formatBetween(text: string, parts: readonly Span[], layOut: (sql
  *   `it's` does, or the comment goes on behind the string: with a `*\/`, or on the `--` line with a statement's first word or with
  *   a `;` and more code. SQL Server's scripts often hold SQL in strings (`N'select 1⏎-- x'; exec (@s);`): there the comment going
  *   on does not count.
+ * With both apostrophes on one line no string is a long one: `REM don't run, it's old; delete from b;`. There the text is refused when
+ * - a word stands directly behind a string, or the string begins behind one as an apostrophe does (`isProse`), and the line goes on
+ *   with a statement's first word or with a `;` and more code,
+ * - or a word stands directly behind a string whose text ends in a comment (`'C:\', 1 -- it's old`),
+ * - or, on MySQL, a string may end at a `\'` in it, as under NO_BACKSLASH_ESCAPES: then the two signs above count on its line.
  * So is a text with a `*\/` in its code. What Format leaves as it is may hold anything (`keptParts`, a PL/SQL unit).
- * A selection goes from `from` to `until`: strings behind it are not looked at, and a part that it cuts is not left as it is.
+ * A selection goes from `from` to `until`: strings behind it are not looked at, nor the signs of one line above it, below which
+ * everything is read right again; and a part that it cuts is not left as it is.
  * `above`: what stands before `text`, for the numbers of its lines.
  */
 export function strayQuote(text: string, dialect: Dialect, from = text.length, until = text.length, above = ""): string | undefined {
   const { code, comments } = getStream(text, dialect), lineOf = (offset: number) => (above + text.slice(0, offset)).split("\n").length;
-  let parts: Span[] | undefined, executable: number | undefined, close = -1, open = -1, nl = -1, several = false, astray = false;
+  let parts: Span[] | undefined, executable: number | undefined, close = -1, open = -1, nl = -1, doubt = -1, several = false, astray = false;
+  const selected = from < until ? from : 0;
   const isString = (t: Token) => t.kind === "string" && !t.data;
   const isLong = (t: Token) => text.slice(t.start, t.end).includes("\n");
   const kept = (t: Token) => {
@@ -130,10 +137,14 @@ export function strayQuote(text: string, dialect: Dialect, from = text.length, u
   /** The first token behind token `i` that passes `test`. `i` only grows, so each token is looked at once. */
   const firstBehind = (test: (k: number) => boolean) => { let at = -1; return (i: number) => { if (at <= i) for (at = i + 1; at < code.length && !test(at);) at++; return at; }; };
   const semicolon = firstBehind((k) => isSemicolon(code[k])), statement = firstBehind((k) => beginsStatement(code, k));
+  /** The end of the line on which token `i` ends. */
+  const lineEndOf = (i: number) => (nl = nl < code[i].end ? lineEnd(text, code[i].end) : nl);
   /** Whether a statement, or more code behind a `;`, stands on the line on which token `i` ends. */
-  const goesOn = (i: number) => {
-    if (nl < code[i].end) nl = lineBreak(text, code[i].end);
-    return Math.min(code[statement(i)]?.start ?? nl, code[semicolon(i) + 1]?.start ?? nl) < nl;
+  const goesOn = (i: number) => Math.min(code[statement(i)]?.start ?? text.length, code[semicolon(i) + 1]?.start ?? text.length) < lineEndOf(i);
+  /** Whether the text of string `i`, from `begin` on, ends in a comment that goes on behind the string. */
+  const cutsComment = (i: number, begin?: number) => {
+    const found = cutComment(text, code[i], astray, dialect, begin);
+    return !!found && (astray || (dialect !== "tsql" && (found.open ? closesNone(code[i]) : goesOn(i))));
   };
   /** Whether a `*\/` at `at` may end MySQL's `/*! … *\/`: the lexer ends that at the first one, a comment's in it. */
   const endsExecutable = (at: number) => {
@@ -149,13 +160,16 @@ export function strayQuote(text: string, dialect: Dialect, from = text.length, u
     const t = code[i];
     if (t.value === "*" && code[i + 1]?.value === "/" && code[i + 1].start === t.end && !kept(t) && !endsExecutable(t.start))
       return `Line ${lineOf(t.start)} ends a comment that begins nowhere. Check the quotes and comments above it to format the text.`;
-    if (!several || !isString(t) || t.open) continue;
+    if (!isString(t) || t.open) continue;
     const word = !t.tag && isWordChar(text.charCodeAt(t.end)) && code[i + 1]?.kind !== "keyword";
-    if (!word) {
-      const found = cutComment(text, t, astray, dialect);
-      if (!found || (!astray && (dialect === "tsql" || !(found.open ? closesNone(t) : goesOn(i))))) continue;
-    }
-    if (kept(t)) continue;
+    const early = dialect === "mySql" ? earlyEnd(text, t) : undefined;
+    if (early) doubt = lineEndOf(i);
+    // The signs of one line, where the selection reaches that line.
+    const onLine = () => lineEndOf(i) > selected && (
+      (word && !goesWithString(code, i + 1) && (!!early || (hasLetter(text, t) && goesOn(i)) || !!cutComment(text, t, false, dialect)))
+      || (t.start < doubt && (cutsComment(i) || (!!early && cutsComment(i, early))))
+      || (isProse(text, code, i, dialect) && goesOn(i)));
+    if (!(several && (word || cutsComment(i))) && !onLine() || kept(t)) continue;
     const last = lineOf(t.end), first = lineOf(t.start);
     return last === first ? `A quote on line ${last} may stand in a comment. Check the quotes up to that line to format the text.`
       : `The quote on line ${last} ends a text that starts on line ${first}, ${word ? "and a word follows it directly" : "but it may stand in a comment"}. Check the quotes on both lines to format the text.`;
@@ -173,8 +187,8 @@ const partsLeftAlone = (text: string, dialect: Dialect): Span[] =>
  * comment counts only as people write one: with a word in it, and behind a blank or a `;`. `'-----'`, `'-- done'`, `'image/*'`,
  * `'a--b'`, `'Apt. #4'` and a URL's `//` or `#` are values, and `/*+` begins a hint.
  */
-function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect): Token | undefined {
-  const end = t.end - (t.tag ?? 1), begin = opening(text, t), nl = text.slice(begin, end).indexOf("\n");
+function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect, begin = opening(text, t)): Token | undefined {
+  const end = t.end - (t.tag ?? 1), nl = text.slice(begin, end).indexOf("\n");
   const lastIn = (from: number) => {
     const own = text.slice(from, end), last = tokenize(own, dialect).at(-1);
     if (last?.kind !== "comment" || last.end < own.length || !(last.line || last.open)) return undefined;
@@ -187,6 +201,67 @@ function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect): 
     return undefined;
   };
   return nl < 0 ? lastIn(begin) : lastIn(text.lastIndexOf("\n", end - 1) + 1) ?? lastIn(begin + nl + 1) ?? lastIn(begin);
+}
+
+/** What an apostrophe is followed by inside an English word: `don't`, `it's`, `we're`. */
+const ENDINGS = new Set(["t", "s", "re", "ll", "ve", "d", "m"]);
+/** Letters that some engine's string begins with: `N'…'`, `E'…'`, `X'…'`. */
+const PREFIXES = new Set(["N", "E", "X", "B", "Q", "NQ"]);
+/** What the word before an apostrophe inside a word ends in when it has more than three letters: `jusqu'à`, `dell'acqua`. */
+const ELIDED = ["QU", "LL", "AUJOURD"];
+/** Words that SQL also writes directly before or behind a string (`like'%a'escape'!'`), whether or not the engine's lexer knows them. */
+const AROUND_STRINGS = new Set([...RESERVED_SOMEWHERE, "UESCAPE", "DELIMITER", "TIME", "TIMESTAMP", "TIMESTAMPTZ", "TEXT", "JSON", "JSONB", "PASSWORD", "NULLS",
+  "PRECEDING", "FOLLOWING", "FIRST", "LAST", "AFTER", "ENGINE", "CHARSET", "HEADER", "YEAR", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"]);
+/** Punctuation that stands behind a word, and so behind its apostrophe. */
+const MARKS = ".,;:!?)]}-/\u2013\u2014\u2026";
+const goesWithString = (code: Token[], k: number): boolean => code[k]?.kind === "keyword" || AROUND_STRINGS.has(wordAt(code, k));
+
+/**
+ * Whether string `i`, on one line, looks like what stands between two apostrophes of a line that is no SQL. It begins directly behind
+ * a word, and with
+ * - such an ending (`don't run, the users'`),
+ * - a blank, also behind punctuation (`the users' list, the dogs'`, `the users', the dogs'`), or punctuation behind a plural (`users'/dogs'`),
+ * - or a word and more words behind a short one (`O'Brien and the users'`, `l'heure d'été`; not `password'my secret word'`).
+ * Behind a number no string stands in SQL (`5'10, 6'2`).
+ * SQL has `N'some text'`, `date'2024-01-01'`, `point'(1, 2)'` and, behind some words, `then'some text'` and `like't%'`: there only
+ * what follows a noun counts (`the user's list`, `the rows' order`).
+ */
+function isProse(text: string, code: Token[], i: number, dialect: Dialect): boolean {
+  const t = code[i], word = wordAt(code, i - 1);
+  if (t.tag || !i || !behindWord(text, t.start, dialect) || PREFIXES.has(word)) return false;
+  const from = opening(text, t), own = text.slice(from, t.end - 1), sql = goesWithString(code, i - 1);
+  if (own.includes("\n")) return false;
+  if (code[i - 1].kind === "number") return true;
+  const blank = (k: number) => k < own.length && isSpace(own.charCodeAt(k));
+  let end = 0, mark = 0;
+  while (isWordChar(own.charCodeAt(end)) && !MARKS.includes(own[end])) end++;
+  const ending = own.slice(0, end).toLowerCase();
+  if (end < own.length && ENDINGS.has(ending) && (!sql || (ending === "s" && (blank(end) || (MARKS.includes(own[end]) && blank(end + 1)))))) return true;
+  if (end) {
+    if (sql || isDigit(own.charCodeAt(0)) || (word.length > 3 && !ELIDED.some((e) => word.endsWith(e)))) return false;
+    for (let k = end; k < own.length; k++) if (blank(k)) return true;
+    return false;
+  }
+  const plural = word.length > 2 && word.endsWith("S");
+  if (sql && !plural) return false;
+  while (mark < own.length && MARKS.includes(own[mark])) mark++;
+  const c = own.charCodeAt(mark);
+  if (!blank(mark)) return plural && mark > 0 && isWordChar(c) && !isDigit(c);
+  // `separator', '` holds no word.
+  while (mark < own.length && !isWordChar(own.charCodeAt(mark))) mark++;
+  return mark < own.length;
+}
+
+/** Whether string `t` holds a letter: behind `'1'` a word may stand directly (`interval'1'day`). */
+function hasLetter(text: string, t: Token): boolean {
+  for (let k = opening(text, t); k < t.end - 1; k++) if (isWordChar(text.charCodeAt(k)) && !isDigit(text.charCodeAt(k))) return true;
+  return false;
+}
+
+/** MySQL: where string `t` ends under NO_BACKSLASH_ESCAPES, behind the first `\'` in it, if what follows can stand behind a string (`'C:\', 1`). */
+function earlyEnd(text: string, t: Token): number | undefined {
+  const own = text.slice(t.start, t.end - 1), k = own.indexOf("\\" + text[t.end - 1]) + 2;
+  return k > 1 && k < own.length && " \t\r\n,;)".includes(own[k]) ? t.start + k : undefined;
 }
 
 /** Where a string's text begins, behind its prefix and quote or its `$tag$`. */
@@ -216,7 +291,8 @@ function beginsStatement(code: Token[], k: number): boolean {
   return !before || (before.kind !== "operator" && !["(", ",", "."].includes(before.value) && !GOES_BEFORE.has(wordAt(code, k - 1)));
 }
 
-const isWordChar = (c: number): boolean => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c > 127;
+const isDigit = (c: number): boolean => c >= 48 && c <= 57;
+const isWordChar = (c: number): boolean => isDigit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || (c > 127 && !isSpace(c));
 
 /**
  * Whether two texts hold the same comments, strings and quoted names, in the same order. A layout moves only what stands between
