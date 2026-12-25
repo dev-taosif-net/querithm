@@ -25,8 +25,11 @@ public sealed class JoinedResultFileEngineTests
         """;
 
     sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, CapturingNotifier notifier,
-        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, string sid, string path) : IAsyncDisposable
+        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, Func<Task> readMetadata, string sid, string path) : IAsyncDisposable
     {
+        /// <summary>Reads the metadata again and waits for it: a read that began before is not taken for it.</summary>
+        public Task ReadMetadata() => readMetadata();
+
         /// <summary>
         /// The run's final edit verdict: after a CREATE the first one may say "checking", until the metadata was read again.
         /// With <paramref name="first"/>, the one that came with the rows.
@@ -70,8 +73,12 @@ public sealed class JoinedResultFileEngineTests
             var h = new SqliteHost();
             var path = h.NewDatabase(setup: Setup);
             var (p, sid) = await h.OpenFileAsync(path, FileAccessMode.ReadWrite);
-            await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "main", SessionId = sid, Full = true });
-            await h.Services.Metadata.WaitAsync(p.Id, "main", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+            async Task ReadMetadata()
+            {
+                await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "main", SessionId = sid, Full = true });
+                await h.Services.Metadata.WaitAsync(p.Id, "main", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+            }
+            await ReadMetadata();
             return new Tab(h, async sql => { var r = await h.RunAsync(sid, sql); return (r.Item1, r.Item3); },
                 h.Notifier, x => h.Rpc.DataApplyPatch(x),
                 sql =>
@@ -81,15 +88,19 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, sid, path);
+                }, ReadMetadata, sid, path);
         }
         else
         {
             var h = new DuckDbHost();
             var path = h.NewDatabase("staff.duckdb", Setup);
             var (p, sid) = await h.OpenFileAsync(path, FileAccessMode.ReadWrite);
-            await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "staff", SessionId = sid, Full = true });
-            await h.Services.Metadata.WaitAsync(p.Id, "staff", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+            async Task ReadMetadata()
+            {
+                await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "staff", SessionId = sid, Full = true });
+                await h.Services.Metadata.WaitAsync(p.Id, "staff", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+            }
+            await ReadMetadata();
             return new Tab(h, async sql => { var r = await h.RunAsync(sid, sql); return (r.Item1, r.Item3); },
                 h.Notifier, x => h.Rpc.DataApplyPatch(x),
                 sql =>
@@ -99,7 +110,7 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, sid, path);
+                }, ReadMetadata, sid, path);
         }
     }
 
@@ -217,13 +228,15 @@ public sealed class JoinedResultFileEngineTests
     {
         await using var tab = await Open("duckdb");
         await tab.Do("CREATE SCHEMA s2; CREATE TABLE s2.emp (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO s2.emp VALUES (1, 'second')");
+        // Until the metadata has s2's new table, its rows are read-only after USE s2 (CI, 2026-12-25, on the slowest runner; docs/OPEN-ITEMS.md).
+        await tab.ReadMetadata();
         // The name in two schemas means the current one (it was refused until 2026-12-16: which one was not known).
         var (id, edit) = await tab.Run("SELECT id, name FROM emp WHERE id = 1");
-        Assert.Equal((true, "main"), (edit.Editable, edit.Schema));
+        Assert.Equal((true, "main", null), (edit.Editable, edit.Schema, edit.Reason));
         Assert.True((await tab.Update(id, 0, "1", "name", "boss", "chief")).Ok);
         await tab.Do("USE s2");
         (id, edit) = await tab.Run("SELECT id, name FROM emp WHERE id = 1");
-        Assert.Equal((true, "s2"), (edit.Editable, edit.Schema));
+        Assert.Equal((true, "s2", null), (edit.Editable, edit.Schema, edit.Reason));
         Assert.True((await tab.Update(id, 0, "1", "name", "second", "2nd")).Ok);
         Assert.Equal("1:chief,2:ann,3:bob", tab.Employees());
         Assert.Equal("2nd", tab.Scalar("SELECT name FROM s2.emp"));
@@ -232,6 +245,23 @@ public sealed class JoinedResultFileEngineTests
         await tab.Do("SET search_path = 's2,main'");
         Assert.StartsWith("Read-only: which schema's emp", (await tab.Run("SELECT id, name FROM emp")).Edit.Reason);
         Assert.True((await tab.Run("SELECT id, title FROM main.dept")).Edit.Editable);
+    }
+
+    /// <summary>
+    /// Rows of main.emp stay main's when the same run makes an emp in s2 after them, which the metadata read after the run has.
+    /// Guards the rule that a name only main has is refused for good: decided again, these rows were editable as s2.emp's.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_rows_of_main_are_not_edited_as_a_table_the_current_schema_got_after_them()
+    {
+        await using var tab = await Open("duckdb");
+        await tab.Do("CREATE SCHEMA s2; USE s2");
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp ORDER BY id; CREATE TABLE s2.emp (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO s2.emp SELECT id, name FROM main.emp");
+        Assert.False(edit.Editable, edit.Schema);
+        Assert.StartsWith("Read-only: which schema's emp the search path reaches is not known", edit.Reason);
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"));
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM s2.emp WHERE id = 1"));
+        Assert.Equal("1:boss,2:ann,3:bob", tab.Employees());
     }
 
     [Fact]
