@@ -1185,6 +1185,15 @@ describe("formatting providers", () => {
       expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^A quote on line \d may stand in a comment\. /));
     }
   });
+  it("refuses a selection between two lines with an apostrophe each, and lays out one below them", async () => {
+    const text = "print don't run this\nselect a from t where a like '%a   b%';\nprint the users' list;\nselect 1,2 from t;", m = doc("duckDb", text);
+    const select = (part: string) => { const a = m.getPositionAt(text.indexOf(part)), b = m.getPositionAt(text.indexOf(part) + part.length); return range("duckdb")(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)); };
+    toast.mockClear();
+    expect(await select("select a from t where a like '%a   b%';")).toEqual([]);
+    expect(await select("print the users' list;\nselect 1,2 from t;")).toEqual([]);
+    expect(toast).toHaveBeenCalledTimes(2);
+    expect((await select("select 1,2 from t;"))[0].text).toMatch(/^SELECT\s+1,\s+2\s+FROM\s+t;$/);
+  });
   it("sees a misplaced quote by what stands below the selection too", async () => {
     const text = "help 'til\nselect '%' from t;\n-- the users' and dogs' food; delete from b;\nselect 1;", m = doc("mySql", text), a = m.getPositionAt(text.indexOf("'%'") + 1), b = m.getPositionAt(text.indexOf(" dogs"));
     toast.mockClear();
