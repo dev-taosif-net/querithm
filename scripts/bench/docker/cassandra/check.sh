@@ -39,6 +39,8 @@ check "querithm_ro is refused querithm_private" "has no SELECT permission" cql r
 
 count_rows() { cql admin -f /tmp/querithm/rows_summary.cql | awk '/[Ee]rr/ { print } $2 == "|" && $1 ~ /^[0-9]+$/ { n += $1 } END { print "[" n "]" }'; } # setup.sh wrote the file
 check "the 1,000,000-row table is complete" "[1000000]" count_rows
+estimated() { cql admin -e "SELECT mean_partition_size, partitions_count FROM system.size_estimates WHERE keyspace_name = 'querithm_bench' AND table_name = 'rows_1m'" | awk '$2 == "|" && $1 ~ /^[1-9][0-9]*$/ && $3 ~ /^[1-9]/ { n = 1 } /[Ee]rr/ { print } END { print "[" n+0 "]" }'; }
+check "the server has estimated its size" "[1]" estimated
 check "the 600 tables of 15 columns" "9000" cql admin -e "SELECT COUNT(*) FROM system_schema.columns WHERE keyspace_name = 'querithm_600'"
 # The option that makes them quickly belongs to the start that makes them: with it a server forgets its schema when it is killed.
 # [another option was seen, this one was seen]

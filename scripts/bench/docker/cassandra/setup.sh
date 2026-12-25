@@ -178,5 +178,8 @@ GRANT SELECT ON KEYSPACE "QuerithmMixed" TO querithm_ro;
 CQL
 cql admin -f "$work/grants.cql"
 signs_in ro || { cat "$work/ro.error" >&2; fail "querithm_ro cannot sign in"; }
+# The server estimates the sizes of tables 30 s after its start and then every 5 minutes: until then rows_1m has no estimate, or
+# one of 0 bytes from when its rows were still in memory. Querithm chooses the page of an aggregate by them.
+nodetool refreshsizeestimates
 touch /tmp/querithm-ready
 say "ready"

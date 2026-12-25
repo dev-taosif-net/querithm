@@ -426,11 +426,9 @@ public sealed class CassandraIntegrationTests
             return cmd.AggregatePage;
         }
         Assert.Equal(100, await PageOf("n", "p = 1", (null, "n")));
-        // The server renews its estimates every 5 minutes: a fixture that has just started has none for this table yet.
-        var estimated = (await h.OkAsync(sid, "SELECT mean_partition_size FROM system.size_estimates WHERE keyspace_name = 'querithm_bench' AND table_name = 'rows_1m'")).First();
-        var page = await PageOf("querithm_bench.rows_1m", "bucket = 1", ("querithm_bench", "rows_1m"));
-        if (estimated.Length == 0) Assert.Equal(100, page);
-        else Assert.InRange(page, 200, 5_000);
+        // The fixture's setup.sh has the server estimate this table before it is ready (about 87,000 bytes a partition, so 383 rows);
+        // left to the server, the estimate could be 0 bytes for the first 5 minutes (CI, 2026-12-25).
+        Assert.InRange(await PageOf("querithm_bench.rows_1m", "bucket = 1", ("querithm_bench", "rows_1m")), 200, 5_000);
     });
 
     // ---------------------------------------------------------------- a keyspace belongs to its tab
