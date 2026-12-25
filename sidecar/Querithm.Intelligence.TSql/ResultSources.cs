@@ -37,6 +37,8 @@ public static class ResultSources
         public bool Firm { get; init; }
         /// <summary>A table the batch made before this statement, when that names a table without its schema.</summary>
         public string? Made { get; init; }
+        /// <summary>Where the statement stands in the batch.</summary>
+        public (int Start, int End) At { get; init; }
     }
 
     /// <summary>
@@ -101,6 +103,25 @@ public static class ResultSources
     /// </summary>
     public static string? NamesAfterACreate(string batchText, SchemaSnapshot snapshot, int resultInBatch, bool inDoubt) =>
         Sets(batchText, snapshot) is { } batch && resultInBatch >= 0 && resultInBatch < batch.Sets.Count && (inDoubt || !DefaultIsDbo(snapshot)) ? batch.Sets[resultInBatch].Made : null;
+
+    static readonly SchemaSnapshot Nothing = new() { ProfileId = "", Database = "", Fks = [], Objects = [] };
+
+    /// <summary>
+    /// Which table names the batch may give to another table (<see cref="IDbProvider.MovesTables"/>): from its first statement on, or
+    /// from the one after data result set <paramref name="afterResult"/>, and then only names that set's own statement holds.
+    /// </summary>
+    public static TableMoves MovesTables(string batchText, SchemaSnapshot? snapshot, int afterResult)
+    {
+        if (afterResult < 0) return BatchMoves.Read(batchText, -1);
+        // A set no statement is known for is not edited, whatever the metadata says.
+        if (Sets(batchText, snapshot ?? Nothing) is not { } batch || afterResult >= batch.Sets.Count) return TableMoves.None;
+        var (start, end) = batch.Sets[afterResult].At;
+        var moves = BatchMoves.Read(batchText, end);
+        return moves with { Names = Held(moves.Names), Before = moves.Before is { } before ? before with { Names = Held(before.Names) } : null };
+
+        IReadOnlyList<(string? Schema, string Name)> Held(IReadOnlyList<(string? Schema, string Name)> names) =>
+            names.Count == 0 ? names : [.. names.Where(n => n.Name.Contains(']') || n.Name.Contains('"') || batchText.AsSpan(start, end - start).Contains(n.Name, StringComparison.OrdinalIgnoreCase))];
+    }
 
     static bool DefaultIsDbo(SchemaSnapshot? snapshot) => snapshot?.SearchPath is [{ } first, ..] && first.Equals("dbo", StringComparison.OrdinalIgnoreCase);
 
@@ -202,6 +223,7 @@ public static class ResultSources
         string? _current = database;
         bool _mayAdd, _asOther, _returned;
         string? _made;
+        (int Start, int End) _at;
         /// <summary>A RETURN stands where it may run or not.</summary>
         public bool MayEnd { get; private set; }
 
@@ -209,7 +231,7 @@ public static class ResultSources
         {
             if (!string.Equals(_current, database, StringComparison.OrdinalIgnoreCase)) set = new Set(null, $"the batch reads database {_current} here (USE), not this tab's database ({database})");
             else if (_asOther && set.Bare) set = new Set(null, "the batch runs as another user here (EXECUTE AS), whose default schema may hold another table of that name — write the table with its schema");
-            Sets.Add(set with { Firm = !_mayAdd, Made = set.Bare ? _made : null });
+            Sets.Add(set with { Firm = !_mayAdd, Made = set.Bare ? _made : null, At = _at });
             // A set of an earlier setting (SET STATISTICS PROFILE) is told from a statement's by its columns; where those are not
             // predicted, what follows needs the batch's whole count.
             _mayAdd |= set.Columns == null || set.Columns.All(c => c.Name == null);
@@ -228,6 +250,7 @@ public static class ResultSources
 
         bool Step(TSqlStatement stmt)
         {
+            _at = (stmt.StartOffset, stmt.StartOffset + stmt.FragmentLength);
             switch (stmt)
             {
                 case SelectStatement s:

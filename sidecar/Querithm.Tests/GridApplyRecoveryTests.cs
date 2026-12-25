@@ -82,6 +82,8 @@ public class GridApplyRecoveryTests
 
         /// <summary>The running Apply's execution id (known before its first statement).</summary>
         public volatile string? Id;
+        /// <summary>CockroachDB's, for its transaction_status.</summary>
+        bool _crdbOpen;
         /// <summary>Patch statements (not BEGIN, savepoints or state reads) run so far.</summary>
         public int Writes;
         /// <summary>What a patch statement does: null = succeeds; the argument is its 1-based position.</summary>
@@ -128,6 +130,12 @@ public class GridApplyRecoveryTests
             }
             BeforeTx?.Invoke(sql, ct);
             if (FailTx(sql) is { } fail) throw fail;
+            if (Engine == "crdb")
+            {
+                if (sql.StartsWith("BEGIN", StringComparison.Ordinal)) _crdbOpen = true;
+                else if (sql is "COMMIT" or "ROLLBACK") _crdbOpen = false;
+                return Task.FromResult(sql.Contains("transaction_status") ? FakeResult.Value(_crdbOpen ? "Open" : "NoTxn") : FakeResult.None);
+            }
             if (Engine != "mysql") return Task.FromResult(FakeResult.None);
             // MySQL: performance_schema records this connection's transactions; the event says whether one is open.
             if (sql == MySqlTransactions.InstrumentedSql.Trim()) return Task.FromResult(FakeResult.Value(1));
@@ -547,6 +555,56 @@ public class GridApplyRecoveryTests
         Assert.Single(log, x => x == "BEGIN TRANSACTION");
         Assert.DoesNotContain("COMMIT TRANSACTION", log);
         Assert.Equal(TxState.Open, s.TxState);
+    }
+
+    /// <summary>
+    /// The statements name the table to the server, and the metadata the verdict came from may be older than a RENAME: the server says
+    /// whether the name still is the table with that id, once, in the write's own transaction and before the first row. Another one is
+    /// refused with nothing written, and the user's transaction stays. Where ids are made of names there is nothing to ask.
+    /// </summary>
+    [Theory]
+    [InlineData("mssql", false)]
+    [InlineData("mssql", true)]
+    [InlineData("pg", false)]
+    [InlineData("pg", true)]
+    [InlineData("crdb", false)]
+    [InlineData("crdb", true)]
+    [InlineData("mysql", false)] // stands for every engine whose ids are the server's own (Oracle), by its transaction control
+    [InlineData("mysql", true)]
+    public async Task A_name_that_is_another_table_now_is_refused_before_anything_is_written(string engine, bool inTransaction)
+    {
+        await using var rig = new Rig(engine);
+        var s = rig.Open();
+        var asked = new List<(string, long, int)>();
+        var still = true;
+        rig.Provider.StillTable = (table, id) => { asked.Add((table, id, rig.Writes)); return still; };
+        var (edit, patch) = rig.Inserts(s, 2);
+        if (inTransaction) await rig.Sessions.TxAsync(s.Id, "begin", default);
+        Assert.True((await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait)).Result.Ok);
+        Assert.Equal([("t", 1L, 0)], asked);
+
+        still = false;
+        var writes = rig.Writes;
+        var (run, _) = await rig.ApplyAsync(s, edit, patch);
+        var e = await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait));
+        Assert.Equal("schemaChanged", e.Code);
+        Assert.Contains(inTransaction ? "Commit or roll back your transaction" : "Refresh the schema", e.Message);
+        Assert.Equal(writes, rig.Writes);
+        Assert.Equal(inTransaction ? TxState.Open : TxState.None, s.TxState);
+
+        // Third review: a question the server fails (a lock timeout) says nothing of the table. The patch fails with the server's own words.
+        rig.Provider.StillTable = (_, _) => throw new ServerError("Lock request time out period exceeded.");
+        var result = (await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait)).Result;
+        Assert.Equal((false, "Lock request time out period exceeded."), (result.Ok, result.Error));
+        Assert.Equal(writes, rig.Writes);
+        Assert.Equal(inTransaction ? TxState.Open : TxState.None, s.TxState);
+        rig.Provider.StillTable = (table, id) => { asked.Add((table, id, rig.Writes)); return still; };
+
+        // Ids made of names (SQLite, DuckDB, the MySQL family): not asked.
+        asked.Clear();
+        rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = true };
+        Assert.True((await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait)).Result.Ok);
+        Assert.Empty(asked);
     }
 
     /// <summary>

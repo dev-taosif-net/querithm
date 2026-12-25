@@ -59,6 +59,7 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
         FixedCommandTimeoutS = 0,
         CancelsOnlyThroughProvider = true,
         DatabaseNotReported = true,
+        ObjectIdsAreNames = true,
     };
 
 

@@ -15,12 +15,15 @@ export function editInfo(executionId: string, resultIndex: number): ResultEditIn
   return useExecutions.getState().views[executionId]?.edits?.[resultIndex];
 }
 
-/** The staging of an editable result set, created on first use. */
+/**
+ * The staging of an editable result set, created on first use. A verdict can be taken back while the run goes on (a later
+ * statement replaced the table): changes staged before that stay, to be discarded; the sidecar refuses to apply them.
+ */
 export function stagingFor(executionId: string, rs: ArrowResultSet, engine: Engine): GridStaging | undefined {
   const edit = editInfo(executionId, rs.index);
-  if (!edit?.editable) return undefined;
   const key = stagingKey(executionId, rs.index);
   let s = stagings.get(key);
+  if (!edit?.editable) return s?.hasChanges ? s : undefined;
   if (!s) stagings.set(key, (s = new GridStaging(edit, rs, engine)));
   return s;
 }

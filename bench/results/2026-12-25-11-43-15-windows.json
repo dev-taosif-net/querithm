@@ -1,0 +1,181 @@
+{
+  "date": "2026-12-25T11:43:15.659Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11cold.mysql": {
+      "metric": "MySQL: execute → first batch on a cold pool connection (TCP, TLS, login, identity read, SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 12.31,
+      "pass": true,
+      "samples": [
+        147.5,
+        19.4,
+        14.9,
+        12.4,
+        12.1,
+        13.3,
+        12.1,
+        11.7,
+        11.7,
+        10.7,
+        10.6,
+        9.3,
+        12.7,
+        12.4,
+        12.3
+      ]
+    },
+    "8.mysql": {
+      "metric": "MySQL: database switch on an existing connection (COM_INIT_DB, median)",
+      "unit": "ms",
+      "target": 20,
+      "value": 1.48,
+      "pass": true,
+      "samples": [
+        18.566800000000512,
+        1.6351999999997133,
+        1.1683000000002721,
+        1.228399999999965,
+        1.5615999999999985,
+        1.9765999999999622,
+        2.1689000000005763,
+        1.481699999999364,
+        1.1300000000001091,
+        1.106999999999971
+      ]
+    },
+    "9.mysql": {
+      "metric": "MySQL: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 10.68,
+      "pass": true,
+      "objects": 950,
+      "samples": [
+        85.2497000000003,
+        10.2954000000027,
+        10.682800000002317,
+        10.868099999999686,
+        9.751799999998184
+      ]
+    },
+    "10.mysql": {
+      "metric": "MySQL: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 80.61,
+      "pass": true,
+      "samples": [
+        108.5622000000003,
+        77.83379999999306,
+        82.61009999999806,
+        80.60700000000361,
+        74.29439999999886
+      ]
+    },
+    "15.mysql": {
+      "metric": "MySQL: cancel latency (KILL QUERY on a side connection)",
+      "unit": "ms",
+      "target": 500,
+      "value": 33.21,
+      "pass": true,
+      "samples": [
+        39.17190000000119,
+        19.40009999999893,
+        33.21050000000105,
+        37.071100000001024,
+        21.259100000002945
+      ]
+    },
+    "5.mysql": {
+      "metric": "MySQL: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 15.87,
+      "pass": true,
+      "p95": 15.869200000001001,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "20.mysql": {
+      "metric": "MySQL: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 2.2,
+      "pass": true,
+      "samples": [
+        22.909400000004098,
+        2.493399999999383,
+        1.9563000000052853,
+        2.0996999999988475,
+        2.6022999999986496,
+        2.2017999999952735,
+        3.561699999998382
+      ]
+    },
+    "23.mysql": {
+      "metric": "MySQL: import 100k × 10 CSV into a new table (median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1792.74,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        2229,
+        1793,
+        1527
+      ]
+    },
+    "21.mysql": {
+      "metric": "MySQL: schema compare of the fixture database with itself (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 342.46,
+      "pass": true,
+      "objects": 951,
+      "samples": [
+        326,
+        342,
+        372
+      ]
+    },
+    "22.mysql": {
+      "metric": "MySQL: data compare 100k × 10 against a copy with 1,000 changed rows",
+      "unit": "ms",
+      "target": 1500,
+      "value": 230.77,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 5,
+      "memoryGatePass": true,
+      "samples": [
+        385,
+        231,
+        187
+      ]
+    },
+    "24.mysql": {
+      "metric": "MySQL: find usages of a column every fixture module mentions + 5 open tabs",
+      "unit": "ms",
+      "target": 120,
+      "value": 7.81,
+      "pass": true,
+      "objectsScanned": 2,
+      "hits": 128,
+      "samples": [
+        6.3,
+        9.3,
+        7.8,
+        13.1,
+        26.6,
+        7.3,
+        7.2
+      ]
+    }
+  }
+}

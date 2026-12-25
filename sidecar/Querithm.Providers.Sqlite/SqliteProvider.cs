@@ -48,6 +48,7 @@ public sealed class SqliteProvider : IDbProvider
         NameMatch = StringComparer.OrdinalIgnoreCase,
         // The driver's command timeout is its busy-retry budget only (a running statement is never timed out by it).
         FixedCommandTimeoutS = BusyTimeoutSeconds,
+        ObjectIdsAreNames = true,
     };
 
     public string? FeatureRefusal(Feature feature) => feature switch
@@ -104,6 +105,8 @@ public sealed class SqliteProvider : IDbProvider
         while (reader.Read()) views.Append(reader.GetString(0)).Append('\n');
         return views.ToString();
     }
+
+    public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : SqliteResultShape.MovesTables(batchText);
 
     /// <summary>
     /// The base table and column SQLite reports for each result column (sqlite3_column_database_name / _table_name /

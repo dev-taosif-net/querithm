@@ -1038,6 +1038,8 @@ public sealed class SessionManager : IAsyncDisposable
                     throw;
                 }
                 Pin(s, conn);
+                // What came before it no rollback undoes, unless a transaction may have been open already (SQL Server counts up).
+                if (s.TxState == TxState.None) s.MovedInTransaction = [];
                 if (s.Closed)
                 {
                     // Closed while BEGIN ran: never pin to a session that no longer exists (the server rolls back).
@@ -1081,9 +1083,15 @@ public sealed class SessionManager : IAsyncDisposable
                         throw NoTransaction(earlier);
                     }
                 }
+                IReadOnlyList<TableMoves> moved = [];
                 try
                 {
-                    if (commit) await tx.CommitAsync(pinned.Db, token).ConfigureAwait(false);
+                    if (commit)
+                    {
+                        await tx.CommitAsync(pinned.Db, token).ConfigureAwait(false);
+                        moved = s.MovedInTransaction;
+                        s.MovedInTransaction = []; // before the state is read, which says that the transaction has ended
+                    }
                     else await tx.RollbackAsync(pinned.Db, token).ConfigureAwait(false);
                 }
                 catch (Exception ex)
@@ -1132,6 +1140,8 @@ public sealed class SessionManager : IAsyncDisposable
                 using (var limit = Cleanup.Start())
                     try { await RefreshTxStateAsync(s, pinned, limit.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { if (s.Pinned == pinned) s.TxState = TxState.Unknown; }
+                // SQL Server: a COMMIT inside a nested BEGIN TRANSACTION only counts down, and a rollback still undoes all of it.
+                if (s.TxState != TxState.None) s.MovedInTransaction = s.MovedInTransaction.AddRange(moved);
                 if (s.TxState == TxState.Unknown && s.Pinned == pinned && !s.SessionOwned && !s.TracePinned)
                 {
                     // The COMMIT / ROLLBACK the user asked for succeeded, but the state cannot be read: the connection is

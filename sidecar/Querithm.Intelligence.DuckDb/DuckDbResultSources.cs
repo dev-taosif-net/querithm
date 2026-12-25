@@ -1,3 +1,4 @@
+using System.Globalization;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.PgSql;
@@ -52,12 +53,47 @@ public static class DuckDbResultSources
     /// <param name="Schema">current_schema().</param>
     /// <param name="OneSchema">The search path names one schema at most.</param>
     /// <param name="Hidden">The statement's table names, bare or written <c>main.t</c>, that a temporary table or view has: DuckDB looks in temp.main for both (measured).</param>
-    public sealed record Session(string Database, string Schema, bool OneSchema, IReadOnlySet<string> Hidden)
+    /// <param name="Own">
+    /// The statement's bare names that were the current schema's own tables all the while it ran; null when that is not known, because
+    /// something else used the file meanwhile. Asked only where the current schema is not main: a name it does not have is main's.
+    /// </param>
+    public sealed record Session(string Database, string Schema, bool OneSchema, IReadOnlySet<string> Hidden, IReadOnlySet<string>? Own)
     {
-        public string Write() => string.Join('\0', [Database, Schema, OneSchema ? "1" : "0", .. Hidden]);
+        public string Write() => string.Join('\0', [Database, Schema, OneSchema ? "1" : "0", Own == null ? "" : Own.Count.ToString(CultureInfo.InvariantCulture), .. Own ?? NoNames, .. Hidden]);
 
-        public static Session? Parse(string? text) =>
-            text?.Split('\0') is [var database, var schema, var one, .. var hidden] ? new Session(database, schema, one == "1", hidden.ToHashSet(StringComparer.OrdinalIgnoreCase)) : null;
+        public static Session? Parse(string? text)
+        {
+            if (text?.Split('\0') is not [var database, var schema, var one, var count, .. var names]) return null;
+            var own = count.Length == 0 ? 0 : int.Parse(count, CultureInfo.InvariantCulture);
+            return new Session(database, schema, one == "1", names[own..].ToHashSet(StringComparer.OrdinalIgnoreCase), count.Length == 0 ? null : names[..own].ToHashSet(StringComparer.OrdinalIgnoreCase));
+        }
+
+        static readonly IReadOnlySet<string> NoNames = new HashSet<string>();
+    }
+
+    /// <summary>First words, beside <see cref="NameChanges"/>' own, of statements that take no table's name and give none. (EXECUTE runs what was prepared, IMPORT a script.)</summary>
+    static readonly HashSet<string> Harmless = new("FROM USE SET RESET PRAGMA CHECKPOINT VACUUM COPY COMMENT PREPARE DEALLOCATE ATTACH DETACH INSTALL LOAD EXPORT SUMMARIZE PIVOT UNPIVOT".Split(' '), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Which table names the statement may give to another table (<see cref="IDbProvider.MovesTables"/>).</summary>
+    public static TableMoves MovesTables(string statement) => TableMovesReader.Read(statement, Code, Harmless, undoes: true);
+
+    /// <summary>First words of statements that leave the connection's current schema as it is; any other may move it (USE, SET, RESET, PRAGMA, EXECUTE, CALL …).</summary>
+    public static bool KeepsSchema(string statement) =>
+        NameChanges.FirstWord(statement, Code) is { } first && (first.Length == 0 || first is "FROM" or "CREATE" or "ALTER" or "DROP" || NameChanges.IsHarmless(first));
+
+    /// <summary>The statement begins as one whose rows may be a table's.</summary>
+    public static bool IsQuery(string statement) => statement.Length <= ResultProof.MaxText && NameChanges.FirstWord(statement, Code) is "SELECT" or "WITH" or "FROM";
+
+    /// <summary>The names <see cref="BareTables"/> gives without the ones written with main: where they are looked up is the session's to say.</summary>
+    public static IReadOnlyCollection<string> Unqualified(string statement) =>
+        [.. Read(statement).Structure.Levels[0].Operands.SelectMany(o => o.Items).Where(i => i is { Kind: ScopeItemKind.Table, Chain.Count: 1 }).Select(i => i.Name!).Distinct(StringComparer.OrdinalIgnoreCase)];
+
+    /// <summary><c>database.schema.table</c> as an EXPLAIN writes it (quoted where it must be) is that one; false for anything else.</summary>
+    public static bool IsTable(string written, string database, string schema, string table)
+    {
+        var names = StringComparer.OrdinalIgnoreCase;
+        return Code(written) is [var d, { Text: "." }, var s, { Text: "." }, var t]
+            && names.Equals(DuckDbTokenizer.Unquote(d), database) && names.Equals(DuckDbTokenizer.Unquote(s), schema) && names.Equals(DuckDbTokenizer.Unquote(t), table);
     }
 
     /// <summary>Every table name of the statement, without its schema; null when it is not read.</summary>
@@ -88,10 +124,17 @@ public static class DuckDbResultSources
                 : $"{item.Name} is a temporary table or view — save its rows in a table to edit them in the grid");
         }
         if (item.Chain.Count > 1) return Source(snapshot, item, session.Schema);
-        bool Has(string schema) => snapshot.Objects.Any(o => o.Kind is ObjectKind.Table or ObjectKind.View && names.Equals(o.Name, item.Name) && names.Equals(o.Schema, schema));
-        // After USE s a name s does not have is main's — unless s has got it since the metadata was read.
-        if (!session.OneSchema || !Has(session.Schema) && Has("main")) return new TraceSource(null, Why: $"which schema's {item.Name} the search path reaches is not known — write it with its schema ({item.Name} alone is not enough)");
-        return Source(snapshot, item, session.Schema, exact: true);
+        var unknown = new TraceSource(null, Why: $"which schema's {item.Name} the search path reaches is not known — write it with its schema ({item.Name} alone is not enough)");
+        if (!session.OneSchema) return unknown;
+        var own = Source(snapshot, item, session.Schema, exact: true);
+        if (names.Equals(session.Schema, "main")) return own;
+        // After USE s a name s does not have is main's. Only the connection can say which it was, and it said so when the rows were
+        // read: the metadata is older or newer than they are, so what it lists decides nothing here (2026-12-25: rows of main.emp
+        // were editable as the s.emp that the same run made after them).
+        if (session.Own == null)
+            return new TraceSource(null, Why: $"whether {item.Name} was {session.Schema}'s table or main's when the query ran is not known (another tab may have used the database meanwhile) — run it again, or write it with its schema");
+        // Never "until the metadata is read again": what is not the schema's own does not become it.
+        return session.Own.Contains(item.Name!) || own is { Object: null, Stale: false } ? own : unknown;
     }
 
     /// <summary>

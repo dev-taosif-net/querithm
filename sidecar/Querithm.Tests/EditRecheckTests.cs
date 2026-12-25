@@ -219,6 +219,401 @@ public class EditRecheckTests
         Assert.Single(rig.Notifier.Of<QueryResultEditEvent>(), e => e.ExecutionId == id);
     }
 
+    static bool NamesAreIds(string engine) => engine is "mysql" or "sqlite" or "duckdb";
+
+    /// <summary>Two batches: the SELECT, and one that <paramref name="moves"/> says something of.</summary>
+    static async Task<(string Id, ResultEditInfo First, ResultEditInfo Last)> ThenAsync(Rig rig, TableMoves moves, string select = "SELECT id, v FROM app.t", string? first = null)
+    {
+        const string later = "PRINT 'later'";
+        rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = NamesAreIds(rig.Engine) };
+        rig.Provider.Moved = (sql, after) => after < 0 && sql.Contains(later) ? moves : after < 0 && first != null && sql.Contains(first) ? new TableMoves([("app", "t")]) : TableMoves.None;
+        var select1 = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) => cmd.CommandText.Contains("SELECT") ? select1(cmd, ct) : Task.FromResult(FakeResult.None);
+        var id = await rig.RunAsync((first == null ? "" : first + "\nGO\n") + select + "\nGO\n" + later);
+        await rig.Notifier.SettledAsync(id);
+        return (id, rig.First(id), rig.Recorded(id));
+    }
+
+    /// <summary>
+    /// A later statement of the run may have given the table's name to another one: metadata read after the run has that one under it, and the
+    /// verdict decided again named it for rows it never held (2026-12-25).
+    /// </summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_verdict_decided_again_never_names_a_table_that_a_later_statement_of_the_run_put_there(string engine)
+    {
+        foreach (var moves in new[] { new TableMoves([("app", "T")]), new TableMoves([(null, "t")]), TableMoves.Unknown })
+        {
+            await using var rig = new Rig(engine, rows: [[1, 10]]);
+            var (id, first, last) = await ThenAsync(rig, moves);
+            Assert.True(first.Rechecking);
+            Assert.Equal((false, false), (last.Editable, last.Rechecking));
+            Assert.StartsWith("Read-only: a later statement of this run may have renamed or replaced app.t", last.Reason);
+            Assert.Null(rig.Executions.Recorded(rig.SessionId, id, 0)!.Origins); // nothing for Apply to go by
+        }
+        // The name the query uses is a synonym's, or is found in another schema now: it need not be the table's.
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+            Assert.False((await ThenAsync(rig, new TableMoves([(null, "syn")]), "SELECT id, v FROM syn")).Last.Editable);
+        // Other tables' names, and parts of a word.
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+        {
+            var last = (await ThenAsync(rig, new TableMoves([(null, "other"), (null, "app_t"), (null, "ap")]))).Last;
+            Assert.True(last.Editable, last.Reason);
+        }
+    }
+
+    /// <summary>One batch of several statements (SQL Server): only what stands after the result's own statement counts for it, and for a later batch's not at all.</summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task What_the_same_batch_moves_before_its_result_takes_no_edit_and_after_it_does(string engine)
+    {
+        foreach (var after in new[] { false, true })
+        {
+            await using var rig = new Rig(engine, rows: [[1, 10]]);
+            rig.Provider.Moved = (_, result) => result < 0 || after ? new TableMoves([("app", "t")]) : TableMoves.None;
+            var id = await rig.RunAsync();
+            await rig.Notifier.SettledAsync(id);
+            Assert.True(rig.First(id).Rechecking);
+            Assert.Equal(!after, rig.Recorded(id).Editable);
+        }
+    }
+
+    /// <summary>The verdict that came with the rows: taken back where the metadata's ids are names, so that Apply could not tell the new table from the old one.</summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task An_editable_verdict_is_taken_back_when_a_later_statement_moves_the_name_and_ids_are_names(string engine)
+    {
+        foreach (var (moves, hits) in new[] { (new TableMoves([("app", "t")]), true), (new TableMoves([(null, "T")]), true), (TableMoves.Unknown, true), (new TableMoves([("other", "t")]), false), (new TableMoves([(null, "x")]), false), (TableMoves.None, false) })
+        {
+            await using var rig = new Rig(engine, rows: [[1, 10]]);
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            var (id, first, last) = await ThenAsync(rig, moves);
+            Assert.True(first.Editable, first.Reason);
+            Assert.Equal(!(hits && NamesAreIds(engine)), last.Editable);
+            // The webview is told, before the run ends.
+            var told = rig.Notifier.Of<object>().Where(e => e is QueryResultEditEvent or QueryDoneEvent).ToList();
+            Assert.Equal(last.Editable ? 1 : 2, told.Count);
+            if (!last.Editable) Assert.Equal((last, true), (((QueryResultEditEvent)told[0]).Edit, told[1] is QueryDoneEvent));
+        }
+    }
+
+    /// <summary>A ROLLBACK gives the names of the open transaction back to the tables that had them, whatever the ids are made of.</summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_rollback_after_the_result_takes_back_what_names_moved_before_it(string engine)
+    {
+        var undone = new TableMoves([], Undone: true);
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+        {
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            var (_, first, last) = await ThenAsync(rig, undone, first: "PRINT 'made'");
+            Assert.Equal((true, false), (first.Editable, last.Editable));
+        }
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+        {
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            Assert.True((await ThenAsync(rig, undone)).Last.Editable);
+        }
+    }
+
+    /// <summary>
+    /// The same with the Rollback button, which is no statement of a run: every result of the tab under such a name is taken back, one that is
+    /// still to be decided too. Commit, and a rollback of a transaction that moved no name, take nothing.
+    /// </summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task The_rollback_button_takes_back_what_names_moved_in_its_transaction(string engine)
+    {
+        foreach (var (end, moves, before, taken) in new[] { ("rollback", true, false, true), ("commit", true, false, false), ("rollback", false, false, false), ("rollback", true, true, false) })
+        {
+            await using var rig = new Rig(engine, rows: [[1, 10]]);
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = NamesAreIds(engine) };
+            rig.Provider.Moved = (sql, after) => moves && after < 0 && sql.Contains("PRINT") ? new TableMoves([("app", "t")]) : TableMoves.None;
+            if (before) await rig.RunAsync("PRINT 'made'"); // saved at once: no rollback undoes it
+            await rig.Sessions.TxAsync(rig.SessionId, "begin", default);
+            if (!before) await rig.RunAsync("PRINT 'made'");
+            var id = await rig.RunAsync();
+            Assert.True(rig.Recorded(id).Editable);
+            await rig.Sessions.TxAsync(rig.SessionId, end, default);
+            Assert.Equal(!taken, rig.Recorded(id).Editable);
+            Assert.Equal(taken ? 1 : 0, rig.Notifier.Of<QueryResultEditEvent>().Count(e => e.ExecutionId == id));
+            if (taken) Assert.Contains("may have been rolled back", rig.Recorded(id).Reason);
+        }
+        // Still being decided when the button is pressed: the metadata has the old table again.
+        await using var late = new Rig(engine, rows: [[1, 10]]);
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refresh = late.OnRefresh;
+        late.OnRefresh = async ct => { await reading.Task.WaitAsync(ct); return await refresh(ct); };
+        late.Provider.Moved = (sql, after) => after < 0 && sql.Contains("PRINT") ? new TableMoves([("app", "t")]) : TableMoves.None;
+        await late.Sessions.TxAsync(late.SessionId, "begin", default);
+        await late.RunAsync("PRINT 'made'");
+        var run = await late.RunAsync();
+        Assert.True(late.Recorded(run).Rechecking);
+        await late.Sessions.TxAsync(late.SessionId, "rollback", default);
+        reading.SetResult();
+        Assert.False((await late.FinalAsync(run)).Editable);
+        Assert.False(late.Recorded(run).Editable);
+    }
+
+    /// <summary>
+    /// First review: the end of a transaction no ROLLBACK of the text says. An error or a cancel that ends the one a run began itself gives the
+    /// names back; without a transaction every statement was saved, and after a COMMIT nothing is given back.
+    /// </summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_transaction_that_a_failed_run_leaves_behind_gives_the_names_back(string engine)
+    {
+        var made = new TableMoves([("app", "t")]);
+        foreach (var (what, first, second, last, fails, taken) in new[]
+        {
+            ("an error", made with { Begins = true }, TableMoves.None, TableMoves.None, true, true),
+            ("no transaction", made, TableMoves.None, TableMoves.None, true, false),
+            ("saved before it", made, TableMoves.None with { Begins = true }, TableMoves.None, true, false),
+            ("a COMMIT", made with { Begins = true }, TableMoves.None, TableMoves.None with { Commits = true }, false, false),
+            ("a routine's ROLLBACK", new TableMoves([], Any: true, Begins: true), TableMoves.None, TableMoves.None, false, true),
+            ("a routine and a COMMIT", new TableMoves([], Any: true, Begins: true), TableMoves.None, TableMoves.None with { Commits = true }, false, false),
+            ("another table's", new TableMoves([("app", "x")], Begins: true), TableMoves.None, TableMoves.None, true, false),
+        })
+        {
+            await using var rig = new Rig(engine, rows: [[1, 10]]);
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = NamesAreIds(engine) };
+            rig.Provider.Moved = (sql, after) => after >= 0 ? TableMoves.None : sql.Contains("'1'") ? first : sql.Contains("'2'") ? second : sql.Contains("'3'") ? last : TableMoves.None;
+            var select = rig.Provider.Handler;
+            rig.Provider.Handler = (cmd, ct) => cmd.CommandText.Contains("SELECT id") ? select(cmd, ct)
+                : cmd.CommandText.Contains("'3'") && fails ? throw new InvalidOperationException("the server rolled back") : Task.FromResult(FakeResult.None);
+            var id = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "PRINT '1'\nGO\nPRINT '2'\nGO\nSELECT id, v FROM app.t\nGO\nPRINT '3'" }).ExecutionId!;
+            Assert.Equal(fails, (await rig.Notifier.WaitDone(id)).Error != null);
+            Assert.True(rig.First(id).Editable);
+            Assert.True(taken == !rig.Recorded(id).Editable, $"{what}: {rig.Recorded(id).Reason}");
+            if (taken) Assert.Contains("may have been rolled back", rig.Recorded(id).Reason);
+        }
+    }
+
+    /// <summary>The state the server reports, where it is not what the fake counts.</summary>
+    sealed class SaidState : FakeTransactions
+    {
+        public TxState? Says { get; set; }
+        public override Task<TxState> StateAsync(System.Data.Common.DbConnection connection, CancellationToken ct) => Says is { } said ? Task.FromResult(said) : base.StateAsync(connection, ct);
+    }
+
+    /// <summary>
+    /// Second review: SQL Server's COMMIT inside a nested BEGIN TRANSACTION only counts down. The names its statements moved are still the open
+    /// transaction's, and the Rollback button after it gives them back.
+    /// </summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_commit_button_that_leaves_the_transaction_open_forgets_no_moved_name(string engine)
+    {
+        await using var rig = new Rig(engine, rows: [[1, 10]]);
+        var tx = new SaidState();
+        rig.Provider.Transactions = tx;
+        rig.Schema.Current = Snap(Other, TableT(engine));
+        rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = NamesAreIds(engine) };
+        rig.Provider.Moved = (sql, after) => after < 0 && sql.Contains("PRINT") ? new TableMoves([("app", "t")]) : TableMoves.None;
+        await rig.Sessions.TxAsync(rig.SessionId, "begin", default);
+        await rig.RunAsync("PRINT 'made'");
+        var id = await rig.RunAsync();
+        tx.Says = TxState.Open;
+        Assert.Equal(TxState.Open, (await rig.Sessions.TxAsync(rig.SessionId, "commit", default)).TxState);
+        Assert.True(rig.Recorded(id).Editable);
+        tx.Says = null;
+        await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+        Assert.False(rig.Recorded(id).Editable);
+        Assert.Contains("may have been rolled back", rig.Recorded(id).Reason);
+    }
+
+    /// <summary>
+    /// Second review: where a run goes on after an error (SQL Server), the error may end the transaction and a later batch open another: the state
+    /// after the run says nothing of the first. And a transaction may open by itself, since a run before this one said so.
+    /// </summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task An_error_in_a_transaction_that_another_one_follows_gives_the_names_back(string engine)
+    {
+        var made = new TableMoves([("app", "t")]);
+        async Task<Rig> Started()
+        {
+            var rig = new Rig(engine, rows: [[1, 10]]);
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = NamesAreIds(engine) };
+            rig.Provider.Moved = (sql, after) => after >= 0 ? TableMoves.None : sql.Contains("'made'") ? made : sql.Contains("'begin'") ? TableMoves.None with { Begins = true } : sql.Contains("'implicit'") ? TableMoves.None with { Begins = true, Implicit = true } : TableMoves.None;
+            var select = rig.Provider.Handler;
+            rig.Provider.Handler = (cmd, ct) => cmd.CommandText.Contains("SELECT id") ? select(cmd, ct) : cmd.CommandText.Contains("'fails'") ? throw new InvalidOperationException("the server rolled back") : Task.FromResult(FakeResult.None);
+            await Task.CompletedTask;
+            return rig;
+        }
+        async Task<string> Run(Rig rig, params string[] batches)
+        {
+            var id = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = string.Join("\nGO\n", batches) }).ExecutionId!;
+            await rig.Notifier.WaitDone(id);
+            Assert.True(rig.First(id).Editable);
+            return id;
+        }
+        const string select = "SELECT id, v FROM app.t";
+
+        await using (var rig = await Started())
+        {
+            // Another transaction is open when the run ends.
+            var tx = new SaidState { Says = TxState.Open };
+            rig.Provider.Transactions = tx;
+            Assert.False(rig.Recorded(await Run(rig, "PRINT 'begin'", "PRINT 'made'", select, "PRINT 'fails'", "PRINT 'begin'")).Editable);
+        }
+        await using (var rig = await Started())
+        {
+            // Nothing was open: the change was saved by itself.
+            Assert.True(rig.Recorded(await Run(rig, "PRINT 'made'", select, "PRINT 'fails'")).Editable);
+            // Until a run turned such transactions on, which the connection keeps.
+            await rig.RunAsync("PRINT 'implicit'");
+            Assert.False(rig.Recorded(await Run(rig, "PRINT 'made'", select, "PRINT 'fails'")).Editable);
+        }
+    }
+
+    /// <summary>First review: on SQL Server one batch may hold the change, a routine and the ROLLBACK, and a ROLLBACK that did not run.</summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_rollback_takes_back_what_stood_before_the_result_and_nothing_read_after_it(string engine)
+    {
+        var made = new TableMoves([("app", "t")]);
+        // A routine beside the ROLLBACK: what it did came after the rows and is undone.
+        foreach (var (before, taken) in new[] { (TableMoves.None, false), (made, true) })
+        {
+            await using var rig = new Rig(engine, rows: [[1, 10]]);
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            var last = (await ThenAsync(rig, new TableMoves([], Any: true, Undone: true), first: before.Moves ? "PRINT 'made'" : null)).Last;
+            Assert.Equal(taken || NamesAreIds(engine), !last.Editable);
+        }
+        // In the batch of the result itself.
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+        {
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            rig.Provider.Moved = (_, after) => after < 0 ? made with { Undone = true } : new TableMoves([], Undone: true) { Before = made };
+            Assert.False(rig.Recorded(await rig.RunAsync()).Editable);
+        }
+        // A ROLLBACK in a CATCH that did not run: the names of its own batch are still the open transaction's, for the button.
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+        {
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            rig.Provider.Moved = (sql, after) => after < 0 && sql.Contains("made") ? made with { Undone = true } : TableMoves.None;
+            await rig.Sessions.TxAsync(rig.SessionId, "begin", default);
+            await rig.RunAsync("PRINT 'made'");
+            var id = await rig.RunAsync();
+            Assert.True(rig.Recorded(id).Editable);
+            await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+            Assert.False(rig.Recorded(id).Editable);
+        }
+        // Rows read after a ROLLBACK that settles all of it.
+        await using (var rig = new Rig(engine, rows: [[1, 10]]))
+        {
+            rig.Schema.Current = Snap(Other, TableT(engine));
+            rig.Provider.Moved = (sql, after) => after >= 0 ? TableMoves.None : sql.Contains("made") ? made : sql.Contains("undo") ? new TableMoves([], Undone: true, Settled: true) : TableMoves.None;
+            await rig.Sessions.TxAsync(rig.SessionId, "begin", default);
+            var older = await rig.RunAsync("PRINT 'made'\nGO\nSELECT id, v FROM app.t");
+            Assert.True(rig.Recorded(older).Editable);
+            var id = await rig.RunAsync("PRINT 'undo'\nGO\nSELECT id, v FROM app.t");
+            Assert.Equal((true, false), (rig.Recorded(id).Editable, rig.Recorded(older).Editable));
+            await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+            Assert.True(rig.Recorded(id).Editable);
+        }
+    }
+
+    /// <summary>
+    /// Fourth review: SQL Server's batches as its own reader reads them. A ROLLBACK that surely ran has ended the transaction, so a routine before it
+    /// says nothing of what is read outside it; a permission to make a routine hides nothing; and a setting that is turned off opens no transaction.
+    /// </summary>
+    [Theory]
+    [InlineData(true, "BEGIN TRAN; EXEC p; ROLLBACK", Select)]
+    [InlineData(true, Select, "BEGIN TRAN; EXEC p; ROLLBACK")]
+    [InlineData(true, "BEGIN TRAN; EXEC p; ROLLBACK", Select, "EXEC q")]
+    [InlineData(true, "BEGIN TRAN; DROP TABLE app.t; CREATE TABLE app.t (id INT); ROLLBACK", Select, "EXEC q")]
+    [InlineData(true, "SET IMPLICIT_TRANSACTIONS OFF", "EXEC p", Select)]
+    [InlineData(false, "SET IMPLICIT_TRANSACTIONS ON", "EXEC p", Select)]
+    // Read inside a transaction that a routine may have rolled back, a second one after the ROLLBACK among them.
+    [InlineData(false, "BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p; ROLLBACK", "BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; COMMIT; BEGIN TRAN; ROLLBACK; BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "BEGIN TRY SELECT 1 AS a END TRY BEGIN CATCH ROLLBACK END CATCH", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "ROLLBACK TRAN savepoint", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; GRANT CREATE PROCEDURE TO u; DROP TABLE app.t; CREATE TABLE app.t (id INT)", Select, "ROLLBACK")]
+    // Fifth review: a ROLLBACK that the server passed over, and one that is only a word of a text over several lines (QUOTED_IDENTIFIER OFF).
+    [InlineData(false, "BEGIN TRAN; EXEC p", "SET NOEXEC ON", "ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; DROP TABLE app.t; CREATE TABLE app.t (id INT)", "SET SHOWPLAN_TEXT ON", "ROLLBACK", "SET SHOWPLAN_TEXT OFF", Select, "IF @@TRANCOUNT > 0 ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "ROLLBACK; SET PARSEONLY ON", "SET PARSEONLY OFF", Select, "EXEC q")]
+    [InlineData(false, "SET IMPLICIT_TRANSACTIONS ON", "EXEC p", "SET NOCOUNT, NOEXEC ON; ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "PRINT \"to undo it:\nROLLBACK;\n\"", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
+    [InlineData(true, "SET NOEXEC OFF", "BEGIN TRAN; EXEC p; ROLLBACK", Select)]
+    [InlineData(true, Select, "SELECT TransactionId AS [Txn\nno] FROM app.pay")] // seventh review
+    public async Task Sql_server_only_the_transaction_the_rows_were_read_in_takes_their_edit(bool editable, params string[] batches)
+    {
+        await using var rig = SqlServerReader();
+        rig.Provider.Transactions = new SaidState { Says = TxState.None }; // a routine or a ROLLBACK ended what the text began
+        var id = await rig.RunAsync(string.Join("\nGO\n", batches));
+        Assert.True(editable == rig.Recorded(id).Editable, rig.Recorded(id).Reason);
+    }
+
+    const string Select = "SELECT id, v FROM app.t";
+
+    static Rig SqlServerReader()
+    {
+        var rig = new Rig("mssql", rows: [[1, 10]]);
+        rig.Schema.Current = Snap(Other, TableT("mssql"));
+        var reader = new Querithm.Providers.SqlServer.SqlServerProvider();
+        rig.Provider.Moved = (sql, after) => reader.MovesTables(sql, after, rig.Schema.Current);
+        var select = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) => cmd.CommandText.Contains("SELECT id") ? select(cmd, ct) : Task.FromResult(FakeResult.None);
+        return rig;
+    }
+
+    /// <summary>
+    /// Fourth review: the same over several runs. The ROLLBACK of a later run takes back what was read inside, and nothing read after it. One that
+    /// the server did not run (SET NOEXEC ON) leaves the transaction open, and the button still gives its names back.
+    /// </summary>
+    [Fact]
+    public async Task Sql_server_a_rollback_of_a_later_run_ends_what_the_first_one_began()
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SaidState { Says = TxState.Open };
+        rig.Provider.Transactions = tx;
+        var inside = await rig.RunAsync("BEGIN TRAN; EXEC p\nGO\n" + Select);
+        Assert.True(rig.Recorded(inside).Editable);
+        tx.Says = TxState.None;
+        var after = await rig.RunAsync("ROLLBACK\nGO\n" + Select);
+        Assert.Equal((false, true), (rig.Recorded(inside).Editable, rig.Recorded(after).Editable));
+
+        // Not run: the server still has the transaction open, and began no other one.
+        tx.Says = TxState.Open;
+        await rig.RunAsync("BEGIN TRAN; EXEC p");
+        await rig.RunAsync("SET NOEXEC ON\nGO\nROLLBACK\nGO\nBEGIN TRAN\nGO\nSET NOEXEC OFF");
+        var still = await rig.RunAsync(Select);
+        Assert.True(rig.Recorded(still).Editable);
+        tx.Says = null;
+        await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+        Assert.False(rig.Recorded(still).Editable);
+    }
+
+    /// <summary>Where DDL ends the transaction by itself (Oracle, the MySQL family), a rollback gives no name back.</summary>
+    [Fact]
+    public async Task A_rollback_takes_nothing_back_where_ddl_commits_by_itself()
+    {
+        await using var rig = new Rig("mysql", rows: [[1, 10]]);
+        rig.Schema.Current = Snap(Other, TableT("mysql"));
+        rig.Provider.Transactions = new CommittingDdl();
+        rig.Provider.Moved = (sql, after) => after < 0 && sql.Contains("PRINT") ? new TableMoves([("app", "t")]) : TableMoves.None;
+        await rig.Sessions.TxAsync(rig.SessionId, "begin", default);
+        await rig.RunAsync("PRINT 'made'");
+        var id = await rig.RunAsync();
+        await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+        Assert.True(rig.Recorded(id).Editable);
+    }
+
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task What_the_connection_said_before_the_batch_goes_with_its_result(string engine)
+    {
+        await using var rig = new Rig(engine, rows: [[1, 10]]);
+        rig.Provider.Before = sql => "before " + sql;
+        await rig.Notifier.SettledAsync(await rig.RunAsync());
+        // Both readings: with the rows, and again after the run.
+        Assert.Equal(["before SELECT id, v FROM app.t", "before SELECT id, v FROM app.t"], rig.Provider.Scopes);
+        // A question that fails is no failure of the run.
+        rig.Provider.Before = _ => throw new InvalidOperationException("no answer");
+        await rig.RunAsync();
+        Assert.Null(rig.Provider.Scopes.Last());
+    }
+
     [Theory, MemberData(nameof(AllEngines))]
     public async Task An_empty_result_of_a_new_table_becomes_editable_too(string engine)
     {

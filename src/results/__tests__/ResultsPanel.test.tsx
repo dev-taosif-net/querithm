@@ -873,6 +873,24 @@ describe("ResultsPanel edit mode", () => {
       expect((grid.props as { staging?: unknown }).staging).toBe(stagings.get("e1:0"));
     });
 
+    it(`changes staged before the run took the verdict back stay visible, and the set is read-only once they are gone (${engine})`, async () => {
+      setup({ 0: editInfo() }, engine);
+      const rs = executionData.get("e1")!.byIndex(0)!;
+      const staging = stagingFor("e1", rs, engine)!;
+      staging.setCell(ex(0), 1, { value: "uno" });
+      render(<ResultsPanel tab={tab()} />);
+      await screen.findByTestId("grid");
+      const reason = "Read-only: a later statement of this run may have renamed or replaced dbo.orders";
+      act(() => useExecutions.setState((s) => ({ views: { ...s.views, e1: { ...s.views.e1, edits: { 0: { editable: false, reason } as never } } } })));
+      expect((grid.props as { staging?: unknown }).staging).toBe(staging);
+      // Apply refuses them from now on: the footer says why, not that they wait to be applied.
+      expect(document.querySelector("[data-q-edit-note]")?.textContent).toBe(reason);
+      expect(document.body.textContent).not.toContain("stays local until applied");
+      act(() => staging.discardAll());
+      expect((grid.props as { staging?: unknown }).staging).toBeUndefined();
+      expect(screen.getByRole("button", { name: "Read-only" }).getAttribute("title")).toBe(reason);
+    });
+
     it(`staged counts and the edit actions (${engine})`, async () => {
       setup({ 0: editInfo() }, engine);
       await openEditing();

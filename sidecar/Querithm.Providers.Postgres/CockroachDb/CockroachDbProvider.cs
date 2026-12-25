@@ -197,6 +197,14 @@ public sealed class CockroachDbProvider : IDbProvider
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
         PostgresProvider.Proven(PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId, Reach(columns, scope));
 
+    /// <summary>By the name as the server reads it now: the catalog's rows are the ones of a REPEATABLE READ transaction's beginning.</summary>
+    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    {
+        command.CommandText = "SELECT to_regclass(@name)::oid::bigint";
+        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(schema) + "." + DataEdit.Quote(table) });
+        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == objectId;
+    }
+
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => PgResultShape.ChangesNames(batchText);
 
     /// <summary>

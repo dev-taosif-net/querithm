@@ -49,6 +49,16 @@ public sealed class MySqlResultShape
         };
     }
 
+    /// <summary>First words, beside <see cref="NameChanges"/>' own, of statements that take no table's name and give none.</summary>
+    static readonly HashSet<string> Rowwise = new("USE SET DO LOCK UNLOCK PREPARE DEALLOCATE CHECK CHECKSUM OPTIMIZE REPAIR FLUSH HANDLER HELP LOAD XA ADMIN SPLIT SIGNAL RESIGNAL GET".Split(' '), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Which table names the batch may give to another table (<see cref="IDbProvider.MovesTables"/>); a ROLLBACK undoes no DDL here.
+    /// What an executable comment holds is not read.
+    /// </summary>
+    public static TableMoves MovesTables(string batch) =>
+        Executable.Any(c => batch.Contains(c, StringComparison.OrdinalIgnoreCase)) ? TableMoves.Unknown : TableMovesReader.Read(batch, t => Lexed(t).ToList(), Rowwise, several: true);
+
     /// <summary>
     /// ROW_COUNT() is the count of the last statement, whatever it was: SHOW WARNINGS makes it -1 (measured on MySQL 8.4 and MariaDB
     /// 11.8; 0 on TiDB 8.5). FOUND_ROWS(), LAST_INSERT_ID() and the list of warnings stand. True as well for what runs other

@@ -48,6 +48,7 @@ public class MySqlProvider : IDbProvider
         // lower_case_table_names is a server setting fixed at initialization: until it is read, names match exactly.
         NameMatch = StringComparer.Ordinal,
         ReadsRemainingRows = true, // MySqlConnector reads the rest of the result packets (P2)
+        ObjectIdsAreNames = true,
     };
 
     public virtual string? FeatureRefusal(Feature feature) => feature switch
@@ -303,6 +304,8 @@ public class MySqlProvider : IDbProvider
     const string Temporary = "t:", View = "v:";
 
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => MySqlResultShape.ChangesNames(batchText);
+    /// <summary>A text with several statements (under a DELIMITER) gives no result that is edited.</summary>
+    public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : MySqlResultShape.MovesTables(batchText);
     public bool ReadsRowCount(string batchText) => MySqlResultShape.ReadsRowCount(batchText);
 
     /// <summary>Tables of one run the server is asked about, a round trip each; nothing is edited in a run with more on such a connection.</summary>

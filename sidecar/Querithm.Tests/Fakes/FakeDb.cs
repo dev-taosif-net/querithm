@@ -277,7 +277,8 @@ public sealed class FakeDbProvider : IDbProvider
     /// <summary>How the fake server names a database it switched to (SQL Server's case-insensitive collations return their own spelling).</summary>
     public Func<string, string> CanonicalDatabase { get; set; } = d => d;
     public IDialectService Language { get; set; } = new Querithm.Intelligence.TSql.TSqlLanguageService();
-    public bool StopOnBatchError => false;
+    /// <summary>Only SQL Server runs on after an error.</summary>
+    public bool StopOnBatchError { get; set; }
     public bool CloseAbortsCommand { get; set; } = true;
     public IMetadataProvider Metadata => MetadataImpl ?? throw new NotSupportedException();
     public IPlanProvider? PlansImpl { get; set; }
@@ -317,9 +318,19 @@ public sealed class FakeDbProvider : IDbProvider
     public BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => Sets?.Invoke(batchText, resultInBatch);
     public Func<string, bool>? Changes { get; set; }
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => Changes?.Invoke(batchText) ?? false;
+    /// <summary>What a batch does to the names of tables (its text, after which of its result sets or -1).</summary>
+    public Func<string, int, TableMoves>? Moved { get; set; }
+    public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => Moved?.Invoke(batchText, afterResult) ?? TableMoves.None;
+    /// <summary>What the connection says right before a batch is sent; the result's scope is that, where nothing else is said.</summary>
+    public Func<string, string?>? Before { get; set; }
+    public string? ScopeBefore(DbConnection connection, string batchText) => Before?.Invoke(batchText);
+    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names, string? before) => before ?? names;
     /// <summary>Why a grid write would reach another table (the table, whether a transaction is open).</summary>
     public Func<string, bool, string?>? Hidden { get; set; }
     public Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct) => Task.FromResult(Hidden?.Invoke(table, inTransaction));
+    /// <summary>What the server says of a table's id when a grid write asks (the table, the metadata's id).</summary>
+    public Func<string, long, bool>? StillTable { get; set; }
+    public Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct) => Task.FromResult(StillTable?.Invoke(table, objectId) ?? true);
     public bool ReadsRowCount(string batchText) => batchText.Contains("ROW_COUNT()", StringComparison.Ordinal);
     public Func<string, Task<string?>>? Names { get; set; }
     /// <summary>The token a names question got.</summary>
@@ -494,11 +505,18 @@ public sealed class FakeDbProvider : IDbProvider
     }
 }
 
+/// <summary>As the MySQL family and Oracle: DDL ends the open transaction.</summary>
+public sealed class CommittingDdl : FakeTransactions
+{
+    public override TransactionTraits Traits => base.Traits with { DdlCommitsImplicitly = true };
+}
+
 /// <summary>
 /// T-SQL-worded transaction control over fake connections: statements go through the handler (so tests can fail or hold
 /// them), and the depth the fake provider tracks from BEGIN / COMMIT / ROLLBACK is the state.
 /// </summary>
-public sealed class FakeTransactions : SqlTransactionControl
+
+public class FakeTransactions : SqlTransactionControl
 {
     public override TransactionTraits Traits { get; } = new()
     {
