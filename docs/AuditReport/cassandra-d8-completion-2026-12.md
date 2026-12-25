@@ -2,7 +2,8 @@
 
 **Date:** 2026-12-25. **Read at:** `dev`, commit `8715625`; the rows were first read at `57d003a` (2026-12-24) and the open ones again now.
 **Plan:** `docs/plans/cassandra.md`. **How:** each requirement of the plan was looked up in the code, and the assertion of its test was read.
-**The last full run:** on 2026-12-25 at `114536e`: `tsc` clean, 12,628 Vitest tests passed and 1 skipped, 13,564 sidecar tests passed, 0 failed and 761 skipped (they need servers, which CI starts, or a switch).
+**The last full run:** on 2026-12-25 at `bf441b7`: `tsc` clean, 12,628 Vitest tests passed and 1 skipped, 13,566 sidecar tests passed, 0 failed and 761 skipped (they need servers, which CI starts, or a switch).
+**CI:** run [51713054578](https://github.com/dev-taosif-net/querithm/actions/runs/51713054578) at `ed1c7f2`, with the three-node cluster: all 13 jobs green (13,713 integration tests of the other engines, 860 of Cassandra on 4.1 and 5.0, 6 on the cluster, 13,568 sidecar tests on each of four systems; 0 failed).
 
 A row is **Done** when the code is there and a test asserts the requirement. For a document, a decision or a CI step, Done means that
 the text or the step was read. A number in a row was measured; the row says where.
@@ -322,7 +323,7 @@ The "Done when" column of the plan is the requirement. The numbers of the runs a
 | 12-7 S5: metadata on 4.1 and 5.0 | Merge `f0778a8` | `CassandraMetadataTests`, `CassandraMetadataIntegrationTests` | Done |
 | 12-8 S6: Vitest; metrics #4b, #5, #43, #44 | Merge `49c0644`; `bench/completion-baseline.json` has Cassandra | Rows of §6; the full gate on `dev` at 8b4f268: 13,271 sidecar tests and 12,558 Vitest tests passed. One time limit failed beside them and is since a comparison of two sizes | Done |
 | 12-9 S7: UI and integration tests | Merge `cd06975` | `CassandraTraceTests`, `ConsistencyChip.test.tsx`, `CassandraIntegrationTests.A_traced_run_shows_the_servers_steps` | Done |
-| 12-10 S8: tunnel tests on Windows, Linux and macOS; cluster suite | Merge `ff9863b` | `CassandraSshTests`, `CassandraTunnelTests` on Windows, Linux and macOS and `CassandraClusterTests` 6 of 6 (job `cassandra-cluster`, 10 m 24 s) in CI run [51628230171](https://github.com/dev-taosif-net/querithm/actions/runs/51628230171) | Done |
+| 12-10 S8: tunnel tests on Windows, Linux and macOS; cluster suite | Merge `ff9863b` | `CassandraSshTests` (a stand-in for the bastion and the node) on Windows, Linux and macOS, `CassandraTunnelTests` (the real bastion and nodes) on Linux, and `CassandraClusterTests` 6 of 6 (job `cassandra-cluster`, 3 m 33 s) in CI run [51713054578](https://github.com/dev-taosif-net/querithm/actions/runs/51713054578) | Done |
 | 12-11 S9: bench and smoke | Merge `8af471b`; `scripts/bench/run.mjs`, `scripts/bench/smoke-ui.mjs` | Rows 13-1 to 13-8 and 11-20 | Done |
 | 12-12 S10: release gate | ARCH “Cassandra release gate” | [Security report](security-audit-2026-12-25-cassandra.md), [stress report](performance-stress-postmortem-2026-12-25-cassandra.md) | Done |
 | 12-13 S11: exposure | Merge `8715625` | `EngineRegistryTests`, `engines.test.ts` | Done |
