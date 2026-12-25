@@ -7,6 +7,7 @@ import { docContext, schemaAtOffset, useSchemaAt, type DocContext } from "./prov
 import { readPending } from "./statementDetails";
 import { getStream } from "./completion/lexer";
 import { openDefinition } from "../app/actions";
+import { useProfiles } from "../store/profiles";
 import { useTabs } from "../store/tabs";
 import { ask, toast, useUi } from "../store/ui";
 import { columnChoices } from "./columnPicker";
@@ -16,7 +17,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { runCommentInEditor } from "./commentMenu";
 import type { CommentMode } from "./smartComment";
 import type { Dialect } from "../ipc/contract";
-import { dialectForLanguage, pgFamily } from "../engines";
+import { DIALECTS, dialectForLanguage, engineTraits, pgFamily } from "../engines";
 
 /**
  * The statement that prints a variable's value to Messages; null where the dialect has no PRINT for `@variables`
@@ -154,11 +155,15 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, _
   ed.pushUndoStop();
 }
 
+/** For a dialect whose queries read one table (CQL). */
+const NO_JOINS = "A query reads one table here: there are no joins to remember.";
+
 /** "Remember this join": the ON condition at the caret, kept for the database its names are read in. */
 export async function rememberJoinAtCursor(tabId: string) {
   const ed = focusedEditor() ?? editorForTab(tabId);
   const model = ed?.getModel(), pos = ed?.getPosition(), ctx = model && docContext(model);
   if (!model || !pos || !ctx) return;
+  if (DIALECTS[ctx.dialect].singleTableQueries) return toast("info", NO_JOINS);
   if (!ctx.profileId) return toast("info", "Connect the tab to a database first: a join is remembered for its database.");
   const text = model.getValue(), offset = model.getOffsetAt(pos);
   if (await unread(text, [offset], ctx)) return;
@@ -172,6 +177,8 @@ export async function rememberJoinAtCursor(tabId: string) {
 export function openRememberedJoins(tabId: string) {
   const tab = useTabs.getState().tabs[tabId];
   if (!tab?.profileId || !tab.database) return toast("info", "Connect the tab to a database first.");
+  const engine = useProfiles.getState().profiles.find((p) => p.id === tab.profileId)?.engine;
+  if (DIALECTS[engineTraits(engine).dialect].singleTableQueries) return toast("info", NO_JOINS);
   useUi.getState().openDialog({ kind: "userJoins", profileId: tab.profileId, database: tab.database });
 }
 

@@ -37,7 +37,7 @@ public sealed class CockroachDbSecurityTests
             var session = await rpc.SessionOpen(new SessionOpenParams { ProfileId = saved.Id, Secret = "pw" });
             await body(rpc, session.SessionId);
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Theory]
@@ -201,6 +201,6 @@ public sealed class CockroachDbSecurityTests
             Assert.NotNull(Assert.Single(await rpc.ProfileList()).Unsupported);
             Assert.Equal("unsupportedProfile", Assert.Throws<QuerithmException>(() => services.Sessions.Open(new SessionOpenParams { ProfileId = stored.Id })).Code);
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 }

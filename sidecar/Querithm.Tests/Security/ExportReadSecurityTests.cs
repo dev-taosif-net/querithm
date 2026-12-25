@@ -16,8 +16,8 @@ public class ExportReadSecurityTests : IDisposable
 
     public void Dispose()
     {
-        Directory.Delete(_root, true);
-        Directory.Delete(_outside, true);
+        TestFolder.Delete(_root);
+        TestFolder.Delete(_outside);
     }
 
     static byte[] ReadAll(MonitorExporter e, string path, out int parts)

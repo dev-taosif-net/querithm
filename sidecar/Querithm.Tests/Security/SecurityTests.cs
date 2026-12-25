@@ -92,7 +92,7 @@ public class SecurityTests
         }
         var text = string.Concat(Directory.GetFiles(dir).Select(File.ReadAllText));
         Assert.DoesNotContain("pa55word", text);
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     /// <summary>
@@ -132,7 +132,7 @@ public class SecurityTests
         Assert.DoesNotContain(marker, text);
         Assert.Equal(4, errors.Count);
         Assert.All(errors, m => Assert.DoesNotContain(marker, m));
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     // Rule 2 — TLS on by default.

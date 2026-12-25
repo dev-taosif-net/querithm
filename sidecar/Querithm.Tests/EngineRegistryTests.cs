@@ -126,7 +126,7 @@ public class EngineRegistryTests
             Assert.Equal((Engine.Oracle, "db.example.test", 1521, "FREEPDB1", "scott", "pw"),
                 (r.Profile.Engine, r.Profile.Host, r.Profile.Port, r.Profile.DatabaseDefault, r.Profile.Username, r.Secret));
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Fact]
@@ -359,7 +359,7 @@ public class EngineRegistryTests
         var stored = services.Profiles.Save(profile);
         Assert.NotNull(Assert.Single(await rpc.ProfileList()).Unsupported);
         Assert.Equal("unsupportedProfile", Assert.Throws<QuerithmException>(() => services.Sessions.Open(new SessionOpenParams { ProfileId = stored.Id })).Code);
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Theory]
@@ -377,7 +377,7 @@ public class EngineRegistryTests
             Assert.NotEqual(Engine.Oracle, r.Profile.Engine);
         }
         catch (QuerithmException) { /* no exposed engine reads it */ }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     static async Task<(Services Services, RpcServer Rpc, string Dir)> HostWithHiddenPg()
@@ -403,7 +403,7 @@ public class EngineRegistryTests
         var stored = services.Profiles.Save(new Profile { Id = "", Name = "pg", Engine = Engine.Pg, Host = "h", Auth = AuthKind.Password });
         Assert.NotNull(Assert.Single(await rpc.ProfileList()).Unsupported);
         Assert.Equal("unsupportedProfile", Assert.Throws<QuerithmException>(() => services.Sessions.Open(new SessionOpenParams { ProfileId = stored.Id })).Code);
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Fact]
@@ -416,6 +416,6 @@ public class EngineRegistryTests
         await Assert.ThrowsAsync<QuerithmException>(() => rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "postgres://u@h:5432/db" }));
         var ms = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Server=h,1433;Database=d;User ID=u" });
         Assert.Equal(Engine.Mssql, ms.Profile.Engine);
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 }

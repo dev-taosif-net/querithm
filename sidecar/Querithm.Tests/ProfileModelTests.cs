@@ -204,7 +204,7 @@ public class ProfileModelTests
         Assert.Equal("unsupportedProfile", Assert.Throws<QuerithmException>(() => services.Sessions.Open(new SessionOpenParams { ProfileId = pg.Id })).Code);
         var save = await Assert.ThrowsAsync<QuerithmException>(() => rpc.ProfileSave(pg with { Id = "" }));
         Assert.Equal("invalidProfile", save.Code);
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Fact]
@@ -246,7 +246,7 @@ public class ProfileModelTests
             (p.Name, p.Engine, p.Host, p.Auth, p.Environment, p.Location, p.Unsupported));
         Assert.Equal((long)LocalStore.Version, Scalar(store, "PRAGMA user_version", ""));
         SqliteConnection.ClearAllPools();
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     // ---------------------------------------------------------------------------------------------- validation

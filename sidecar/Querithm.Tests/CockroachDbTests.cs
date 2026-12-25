@@ -61,7 +61,7 @@ public class CockroachDbTests
             var r = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Host=db.example.test;Port=26257;Database=defaultdb;Username=app" });
             Assert.Equal(Engine.Pg, r.Profile.Engine);
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Fact]
@@ -82,7 +82,7 @@ public class CockroachDbTests
             var pg = await rpc.ProfileParseConnectionString(new ParseConnectionStringParams { Profile = basis, ConnectionString = "Host=h;Port=5432;Database=postgres;Username=app" });
             Assert.Equal(Engine.Pg, pg.Profile.Engine);
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     // OPEN-ITEMS 2026-12-08 (nits (4)): a pasted Kerberos Service Name leaves a CockroachDB profile on its password sign-in.

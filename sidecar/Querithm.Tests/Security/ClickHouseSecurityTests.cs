@@ -35,7 +35,7 @@ public sealed class ClickHouseSecurityTests
             var session = await rpc.SessionOpen(new SessionOpenParams { ProfileId = saved.Id, Secret = "pw" });
             await body(rpc, session.SessionId);
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     [Theory]

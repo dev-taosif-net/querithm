@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FakeEditor, FakeModel, FakeRange } from "./fakeMonaco";
 import { IDX, PG_IDX } from "../completion/__tests__/fixture";
+import { useProfiles } from "../../store/profiles";
 import { useTabs } from "../../store/tabs";
 import { buildSchemaIndex } from "../completion/schemaIndex";
 import type { Dialect, SnapObject } from "../../ipc/contract";
@@ -10,6 +11,7 @@ const toast = vi.hoisted(() => vi.fn());
 const ask = vi.hoisted(() => vi.fn());
 const openDefinition = vi.hoisted(() => vi.fn());
 const scriptObject = vi.hoisted(() => vi.fn());
+const openDialog = vi.hoisted(() => vi.fn());
 const columnChoices = vi.hoisted(() => vi.fn());
 
 vi.mock("../editors", () => ({ editorForTab: () => state.editor, focusedEditor: () => state.focused, getModel: () => state.model }));
@@ -19,7 +21,7 @@ vi.mock("../providers", () => ({
   schemaAtOffset: (ctx: { schema: unknown }) => (state.used ? state.used.schema : ctx.schema),
 }));
 vi.mock("../../app/actions", () => ({ openDefinition, scriptObject }));
-vi.mock("../../store/ui", () => ({ toast, ask }));
+vi.mock("../../store/ui", () => ({ toast, ask, useUi: { getState: () => ({ openDialog }) } }));
 // The real picker, but a test can make it find a table (`mockReturnValueOnce`).
 vi.mock("../columnPicker", async (orig) => {
   const m = await orig<typeof import("../columnPicker")>();
@@ -27,7 +29,7 @@ vi.mock("../columnPicker", async (orig) => {
   return { ...m, columnChoices };
 });
 
-const { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, pickColumnsIn } = await import("../editorActions");
+const { commentLines, duplicateLine, expandAllWildcardsInScript, expandWildcardAtCursor, goToDefinition, insertPrintForVariable, openRememberedJoins, pickColumnsIn, rememberJoinAtCursor } = await import("../editorActions");
 
 function setup(text: string, cursor: number, lang: "tsql" | "pgsql", ctx: unknown) {
   const model = new FakeModel(text, lang, { toString: () => "u" });
@@ -366,6 +368,30 @@ describe("insertPrintForVariable", () => {
     insertPrintForVariable("t");
     expect(toast).toHaveBeenCalledTimes(2);
     expect(pg.ed.edits).toHaveLength(0);
+  });
+});
+
+describe("the commands for remembered joins", () => {
+  const NONE = ["info", "A query reads one table here: there are no joins to remember."];
+
+  it("say on Cassandra that its queries have no joins", async () => {
+    const { model, ed } = setup("SELECT * FROM shop.orders", 8, "tsql", { dialect: "cql", profileId: "c", database: "shop", schema: null });
+    ed.model = model;
+    await rememberJoinAtCursor("t");
+    expect(toast.mock.calls).toEqual([NONE]);
+    useProfiles.setState({ profiles: [{ id: "c", engine: "cassandra" } as never, { id: "p", engine: "pg" } as never] });
+    useTabs.setState({ tabs: { t: { id: "t", profileId: "c", database: "shop" } as never } });
+    openRememberedJoins("t");
+    expect(toast.mock.calls).toEqual([NONE, NONE]);
+    expect(openDialog).not.toHaveBeenCalled();
+  });
+
+  it("open the list on another engine", () => {
+    useProfiles.setState({ profiles: [{ id: "p", engine: "pg" } as never] });
+    useTabs.setState({ tabs: { t: { id: "t", profileId: "p", database: "shop" } as never } });
+    openRememberedJoins("t");
+    expect(openDialog).toHaveBeenCalledWith({ kind: "userJoins", profileId: "p", database: "shop" });
+    expect(toast).not.toHaveBeenCalled();
   });
 });
 

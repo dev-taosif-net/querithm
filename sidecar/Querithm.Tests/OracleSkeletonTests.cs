@@ -99,7 +99,7 @@ public class OracleSkeletonTests
             Assert.Equal("refused", refused.Code);
             Assert.Contains("SPOOL", refused.Message);
         }
-        Directory.Delete(dir, true);
+        TestFolder.Delete(dir);
     }
 
     sealed class NoSchema : ISchemaSource

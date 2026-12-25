@@ -118,7 +118,7 @@ public sealed class OracleProviderTests : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("TNS_ADMIN", before);
-            Directory.Delete(hostile, true);
+            TestFolder.Delete(hostile);
         }
     }
 

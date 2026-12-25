@@ -612,8 +612,8 @@ public class MonitorHardeningTests
         }
         finally
         {
-            Directory.Delete(root, true);
-            Directory.Delete(outside, true);
+            TestFolder.Delete(root);
+            TestFolder.Delete(outside);
         }
     }
 
