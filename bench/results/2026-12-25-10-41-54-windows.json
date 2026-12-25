@@ -1,0 +1,193 @@
+{
+  "date": "2026-12-25T10:41:54.188Z",
+  "os": "Windows_NT 10.0.26300",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-1335U",
+  "cores": 12,
+  "memGb": 24,
+  "results": {
+    "11cold.sqlite": {
+      "metric": "SQLite: execute → first batch on a new tab's own connection (open + hardening + SELECT 1, median)",
+      "unit": "ms",
+      "target": 300,
+      "value": 5.27,
+      "pass": true,
+      "samples": [
+        384.9,
+        7.7,
+        4.6,
+        5.5,
+        5.1,
+        5.5,
+        4.8,
+        5.6,
+        5.8,
+        5,
+        6.4,
+        4.9,
+        4.9,
+        4.7,
+        5.3
+      ]
+    },
+    "9.sqlite": {
+      "metric": "SQLite: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 80,
+      "value": 59.19,
+      "pass": true,
+      "objects": 950,
+      "samples": [
+        286.1101999999996,
+        59.19240000000036,
+        62.55799999999999,
+        54.2161000000001,
+        43.00909999999976
+      ]
+    },
+    "10.sqlite": {
+      "metric": "SQLite: incremental refresh with 10 changed objects",
+      "unit": "ms",
+      "target": 2000,
+      "value": 23.93,
+      "pass": true,
+      "samples": [
+        32.11450000000059,
+        17.29529999999977,
+        23.92619999999988,
+        49.877700000000004,
+        16.861400000000685
+      ]
+    },
+    "15.sqlite": {
+      "metric": "SQLite: cancel latency (sqlite3_interrupt)",
+      "unit": "ms",
+      "target": 500,
+      "value": 2.31,
+      "pass": true,
+      "samples": [
+        12.717999999999847,
+        2.05829999999969,
+        1.5294999999996435,
+        2.313899999999194,
+        7.0645000000004075
+      ]
+    },
+    "5.sqlite": {
+      "metric": "SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)",
+      "unit": "ms",
+      "target": 150,
+      "value": 60.35,
+      "pass": true,
+      "p95": 60.35319999999956,
+      "lines": 10000,
+      "itemsPerCall": 15,
+      "samples": 60
+    },
+    "24.sqlite": {
+      "metric": "SQLite: find usages of a column a view and a trigger read + 5 open tabs (definitions cached)",
+      "unit": "ms",
+      "target": 120,
+      "value": 38.63,
+      "pass": true,
+      "objectsScanned": 2,
+      "hits": 128,
+      "samples": [
+        41.1,
+        38.6,
+        23.9,
+        42.1,
+        25.7,
+        40,
+        13.2
+      ]
+    },
+    "20.sqlite": {
+      "metric": "SQLite: grid edits, DML preview for 100 staged cells",
+      "unit": "ms",
+      "target": 15,
+      "value": 6.14,
+      "pass": true,
+      "samples": [
+        50.00140000000101,
+        5.417400000000271,
+        58.46939999999995,
+        5.505999999999403,
+        6.141899999998714,
+        6.438200000000506,
+        4.862999999999374
+      ]
+    },
+    "23.sqlite": {
+      "metric": "SQLite: import 100k × 10 CSV into a new table (median of 3)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 1126.18,
+      "pass": true,
+      "rows": 100000,
+      "samples": [
+        1800,
+        1126,
+        1050
+      ]
+    },
+    "21.sqlite": {
+      "metric": "SQLite: schema compare of the fixture file with itself on two tabs (600 tables, 150 views, 200 triggers)",
+      "unit": "ms",
+      "target": 2000,
+      "value": 540.26,
+      "pass": true,
+      "objects": 952,
+      "samples": [
+        617,
+        521,
+        540
+      ]
+    },
+    "22.sqlite": {
+      "metric": "SQLite: data compare 100k × 10 against a copy with 1,000 changed rows (two tabs on one file)",
+      "unit": "ms",
+      "target": 1500,
+      "value": 1124.72,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 13,
+      "memoryGatePass": true,
+      "samples": [
+        1677,
+        1078,
+        1125
+      ]
+    },
+    "22b.sqlite": {
+      "metric": "SQLite: data compare 100k × 10 keyed on a text column no index serves (key proven by its rows, sorted twice)",
+      "unit": "ms",
+      "target": 3000,
+      "value": 1983.2,
+      "pass": true,
+      "differences": 1000,
+      "memoryDeltaMb": 27,
+      "memoryGatePass": true,
+      "samples": [
+        2277,
+        1983,
+        1880
+      ]
+    },
+    "15busy.sqlite": {
+      "metric": "SQLite: cancel latency with twice as many long queries as CPUs (slowest of 5)",
+      "unit": "ms",
+      "target": 500,
+      "value": 5502.68,
+      "pass": false,
+      "queries": 24,
+      "newTabMs": 1056,
+      "samples": [
+        5503,
+        1051,
+        2395,
+        7,
+        6
+      ]
+    }
+  }
+}

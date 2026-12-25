@@ -216,7 +216,19 @@ public sealed class SessionManager : IAsyncDisposable
     public async Task<System.Data.Common.DbConnection> OpenConnectionAsync(Profile profile, IDbProvider provider, string? secret, string? sshSecret, string? database,
         CancellationToken ct, Ssh.SshTunnelManager.Tunnel? tunnel = null, string? kind = Monitoring.ConnectionRegistry.Kinds.Pool, FileGrant? file = null)
     {
-        var conn = await OpenPhysicalAsync(profile, provider, secret, sshSecret, database, ct, tunnel, file, helper: kind == Monitoring.ConnectionRegistry.Kinds.Dedicated).ConfigureAwait(false);
+        // An engine of this process works on the thread that calls it: the pool keeps one more for as long as the connection is open.
+        var thread = provider.Traits.RunsInThisProcess ? PoolThreads.Hold() : null;
+        System.Data.Common.DbConnection conn;
+        try
+        {
+            conn = await OpenPhysicalAsync(profile, provider, secret, sshSecret, database, ct, tunnel, file, helper: kind == Monitoring.ConnectionRegistry.Kinds.Dedicated).ConfigureAwait(false);
+        }
+        catch
+        {
+            thread?.Dispose();
+            throw;
+        }
+        if (thread != null) OnceClosed(conn, thread.Dispose);
         if (kind == null || provider.Activity is not { } activity) return conn;
         // B1b: identity before anyone gets the connection. A failed connection (e.g. killed during its registration window)
         // is an ordinary open failure (K9).
@@ -282,7 +294,7 @@ public sealed class SessionManager : IAsyncDisposable
                     throw;
                 }
             }
-            if (held != null) ReleaseOnClose(opened, file.Identity, held);
+            if (held != null) OnceClosed(opened, () => ReleaseHelper(file.Identity, held)); // its caller disposes it after the read
             try { VerifyFile(file); }
             catch
             {
@@ -338,22 +350,22 @@ public sealed class SessionManager : IAsyncDisposable
         h.Released.TrySetResult();
     }
 
-    /// <summary>The helper's hold ends when its connection closes (its caller disposes it after the read), once.</summary>
-    void ReleaseOnClose(System.Data.Common.DbConnection c, string identity, HelperFile h)
+    /// <summary>Runs <paramref name="release"/> once, when the connection closes: for what is held as long as it is open.</summary>
+    static void OnceClosed(System.Data.Common.DbConnection c, Action release)
     {
         var released = 0;
         void OnState(object? _, System.Data.StateChangeEventArgs e)
         {
             if (e.CurrentState == System.Data.ConnectionState.Open || Interlocked.Exchange(ref released, 1) != 0) return;
             c.StateChange -= OnState;
-            ReleaseHelper(identity, h);
+            release();
         }
         c.StateChange += OnState;
         // Closed before the handler was attached (a broken open): let go now.
         if (c.State != System.Data.ConnectionState.Open && Interlocked.Exchange(ref released, 1) == 0)
         {
             c.StateChange -= OnState;
-            ReleaseHelper(identity, h);
+            release();
         }
     }
 
