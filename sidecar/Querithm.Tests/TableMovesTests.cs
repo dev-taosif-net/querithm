@@ -188,7 +188,7 @@ public sealed class TableMovesTests
         Add("mssql", "SELECT {fn INSERT('abc', 1, 1, 'x')} AS a INTO emp FROM x", "emp");
         Add("mssql", "MERGE INTO emp USING (SELECT * FROM x) s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a) OUTPUT inserted.id INTO log_emp;", "");
         // Eighth review: words of the lexer's list that T-SQL lets a schema or a procedure have as its name.
-        foreach (var call in new[] { "source.load_emp 1", "target.load_emp", "Type.p", "local.p", "First 1" }) Add("mssql", call, "*");
+        foreach (var call in new[] { "source.load_emp 1", "target.load_emp", "Type.p", "local.p", "First 1", "..load_emp 1", "; ...p" }) Add("mssql", call, "*");
         Add("mssql", "ENABLE TRIGGER t ON emp", "");
         Add("mssql", "END CONVERSATION @h", "");
         // Ninth review: the rows of OUTPUT go into a table that is there, whatever was selected before it.

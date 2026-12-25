@@ -90,7 +90,8 @@ public static class BatchMoves
             if (batch.Length > MaxText) return true;
             first = FirstOf(batch);
         }
-        return first.Length > 0 && (first.Kind == TK.Quoted || first.Kind == TK.Word && (first.Kw == null || !Openers.Contains(first.Kw)));
+        return first.Length > 0 && (first.Kind == TK.Quoted || first.Kind == TK.Word && (first.Kw == null || !Openers.Contains(first.Kw))
+            || first.Kind == TK.Punct && batch[first.Start] == '.'); // ..p 1: the current database and the default schema
     }
 
     static List<Move> MovesOf(string batch)

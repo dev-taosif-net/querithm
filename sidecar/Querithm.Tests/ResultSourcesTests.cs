@@ -459,6 +459,7 @@ public class ResultSourcesTests
     [InlineData("EXEC dbo.p @as = 1", false, true)] // the procedure may make a table there
     [InlineData("EXEC('SELECT * INTO s2.emp FROM dbo.emp_old')", false, true)]
     [InlineData("; dbo.p_tab 1", false, true)]
+    [InlineData("..p_tab 1", false, true)]
     [InlineData("[p tab]", false, true)]
     [InlineData(LongComment + "dbo.p_tab", false, true)]
     [InlineData("source.load_emp 1", false, true)] // a word of the lexer's list, and a name to T-SQL
