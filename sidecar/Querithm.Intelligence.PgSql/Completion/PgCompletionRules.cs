@@ -316,11 +316,12 @@ public sealed class PgCompletionRules
     public ClientSyntax Client { get; init; }
 
     /// <summary>
-    /// The text that, anywhere after a token, would make it another one — else null: ClickHouse reads <c>$tag$</c> as a name
-    /// only while no <c>$tag$</c> follows. A document read in part looks for it (§14 #5g). Null: no token depends on text
-    /// past its own end (an unclosed string or comment runs to the end of the text instead).
+    /// The text that, anywhere after the token at an index of a list, would make it another one — else null: ClickHouse reads
+    /// <c>$tag$</c> as a name only while no <c>$tag$</c> follows, and a <c>"</c> in rows as a character only while no other follows.
+    /// A document read in part looks for it (§14 #5g). Null: no token depends on text past its own end (an unclosed string or
+    /// comment runs to the end of the text instead).
     /// </summary>
-    public Func<PgToken, string?>? ClosedBy { get; init; }
+    public Func<IReadOnlyList<PgToken>, int, string?>? ClosedBy { get; init; }
 
     internal readonly ConditionalWeakTable<SchemaSnapshot, PgSchema> Schemas = new();
 

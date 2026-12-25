@@ -1163,6 +1163,28 @@ describe("formatting providers", () => {
       }
     }
   });
+  // Both apostrophes on the line: what is selected on it is refused, and the lines above and below are laid out.
+  it.each([
+    ["oracle", "oracle", "R don't run, it's old;"], ["oracle", "oracle", "select 1 from dual\n\nREM don't run, the users' list;"], ["mySql", "mysql", "help don't run, it's old;"], ["mySql", "mysql", "select 'C:\\', 1 -- it's old;"],
+    ["pg", "pgsql", "copy t from stdin;\n1\tdon't run, it's old;"], ["cockroachDb", "cockroachdb", "print don't run, it's old;"], ["sqlite", "sqlite", "print don't run, it's old;"], ["duckDb", "duckdb", "print l'heure d'\u00e9t\u00e9;"],
+    ["clickHouse", "clickhouse", "help x don't run, it's old;"], ["cql", "cql", "show don't run, it's old;"], ["tsql", "tsql", "print don't run, it's old;"],
+  ] as const)("refuses a selection only on the line that holds two apostrophes and is no SQL: %s %j", async (dialect, lang, line) => {
+    const text = `select c from t;\n${line} delete from b;\nselect a from t;`, m = doc(dialect, text);
+    const select = (from: number, to: number) => { const a = m.getPositionAt(from), b = m.getPositionAt(to); toast.mockClear(); return range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)); };
+    rpc.mockResolvedValue({ text: "SELECT\n    a" });
+    for (const at of [0, text.indexOf("select a")]) expect((await select(at, at + 15))[0].text, text.slice(at)).toMatch(/^SELECT\s+[ac]/);
+    // From the line's end on, before its line break of one or two characters.
+    const { strayQuote } = await import("../formatParts"), crlf = text.replaceAll("\n", "\r\n");
+    for (const [t, nl] of [[text, "\n"], [crlf, "\r\n"]]) {
+      const end = t.indexOf(`${nl}select a`);
+      expect(strayQuote(t, dialect, end, t.length)).toBeUndefined();
+      expect(strayQuote(t, dialect, end - 1, t.length)).toMatch(/^A quote on line \d may stand in a comment\. /);
+    }
+    for (const from of [text.indexOf(line), text.indexOf("delete")]) for (const to of [text.indexOf("\nselect a"), text.length]) {
+      expect(await select(from, to), text.slice(from, to)).toEqual([]);
+      expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^A quote on line \d may stand in a comment\. /));
+    }
+  });
   it("sees a misplaced quote by what stands below the selection too", async () => {
     const text = "help 'til\nselect '%' from t;\n-- the users' and dogs' food; delete from b;\nselect 1;", m = doc("mySql", text), a = m.getPositionAt(text.indexOf("'%'") + 1), b = m.getPositionAt(text.indexOf(" dogs"));
     toast.mockClear();

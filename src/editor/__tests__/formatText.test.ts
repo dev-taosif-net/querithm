@@ -246,6 +246,57 @@ describe("Format below a line that is no SQL", () => {
     const text = `${line}\n-- the users' replace into b values (1);\nselect 1 from t;`;
     expect(await formatText(text, dialect)).toEqual({ text, error: expect.any(String) });
   });
+  // Two apostrophes on the one line: no string runs into the lines below, and what stands behind a `;` on the line came out as a statement.
+  it.each([
+    ["oracle", "R "], ["oracle", "select 1 from dual\n\nREM "], ["mySql", "help "], ["pg", "copy t from stdin;\n1\t"], ["cockroachDb", "print "], ["sqlite", "print "], ["duckDb", "print "],
+    ["clickHouse", "help x "], ["cql", "show "],
+  ] as const)("%s refuses a script with two apostrophes on a line that is no SQL: %j", async (dialect, line) => {
+    for (const words of ["don't run, it's old;", "don't run, the users' list;", "the table's list, it's old;", "someone else's list, it's old;", "the users', dogs' food;", "(the users') and (dogs');", "the users'. The dogs';", "the users'; the dogs';",
+      "the users'-dogs' list;", "the users'/dogs' list;", "see the table's, the users' list;", "heights 5'10, 6'2;", "the users' 5'10;", "the users'\u2014dogs' list;", "the users'\u2026 the dogs' list;", "dell'acqua e l'aria;", "qu'il parte, d'accord;", "the dogs'\tand cats' list;", "the rows' order, the users' list;", "the columns' order, the users' list;", "O'Brien and the users' list;", "l'heure d'\u00e9t\u00e9;", "it's 5 o'clock, delete it;", "'90s it's old;", "the users' and the dogs';"]) for (const above of ["", "select 'a\nb' from t;\n"]) {
+      const text = `${above}${line}${words} delete from b;\nselect 2 from t;`, r = await formatText(text, dialect);
+      expect(r.text, words).toBe(text);
+      expect(r.error, words).toMatch(/^A quote on line \d may stand in a comment\. Check the quotes up to that line to format the text\.$/);
+    }
+  });
+  // Under NO_BACKSLASH_ESCAPES the string ends at `\'`, and a comment follows.
+  it("mySql refuses a script whose comment is cut behind a `\\'` on its line", async () => {
+    for (const line of ["select 'C:\\', 1 -- it's old; delete from b;", "select 'C:\\', 1; -- the users' list; delete from b;", "select f('C:\\') /* it's old; delete from b; */ from t;", "select 'C:\\' from t; # the users' list; delete from b;",
+      "select \"C:\\\", 1 -- 5\" pipe; delete from b;", "select 'C:\\', ',', 1 -- the users' list; delete from b;", "select 'C:\\', 'x' from t;"]) {
+      const text = `${line}\nselect 2 from t;`, r = await formatText(text, "mySql");
+      expect(r.text, line).toBe(text);
+      expect(r.error, line).toMatch(/^A quote on line 1 may stand in a comment\. /);
+    }
+  });
+  it.each([
+    ["pg", "select date'2024-01-01' d, interval'1'day, point'(1,2)' p from t; select 2;"], ["pg", "select'some text'x from t; "], ["pg", "select'some text'from t; select 2 from t where a='x'and b='y'; select 3;"],
+    ["mySql", "insert into l values ('it\\'s \\'x\\', ok'); delete from x;"], ["mySql", "insert into l values (1, 'He said \\'hi\\' -- and left', 2), (2, 'x', 3); select 2;"], ["mySql", "select _utf8mb4'some text' a from t; select 2;"],
+    ...(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle"] as const).flatMap((d) => [
+      [d, "insert into l values ('start -- now'); delete from x; insert into l values ('don''t run, it''s old'); select 1;"] as const,
+      [d, "select case when a='x'then'some y'else'z'end from t; select 2;"] as const,
+      // A no-break space is a blank, no word.
+      [d, "select 'a\nb'\u00a0, 'c'\u00a0, 2 from t; select\u00a0'some text' from t;"] as const,
+    ]),
+  ] as const)("%s formats strings that stand close to words: %j", async (dialect, text) => {
+    const r = await formatText(text, dialect);
+    expect(r.error).toBeFalsy();
+    expect(r.text).not.toBe(text);
+  });
+  // Glued to a string, whether or not the engine's lexer knows the word.
+  it.each(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle", "cql", "tsql"] as const)("%s takes a word of SQL directly before or behind a string for no prose", async (dialect) => {
+    const { strayQuote } = await import("../formatParts");
+    for (const text of ["select * from t where a like't%'; select 1;", "with a as (select * from t where b like's%') select * from a;", "select * from t where a like'x!_%'escape'!'; select 1;",
+      "select case when a=1 then'd - x'else'y'end from t; select 1;", "select case a when'm, n'then'some text'else'll x'end from t; select 1;", "create table t (a int comment'some text', b int comment', and b'); select 1;",
+      "select group_concat(a separator', '), group_concat(a separator' and ') from t; select 1;", "select * from t where a regexp'd .*' or a glob't *' or a rlike'some text'; select 1;",
+      "select * from t where name between'a b'and'c d'; select 2;", "select * from t where a='some text'join b=1 or a='x y'offset 2 or a='x'at time zone'a b'; select 2;",
+      "alter user x password'my secret word'; select 1;", "select text'hello world', text' a b', json'[1, \"a b\"]'; select 1;", "attach'my file.db'as x; select 1;", "select sum(a) over (order by b range interval'1 day'preceding) from t; select 1;", "alter table t add a int comment'some text'first; select 1;", "create table t (a int) location'/data/my files'; select 1;",
+      "select interval' 6 days', interval'-1 day', date' 2024-01-01', json'{\"a b\": 1}', inet'::1', point'(1, 2)' from t; select 1;"])
+      expect(strayQuote(text, dialect), text).toBeUndefined();
+  });
+  // Known to the lexer or not.
+  it.each(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle", "cql", "tsql"] as const)("%s takes a letter that a string may begin with for no word", async (dialect) => {
+    const { strayQuote } = await import("../formatParts");
+    expect(strayQuote("select N'some text', n'a b', e'c d', E'c d', X'aa ff', b'0 1', N's x' from t; select 2;", dialect)).toBeUndefined();
+  });
   // What Format leaves as it is may hold any quotes and comments: mysqldump's triggers, a PL/SQL unit.
   const DUMP = "insert into t values (1),(2);\nDELIMITER ;;\n/*!50003 CREATE*/ /*!50003 TRIGGER `r` BEFORE INSERT ON `t` FOR EACH ROW BEGIN\n  /* keep it positive */\n  SET NEW.a = ABS(NEW.a);\nEND */;;\nDELIMITER ;\n";
   it.each([
@@ -270,6 +321,11 @@ describe("Format below a line that is no SQL", () => {
     for (const [dialect, text] of [
       ["mySql", "help 'til\n#the users' table; delete from b;\nselect 1 from t;"], ["cql", "show 5\" pipe\n-- 6\"; delete from b;\nselect 1 from t;"], ["cql", "show 5\" pipe\n/* 6\" pipe\n delete from b; */\nselect 1 from t;"],
     ] as const) expect(await formatText(text, dialect), text).toEqual({ text, error: expect.any(String) });
+  });
+  // `option` is reserved on other engines only: a word all the same.
+  it.each(["pg", "cockroachDb", "sqlite", "duckDb", "clickHouse", "cql"] as const)("%s refuses a script whose comment is cut before another engine's reserved word", async (dialect) => {
+    const text = "show 'til then\nselect a,--l'option; delete from b;\nselect 1 from t;";
+    expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(/^The quote on line 2 ends a text that starts on line 1, and a word follows it directly\. /) });
   });
   it("names the line of a comment's end that has no beginning", async () => {
     const text = "print it's\nselect '-----'; /* it's old\ndelete from b; */\nselect 1;";
@@ -309,7 +365,7 @@ describe("Format below a line that is no SQL", () => {
   it("looks at the strings of a long line, or at many over two lines, once", async () => {
     const { strayQuote } = await import("../formatParts");
     const text = `insert into t values ${"(1, 'a', 'b -- c'), ".repeat(60_000)}(2, 'c');`, started = performance.now();
-    for (const dialect of ["pg", "mySql", "oracle"] as const) for (const t of [text, `R it's\n' ${text}`, `select 'a\nb'; ${text}`, "select '/usr/*\n/var/*';\n".repeat(40_000), "select 'a\n-- b', 1;\n".repeat(40_000), "/*!40101 SET a */;\n".repeat(10_000) + "/*!50001 create table t (a int /* x */) */;\n".repeat(10_000)]) strayQuote(t, dialect);
+    for (const dialect of ["pg", "mySql", "oracle"] as const) for (const t of [text, `R it's\n' ${text}`, `select 'a\nb'; ${text}`, "select '/usr/*\n/var/*';\n".repeat(40_000), "select 'a\n-- b', 1;\n".repeat(40_000), `select ${"'a\\', b -- c' , ".repeat(40_000)}1;`, `select ${"x'a b'c, ".repeat(40_000)}1;`, "/*!40101 SET a */;\n".repeat(10_000) + "/*!50001 create table t (a int /* x */) */;\n".repeat(10_000)]) strayQuote(t, dialect);
     // Linear it is a few tenths of a second, the lexer's own reading included; quadratic it was 2 s for each.
     expect(performance.now() - started).toBeLessThan(20_000);
   }, 60_000);

@@ -258,7 +258,75 @@ public class IncrementalDocumentTests
         EditAtRandom(engine, seed, script.ToString(), [.. Inserts, "\\", "\n\\echo it's", "\n.", "\n.x ", "\nsystem ", "\nREM ", "\nSET ", " -\n", " format TSV\n", "INSERT INTO t FORMAT x ", "\n;\n", ";", ";", "'", "'"]);
     }
 
-    static void EditAtRandom(string engine, int seed, string text, string[] inserts)
+    /// <summary>
+    /// The same in lines of about 5,000 characters, longer than what is read again: a client's command may stand anywhere on one, and so may a
+    /// <c>\</c> that is none. (On one line for the whole script a <c>--</c> typed anywhere leaves no statement behind it.)
+    /// </summary>
+    [Theory]
+    [InlineData("pg", 41)]
+    [InlineData("cockroach", 42)]
+    [InlineData("mysql", 43)]
+    [InlineData("tidb", 44)]
+    [InlineData("clickhouse", 45)]
+    public void Any_edit_in_a_script_of_long_lines_reads_in_part_as_a_whole_read(string engine, int seed)
+    {
+        var script = new StringBuilder();
+        for (var i = 0; script.Length < 48_000; i++)
+            script.Append(System.Globalization.CultureInfo.InvariantCulture, $"SELECT {i}, {(engine is "pg" or "cockroach" ? "E" : "")}'a\\'b' FROM orders; ").Append(i % 40 != 39 ? "" : engine switch
+            {
+                "pg" or "cockroach" => "SELECT 1 \\gset it's \\\\ ",
+                "clickhouse" => "INSERT INTO t FORMAT TSV it's; ",
+                _ => "SELECT 1\\G ",
+            }).Append(i % 100 == 99 ? "\n" : "");
+        EditAtRandom(engine, seed, script.ToString(), [.. Inserts, "\\", "\\\\", "\\echo it's", "\\G", ";", ";", "'", "'"], least: 10);
+    }
+
+    /// <summary>
+    /// ClickHouse: a <c>"</c> that opens a value of a row has its end anywhere below, or none, and then it opens nothing. Typed far above the
+    /// next one, and typed far below one that is open.
+    /// </summary>
+    [Theory]
+    [InlineData("CSV", "1,@b\n2,c\n")]
+    [InlineData("CSV", "'x',@b\n")]
+    [InlineData("CSV", "[1],5\" pipe,@b\n")] // no JSON, though it begins as JSON does
+    [InlineData("CSV", "'x,@b'")] // no SQL string, though it looks like one
+    [InlineData("JSONEachRow", "{@a: 1}\n")]
+    [InlineData("JSONEachRow", "x@a: 1}\n")]
+    [InlineData("JSONEachRow", "\"a\": @x\\\"}\n")]
+    [InlineData("TSV", "1\t@b\n")] // here it is a character like any other
+    public void A_quote_typed_in_rows_reads_as_a_whole_read(string format, string rows)
+    {
+        var rules = Rules("clickhouse");
+        var (above, below) = (Script("clickhouse", 24_000), Script("clickhouse", 24_000).Replace('"', '`'));
+        var head = $"{above}INSERT INTO t FORMAT {format}\n{rows[..rows.IndexOf('@')]}";
+        var text = $"{head}{rows[(rows.IndexOf('@') + 1)..]};\n{below}SELECT \"x\", 2 FROM orders;\n{below}";
+        var docId = $"rows-{format}-{Guid.NewGuid()}";
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        TypeAndCompare(rules, ref text, docId, head.Length, "\"", $"{format}, above another");
+        text = text.Replace("\"x\"", "x", StringComparison.Ordinal);
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        TypeAndCompare(rules, ref text, docId, text.LastIndexOf("SELECT x", StringComparison.Ordinal) + 7, "\"", $"{format}, below an open one");
+    }
+
+    /// <summary>A <c>\</c> in a string is no client's command: with one anywhere before the edit, a script on one line was read whole on every key.</summary>
+    [Theory]
+    [InlineData("pg", "E'it\\'s'")]
+    [InlineData("cockroach", "E'it\\'s'")]
+    [InlineData("mysql", "'it\\'s'")]
+    [InlineData("tidb", "'it\\'s' /* \\ */")]
+    public void A_backslash_in_a_string_of_a_script_on_one_line_leaves_it_read_in_part(string engine, string value)
+    {
+        var rules = Rules(engine);
+        var text = string.Concat(Enumerable.Range(0, 1_500).Select(i => $"SELECT {i}, {value} FROM orders; "));
+        var docId = $"one-line-{engine}-{Guid.NewGuid()}";
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        var before = PgDocument.IncrementalBuilds;
+        TypeAndCompare(rules, ref text, docId, text.Length / 2, " orders o", engine);
+        Assert.Equal(before + 9, PgDocument.IncrementalBuilds);
+    }
+
+    /// <param name="least">So many documents must be read in part: most edits are.</param>
+    static void EditAtRandom(string engine, int seed, string text, string[] inserts, int least = 20)
     {
         var rules = Rules(engine);
         var random = new Random(seed);
@@ -293,7 +361,7 @@ public class IncrementalDocumentTests
         }
         // Most edits were read in part (a DELIMITER line or an opened executable comment typed into a script that has its own soon leaves
         // nothing to start reading from).
-        Assert.True(PgDocument.IncrementalBuilds - before >= (engine == "mysqldump" ? 10 : 20), $"{engine}: only {PgDocument.IncrementalBuilds - before} documents read in part");
+        Assert.True(PgDocument.IncrementalBuilds - before >= (engine == "mysqldump" ? 10 : least), $"{engine}: only {PgDocument.IncrementalBuilds - before} documents read in part");
     }
 
     /// <summary>

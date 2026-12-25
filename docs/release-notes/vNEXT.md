@@ -39,7 +39,7 @@ Editor and results
 - **Format says in one sentence what it cannot read.** Before, the message could fill the screen.
 - **Format Selection says why it did nothing**, and refuses a selection that starts inside a comment. Before, commented-out text could become live code.
 - **Format no longer turns a comment into code below a line that is meant for a command-line tool**, such as `REM don't …` on Oracle, `\echo it's …` on PostgreSQL or `.print it's …` on SQLite. Before, Querithm took the apostrophe on that line for the start of a text value. Such lines now stay as you wrote them. So do rows of data in a script (below `FORMAT TSV` on ClickHouse, below `COPY … FROM STDIN` on PostgreSQL) and, on MySQL, what stands between `DELIMITER //` and `DELIMITER ;`.
-- **Format names the lines when a quote looks misplaced**, and leaves the script as it is.
+- **Format names the lines when a quote looks misplaced**, and leaves the script as it is. It cannot see every such case: look at the result when a script holds lines for a tool that Querithm does not know.
 - **Format Selection leaves text between dollar signs alone** (`$$a   b$$`) unless it is the body of a function or a `DO` block. Before, it could change the blanks inside a value.
 - **Format Selection keeps the line breaks and spaces around your selection.** Before, the next statement could end up on the same line.
 - **DuckDB: a list, struct or map in the cell viewer is shown as DuckDB writes it.** Before, it was shown as broken JSON.

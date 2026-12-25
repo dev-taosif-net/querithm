@@ -165,6 +165,8 @@ public static class ClickHouseTokenizer
         bool _select, _input;
         PgToken _before;
         readonly HashSet<int> _starts = [];
+        /// <summary>The line break found last: a text on one line may hold thousands of INSERTs.</summary>
+        int _break = -1;
 
         /// <summary>The token that starts there is an INSERT's rows.</summary>
         public bool IsRows(int offset) => _starts.Contains(offset);
@@ -184,7 +186,8 @@ public static class ClickHouseTokenizer
             {
                 _at = At.Other;
                 if (t.Kind != PgTokenKind.Word || t.Is("VALUES") || StatementWords.Contains(t.Text)) return;
-                (RowsStart, RowsEnd) = Rows(s, t);
+                if (_break < t.Offset + t.Length) _break = s.IndexOf('\n', t.Offset + t.Length) is >= 0 and var nl ? nl : s.Length;
+                (RowsStart, RowsEnd) = Rows(s, t, _break);
                 if (RowsStart >= 0) _starts.Add(RowsStart);
             }
             else if (_at == At.Other) return;
@@ -217,23 +220,21 @@ public static class ClickHouseTokenizer
     /// value's, on whichever line. Read as code, an apostrophe in a row began a string that ended in a comment below. The
     /// webview's <c>formatRows</c> is the same rule. <c>Values</c> has SQL literals and is left to the tokenizer.
     /// </summary>
-    static (int Start, int End) Rows(string s, PgToken name)
+    /// <param name="nl">The end of FORMAT's line.</param>
+    static (int Start, int End) Rows(string s, PgToken name, int nl)
     {
         var start = name.Offset + name.Length;
         while (IsBlank(At(s, start))) start++;
-        var own = At(s, start) == '\n' ? -1 : ClientLines.LineEnd(s, Math.Min(start, s.Length));
+        var own = start < nl ? nl : -1;
         while (IsBlank(At(s, start)) || At(s, start) == '\n') start++;
         if (start >= s.Length || s[start] == ';') return (-1, -1);
-        var json = name.Text.Contains("JSON", StringComparison.OrdinalIgnoreCase);
-        var quotes = json || name.Text.StartsWith("CSV", StringComparison.OrdinalIgnoreCase);
+        var (quotes, json) = ValuesOf(name.Text);
         var end = s.Length;
         for (var p = start; p < s.Length; p++)
         {
-            // Outside a value a \" opens none: one that nothing closes would be read to the text's end by each statement.
-            if (s[p] == '\\' && json && quotes && At(s, p + 1) is '"' or '\\') p++;
-            else if (s[p] == '"' && quotes && (json || StartsField(s, p, start)))
+            if (quotes && s[p] is '\\' or '"')
             {
-                var close = ClosingQuote(s, p, json);
+                var close = ValueEnd(s, p, start, json);
                 if (close < 0) quotes = false; // a '"' that opens nothing
                 else p = close;
             }
@@ -247,6 +248,21 @@ public static class ClickHouseTokenizer
         while (IsBlank(s[end - 1]) || s[end - 1] == '\n') end--;
         return (start, end);
     }
+
+    /// <summary>Whether the format's values stand in "…", and whether they are JSON's.</summary>
+    static (bool Quotes, bool Json) ValuesOf(string format)
+    {
+        var json = format.Contains("JSON", StringComparison.OrdinalIgnoreCase);
+        return (json || format.StartsWith("CSV", StringComparison.OrdinalIgnoreCase), json);
+    }
+
+    /// <summary>
+    /// Where the value that the <c>"</c> at <paramref name="p"/> opens in the rows ends, -1 when nothing closes it; <paramref name="p"/> when
+    /// it opens none, and behind a JSON <c>\"</c>: taken for one, it would be read to the text's end by each statement.
+    /// </summary>
+    static int ValueEnd(string s, int p, int start, bool json) =>
+        s[p] == '\\' ? json && At(s, p + 1) is '"' or '\\' ? p + 1 : p
+        : json || StartsField(s, p, start) ? ClosingQuote(s, p, json) : p;
 
     static bool IsBlank(char c) => c != '\n' && SqlChars.IsSpace(c);
 
@@ -314,8 +330,37 @@ public static class ClickHouseTokenizer
         return j < s.Length && s[j] == '$' ? s.Substring(i, j - i + 1) : null;
     }
 
-    /// <summary>The closing tag whose absence made a name of a token that could open a heredoc (<c>$tag$</c>); null for any other token.</summary>
-    internal static string? OpenHeredoc(PgToken t) => t.Kind == PgTokenKind.Word && t.Text[0] == '$' ? HeredocTag(t.Text, 0) : null;
+    /// <summary>
+    /// The text that would make another token of token <paramref name="i"/> if it followed: the closing tag of what could open a heredoc
+    /// (<c>$tag$</c>), and a <c>"</c> behind rows with one that opens a value nothing closes. Null for any other token.
+    /// </summary>
+    internal static string? ClosedBy(IReadOnlyList<PgToken> tokens, int i) => tokens[i].Kind switch
+    {
+        PgTokenKind.Word => tokens[i].Text[0] == '$' ? HeredocTag(tokens[i].Text, 0) : null,
+        PgTokenKind.String => LeavesValueOpen(tokens, i) ? "\"" : null,
+        _ => null,
+    };
+
+    /// <summary>String <paramref name="i"/> is rows (<see cref="Rows"/>), as only they stand behind FORMAT and a name, with a <c>"</c> that nothing closes.</summary>
+    static bool LeavesValueOpen(IReadOnlyList<PgToken> tokens, int i)
+    {
+        var text = tokens[i].Text;
+        if (!text.Contains('"')) return false;
+        PgToken Before()
+        {
+            while (--i >= 0 && tokens[i].IsTrivia) { }
+            return i >= 0 ? tokens[i] : default;
+        }
+        var name = Before();
+        if (name.Kind != PgTokenKind.Word || !Before().Is("FORMAT") || ValuesOf(name.Text) is not (true, var json)) return false;
+        for (var p = 0; p < text.Length; p++)
+        {
+            if (text[p] is not ('\\' or '"')) continue;
+            p = ValueEnd(text, p, 0, json);
+            if (p < 0) return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// The end of a <c>{name:Type}</c> query parameter opening at <paramref name="i"/>, or null: a name, ':' and a type up to the
