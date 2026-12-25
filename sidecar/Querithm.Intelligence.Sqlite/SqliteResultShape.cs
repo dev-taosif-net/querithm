@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Intelligence.PgSql;
 using Querithm.Intelligence.PgSql.Structure;
 
@@ -18,4 +19,10 @@ public static class SqliteResultShape
                 ResultProof.Read(SqliteTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).Select(SqliteCompletion.ToPg).ToList(), SqliteCompletion.Rules, ResultProof.Tracing.ByTable, snapshot, hiding));
 
     static readonly LastProof<ResultProof> Last = new();
+
+    static readonly HashSet<string> Harmless = new("PRAGMA ATTACH DETACH VACUUM REINDEX".Split(' '), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Which table names the statement may give to another table (<see cref="IDbProvider.MovesTables"/>).</summary>
+    public static TableMoves MovesTables(string statement) =>
+        TableMovesReader.Read(statement, t => SqliteTokenizer.Tokenize(t).Where(x => !x.IsTrivia).Select(SqliteCompletion.ToPg).ToList(), Harmless, undoes: true);
 }

@@ -40,6 +40,10 @@ Editor and results
 - **Format Selection keeps the line breaks and spaces around your selection.** Before, the next statement could end up on the same line.
 - **DuckDB: a list, struct or map in the cell viewer is shown as DuckDB writes it.** Before, it was shown as broken JSON.
 - **A result you keep on screen while you change the tab's connection still opens its cells the right way.**
+- **The grid no longer lets you edit rows as those of another table with the same name.** This could happen when a later statement of the same run renamed or replaced the table, when you rolled back a transaction that had made it, or, on DuckDB, after `USE` with a table of the same name in two schemas. Now such a result is read-only and tells you what to do: run the SELECT again on its own, or write the table with its schema.
+- **PostgreSQL, CockroachDB, SQL Server and Oracle: Apply now asks the server whether the table is still the same one.** If another program renamed or replaced it after you ran the SELECT, nothing is written, and you are asked to refresh and run the query again.
+- **Oracle: a table you make under the name of a public synonym is no longer taken for the synonym's table.** After such a CREATE TABLE, run the SELECT on its own to edit its rows.
+- **DuckDB: after `USE`, a table that was made a moment ago in that schema can now be edited**, also when `main` has a table of the same name.
 - **Expand \* finds a table that has the same name as a type or a function.**
 
 Object Explorer and status bar

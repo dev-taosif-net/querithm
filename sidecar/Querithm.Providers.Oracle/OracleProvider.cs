@@ -232,9 +232,27 @@ public sealed class OracleProvider : IDbProvider
     public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) =>
         names == null ? OracleSessionSchema.Of(connection) : OracleSessionSchema.Of(connection) + "\0" + names;
 
-    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText, OracleResultSources.Code);
+    public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) =>
+        Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText, OracleResultSources.Code) || OracleResultSources.MovesPublicSynonym(batchText, snapshot);
 
-    /// <summary>The table names of the statement that a view or synonym has now in its schema: an earlier statement may have renamed the table and given its name to a view or synonym.</summary>
+    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    {
+        var cmd = (OracleCommand)command;
+        cmd.BindByName = true;
+        cmd.CommandText = "SELECT COUNT(*) FROM all_objects WHERE owner = :s AND object_name = :t AND object_id = :i AND object_type = 'TABLE'";
+        cmd.Parameters.Add(new OracleParameter("s", schema));
+        cmd.Parameters.Add(new OracleParameter("t", table));
+        cmd.Parameters.Add(new OracleParameter("i", OracleDbType.Int64) { Value = objectId });
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is decimal and not 0;
+    }
+
+    public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : OracleResultSources.MovesTables(batchText);
+
+    /// <summary>
+    /// The table names of the statement that a view or synonym has now in its schema: an earlier statement may have renamed the table and
+    /// given its name to a view or synonym. And, marked with <see cref="OracleResultSources.OwnMark"/>, which names without a schema the
+    /// current schema has itself: where it has none, a PUBLIC synonym's table is read, and the metadata may be older than that.
+    /// </summary>
     public async Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
     {
         var tables = new List<(string? Schema, string Name)>();
@@ -245,10 +263,11 @@ public sealed class OracleProvider : IDbProvider
             if (tables.Count > 64) return IDbProvider.NamesTooMany;
         }
         if (tables.Count == 0) return null;
+        var bare = tables.Where(t => t.Schema == null).Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
         await using var cmd = (OracleCommand)connection.CreateCommand();
         cmd.BindByName = true;
         cmd.CommandText = $"""
-            SELECT object_name, owner FROM all_objects WHERE object_type IN ('VIEW', 'SYNONYM') AND ({string.Join(" OR ", tables.Select((t, i) =>
+            SELECT object_name, CASE WHEN owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') THEN 1 ELSE 0 END, object_type FROM all_objects WHERE object_type IN ('VIEW', 'SYNONYM', 'TABLE') AND ({string.Join(" OR ", tables.Select((t, i) =>
                 $"object_name = :n{i} AND owner = {(t.Schema == null ? "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" : $":s{i}")}"))})
             """;
         for (var i = 0; i < tables.Count; i++)
@@ -258,7 +277,13 @@ public sealed class OracleProvider : IDbProvider
         }
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var moved = new List<string>();
-        while (await r.ReadAsync(ct).ConfigureAwait(false)) moved.Add(r.GetString(0));
+        // The mark alone: it was asked, so a name that is not there is not the schema's own.
+        if (bare.Count > 0) moved.Add($"{OracleResultSources.OwnMark}");
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+        {
+            if (r.GetString(2) != "TABLE") moved.Add(r.GetString(0));
+            if (r.GetDecimal(1) == 1 && bare.Contains(r.GetString(0))) moved.Add(OracleResultSources.OwnMark + r.GetString(0));
+        }
         return moved.Count == 0 ? null : string.Join('\0', moved);
     }
 
@@ -270,9 +295,9 @@ public sealed class OracleProvider : IDbProvider
     /// </summary>
     public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) =>
         snapshot == null || resultInBatch != 0 ? TracedOrigins.None
-            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n)) is { } moved ? new TracedOrigins(null, $"{moved} is a view or synonym now", Stale: true)
+            : scope?.Split('\0')[1..].FirstOrDefault(n => n.Length > 0 && n[0] != OracleResultSources.OwnMark && !snapshot.Objects.Any(o => o.Kind is ObjectKind.View or ObjectKind.Synonym && o.Name == n)) is { } moved ? new TracedOrigins(null, $"{moved} is a view or synonym now", Stale: true)
             // A view or synonym the metadata holds has its own answer (a synonym of a table is traced).
-            : OracleResultSources.Trace(batchText, snapshot, scope?.Split('\0')[0] is { Length: > 0 } schema ? schema : null, columns.Select(c => c.ColumnName).ToList());
+            : OracleResultSources.Trace(batchText, snapshot, scope?.Split('\0')[0] is { Length: > 0 } schema ? schema : null, columns.Select(c => c.ColumnName).ToList(), OracleResultSources.Own(scope));
 
     /// <summary>A set operator (MINUS too), the same table twice, a database link, a synonym for a remote object.</summary>
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => OracleResultSources.EditRefusal(batchText, snapshot);

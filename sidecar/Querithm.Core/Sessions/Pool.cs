@@ -43,6 +43,9 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
     /// <summary>A run on it may have changed what table names mean there (<see cref="Contract.Providers.IDbProvider.ChangesNames"/>); it stays set, as the state does, until the connection is closed.</summary>
     internal bool NamesChanged { get; set; }
 
+    /// <summary>A run on it may have turned on transactions that open by themselves (<see cref="Contract.Providers.TableMoves.Implicit"/>); it stays set, as the setting does, until the connection is closed.</summary>
+    internal bool OpensTransactions { get; set; }
+
     /// <summary>The database this connection was asked to open in; null = none was named, so the server chose (<see cref="OpenedIn"/>).</summary>
     internal string? OpenedFor { get; init; }
 

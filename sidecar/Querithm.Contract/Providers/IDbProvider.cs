@@ -169,6 +169,34 @@ public interface IDbProvider
     string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names;
 
     /// <summary>
+    /// The same, with what <see cref="ScopeBefore"/> said right before the batch was sent (null: nothing), for an engine whose names could
+    /// have meant other tables while the statement ran than they do once its result is there (DuckDB).
+    /// </summary>
+    string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names, string? before) => OriginScope(connection, columns, batchText, names);
+
+    /// <summary>
+    /// Read from the connection right before <paramref name="batchText"/> is sent on it, for <see cref="OriginScope(DbConnection, IReadOnlyList{DbColumn}, string, string?, string?)"/>.
+    /// Asked before every batch, in the user's transaction too, so only an engine that runs in this process may ask anything
+    /// (DuckDB), and it must change nothing the statement could see. Null: nothing to say.
+    /// </summary>
+    string? ScopeBefore(DbConnection connection, string batchText) => null;
+
+    /// <summary>
+    /// The names of tables that statements of the batch may take from a table or give to another (DROP, RENAME, CREATE, a routine that
+    /// may do any of them): results of the run read before them are not edited under such a name. <paramref name="afterResult"/>: -1
+    /// for the whole batch, else only the statements after that data result set of it, and only names its own statement holds
+    /// (nothing where a batch is one statement). Nothing where the driver ties a result to its table by the server's own id.
+    /// </summary>
+    TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => TableMoves.None;
+
+    /// <summary>
+    /// The table named so on the server now is still the one with this id of the metadata, asked right before a grid write (which names
+    /// its table): the metadata may be older than a DROP, a RENAME or the end of a transaction. Asked where the ids are the server's own
+    /// (not <see cref="EngineTraits.ObjectIdsAreNames"/>), on the write's connection and in its transaction, so it must fail no transaction.
+    /// </summary>
+    Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct) => Task.FromResult(true);
+
+    /// <summary>
     /// The text may leave its connection reading table names another way than the metadata was read (USE, SET search_path, a
     /// temporary table, EXECUTE AS, a routine that can do any of them): later results of the same run are not edited, and before
     /// each later run <see cref="ReadNamesAsync"/> is asked. False where the driver names every table beyond doubt. A false alarm
@@ -424,6 +452,12 @@ public sealed record EngineTraits
     /// </summary>
     public bool CancelsOnlyThroughProvider { get; init; }
     /// <summary>
+    /// The ids of the metadata's objects are made of their names (SQLite, DuckDB, the MySQL family), so a table that got another
+    /// one's name has its id: Apply cannot tell the two apart by it, and a verdict given before is taken back
+    /// (<see cref="IDbProvider.MovesTables"/>).
+    /// </summary>
+    public bool ObjectIdsAreNames { get; init; }
+    /// <summary>
     /// The server does not tell the driver when a statement switches the database (TiDB sends no session tracking), so
     /// <see cref="IDbProvider.CurrentDatabase"/> proves nothing of a connection another run had: the pool sets the database at every
     /// reuse. One round trip each.
@@ -442,6 +476,28 @@ public sealed record EngineTraits
     /// False: Core refuses a run that asks for either, so nobody believes in a level that was never sent.
     /// </summary>
     public bool ConsistencyAndTracing { get; init; }
+}
+
+/// <summary>What a batch may do to the names of tables: see <see cref="IDbProvider.MovesTables"/>.</summary>
+/// <param name="Names">Taken from a table or given to one, as they are written; the schema is null where none is.</param>
+/// <param name="Any">It cannot be told which: a routine, a block, a statement that is not read.</param>
+/// <param name="Undone">It may roll back: names that earlier statements of the transaction moved mean again what they did before them.</param>
+/// <param name="Settled">
+/// No later rollback undoes what came before it: it begins or commits a transaction, or rolls all of it back. Never said where
+/// transactions nest (SQL Server), so that a COMMIT may only count down.
+/// </param>
+/// <param name="Begins">It may open a transaction.</param>
+/// <param name="Commits">It has a COMMIT.</param>
+/// <param name="Implicit">From it on, any statement on the connection may open a transaction (SQL Server's SET IMPLICIT_TRANSACTIONS), in later runs too.</param>
+public sealed record TableMoves(IReadOnlyList<(string? Schema, string Name)> Names, bool Any = false, bool Undone = false, bool Settled = false, bool Begins = false, bool Commits = false, bool Implicit = false)
+{
+    /// <summary>What stands before the result in its own batch, where a rollback after the result may undo it (<see cref="Undone"/>).</summary>
+    public TableMoves? Before { get; init; }
+
+    public bool Moves => Any || Names.Count > 0;
+
+    public static readonly TableMoves None = new([]);
+    public static readonly TableMoves Unknown = new([], Any: true);
 }
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>

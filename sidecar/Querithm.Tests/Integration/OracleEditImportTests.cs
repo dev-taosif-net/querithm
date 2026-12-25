@@ -147,6 +147,59 @@ public sealed class OracleEditImportTests
         finally { await ExecAsync(Drop(fresh)); }
     }
 
+    /// <summary>
+    /// A bare name the schema does not have is a PUBLIC synonym's. A table made under that name in the same run was taken for the
+    /// synonym's table, and its rows were editable there (2026-12-25): the metadata did not have the new one yet.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_table_made_under_a_public_synonyms_name_is_never_edited_as_the_synonyms_table()
+    {
+        const string synonym = "Q_PUB_EMP", source = "Q_PUB_SOURCE";
+        await using var admin = new OracleConnection(new OracleConnectionStringBuilder(OracleIntegrationTests.ConnectionString(App)) { UserID = "system", Password = FixtureSecrets.Password("oracle-admin"), Pooling = false }.ConnectionString);
+        await admin.OpenAsync(Timeout());
+        async Task AdminAsync(string sql)
+        {
+            await using var cmd = admin.CreateCommand();
+            cmd.CommandText = sql;
+            await cmd.ExecuteNonQueryAsync(Timeout());
+        }
+        await ExecAsync(Drop(synonym), Drop(source), $"CREATE TABLE {source} (id NUMBER(10) PRIMARY KEY, name VARCHAR2(20))", $"INSERT INTO {source} VALUES (1, 'source')");
+        await AdminAsync($"CREATE OR REPLACE PUBLIC SYNONYM {synonym} FOR {Schema}.{source}");
+        try
+        {
+            await using var o = await OpenAsync();
+            // The last verdict of the run's one result set.
+            async Task<ResultEditInfo> LastAsync(string sql)
+            {
+                var (first, id, _) = await SelectAsync(o, sql);
+                await o.H.Notifier.SettledAsync(id);
+                return o.H.Notifier.Of<QueryResultEditEvent>().LastOrDefault(e => e.ExecutionId == id)?.Edit ?? first;
+            }
+            const string select = $"SELECT id, name FROM {synonym}";
+            var through = await LastAsync(select);
+            Assert.Equal((true, source), (through.Editable, through.Table));
+
+            var made = await LastAsync($"CREATE TABLE {synonym} (id NUMBER(10) PRIMARY KEY, name VARCHAR2(20));\nINSERT INTO {synonym} VALUES (1, 'own');\nCOMMIT;\n{select};");
+            Assert.False(made.Editable && made.Table == source, "the new table's rows are editable as the synonym's");
+            // On its own the rows are the schema's own table's.
+            var own = await LastAsync(select);
+            Assert.True(own.Editable, own.Reason);
+            Assert.Equal(synonym, own.Table);
+
+            // Dropped again: the name is the synonym's.
+            var dropped = await LastAsync($"DROP TABLE {synonym} PURGE;\n{select};");
+            Assert.False(dropped.Editable && dropped.Table == synonym, "the synonym's rows are editable as those of the table that is gone");
+            var back = await LastAsync(select);
+            Assert.True(back.Editable, back.Reason);
+            Assert.Equal(source, back.Table);
+        }
+        finally
+        {
+            await AdminAsync($"DROP PUBLIC SYNONYM {synonym}");
+            await ExecAsync(Drop(synonym), Drop(source));
+        }
+    }
+
     [IntegrationFact]
     public async Task Dual_and_the_dictionary_say_why_and_are_never_rechecked()
     {

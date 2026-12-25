@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Intelligence.Oracle;
@@ -309,6 +310,50 @@ public sealed class ResultProofTests
         Assert.Equal(2, proof.Keep(origins, driver, (_, _, _) => null).Columns!.Count(c => c != null));
     }
 
+    static readonly SchemaSnapshot NoObjects = new() { ProfileId = "p", Database = "", Fks = [], Objects = [] };
+
+    /// <summary>
+    /// Oracle reads a bare name the current schema does not have from a PUBLIC synonym. A table made (or dropped) under such a name in the same
+    /// run changes that before the metadata knows, and its rows were editable as those of the synonym's table (2026-12-25).
+    /// </summary>
+    [Fact]
+    public void Oracle_a_table_made_under_a_public_synonyms_name_is_never_taken_for_the_synonyms()
+    {
+        var driver = new OracleProvider(Path.GetTempPath());
+        SnapObject Emp(int id, string schema) => new() { Id = id, Schema = schema, Name = "EMP", Kind = ObjectKind.Table, Columns = [new SnapColumn { Name = "ID", Type = "NUMBER", Pk = true, Ordinal = 1 }, new SnapColumn { Name = "NAME", Type = "VARCHAR2(20)", Ordinal = 2 }] };
+        var synonym = new SnapObject { Id = 3, Schema = "PUBLIC", Name = "EMP", Kind = ObjectKind.Synonym, TargetObjectId = 2 };
+        var onlyHr = NoObjects with { Objects = [Emp(2, "HR"), synonym] };
+        var both = NoObjects with { Objects = [Emp(1, "ME"), Emp(2, "HR"), synonym] };
+
+        foreach (var may in new[] { "CREATE TABLE emp (id NUMBER, name VARCHAR2(20))", "CREATE TABLE me.\"EMP\" AS SELECT * FROM hr.emp", "DROP TABLE emp PURGE", "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE ' || n || ' (id NUMBER)'; END;" })
+        {
+            Assert.True(driver.ChangesNames(may, onlyHr), may);
+            Assert.True(driver.ChangesNames(may, null), may); // which names are synonyms' is not known
+            Assert.False(driver.ChangesNames(may, NoObjects), may);
+        }
+        foreach (var known in new[] { "CREATE TABLE other (id NUMBER)", "CREATE INDEX emp ON other (id)", "INSERT INTO emp SELECT * FROM hr.emp", "BEGIN UPDATE emp SET name = 'x'; END;", "TRUNCATE TABLE emp" })
+            Assert.False(driver.ChangesNames(known, onlyHr), known);
+
+        // What the server said right before the run: EMP is the current schema's own table, or it is not.
+        var notOwn = $"{OracleResultSources.OwnMark}";
+        var own = $"{notOwn}\0{OracleResultSources.OwnMark}EMP";
+        Assert.DoesNotContain(notOwn, new[] { IDbProvider.NamesUnknown, IDbProvider.NamesNotAsked, IDbProvider.NamesTooMany });
+        DbColumn[] columns = [new NamedColumn("ID"), new NamedColumn("NAME")];
+        TracedOrigins Origins(SchemaSnapshot snapshot, string? names, string sql = "SELECT id, name FROM emp") => driver.ResultOrigins(columns, sql, 0, snapshot, names == null ? "ME" : "ME\0" + names);
+        long? Reached(TracedOrigins o) => o.Columns?[0]?.ObjectId;
+        Assert.Equal((2L, 1L), (Reached(Origins(onlyHr, null)), Reached(Origins(both, null)))); // nothing changed: the metadata's word
+        Assert.Equal((2L, 1L), (Reached(Origins(onlyHr, notOwn)), Reached(Origins(both, own))));
+        foreach (var o in new[] { Origins(onlyHr, own), Origins(both, notOwn) })
+        {
+            Assert.Null(Reached(o));
+            Assert.True(o.Stale, o.Why); // read again after the run, the metadata has it
+        }
+        // With its schema a name is what it says.
+        Assert.Equal(2, Reached(Origins(onlyHr, notOwn, "SELECT id, name FROM hr.emp")));
+    }
+
+    sealed class NamedColumn : DbColumn { public NamedColumn(string name) => ColumnName = name; }
+
     [Fact]
     public void A_statement_that_may_change_what_names_mean_is_known_by_what_it_is_not()
     {
@@ -340,7 +385,7 @@ public sealed class ResultProofTests
             foreach (var may in new[] { "ALTER TABLE t RENAME TO u", "CREATE OR REPLACE VIEW v AS SELECT 1 AS a FROM t", "BEGIN EXECUTE IMMEDIATE 'CREATE VIEW v AS SELECT 1 FROM t'; END;", "CALL make_view()" })
                 Assert.True(driver.ChangesNames(may, null), $"{engine}: {may}");
             foreach (var known in new[] { "SELECT * FROM page_views", "UPDATE reviews SET a = 'rename'", "CREATE TABLE reviews (a int)", "WITH v AS (SELECT * FROM page_views) SELECT * FROM v", "SELECT \"view\" FROM t" })
-                Assert.False(driver.ChangesNames(known, null), $"{engine}: {known}");
+                Assert.False(driver.ChangesNames(known, NoObjects), $"{engine}: {known}");
         }
         // PostgreSQL and SQLite name the table themselves.
         Assert.False(Drivers["postgres"].ChangesNames("SET search_path = a", null));

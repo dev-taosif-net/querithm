@@ -1,6 +1,7 @@
 using DuckDB.NET.Data;
 using Microsoft.Extensions.Logging.Abstractions;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core.Sessions;
 using Querithm.Core.Store;
 using Querithm.Host;
@@ -23,10 +24,12 @@ public sealed class DuckDbHost : IAsyncDisposable
     public string Dir { get; }
     public string AppData => Path.Combine(Dir, "appdata");
 
-    public DuckDbHost()
+    /// <param name="wrap">Puts a test's own provider around the real one (<see cref="ProviderProbe"/>).</param>
+    public DuckDbHost(Func<IDbProvider, IDbProvider>? wrap = null)
     {
         Dir = Directory.CreateTempSubdirectory("qduckdb-").FullName;
-        var registry = new ProviderRegistry([new SqlServerProvider(), new PostgresProvider(), new DuckDbProvider(AppData)]);
+        IDbProvider duck = new DuckDbProvider(AppData);
+        var registry = new ProviderRegistry([new SqlServerProvider(), new PostgresProvider(), wrap?.Invoke(duck) ?? duck]);
         Services = Services.Create(LocalStore.InMemory(), Frames, Notifier, NullLoggerFactory.Instance, registry, AppData);
         Rpc = new RpcServer(Services, () => { });
     }

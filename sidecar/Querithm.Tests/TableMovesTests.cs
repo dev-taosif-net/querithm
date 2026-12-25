@@ -1,0 +1,241 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Providers.Cassandra;
+using Querithm.Providers.ClickHouse;
+using Querithm.Providers.DuckDb;
+using Querithm.Providers.MySql;
+using Querithm.Providers.Oracle;
+using Querithm.Providers.Postgres;
+using Querithm.Providers.Postgres.CockroachDb;
+using Querithm.Providers.Sqlite;
+using Querithm.Providers.SqlServer;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// <see cref="IDbProvider.MovesTables"/> on every engine: which table names a later statement of a run takes from a table or gives to another.
+/// A name too many costs an edit, a missed one may write to another table than the rows came from.
+/// </summary>
+public sealed class TableMovesTests
+{
+    static IDbProvider Provider(string engine) => engine switch
+    {
+        "mssql" => new SqlServerProvider(), "pg" => new PostgresProvider(), "cockroach" => new CockroachDbProvider(), "mysql" => new MySqlProvider(), "tidb" => new TiDbProvider(),
+        "oracle" => new OracleProvider(), "sqlite" => new SqliteProvider(), "duckdb" => new DuckDbProvider(), "clickhouse" => new ClickHouseProvider(), "cassandra" => new CassandraProvider(), _ => throw new ArgumentException(engine),
+    };
+
+    /// <summary>"a, s.b" for names, "*" for any, a word for each thing it does to a transaction, "before(…)" for what stands before the result, "" for nothing.</summary>
+    static string Said(TableMoves m) => string.Join(", ", m.Names.Select(n => n.Schema == null ? n.Name : $"{n.Schema}.{n.Name}").Concat(m.Any ? ["*"] : [])
+        .Concat(m.Undone ? ["undone"] : []).Concat(m.Settled ? ["settled"] : []).Concat(m.Begins ? ["begins"] : []).Concat(m.Commits ? ["commits"] : []).Concat(m.Implicit ? ["implicit"] : []).Concat(m.Before is { } b ? [$"before({Said(b)})"] : []));
+
+    static readonly string[] ByName = ["mysql", "tidb", "oracle", "sqlite", "duckdb"];
+
+    public static TheoryData<string, string, string> Statements()
+    {
+        var data = new TheoryData<string, string, string>();
+        void Add(string engines, string sql, string said)
+        {
+            foreach (var e in engines == "all" ? ByName : engines.Split(' ')) data.Add(e, sql, said);
+        }
+        // Rows only, or something else than a table.
+        foreach (var sql in new[]
+        {
+            "SELECT * FROM emp", "  -- rename emp\nselect 'DROP TABLE emp' from emp", "(SELECT id FROM emp)", "WITH x AS (SELECT 1 AS a) SELECT * FROM x", "INSERT INTO emp SELECT * FROM emp_old", "UPDATE emp SET name = 'rename'",
+            "DELETE FROM emp", "CREATE INDEX i ON emp (id)", "CREATE UNIQUE INDEX i ON emp (id)", "DROP INDEX i", "ALTER TABLE emp ADD c INT", "ALTER TABLE emp ADD COLUMN \"rename\" INT", "", "  ;  ", "-- nothing",
+        }) Add("all", sql, "");
+        Add("mysql tidb oracle", "ROLLBACK", ""); // DDL is committed there
+        Add("sqlite duckdb", "ROLLBACK", "undone, settled");
+        Add("sqlite duckdb", "/* x */ rollback transaction;", "undone, settled");
+        Add("sqlite duckdb", "ROLLBACK TO SAVEPOINT a", "undone");
+        Add("duckdb", "ABORT", "undone, settled");
+        Add("all", "COMMIT", "settled, commits");
+        Add("mysql tidb sqlite duckdb", "BEGIN", "settled, begins");
+        Add("sqlite duckdb", "BEGIN TRANSACTION", "settled, begins");
+        Add("mysql tidb", "START TRANSACTION READ ONLY", "settled, begins");
+        Add("sqlite", "SAVEPOINT a", "begins"); // outside a transaction it is a BEGIN
+        Add("sqlite", "RELEASE a", "");
+
+        Add("all", "CREATE TABLE emp (id INT)", "emp");
+        Add("all", "CREATE TABLE emp_copy AS SELECT * FROM emp", "emp_copy");
+        Add("mysql tidb oracle sqlite", "create /* x */ table \n s2 . Emp (id int);", "s2.Emp");
+        Add("duckdb", "create /* x */ table \n s2 . Emp (id int);", "Emp"); // without metadata s2 may be the file
+        Add("mysql tidb sqlite duckdb oracle", "CREATE TABLE IF NOT EXISTS emp (id INT)", "emp");
+        Add("all", "CREATE VIEW emp AS SELECT * FROM emp_old", "emp");
+        Add("sqlite duckdb oracle", "CREATE TABLE \"we.ird \"\"q\" (id INT)", "we.ird \"q");
+        Add("mysql tidb sqlite", "CREATE TABLE `db`.`em``p` (id INT)", "db.em`p");
+        Add("sqlite", "CREATE TABLE [main].[emp] (id INT)", "main.emp");
+        Add("sqlite duckdb", "CREATE TEMP TABLE emp (id INT)", "emp");
+        Add("oracle", "CREATE GLOBAL TEMPORARY TABLE emp (id INT)", "emp");
+        Add("oracle duckdb mysql", "CREATE OR REPLACE VIEW emp AS SELECT 1 AS a", "emp");
+        Add("oracle", "CREATE OR REPLACE PUBLIC SYNONYM emp FOR hr.emp", "emp");
+        Add("oracle", "CREATE SCHEMA AUTHORIZATION me CREATE TABLE emp (id INT)", "*");
+        Add("duckdb", "CREATE SCHEMA s2", "");
+        Add("mysql", "CREATE ALGORITHM = MERGE DEFINER = CURRENT_USER() SQL SECURITY INVOKER VIEW emp AS SELECT 1", "emp");
+        Add("sqlite", "CREATE TABLE 'emp' (id INT)", "emp"); // SQLite takes the string for a name
+        Add("sqlite", "ALTER TABLE main.'e''mp' RENAME TO 'emp_old'", "main.e'mp, emp_old");
+        Add("sqlite", "DROP TABLE IF EXISTS 'emp'", "emp");
+        Add("mysql", "CREATE TABLE \"emp\" (id INT)", "emp"); // under ANSI_QUOTES
+        Add("mysql", "RENAME TABLE \"emp\" TO \"emp_old\", \"emp_new\" TO \"emp\"", "emp, emp_old, emp_new, emp");
+        Add("sqlite", "CREATE TRIGGER t AFTER INSERT ON emp BEGIN DELETE FROM emp; DROP_NOT; END", "");
+        Add("mysql", "CREATE PROCEDURE p() BEGIN DROP TABLE emp; CREATE TABLE emp (id INT); END", "");
+        Add("oracle", "CREATE OR REPLACE PROCEDURE p IS BEGIN DELETE FROM emp; COMMIT; END;", "");
+        Add("duckdb", "CREATE MACRO m() AS TABLE SELECT * FROM emp", "");
+
+        Add("all", "DROP TABLE emp", "emp");
+        Add("mysql tidb sqlite", "DROP TABLE IF EXISTS a.emp", "a.emp");
+        Add("mysql tidb", "DROP TABLE IF EXISTS emp, `x`.dept CASCADE", "emp, x.dept");
+        Add("oracle", "DROP TABLE emp CASCADE CONSTRAINTS PURGE", "emp");
+        Add("all", "DROP VIEW emp", "emp");
+        Add("oracle", "DROP PUBLIC SYNONYM emp", "emp");
+        Add("all", "ALTER TABLE emp RENAME TO emp_old", "emp, emp_old");
+        Add("all", "ALTER TABLE emp RENAME COLUMN a TO b", "emp, a, b"); // the column's name means another one now
+        Add("mysql", "ALTER TABLE emp CHANGE a b INT", "emp, a, b, INT");
+        Add("mysql oracle", "ALTER TABLE emp EXCHANGE PARTITION p WITH TABLE other", "emp, p, other");
+        Add("mysql tidb", "RENAME TABLE emp TO db2.emp_old, emp_new TO emp", "emp, db2.emp_old, emp_new, emp");
+        Add("oracle", "RENAME emp TO emp_old", "emp, emp_old");
+        // A table named like a word of the grammar, where only a name can stand.
+        Add("all", "DROP TABLE exchange", "exchange");
+        Add("mysql tidb sqlite duckdb", "DROP TABLE IF EXISTS exchange", "exchange");
+        Add("mysql tidb", "DROP TABLE a, validation", "a, validation");
+        Add("all", "ALTER TABLE exchange RENAME TO force", "exchange, force");
+        Add("mysql tidb", "RENAME TABLE exchange TO x, validation TO exchange", "exchange, x, validation, exchange");
+        Add("oracle", "RENAME exchange TO validation", "exchange, validation");
+
+        // What may run anything.
+        Add("mysql tidb oracle duckdb", "CALL p()", "*");
+        Add("mysql tidb", "EXECUTE s", "*");
+        Add("duckdb", "EXECUTE s", "*");
+        Add("duckdb", "IMPORT DATABASE 'x'", "*");
+        Add("duckdb", "EXPLAIN ANALYZE CREATE TABLE emp AS SELECT 1", "*");
+        Add("duckdb", "EXPLAIN ANALYZE SELECT * FROM emp", "");
+        Add("mysql", "/*!50001 DROP TABLE emp */", "*");
+        Add("mysql", "BEGIN NOT ATOMIC DROP TABLE emp; END", "*");
+        Add("mysql", "SET STATEMENT max_statement_time = 1 FOR DROP TABLE emp", "*");
+        Add("mysql tidb duckdb", "SET x = 1", "");
+        Add("oracle", "BEGIN EXECUTE IMMEDIATE 'DROP TABLE emp'; END;", "*");
+        Add("oracle", "DECLARE x INT; BEGIN NULL; END;", "*");
+        Add("oracle", "WITH FUNCTION f RETURN INT IS BEGIN RETURN 1; END; SELECT f FROM dual", "*");
+        // Several statements in one batch (a DELIMITER was set).
+        Add("mysql", "SELECT 1; DROP TABLE emp; CREATE TABLE emp (id INT)", "emp, emp");
+        Add("mysql", "SELECT ';' FROM emp", "");
+        Add("mysql", "INSERT INTO emp VALUES (1, 'a; b')", "");
+        Add("mysql", "INSERT INTO emp VALUES (1, 'a; b'); DROP TABLE emp", "emp");
+        Add("mysql", "CREATE INDEX i ON emp (id); DROP TABLE emp", "emp");
+        Add("mysql", "CREATE PROCEDURE p() SELECT 1; DROP TABLE emp", "emp");
+        Add("mysql", "CREATE PROCEDURE p() lbl: BEGIN DECLARE a INT; CALL q(); END lbl", "");
+        Add("oracle", "CREATE PACKAGE p AS PROCEDURE a; END p;", "");
+
+        // A batch of SQL Server is read as a whole.
+        Add("mssql", "SELECT * FROM emp", "");
+        Add("mssql", "INSERT INTO emp SELECT * FROM x; MERGE INTO emp USING x ON 1 = 1 WHEN MATCHED THEN DELETE; CREATE INDEX i ON emp (id); ALTER TABLE emp ADD c INT", "");
+        Add("mssql", "CREATE TABLE dbo.emp (id INT); CREATE TABLE #emp (id INT); SELECT * INTO [s 2].[e]]mp] FROM emp", "dbo.emp, s 2.e]mp");
+        Add("mssql", "DROP TABLE IF EXISTS dbo.emp, other..dept, #t; CREATE SYNONYM s FOR x; CREATE OR ALTER VIEW v AS SELECT 1 AS a", "dbo.emp, dept, s, v");
+        Add("mssql", "SELECT 1; EXEC sp_rename 'emp', 'old'", "*");
+        Add("mssql", "sp_rename 'emp', 'old'", "*");
+        Add("mssql", "ALTER SCHEMA b TRANSFER a.emp", "*");
+        Add("mssql", "GRANT EXECUTE ON p TO u; EXECUTE AS USER = 'u'", "");
+        Add("mssql", "CREATE PROCEDURE p AS DROP TABLE emp; EXEC q", "");
+        Add("mssql", "BEGIN TRAN; DROP TABLE emp; ROLLBACK", "emp, undone, begins");
+        Add("mssql", "EXEC p; ROLLBACK", "*, undone");
+        Add("mssql", "p; DROP TABLE emp; ROLLBACK", "emp, *, undone");
+        Add("mssql", "BEGIN DISTRIBUTED TRANSACTION; COMMIT TRANSACTION", "begins, commits");
+        Add("mssql", "SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
+        Add("mssql", "SET ANSI_DEFAULTS, XACT_ABORT ON", "begins, implicit");
+        Add("mysql", "SIGNAL SQLSTATE '45000'", "");
+        Add("mysql", "GET DIAGNOSTICS @a = ROW_COUNT", "");
+        // A body that is made or altered does not run now.
+        Add("mssql", "ALTER PROCEDURE p AS BEGIN TRAN; EXEC q; DROP TABLE emp; COMMIT; ROLLBACK", "");
+        Add("mssql", "ALTER TRIGGER t ON emp AFTER INSERT AS DROP TABLE emp", "");
+        Add("mssql", "SAVE TRAN a; BEGIN SELECT 1 AS a END", "");
+        Add("mssql", "BEGIN TRY DROP TABLE emp; END TRY BEGIN CATCH ROLLBACK; END CATCH", "emp, undone");
+
+        // The driver ties a result to its table by the server's own id, or nothing is edited there.
+        Add("pg cockroach clickhouse cassandra", "DROP TABLE emp", "");
+        return data;
+    }
+
+    [Theory, MemberData(nameof(Statements))]
+    public void The_names_a_statement_moves(string engine, string sql, string said)
+    {
+        var provider = Provider(engine);
+        Assert.Equal(said, Said(provider.MovesTables(sql, -1, null)));
+        // Nothing follows a result where a batch is one statement.
+        if (engine != "mssql") Assert.Equal("", Said(provider.MovesTables(sql, 0, null)));
+    }
+
+    [Fact]
+    public void Ids_made_of_names_are_said_to_be()
+    {
+        foreach (var engine in new[] { "mysql", "tidb", "sqlite", "duckdb" }) Assert.True(Provider(engine).Traits.ObjectIdsAreNames, engine);
+        foreach (var engine in new[] { "mssql", "pg", "cockroach", "oracle" }) Assert.False(Provider(engine).Traits.ObjectIdsAreNames, engine);
+    }
+
+    /// <summary>DuckDB: file.t is a table of the file's main, and which names are schemas only the metadata says.</summary>
+    [Fact]
+    public void Duckdb_a_word_that_is_no_schema_names_none()
+    {
+        var snapshot = new SchemaSnapshot { ProfileId = "p", Database = "shop", Fks = [], Objects = [new SnapObject { Id = 1, Schema = "main", Name = "emp", Kind = ObjectKind.Table }, new SnapObject { Id = 2, Schema = "s2", Name = "emp", Kind = ObjectKind.Table }] };
+        foreach (var (sql, said) in new[] { ("DROP TABLE shop.emp", "emp"), ("DROP TABLE S2.emp", "S2.emp"), ("DROP TABLE shop.s2.emp", "s2.emp"), ("ALTER TABLE shop.emp RENAME TO emp_old", "emp, emp_old") })
+            Assert.Equal(said, Said(new DuckDbProvider().MovesTables(sql, -1, snapshot)));
+    }
+
+    /// <summary>A batch too long to be read may do anything its words say.</summary>
+    [Fact]
+    public void Mssql_a_batch_too_long_to_be_read_is_not_known()
+    {
+        var rows = "INSERT INTO emp VALUES (1);" + new string(' ', 500_000);
+        Assert.Equal("*", Said(new SqlServerProvider().MovesTables(rows, -1, null)));
+        Assert.Equal("*, undone, begins, commits", Said(new SqlServerProvider().MovesTables(rows + "BEGIN TRAN; COMMIT; ROLLBACK", -1, null)));
+    }
+
+    /// <summary>MySQL: a ';' in the data of a long INSERT may be the end of a statement under a DELIMITER, and past the limit nobody looks.</summary>
+    [Fact]
+    public void Mysql_a_batch_too_long_to_be_read_is_not_known()
+    {
+        string Insert(string data) => $"INSERT INTO emp VALUES (1, '{data}{new string('x', 500_000)}')";
+        Assert.Equal("", Said(new MySqlProvider().MovesTables(Insert("a; b"), -1, null)));
+        Assert.Equal("", Said(new MySqlProvider().MovesTables(Insert("create"), -1, null)));
+        Assert.Equal("*", Said(new MySqlProvider().MovesTables(Insert("create; b"), -1, null)));
+    }
+
+    /// <summary>
+    /// Second review: each result of a batch asks what stands behind it, and the whole batch was walked for each. It is read once: every
+    /// result of a batch with many gets its own answer, and asking again for the same text object reads nothing.
+    /// </summary>
+    [Fact]
+    public void Mssql_every_result_of_a_long_batch_gets_what_stands_behind_it()
+    {
+        const int sets = 500;
+        var batch = string.Concat(Enumerable.Range(0, sets).Select(i => $"SELECT id FROM t{i}; DROP TABLE t{i};\n")) + "ROLLBACK";
+        var p = new SqlServerProvider();
+        for (var i = 0; i < sets; i += 7)
+        {
+            var moves = p.MovesTables(batch, i, null);
+            Assert.Equal((true, $"t{i}"), (moves.Undone, moves.Names[0].Name));
+            Assert.DoesNotContain(moves.Before?.Names ?? [], n => n.Name == $"t{i}");
+        }
+    }
+
+    /// <summary>Under a DELIMITER a MySQL batch may hold statements after the SELECT: nothing of it is edited, so nothing has to be known of them.</summary>
+    [Fact]
+    public void Mysql_a_batch_of_several_statements_gives_no_editable_result() =>
+        Assert.NotNull(new MySqlProvider().ResultEditRefusal("SELECT id FROM emp; DROP TABLE emp", 0, null));
+
+    /// <summary>SQL Server: only the statements after the result's own one, and only names that one holds.</summary>
+    [Theory]
+    [InlineData("CREATE TABLE t (id INT); INSERT INTO t VALUES (1); SELECT id FROM t", 0, "")]
+    [InlineData("SELECT id FROM t; DROP TABLE t; CREATE TABLE t (id INT)", 0, "t, t")]
+    [InlineData("SELECT id FROM t; DROP TABLE other; SELECT id INTO other FROM t", 0, "")]
+    [InlineData("SELECT id FROM t; EXEC p", 0, "*")]
+    [InlineData("EXEC p; SELECT id FROM t", 0, "")] // after EXEC no result is tied to a statement
+    [InlineData("SELECT id FROM t; SELECT id FROM u; DROP TABLE u", 0, "")]
+    [InlineData("SELECT id FROM t; SELECT id FROM u; DROP TABLE u", 1, "u")]
+    [InlineData("SELECT id FROM t; IF 1 = 1 BEGIN DROP TABLE t; END", 0, "t")]
+    [InlineData("a: SELECT id FROM t; GOTO a", 0, "*")]
+    [InlineData("BEGIN TRAN; DROP TABLE t; CREATE TABLE t (id INT); SELECT id FROM t; ROLLBACK", 0, "undone, before(t, t)")]
+    [InlineData("BEGIN TRAN; DROP TABLE t; SELECT id FROM t; DROP TABLE u; COMMIT", 0, "commits")]
+    [InlineData("SELECT id FROM t; DROP TABLE t; EXEC p; ROLLBACK", 0, "t, *, undone")]
+    [InlineData("SELECT id FROM t; DROP TABLE t; not sql", 0, "")] // not parsed: no table is known for the result either
+    public void Mssql_the_names_moved_after_a_result_of_the_same_batch(string batch, int after, string said) =>
+        Assert.Equal(said, Said(new SqlServerProvider().MovesTables(batch, after, null)));
+}

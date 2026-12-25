@@ -36,6 +36,32 @@ public static class OracleResultSources
     public static IReadOnlyList<(string? Schema, string Name)>? Tables(string statement) =>
         statement.Length > ResultProof.MaxText || Code(statement) is not { } code ? null : ResultProof.Tables(code, Facts);
 
+    static readonly HashSet<string> Harmless = new("SET COMMENT LOCK AUDIT NOAUDIT PURGE".Split(' '), StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Which table names the statement may give to another table (<see cref="IDbProvider.MovesTables"/>); DDL commits here, so a ROLLBACK undoes none.</summary>
+    public static TableMoves MovesTables(string statement) => TableMovesReader.Read(statement, Code, Harmless, blocks: true);
+
+    /// <summary>
+    /// The statement may make, drop or rename a table whose name a listed PUBLIC synonym has too: what the bare name reads from then on is not
+    /// what the metadata says (2026-12-25: rows of a table just made were editable as those of the synonym's). A null
+    /// <paramref name="snapshot"/> does not say which names those are. A block counts when it speaks of a table it makes or drops.
+    /// </summary>
+    public static bool MovesPublicSynonym(string statement, SchemaSnapshot? snapshot)
+    {
+        var moves = MovesTables(statement);
+        if (!moves.Any && moves.Names.Count == 0) return false;
+        var synonyms = snapshot?.Objects.Where(o => o.Kind == ObjectKind.Synonym && o.Schema == "PUBLIC").Select(o => o.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (moves.Any) return synonyms is not { Count: 0 } && statement.Contains("TABLE", StringComparison.OrdinalIgnoreCase) && (statement.Contains("CREATE", StringComparison.OrdinalIgnoreCase) || statement.Contains("DROP", StringComparison.OrdinalIgnoreCase));
+        return synonyms == null || moves.Names.Any(n => synonyms.Contains(n.Name));
+    }
+
+    /// <summary>In what the server said of a run's names (<see cref="IDbProvider.ReadNamesAsync"/>): the current schema has the name that follows itself. It may stand alone, so it is none of that method's own answers.</summary>
+    public const char OwnMark = '\u0005';
+
+    /// <summary>The names the current schema has itself, from the result's scope; null when the server was not asked.</summary>
+    public static IReadOnlySet<string>? Own(string? scope) =>
+        scope?.Split('\0')[1..].Where(n => n.Length > 0 && n[0] == OwnMark).Select(n => n[1..]).ToHashSet(StringComparer.Ordinal) is { Count: > 0 } own ? own : null;
+
     /// <summary>
     /// One origin per result column, or null when the statement's shape is not predicted, the current schema is unknown
     /// for an unqualified name, or no source is in the snapshot. A synonym is followed to the object it names; a view
@@ -51,22 +77,26 @@ public static class OracleResultSources
     /// <see cref="Predict"/> with the reason when nothing is predicted, and whether newer metadata may change that: a
     /// table is not in the snapshot, or the result's columns are not the ones the snapshot lists.
     /// </summary>
-    public static TracedOrigins Trace(string statement, SchemaSnapshot snapshot, string? currentSchema, IReadOnlyList<string> resultNames)
+    /// <param name="own">The names the current schema has itself, as the server said right before the run (<see cref="Own"/>); null when it was not asked.</param>
+    public static TracedOrigins Trace(string statement, SchemaSnapshot snapshot, string? currentSchema, IReadOnlyList<string> resultNames, IReadOnlySet<string>? own = null)
     {
         if (Code(statement) is not { Count: > 0 } code) return new TracedOrigins(null, NotRead);
         return ResultTracer.Trace(StatementScope.Read(code, Facts), new TraceRules
         {
-            NotRead = NotRead, RowAddress = RowId, Resolve = item => Source(snapshot, item, currentSchema),
+            NotRead = NotRead, RowAddress = RowId, Resolve = item => Source(snapshot, item, currentSchema, own),
         }, resultNames);
     }
 
     /// <summary>The table or view a FROM item names, or why there is none.</summary>
-    static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, string? currentSchema)
+    static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, string? currentSchema, IReadOnlySet<string>? own)
     {
         var (schema, name) = (item.Schema, item.Name!);
         if (item.Chain.Count > 2) return new TraceSource(null, Why: $"{string.Join('.', schema, name)} is not a table of this database");
         if (schema == null && currentSchema == null)
             return new TraceSource(null, Why: $"the session's current schema is not known, so {name} cannot be looked up — write it with its schema (SCHEMA.{name})");
+        // A table made or dropped since the metadata was read: the name is the schema's own there, or a PUBLIC synonym's, and the server knows which.
+        if (schema == null && own != null && own.Contains(name) != snapshot.Objects.Any(o => o.Kind is ObjectKind.Table or ObjectKind.View or ObjectKind.Synonym && o.Schema == currentSchema && o.Name == name) && !Dictionary(schema, name))
+            return new TraceSource(null, Why: own.Contains(name) ? $"{currentSchema}.{name} is not in this schema's cached metadata" : $"{name} is not {currentSchema}'s own table now, as the cached metadata has it", Stale: true);
         var obj = Resolve(snapshot, schema, name, currentSchema, out _);
         // DUAL and the data dictionary are Oracle's own: no snapshot lists them, and no refresh would add them.
         if (obj == null && Dictionary(schema, name)) return new TraceSource(null, Why: $"{name} is an Oracle system object, not a table of this schema");

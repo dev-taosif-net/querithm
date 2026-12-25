@@ -954,8 +954,8 @@ A verdict that stays read-only against freshly read metadata says so and is fina
 database for 60 s (`RecheckSettle`), so a result no refresh can make editable costs one catalog read, not one per run;
 a read that fails or runs out of time leaves the first verdict with that reason, scrubbed, and is tried again on the
 next run. What the query's shape explains (a join, an expression, a batch position, a system view) is never read again.
-An editable result with one column the cache does not list yet keeps its verdict (it is never changed under an edit in
-progress); the metadata is read again behind it, for the next run. Providers say why they traced nothing, in words for
+An editable result with one column the cache does not list yet keeps its verdict (newer metadata never changes it
+under an edit in progress; only point 7 below takes one back); the metadata is read again behind it, for the next run. Providers say why they traced nothing, in words for
 the user: SQL Server predicts **per position** — the result sets before the first statement whose results cannot be
 counted (EXEC, an IF / WHILE / TRY around a SELECT, DBCC, GOTO) keep their origins, the ones after it name that statement
 ("run the SELECT on its own"); statements that return no rows (a conditional DROP, TRUNCATE, GRANT, WAITFOR DELAY,
@@ -1014,6 +1014,26 @@ the driver reads them, and only when there are some.
 A new table can hide the metadata's only under a default schema of the user's own on SQL Server (`SearchPath`): CREATE TABLE,
 SELECT INTO, and any EXEC or procedure call, which may do either, change names there, and on a tab marked already, whatever its schema. A bare name that a table and a synonym share is refused as ambiguous. A name the metadata has as a table and as a view at once is refused until it is read again, and a run with DDL
 makes every earlier "checked against freshly read metadata" void.
+(7) A verdict names the table the rows were read from, not the one that has its name when the verdict is decided or Apply writes
+(2026-12-25). What a later statement of the run does to names is read from its tokens (`MovesTables`: DROP, RENAME, CREATE,
+`ALTER SCHEMA … TRANSFER`, a routine or a block that may do any of them). A result read before it whose table has such a name is not decided
+again to be editable. Where the metadata's ids are made of names (`EngineTraits.ObjectIdsAreNames`: SQLite, DuckDB, MySQL, MariaDB, TiDB) a verdict
+already given is taken back too: `query.resultEdit` with the reason, "run the SELECT again on its own". On the other engines Apply asks the server,
+in its own transaction and before the first row is written, whether the name still is the table with the metadata's id
+(`IsStillTableAsync`), and refuses with `schemaChanged` where it is not; a rename in the instant between that question and the statement is not
+excluded. A transaction that is undone gives back the names its statements moved (`Session.MovedInTransaction`), and rows read inside it are then
+under a name that means the older table again: their verdicts are taken back on every engine whose DDL does not commit by itself. That is told by a
+ROLLBACK in the text, by the Rollback button and a grid write's error (`OnTransactionEnded`), and at the end of a run by the state the server
+reports: a transaction was open, none is now, and the run failed, was stopped or lost its connection, or a routine ran and no COMMIT is in the text
+(`SettleMoves`). SQL Server needs more: a run goes on after an error, which may have ended the transaction with another one after it, so the error
+itself counts as a rollback there; `SET IMPLICIT_TRANSACTIONS` is remembered on the connection (`OpensTransactions`); and the Commit button inside a
+nested `BEGIN TRAN` only counts down, so the names stay the open transaction's. Changes staged until then stay visible to be discarded, with the
+reason in the footer. Apply reads the verdict again once it holds the tab, so a patch that waited for such a run is refused. On PostgreSQL and
+CockroachDB the driver names each column's table by its OID, so only Apply's question concerns them; ClickHouse and Cassandra have no grid edits.
+On Oracle a bare name the current schema does not have is a PUBLIC synonym's: a table made, dropped or renamed under a listed PUBLIC
+synonym's name changes names (point 6), and the server then says which bare names the schema has itself (`ReadNamesAsync`). In a tab whose
+names have changed already, any table made or dropped counts: the server was asked before the run, so it knows nothing of that table. A block or a
+CALL counts only where its own text speaks of a table it makes or drops; what a procedure does inside is not known (OPEN-ITEMS).
 A statement longer than 500,000 characters or 200,000 tokens, or nested more than 200 deep, is refused unread; the proof is
 read once per result.
 SQLite's temporary views, which hide a table and which no metadata lists, are read from the connection as the result set
@@ -1035,7 +1055,18 @@ origins; a name two sources may hold, or a source whose columns are unknown may 
 predicted number of columns under the predicted names, else the metadata is out of date. A DuckDB name without a schema
 means what the connection says when the result starts (`OriginScope`: the current database and schema, and whether a
 temporary table hides the name); a search path of several schemas is not resolved, and a write names the tab's database, so
-that a later `USE` cannot move it. Edits are staged in the webview
+that a later `USE` cannot move it. After `USE s` a bare name is s's table, or main's where s has none, and another tab can make, drop or rename
+s's while the statement runs. What the metadata lists decides nothing there, whichever of the two verdicts is asked for: the connection does. Right before the
+statement `ScopeBefore` reads the current schema and the file's transaction counter (`txid_current()`); as the result starts, an
+EXPLAIN of each bare name says which table it reaches, and the counter is read again. On the bundled DuckDB 1.5.6 a statement that touches the file
+moves it by 4, one that fails to bind by 1, another tab's too, and inside one transaction it stands still, as does what the
+transaction sees (measured). A counter moved by our own statements alone proves that nobody else did anything in between, and the name is s's own
+table only then and only if the EXPLAIN says so; else the result is read-only and says to write the schema. With another tab
+that renamed the table away and back for 35 s, 1,368 results were proven, none wrongly, and 2,411 were not; asking only afterwards would have
+been wrong 596 times. `Duckdb_a_bare_name_after_use_is_the_current_schemas_table_when_nobody_else_used_the_file` fails when a
+later DuckDB counts another way, and the results are read-only until then. In main, and for names written with their schema, nothing
+more is asked. The cost, in a file of 5,000 tables (median of 250 runs, statement and questions together): 5.1 → 5.2 ms in main, 5.4 → 7.5 ms for one
+table after `USE s`, 7.2 → 10.0 ms for two. Edits are staged in the webview
 (`src/results/staging.ts`: cell edits, new rows, deletions, undo/redo) and never sent on blur.
 Typed, pasted and cell-viewer text becomes a staged cell through one rule (`typedCell`): exactly `NULL` is SQL NULL (the
 viewer keeps it as text, the one place the word can still be written), and an empty value is NULL in a column whose type

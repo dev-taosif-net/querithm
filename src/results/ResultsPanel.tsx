@@ -148,16 +148,19 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const edit = rs ? view?.edits?.[rs.index] : undefined;
   const key = rs ? `${executionId}:${rs.index}` : null;
   // The sidecar forgets a run's edit record when its session closes (disconnect, engine restart, profile switch): the
-  // set is read-only from then on. Changes staged before that stay visible so they can be discarded, never hidden.
+  // set is read-only from then on, as it is when a later statement of the run takes the verdict back. Changes staged before
+  // that stay visible so they can be discarded, never hidden.
   const sessionLive = !!view?.sessionId && view.sessionId === tab.sessionId;
   const stagedBefore = key ? stagings.get(key)?.hasChanges : false;
   // An interrupted set never completes and the sidecar drops its edit record, so it stays read-only; an older run too.
-  const editable = rs && executionId && latest && (sessionLive || stagedBefore) && edit?.editable && !rs.interrupted ? stagingFor(executionId, rs, engine) : undefined;
+  const editable = rs && executionId && latest && (stagedBefore || (sessionLive && edit?.editable)) && !rs.interrupted ? stagingFor(executionId, rs, engine) : undefined;
   // The sidecar is reading the metadata again for this verdict (a table created or altered since the cache was read):
   // "checking", not "read-only", until query.resultEdit brings the final one. Only where an answer could still enable Edit.
   const checking = !!rs && !editable && !!edit?.rechecking && latest && sessionLive && !rs.interrupted;
   // Why the shown set cannot be edited: on the lock button, and in words in the footer so nobody has to hover to learn it.
   const readOnly = rs && !editable ? (checking ? EDIT_CHECKING : readOnlyWhy(rs, latest, sessionLive, edit?.reason)) : undefined;
+  // Changes staged before the set became read-only: Apply will refuse them, so the footer says why beside their count.
+  const refused = rs && editable && !(sessionLive && edit?.editable) ? readOnlyWhy(rs, latest, sessionLive, edit?.reason) : undefined;
   const chart = rs ? tab.charts?.[rs.index] : undefined;
   // Results open read-only; Edit (shown only when the set is editable) turns the grid into an editor. Staged changes
   // keep it in edit mode so they never sit hidden behind a read-only grid.
@@ -625,7 +628,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         )}
       </div>
       <ResultsFooter
-        rs={rs} item={item} view={view} stats={stats} staging={staging} comparing={comparing ? compareRs : sideOther} readOnly={chartOn ? undefined : readOnly}
+        rs={rs} item={item} view={view} stats={stats} staging={staging} comparing={comparing ? compareRs : sideOther} readOnly={chartOn ? undefined : readOnly} refused={refused}
         readout={canGoto && rs ? (
           <ColumnReadout
             store={visibleCols} owner={rs} total={rs.columns.length} open={!!gotoBox} keys={gotoKeys.shown} buttonRef={readoutButton}
@@ -757,10 +760,12 @@ function RunSummary({ tab, view }: { tab: TabState; view: ExecutionView }) {
   );
 }
 
-function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, readout }: {
+function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, refused, readout }: {
   rs: ArrowResultSet | undefined; item: LedgerItem | undefined; view: ExecutionView; stats: SelectionStats | null; staging?: GridStaging; comparing?: ArrowResultSet;
   /** Why the shown set cannot be edited (or that it is being checked): said in words, not only on the lock's tooltip. */
   readOnly?: string;
+  /** Why the staged changes can only be discarded: the set became read-only after they were made. */
+  refused?: string;
   /** "Cols a–b of N" (a grid is shown): replaces the column count and opens Go to column. */
   readout?: ReactNode;
 }) {
@@ -791,7 +796,7 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
     ) : staging.hasChanges ? (
       <span className="truncate">
         {[c.updates && `${c.updates} changed`, c.inserts && `${c.inserts} new`, c.deletes && `${c.deletes} deleted`].filter(Boolean).join(" · ")}
-        {problems > 0 && <span className="text-err"> · {problems} invalid</span>} · stays local until applied as one transaction
+        {problems > 0 && <span className="text-err"> · {problems} invalid</span>} · {refused ? <span title={refused} data-q-edit-note>{refused}</span> : "stays local until applied as one transaction"}
       </span>
     ) : (
       <span className="truncate" title={NULL_HINT}>Type or double-click to edit · Ctrl+0 or Delete NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply</span>

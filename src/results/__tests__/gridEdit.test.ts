@@ -55,6 +55,15 @@ describe("stagingFor / editInfo", () => {
     expect(stagingFor(EX, rs, "pg")).toBeUndefined();
     expect(getEditInfo("nope", 0)).toBeUndefined();
   });
+
+  it("keeps changes that were staged before the verdict was taken back, until they are discarded", () => {
+    const { rs, staging } = setup();
+    staging.setCell(ex(0), 1, { value: "uno" });
+    useExecutions.setState({ views: { [EX]: view(EX, { edits: { 0: editInfo({ editable: false }) } }) } });
+    expect(stagingFor(EX, rs, "mssql")).toBe(staging);
+    staging.discardAll();
+    expect(stagingFor(EX, rs, "mssql")).toBeUndefined();
+  });
 });
 
 describe("ensureTokens", () => {

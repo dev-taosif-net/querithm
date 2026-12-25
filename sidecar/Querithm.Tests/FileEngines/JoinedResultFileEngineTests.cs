@@ -3,6 +3,7 @@ using Microsoft.Data.Sqlite;
 using System.Data.Common;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Tests.Fakes;
 
 namespace Querithm.Tests.FileEngines;
 
@@ -25,8 +26,11 @@ public sealed class JoinedResultFileEngineTests
         """;
 
     sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, CapturingNotifier notifier,
-        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, Func<Task> readMetadata, string sid, string path) : IAsyncDisposable
+        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, Func<Task> readMetadata, string sid, Func<DbConnection> connect, Func<SessionRef, Task<SessionState>> rollback) : IAsyncDisposable
     {
+        /// <summary>The Rollback button.</summary>
+        public Task Rollback() => rollback(new SessionRef { SessionId = sid });
+
         /// <summary>Reads the metadata again and waits for it: a read that began before is not taken for it.</summary>
         public Task ReadMetadata() => readMetadata();
 
@@ -54,19 +58,36 @@ public sealed class JoinedResultFileEngineTests
         /// <summary>emp as "1:boss,2:ann,3:bob".</summary>
         public string Employees() => scalar("SELECT group_concat(id || ':' || name, ',') FROM (SELECT * FROM emp ORDER BY id) e") as string ?? "";
         public object? Scalar(string sql) => scalar(sql);
-        /// <summary>Another program's statement on the SQLite file.</summary>
-        public void Execute(string sql)
+        /// <summary>Another program's statements on the file (DuckDB: another tab's), which this tab's metadata does not have.</summary>
+        public void Execute(params string[] statements)
         {
-            using var c = new SqliteConnection($"Data Source={path};Pooling=False");
+            using var c = connect();
             c.Open();
-            using var cmd = c.CreateCommand();
-            cmd.CommandText = sql;
-            cmd.ExecuteNonQuery();
+            foreach (var sql in statements)
+            {
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = sql;
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        /// <summary>The run whose rows came last, which may still go on.</summary>
+        public string Showing => notifier.Of<QueryResultSetEvent>().Last().ExecutionId;
+
+        /// <summary>The first edit verdict of the run's first result set, and the last one, once no metadata is read for it any more.</summary>
+        public async Task<(string Id, ResultEditInfo First, ResultEditInfo Last)> Verdicts(string sql, bool fails = false)
+        {
+            var (done, id) = await run(sql);
+            Assert.True(fails == (done.Error != null), done.Error?.Message ?? "the run was to fail");
+            await notifier.SettledAsync(id);
+            var first = notifier.Of<QueryResultSetEvent>().First(e => e.ExecutionId == id).Edit!;
+            return (id, first, notifier.Of<QueryResultEditEvent>().LastOrDefault(e => e.ExecutionId == id && e.ResultIndex == 0)?.Edit ?? first);
         }
         public ValueTask DisposeAsync() => host.DisposeAsync();
     }
 
-    static async Task<Tab> Open(string engine)
+    /// <param name="before">Called before each call of the engine's provider with the method's name (DuckDB): a test acts at an exact point of a run.</param>
+    static async Task<Tab> Open(string engine, Action<string, object?[]>? before = null)
     {
         if (engine == "sqlite")
         {
@@ -88,11 +109,11 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, ReadMetadata, sid, path);
+                }, ReadMetadata, sid, () => new SqliteConnection($"Data Source={path};Pooling=False"), h.Rpc.TxRollback);
         }
         else
         {
-            var h = new DuckDbHost();
+            var h = new DuckDbHost(before == null ? null : p => ProviderProbe.Over(p, before));
             var path = h.NewDatabase("staff.duckdb", Setup);
             var (p, sid) = await h.OpenFileAsync(path, FileAccessMode.ReadWrite);
             async Task ReadMetadata()
@@ -110,7 +131,7 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, ReadMetadata, sid, path);
+                }, ReadMetadata, sid, () => new DuckDBConnection($"Data Source={path}"), h.Rpc.TxRollback);
         }
     }
 
@@ -264,6 +285,284 @@ public sealed class JoinedResultFileEngineTests
         Assert.Equal("1:boss,2:ann,3:bob", tab.Employees());
     }
 
+    const string MakeOwnEmp = "CREATE TABLE s2.emp (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL)", FillOwnEmp = "INSERT INTO s2.emp SELECT id, name FROM main.emp";
+
+    /// <summary>s2.late, made by another tab: this one's metadata does not have it, so a result that reads it is decided again after the run.</summary>
+    static readonly string[] Late = ["CREATE SCHEMA s2", "CREATE TABLE s2.late (id INTEGER PRIMARY KEY, note VARCHAR)", "INSERT INTO s2.late VALUES (1, 'x'), (2, 'y'), (3, 'z')"];
+
+    static async Task ReadOnlyForMain(Tab tab, string id, ResultEditInfo edit, string because)
+    {
+        Assert.False(edit.Editable, $"{edit.Schema}.{edit.Table}");
+        Assert.False(edit.Rechecking);
+        Assert.Contains(because, edit.Reason);
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"));
+        Assert.Equal("1:boss,2:ann,3:bob", tab.Employees());
+    }
+
+    /// <summary>
+    /// Regression (2026-12-25): the verdict is decided again after the run, against metadata that has an emp in s2 by then, and the
+    /// rows read from main.emp were editable as s2.emp's.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_rows_of_main_decided_again_after_the_run_are_not_edited_as_a_table_made_after_them()
+    {
+        await using var tab = await Open("duckdb");
+        tab.Execute(Late);
+        await tab.Do("USE s2");
+        var (id, first, last) = await tab.Verdicts($"SELECT e.id, e.name FROM emp e JOIN late l ON l.id = e.id ORDER BY e.id; {MakeOwnEmp}; {FillOwnEmp}");
+        Assert.True(first.Rechecking, first.Reason); // or it is not the case at hand
+        await ReadOnlyForMain(tab, id, last, "which schema's emp the search path reaches is not known");
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM s2.emp WHERE id = 1"));
+        // What the current schema had when the rows were read is its own, metadata or not.
+        (id, first, last) = await tab.Verdicts("SELECT id, note FROM late ORDER BY id");
+        Assert.True(last.Editable, last.Reason);
+        Assert.Equal(("s2", "late"), (last.Schema, last.Table));
+        Assert.True((await tab.Update(id, 0, "1", "note", "x", "first")).Ok);
+        Assert.Equal("first", tab.Scalar("SELECT note FROM s2.late WHERE id = 1"));
+    }
+
+    /// <summary>
+    /// Another tab makes, drops or replaces the current schema's table while the SELECT runs: before it looked its names up
+    /// (PrepareCommand is the last call before it is sent) or while it read (ColumnSchema is the first one after it). No timing: DuckDB's
+    /// results are whole when the reader is there, so what is done at these points is what a slow SELECT would meet.
+    /// </summary>
+    [Theory]
+    [InlineData("", "ColumnSchema:make")]
+    [InlineData("", "PrepareCommand:make")]
+    [InlineData("make", "PrepareCommand:drop")]
+    [InlineData("make", "PrepareCommand:drop,ColumnSchema:make")]
+    [InlineData("make", "PrepareCommand:away,ColumnSchema:back")]
+    [InlineData("make", "ColumnSchema:drop")]
+    public async Task Duckdb_a_table_another_tab_makes_or_drops_while_the_select_runs_is_never_taken_for_the_one_it_read(string start, string during)
+    {
+        Tab? tab = null;
+        var armed = false;
+        void Do(string what)
+        {
+            if (what == "make") tab!.Execute(MakeOwnEmp, "INSERT INTO s2.emp SELECT id, 'own ' || name FROM main.emp");
+            else if (what == "drop") tab!.Execute("DROP TABLE s2.emp");
+            else if (what == "away") tab!.Execute("ALTER TABLE s2.emp RENAME TO emp_away");
+            else if (what == "back") tab!.Execute("ALTER TABLE s2.emp_away RENAME TO emp");
+        }
+        await using (tab = await Open("duckdb", (method, args) =>
+        {
+            if (!armed || method != "PrepareCommand" && method != "ColumnSchema") return;
+            foreach (var step in during.Split(',')) if (step.Split(':') is [var at, var what] && at == method) Do(what);
+            if (method == "ColumnSchema") armed = false;
+        }))
+        {
+            tab.Execute(Late);
+            Do(start);
+            await tab.ReadMetadata(); // it has s2.emp where the test starts with one
+            tab.Execute("CREATE TABLE s2.later AS SELECT id FROM s2.late"); // and never this one: decided again
+            await tab.Do("USE s2");
+            foreach (var sql in new[] { "SELECT id, name FROM emp ORDER BY id", "SELECT e.id, e.name FROM emp e JOIN later l ON l.id = e.id ORDER BY e.id" })
+            {
+                armed = true;
+                var (id, _, last) = await tab.Verdicts(sql);
+                await ReadOnlyForMain(tab, id, last, "write it with its schema");
+                // The next case begins where this one did.
+                tab.Execute("DROP TABLE IF EXISTS s2.emp", "DROP TABLE IF EXISTS s2.emp_away");
+                Do(start);
+            }
+            // Nobody else uses the file now: the same SELECT is edited where the current schema has the table.
+            if (start == "make")
+            {
+                await tab.ReadMetadata();
+                var (id, edit) = await tab.Run("SELECT id, name FROM emp ORDER BY id");
+                Assert.True(edit.Editable, edit.Reason);
+                Assert.Equal("s2", edit.Schema);
+                Assert.True((await tab.Update(id, 0, "1", "name", "own boss", "chief")).Ok);
+                Assert.Equal(("chief", "1:boss,2:ann,3:bob"), (tab.Scalar("SELECT name FROM s2.emp WHERE id = 1"), tab.Employees()));
+            }
+        }
+    }
+
+    /// <summary>The cached metadata still lists s2.emp, which another tab dropped: the rows are main's.</summary>
+    [Fact]
+    public async Task Duckdb_a_table_the_metadata_still_has_in_the_current_schema_is_not_edited_for_mains_rows()
+    {
+        await using var tab = await Open("duckdb");
+        tab.Execute("CREATE SCHEMA s2", MakeOwnEmp, FillOwnEmp);
+        await tab.ReadMetadata();
+        tab.Execute("DROP TABLE s2.emp");
+        await tab.Do("USE s2");
+        var (id, _, last) = await tab.Verdicts("SELECT id, name FROM emp ORDER BY id");
+        await ReadOnlyForMain(tab, id, last, "which schema's emp the search path reaches is not known");
+    }
+
+    /// <summary>A result written main.t is main's, whatever the current schema has under that name: here a view that cannot be read.</summary>
+    [Fact]
+    public async Task Duckdb_a_view_of_the_current_schema_that_cannot_be_read_takes_no_edit_from_a_table_written_with_main()
+    {
+        await using var tab = await Open("duckdb");
+        tab.Execute([.. Late, "CREATE TABLE s2.gone (id INTEGER, name VARCHAR)", "CREATE VIEW s2.emp AS SELECT * FROM s2.gone", "DROP TABLE s2.gone"]);
+        await tab.Do("USE s2");
+        foreach (var sql in new[] { "SELECT id, name FROM main.emp ORDER BY id", "SELECT e.id, e.name FROM main.emp e JOIN late l ON l.id = e.id ORDER BY e.id" })
+        {
+            var (id, _, last) = await tab.Verdicts(sql);
+            Assert.True(last.Editable, $"{sql}: {last.Reason}");
+            Assert.Equal("main", last.Schema);
+            Assert.True((await tab.Update(id, 0, "1", "name", "boss", "chief")).Ok);
+            Assert.Equal("1:chief,2:ann,3:bob", tab.Employees());
+            tab.Execute("UPDATE main.emp SET name = 'boss' WHERE id = 1");
+        }
+    }
+
+    /// <summary>
+    /// A later statement of the run gives the table's name to another one. The verdict that came with the rows is taken back, and
+    /// one decided again after the run does not name the new table.
+    /// </summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_table_replaced_later_in_the_same_run_is_not_edited_for_the_rows_of_the_first(string engine)
+    {
+        const string columns = "(id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL)", replaced = "a later statement of this run may have renamed or replaced";
+        foreach (var (known, replace) in new[]
+        {
+            (true, $"ALTER TABLE staff RENAME TO staff_old; CREATE TABLE staff {columns}; INSERT INTO staff SELECT id, name FROM staff_old"),
+            (false, $"ALTER TABLE staff RENAME TO staff_old; CREATE TABLE staff {columns}; INSERT INTO staff SELECT id, name FROM staff_old"),
+            (true, $"CREATE TABLE staff_new {columns}; INSERT INTO staff_new SELECT id, name FROM staff; DROP TABLE staff; ALTER TABLE staff_new RENAME TO staff"),
+            (false, $"DROP TABLE staff; CREATE TABLE staff {columns}; INSERT INTO staff VALUES (1, 'boss')"),
+        })
+        {
+            await using var tab = await Open(engine);
+            tab.Execute($"CREATE TABLE staff {columns}", "INSERT INTO staff VALUES (1, 'boss')");
+            if (known) await tab.ReadMetadata();
+            var (id, first, last) = await tab.Verdicts($"SELECT id, name FROM staff; {replace}");
+            Assert.Equal((known, !known), (first.Editable, first.Rechecking));
+            Assert.False(last.Editable, replace);
+            Assert.Contains(replaced, last.Reason);
+            await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"));
+            Assert.Equal("boss", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+            // Run again on its own, the rows are the new table's.
+            Assert.True((await tab.Verdicts("SELECT id, name FROM staff")).Last.Editable);
+        }
+        // What a later statement does to other tables, and to this one without giving its name away, takes no edit.
+        await using var same = await Open(engine);
+        foreach (var later in new[] { "CREATE TABLE emp_copy AS SELECT * FROM emp", "CREATE INDEX by_name ON emp (name)", "UPDATE emp SET mgr = 1 WHERE id = 3", "CREATE VIEW emp_names AS SELECT name FROM emp", "DROP TABLE emp_copy" })
+            Assert.True((await same.Verdicts($"SELECT id, name FROM emp; {later}")).Last.Editable, later);
+    }
+
+    /// <summary>
+    /// The changes are applied while the run goes on: Apply waits for the tab, and what the run did meanwhile counts. The verdict it was sent
+    /// with was still an editable one.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_an_apply_that_waited_for_a_run_that_replaced_the_table_is_refused()
+    {
+        Tab tab = null!;
+        Task<GridApplyResult>? apply = null;
+        await using var opened = tab = await Open("duckdb", (method, args) =>
+        {
+            if (method == nameof(IDbProvider.PrepareCommand) && args[0] is DbCommand { CommandText: var text } && text.Contains("RENAME TO dept_old", StringComparison.Ordinal))
+                apply = tab.Update(tab.Showing, 0, "7", "title", "lab", "x");
+        });
+        Assert.Equal("lab", tab.Scalar("SELECT title FROM dept WHERE id = 7"));
+        var (_, first, last) = await tab.Verdicts("SELECT id, title FROM dept; ALTER TABLE dept RENAME TO dept_old; CREATE TABLE dept (id INTEGER PRIMARY KEY, title VARCHAR(20), head INTEGER); INSERT INTO dept SELECT id, title, head FROM dept_old");
+        Assert.Equal((true, false), (first.Editable, last.Editable));
+        var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => apply!);
+        Assert.Contains("may have renamed or replaced", refused.Message);
+        Assert.Equal("lab", tab.Scalar("SELECT title FROM dept WHERE id = 7"));
+    }
+
+    /// <summary>The rows of a table made in a transaction are not the ones of the table that is back after its ROLLBACK.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_table_made_in_a_transaction_that_the_run_rolls_back_is_not_edited_as_the_one_before_it(string engine)
+    {
+        await using var tab = await Open(engine);
+        var (id, first, last) = await tab.Verdicts("BEGIN; DROP TABLE dept; CREATE TABLE dept (id INTEGER PRIMARY KEY, title VARCHAR(20), head INTEGER); INSERT INTO dept VALUES (7, 'lab', 1); SELECT id, title FROM dept; ROLLBACK");
+        Assert.False(last.Editable, $"{first.Reason}");
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "7", "title", "lab", "x"));
+        Assert.Equal("lab", tab.Scalar("SELECT title FROM dept WHERE id = 7"));
+        // The same with the Rollback button.
+        (id, first, last) = await tab.Verdicts("BEGIN; DROP TABLE dept; CREATE TABLE dept (id INTEGER PRIMARY KEY, title VARCHAR(20), head INTEGER); INSERT INTO dept VALUES (7, 'lab', 1); SELECT id, title FROM dept");
+        Assert.True(last.Editable, last.Reason); // in the transaction the rows are its table's
+        await tab.Rollback();
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "7", "title", "lab", "x"));
+        Assert.Equal("lab", tab.Scalar("SELECT title FROM dept WHERE id = 7"));
+        // Nothing made before it: a ROLLBACK takes no edit.
+        Assert.True((await tab.Verdicts("BEGIN; SELECT id, title FROM dept; ROLLBACK")).Last.Editable);
+    }
+
+    /// <summary>
+    /// Second review: a table of the same name in another schema is another table. The statement that makes it returns no rows, so nothing had read the
+    /// metadata that tells a schema from the file's name, and every such table took the edit of main's.
+    /// </summary>
+    [Theory]
+    [InlineData("CREATE OR REPLACE TABLE staging.dept AS SELECT * FROM main.dept", true)]
+    [InlineData("DROP TABLE staging.dept", true)]
+    [InlineData("CREATE OR REPLACE TABLE main.dept AS SELECT * FROM staging.dept", false)]
+    public async Task Duckdb_a_table_of_another_schema_takes_no_edit_from_mains(string after, bool stays)
+    {
+        await using var tab = await Open("duckdb");
+        await tab.Do("CREATE SCHEMA staging; CREATE TABLE staging.dept AS SELECT * FROM main.dept");
+        await tab.ReadMetadata();
+        var (id, _, last) = await tab.Verdicts($"SELECT id, title FROM dept ORDER BY id; {after}");
+        Assert.True(stays == last.Editable, last.Reason);
+        if (stays) Assert.True((await tab.Update(id, 0, "7", "title", "lab", "x")).Ok);
+    }
+
+    const string NewDept = "CREATE TABLE dept (id INTEGER PRIMARY KEY, title VARCHAR(20), head INTEGER); INSERT INTO dept VALUES (7, 'lab', 1)";
+
+    /// <summary>First review: an error that ends the transaction the run itself began gives the names back as a ROLLBACK does.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_table_made_in_a_transaction_that_an_error_ends_is_not_edited_as_the_one_before_it(string engine)
+    {
+        await using var tab = await Open(engine);
+        var fails = engine == "sqlite" ? "INSERT OR ROLLBACK INTO dept VALUES (7, 'again', 1)" : "INSERT INTO dept VALUES (7, 'again', 1)";
+        var (id, _, last) = await tab.Verdicts($"BEGIN; DROP TABLE dept; {NewDept}; SELECT id, title FROM dept; {fails}", fails: true);
+        if (engine == "duckdb") await tab.Rollback(); // a failed transaction stays open there until it is rolled back
+        else Assert.False(last.Editable, $"{last.Schema}.{last.Table}");
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "7", "title", "lab", "x"));
+        Assert.Equal("lab", tab.Scalar("SELECT title FROM dept WHERE id = 7"));
+        // Without a transaction every statement was saved by itself: the error after it takes nothing.
+        (_, _, last) = await tab.Verdicts($"DROP TABLE dept; {NewDept}; SELECT id, title FROM dept; {fails}", fails: true);
+        Assert.True(last.Editable, last.Reason);
+    }
+
+    /// <summary>First review: "undo it and look again" in one run. What is read after a typed ROLLBACK is the old table's, and stays editable as it.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task Rows_read_after_a_typed_rollback_are_edited_as_the_table_that_is_back(string engine)
+    {
+        await using var tab = await Open(engine);
+        await tab.Do($"BEGIN; DROP TABLE dept; {NewDept}");
+        var (id, _, last) = await tab.Verdicts("ROLLBACK; SELECT id, title FROM dept WHERE id = 8");
+        Assert.True(last.Editable, last.Reason);
+        Assert.True((await tab.Update(id, 0, "8", "title", "attic", "loft")).Ok);
+        Assert.Equal("loft", tab.Scalar("SELECT title FROM dept WHERE id = 8"));
+    }
+
+    /// <summary>First review: SQLite's savepoint outside a transaction begins one. Its RELEASE saves, ROLLBACK TO gives the names back.</summary>
+    [Fact]
+    public async Task Sqlite_a_savepoint_is_a_transaction_too()
+    {
+        await using var tab = await Open("sqlite");
+        var (_, _, last) = await tab.Verdicts($"SAVEPOINT a; DROP TABLE dept; {NewDept}; SELECT id, title FROM dept; ROLLBACK TO a; RELEASE a");
+        Assert.False(last.Editable);
+        (_, _, last) = await tab.Verdicts($"SAVEPOINT a; DROP TABLE dept; {NewDept}; SELECT id, title FROM dept; RELEASE a");
+        Assert.True(last.Editable, last.Reason);
+    }
+
+    /// <summary>First review: SQLite takes a string for a table's name, and a table may be named like a word of the grammar.</summary>
+    [Theory]
+    [InlineData("sqlite", "dept", "ALTER TABLE 'dept' RENAME TO 'dept_old'; ALTER TABLE 'exchange_new' RENAME TO 'dept'")]
+    [InlineData("sqlite", "exchange", "DROP TABLE exchange; ALTER TABLE exchange_new RENAME TO exchange")]
+    [InlineData("duckdb", "exchange", "DROP TABLE exchange; ALTER TABLE exchange_new RENAME TO exchange")]
+    [InlineData("duckdb", "dept", "DROP TABLE {db}.dept; CREATE TABLE {db}.dept (id INTEGER PRIMARY KEY, title VARCHAR(20)); INSERT INTO dept VALUES (7, 'lab')")] // the file's name, not a schema's
+    [InlineData("duckdb", "dept", "DROP TABLE {db}.main.dept; CREATE TABLE {db}.main.dept (id INTEGER PRIMARY KEY, title VARCHAR(20)); INSERT INTO dept VALUES (7, 'lab')")]
+    public async Task A_replaced_table_is_seen_however_its_name_is_written(string engine, string table, string moves)
+    {
+        await using var tab = await Open(engine);
+        await tab.Do("CREATE TABLE exchange (id INTEGER PRIMARY KEY, title VARCHAR(20)); INSERT INTO exchange VALUES (7, 'lab'); CREATE TABLE exchange_new (id INTEGER PRIMARY KEY, title VARCHAR(20)); INSERT INTO exchange_new VALUES (7, 'lab')");
+        await tab.ReadMetadata();
+        if (engine == "duckdb") moves = moves.Replace("{db}", $"\"{tab.Scalar("SELECT current_database()")}\"");
+        var (id, first, last) = await tab.Verdicts($"SELECT id, title FROM {table} WHERE id = 7; {moves}");
+        Assert.True(first.Editable, first.Reason);
+        Assert.False(last.Editable);
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "7", "title", "lab", "x"));
+        Assert.Equal("lab", tab.Scalar($"SELECT title FROM {table} WHERE id = 7"));
+    }
+
     [Fact]
     public void Duckdb_after_use_of_an_attached_database_nothing_is_taken_for_the_tabs_table_nor_written_to_the_other()
     {
@@ -394,9 +693,11 @@ public sealed class JoinedResultFileEngineTests
     [Theory]
     [InlineData("duckdb", "COMMIT")]
     [InlineData("duckdb", "ROLLBACK")]
+    [InlineData("duckdb", "COMMIT", true)]
+    [InlineData("duckdb", "ROLLBACK", true)]
     [InlineData("sqlite", "COMMIT")]
     [InlineData("sqlite", "ROLLBACK")]
-    public void Reading_the_connections_own_state_leaves_a_transaction_as_it_was(string engine, string end)
+    public void Reading_the_connections_own_state_leaves_a_transaction_as_it_was(string engine, string end, bool inSchema = false)
     {
         string Script(bool reads)
         {
@@ -418,6 +719,10 @@ public sealed class JoinedResultFileEngineTests
                 // As a run does it: the statement, and the read while its result set is open.
                 void Run(DbConnection c, string sql)
                 {
+                    string? before = null;
+                    if (reads && c == mine)
+                        try { before = provider.ScopeBefore(c, sql); }
+                        catch (DbException) { /* nothing is known */ }
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     try
@@ -426,13 +731,19 @@ public sealed class JoinedResultFileEngineTests
                         if (r.FieldCount == 0) return;
                         var columns = provider.ColumnSchema(r);
                         if (reads && c == mine)
-                            try { provider.OriginScope(c, columns, sql, null); }
+                            try { provider.OriginScope(c, columns, sql, null, before); }
                             catch (DbException) { /* the result is refused */ }
                         var rows = new List<string>();
                         while (r.Read()) rows.Add(string.Join(",", Enumerable.Range(0, r.FieldCount).Select(r.GetValue)));
                         log.Add(string.Join(" / ", rows));
                     }
                     catch (DbException e) { log.Add(e.Message.Split('\n')[0]); }
+                }
+                // In a schema of its own more is asked, before the statement too (DuckDbProvider.ScopeBefore).
+                if (inSchema)
+                {
+                    Run(mine, "CREATE SCHEMA s2");
+                    foreach (var c in new[] { mine, other }) Run(c, "USE s2");
                 }
                 foreach (var sql in new[] { "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", "CREATE TABLE u (id INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)" }.Concat(duck ? [] : new[] { "PRAGMA journal_mode = WAL" })) Run(mine, sql);
                 // A transaction only begun has no snapshot yet: the read must not take one for it.
@@ -465,6 +776,93 @@ public sealed class JoinedResultFileEngineTests
         Assert.Equal(plain, Script(reads: true));
         Assert.Contains("1,1 / 2,2", plain); // the other connection's row was seen, so there was something to lose
         if (engine == "duckdb") Assert.Contains("aborted", plain);
+    }
+
+    /// <summary>
+    /// What the proof of <c>ScopeBefore</c> rests on, on every kind of database a tab opens: the file's transaction counter moves by our own
+    /// statements alone when nobody else is there, and stands still in a transaction. A DuckDB that counts another way fails here,
+    /// and until this is looked at again every such result is read-only.
+    /// </summary>
+    [Theory]
+    [InlineData("file")]
+    [InlineData("read-only file")]
+    [InlineData("memory")]
+    public void Duckdb_a_bare_name_after_use_is_the_current_schemas_table_when_nobody_else_used_the_file(string kind)
+    {
+        var dir = Directory.CreateTempSubdirectory("qproof-").FullName;
+        try
+        {
+            var file = Path.Combine(dir, "s.duckdb");
+            IDbProvider provider = new Querithm.Providers.DuckDb.DuckDbProvider();
+            void Do(DbConnection c, string sql)
+            {
+                provider.ScopeBefore(c, sql);
+                using var cmd = c.CreateCommand();
+                cmd.CommandText = sql;
+                cmd.ExecuteNonQuery();
+            }
+            void Fill(DbConnection c)
+            {
+                foreach (var sql in new[] { "CREATE TABLE emp (id INTEGER, name VARCHAR)", "INSERT INTO emp VALUES (1, 'main')", "CREATE TABLE only_main (id INTEGER)", "CREATE SCHEMA s2", "CREATE TABLE s2.emp (id INTEGER, name VARCHAR)",
+                    "INSERT INTO s2.emp VALUES (1, 's2')", "CREATE TABLE s2.\"we.ird \"\"q\" (id INTEGER)", "CREATE TABLE s2.nothing (id INTEGER)", "CREATE VIEW s2.seen AS SELECT * FROM main.emp", "CREATE VIEW s2.one AS SELECT 1 AS id" }) Do(c, sql);
+            }
+            if (kind == "read-only file")
+                using (var c = new DuckDBConnection($"Data Source={file}")) { c.Open(); Fill(c); }
+            using var mine = new DuckDBConnection(kind == "memory" ? "Data Source=:memory:" : $"Data Source={file}" + (kind == "file" ? "" : ";ACCESS_MODE=READ_ONLY"));
+            mine.Open();
+            if (kind != "read-only file") Fill(mine);
+
+            // The names of the statement that were s2's own tables: null when that is not known.
+            string? Own(string sql, Action? during = null)
+            {
+                var before = provider.ScopeBefore(mine, sql);
+                using var cmd = mine.CreateCommand();
+                cmd.CommandText = sql;
+                using var r = cmd.ExecuteReader();
+                during?.Invoke();
+                var session = Querithm.Intelligence.DuckDb.DuckDbResultSources.Session.Parse(provider.OriginScope(mine, provider.ColumnSchema(r), sql, null, before))!;
+                return session.Own == null ? null : string.Join(",", session.Own.Order(StringComparer.Ordinal));
+            }
+            Assert.Null(provider.ScopeBefore(mine, "SELECT id FROM emp")); // in main nothing is in doubt
+            Do(mine, "USE s2");
+            void All()
+            {
+                foreach (var (sql, own) in new[]
+                {
+                    ("SELECT id, name FROM emp", "emp"), ("FROM EMP", "EMP"), ("SELECT e.id FROM emp e JOIN nothing n ON n.id = e.id", "emp,nothing"), ("SELECT id FROM \"we.ird \"\"q\"", "we.ird \"q"),
+                    ("SELECT id FROM only_main", ""), ("SELECT e.id FROM emp e, only_main m", "emp"), ("SELECT id FROM nothing WHERE false", "nothing"), ("SELECT id FROM emp LIMIT 0", "emp"),
+                    // A view has the table under it, and one of no table says nothing of the statement.
+                    ("SELECT id FROM seen", ""), ("SELECT e.id FROM emp e, seen s", "emp"), ("SELECT e.id FROM emp e, one o", null),
+                    ("SELECT e.id FROM main.emp e, nothing n", "nothing"), ("WITH x AS (SELECT id FROM emp) SELECT n.id FROM nothing n, x", "nothing"),
+                }) Assert.Equal((sql, own), (sql, Own(sql)));
+            }
+            All();
+            Do(mine, "CREATE TEMP TABLE scratch AS SELECT 1 AS id");
+            Assert.Equal("emp", Own("SELECT e.id FROM emp e JOIN scratch s ON s.id = e.id")); // the temporary one is asked for elsewhere
+            Do(mine, "BEGIN");
+            All();
+            Do(mine, "COMMIT");
+            All();
+            if (kind == "file")
+            {
+                using var other = new DuckDBConnection($"Data Source={file}");
+                other.Open();
+                // Whatever another tab does meanwhile, reading included: nothing is proven.
+                foreach (var sql in new[] { "SELECT count(*) FROM main.emp", "INSERT INTO main.emp VALUES (9, 'x')", "CREATE TABLE s2.new_one (id INTEGER)", "ALTER TABLE s2.new_one RENAME TO new_two" })
+                    Assert.Null(Own("SELECT id, name FROM emp", () => Do(other, sql)));
+                // In a transaction what it sees stands, whatever others commit.
+                Do(mine, "BEGIN");
+                Assert.Equal("emp", Own("SELECT id, name FROM emp"));
+                Assert.Equal("", Own("SELECT id FROM only_main", () => Do(other, "CREATE TABLE s2.only_main (id INTEGER)")));
+                Do(mine, "ROLLBACK");
+                Assert.Equal("only_main", Own("SELECT id FROM only_main"));
+            }
+            // Back in main nothing is asked again, once that is known.
+            Do(mine, "USE main");
+            Own("SELECT id FROM emp");
+            Assert.Null(provider.ScopeBefore(mine, "SELECT id FROM emp"));
+        }
+        finally { Assert.True(TestFolder.Delete(dir), "the questions left the database open"); }
     }
 
     [Fact]

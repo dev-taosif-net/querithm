@@ -77,6 +77,7 @@ public static class ResultTracer
 
         var predicted = new List<(string? Name, ColumnOrigin? Origin, ScopeItem? Source)>();
         var star = false;
+        var untraced = false; // a column by its name that no source is known to hold
         // USING and NATURAL give their columns once, SEMI and ANTI joins hide a side: which columns * has is not known here.
         var mergedStar = op.MergesColumns || op.HidesJoinSide ? new TracedOrigins(null, "which columns * gives over a USING, NATURAL, SEMI or ANTI join is not traced: name the columns instead of *") : null;
         TracedOrigins? Expand(IEnumerable<(ScopeItem Item, TraceSource Source)> picked)
@@ -117,6 +118,7 @@ public static class ResultTracer
                     default:
                     {
                         var (name, origin, source) = item.Kind == SelectItemKind.Column ? Column(scope, rules, sources, item.Chain) : default;
+                        untraced |= item.Kind == SelectItemKind.Column && origin == null;
                         predicted.Add((item.AliasIndex >= 0 ? scope.NameOf(item.AliasIndex) : name, origin, source));
                         break;
                     }
@@ -139,7 +141,9 @@ public static class ResultTracer
                 var twice = sources.First(s => s.Source.Object?.Id == table.Key).Source.Object!;
                 return new TracedOrigins(null, $"the same table ({twice.Schema}.{twice.Name}) appears more than once in the query");
             }
-        return new TracedOrigins(predicted.Select(p => p.Origin).ToArray(), missing?.Why, missing != null);
+        // Not one column is a table's although some are named: the table that was not found is the reason.
+        var why = missing?.Why ?? (untraced && predicted.TrueForAll(p => p.Origin == null) ? sources.Select(s => s.Source.Why).FirstOrDefault(w => w != null) : null);
+        return new TracedOrigins(predicted.Select(p => p.Origin).ToArray(), why, missing != null);
     }
 
     /// <summary>

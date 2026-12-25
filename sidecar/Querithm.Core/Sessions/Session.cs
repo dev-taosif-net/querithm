@@ -19,6 +19,12 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     internal bool NamesChanged { get; set; }
 
     /// <summary>
+    /// The table names that statements of the open transaction moved from one table to another (<see cref="IDbProvider.MovesTables"/>):
+    /// a ROLLBACK moves them back. Read and written by whoever holds <see cref="ExecLock"/>: a run, or the transaction buttons.
+    /// </summary>
+    internal List<TableMoves> MovedInTransaction { get; } = [];
+
+    /// <summary>
     /// Read and written under the same lock as the deferred refresh (<see cref="DeferIfInTransaction"/>): a transaction
     /// that ends while DDL defers its read either sees the deferral or is seen by it (G#5, completion audit follow-up).
     /// </summary>

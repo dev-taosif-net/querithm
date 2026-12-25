@@ -256,6 +256,22 @@ public sealed partial class SqlServerProvider : IDbProvider
 
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => ResultSources.ChangesNames(batchText, snapshot);
 
+    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    {
+        // OBJECT_ID waits for that one name, as the write itself will; a query of sys.objects may wait for another table's DDL.
+        command.CommandText = "SELECT OBJECT_ID(@n, 'U')";
+        ((SqlCommand)command).Parameters.Add(new SqlParameter("@n", System.Data.SqlDbType.NVarChar, 600) { Value = Bracketed(schema) + "." + Bracketed(table) });
+        var sql = (SqlConnection)command.Connection!;
+        var asMessages = sql.FireInfoMessageEventOnUserErrors;
+        sql.FireInfoMessageEventOnUserErrors = false; // a lock timeout is an error, not a table that is gone
+        try { return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is int id && id == objectId; }
+        finally { sql.FireInfoMessageEventOnUserErrors = asMessages; }
+    }
+
+    static string Bracketed(string n) => "[" + n.Replace("]", "]]") + "]";
+
+    public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => ResultSources.MovesTables(batchText, snapshot, afterResult);
+
     const int MaxAsked = 64;
 
     /// <summary>
@@ -273,7 +289,6 @@ public sealed partial class SqlServerProvider : IDbProvider
             if (tables.Count > MaxAsked) return IDbProvider.NamesTooMany;
         }
         if (tables.Count == 0) return null;
-        static string Quoted(string n) => "[" + n.Replace("]", "]]") + "]";
         var sql = (SqlConnection)connection;
         var asMessages = sql.FireInfoMessageEventOnUserErrors;
         sql.FireInfoMessageEventOnUserErrors = false; // an error of the question is its answer, not a message nobody hears
@@ -285,7 +300,7 @@ public sealed partial class SqlServerProvider : IDbProvider
             cmd.CommandText = "IF @@LOCK_TIMEOUT NOT BETWEEN 0 AND 1000 SET LOCK_TIMEOUT 1000; IF @@OPTIONS & 2 = 2 SELECT NULL ELSE SELECT " + string.Join(", ", tables.Select((_, i) => $"IIF(OBJECTPROPERTY(OBJECT_ID(@n{i}), 'IsUserTable') = 1, 'U.', '-.') + OBJECT_SCHEMA_NAME(OBJECT_ID(@n{i}))"))
                 + ", 'asked'";
             foreach (var (t, i) in tables.Select((t, i) => (t, i)))
-                cmd.Parameters.Add(new SqlParameter($"@n{i}", System.Data.SqlDbType.NVarChar, 600) { Value = (t.Schema is { } s ? Quoted(s) + "." : "") + Quoted(t.Name) });
+                cmd.Parameters.Add(new SqlParameter($"@n{i}", System.Data.SqlDbType.NVarChar, 600) { Value = (t.Schema is { } s ? Bracketed(s) + "." : "") + Bracketed(t.Name) });
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown; // SET FMTONLY, SHOWPLAN, ROWCOUNT
             if (r.FieldCount == 1) return IDbProvider.NamesNotAsked;

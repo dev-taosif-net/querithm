@@ -100,6 +100,7 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
 
     void Do(string sql)
     {
+        provider.ScopeBefore(connection, sql);
         using var cmd = connection.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = 20;
@@ -141,8 +142,9 @@ internal sealed class RightRow(IDbProvider provider, DbConnection connection, Sc
         var names = NamesOf(sql);
         try
         {
+            var before = provider.ScopeBefore(connection, sql);
             rows = Rows(sql, out columns);
-            scope = provider.OriginScope(connection, columns, sql, names);
+            scope = provider.OriginScope(connection, columns, sql, names, before);
         }
         catch (Exception e) when (e is DbException or InvalidOperationException or InvalidCastException or NotSupportedException or FormatException or OverflowException)
         {

@@ -130,6 +130,28 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             throw new QuerithmException("tableHidden", $"{said}: {hidden}.");
     }
 
+    /// <summary>
+    /// The verdict names the table by the metadata, which may be older than a DROP, a RENAME or the end of a transaction. The statements
+    /// name it to the server, so the server says whether that is still the table with the metadata's id. Where ids are made of names there is
+    /// nothing to compare: a run that moves names takes its verdicts back (<see cref="ExecutionService"/>).
+    /// </summary>
+    static async Task EnsureItsIdAsync(ToolContext ctx, ResultEditInfo edit, CancellationToken ct)
+    {
+        var provider = ctx.Session.Provider;
+        if (provider.Traits.ObjectIdsAreNames || edit.ObjectId is not { } id) return;
+        await using var cmd = ctx.Connection.Db.CreateCommand();
+        cmd.CommandTimeout = provider.Traits.FixedCommandTimeoutS ?? ctx.Session.Profile.CommandTimeoutS ?? 0;
+        ctx.Execution.CurrentCommand = cmd;
+        try
+        {
+            ctx.Ct.ThrowIfCancellationRequested();
+            if (!await provider.IsStillTableAsync(cmd, edit.Schema!, edit.Table!, id, ct).ConfigureAwait(false))
+                throw new QuerithmException("schemaChanged", $"The table {edit.Schema}.{edit.Table} was replaced or renamed since its metadata was read, so nothing was written. "
+                    + (ctx.Session.TxState == TxState.None ? "Refresh the schema, and run the query again." : "Commit or roll back your transaction, and run the query again."));
+        }
+        finally { ctx.Execution.CurrentCommand = null; }
+    }
+
     static string ExpectColumns(Dictionary<string, GridValue>[]? expect, int i, Dictionary<string, EditColumn> byName) =>
         expect == null || i >= expect.Length || expect[i] == null
             ? ""
@@ -236,7 +258,12 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
 
         var history = PatchBuilder.Preview(d, statements, $"-- Grid changes to {CommentText.Safe(table)}");
         var (result, executionId) = await executions.RunToolAsync(session, history,
-            ctx => RunPatchAsync(ctx, d, edit, p, statements),
+            ctx =>
+            {
+                // The run it waited for may have taken the verdict back, or left the tab in another database.
+                Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
+                return RunPatchAsync(ctx, d, edit, p, statements);
+            },
             r => (r.Ok ? r.AppliedUpdates + r.AppliedInserts + r.AppliedDeletes : 0, r.Ok ? null : r.Error ?? "Changes were rolled back: some rows changed on the server.")).ConfigureAwait(false);
         return result with { ExecutionId = executionId };
     }
@@ -320,10 +347,12 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                     break;
                 }
                 lock (errors) errors.Clear();
-                // Cancel interrupts the statement as it does a query's (SQLite and DuckDB stop in process).
-                ctx.Execution.CurrentCommand = cmd;
                 try
                 {
+                    // A server that fails this question (a retry error, a lock timeout) fails the statement it is asked for.
+                    if (s == statements[0]) await EnsureItsIdAsync(ctx, edit, ct).ConfigureAwait(false);
+                    // Cancel interrupts the statement as it does a query's (SQLite and DuckDB stop in process).
+                    ctx.Execution.CurrentCommand = cmd;
                     // After the stop is armed: a cancel before it is seen here, one after it stops the statement.
                     ctx.Ct.ThrowIfCancellationRequested();
                     if (s.Kind == PatchStatementKind.Insert)
