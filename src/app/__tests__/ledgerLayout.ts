@@ -111,7 +111,15 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, too
       const s = scroller();
       const lo = s.scrollLeft;
       const hi = lo + strip;
-      return [...s.querySelectorAll<HTMLElement>("[data-q-chip]")].filter((c) => leftOf(c) >= lo - 1 && leftOf(c) + widthOf(c) <= hi + 1).map((c) => c.getAttribute("data-q-chip")!);
+      const keys: string[] = [];
+      // One pass: leftOf per chip adds up every chip before it (200 chips, 800 calls: 23 s of a test's 30).
+      let x = 0;
+      for (const c of s.querySelector("[role=tablist]")?.children ?? []) {
+        const w = widthOf(c);
+        if (isChip(c) && x >= lo - 1 && x + w <= hi + 1) keys.push(c.getAttribute("data-q-chip")!);
+        x += w + gap;
+      }
+      return keys;
     },
     restore: () => {
       for (const [proto, prop, d] of saved.reverse()) {
