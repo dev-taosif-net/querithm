@@ -17,9 +17,16 @@ public class MetadataRefreshTests
         public override string Database => "db";
         public override string DataSource => "fake";
         public override string ServerVersion => "1.0";
-        public override ConnectionState State => ConnectionState.Open;
+        ConnectionState _state = ConnectionState.Open;
+        public override ConnectionState State => _state;
         public override void ChangeDatabase(string databaseName) { }
-        public override void Close() { }
+        public override void Close()
+        {
+            if (_state == ConnectionState.Closed) return;
+            _state = ConnectionState.Closed;
+            OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed)); // as the drivers do
+        }
+        protected override void Dispose(bool disposing) { Close(); base.Dispose(disposing); }
         public override void Open() { }
         protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException();
         protected override DbCommand CreateDbCommand() => throw new NotSupportedException();

@@ -387,6 +387,11 @@ public sealed record EngineTraits
     public required AuthKind[] AuthKinds { get; init; }
     public required LocationKind[] Locations { get; init; }
     /// <summary>
+    /// The engine opens a file or memory itself instead of dialling a server (SQLite, DuckDB), so its driver runs every statement
+    /// to its end on the thread that calls it: Core keeps a thread of the pool free for each of its connections (§7 "A thread for Cancel").
+    /// </summary>
+    public bool RunsInThisProcess => Locations.Any(l => l is LocationKind.File or LocationKind.Memory);
+    /// <summary>
     /// How user-given names are matched against catalog names (refactor targets, compare column pairing) — not identity:
     /// identity keys (pools, caches, the store) always keep exact names, so distinct objects are never merged.
     /// SQL Server: case-insensitive (its default collations); PostgreSQL: exact (the catalog holds folded names).

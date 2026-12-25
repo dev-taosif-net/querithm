@@ -72,12 +72,15 @@ public sealed class CapturingFrames : IFrameSink
     /// </summary>
     public Action<byte, string>? OnFrame { get; set; }
 
+    /// <summary>The writer goes on with another thread of the pool after a frame, as after a write to the real socket that had to wait.</summary>
+    public bool Yields { get; set; }
+
     public ValueTask WriteFrameAsync(byte kind, Ulid executionId, ushort resultIndex, ReadOnlyMemory<byte> payload, CancellationToken ct)
     {
         var id = executionId.ToString();
         Frames.Enqueue((kind, id, resultIndex, payload.ToArray()));
         OnFrame?.Invoke(kind, id);
-        return ValueTask.CompletedTask;
+        return Yields ? new ValueTask(Task.Run(() => { }, ct)) : ValueTask.CompletedTask;
     }
 
     public List<(byte Kind, ushort ResultIndex, byte[] Payload)> For(string executionId) =>

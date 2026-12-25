@@ -140,6 +140,7 @@ const TARGETS = {
   // Phase D per-engine metric ids (§14 "Cross-cutting per engine"): SQLite on a temp-dir file, no Docker.
   "11cold.sqlite": ["SQLite: execute → first batch on a new tab's own connection (open + hardening + SELECT 1, median)", "ms", 300],
   "15.sqlite": ["SQLite: cancel latency (sqlite3_interrupt)", "ms", 500],
+  "15busy.sqlite": ["SQLite: cancel latency with twice as many long queries as CPUs (slowest of 5)", "ms", 500],
   "9.sqlite": ["SQLite: metadata snapshot load from SQLite (600 tables, 150 views, 200 triggers)", "ms", 80],
   "10.sqlite": ["SQLite: incremental refresh with 10 changed objects", "ms", 2000],
   "5.sqlite": ["SQLite: tier-2 completion latency, 10k-line script on the 600-table fixture (p95)", "ms", 150],
@@ -259,6 +260,7 @@ const TARGETS = {
   // Phase D3: DuckDB on temp-dir files (no Docker).
   "11cold.duckdb": ["DuckDB: execute → first batch on a new tab's own connection (new file, open + policy + SELECT 1, median)", "ms", 300],
   "15.duckdb": ["DuckDB: cancel latency (duckdb_interrupt)", "ms", 500],
+  "15busy.duckdb": ["DuckDB: cancel latency with twice as many long queries as CPUs (slowest of 5)", "ms", 500],
   "9.duckdb": ["DuckDB: metadata snapshot load from SQLite (600 tables, 150 views)", "ms", 80],
   "10.duckdb": ["DuckDB: incremental refresh with 10 changed objects", "ms", 2000],
   "23.duckdb": ["DuckDB: import 100k × 10 CSV into a new table (appender, median of 3)", "ms", 2000],
@@ -962,6 +964,51 @@ async function tier2Metric({ call }, { dialect, profileId, database, sessionId, 
   }
   if (items === 0) throw new Error(`#5.${dialect}: tier 2 offered no columns`);
   return { p95: p95(samples.slice(5)), lines: lines.length, itemsPerCall: Math.round(items / at.length), samples: samples.length };
+}
+
+/**
+ * #15busy: Cancel while twice as many endless queries run as the computer has CPUs, each in a tab of its own. The drivers of the
+ * file engines keep the thread that calls them, so this is where the service may have none left for a Cancel. In a sidecar of its
+ * own, whose thread pool nothing has made larger yet. `newTabMs`: a new tab and its small query under the same load.
+ */
+async function busyCancelMetric(engine, id, endless) {
+  const sc = await startSidecar();
+  const { call, until } = sc;
+  try {
+    const profile = await call("profile.save", { id: "", name: "busy", engine, auth: "none", location: "memory" });
+    const open = async () => (await call("session.open", { profileId: profile.id })).sessionId;
+    const start = (sessionId, sql) => {
+      const run = call("query.execute", { sessionId, sql, options: { noHistory: true } }).then((r) => r.executionId);
+      run.catch(() => {}); // not every one is awaited: a sidecar that ends must fail this metric, not the whole run
+      return run;
+    };
+    const done = (executionId, limit = 60_000) => until((m, p) => m === "query.done" && p.executionId === executionId, limit, `#${id}: the end of a query`, true);
+    const tabs = [];
+    for (let i = 0; i < Math.max(5, 2 * os.availableParallelism()); i++) { // 5 at least: one for each sample below
+      tabs.push(await open());
+      await done(await start(tabs[i], "SELECT 1")); // its connection is open before the load begins
+    }
+    const runs = tabs.map((t) => start(t, endless));
+    await runs[0];
+    await sleep(300); // not until all have started: that wait would give the pool the time it needs
+    const samples = [];
+    for (let i = 0; i < 5; i++) {
+      const run = await runs[i];
+      const t0 = performance.now();
+      const ended = done(run);
+      await call("query.cancel", { executionId: run });
+      const d = await ended;
+      if (d.state !== "cancelled") throw new Error(`#${id}: state ${d.state}`);
+      samples.push(performance.now() - t0);
+      runs[i] = start(tabs[i], endless);
+    }
+    const t0 = performance.now();
+    await done(await start(await open(), "SELECT 42 AS x"));
+    // The slowest: the first Cancel is the one that finds no thread, and a median of 5 would not show it.
+    record(id, Math.max(...samples), { queries: tabs.length, newTabMs: Math.round(performance.now() - t0), samples: samples.map((x) => Math.round(x)) });
+  } finally {
+    await sc.kill();
+  }
 }
 
 async function sqliteMetrics() {
@@ -2889,6 +2936,15 @@ if (only === "all" || only === "engine" || only === "tidb") await tidbMetrics();
 if (only === "cockroach") await cockroachMetrics();
 // A metric step that broke off measured nothing: it fails the run (exit 1) instead of reading as a skipped metric.
 const stepErrors = [];
+for (const [name, engine, endless] of [
+  ["sqlite", "sqlite", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n"],
+  ["duckdb", "duckDb", "SELECT count(*) FROM range(100000000000000) a WHERE a.range % 7 = 3"],
+]) if (only === "all" || only === "engine" || only === name) await busyCancelMetric(engine, `15busy.${name}`, endless).catch((e) => {
+  const k = `15busy.${name}`;
+  stepErrors.push(k);
+  results[k] = { metric: TARGETS[k][0], unit: TARGETS[k][1], target: TARGETS[k][2], value: null, error: String(e?.message ?? e), pass: false };
+  console.log(`  #${k} failed: ${e.message}`);
+});
 if ((only === "all" || only === "engine" || only === "clickhouse") && (await clickhouseMetrics())) stepErrors.push("clickhouse");
 if (((only === "all" || only === "engine") && !withoutCassandra || only === "cassandra") && (await cassandraMetrics()).length) stepErrors.push("cassandra");
 if (only === "engine" || only === "all") await capAndIdleMetrics().catch((e) => {

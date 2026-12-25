@@ -100,7 +100,14 @@ public sealed class FakeDbConnection : DbConnection
         ? throw new InvalidOperationException("Connection open, connector closed")
         : _state;
     public override void ChangeDatabase(string databaseName) { DatabaseName = databaseName; MovedTo = null; }
-    public override void Close() => _state = ConnectionState.Closed;
+    public override void Close() => Closed();
+    /// <summary>Says that it closed, as the drivers do: the session manager gives back what it held for the connection (§7 "A thread for Cancel").</summary>
+    void Closed()
+    {
+        var was = _state;
+        _state = ConnectionState.Closed;
+        if (was != ConnectionState.Closed) OnStateChange(new StateChangeEventArgs(was, ConnectionState.Closed));
+    }
     public override void Open() => _state = ConnectionState.Open;
     protected override DbTransaction BeginDbTransaction(IsolationLevel isolationLevel) => throw new NotSupportedException();
     protected override DbCommand CreateDbCommand() => new FakeDbCommand(this);
@@ -125,13 +132,13 @@ public sealed class FakeDbConnection : DbConnection
         if (DisposeBlocks) DisposeGate?.Task.Wait();
         if (DisposeGate is { } g) await g.Task.ConfigureAwait(false);
         if (Interlocked.Increment(ref _disposed) > 1) _sink?.Violations.Enqueue($"spid {Spid} disposed twice");
-        _state = ConnectionState.Closed;
+        Closed();
     }
 
     protected override void Dispose(bool disposing)
     {
         if (disposing && Interlocked.Increment(ref _disposed) > 1) _sink?.Violations.Enqueue($"spid {Spid} disposed twice");
-        _state = ConnectionState.Closed;
+        Closed();
         base.Dispose(disposing);
     }
 }
