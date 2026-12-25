@@ -88,6 +88,7 @@ public class MonitorSoak
                 while (host.Notifier.All.TryDequeue(out var n)) if (n.Payload is MonitorSnapshot s) snaps.Add(s);
                 if (snaps.SelectMany(x => (x.Sessions ?? []).Select(r => (x.MonitorId, r))).LastOrDefault(t => t.r.Program == "soak-p2") is { r: not null } hit) (p2Monitor, p2Key) = (hit.MonitorId, hit.r.Key);
                 var live = Heap.LiveBytes();
+                var gc = GC.GetGCMemoryInfo(GCKind.FullBlocking); // of that same collection
                 proc.Refresh();
                 samples.Add(new Sample(Math.Round(wall.Elapsed.TotalMinutes, 2), await MonitorConnectionsAsync(Engine.Mssql), await MonitorConnectionsAsync(Engine.Pg),
                     proc.Threads.Count, ThreadPool.ThreadCount, ThreadPool.PendingWorkItemCount, live,
@@ -100,10 +101,9 @@ public class MonitorSoak
                     snaps.SelectMany(s => s.Status.Where(st => st.State == PaneState.Error)).GroupBy(st => st.Pane.ToString())
                         .ToDictionary(g => g.Key, g => $"{g.Count()}× {g.Last().Reason}"),
                     // Working set vs what the GC holds: if the working set grows and these do not, the growth is native.
-                    GC.GetGCMemoryInfo().TotalCommittedBytes, GC.GetGCMemoryInfo().HeapSizeBytes, proc.PrivateMemorySize64,
-                    // HeapBytes leaves the free space between objects out (GC.GetTotalMemory, read here until 2026-12-25, counted it:
-                    // 92 MB where a heap dump held 16.5 MB); this is that space after the sample's full collection.
-                    GC.GetGCMemoryInfo().FragmentedBytes));
+                    gc.TotalCommittedBytes, gc.HeapSizeBytes, proc.PrivateMemorySize64,
+                    // The free space between objects, which HeapBytes leaves out (on macOS only since 2026-12-25: see Heap).
+                    gc.FragmentedBytes));
                 Assert.All(ids, id => Assert.Contains(snaps, s => s.MonitorId == id)); // every monitor still ticks
             }
             if (p2Key != null && minutes >= 10.5) p2 = await host.Rpc.MonitorKillPreview(new MonitorSessionParams { MonitorId = p2Monitor!, Key = p2Key });
