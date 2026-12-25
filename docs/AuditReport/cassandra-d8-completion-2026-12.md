@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-25. **Read at:** `dev`, commit `8715625`; the rows were first read at `57d003a` (2026-12-24) and the open ones again now.
 **Plan:** `docs/plans/cassandra.md`. **How:** each requirement of the plan was looked up in the code, and the assertion of its test was read.
-**The last full run:** on 2026-12-25 at `bf441b7`: `tsc` clean, 12,628 Vitest tests passed and 1 skipped, 13,566 sidecar tests passed, 0 failed and 761 skipped (they need servers, which CI starts, or a switch).
-**CI:** run [51713054578](https://github.com/dev-taosif-net/querithm/actions/runs/51713054578) at `ed1c7f2`, with the three-node cluster: all 13 jobs green (13,713 integration tests of the other engines, 860 of Cassandra on 4.1 and 5.0, 6 on the cluster, 13,568 sidecar tests on each of four systems; 0 failed).
+**The last full run on the laptop:** on 2026-12-25, before the last wording fixes in the tests of `f42b563`: `tsc` clean, 12,628 Vitest tests passed and 1 skipped, 13,567 sidecar tests passed, 0 failed and 761 skipped (they need servers, which CI starts, or a switch). `2b33177` after it changes one ClickHouse test, which only CI ran.
+**CI:** run [51764765695](https://github.com/dev-taosif-net/querithm/actions/runs/51764765695) at `2b33177`: all 12 jobs green (13,715 tests in the job with the other engines' servers, 860 of Cassandra on 4.1 and 5.0, 13,570 sidecar and 12,628 Vitest tests on each of four systems; 0 failed). The three-node cluster last ran in [51713054578](https://github.com/dev-taosif-net/querithm/actions/runs/51713054578) at `ed1c7f2`, 13 jobs green with 6 cluster tests; nothing it tests changed after that.
 
 A row is **Done** when the code is there and a test asserts the requirement. For a document, a decision or a CI step, Done means that
 the text or the step was read. A number in a row was measured; the row says where.
