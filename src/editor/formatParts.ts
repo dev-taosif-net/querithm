@@ -103,10 +103,13 @@ export function formatBetween(text: string, parts: readonly Span[], layOut: (sql
  * - a word stands directly behind a string, or the string begins behind one as an apostrophe does (`isProse`), and the line goes on
  *   with a statement's first word or with a `;` and more code,
  * - or a word stands directly behind a string whose text ends in a comment (`'C:\', 1 -- it's old`),
- * - or, on MySQL, a string may end at a `\'` in it, as under NO_BACKSLASH_ESCAPES: then the two signs above count on its line.
+ * - or, on MySQL, a string may end at a `\'` in it, as under NO_BACKSLASH_ESCAPES, and a word stands directly behind it, or on its line
+ *   a string's text ends in a comment that goes on.
+ * With one apostrophe on each of two such lines (`REM don't run`, `REM the users' list; delete from b;`) the string between them begins as
+ * an apostrophe does, and is a long one: all in between was read inside out.
  * So is a text with a `*\/` in its code. What Format leaves as it is may hold anything (`keptParts`, a PL/SQL unit).
- * A selection goes from `from` to `until`: strings behind it are not looked at, nor the signs of one line above it, below which
- * everything is read right again; and a part that it cuts is not left as it is.
+ * A selection goes from `from` to `until`: strings behind it are not looked at, and a part that it cuts is not left as it is. The signs
+ * of one line, or of two, do not count above it, where everything is read right again; those of a text with a long string do.
  * `above`: what stands before `text`, for the numbers of its lines.
  */
 export function strayQuote(text: string, dialect: Dialect, from = text.length, until = text.length, above = ""): string | undefined {
@@ -164,11 +167,11 @@ export function strayQuote(text: string, dialect: Dialect, from = text.length, u
     const word = !t.tag && isWordChar(text.charCodeAt(t.end)) && code[i + 1]?.kind !== "keyword";
     const early = dialect === "mySql" ? earlyEnd(text, t) : undefined;
     if (early) doubt = lineEndOf(i);
-    // The signs of one line, where the selection reaches that line.
+    // The signs of one line or two, where the selection reaches the string's end.
     const onLine = () => lineEndOf(i) > selected && (
       (word && !goesWithString(code, i + 1) && (!!early || (hasLetter(text, t) && goesOn(i)) || !!cutComment(text, t, false, dialect)))
       || (t.start < doubt && (cutsComment(i) || (!!early && cutsComment(i, early))))
-      || (isProse(text, code, i, dialect) && goesOn(i)));
+      || (isProse(text, code, i, dialect) && (isLong(t) || goesOn(i))));
     if (!(several && (word || cutsComment(i))) && !onLine() || kept(t)) continue;
     const last = lineOf(t.end), first = lineOf(t.start);
     return last === first ? `A quote on line ${last} may stand in a comment. Check the quotes up to that line to format the text.`
@@ -217,10 +220,10 @@ const MARKS = ".,;:!?)]}-/\u2013\u2014\u2026";
 const goesWithString = (code: Token[], k: number): boolean => code[k]?.kind === "keyword" || AROUND_STRINGS.has(wordAt(code, k));
 
 /**
- * Whether string `i`, on one line, looks like what stands between two apostrophes of a line that is no SQL. It begins directly behind
- * a word, and with
+ * Whether string `i` looks like what stands between two apostrophes of lines that are no SQL. It begins directly behind a word, and with
  * - such an ending (`don't run, the users'`),
- * - a blank, also behind punctuation (`the users' list, the dogs'`, `the users', the dogs'`), or punctuation behind a plural (`users'/dogs'`),
+ * - a blank, also behind punctuation (`the users' list, the dogs'`, `the users', the dogs'`), or punctuation behind a plural (`users'/dogs'`);
+ *   over several lines only behind a plural,
  * - or a word and more words behind a short one (`O'Brien and the users'`, `l'heure d'été`; not `password'my secret word'`).
  * Behind a number no string stands in SQL (`5'10, 6'2`).
  * SQL has `N'some text'`, `date'2024-01-01'`, `point'(1, 2)'` and, behind some words, `then'some text'` and `like't%'`: there only
@@ -230,7 +233,6 @@ function isProse(text: string, code: Token[], i: number, dialect: Dialect): bool
   const t = code[i], word = wordAt(code, i - 1);
   if (t.tag || !i || !behindWord(text, t.start, dialect) || PREFIXES.has(word)) return false;
   const from = opening(text, t), own = text.slice(from, t.end - 1), sql = goesWithString(code, i - 1);
-  if (own.includes("\n")) return false;
   if (code[i - 1].kind === "number") return true;
   const blank = (k: number) => k < own.length && isSpace(own.charCodeAt(k));
   let end = 0, mark = 0;
@@ -243,7 +245,8 @@ function isProse(text: string, code: Token[], i: number, dialect: Dialect): bool
     return false;
   }
   const plural = word.length > 2 && word.endsWith("S");
-  if (sql && !plural) return false;
+  // `hstore'⏎ a=>1'`: SQL writes a value over several lines so.
+  if ((sql || own.includes("\n")) && !plural) return false;
   while (mark < own.length && MARKS.includes(own[mark])) mark++;
   const c = own.charCodeAt(mark);
   if (!blank(mark)) return plural && mark > 0 && isWordChar(c) && !isDigit(c);

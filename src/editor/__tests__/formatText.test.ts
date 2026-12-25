@@ -252,11 +252,29 @@ describe("Format below a line that is no SQL", () => {
     ["clickHouse", "help x "], ["cql", "show "],
   ] as const)("%s refuses a script with two apostrophes on a line that is no SQL: %j", async (dialect, line) => {
     for (const words of ["don't run, it's old;", "don't run, the users' list;", "the table's list, it's old;", "someone else's list, it's old;", "the users', dogs' food;", "(the users') and (dogs');", "the users'. The dogs';", "the users'; the dogs';",
-      "the users'-dogs' list;", "the users'/dogs' list;", "see the table's, the users' list;", "heights 5'10, 6'2;", "the users' 5'10;", "the users'\u2014dogs' list;", "the users'\u2026 the dogs' list;", "dell'acqua e l'aria;", "qu'il parte, d'accord;", "the dogs'\tand cats' list;", "the rows' order, the users' list;", "the columns' order, the users' list;", "O'Brien and the users' list;", "l'heure d'\u00e9t\u00e9;", "it's 5 o'clock, delete it;", "'90s it's old;", "the users' and the dogs';"]) for (const above of ["", "select 'a\nb' from t;\n"]) {
+      "the users'-dogs' list;", "the users'/dogs' list;", "see the table's, the users' list;", "see the xml', the users' list;", "heights 5'10, 6'2;", "the users' 5'10;", "the users'\u2014dogs' list;", "the users'\u2026 the dogs' list;", "dell'acqua e l'aria;", "qu'il parte, d'accord;", "the dogs'\tand cats' list;", "the rows' order, the users' list;", "the columns' order, the users' list;", "O'Brien and the users' list;", "l'heure d'\u00e9t\u00e9;", "it's 5 o'clock, delete it;", "'90s it's old;", "the users' and the dogs';"]) for (const above of ["", "select 'a\nb' from t;\n"]) {
       const text = `${above}${line}${words} delete from b;\nselect 2 from t;`, r = await formatText(text, dialect);
       expect(r.text, words).toBe(text);
       expect(r.error, words).toMatch(/^A quote on line \d may stand in a comment\. Check the quotes up to that line to format the text\.$/);
     }
+  });
+  // One apostrophe on each of two such lines: what stands between them was read inside out, its values' blanks laid out as code.
+  it.each([
+    ["oracle", "R "], ["oracle", "select 1 from dual\n\nREM "], ["mySql", "help "], ["pg", "copy t from stdin;\n1\t"], ["cockroachDb", "print "], ["sqlite", "print "], ["duckDb", "print "],
+    ["clickHouse", "help x "], ["cql", "show "],
+  ] as const)("%s refuses a script with an apostrophe on each of two lines that are no SQL: %j", async (dialect, line) => {
+    for (const [one, two] of [["don't run this", "check the users' list;"], ["the users' list", "the dogs' food;"], ["check the users'", "check the dogs' food;"], ["O'Brien wrote this", "the users' list;"], ["see the table's end", "the users' list;"]])
+      for (const between of ["", "select a from t where a like '%a   b%';\n", "select 1,2 from t;\n\n"]) for (const eol of ["\n", "\r\n"]) {
+        const text = `${line}${one}\n${between}${line}${two} delete from b;\nselect 2 from t;`.replaceAll("\n", eol), r = await formatText(text, dialect);
+        expect(r.text, text).toBe(text);
+        expect(r.error, text).toMatch(/^The quote on line \d ends a text that starts on line \d, /);
+      }
+  });
+  it.each(["pg", "cockroachDb", "mySql", "sqlite", "duckDb", "clickHouse", "oracle", "cql", "tsql"] as const)("%s takes a string over several lines glued to a word of SQL for no prose", async (dialect) => {
+    const { strayQuote } = await import("../formatParts");
+    for (const text of ["select N'a b\n c d', text'a b\nc d', xml'\n<a b=\"c\"/>', json'\n{}' from t; select 1;", "comment on table t is'the first line\nthe second'; select 1;", "select * from t where a like't%\n b'and b ='x\ny z'; select 1;",
+      "create table t (a int comment'some text\nmore', b int default'so\n'); select 1;", "alter user x password'my secret\nword'; select 1;", "select hstore'\n a=>1, b=>2';", "select geometry'\nPOLYGON((0 0, 1 1))', jsonpath'\n$.a'; select 1;", "select a' first\nline' from t;"])
+      expect(strayQuote(text, dialect), text).toBeUndefined();
   });
   // Under NO_BACKSLASH_ESCAPES the string ends at `\'`, and a comment follows.
   it("mySql refuses a script whose comment is cut behind a `\\'` on its line", async () => {
@@ -328,8 +346,10 @@ describe("Format below a line that is no SQL", () => {
     expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(/^The quote on line 2 ends a text that starts on line 1, and a word follows it directly\. /) });
   });
   it("names the line of a comment's end that has no beginning", async () => {
-    const text = "print it's\nselect '-----'; /* it's old\ndelete from b; */\nselect 1;";
+    const text = "print 'til\nselect '-----'; /* it's old\ndelete from b; */\nselect 1;", its = text.replace("'til", "it's");
     expect(await formatText(text, "cockroachDb")).toEqual({ text, error: "Line 3 ends a comment that begins nowhere. Check the quotes and comments above it to format the text." });
+    // `it's` alone tells where the quote is.
+    expect(await formatText(its, "cockroachDb")).toEqual({ text: its, error: "The quote on line 2 ends a text that starts on line 1, but it may stand in a comment. Check the quotes on both lines to format the text." });
     expect((await formatText("prompt */ x\nselect 1,2 from dual;\nREM a */", "oracle")).text).toBe("prompt */ x\nSELECT\n    1,\n    2\nFROM\n    dual;\n\nREM a */");
   });
   // What a string holds, or what stands behind it, may look like a comment's end.

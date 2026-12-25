@@ -2082,9 +2082,12 @@ string is a long one (`REM don't run, it's old; delete from b;`): there the scri
 behind a string, or the string begins directly behind a word as an apostrophe does (`don't run, the users'`,
 `the users', the dogs'`), and the line goes on in such a way (a word that is reserved on some engine counts for neither, as
 in `like't%'escape'!'`, but for `the user's list`); when a word stands directly behind a string whose text ends in a comment;
-and on MySQL when that text goes on behind a `\'` that ends the string under NO_BACKSLASH_ESCAPES (`'C:\', 1 -- it's`). Of a
-selection only its own lines are looked at for these. A `*/` that ends no comment is such a sign too. Parts that Format
-leaves as they are do not count: a client's lines, a `DELIMITER` block, a PL/SQL unit. CQL has both checks too.
+and on MySQL when that text goes on behind a `\'` that ends the string under NO_BACKSLASH_ESCAPES (`'C:\', 1 -- it's`). An
+apostrophe on each of two such lines is seen by the beginning of the string between them (`REM don't run`, below it
+`REM the users' list; delete from b;`). Of a selection only its own lines are looked at for these; with a string over several
+lines anywhere in the script, a word directly behind a string or a cut comment counts above it too. A `*/` that ends no
+comment is such a sign too. Parts that Format leaves as they are do not count: a client's lines, a `DELIMITER` block, a
+PL/SQL unit. CQL has both checks too.
 A text the library cannot read stays as it is, with the first line of its message (the rest is its grammar). Format Selection
 refuses, on every engine, a selection that starts or ends inside a comment, a string or a quoted name: laid out alone, the rest of
 a comment would be code. The `$$` body of a PostgreSQL or CockroachDB function or DO block is SQL and may be selected in part; any
