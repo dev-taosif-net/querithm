@@ -24,9 +24,10 @@ public sealed class TableMovesTests
         "oracle" => new OracleProvider(), "sqlite" => new SqliteProvider(), "duckdb" => new DuckDbProvider(), "clickhouse" => new ClickHouseProvider(), "cassandra" => new CassandraProvider(), _ => throw new ArgumentException(engine),
     };
 
-    /// <summary>"a, s.b" for names, "*" for any, a word for each thing it does to a transaction, "before(…)" for what stands before the result, "" for nothing.</summary>
+    /// <summary>"a, s.b" for names, "*" for any, a word for each thing it does to a transaction, "before(…)" for what stands before the result, "since(…)" for what stands behind a ROLLBACK that surely ran, "" for nothing.</summary>
     static string Said(TableMoves m) => string.Join(", ", m.Names.Select(n => n.Schema == null ? n.Name : $"{n.Schema}.{n.Name}").Concat(m.Any ? ["*"] : [])
-        .Concat(m.Undone ? ["undone"] : []).Concat(m.Settled ? ["settled"] : []).Concat(m.Begins ? ["begins"] : []).Concat(m.Commits ? ["commits"] : []).Concat(m.Implicit ? ["implicit"] : []).Concat(m.Before is { } b ? [$"before({Said(b)})"] : []));
+        .Concat(m.Undone ? ["undone"] : []).Concat(m.Settled ? ["settled"] : []).Concat(m.Begins ? ["begins"] : []).Concat(m.Commits ? ["commits"] : []).Concat(m.Implicit ? ["implicit"] : []).Concat(m.Skips ? ["skips"] : []).Concat(m.Before is { } b ? [$"before({Said(b)})"] : [])
+        .Concat(m.Since is { } s ? [$"since({Said(s)})"] : []));
 
     static readonly string[] ByName = ["mysql", "tidb", "oracle", "sqlite", "duckdb"];
 
@@ -135,12 +136,52 @@ public sealed class TableMovesTests
         Add("mssql", "ALTER SCHEMA b TRANSFER a.emp", "*");
         Add("mssql", "GRANT EXECUTE ON p TO u; EXECUTE AS USER = 'u'", "");
         Add("mssql", "CREATE PROCEDURE p AS DROP TABLE emp; EXEC q", "");
-        Add("mssql", "BEGIN TRAN; DROP TABLE emp; ROLLBACK", "emp, undone, begins");
-        Add("mssql", "EXEC p; ROLLBACK", "*, undone");
-        Add("mssql", "p; DROP TABLE emp; ROLLBACK", "emp, *, undone");
+        Add("mssql", "BEGIN TRAN; DROP TABLE emp; ROLLBACK", "emp, undone, begins, since()");
+        Add("mssql", "EXEC p; ROLLBACK", "*, undone, since()");
+        Add("mssql", "p; DROP TABLE emp; ROLLBACK", "emp, *, undone, since()");
+        // Fourth review: which ROLLBACK surely ends all that is open, and what stands behind it.
+        Add("mssql", "BEGIN TRAN; EXEC p; ROLLBACK TRANSACTION; BEGIN TRAN; DROP TABLE emp; COMMIT", "emp, *, undone, begins, commits, since(emp, begins, commits)");
+        Add("mssql", "DROP TABLE IF EXISTS emp; BEGIN ROLLBACK WORK END SELECT 1 AS a", "emp, undone, since()");
+        Add("mssql", "EXEC p; ROLLBACK TRAN SELECT 1 AS a", "*, undone, since()");
+        Add("mssql", "BEGIN TRAN\nEXEC p\nROLLBACK\nSET NOCOUNT OFF", "*, undone, begins, since()");
+        Add("mssql", "EXEC p ROLLBACK TRANSACTION IF 1 = 1 EXEC q", "*, undone, since(*)");
+        Add("mssql", "EXEC p ROLLBACK TRANSACTION first", "*, undone"); // a word of the grammar that may be a name
+        Add("mssql", "ROLLBACK; EXEC p; ROLLBACK TRAN a", "*, undone, since(*, undone)"); // a may be a savepoint
+        Add("mssql", "EXEC p; ROLLBACK TRAN @a", "*, undone");
+        Add("mssql", "EXEC p; ROLLBACK TRAN [a]", "*, undone");
+        Add("mssql", "EXEC p; IF @@TRANCOUNT > 0 ROLLBACK", "*, undone");
+        Add("mssql", "IF EXISTS (SELECT 1 FROM emp) EXEC p; ROLLBACK", "*, undone");
+        Add("mssql", "EXEC p; WHILE 1 = 0 ROLLBACK", "*, undone");
+        Add("mssql", "EXEC p; RETURN; ROLLBACK", "*, undone");
+        // Fifth review: a ROLLBACK that the server passes over, or that is a word of a text over several lines (QUOTED_IDENTIFIER OFF).
+        foreach (var set in new[] { "NOEXEC", "PARSEONLY", "FMTONLY", "SHOWPLAN_ALL", "SHOWPLAN_TEXT", "NOCOUNT, SHOWPLAN_XML" })
+        {
+            Add("mssql", $"SET {set} ON", "skips");
+            Add("mssql", $"SET {set} OFF", "");
+        }
+        Add("mssql", "ROLLBACK; SET PARSEONLY ON", "undone, skips"); // it acts while the batch is parsed
+        Add("mssql", "PRINT \"to undo it:\nROLLBACK;\n\"", "*, undone");
+        Add("mssql", "PRINT \"to undo it\"\"\nROLLBACK;\n\"", "*, undone");
+        // Behind such a text, or a name in brackets that goes over the line's end, nothing is known: only which words are there.
+        Add("mssql", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "*, skips");
+        Add("mssql", "PRINT \"x\nisn't\"; DROP TABLE emp; CREATE TABLE emp (id INT)", "*");
+        Add("mssql", "PRINT \"a\nb\"", "");
+        Add("mssql", "CREATE PROCEDURE p AS PRINT \"a\nb\"; EXEC q", "");
+        Add("mssql", "SELECT \"a\"\"\", [b]\nFROM \"emp\"\nROLLBACK", "undone, since()");
+        // The permission to make a routine is no routine, whose body would be the rest of the batch.
+        Add("mssql", "GRANT CREATE PROCEDURE TO u; DROP TABLE emp; BEGIN TRAN; COMMIT", "emp, begins, commits");
+        Add("mssql", "REVOKE CREATE TABLE, CREATE FUNCTION FROM u; EXEC p", "*");
+        Add("mssql", "/* x */ ; CREATE OR ALTER PROC p AS DROP TABLE emp; EXEC q", "");
+        // Rows that go into a table that is there already.
+        Add("mssql", "INSERT TOP (5) INTO emp SELECT * FROM x; UPDATE emp SET a = 1 OUTPUT inserted.id INTO log_emp; DELETE emp OUTPUT deleted.id INTO log_emp", "");
+        Add("mssql", "SELECT id, (SELECT COUNT(*) FROM a INNER MERGE JOIN b ON a.id = b.id) AS n INTO emp FROM x", "emp");
+        Add("mssql", "INSERT INTO log_emp OUTPUT inserted.id INTO ids SELECT id FROM x; SELECT id INTO emp FROM x", "emp");
         Add("mssql", "BEGIN DISTRIBUTED TRANSACTION; COMMIT TRANSACTION", "begins, commits");
         Add("mssql", "SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
         Add("mssql", "SET ANSI_DEFAULTS, XACT_ABORT ON", "begins, implicit");
+        Add("mssql", "SET IMPLICIT_TRANSACTIONS OFF", "");
+        Add("mssql", "SET XACT_ABORT ON; SET ANSI_DEFAULTS, IMPLICIT_TRANSACTIONS OFF; SET NOCOUNT ON", "");
+        Add("mssql", "SET IMPLICIT_TRANSACTIONS OFF; SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
         Add("mysql", "SIGNAL SQLSTATE '45000'", "");
         Add("mysql", "GET DIAGNOSTICS @a = ROW_COUNT", "");
         // A body that is made or altered does not run now.
@@ -183,9 +224,30 @@ public sealed class TableMovesTests
     [Fact]
     public void Mssql_a_batch_too_long_to_be_read_is_not_known()
     {
+        Assert.Equal("*, begins, implicit, skips", Said(new SqlServerProvider().MovesTables(new string(' ', 500_000) + "SET NOEXEC ON; SET IMPLICIT_TRANSACTIONS ON", -1, null)));
         var rows = "INSERT INTO emp VALUES (1);" + new string(' ', 500_000);
         Assert.Equal("*", Said(new SqlServerProvider().MovesTables(rows, -1, null)));
         Assert.Equal("*, undone, begins, commits", Said(new SqlServerProvider().MovesTables(rows + "BEGIN TRAN; COMMIT; ROLLBACK", -1, null)));
+    }
+
+    /// <summary>Fourth review: a procedure's name alone may only be a batch's first word, and a long comment before that word is no reason not to look for it.</summary>
+    [Theory]
+    [InlineData("BEGIN TRAN; UPDATE emp SET a = 1; SELECT id FROM emp; ROLLBACK", "undone, begins, since()")]
+    [InlineData("sp_rename 'emp', 'old'", "*")]
+    [InlineData("SELECT id FROM emp", "")]
+    [InlineData("", "")]
+    public void Mssql_a_long_comment_before_a_batch_hides_nothing(string batch, string said) =>
+        Assert.Equal(said, Said(new SqlServerProvider().MovesTables($"/* {new string('x', 5_000)} */ {batch}", -1, null)));
+
+    /// <summary>Fifth review: the first look at a batch ends at 4,096 characters, wherever that is.</summary>
+    [Fact]
+    public void Mssql_the_end_of_the_first_look_cuts_no_word()
+    {
+        for (var before = 4_080; before < 4_100; before++)
+        {
+            Assert.Equal("", Said(new SqlServerProvider().MovesTables(new string(' ', before) + "/* c */ CREATE PROCEDURE p AS EXEC q; ROLLBACK", -1, null)));
+            Assert.Equal("*", Said(new SqlServerProvider().MovesTables(new string(' ', before) + "/* c */ sp_rename 'emp', 'old'", -1, null)));
+        }
     }
 
     /// <summary>MySQL: a ';' in the data of a long INSERT may be the end of a statement under a DELIMITER, and past the limit nobody looks.</summary>

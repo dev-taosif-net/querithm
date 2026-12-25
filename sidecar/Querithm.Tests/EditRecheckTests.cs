@@ -509,6 +509,81 @@ public class EditRecheckTests
         }
     }
 
+    /// <summary>
+    /// Fourth review: SQL Server's batches as its own reader reads them. A ROLLBACK that surely ran has ended the transaction, so a routine before it
+    /// says nothing of what is read outside it; a permission to make a routine hides nothing; and a setting that is turned off opens no transaction.
+    /// </summary>
+    [Theory]
+    [InlineData(true, "BEGIN TRAN; EXEC p; ROLLBACK", Select)]
+    [InlineData(true, Select, "BEGIN TRAN; EXEC p; ROLLBACK")]
+    [InlineData(true, "BEGIN TRAN; EXEC p; ROLLBACK", Select, "EXEC q")]
+    [InlineData(true, "BEGIN TRAN; DROP TABLE app.t; CREATE TABLE app.t (id INT); ROLLBACK", Select, "EXEC q")]
+    [InlineData(true, "SET IMPLICIT_TRANSACTIONS OFF", "EXEC p", Select)]
+    [InlineData(false, "SET IMPLICIT_TRANSACTIONS ON", "EXEC p", Select)]
+    // Read inside a transaction that a routine may have rolled back, a second one after the ROLLBACK among them.
+    [InlineData(false, "BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p; ROLLBACK", "BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; COMMIT; BEGIN TRAN; ROLLBACK; BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "BEGIN TRY SELECT 1 AS a END TRY BEGIN CATCH ROLLBACK END CATCH", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "ROLLBACK TRAN savepoint", Select, "EXEC q")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; GRANT CREATE PROCEDURE TO u; DROP TABLE app.t; CREATE TABLE app.t (id INT)", Select, "ROLLBACK")]
+    // Fifth review: a ROLLBACK that the server passed over, and one that is only a word of a text over several lines (QUOTED_IDENTIFIER OFF).
+    [InlineData(false, "BEGIN TRAN; EXEC p", "SET NOEXEC ON", "ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; DROP TABLE app.t; CREATE TABLE app.t (id INT)", "SET SHOWPLAN_TEXT ON", "ROLLBACK", "SET SHOWPLAN_TEXT OFF", Select, "IF @@TRANCOUNT > 0 ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "ROLLBACK; SET PARSEONLY ON", "SET PARSEONLY OFF", Select, "EXEC q")]
+    [InlineData(false, "SET IMPLICIT_TRANSACTIONS ON", "EXEC p", "SET NOCOUNT, NOEXEC ON; ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "PRINT \"to undo it:\nROLLBACK;\n\"", Select, "ROLLBACK")]
+    [InlineData(false, "BEGIN TRAN; EXEC p", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "ROLLBACK", "SET NOEXEC OFF", Select, "ROLLBACK")]
+    [InlineData(true, "SET NOEXEC OFF", "BEGIN TRAN; EXEC p; ROLLBACK", Select)]
+    public async Task Sql_server_only_the_transaction_the_rows_were_read_in_takes_their_edit(bool editable, params string[] batches)
+    {
+        await using var rig = SqlServerReader();
+        rig.Provider.Transactions = new SaidState { Says = TxState.None }; // a routine or a ROLLBACK ended what the text began
+        var id = await rig.RunAsync(string.Join("\nGO\n", batches));
+        Assert.True(editable == rig.Recorded(id).Editable, rig.Recorded(id).Reason);
+    }
+
+    const string Select = "SELECT id, v FROM app.t";
+
+    static Rig SqlServerReader()
+    {
+        var rig = new Rig("mssql", rows: [[1, 10]]);
+        rig.Schema.Current = Snap(Other, TableT("mssql"));
+        var reader = new Querithm.Providers.SqlServer.SqlServerProvider();
+        rig.Provider.Moved = (sql, after) => reader.MovesTables(sql, after, rig.Schema.Current);
+        var select = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) => cmd.CommandText.Contains("SELECT id") ? select(cmd, ct) : Task.FromResult(FakeResult.None);
+        return rig;
+    }
+
+    /// <summary>
+    /// Fourth review: the same over several runs. The ROLLBACK of a later run takes back what was read inside, and nothing read after it. One that
+    /// the server did not run (SET NOEXEC ON) leaves the transaction open, and the button still gives its names back.
+    /// </summary>
+    [Fact]
+    public async Task Sql_server_a_rollback_of_a_later_run_ends_what_the_first_one_began()
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SaidState { Says = TxState.Open };
+        rig.Provider.Transactions = tx;
+        var inside = await rig.RunAsync("BEGIN TRAN; EXEC p\nGO\n" + Select);
+        Assert.True(rig.Recorded(inside).Editable);
+        tx.Says = TxState.None;
+        var after = await rig.RunAsync("ROLLBACK\nGO\n" + Select);
+        Assert.Equal((false, true), (rig.Recorded(inside).Editable, rig.Recorded(after).Editable));
+
+        // Not run: the server still has the transaction open, and began no other one.
+        tx.Says = TxState.Open;
+        await rig.RunAsync("BEGIN TRAN; EXEC p");
+        await rig.RunAsync("SET NOEXEC ON\nGO\nROLLBACK\nGO\nBEGIN TRAN\nGO\nSET NOEXEC OFF");
+        var still = await rig.RunAsync(Select);
+        Assert.True(rig.Recorded(still).Editable);
+        tx.Says = null;
+        await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
+        Assert.False(rig.Recorded(still).Editable);
+    }
+
     /// <summary>Where DDL ends the transaction by itself (Oracle, the MySQL family), a rollback gives no name back.</summary>
     [Fact]
     public async Task A_rollback_takes_nothing_back_where_ddl_commits_by_itself()

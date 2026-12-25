@@ -1026,8 +1026,13 @@ under a name that means the older table again: their verdicts are taken back on 
 ROLLBACK in the text, by the Rollback button and a grid write's error (`OnTransactionEnded`), and at the end of a run by the state the server
 reports: a transaction was open, none is now, and the run failed, was stopped or lost its connection, or a routine ran and no COMMIT is in the text
 (`SettleMoves`). SQL Server needs more: a run goes on after an error, which may have ended the transaction with another one after it, so the error
-itself counts as a rollback there; `SET IMPLICIT_TRANSACTIONS` is remembered on the connection (`OpensTransactions`); and the Commit button inside a
-nested `BEGIN TRAN` only counts down, so the names stay the open transaction's. Changes staged until then stay visible to be discarded, with the
+itself counts as a rollback there; `SET IMPLICIT_TRANSACTIONS ON` is remembered on the connection until it closes (`OpensTransactions`; OFF opens
+none, and does not take the mark away, as a branch may hold it); and the Commit button inside a nested `BEGIN TRAN` only counts down, so the names
+stay the open transaction's. A ROLLBACK there ends all that was open, so a routine that ran before it says nothing of what is read after it or was
+read outside (`TableMoves.Since`): only one that surely ran, with no IF, WHILE, TRY, RETURN or GOTO before it in its batch and no word behind it
+that may be a savepoint's name, and on a connection where no run has turned on SET NOEXEC, PARSEONLY, FMTONLY or a SHOWPLAN option, under which the
+server passes statements over (`SkipsStatements`, kept until the connection closes). A batch with a name in brackets or a text in `"…"` that goes
+on over a line's end is not read, as one that is too long: it may do anything its words say. Changes staged until then stay visible to be discarded, with the
 reason in the footer. Apply reads the verdict again once it holds the tab, so a patch that waited for such a run is refused. On PostgreSQL and
 CockroachDB the driver names each column's table by its OID, so only Apply's question concerns them; ClickHouse and Cassandra have no grid edits.
 On Oracle a bare name the current schema does not have is a PUBLIC synonym's: a table made, dropped or renamed under a listed PUBLIC

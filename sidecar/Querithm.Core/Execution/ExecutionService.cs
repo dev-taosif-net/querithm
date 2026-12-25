@@ -112,9 +112,9 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     /// transaction reach the window in the order they were recorded. Nothing waits for a server under it.
     /// </summary>
     internal readonly Lock EditGate = new();
-    /// <summary>The run may have had a transaction open: one was before it, or its text may have begun one.</summary>
+    /// <summary>The run may have a transaction open: one was before it, or its text may have begun one, and no ROLLBACK that surely ran came after that.</summary>
     internal bool MayBeInTransaction;
-    /// <summary>The text of the run so far has a COMMIT.</summary>
+    /// <summary>The text of the run has a COMMIT, since such a ROLLBACK.</summary>
     internal bool Commits;
     /// <summary>A run of the user's statements, which says itself what the end of the transaction does to its results.</summary>
     internal bool SettlesMoves;
@@ -747,7 +747,7 @@ public sealed class ExecutionService : IAsyncDisposable
             // P2: only a session known to hold no transaction (Unknown may be one: a cancelled commit, a failed state read)
             // and no pinned connection.
             stopSafe = session.TxState == TxState.None && session.Pinned == null;
-            if (session.TxState == TxState.None) session.MovedInTransaction.Clear();
+            if (session.TxState == TxState.None) session.MovedInTransaction = [];
             exec.MayBeInTransaction = session.TxState != TxState.None || conn.OpensTransactions;
             exec.SettlesMoves = true;
             session.Spid = await session.Provider.GetSpidAsync(conn.Db, ct).ConfigureAwait(false);
@@ -1223,10 +1223,14 @@ public sealed class ExecutionService : IAsyncDisposable
         var byName = session.Provider.Traits.ObjectIdsAreNames;
         var all = Moves(-1);
         // Nothing was open before it: every statement so far was saved by itself.
-        if (all.Begins && !exec.MayBeInTransaction) session.MovedInTransaction.Clear();
+        if (all.Begins && !exec.MayBeInTransaction) session.MovedInTransaction = [];
         exec.MayBeInTransaction |= all.Begins;
         exec.Commits |= all.Commits;
-        if (all.Implicit && exec.Connection is { } conn) conn.OpensTransactions = true;
+        if (exec.Connection is { } conn)
+        {
+            conn.OpensTransactions |= all.Implicit;
+            conn.SkipsStatements |= all.Skips;
+        }
         // The error may have ended the transaction, and where the run goes on after it, the next batch may open another one: the state
         // at the end of the run then says nothing of the first.
         var broken = failed && exec.MayBeInTransaction && !session.Provider.StopOnBatchError;
@@ -1252,11 +1256,18 @@ public sealed class ExecutionService : IAsyncDisposable
                     TakeBack(exec, index, byName ? both : undone);
                 }
         }
-        if (all.Settled && ended) session.MovedInTransaction.Clear();
+        if (all.Settled && ended) session.MovedInTransaction = [];
+        // What was read before that ROLLBACK is told by now; what is read from here on is in no transaction, or in another one.
+        if (all.Since is { } since && ended && !failed && exec.Connection is { SkipsStatements: false } ran)
+        {
+            session.MovedInTransaction = [];
+            exec.MayBeInTransaction = since.Begins || ran.OpensTransactions;
+            exec.Commits = since.Commits;
+            all = since;
+        }
         if (!all.Moves) return;
         // A script of any length: past this it is only known that names moved.
-        if (session.MovedInTransaction.Count >= MostMoves) { session.MovedInTransaction.Clear(); all = Contract.Providers.TableMoves.Unknown; }
-        session.MovedInTransaction.Add(all);
+        session.MovedInTransaction = session.MovedInTransaction.Count >= MostMoves ? [Contract.Providers.TableMoves.Unknown] : session.MovedInTransaction.Add(all);
     }
 
     const int MostMoves = 1_000;
@@ -1274,7 +1285,7 @@ public sealed class ExecutionService : IAsyncDisposable
     {
         if (session.TxState != TxState.None || session.MovedInTransaction.Count == 0) return;
         var moved = Union(session.MovedInTransaction, undone: true);
-        session.MovedInTransaction.Clear();
+        session.MovedInTransaction = [];
         if (exec.MayBeInTransaction && (!clean || moved.Any && !exec.Commits)) GiveBack(session, moved);
     }
 
@@ -1286,7 +1297,7 @@ public sealed class ExecutionService : IAsyncDisposable
     {
         if (session.MovedInTransaction.Count == 0 || session.ActiveExecutionId is { } id && _executions.TryGetValue(id, out var running) && running.SettlesMoves) return;
         var moved = Union(session.MovedInTransaction, undone: true);
-        session.MovedInTransaction.Clear();
+        session.MovedInTransaction = [];
         GiveBack(session, moved);
     }
 

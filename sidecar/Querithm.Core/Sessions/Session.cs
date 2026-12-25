@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 
@@ -20,9 +21,11 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
 
     /// <summary>
     /// The table names that statements of the open transaction moved from one table to another (<see cref="IDbProvider.MovesTables"/>):
-    /// a ROLLBACK moves them back. Read and written by whoever holds <see cref="ExecLock"/>: a run, or the transaction buttons.
+    /// a ROLLBACK moves them back. Written by a run and by the transaction buttons under <see cref="ExecLock"/>, and set to none by whoever finds
+    /// the transaction ended (<see cref="SessionManager.TransactionEnded"/>), which may hold no lock: a list is never changed, only replaced.
     /// </summary>
-    internal List<TableMoves> MovedInTransaction { get; } = [];
+    internal ImmutableList<TableMoves> MovedInTransaction { get => _movedInTransaction; set => _movedInTransaction = value; }
+    volatile ImmutableList<TableMoves> _movedInTransaction = [];
 
     /// <summary>
     /// Read and written under the same lock as the deferred refresh (<see cref="DeferIfInTransaction"/>): a transaction

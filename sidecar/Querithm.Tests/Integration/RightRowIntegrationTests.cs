@@ -565,6 +565,20 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         var (_, _, again) = (await o.RunAll($"BEGIN TRAN; {swap}\nGO\nROLLBACK\nGO\n{select}")).Single();
         Assert.True(again.Editable, again.Reason);
 
+        // Fourth review: a permission to make a procedure is no procedure's body. A procedure tried out in a transaction that the text rolls back
+        // says nothing of the rows read outside it.
+        await Taken("behind GRANT CREATE PROCEDURE", $"BEGIN TRAN; GRANT CREATE PROCEDURE TO public; {swap}\nGO\n{select}\nGO\nROLLBACK");
+        await o.RunAll($"CREATE PROCEDURE try_out AS BEGIN {swap} END");
+        foreach (var sql in new[] { $"BEGIN TRAN; EXEC try_out; ROLLBACK\nGO\n{select}", $"{select}\nGO\nBEGIN TRAN; EXEC try_out; ROLLBACK", $"SET IMPLICIT_TRANSACTIONS OFF\nGO\nEXEC sp_executesql N'PRINT 1'\nGO\n{select}" })
+        {
+            var (_, _, tried) = (await o.RunAll(sql)).Single();
+            Assert.True(tried.Editable, $"{sql}: {tried.Reason}");
+        }
+        await Taken("inside the transaction the procedure was tried in", $"BEGIN TRAN; EXEC try_out\nGO\n{select}\nGO\nROLLBACK");
+
+        // Fifth review: the first ROLLBACK is passed over.
+        await Taken("a ROLLBACK under SET NOEXEC ON", $"BEGIN TRAN; {swap}\nGO\nSET NOEXEC ON\nGO\nROLLBACK\nGO\nSET NOEXEC OFF\nGO\n{select}\nGO\nROLLBACK");
+
         // Transactions that open by themselves, since a run before this one said so. The tab's runs take the pool's connections in turn, so each gets the setting.
         for (var i = 0; i < 4; i++) await o.RunAll("SET XACT_ABORT, IMPLICIT_TRANSACTIONS ON");
         Assert.Contains(await o.Said("PRINT CONCAT('implicit ', @@OPTIONS & 2)"), m => m.Message == "implicit 2");

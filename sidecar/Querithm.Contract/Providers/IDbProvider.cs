@@ -489,10 +489,20 @@ public sealed record EngineTraits
 /// <param name="Begins">It may open a transaction.</param>
 /// <param name="Commits">It has a COMMIT.</param>
 /// <param name="Implicit">From it on, any statement on the connection may open a transaction (SQL Server's SET IMPLICIT_TRANSACTIONS), in later runs too.</param>
-public sealed record TableMoves(IReadOnlyList<(string? Schema, string Name)> Names, bool Any = false, bool Undone = false, bool Settled = false, bool Begins = false, bool Commits = false, bool Implicit = false)
+/// <param name="Skips">
+/// The server may pass over statements, in later runs on the connection too, so that what a text says may not have happened (SQL Server's SET NOEXEC,
+/// PARSEONLY, FMTONLY and SHOWPLAN_… ON).
+/// </param>
+public sealed record TableMoves(IReadOnlyList<(string? Schema, string Name)> Names, bool Any = false, bool Undone = false, bool Settled = false, bool Begins = false, bool Commits = false, bool Implicit = false, bool Skips = false)
 {
     /// <summary>What stands before the result in its own batch, where a rollback after the result may undo it (<see cref="Undone"/>).</summary>
     public TableMoves? Before { get; init; }
+
+    /// <summary>
+    /// What stands behind the last ROLLBACK that surely ran and ended all that was open, where the whole batch was asked for (SQL Server);
+    /// null where none did, or the batch itself <see cref="Skips"/>. The end of a later transaction concerns only this.
+    /// </summary>
+    public TableMoves? Since { get; init; }
 
     public bool Moves => Any || Names.Count > 0;
 

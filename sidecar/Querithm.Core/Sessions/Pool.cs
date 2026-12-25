@@ -46,6 +46,9 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
     /// <summary>A run on it may have turned on transactions that open by themselves (<see cref="Contract.Providers.TableMoves.Implicit"/>); it stays set, as the setting does, until the connection is closed.</summary>
     internal bool OpensTransactions { get; set; }
 
+    /// <summary>A run on it may have told the server to pass over statements (<see cref="Contract.Providers.TableMoves.Skips"/>); it stays set until the connection is closed.</summary>
+    internal bool SkipsStatements { get; set; }
+
     /// <summary>The database this connection was asked to open in; null = none was named, so the server chose (<see cref="OpenedIn"/>).</summary>
     internal string? OpenedFor { get; init; }
 
