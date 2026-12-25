@@ -3352,7 +3352,7 @@ try {
     const offered = await page.waitForFunction((label) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim() === label), { timeout: 5_000 }, e.label).then(() => true, () => false);
     if (!offered) errors.push(`${e.key}: the engine picker does not offer ${e.label} in a default build: ${await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].map((o) => o.textContent?.trim()).join(", "))}`);
     // CockroachDB, TiDB and ClickHouse left the hidden-engine flag on 2026-12-14, Cassandra on 2026-12-25: a default build offers them.
-    for (const name of ["CockroachDB", "TiDB", "ClickHouse", "Cassandra"])
+    for (const name of ["CockroachDB", "TiDB", "ClickHouse", "Apache Cassandra"])
       if (!(await page.evaluate((n) => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith(n)), name))) errors.push(`${e.key}: the picker does not offer ${name} in a default build`);
     if (!(await page.evaluate(() => [...document.querySelectorAll('[role="option"]')].some((o) => o.textContent?.trim().startsWith("Oracle Database"))))) errors.push(`${e.key}: the picker does not offer Oracle in a default build`);
     await page.evaluate((label) => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.trim() === label)?.click(), e.label);

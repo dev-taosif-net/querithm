@@ -244,12 +244,11 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
             write.Add(sw.Elapsed.TotalMilliseconds);
             objects = snap.Objects.Length;
         }
-        GC.Collect();
-        var before = GC.GetTotalMemory(true);
+        var before = Heap.LiveBytes(); // GC.GetTotalMemory counts free space too on macOS: 268 MB there on 2026-12-25 for the same schema
         sw.Restart();
         var held = h.Services.Metadata.Store.Load("big", "shop");
         var load = sw.Elapsed.TotalMilliseconds;
-        var kept = GC.GetTotalMemory(true) - before;
+        var kept = Heap.LiveBytes() - before;
         GC.KeepAlive(held);
         sw.Restart();
         var details = await h.Rpc.MetaObjects(new ObjectsParams { ProfileId = "big", Database = "shop", Ids = Enumerable.Range(500, 200).Select(i => (long)i).ToArray() });

@@ -231,11 +231,14 @@ public sealed class CassandraClusterTests
         await AllUpAsync();
         await using var h = new TestCassandra.Host();
         var sid = await h.OpenAsync(FirstNode("LOCAL_ONE"));
-        await h.OkAsync(sid, "CREATE TABLE IF NOT EXISTS pages (p int, n int, body text, PRIMARY KEY (p, n))");
+        // Written with ALL: a node that is killed loses the last writes it confirmed (its log reaches the disk a moment
+        // later; each of eight kills of a 5.0 node lost one or two), so what must be left afterwards has to be on the other two as well.
+        var all = await h.OpenAsync(FirstNode("ALL"));
+        await h.OkAsync(all, "CREATE TABLE IF NOT EXISTS pages (p int, n int, body text, PRIMARY KEY (p, n))");
         // 15 MB in 1,500 rows: a page has at most 4 MiB, and so has what is sent to the window at once.
         var body = new string('x', 10_000);
         for (var from = 0; from < 1500; from += 100)
-            await h.OkAsync(sid, string.Join('\n', Enumerable.Range(from, 100).Select(n => $"INSERT INTO pages (p, n, body) VALUES (1, {n}, '{body}');")));
+            await h.OkAsync(all, string.Join('\n', Enumerable.Range(from, 100).Select(n => $"INSERT INTO pages (p, n, body) VALUES (1, {n}, '{body}');")));
 
         var killed = 0;
         h.Frames.OnFrame = (kind, _) =>
@@ -255,7 +258,8 @@ public sealed class CassandraClusterTests
         Assert.Equal(ExecState.Failed, (await h.RunAsync(sid, "SELECT n FROM pages WHERE p = 1 AND n = 0")).Done.State);
         await NobodyElseWasAskedAsync(2, 3);
         await AllUpAsync();
-        Assert.Equal(["1499"], (await h.OkAsync(sid, "SELECT n FROM pages WHERE p = 1 AND n = 1499")).First());
+        await h.OkAsync(sid, "SELECT n FROM pages WHERE p = 1 AND n = 0"); // the same tab works again; what it finds is this one node's
+        Assert.Equal(["1499"], (await h.OkAsync(await h.OpenAsync(FirstNode("ALL")), "SELECT n FROM pages WHERE p = 1 AND n = 1499")).First());
     }
 
     /// <summary>

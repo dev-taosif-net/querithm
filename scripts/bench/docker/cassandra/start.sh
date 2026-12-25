@@ -6,7 +6,8 @@
 #      GRANT soon. Not 0: the server then reads the roles again for every statement of a batch;
 #   2. with QUERITHM_TLS_SAN set, makes a CA and a server certificate for those names (once, kept in the data volume) and
 #      lets port 9042 accept TLS only. Nothing is committed; tests read the CA with `docker exec … cat $tls/ca.crt`;
-#   3. starts the image's own entrypoint, and setup.sh beside it: roles, seed data, then the ready marker. The 600 tables of the
+#   3. has 4.1 collect its garbage as 5.0 does, with G1 (below);
+#   4. starts the image's own entrypoint, and setup.sh beside it: roles, seed data, then the ready marker. The 600 tables of the
 #      benchmarks are made in a start of their own before that one, with an option that must never stay on (below).
 # With QUERITHM_CLUSTER set the container is one node of the three-node cluster, and signs users in with the other two down.
 # It stays the first process on purpose. Cassandra answers an out-of-memory error with `kill -9` on itself, and Linux ignores
@@ -79,6 +80,15 @@ if [ -n "${QUERITHM_TLS_SAN:-}" ]; then
     skip && /^$/ { skip = 0 }
     !skip { print }' "$yaml" > "$yaml.new"
   mv "$yaml.new" "$yaml"
+fi
+
+# 4.1 comes with Java's older collectors, and its options file holds the settings for G1 as comments. With the older ones this
+# node stood still for 25 to 33 s ten times in one day of tests here ("ParNew GC in …ms" in its log), and for 58 s in CI on
+# 2026-12-25, where a test met the 30 s connect timeout. 5.0, with G1, never logged a long one under the same tests.
+if [[ "${CASSANDRA_VERSION:?}" == 4.* ]]; then
+  gc=$CASSANDRA_CONF/jvm11-server.options
+  sed -i -E 's/^-XX:(\+UseConcMarkSweepGC|[+]?CMS|\+UseCMS|SurvivorRatio|MaxTenuringThreshold)/#&/; s/^#(-XX:(\+UseG1GC|\+ParallelRefProcEnabled|G1HeapRegionSize=16m|G1RSetUpdatingPauseTimePercent=5|MaxGCPauseMillis=300))$/\1/' "$gc"
+  grep -q '^-XX:+UseG1GC$' "$gc" && ! grep -q '^-XX:.*\(CMS\|ConcMark\)' "$gc" || { echo "querithm: jvm11-server.options has other collector settings than expected" >&2; exit 1; }
 fi
 
 # No heap dump on out-of-memory: 600 MB and more in the container's own layer, and nobody reads it.

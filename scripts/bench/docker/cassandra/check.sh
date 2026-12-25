@@ -44,6 +44,8 @@ check "the 600 tables of 15 columns" "9000" cql admin -e "SELECT COUNT(*) FROM s
 # [another option was seen, this one was seen]
 server_options() { tr '\0' '\n' < "$(grep -l 'CassandraDaemo[n]' /proc/[0-9]*/cmdline)" | awk '/superuser_setup_delay_ms/ { s = 1 } /flush_local_schema_changes/ { f = 1 } END { print "[" s+0 " " f+0 "]" }'; }
 check "the server writes schema changes to disk" "[1 0]" server_options
+collectors() { tr '\0' '\n' < "$(grep -l 'CassandraDaemo[n]' /proc/[0-9]*/cmdline)" | awk '/^-XX:.Use(G1|ConcMarkSweep|Parallel|Par.*)GC$/ { print "[" $0 "]" }'; }
+check "it collects its garbage with G1" "[-XX:+UseG1GC]" collectors # 4.1's own choice stands still for up to a minute (start.sh)
 check "seven rows of every type" "(7 rows)" cql admin -e 'SELECT id FROM querithm.all_types'
 check "counters" "-7" cql admin -e "SELECT hits FROM querithm.page_hits WHERE page = '/home'"
 check "the materialized view" "(2 rows)" cql admin -e "SELECT name FROM querithm.customers_by_city WHERE city = 'Dhaka'"
