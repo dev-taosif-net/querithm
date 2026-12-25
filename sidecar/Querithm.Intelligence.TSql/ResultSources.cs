@@ -160,12 +160,7 @@ public static class ResultSources
     public static bool ChangesNames(string batchText, SchemaSnapshot? snapshot)
     {
         var makes = !DefaultIsDbo(snapshot);
-        // dbo.p 1: a procedure's name alone.
-        if (makes)
-        {
-            var first = SqlLexer.Lex(batchText.Length > 4_096 ? batchText[..4_096] : batchText).Tokens.Find(t => t.Kind != TK.Punct || batchText[t.Start] != ';');
-            if (first.Length == 0 ? batchText.Length > 4_096 : first.Kind == TK.Quoted || first.Kind == TK.Word && first.Kw == null) return true; // behind a long comment: not told
-        }
+        if (makes && BatchMoves.Calls(batchText, out _)) return true;
         if (!batchText.AsSpan().ContainsAny(NameWords)) return false;
         var tokens = SqlLexer.Lex(batchText).Tokens;
         ReadOnlySpan<char> Text(int i) => batchText.AsSpan(tokens[i].Start, tokens[i].Length);

@@ -461,6 +461,7 @@ public class ResultSourcesTests
     [InlineData("; dbo.p_tab 1", false, true)]
     [InlineData("[p tab]", false, true)]
     [InlineData(LongComment + "dbo.p_tab", false, true)]
+    [InlineData("source.load_emp 1", false, true)] // a word of the lexer's list, and a name to T-SQL
     [InlineData("WITH c AS (SELECT 1 AS a) SELECT a FROM c", false)]
     [InlineData("UPDATE dbo.t SET a = 1", false)]
     [InlineData("SELECT a AS b FROM t -- EXECUTE AS", false)]

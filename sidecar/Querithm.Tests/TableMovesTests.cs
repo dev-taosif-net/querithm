@@ -165,7 +165,8 @@ public sealed class TableMovesTests
         // Behind such a text, or a name in brackets that goes over the line's end, nothing is known: only which words are there.
         Add("mssql", "SELECT 1 AS [a\nb's]; SET NOEXEC ON", "skips");
         Add("mssql", "SELECT 1 AS [a\nb]; BEGIN /* x */ TRAN; ALTER SCHEMA b TRANSFER a.emp; COMMIT", "*, begins, commits");
-        Add("mssql", "SELECT 1 AS [a\nb], 1DROP TABLE emp", "*"); // a number and a word
+        foreach (var number in new[] { "1", "1e", "0x", "0xAB", "$1" }) Add("mssql", $"SELECT 1 AS [a\nb], {number}DROP TABLE emp", "*"); // a number and a word
+        Add("mssql", "SELECT 1 AS [a\nb], a1DROP, @1DROP FROM x", "");
         Add("mssql", "sp_rename [a\nb], 'old'; COMMIT", "*, commits");
         // Seventh review: words that only hold one of them, in a column's header over two lines, say nothing.
         Add("mssql", "SELECT TransactionId AS [Txn\nno], drop_date, @into FROM app.pay -- transport", "");
@@ -182,6 +183,11 @@ public sealed class TableMovesTests
         Add("mssql", "INSERT TOP (5) INTO emp SELECT * FROM x; UPDATE emp SET a = 1 OUTPUT inserted.id INTO log_emp; DELETE emp OUTPUT deleted.id INTO log_emp", "");
         Add("mssql", "SELECT id, (SELECT COUNT(*) FROM a INNER MERGE JOIN b ON a.id = b.id) AS n INTO emp FROM x", "emp");
         Add("mssql", "SELECT {fn INSERT('abc', 1, 1, 'x')} AS a INTO emp FROM x", "emp");
+        Add("mssql", "MERGE INTO emp USING (SELECT * FROM x) s ON 1 = 0 WHEN NOT MATCHED THEN INSERT (a) VALUES (s.a) OUTPUT inserted.id INTO log_emp;", "");
+        // Eighth review: words of the lexer's list that T-SQL lets a schema or a procedure have as its name.
+        foreach (var call in new[] { "source.load_emp 1", "target.load_emp", "Type.p", "local.p", "First 1" }) Add("mssql", call, "*");
+        Add("mssql", "ENABLE TRIGGER t ON emp", "");
+        Add("mssql", "WITH c AS (SELECT 1 AS a) SELECT a FROM c", "");
         Add("mssql", "INSERT INTO log_emp OUTPUT inserted.id INTO ids SELECT id FROM x; SELECT id INTO emp FROM x", "emp");
         Add("mssql", "BEGIN DISTRIBUTED TRANSACTION; COMMIT TRANSACTION", "begins, commits");
         Add("mssql", "SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
@@ -254,6 +260,9 @@ public sealed class TableMovesTests
         {
             Assert.Equal("", Said(new SqlServerProvider().MovesTables(new string(' ', before) + "/* c */ CREATE PROCEDURE p AS EXEC q; ROLLBACK", -1, null)));
             Assert.Equal("*", Said(new SqlServerProvider().MovesTables(new string(' ', before) + "/* c */ sp_rename 'emp', 'old'", -1, null)));
+            // Eighth review: past the limit it is not looked at again.
+            foreach (var call in new[] { "DROP_rows 1", "Update_stats 1", "/* c */ sp_rename 'emp', 'old'", "-- c\nsp_rename 'emp', 'old'" })
+                Assert.Equal("*", Said(new SqlServerProvider().MovesTables(new string(' ', before) + call + new string(' ', 500_000), -1, null)));
         }
     }
 

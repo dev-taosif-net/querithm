@@ -27,6 +27,15 @@ public static class BatchMoves
     static readonly FrozenSet<string> Reserved = FrozenSet.Create(
         "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "END", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMIT", "ROLLBACK", "RAISERROR", "USE");
 
+    /// <summary>
+    /// The words of the lexer's list that a statement may begin with. Any other first word is the name of a procedure or of its schema, also
+    /// one that is in the list for what it means elsewhere (SOURCE, TYPE, FIRST).
+    /// </summary>
+    static readonly FrozenSet<string> Openers = FrozenSet.Create(
+        "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE",
+        "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "THROW", "RAISERROR", "USE", "BREAK", "CONTINUE", "GOTO", "WAITFOR", "GRANT", "REVOKE", "DENY", "COMMIT", "ROLLBACK", "SAVE", "DBCC", "BACKUP",
+        "RESTORE", "CHECKPOINT", "KILL", "BULK", "REVERT", "ENABLE", "DISABLE", "ADD");
+
     /// <summary>A longer batch is not read (a script of INSERTs, mostly): it may do anything its words say.</summary>
     const int MaxText = 500_000;
 
@@ -70,14 +79,24 @@ public static class BatchMoves
         };
     }
 
+    /// <summary>The batch may begin with a procedure's name alone (dbo.p 1), which only its first statement may be.</summary>
+    /// <param name="first">The batch's first token, where the answer is not for want of one (a batch too long to be read).</param>
+    internal static bool Calls(string batch, out Tok first)
+    {
+        static Tok FirstOf(string text) => SqlLexer.Lex(text).Tokens.Find(t => t.Kind != TK.Punct || text[t.Start] != ';');
+        first = FirstOf(batch.Length > 4_096 ? batch[..4_096] : batch);
+        if (batch.Length > 4_096 && (first.Length == 0 || first.End == 4_096)) // behind a long comment, or cut
+        {
+            if (batch.Length > MaxText) return true;
+            first = FirstOf(batch);
+        }
+        return first.Length > 0 && (first.Kind == TK.Quoted || first.Kind == TK.Word && (first.Kw == null || !Openers.Contains(first.Kw)));
+    }
+
     static List<Move> MovesOf(string batch)
     {
         List<Move> moves = [];
-        // dbo.p 1: a procedure's name alone, which only the first statement of a batch may be.
-        Tok FirstOf(string text) => SqlLexer.Lex(text).Tokens.Find(t => t.Kind != TK.Punct || text[t.Start] != ';');
-        var first = FirstOf(batch.Length > 4_096 ? batch[..4_096] : batch);
-        if ((first.Length == 0 || first.End == 4_096) && batch.Length is > 4_096 and <= MaxText) first = FirstOf(batch); // behind a long comment, or cut
-        var runs = first.Length == 0 ? batch.Length > MaxText : first.Kind == TK.Quoted || first.Kind == TK.Word && first.Kw == null;
+        var runs = Calls(batch, out var first);
         if (runs) moves.Add(new(0, What.Any));
         if (!batch.AsSpan().ContainsAny(Words)) return moves;
         if (batch.Length > MaxText) return Unread();
@@ -108,7 +127,7 @@ public static class BatchMoves
                     break;
                 case "SELECT": selects = true; break;
                 // Not the join hint or the function {fn INSERT(…)}.
-                case "INSERT" or "UPDATE" or "DELETE" or "MERGE": selects &= Is(i + 1, "JOIN") || i + 1 < tokens.Count && batch[tokens[i + 1].Start] == '('; break;
+                case "INSERT" or "UPDATE" or "DELETE" or "MERGE": selects &= Is(i + 1, "JOIN") || Is(i - 1, "FN"); break;
                 case "WHILE" or "TRY" or "RETURN": branches = true; break;
                 case "IF": branches |= !(Is(i + 1, "EXISTS") && i + 2 < tokens.Count && batch[tokens[i + 2].Start] != '('); break; // DROP … IF EXISTS name
                 case "GOTO": moves.Add(new(at, What.Goto)); branches = true; break;
@@ -149,8 +168,10 @@ public static class BatchMoves
             {
                 var start = at + found;
                 for (at = start; at < batch.Length && SqlLexer.IsWordChar(batch[at]);) at++;
-                // Within a word, unless a number stands before it: 1DROP is two tokens.
-                if (start > 0 && SqlLexer.IsWordChar(batch[start - 1]) && !char.IsDigit(batch[start - 1])) continue;
+                // Within a word, unless that begins as a number: 1DROP and 0xDROP are two tokens.
+                var word = start;
+                while (word > 0 && SqlLexer.IsWordChar(batch[word - 1])) word--;
+                if (word < start && !char.IsDigit(batch[word]) && batch[word] != '$') continue;
                 if (Told.TryGetValue(batch.AsSpan(start, at - start), out var what)) said.Add(what);
             }
             if (!batch.Contains("BEGIN", StringComparison.OrdinalIgnoreCase)) said.Remove(What.Begin);
