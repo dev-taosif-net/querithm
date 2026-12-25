@@ -398,7 +398,7 @@ public sealed class OracleLanguageService : IDialectService
     {
         if (string.IsNullOrEmpty(text)) return new Redaction(text ?? "", []);
         if (!SecretRedaction.MayContainSecrets(text, SecretSyntax)) return new Redaction(text, []);
-        var significant = OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
+        var significant = OracleSplitter.Read(text).Tokens.Where(t => !t.IsTrivia).ToList();
         var list = new List<RedactToken>(significant.Count);
         var identified = false; // an IDENTIFIED stands before
         for (var i = 0; i < significant.Count; i++)

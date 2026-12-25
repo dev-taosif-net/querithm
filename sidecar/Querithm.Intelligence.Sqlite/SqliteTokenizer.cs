@@ -14,7 +14,8 @@ public readonly record struct SqliteToken(SqliteTokenKind Kind, int Offset, int 
 /// <summary>
 /// Tolerant SQLite tokenizer (Phase D1): never throws; unterminated constructs run to the end of the text. Identifiers are
 /// quoted with "x", [x] or `x` (a doubled quote escapes it); strings are '…' with '' as the escape; blobs X'…'; comments
-/// -- and /* */ (block comments do not nest); parameters ?, ?NNN, :name, @name and $name.
+/// -- and /* */ (block comments do not nest); parameters ?, ?NNN, :name, @name and $name. What starts on one of the shell's
+/// lines (<c>.print don't</c>) ends with it (<see cref="ClientLines"/>).
 /// </summary>
 public static class SqliteTokenizer
 {
@@ -23,12 +24,14 @@ public static class SqliteTokenizer
         var list = new List<SqliteToken>(Math.Max(16, s.Length / 5));
         var i = 0;
         var line = 1;
+        var lines = new ClientLines(ClientSyntax.Dot);
         while (i < s.Length)
         {
             Tier2Cancellation.Check(list.Count);
             var start = i;
             var startLine = line;
             var c = s[i];
+            var to = lines.Limit(s, i);
             SqliteTokenKind kind;
             // PT7-1: SQLite's own character classes (SqlChars): ASCII whitespace only, and every character from U+0080 up is
             // an identifier character (sqlite3IsIdChar), so "a<U+00A0>WHERE" is one name here as it is to SQLite.
@@ -45,32 +48,32 @@ public static class SqliteTokenizer
             else if (c == '/' && At(s, i + 1) == '*')
             {
                 i += 2;
-                while (i < s.Length && !(s[i] == '*' && At(s, i + 1) == '/')) { if (s[i] == '\n') line++; i++; }
-                i = Math.Min(s.Length, i + 2);
+                while (i < to && !(s[i] == '*' && At(s, i + 1) == '/')) { if (s[i] == '\n') line++; i++; }
+                i = Math.Min(to, i + 2);
                 kind = SqliteTokenKind.Comment;
             }
             else if ((c is 'x' or 'X') && At(s, i + 1) == '\'')
             {
                 i += 2;
-                while (i < s.Length && s[i] != '\'') { if (s[i] == '\n') line++; i++; }
-                i = Math.Min(s.Length, i + 1);
+                while (i < to && s[i] != '\'') { if (s[i] == '\n') line++; i++; }
+                i = Math.Min(to, i + 1);
                 kind = SqliteTokenKind.Blob;
             }
             else if (c == '\'')
             {
-                i = Quoted(s, i, '\'', ref line);
+                i = Quoted(s, i, to, '\'', ref line);
                 kind = SqliteTokenKind.String;
             }
             else if (c is '"' or '`')
             {
-                i = Quoted(s, i, c, ref line);
+                i = Quoted(s, i, to, c, ref line);
                 kind = SqliteTokenKind.QuotedIdent;
             }
             else if (c == '[')
             {
                 i++;
-                while (i < s.Length && s[i] != ']') { if (s[i] == '\n') line++; i++; }
-                i = Math.Min(s.Length, i + 1);
+                while (i < to && s[i] != ']') { if (s[i] == '\n') line++; i++; }
+                i = Math.Min(to, i + 1);
                 kind = SqliteTokenKind.QuotedIdent;
             }
             else if (c == '?')
@@ -111,15 +114,16 @@ public static class SqliteTokenizer
                 if (i == start) i++;
                 kind = SqliteTokenKind.Operator;
             }
+            if (kind is not (SqliteTokenKind.Whitespace or SqliteTokenKind.Comment)) lines.Pass(s, start, i);
             list.Add(new SqliteToken(kind, start, i - start, startLine, s.Substring(start, i - start)));
         }
         return list;
     }
 
-    static int Quoted(string s, int i, char q, ref int line)
+    static int Quoted(string s, int i, int to, char q, ref int line)
     {
         i++;
-        while (i < s.Length)
+        while (i < to)
         {
             if (s[i] == q) { if (At(s, i + 1) == q) { i += 2; continue; } return i + 1; }
             if (s[i] == '\n') line++;

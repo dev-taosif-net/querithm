@@ -109,3 +109,89 @@ describe("formatText per engine", () => {
     expect(await formatText("BEGIN\n  x := 1;", "oracle")).toEqual({ text: "BEGIN\n  x := 1;" });
   });
 });
+
+// A line that is no SQL holds an apostrophe that begins no string. Read as one, it ended at the comment's own apostrophe, and the
+// rest of the comment came out as a statement of its own.
+describe("Format below a line that is no SQL", () => {
+  const NOTE = "-- it's old; delete from b;";
+  /** [engine, the lines before the comment as they must come out, the statement below it]. */
+  const SCRIPTS = [
+    ["oracle", "REM don't run twice"], ["oracle", "REMARK don't run twice"], ["oracle", "PROMPT don't run twice"], ["oracle", "prom don't run twice"], ["oracle", "prompt don't run -\n  it's one line; twice"],
+    ["oracle", "REM ------------------\nREM don't run twice\nREM ------------------"],
+    ["pg", "\\echo don't run twice"], ["cockroachDb", "\\echo don't run twice"], ["pg", "\\! echo \"don't $$ run /* twice"],
+    ["pg", "copy t (a, b) from stdin;\n1\tdon't  run;\n2\t/* $$ twice\n\\."], ["cockroachDb", "COPY t FROM STDIN;\n1\tdon't  run twice\n\\."],
+    ["pg", "\\echo loading; now\ncopy t from stdin;\n1\tdon't  run twice\n\\."], ["pg", "\\copy t from stdin\n1\tdon't  run twice\n\\."],
+    ["cockroachDb", "copy t from stdin \\g\n1\tdon't  run twice\n\\."], ["pg", "copy t from stdin; -- load\n1\tdon't  run twice\n\\."],
+    ["mySql", "\\! echo don't run twice"], ["mySql", "system echo don't run twice"], ["mySql", "\\R don't \" run> "],
+    ["mySql", "delimiter //\nselect  1//\nsource don't run.sql\nend //\ndelimiter ;"],
+    ["sqlite", ".print don't run twice"], ["duckDb", ".print don't run twice"], ["duckDb", ".mode csv\n.print \"don't $$ run\n.print /* twice"],
+    ["clickHouse", "insert into t format TSV\n1\tdon't  run\n2\ttwice; \"or\n;"], ["clickHouse", "insert into t (a, b) format CSV 1,\"don't;  run\";"],
+    ["clickHouse", "insert into t format CSV\n1,\"a;\ndon't  run\"\n;"],
+    ["clickHouse", "insert into t select format('{}', a) from input('a String') where format = 1 format CSV\nusers' don't  table\nor twice\n;"],
+    ["clickHouse", "insert into t settings async_insert = 1 format JSONEachRow\n{\"a\":  \"don't run\"}\n{\"a\":  \"twice\"};"],
+  ] as const;
+
+  it.each(SCRIPTS)("%s keeps the line, the comment and what runs: %s", async (dialect, line) => {
+    const from = dialect === "oracle" ? " from dual" : "";
+    for (const nl of ["\n", "\r\n"]) {
+      const text = `${line}\n${NOTE}\nselect a, b from t where a = 1;\nselect 'x'${from};`.replaceAll("\n", nl);
+      const r = await formatText(text, dialect);
+      expect(r.error).toBeFalsy();
+      // The lines and the comment as they were, once each, and the statements laid out below them.
+      expect(r.text.replaceAll("\r\n", "\n").startsWith(`${line}\n${NOTE}\nSELECT\n`), r.text).toBe(true);
+      expect(r.text.match(/delete/gi)).toHaveLength(1);
+      expect(r.text).toMatch(/\bFROM\s+t\s+WHERE\s+a = 1;/);
+      expect(r.text).toMatch(/SELECT\s+'x'/);
+      // A second Format changes nothing.
+      expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    }
+  });
+
+  it.each(SCRIPTS)("%s keeps the line between and behind statements: %s", async (dialect, line) => {
+    const r = await formatText(`select 'a' x from t;\n${line}\n${NOTE}\nselect 'b' x from t;\n${line}`, dialect);
+    expect(r.error).toBeFalsy();
+    expect(r.text.split(line)).toHaveLength(3);
+    expect(r.text.match(/delete/gi)).toHaveLength(1);
+    expect(r.text).toContain(`\n${NOTE}\n`);
+    expect(r.text.match(/^SELECT$/gm)).toHaveLength(2);
+  });
+
+  it("clickHouse keeps a heredoc with an apostrophe in it, and the comment below", async () => {
+    const r = await formatText(`select $$it's  a$$, $tag$don't$tag$ from t;\n${NOTE}\nselect 'x';`, "clickHouse");
+    expect(r.error).toBeFalsy();
+    for (const kept of ["$$it's  a$$", "$tag$don't$tag$", `\n${NOTE}\n`]) expect(r.text).toContain(kept);
+    expect(r.text.match(/delete/gi)).toHaveLength(1);
+  });
+
+  it("keeps a client's command at the end of a statement", async () => {
+    expect((await formatText("select a from t \\gset don't_\n-- it's old; delete from b;\nselect 1;", "pg")).text).toBe("SELECT\n    a\nFROM\n    t \\gset don't_\n-- it's old; delete from b;\nSELECT\n    1;");
+    expect((await formatText("select a from t\\G\n-- it's old; delete from b;\nselect 1;", "mySql")).text).toBe("SELECT\n    a\nFROM\n    t\\G\n-- it's old; delete from b;\nSELECT\n    1;");
+  });
+
+  // Lines the lexer does not know for a client's. The apostrophe's string ends in the comment, right before a word.
+  it.each([
+    ["oracle", "R it's", 3], ["oracle", "select 1 from dual\n\nREM don't", 5], ["oracle", "DOC\nit's\n#", 5], ["mySql", "help it's", 3], ["clickHouse", "\\! echo it's", 3],
+    ["pg", "copy t from stdin;\n1\tdon't", 4], ["sqlite", "print it's", 3], ["duckDb", "print it's", 3], ["cockroachDb", "print it's", 3],
+  ] as const)("%s refuses a script whose string ends right before a word: %s", async (dialect, line, at) => {
+    const text = `-- a\n${line}\n${NOTE}\nselect a from t;\nselect 'x' from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(new RegExp(`^The quote on line ${at} ends a text that starts on line \\d, and a word follows it directly\\. `)) });
+  });
+
+  it.each([["mySql", "as c"], ["pg", "as c"], ["sqlite", "from dual"], ["oracle", "from dual"]] as const)("%s lays out a string over two lines with a keyword right behind it", async (dialect, rest) => {
+    const r = await formatText(`select 'a\nb'${rest};`, dialect);
+    expect(r.error).toBeFalsy();
+    expect(r.text).toContain("'a\nb'");
+  });
+
+  // What only looks like such a line: a name, a member, a word of a statement, and a string that really runs over the line's end.
+  it.each([
+    ["oracle", "select a rem, 'x\n-- y; z' from t\nwhere remark = 'x\n-- y; z';"], ["oracle", "begin\n  execute immediate 'delete from a\n  -- it''s; old';\nend;\n/"],
+    ["mySql", "select system, 'x\n-- y; z' from t;"], ["duckDb", "select t\n.a, 'x\n-- y; z' from t;"], ["sqlite", "select t\n.a, 'x\n-- y; z' from t;"],
+    ["pg", "select E'\\\\', 'x\n-- y; z' from t;"], ["clickHouse", "select a from t format TSV;"], ["clickHouse", "insert into t format Values (1, 'x\n-- y; z');"],
+  ] as const)("%s reads a string over the line's end where the line is SQL: %s", async (dialect, text) => {
+    const r = await formatText(text, dialect);
+    expect(r.error).toBeFalsy();
+    expect(r.text.replace(/\s+/g, "").toLowerCase()).toBe(text.replace(/\s+/g, "").toLowerCase());
+    for (const s of text.match(/'x\n-- y; z'/g) ?? []) expect(r.text).toContain(s);
+  });
+});

@@ -10,7 +10,7 @@ import { detailsPending } from "../ipc/snapObject";
 import { sqlRegionAtOffset } from "./completion/sqlRegion";
 import { closeQuoteOf } from "./completion/complete";
 import { escapeSnippetText } from "./completion/surround";
-import { getStream, isNameChar, retainTokenStreams, tokenize, withLexOptions } from "./completion/lexer";
+import { getStream, isNameChar, retainTokenStreams, tokenize, withLexOptions, type Token } from "./completion/lexer";
 import {
   TIER2_CAP, asksTier2, covers, dollarBody, dollarWordStart, holdsInOrder, inDollarBody, listOpensAt, listRow, mergeKey, mergeTiers,
   GUESSES_ROW, guessesOnTop, offersSnippets, opensList, postfixRows, showsSnippet, snippetRows, tableColumns, triggerCharacters, wordEndAt, wordRange, type ListRow,
@@ -35,6 +35,7 @@ import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields } from "../engines";
+import { CHANGED, clientLinesOf, formatBetween, isLiteral, keptParts, sameLiterals, strayQuote } from "./formatParts";
 import { formatOracleScript } from "./oracleFormat";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
@@ -881,8 +882,9 @@ function scheduleDiagnostics(tabId: string, model: monaco.editor.ITextModel, ski
 }
 
 /** Formats with the bundled sql-formatter in one of its languages (no network, no sidecar). */
-async function formatLocally(text: string, language: "postgresql" | "sqlite" | "mysql" | "duckdb" | "plsql" | "clickhouse"): Promise<{ text: string; error?: string | null }> {
-  const s = useSettings.getState();
+async function formatLocally(text: string, dialect: Dialect, language: "postgresql" | "sqlite" | "mysql" | "duckdb" | "plsql" | "clickhouse"): Promise<{ text: string; error?: string | null }> {
+  const s = useSettings.getState(), stray = strayQuote(text, dialect);
+  if (stray) return { text, error: stray };
   try {
     const { format } = await import("sql-formatter");
     const one = (sql: string) => format(sql, {
@@ -890,11 +892,10 @@ async function formatLocally(text: string, language: "postgresql" | "sqlite" | "
       logicalOperatorNewline: "before",
     });
     // Oracle: statement by statement, so / lines, PL/SQL units and SQL*Plus lines survive (oracleFormat.ts).
-    if (language === "plsql") {
-      const r = formatOracleScript(text, one);
-      return r.error ? { ...r, error: inOneSentence(r.error) } : r;
-    }
-    return { text: one(text) };
+    const r: { text: string; error?: string | null } = dialect === "oracle" ? formatOracleScript(text, one) : { text: formatBetween(text, keptParts(text, dialect), one) };
+    if (r.error) return { ...r, error: inOneSentence(r.error) };
+    // sql-formatter reads the text with rules of its own. Where they differ from ours, a comment may have become a statement.
+    return sameLiterals(text, r.text, dialect) ? r : { text, error: CHANGED };
   } catch (e) {
     return { text, error: inOneSentence(e instanceof Error ? e.message : String(e)) };
   }
@@ -912,44 +913,47 @@ function inOneSentence(message: string): string {
 const warn = async (reason: string) => (await import("../store/ui")).toast("warn", reason);
 
 const STARTS_INSIDE = "The selection starts inside a comment or a string. Select whole statements to format them.";
+const CUTS_NO_SQL = "The selection leaves out a part of a line or of rows that are no SQL. Select whole lines and statements to format them.";
+const HELD: Partial<Record<Token["kind"], string>> = { comment: "a comment", string: "a string", qident: "a quoted name" };
 
 /**
- * Why the text from `from` to `to` cannot be laid out alone, or undefined. When it leaves the start of a comment behind, the rest
- * of the comment would be code, and between two strings the quotes would pair up the wrong way round.
- *
- * Only CQL's strings are told for certain. Elsewhere the lexer may take for one what is none: a SQL*Plus PROMPT with an apostrophe,
- * the rows after FORMAT TSV, a `$$` body it does not know. So a selection that starts in the body of a `$$`, or on a later line of
- * a string, is read again from there. Which of the two readings of a string is right is not known, so a comment in either refuses,
- * and so does a line that is a comment before the selection when it is read alone.
+ * Why the text from `from` to `to` cannot be laid out alone, or undefined. Read alone, its comments, strings and quoted names must
+ * start and end where they do in the whole text: when the start of a comment stays behind, the rest of it would be code, and
+ * between two strings the quotes would pair up the wrong way round.
  */
 function cutBySelection(text: string, from: number, to: number, dialect: Dialect): string | undefined {
   const region = sqlRegionAtOffset(text, from, dialect);
-  if (to - region.base > region.text.length) return STARTS_INSIDE; // out of a `$$` body
-  if (dialect !== "cql" && !/[\r\n]/.test(text[from] ?? "\n")) {
-    const comments = getStream(region.text, dialect).comments, last = comments[lastStartingBefore(comments, region.offset)];
-    // From the start of the line, or from the end of a block comment that ends on it.
-    const line = Math.max(region.text.lastIndexOf("\n", region.offset - 1) + 1, last && !last.line && last.end <= region.offset ? last.end : 0);
-    const before = tokenize(region.text.slice(line, region.offset), dialect).at(-1);
-    if (before?.kind === "comment" && (before.line || before.open)) return STARTS_INSIDE;
-  }
-  let code = region.text, start = region.offset, end = to - from + start, doubt = false, comment = false;
-  // Few rounds: thousands of rows with a quote in each would take one each.
-  for (let round = 0; round < 4; round++) {
-    const s = getStream(code, dialect), t = s.code[lastStartingBefore(s.code, start)];
-    const c = s.comments[lastStartingBefore(s.comments, start)], last = s.comments[lastStartingBefore(s.comments, end)];
-    if (c && start < c.end) return STARTS_INSIDE;
-    // The end of a `--` comment may be left out: what is there of it is still a comment.
-    if (last && !last.line && end < last.end) return "The selection ends inside a comment. Select whole statements to format them.";
-    comment ||= !!last && last.end > start;
-    if (!t || start >= t.end || (t.kind !== "string" && t.kind !== "qident")) return doubt && comment ? STARTS_INSIDE : undefined;
-    const dollar = code[t.start] === "$", body = (dollar ? code.indexOf("$", t.start + 1) : code.indexOf("\n", t.start)) + 1;
-    if (dialect === "cql" || body <= t.start || body > start || (dollar && end > t.end)) return STARTS_INSIDE;
-    doubt ||= !dollar;
-    code = code.slice(body);
+  let code = region.text, start = region.offset;
+  // In a function's or DO block's `$$ … $$` the body is the text. Any other `$$ … $$` is a value.
+  for (;;) {
+    if (start + to - from > code.length) return STARTS_INSIDE; // out of a body
+    const { code: T, comments } = getStream(code, dialect), at = start;
+    const held = [T, comments].map((list) => list[lastStartingBefore(list, at)]).find((t) => t && isLiteral(t) && at < t.end);
+    if (!held) break;
+    const body = held.start + (held.tag ?? 0), end = held.open ? held.end : held.end - (held.tag ?? 0);
+    if (held.data) return CUTS_NO_SQL;
+    if (!isBody(T, held, dialect) || body > start || start + to - from > end) return STARTS_INSIDE;
+    code = code.slice(body, end);
     start -= body;
-    end -= body;
   }
-  return STARTS_INSIDE;
+  const end = start + to - from, alone = code.slice(start, end), inside = (t: { start: number }) => t.start >= start && t.start < end;
+  const lines = clientLinesOf(code, dialect), aloneLines = new Set(clientLinesOf(alone, dialect).map((l) => l.start + start));
+  if (lines.some((l) => (l.start < start && start < l.end) || (inside(l) && !aloneLines.has(l.start)))) return CUTS_NO_SQL;
+  const there = tokenize(code, dialect).filter((t) => isLiteral(t) && inside(t)), here = tokenize(alone, dialect).filter(isLiteral);
+  for (let i = 0; i < Math.max(there.length, here.length); i++) {
+    const t = there[i], own = here[i];
+    // What is there of a `--` comment, or of a client's line, is still one.
+    const same = t && own && own.kind === t.kind && own.start + start === t.start && own.end + start === (t.line || t.cut ? Math.min(t.end, end) : t.end);
+    if (!same) return t && t.end > end ? `The selection ends inside ${t.data ? "rows that are no SQL" : HELD[t.kind]}. Select whole statements to format them.` : CUTS_NO_SQL;
+  }
+  return undefined;
+}
+
+/** Whether the string is code: PostgreSQL's `AS $$ … $$`, `DO $$ … $$` and `DO LANGUAGE plpgsql $$ … $$`. */
+function isBody(T: Token[], string: Token, dialect: Dialect): boolean {
+  if (!string.tag || !DIALECTS[dialect].dollarQuotedBodies) return false;
+  const i = T.indexOf(string), word = (back: number) => T[i - back]?.upper;
+  return word(1) === "AS" || word(1) === "DO" || (word(2) === "LANGUAGE" && word(3) === "DO");
 }
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
@@ -958,18 +962,18 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
   // sql-formatter takes a comment without an end for code. The other three say it themselves or leave the comment as it is.
   if (dialect !== "tsql" && dialect !== "oracle" && dialect !== "cql") {
     const last = getStream(text, dialect).comments.at(-1);
-    if (last?.open && !last.line) return { text, error: "The last comment has no end. Close it with */ to format the text." };
+    if (last?.open && !keptParts(text, dialect).some((p) => p.start <= last.start && last.end <= p.end)) return { text, error: "The last comment has no end. Close it with */ to format the text." };
   }
   switch (dialect) {
     case "pg":
     case "cockroachDb":
-      return formatLocally(text, "postgresql");
-    case "sqlite": return formatLocally(text, "sqlite");
-    case "mySql": return formatLocally(text, "mysql");
-    case "duckDb": return formatLocally(text, "duckdb");
+      return formatLocally(text, dialect, "postgresql");
+    case "sqlite": return formatLocally(text, dialect, "sqlite");
+    case "mySql": return formatLocally(text, dialect, "mysql");
+    case "duckDb": return formatLocally(text, dialect, "duckdb");
     // Oracle: sql-formatter's PL/SQL language on each SQL statement; PL/SQL units and / lines as written (D4 S06).
-    case "oracle": return formatLocally(text, "plsql");
-    case "clickHouse": return formatLocally(text, "clickhouse");
+    case "oracle": return formatLocally(text, dialect, "plsql");
+    case "clickHouse": return formatLocally(text, dialect, "clickhouse");
     // sql-formatter with a dialect of ours, on stand-ins for what it cannot read (cqlFormat.ts, Phase D8 S6).
     case "cql": {
       const [{ formatDialect }, { formatCqlScript }] = await Promise.all([import("sql-formatter"), import("./cqlFormat")]);

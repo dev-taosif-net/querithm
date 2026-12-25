@@ -3,9 +3,17 @@
 // MySQL executable comments (`/*! */`), MySQL `#` / `-- ` rules, and nested vs non-nested block comments are respected.
 // Operates strictly on local line spans and O(log N) token binary searches — never splits or copies the whole document.
 import type { Dialect } from "../ipc/contract";
-import { getStream, nestsBlockComments, type Token, type TokenStream } from "./completion/lexer";
+import { getStream as lexed, nestsBlockComments, type Token, type TokenStream } from "./completion/lexer";
 import { statementBoundsAt } from "./completion/sqlText";
 import { knownDialect } from "../engines";
+
+/** The text's tokens. COPY's rows are data, which the lexer keeps among the comments: here they are a string, as ClickHouse's are. */
+function getStream(text: string, dialect: Dialect): TokenStream {
+  const s = lexed(text, dialect);
+  if (!s.comments.some((t) => t.data)) return s;
+  const rows = s.rows.map((t): Token => ({ ...t, kind: "string" }));
+  return { ...s, code: [...s.code, ...rows].sort((a, b) => a.start - b.start), comments: s.comments.filter((t) => !t.data) };
+}
 
 export type CommentMode = "toggle" | "add" | "remove" | "block" | "statement" | "strip" | "section" | "docHeader" | "convert";
 

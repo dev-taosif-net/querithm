@@ -4,6 +4,7 @@
 // shape a statement are the real ones, and every name, value and comment is put back as it was written. The result is taken
 // only when it holds the tokens the text had: whatever else happens, formatting changes line breaks, spaces and the case of
 // keywords, and nothing more.
+import { CHANGED } from "./formatParts";
 import type { DialectOptions } from "sql-formatter";
 import { cqlStatements } from "./completion/cqlStatements";
 import { isNameChar, tokenize, type Token } from "./completion/lexer";
@@ -203,7 +204,6 @@ function putBack(laid: string, pieces: readonly Piece[]): string {
 
 // ---- the script ----
 
-const CHANGED = "This script stays as it is: formatting it would change more than its layout.";
 const unread = (line: number) => `This script stays as it is: the statement on line ${line} has a mistake, or is written in a way Format does not know.`;
 const OPEN = "This script stays as it is: a string, a quoted name or a comment in it is not closed.";
 

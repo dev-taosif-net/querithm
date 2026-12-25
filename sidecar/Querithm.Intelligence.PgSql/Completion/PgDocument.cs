@@ -210,6 +210,7 @@ sealed class PgDocument
         // Left: the last block start at least Margin before the change, then one block further back.
         var a = Math.Max(0, LastAtOrBefore(offsets, p - Margin) - 1);
         var from = offsets[a];
+        if (ClientLines.MayRunOver(text, from, rules.Client)) return null;
 
         // Right: the first block start at least Margin after the change; that block must be read again exactly as it was.
         var b = Math.Max(a + 1, FirstAtOrAfter(offsets, o.Length - s + Margin));
@@ -220,6 +221,7 @@ sealed class PgDocument
             // A pass over the whole text before tokenizing (DuckDB's Unicode spaces) must see the region and the text after it
             // as it did; checked first, as it is cheaper than the region's read (external review 2026-12-03 item 2).
             if (rules.SameInPart?.Invoke(o, text, from, to) == false) return null;
+            if (ClientLines.MayRunOver(text, to, rules.Client) || ClientLines.MayRunOver(o, to - delta, rules.Client)) return null;
             var middle = Read(text, from, to, old._lines[a] + 1, a == 0 ? "" : blocks[a].State(0)!, rules);
             if (middle == null) return null;
             var (raw, statements, starts) = middle.Value;

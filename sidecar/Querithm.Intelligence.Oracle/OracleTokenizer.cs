@@ -28,8 +28,15 @@ public static class OracleTokenizer
         return list;
     }
 
+    /// <summary>Where a string, quoted name or comment that starts before <see cref="At"/> ends at the latest (<see cref="OracleSplitter"/>: a client command's end).</summary>
+    public sealed class Limit
+    {
+        public int At { get; set; }
+    }
+
     /// <summary>The tokens from <paramref name="i"/> (on line <paramref name="line"/>) to the end, one at a time.</summary>
-    public static IEnumerable<OracleToken> Lex(string s, int i, int line)
+    /// <param name="limit">Read before each token: the caller may set it between two.</param>
+    public static IEnumerable<OracleToken> Lex(string s, int i, int line, Limit? limit = null)
     {
         var prevSignificant = OracleTokenKind.Whitespace;
         var prevEnd = -1;
@@ -40,6 +47,7 @@ public static class OracleTokenizer
             var start = i;
             var startLine = line;
             var c = s[i];
+            var to = limit != null && i < limit.At ? limit.At : s.Length;
             OracleTokenKind kind;
             if (IsSpace(c))
             {
@@ -56,35 +64,35 @@ public static class OracleTokenizer
             {
                 var hint = At(s, i + 2) == '+';
                 i += 2;
-                while (i < s.Length && !(s[i] == '*' && At(s, i + 1) == '/')) { if (s[i] == '\n') line++; i++; }
-                i = Math.Min(s.Length, i + 2);
+                while (i < to && !(s[i] == '*' && At(s, i + 1) == '/')) { if (s[i] == '\n') line++; i++; }
+                i = Math.Min(to, i + 2);
                 kind = hint ? OracleTokenKind.Hint : OracleTokenKind.Comment;
             }
             else if (c == '"')
             {
-                i = Quoted(s, i, '"', ref line);
+                i = Quoted(s, i, to, '"', ref line);
                 kind = OracleTokenKind.QuotedIdent;
             }
             else if (c == '\'')
             {
-                i = Quoted(s, i, '\'', ref line);
+                i = Quoted(s, i, to, '\'', ref line);
                 kind = OracleTokenKind.String;
             }
             else if (StringPrefix(s, i) is var prefix and > 0)
             {
                 i += prefix;
-                i = s[i] == '\'' ? Quoted(s, i, '\'', ref line) : i; // N'…'
+                i = s[i] == '\'' ? Quoted(s, i, to, '\'', ref line) : i; // N'…'
                 kind = OracleTokenKind.String;
             }
             else if (AlternativePrefix(s, i) is var alt and > 0)
             {
-                i = Alternative(s, i + alt, ref line);
+                i = Alternative(s, i + alt, to, ref line);
                 kind = OracleTokenKind.String;
             }
             else if (c == ':' && At(s, i + 1) != '=' && (IsIdentStart(At(s, i + 1)) || IsDigit(At(s, i + 1)) || At(s, i + 1) == '"'))
             {
                 i++;
-                if (s[i] == '"') i = Quoted(s, i, '"', ref line);
+                if (s[i] == '"') i = Quoted(s, i, to, '"', ref line);
                 else while (i < s.Length && (IsIdentPart(s[i]) || IsDigit(s[i]))) i++;
                 kind = OracleTokenKind.Bind;
             }
@@ -95,7 +103,7 @@ public static class OracleTokenizer
                 i++;
                 while (i < s.Length && (IsIdentPart(s[i]) || s[i] is '.' or '"'))
                 {
-                    if (s[i] == '"') { i = Quoted(s, i, '"', ref line); continue; }
+                    if (s[i] == '"') { i = Quoted(s, i, to, '"', ref line); continue; }
                     i++;
                 }
                 kind = OracleTokenKind.DbLink;
@@ -143,30 +151,30 @@ public static class OracleTokenizer
     }
 
     /// <summary>From the delimiter at <paramref name="i"/>: the text up to the closing delimiter followed by <c>'</c>.</summary>
-    static int Alternative(string s, int i, ref int line)
+    static int Alternative(string s, int i, int to, ref int line)
     {
         var open = s[i];
         var close = open switch { '[' => ']', '{' => '}', '(' => ')', '<' => '>', _ => open };
         i++;
-        while (i < s.Length)
+        while (i < to)
         {
             if (s[i] == close && At(s, i + 1) == '\'') return i + 2;
             if (s[i] == '\n') line++;
             i++;
         }
-        return s.Length;
+        return to;
     }
 
-    static int Quoted(string s, int i, char q, ref int line)
+    static int Quoted(string s, int i, int to, char q, ref int line)
     {
         i++;
-        while (i < s.Length)
+        while (i < to)
         {
             if (s[i] == q) { if (At(s, i + 1) == q) { i += 2; continue; } return i + 1; }
             if (s[i] == '\n') line++;
             i++;
         }
-        return s.Length;
+        return to;
     }
 
     /// <summary>

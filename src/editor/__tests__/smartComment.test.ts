@@ -341,3 +341,21 @@ describe("smartComment — dialect-specific rules", () => {
     }
   });
 });
+
+// The lexer keeps COPY's rows among the comments. They are data: "Remove all comments" would have thrown them away.
+describe("smartComment — the rows below COPY … FROM STDIN", () => {
+  const head = "copy t (a, b) from stdin; -- load\n", rows = "1\tfoo\n2\tit's\n\\.\n";
+  it.each(["pg", "cockroachDb"] as const)("%s: keeps the rows when it removes comments", (d) => {
+    expect(run(`${head}${rows}select 1; -- note\n`, d, "strip").out).toBe(`copy t (a, b) from stdin;\n${rows}select 1;\n`);
+    const r = run(`${head}1\t[foo\n2\ti]t's\n\\.\n`, d, "strip");
+    expect([r.edits, r.notice]).toEqual([[], "No removable comments found."]);
+  });
+  it.each([
+    ["convert", undefined, "Place the cursor on a comment to convert between -- and /* */."],
+    ["block", undefined, "Cursor is inside a string literal — skipped commenting."],
+    ["toggle", "-- 1\tfoo", undefined], ["add", "-- 1\tfoo", undefined], ["remove", "1\tfoo", undefined],
+  ] as const)("the rows are no comment to change: %s", (mode, line, notice) => {
+    const r = run(`${head}1\tf|oo\n2\tit's\n\\.\n`, "pg", mode);
+    expect([r.out, r.notice]).toEqual([head + rows.replace("1\tfoo", line ?? "1\tfoo"), notice]);
+  });
+});

@@ -27,7 +27,7 @@ public static class PgRedaction
     public static Redaction Redact(string text) => Redact(text, Rules);
 
     internal static Redaction Redact(string text, SecretRules rules) =>
-        SecretRedaction.MayContainSecrets(text, rules) ? SecretRedaction.Apply(text, Tokens(PgTokenizer.Tokenize(text)), rules) : new Redaction(text, []);
+        SecretRedaction.MayContainSecrets(text, rules) ? SecretRedaction.Apply(text, Tokens(PgTokenizer.Script(text)), rules) : new Redaction(text, []);
 
     /// <summary>The significant tokens as the redactor reads them (PostgreSQL and DuckDB share the lexer).</summary>
     public static List<RedactToken> Tokens(List<PgToken> tokens)

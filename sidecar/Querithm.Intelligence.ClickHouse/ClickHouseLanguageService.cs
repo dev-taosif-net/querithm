@@ -188,7 +188,7 @@ public sealed class ClickHouseLanguageService : IDialectService
 
     public Redaction RedactSecrets(string text) =>
         SecretRedaction.MayContainSecrets(text, SecretSyntax)
-            ? SecretRedaction.Apply(text, RedactTokens(ClickHouseTokenizer.Tokenize(text)), SecretSyntax)
+            ? SecretRedaction.Apply(text, RedactTokens(ClickHouseTokenizer.TokenizeRowsToo(text)), SecretSyntax)
             : new Redaction(text, []);
 
     /// <summary>The significant tokens as the redactor reads them (heredocs are strings; quoted names unescaped).</summary>

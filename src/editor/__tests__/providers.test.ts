@@ -1115,6 +1115,63 @@ describe("formatting providers", () => {
     expect((await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)))[0].text).toMatch(/^SELECT\s+a\s+FROM\s+t$/);
   });
 
+  // Below and on a line that is no SQL, whatever is selected: the line and the comment stay as they are, and so does all outside.
+  const NO_SQL = [
+    ["oracle", "oracle", "REM don't run twice"], ["oracle", "oracle", "REMARK don't run twice"], ["oracle", "oracle", "PROMPT don't -\n run it's"], ["pg", "pgsql", "\\echo don't run twice"],
+    ["cockroachDb", "cockroachdb", "\\echo don't run twice"], ["pg", "pgsql", "copy t from stdin;\n1\tdon't  run\n\\."], ["pg", "pgsql", "\\copy t from stdin\n1\tdon't  run\n\\."], ["mySql", "mysql", "\\! echo don't run twice"], ["mySql", "mysql", "system echo don't run"],
+    ["sqlite", "sqlite", ".print don't run twice"], ["duckDb", "duckdb", ".print don't run twice"],
+    ["clickHouse", "clickhouse", "insert into t format TSV\n1\tdon't  run\n;"], ["clickHouse", "clickhouse", "insert into t format CSV 1,\"don't;  run\";"],
+    ["clickHouse", "clickhouse", "insert into t format CSV\n1,\"a;\ndon't  run\"\n;"],
+  ] as const;
+  it.each(NO_SQL)("changes nothing but the layout of the SQL that is selected, on every selection: %s %s", async (dialect, lang, line) => {
+    const note = "-- it's old; delete from b;", text = `${line}\n${note}\nselect a, 'x' from t;`, m = doc(dialect, text);
+    // INSERT and COPY themselves are SQL: a selection that ends before their rows lays them out.
+    const kept = line.includes("\n") ? line.slice(line.indexOf("\n")) : line.slice(Math.max(0, line.indexOf("1,")));
+    let laidOut = 0;
+    for (let from = 0; from < text.length; from++) for (let to = from + 1 + (from % 3); to <= text.length; to += 3) {
+      const a = m.getPositionAt(from), b = m.getPositionAt(to);
+      const [edit] = await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column));
+      if (!edit) continue;
+      const after = text.slice(0, from) + edit.text + text.slice(to), what = JSON.stringify([text.slice(from, to), after]);
+      if (edit.text !== text.slice(from, to)) laidOut++;
+      if (!after.includes(`\n${note}\n`) || after.match(/delete/gi)!.length !== 1 || !after.includes(kept) || after.replace(/\s+/g, "").toLowerCase() !== text.replace(/\s+/g, "").toLowerCase()) expect.fail(what);
+      if (from >= line.length && !after.startsWith(text.slice(0, from))) expect.fail(what);
+    }
+    expect(laidOut).toBeGreaterThan(20);
+  });
+
+  it.each(NO_SQL)("says why a selection that starts inside such a line is left alone: %s %s", async (dialect, lang, line) => {
+    const m = doc(dialect, `${line}\nselect 1;`), a = m.getPositionAt(line.lastIndexOf("run")), b = m.getPositionAt(line.length + 10);
+    toast.mockClear();
+    expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The selection (starts inside a comment or a string|leaves out a part of a line or of rows that are no SQL)\. /));
+  });
+
+  it("does not format a selection that ends inside a string, a quoted name or rows", async () => {
+    for (const [dialect, lang, text, what] of [
+      ["pg", "pgsql", "select 'a  b@  c'", "a string"], ["tsql", "tsql", "select [a  b@  c]", "a quoted name"], ["mySql", "mysql", "select 'a -- b@  c'", "a string"], ["cql", "cql", "select \"a  b@  c\" from t", "a quoted name"],
+      ["clickHouse", "clickhouse", "insert into t format TSV\n1\t2@\n3\t4\n;", "rows that are no SQL"], ["pg", "pgsql", "copy t from stdin;\n1\t2@\n3\t4\n\\.\n", "rows that are no SQL"],
+    ] as const) {
+      const to = text.indexOf("@"), m = doc(dialect, text.replace("@", "")), b = m.getPositionAt(to);
+      toast.mockClear();
+      rpc.mockClear();
+      expect(await range(lang)(m, new fake.monaco.Range(1, 1, b.lineNumber, b.column)), text).toEqual([]);
+      expect(toast).toHaveBeenCalledWith("warn", `The selection ends inside ${what}. Select whole statements to format them.`);
+      expect(rpc).not.toHaveBeenCalled();
+    }
+  });
+
+  // A `$$ … $$` is a value like any string, unless it is a function's or a DO block's body.
+  it.each([
+    ["pg", "pgsql", "select $$a   b, c$$ from t"], ["cockroachDb", "cockroachdb", "select $x$a   b, c$x$ from t"], ["duckDb", "duckdb", "select $$a   b, c$$ from t"], ["clickHouse", "clickhouse", "select $$a   b, c$$ from t"],
+    ["pg", "pgsql", "create function f() returns void as $x$ begin perform $$a   b, c$$; end $x$ language plpgsql"],
+  ] as const)("does not format inside a value between dollar signs: %s %s", async (dialect, lang, text) => {
+    const m = doc(dialect, text), at = text.indexOf("a   b"), a = m.getPositionAt(at), b = m.getPositionAt(at + 8);
+    toast.mockClear();
+    expect(await range(lang)(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", "The selection starts inside a comment or a string. Select whole statements to format them.");
+  });
+
   it("formats a selection that starts with a comment, or in a function's body", async () => {
     const body = "create function f() returns int as $$ select a from t $$ language sql", at = body.indexOf("select");
     for (const [text, from, to] of [["-- why\nselect a from t", 0, 22], [body, at, at + 15], ["select 'x'; select 'a b' from t", 11, 31], ["select 'x' select 'a b' from t", 10, 30]] as const) {

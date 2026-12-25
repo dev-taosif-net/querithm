@@ -59,8 +59,7 @@ public static class OracleCompletion
             _last = (text, s.Tokens, s.Split); // the next calls on this thread compare by reference, not 16 MB again (M16)
             return (s.Tokens, s.Split);
         }
-        var tokens = OracleTokenizer.Tokenize(text);
-        var split = OracleSplitter.Split(text, tokens);
+        var (tokens, split) = OracleSplitter.Read(text);
         if (text.Length >= LargeText)
         {
             Interlocked.Increment(ref _largeLexes);

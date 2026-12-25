@@ -16,6 +16,7 @@ namespace Querithm.Intelligence.ClickHouse;
 /// <item><c>$tag$ … $tag$</c> (tag of ASCII letters, digits and '_', possibly empty) is a heredoc string when its closing
 /// tag follows; otherwise <c>$</c> starts a name (<c>$1</c> and <c>a$b</c> are names to the server).</item>
 /// <item><c>{name:Type}</c> is one query-parameter token.</item>
+/// <item>The rows behind <c>INSERT … FORMAT name</c> are one string token, up to the ';' that ends them (<see cref="Rows"/>).</item>
 /// </list>
 /// </summary>
 public static class ClickHouseTokenizer
@@ -31,7 +32,32 @@ public static class ClickHouseTokenizer
 
     const string OperatorChars = "+-*/%<>=!?:.@^&|~";
 
-    public static List<PgToken> Tokenize(string s)
+    public static List<PgToken> Tokenize(string s) => Tokenize(s, new InsertHead());
+
+    /// <summary>
+    /// The tokens with those inside the rows in place of the rows, for finding secrets: without the ';' behind the rows, the
+    /// statement below them is a part of them, and a password in it is one all the same. Each line is read on its own: a quote in
+    /// a row, which opens nothing, ends with it.
+    /// </summary>
+    public static List<PgToken> TokenizeRowsToo(string s)
+    {
+        var list = new List<PgToken>(Math.Max(16, s.Length / 5));
+        var insert = new InsertHead();
+        foreach (var t in Tokenize(s, insert))
+        {
+            if (!insert.IsRows(t.Offset)) { list.Add(t); continue; }
+            for (int from = 0, line = t.Line, to; from < t.Text.Length; from = to, line++)
+            {
+                to = t.Text.IndexOf('\n', from) + 1;
+                if (to == 0) to = t.Text.Length;
+                foreach (var own in Tokenize(t.Text[from..to], null)) list.Add(own with { Offset = t.Offset + from + own.Offset, Line = line });
+            }
+        }
+        return list;
+    }
+
+    /// <param name="insert">Finds the rows; null reads them as code.</param>
+    static List<PgToken> Tokenize(string s, InsertHead? insert)
     {
         var list = new List<PgToken>(Math.Max(16, s.Length / 5));
         var i = 0;
@@ -43,9 +69,16 @@ public static class ClickHouseTokenizer
             var c = s[i];
             PgTokenKind kind;
             Tier2Cancellation.Check(list.Count);
-            if (IsSpace(c))
+            var rows = insert?.RowsStart ?? -1;
+            if (i == rows)
             {
-                while (i < s.Length && IsSpace(s[i])) { if (s[i] == '\n') line++; i++; }
+                i = insert!.RowsEnd;
+                for (var k = start; k < i; k++) if (s[k] == '\n') line++;
+                kind = PgTokenKind.String;
+            }
+            else if (IsSpace(c))
+            {
+                while (i < s.Length && i != rows && IsSpace(s[i])) { if (s[i] == '\n') line++; i++; }
                 kind = PgTokenKind.Whitespace;
             }
             else if ((c == '-' && At(s, i + 1) == '-') || (c == '#' && At(s, i + 1) is ' ' or '!'))
@@ -116,8 +149,126 @@ public static class ClickHouseTokenizer
                 kind = PgTokenKind.Operator;
             }
             list.Add(new PgToken(kind, start, i - start, startLine, s.Substring(start, i - start)));
+            if (kind is not (PgTokenKind.Whitespace or PgTokenKind.Comment)) insert?.Pass(s, list[^1]);
         }
         return list;
+    }
+
+    /// <summary>Finds the rows of <c>INSERT … FORMAT name</c> as the tokens go by.</summary>
+    sealed class InsertHead
+    {
+        enum At { Start, Insert, FormatName, Other }
+
+        At _at = At.Start;
+        int _depth;
+        /// <summary>Behind INSERT's SELECT: the rows come from there, not from the text, unless it reads them through <c>input('…')</c>.</summary>
+        bool _select, _input;
+        PgToken _before;
+        readonly HashSet<int> _starts = [];
+
+        /// <summary>The token that starts there is an INSERT's rows.</summary>
+        public bool IsRows(int offset) => _starts.Contains(offset);
+
+        /// <summary>Where the rows of the INSERT read last start and end; -1 when it has none.</summary>
+        public int RowsStart { get; private set; } = -1;
+        public int RowsEnd { get; private set; } = -1;
+
+        /// <summary>Takes the next token that is neither blank nor comment.</summary>
+        public void Pass(string s, PgToken t)
+        {
+            var before = _before;
+            _before = t;
+            if (t is { Kind: PgTokenKind.Punct, Text: ";" }) { _at = At.Start; _depth = 0; _select = _input = false; }
+            else if (_at == At.Start) _at = t.Is("INSERT") ? At.Insert : At.Other;
+            else if (_at == At.FormatName && (t.Kind == PgTokenKind.Word || !_select))
+            {
+                _at = At.Other;
+                if (t.Kind != PgTokenKind.Word || t.Is("VALUES") || StatementWords.Contains(t.Text)) return;
+                (RowsStart, RowsEnd) = Rows(s, t);
+                if (RowsStart >= 0) _starts.Add(RowsStart);
+            }
+            else if (_at == At.Other) return;
+            else
+            {
+                _at = At.Insert; // format(…) and format = 1 in a SELECT name no format
+                if (t.Kind == PgTokenKind.Punct)
+                {
+                    _depth = t.Text == "(" ? _depth + 1 : t.Text == ")" ? Math.Max(0, _depth - 1) : _depth;
+                    if (_select && t.Text == "(" && before.Is("INPUT")) _input = true;
+                }
+                else if (t.Kind != PgTokenKind.Word || _depth > 0) return;
+                else if (t.Is("SELECT") || t.Is("WITH")) _select = true;
+                else if (!_select && (t.Is("VALUES") || t.Is("WATCH"))) _at = At.Other;
+                else if (t.Is("FORMAT") && (!_select || _input) && !(before.Is("INTO") || before.Is("TABLE") || before.Text is "." or ",")) _at = At.FormatName;
+            }
+        }
+    }
+
+    /// <summary>Never a format's name: the statement that stands below an <c>INSERT … FORMAT</c> whose name is still to be typed.</summary>
+    static readonly HashSet<string> StatementWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SELECT", "WITH", "INSERT", "CREATE", "ALTER", "DROP", "DELETE", "UPDATE", "TRUNCATE", "SET", "USE", "SHOW", "EXPLAIN", "SYSTEM", "OPTIMIZE", "SETTINGS",
+    };
+
+    /// <summary>
+    /// The rows behind the format's <paramref name="name"/>; -1 when there are none. To the server everything behind the name is
+    /// data, so what this leaves in the INSERT never runs. Here the rows end at the first ';' that ends its line (a <c>--</c>
+    /// comment may follow) or starts it, and rows on FORMAT's own line at the first one. In CSV and JSON a ';' in "…" is a
+    /// value's, on whichever line. Read as code, an apostrophe in a row began a string that ended in a comment below. The
+    /// webview's <c>formatRows</c> is the same rule. <c>Values</c> has SQL literals and is left to the tokenizer.
+    /// </summary>
+    static (int Start, int End) Rows(string s, PgToken name)
+    {
+        var start = name.Offset + name.Length;
+        while (IsBlank(At(s, start))) start++;
+        var own = At(s, start) == '\n' ? -1 : ClientLines.LineEnd(s, Math.Min(start, s.Length));
+        while (IsBlank(At(s, start)) || At(s, start) == '\n') start++;
+        if (start >= s.Length || s[start] == ';') return (-1, -1);
+        var json = name.Text.Contains("JSON", StringComparison.OrdinalIgnoreCase);
+        var quotes = json || name.Text.StartsWith("CSV", StringComparison.OrdinalIgnoreCase);
+        var end = s.Length;
+        for (var p = start; p < s.Length; p++)
+        {
+            if (s[p] == '"' && quotes && (json || StartsField(s, p, start)))
+            {
+                var close = ClosingQuote(s, p, json);
+                if (close < 0) quotes = false; // a '"' that opens nothing
+                else p = close;
+            }
+            else if (s[p] == ';')
+            {
+                var after = p + 1;
+                while (IsBlank(At(s, after))) after++;
+                if (p < own || after >= s.Length || s[after] == '\n' || s[after] == '-' && At(s, after + 1) == '-' || ClientLines.StartsLine(s, p)) { end = p; break; }
+            }
+        }
+        while (IsBlank(s[end - 1]) || s[end - 1] == '\n') end--;
+        return (start, end);
+    }
+
+    static bool IsBlank(char c) => c != '\n' && SqlChars.IsSpace(c);
+
+    /// <summary>CSV: a '"' opens a value only at a field's start; <c>5" pipe</c> holds one.</summary>
+    static bool StartsField(string s, int p, int start)
+    {
+        var i = p - 1;
+        while (i >= start && IsBlank(s[i])) i--;
+        return i < start || s[i] is '\n' or ',' or ';' or '|' or ':';
+    }
+
+    /// <summary>The '"' that closes the one at <paramref name="open"/>, or -1: JSON escapes one with a <c>\</c>, CSV doubles it.</summary>
+    static int ClosingQuote(string s, int open, bool json)
+    {
+        for (var i = open + 1; i < s.Length; i++)
+        {
+            if (json && s[i] == '\\') i++;
+            else if (s[i] == '"')
+            {
+                if (json || At(s, i + 1) != '"') return i;
+                i++;
+            }
+        }
+        return -1;
     }
 
     static char At(string s, int i) => i < s.Length ? s[i] : '\0';

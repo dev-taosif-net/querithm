@@ -3,6 +3,10 @@
 import type { Dialect } from "../../ipc/contract";
 import { reservedWords } from "./keywords";
 import { pgFamily } from "../../engines";
+import {
+  beginsAsClientLine, ClientLines, hasBackslashBefore, hasCopyEnd, lineContinues, lineStart, rowsReader, sameState, statementStart,
+  type ClientState, type ClientSyntax, type Rows, type RowsReader, type TokenAt,
+} from "./clientLines";
 
 export type TokenKind =
   | "keyword" | "ident" | "qident" | "variable" | "param" | "string" | "number" | "comment" | "operator" | "punct" | "go";
@@ -23,6 +27,12 @@ export interface Token {
   line?: boolean;
   /** GO repeat count. */
   count?: number;
+  /** `open` because a command-line client's line ends here, on which it starts (clientLines.ts): `REM don't`, `\\echo it's`. */
+  cut?: true;
+  /** The rows of ClickHouse's `INSERT … FORMAT x` (a string), or of PostgreSQL's `COPY … FROM STDIN;` (a comment). */
+  data?: true;
+  /** Rows with a `"` that nothing closes yet: one typed far below may, and the rows then end behind it. */
+  unclosed?: true;
 }
 
 export interface TokenStream {
@@ -34,15 +44,24 @@ export interface TokenStream {
   code: Token[];
   /** Comment tokens, sorted by start. */
   comments: Token[];
-  /** Code tokens that are DECLARE / CREATE / ALTER words or GO separators, sorted (fast batch/declaration lookup). CQL: the BATCH words too. */
+  /**
+   * Code tokens that are DECLARE / CREATE / ALTER words or GO separators, sorted (fast batch/declaration lookup). CQL: the
+   * BATCH words too; ClickHouse: FORMAT; PostgreSQL: STDIN (what rows may stand below).
+   */
   marks: Token[];
+  /** Tokens over a line's end whose line begins as a client's does: what stands above the line decides whether it is one. */
+  asked: Token[];
+  /** What stood above some of the tokens (ClientLines.checks), as far as `asked` needed it, sorted. */
+  checks: ClientState[];
+  /** The tokens that are rows (Token.data). */
+  rows: Token[];
 }
 
 function isMark(t: Token, dialect: Dialect): boolean {
   if (t.kind === "go") return true;
   if (t.kind !== "keyword" && t.kind !== "ident") return false;
   const u = t.upper;
-  return u === "DECLARE" || u === "CREATE" || u === "ALTER" || (u === "BATCH" && dialect === "cql");
+  return u === "DECLARE" || u === "CREATE" || u === "ALTER" || (u === "BATCH" && dialect === "cql") || u === LEXING[dialect].rowsWord;
 }
 
 const C_NL = 10, C_CR = 13, C_SP = 32, C_TAB = 9;
@@ -104,9 +123,10 @@ interface LexRules {
   backticks: boolean;
   /**
    * `$n` parameters and `$tag$` bodies (PostgreSQL), `$name` parameters (SQLite), all three (DuckDB), or only `$$ … $$` strings,
-   * with no `$` inside a name, so `AS$$` is AS and a string (CQL).
+   * with no `$` inside a name, so `AS$$` is AS and a string (CQL), or `$tag$ … $tag$` strings, where a `$tag$` that nothing
+   * closes is a name (ClickHouse).
    */
-  dollar: "numberedAndBodies" | "named" | "all" | "strings" | null;
+  dollar: "numberedAndBodies" | "named" | "all" | "strings" | "heredocs" | null;
   /** `@x` / `@@x`: a variable (T-SQL, MySQL) or a parameter (SQLite). */
   at: "variable" | "param" | null;
   /** `:name` parameters, and `?` / `?NNN` parameters. */
@@ -134,6 +154,10 @@ interface LexRules {
   cqlConstants?: true;
   /** A quoted name runs over line ends to its closing quote. Only for cutting a finished script (LexOptions.longNames). */
   longNames?: true;
+  /** The command-line client whose own lines a script may hold (clientLines.ts). */
+  client?: ClientSyntax;
+  /** The word that rows may follow: `FORMAT x` (ClickHouse), `FROM STDIN;` (PostgreSQL). */
+  rowsWord?: "FORMAT" | "STDIN";
 }
 
 const LEXING: Record<Dialect, LexRules> = pgFamily({
@@ -146,16 +170,19 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     tsql: false, ops: OPS_P, prefixes: "NnEeBbXx", backslashPrefixes: "Ee", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: "numberedAndBodies", at: null, colonParams: true, questionParams: false, hashComments: false,
     dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: false, go: false, dollarStart: false, oracle: false,
+    client: "psql", rowsWord: "STDIN",
   },
   sqlite: {
     tsql: false, ops: OPS_S, prefixes: "Xx", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false, brackets: true,
     backticks: true, dollar: "named", at: "param", colonParams: true, questionParams: true, hashComments: false,
     dashNeedsSpace: false, slashComments: false, nestedComments: false, hexLiterals: true, go: false, dollarStart: false, oracle: false,
+    client: "dot",
   },
   mySql: {
     tsql: false, ops: OPS_M, prefixes: "NnXxBb", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: true,
     brackets: false, backticks: true, dollar: null, at: "variable", colonParams: false, questionParams: false, hashComments: true,
     dashNeedsSpace: true, slashComments: false, nestedComments: false, hexLiterals: true, go: false, dollarStart: true, oracle: false,
+    client: "mysql",
   },
   // DuckDB's scanner is PostgreSQL's (nested comments, E'' strings, $tag$ bodies) plus $name parameters, ?, //, ** and ==;
   // [ ] are lists and { } structs, never names.
@@ -163,6 +190,7 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     tsql: false, ops: OPS_D, prefixes: "EeXx", backslashPrefixes: "Ee", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: "all", at: null, colonParams: false, questionParams: true, hashComments: false,
     dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: false, oracle: false,
+    client: "dot",
   },
   // Oracle (D4 S06), as the sidecar's OracleTokenizer reads it: N'' and q'…' / nq'…' strings, "" names (no escape inside),
   // :name / :1 / :"name" binds (:= is an operator), non-nesting comments (/*+ hints */ are comments here). A / alone on a
@@ -171,13 +199,16 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     tsql: false, ops: OPS_O, prefixes: "Nn", backslashPrefixes: "", backslashStrings: false, doubleQuoteStrings: false,
     brackets: false, backticks: false, dollar: null, at: null, colonParams: true, questionParams: false, hashComments: false,
     dashNeedsSpace: false, slashComments: false, nestedComments: false, hexLiterals: false, go: false, dollarStart: false, oracle: true,
+    client: "sqlplus",
   },
   // ClickHouse (Phase D5), as the sidecar's ClickHouseTokenizer reads it: '' strings with backslash escapes, `` and "" names,
-  // nesting block comments, # comments, names that may start with $. [ ] are arrays and { } parameters, never names.
+  // $tag$ … $tag$ strings, nesting block comments, # comments, names that may start with $. [ ] are arrays and { } parameters,
+  // never names.
   clickHouse: {
     tsql: false, ops: OPS_C, prefixes: "", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: false,
-    brackets: false, backticks: true, dollar: null, at: null, colonParams: false, questionParams: false, hashComments: true,
+    brackets: false, backticks: true, dollar: "heredocs", at: null, colonParams: false, questionParams: false, hashComments: true,
     dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
+    rowsWord: "FORMAT",
   },
   // CQL (Phase D8), as the sidecar's CqlTokenizer reads it: '' strings without escapes, $$ … $$ strings, "" names, comments
   // that do not nest, -- and // comments, ? and :name markers. A ':' inside { } may be a map's separator instead, which only
@@ -228,6 +259,14 @@ export function withLexOptions<T>(opts: LexOptions | undefined, fn: () => T): T 
 function ansiOf(dialect: Dialect, opts?: LexOptions): boolean {
   return dialect === "mySql" && (opts ? !!opts.ansiQuotes : scopedAnsi);
 }
+
+/** The command-line client whose own lines a script of `dialect` may hold (clientLines.ts); undefined for the others. */
+export function clientOf(dialect: Dialect): ClientSyntax | undefined {
+  return LEXING[dialect].client;
+}
+
+/** The word that rows may follow in the dialect's scripts (Token.data); undefined when none do. */
+export const rowsWordOf = (dialect: Dialect): "FORMAT" | "STDIN" | undefined => LEXING[dialect].rowsWord;
 
 /** Whether the dialect's block comments nest: an opener inside one starts another level that needs its own closer. */
 export function nestsBlockComments(dialect: Dialect): boolean {
@@ -327,17 +366,139 @@ interface SyncState {
   mi: number;
   /** Set when synced: the new-text position where old tokens resume. */
   at: number;
+  /** How many of `oldCode` stand before the text lexed here: a client's line is told by the tokens above it, from the last of `checks` on. */
+  keep: number;
+  checks: ClientState[];
 }
 
+/** What a client's line holding `pos` makes of a token that starts there and runs over the line's end. */
+interface ClientLimit {
+  /** The end of the client's line, or -1 when `pos` stands in SQL. */
+  end: number;
+  /** The line begins as a client's does, so the answer may change with the text above it. */
+  asked: boolean;
+}
+
+/** Asks where a client's line ends for one token after the other, in the order of the text. */
+class ClientLimits {
+  /** `checks` and `code`: states known from an earlier read, and the tokens to find their places in; the last one before `before` counts. */
+  constructor(private readonly text: string, private readonly syntax: ClientSyntax, private readonly at: TokenAt, checks: readonly ClientState[] = [], code: Token[] = [], before = 0) {
+    const from = checks[checksBefore(checks, before) - 1];
+    this.lines = from ? new ClientLines(text, syntax, firstStartingAtOrAfter(code, from.token.start), from) : new ClientLines(text, syntax);
+  }
+
+  /** The script's lines, as far as a token was asked about whose line begins as a client's does. */
+  readonly lines: ClientLines;
+
+  /** For a token that starts at `pos`, with `n` code tokens before it. */
+  of(pos: number, n: number): ClientLimit {
+    const { text, syntax, at, lines } = this;
+    if (beginsAsClientLine(text, pos, syntax)) {
+      lines.read(at, n);
+      return { end: lines.endAt(pos), asked: true };
+    }
+    if (!hasBackslashBefore(text, pos, syntax)) return { end: -1, asked: false };
+    let first = n;
+    for (const line = text.lastIndexOf("\n", pos - 1); first > 0 && at(first - 1)!.start > line; ) first--;
+    const own = new ClientLines(text, syntax, first, false);
+    own.read(at, n);
+    return { end: own.endAt(pos), asked: false };
+  }
+}
+
+/** How many of `checks` are of a token that starts before `pos`. */
+function checksBefore(checks: readonly ClientState[], pos: number): number {
+  let lo = 0, hi = checks.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (checks[mid].token.start < pos) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+/** Where lexFrom puts what it reads. */
+interface Lexed { code: Token[]; comments: Token[]; asked: Token[]; checks: ClientState[]; rows: Token[] }
+
 /**
- * Lex `text` from `pos` appending to `code`/`comments`. With `sync`, stops at the first token start
- * (>= sync.min) that coincides with an old token start shifted by `delta` (lexer state is stateless between tokens).
+ * Lex `text` from `pos` appending to `out`. With `sync`, stops at the first token start (>= sync.min) that coincides with an
+ * old token start shifted by `delta`: the lexer keeps no state between tokens. The few readings that depend on more than
+ * their own text (a client's line, rows, ClickHouse's `$tag$`) are looked at again by `outdated`.
  */
-function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], comments: Token[], sync?: SyncState, rules: LexRules = LEXING[dialect]): void {
+function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?: SyncState, rules: LexRules = LEXING[dialect]): void {
   const n = text.length;
+  const { code, comments } = out;
   const { tsql, ops } = rules;
   const reserved = reservedWords(dialect);
+  const limits = !rules.client ? undefined
+    : sync ? new ClientLimits(text, rules.client, (i) => (i < sync.keep ? sync.oldCode[i] : code[i - sync.keep]), sync.checks, sync.oldCode, pos)
+    : new ClientLimits(text, rules.client, (i) => code[i]);
+  if (limits && !sync) out.checks = limits.lines.checks;
+  // A string or a comment ends with the client's line it starts on. Whether it stands on one is asked where it runs over its own
+  // line's end (`goesOn`), before the text behind is read: a script of many such lines is read once, not from each of them on.
+  /** As far as the string or comment being read may go, for all that is known. */
+  let to = n;
+  let mayAsk = false, asked = false;
+  /** The first line break at or after the one read last. */
+  let nl = -1;
+  const begins = (start: number): void => {
+    if (!limits) return;
+    if (nl < start) { nl = text.indexOf("\n", start); if (nl < 0) nl = n; }
+    to = nl;
+    mayAsk = nl < n;
+    asked = false;
+  };
+  /** Whether what begins at `start` goes on at `at`, which has reached `to`. */
+  const goesOn = (start: number, at: number): boolean => {
+    if (!mayAsk) return false;
+    mayAsk = false;
+    const limit = limits!.of(start, code.length + (sync?.keep ?? 0));
+    asked = limit.asked;
+    to = limit.end < 0 ? n : limit.end;
+    return at < to;
+  };
+  /** `text.indexOf(what, from)`, as far as what begins at `start` may go. */
+  const find = (what: string, start: number, from: number): number => {
+    do {
+      const at = to === n ? text.indexOf(what, from) : text.slice(from, to).indexOf(what);
+      if (at >= 0) return to === n ? at : from + at;
+    } while (goesOn(start, to));
+    return -1;
+  };
+  /** The token of what began at `start`: up to `end`, or as far as it may go when nothing closes it (`end` < 0). */
+  const ended = (kind: "string" | "comment", start: number, end: number): Token => {
+    const tok: Token = { kind, start, end: end < 0 ? to : end, upper: "", value: "" };
+    if (end < 0) {
+      tok.open = true;
+      if (to < n) tok.cut = true;
+    }
+    if (asked) out.asked.push(tok);
+    return tok;
+  };
+  // Rows are found by reading a text from its start; after an edit `outdated` sees whether they changed.
+  // The reader follows a statement from the word on that rows stand behind; it catches up with the text above there.
+  const { rowsWord } = rules;
+  let reader: RowsReader | undefined;
+  let reading = false;
+  /** The rows found last, until the text before them is read. */
+  let rows = null as Rows | null;
+  const findRows = (): void => {
+    reader ??= rowsReader(text, rowsWord!);
+    rows = reader.read((i) => code[i], code.length) ?? rows;
+    reading = !reader.between;
+  };
+  const closing = rules.dollar === "heredocs" ? closingTags(text) : undefined;
   while (pos < n) {
+    if (rows && pos >= rows.start) {
+      const { start, end, unclosed } = rows;
+      rows = null;
+      if (pos > start) continue;
+      // ClickHouse's are a value of the statement, COPY's stand behind it.
+      const tok: Token = { kind: rules.rowsWord === "FORMAT" ? "string" : "comment", start, end, upper: "", value: "", data: true, unclosed };
+      (tok.kind === "string" ? code : comments).push(tok);
+      out.rows.push(tok);
+      pos = end;
+      continue;
+    }
     const c = text.charCodeAt(pos);
     if (isSpace(c)) { pos++; continue; }
     if (sync && pos >= sync.min) {
@@ -368,15 +529,16 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
     if (c === 47 && c1 === 42) {
       let depth = 1;
       pos += 2;
-      while (pos < n && depth > 0) {
+      begins(start);
+      while (depth > 0 && (pos < to || goesOn(start, pos))) {
         const d = text.charCodeAt(pos);
         if (d === 42 && text.charCodeAt(pos + 1) === 47) { depth--; pos += 2; }
         else if (rules.nestedComments && d === 47 && text.charCodeAt(pos + 1) === 42) { depth++; pos += 2; }
         else pos++;
       }
-      const tok: Token = { kind: "comment", start, end: Math.min(pos, n), upper: "", value: "" };
-      if (depth > 0) tok.open = true;
+      const tok = ended("comment", start, depth > 0 ? -1 : pos);
       comments.push(tok);
+      pos = tok.end;
       continue;
     }
     // Oracle alternative quoting: q'[ … ]', nq'! … !' — the only literal a lone ' may stand inside.
@@ -387,12 +549,12 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
         const close = ALT_CLOSE[open] ?? open;
         let q = pos + alt;
         let closed = false;
-        while (q < n) {
+        begins(start);
+        while (q < to || goesOn(start, q)) {
           if (text[q] === close && text.charCodeAt(q + 1) === 39) { q += 2; closed = true; break; }
           q++;
         }
-        const tok: Token = { kind: "string", start, end: Math.min(q, n), upper: "", value: "" };
-        if (!closed) tok.open = true;
+        const tok = ended("string", start, closed ? q : -1);
         code.push(tok);
         pos = tok.end;
         continue;
@@ -410,7 +572,8 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
     if (strStart >= 0) {
       pos = strStart + 1;
       let closed = false;
-      while (pos < n) {
+      begins(start);
+      while (pos < to || goesOn(start, pos)) {
         const d = text.charCodeAt(pos);
         if (backslash && d === 92) { pos += 2; continue; }
         if (d === quote) {
@@ -421,10 +584,9 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
         }
         pos++;
       }
-      if (pos > n) pos = n;
-      const tok: Token = { kind: "string", start, end: pos, upper: "", value: "" };
-      if (!closed) tok.open = true;
+      const tok = ended("string", start, closed ? pos : -1);
       code.push(tok);
+      pos = tok.end;
       continue;
     }
     // "quoted identifier", [bracketed], `backtick`
@@ -468,6 +630,19 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
       pos = tok.end;
       continue;
     }
+    // ClickHouse: $tag$ … $tag$ strings. Without a closing tag it is a name (below).
+    if (c === 36 && rules.dollar === "heredocs") {
+      let j = pos + 1;
+      while (j < n && isTagChar(text.charCodeAt(j))) j++;
+      if (text.charCodeAt(j) === 36) {
+        const tag = text.slice(pos, j + 1), close = closing!(tag, j + 1);
+        if (close >= 0) {
+          pos = close + tag.length;
+          code.push({ kind: "string", start, end: pos, upper: "", value: "", tag: tag.length });
+          continue;
+        }
+      }
+    }
     // pg: $n params and $tag$ dollar-quoted strings
     if (c === 36 && (rules.dollar === "numberedAndBodies" || rules.dollar === "all")) {
       if (isDigit(c1)) {
@@ -485,9 +660,10 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
       }
       if (j < n && text.charCodeAt(j) === 36) {
         const tag = text.slice(pos, j + 1);
-        const close = text.indexOf(tag, j + 1);
-        const tok: Token = { kind: "string", start, end: close < 0 ? n : close + tag.length, upper: "", value: "", tag: tag.length };
-        if (close < 0) tok.open = true;
+        begins(start);
+        const close = find(tag, start, j + 1);
+        const tok = ended("string", start, close < 0 ? -1 : close + tag.length);
+        tok.tag = tag.length;
         code.push(tok);
         pos = tok.end;
         continue;
@@ -602,12 +778,14 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
         continue;
       }
       code.push({ kind: reserved.has(upper) ? "keyword" : "ident", start, end: pos, upper, value: word });
+      if (reading || (upper === rowsWord && !sync)) findRows();
       continue;
     }
     // punctuation
     if (c === 40 || c === 41 || c === 44 || c === 59 || c === 46) {
       pos++;
       code.push({ kind: "punct", start, end: pos, upper: "", value: text[start] });
+      if (c === 59 && reading) findRows();
       continue;
     }
     // operators
@@ -620,6 +798,31 @@ function lexFrom(text: string, pos: number, dialect: Dialect, code: Token[], com
     code.push({ kind: "operator", start, end: pos, upper: "", value: op });
   }
 }
+
+/**
+ * ClickHouse: finds the closing `$tag$` from an offset on, -1 when there is none. A text with many tags that nothing closes is
+ * searched to its end only a few times, then every tag's last place is noted.
+ */
+function closingTags(text: string): (tag: string, from: number) => number {
+  let missed = 0;
+  let last: Map<string, number> | undefined;
+  return (tag, from) => {
+    if (last && (last.get(tag) ?? -1) < from) return -1;
+    const at = text.indexOf(tag, from);
+    if (at < 0 && ++missed === 16) {
+      last = new Map();
+      for (let i = text.indexOf("$"); i >= 0; ) {
+        let j = i + 1;
+        while (j < text.length && isTagChar(text.charCodeAt(j))) j++;
+        if (text.charCodeAt(j) === 36) last.set(text.slice(i, j + 1), i);
+        i = text.indexOf("$", j);
+      }
+    }
+    return at;
+  };
+}
+
+function isTagChar(c: number): boolean { return isAlpha(c) || isDigit(c) || c === 95; }
 
 /** `GO` must be alone on its line, optionally followed by a count and/or a line comment. */
 function isGoLine(text: string, start: number, end: number): boolean {
@@ -641,10 +844,9 @@ function isGoLine(text: string, start: number, end: number): boolean {
 
 /** Tokenize the whole text (fresh arrays; comments included, in source order). */
 export function tokenize(text: string, dialect: Dialect, opts?: LexOptions): Token[] {
-  const code: Token[] = [];
-  const comments: Token[] = [];
+  const out: Lexed = { code: [], comments: [], asked: [], checks: [], rows: [] }, { code, comments } = out;
   try {
-    lexFrom(text ?? "", 0, dialect, code, comments, undefined, opts?.longNames && dialect === "cql" ? LEXING_CQL_LONG_NAMES : rulesOf(dialect, ansiOf(dialect, opts)));
+    lexFrom(text ?? "", 0, dialect, out, undefined, opts?.longNames && dialect === "cql" ? LEXING_CQL_LONG_NAMES : rulesOf(dialect, ansiOf(dialect, opts)));
   } catch {
     /* tolerant: return what we have */
   }
@@ -718,10 +920,9 @@ function commonSuffix(a: string, b: string, max: number): number {
 }
 
 function fullLex(text: string, dialect: Dialect, ansi = false): TokenStream {
-  const code: Token[] = [];
-  const comments: Token[] = [];
-  try { lexFrom(text, 0, dialect, code, comments, undefined, rulesOf(dialect, ansi)); } catch { /* tolerant */ }
-  const stream: TokenStream = { text, dialect, code, comments, marks: code.filter((t) => isMark(t, dialect)) };
+  const out: Lexed = { code: [], comments: [], asked: [], checks: [], rows: [] };
+  try { lexFrom(text, 0, dialect, out, undefined, rulesOf(dialect, ansi)); } catch { /* tolerant */ }
+  const stream: TokenStream = { text, dialect, ...out, marks: out.code.filter((t) => isMark(t, dialect)) };
   if (ansi) stream.ansi = true;
   return stream;
 }
@@ -736,7 +937,8 @@ export function firstEndingAfter(arr: Token[], pos: number): number {
   return lo;
 }
 
-function firstStartingAtOrAfter(arr: Token[], pos: number): number {
+/** First index in `arr` whose token starts at `pos` or later. */
+export function firstStartingAtOrAfter(arr: Token[], pos: number): number {
   let lo = 0, hi = arr.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
@@ -757,7 +959,7 @@ function goWordOnLine(code: Token[], lineStart: number, end: number): boolean {
 function incremental(old: TokenStream, text: string, p: number, s: number): TokenStream {
   const ot = old.text;
   const delta = text.length - ot.length;
-  const go = LEXING[old.dialect].go;
+  const rules = rulesOf(old.dialect, !!old.ansi), go = rules.go;
   // Restart at the start of the run of non-space characters holding the first change — no token is wider than its run
   // unless it holds whitespace itself (a string, a comment, a quoted name: then at that token's start, below). It was the
   // line's start, which on a one-line 458 KB script re-lexed all of it per keystroke (completion audit M16). T-SQL's GO
@@ -775,6 +977,12 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
   // or a `--` comment stopped by the line's end), and what is typed after it extends it.
   const ic = firstEndingAfter(old.code, r - 1);
   const im = firstEndingAfter(old.comments, r - 1);
+  const far = (rules.dollar === "heredocs" && touchesDollar(ot, text, p, s)) || closesRows(old, text, p, s);
+  const inRows = far ? undefined : withinRows(old, rules, text, p, s);
+  if (inRows) return inRows;
+  // An edit that moves the ends of rows, or to a `$` that may open or close a string far away: what follows from it is found from the start only.
+  if (old.code[ic]?.data && old.code[ic].start < p + 1 || old.comments[im]?.data && old.comments[im].start < p + 1 || far)
+    return fullLex(text, old.dialect, !!old.ansi);
   if (ic < old.code.length && old.code[ic].start < r) r = old.code[ic].start;
   if (im < old.comments.length && old.comments[im].start < r) r = old.comments[im].start;
   const keepC = firstStartingAtOrAfter(old.code, r);
@@ -783,23 +991,25 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
   // text from there on is the old text, and the lexer keeps no state between tokens; a `:name` parameter looks one
   // character back. A GO word on the edited line is lexed again (goUntil).
   const editEndNew = text.length - s;
-  let lineEnd = text.indexOf("\n", editEndNew);
-  lineEnd = lineEnd < 0 ? text.length : lineEnd + 1;
-  const newC: Token[] = [];
-  const newM: Token[] = [];
-  const sync: SyncState = { min: editEndNew + 1, goUntil: go ? lineEnd : -1, delta, oldCode: old.code, oldCom: old.comments, ci: keepC, mi: keepM, at: -1 };
-  lexFrom(text, r, old.dialect, newC, newM, sync, rulesOf(old.dialect, !!old.ansi));
+  let goEnd = text.indexOf("\n", editEndNew);
+  goEnd = goEnd < 0 ? text.length : goEnd + 1;
+  const out: Lexed = { code: [], comments: [], asked: [], checks: [], rows: [] }, newC = out.code, newM = out.comments;
+  const sync: SyncState = { min: editEndNew + 1, goUntil: go ? goEnd : -1, delta, oldCode: old.code, oldCom: old.comments, ci: keepC, mi: keepM, at: -1, keep: keepC, checks: old.checks };
+  lexFrom(text, r, old.dialect, out, sync, rules);
   let code: Token[];
   let comments: Token[];
   // marks: computed before the tail is shifted (old coordinates)
   const oldTarget = sync.at >= 0 ? sync.at - delta : Infinity;
-  const marks: Token[] = [];
-  for (const m of old.marks) { if (m.start < r) marks.push(m); else break; }
-  for (const t of newC) if (isMark(t, old.dialect)) marks.push(t);
-  if (sync.at >= 0) {
-    let i = firstStartingAtOrAfter(old.marks, oldTarget);
-    for (; i < old.marks.length; i++) marks.push(old.marks[i]);
-  }
+  const splice = (from: Token[], own: Token[]): Token[] => {
+    const all: Token[] = [];
+    for (const m of from) { if (m.start < r) all.push(m); else break; }
+    all.push(...own);
+    if (sync.at >= 0) for (let i = firstStartingAtOrAfter(from, oldTarget); i < from.length; i++) all.push(from[i]);
+    return all;
+  };
+  const marks = splice(old.marks, newC.filter((t) => isMark(t, old.dialect)));
+  const asked = splice(old.asked, out.asked), rows = splice(old.rows, out.rows);
+  const checks = old.checks.slice(0, checksBefore(old.checks, r)), behind = old.checks.slice(checksBefore(old.checks, oldTarget));
   if (sync.at >= 0) {
     // Splice in place: the old stream is evicted from the cache, so its arrays can be reused.
     code = spliceShift(old.code, keepC, sync.ci, newC, delta);
@@ -808,9 +1018,135 @@ function incremental(old: TokenStream, text: string, p: number, s: number): Toke
     code = old.code.slice(0, keepC).concat(newC);
     comments = old.comments.slice(0, keepM).concat(newM);
   }
-  const stream: TokenStream = { text, dialect: old.dialect, code, comments, marks };
+  const stream: TokenStream = { text, dialect: old.dialect, code, comments, marks, asked, checks, rows };
   if (old.ansi) stream.ansi = true;
-  return stream;
+  return outdated(stream, rules, r, sync.at, behind) ? fullLex(text, old.dialect, !!old.ansi) : stream;
+}
+
+/** The stream after an edit inside rows that ends them at the same place: only their token changes, and what stands behind it moves. */
+function withinRows(old: TokenStream, rules: LexRules, text: string, p: number, s: number): TokenStream | undefined {
+  const { code, comments } = old, row = old.rows[firstStartingAtOrAfter(old.rows, p) - 1];
+  if (!row || old.text.length - s >= row.end) return undefined;
+  const at: TokenAt = (i) => code[i], n = firstStartingAtOrAfter(code, row.start);
+  // COPY's rows stand below the whole line of its `;`.
+  let i = statementStart(text, at, rules.rowsWord === "STDIN" ? firstStartingAtOrAfter(code, lineStart(text, code[n - 1].start)) : n - 1, rules.client);
+  const reader = rowsReader(text, rules.rowsWord!, i), delta = text.length - old.text.length;
+  let now: Rows | null = null;
+  while (i < n) now = reader.read(at, ++i) ?? now;
+  if (!now || now.start !== row.start || now.end !== row.end + delta || now.unclosed !== row.unclosed) return undefined;
+  const c = firstStartingAtOrAfter(code, row.end), m = firstStartingAtOrAfter(comments, row.end);
+  row.end += delta;
+  spliceShift(code, c, c, [], delta);
+  spliceShift(comments, m, m, [], delta);
+  return { ...old, text };
+}
+
+/** Whether an edit may close a `"` in rows above it that nothing closed: with a `"`, or by taking one from its `\` or its pair. */
+function closesRows(old: TokenStream, text: string, p: number, s: number): boolean {
+  if (!old.rows.some((t) => t.unclosed && t.start < p)) return false;
+  return [old.text, text].some((x) => { const part = x.slice(Math.max(0, p - 1), x.length - s); return part.includes('"') || part.includes("\\"); });
+}
+
+/**
+ * Whether an edit may change a `$tag$`: what stands from the first `$` to the last one in the run of names and `$` signs it touches.
+ * `p` and `s`: what the two texts share.
+ */
+function touchesDollar(a: string, b: string, p: number, s: number): boolean {
+  const part = (c: number) => c === 36 || isTagChar(c);
+  let from = p;
+  while (from > 0 && part(a.charCodeAt(from - 1))) from--;
+  const tags = (text: string): string => {
+    let to = text.length - s;
+    while (to < text.length && part(text.charCodeAt(to))) to++;
+    const run = text.slice(from, to);
+    return run.slice(Math.max(0, run.indexOf("$")), run.lastIndexOf("$") + 1);
+  };
+  return tags(a) !== tags(b);
+}
+
+/**
+ * Whether an edit changed how a token it did not touch is read: `stream` as the incremental lex left it, lexed
+ * again from `begin` to `from`, where the old tokens go on (-1: they do not). A client's line depends on its own beginning and, for some clients, on what stands above it;
+ * rows on the statement before them and on the line that ends them. `behind`: the old states of tokens from `from` on, of
+ * which those that still hold are added to the stream's.
+ */
+function outdated(stream: TokenStream, rules: LexRules, begin: number, from: number, behind: ClientState[]): boolean {
+  const { text, code, comments } = stream;
+  const at: TokenAt = (i) => code[i];
+  if (rules.client && from >= 0) {
+    const wrong = (t: Token, limit: ClientLimit) => (limit.end >= 0 && (t.end > limit.end || !!t.cut) ? !t.cut || t.end !== limit.end : !!t.cut);
+    // The token that runs over the end of the line the old tokens start on: the edit may have changed how that line begins.
+    const first = new ClientLimits(text, rules.client, at, stream.checks, code, begin);
+    for (let line = from; ;) {
+      let nl = text.indexOf("\n", line);
+      if (nl < 0) nl = text.length;
+      for (const list of [code, comments]) {
+        const t = list[firstStartingAtOrAfter(list, nl) - 1];
+        if (!t || t.start < line || t.line || (t.kind !== "string" && t.kind !== "comment") || (t.end <= nl && !t.cut)) continue;
+        const limit = first.of(t.start, firstStartingAtOrAfter(code, t.start));
+        if (wrong(t, limit) || (limit.asked && !stream.asked.includes(t))) return true;
+      }
+      if (nl >= text.length || !lineContinues(text, nl, rules.client)) break;
+      line = nl + 1;
+    }
+    const limits = new ClientLimits(text, rules.client, at, stream.checks, code, begin), { lines } = limits;
+    // Where the state is the old one again, on a line the edit does not touch, the rest is as it was.
+    let nl = text.indexOf("\n", from), k = 0;
+    if (nl < 0) nl = text.length;
+    let same = false;
+    for (let i = firstStartingAtOrAfter(stream.asked, from); i < stream.asked.length && !same; i++) {
+      const t = stream.asked[i];
+      for (; k < behind.length && behind[k].token.start <= t.start; k++) {
+        const { token } = behind[k];
+        if (token.start < nl) continue;
+        lines.read(at, firstStartingAtOrAfter(code, token.start));
+        const now = lines.stateAt(token);
+        if (now && sameState(now, behind[k])) { same = true; break; }
+      }
+      if (same) break;
+      const limit = limits.of(t.start, firstStartingAtOrAfter(code, t.start));
+      if (!limit.asked || wrong(t, limit)) return true;
+    }
+    stream.checks = stream.checks.concat(lines.checks, same ? behind.slice(k) : []);
+  }
+  const { rowsWord } = rules;
+  if (rowsWord && (stream.rows.length > 0 || stream.marks.some((m) => m.upper === rowsWord))) {
+    // A new line that ends COPY's rows may be the end of any COPY's above.
+    if (rowsWord === "STDIN" && hasCopyEnd(text, begin, from < 0 ? text.length : from)) return true;
+    // The rows of the statement around the edit, and of the last one above it that may have some: where they end is told below them.
+    let nl = from < 0 ? text.length : text.indexOf("\n", from);
+    if (nl < 0) nl = text.length;
+    let above = firstStartingAtOrAfter(stream.marks, begin) - 1;
+    while (above >= 0 && stream.marks[above].upper !== rowsWord) above--;
+    if (above >= 0 && rowsChanged(stream, rules, stream.marks[above].start, stream.marks[above].start)) return true;
+    return rowsChanged(stream, rules, begin, rowsWord === "STDIN" || from < 0 ? nl : from);
+  }
+  return false;
+}
+
+/** Whether `b` starts on the line that `a` ends on. */
+const sameLine = (text: string, a: Token, b: Token | undefined): boolean => !!b && !text.slice(a.end, b.start).includes("\n");
+
+/** Whether the statements from the one around `begin` to the first that ends behind `until` have other rows than `stream` says. */
+function rowsChanged(stream: TokenStream, rules: LexRules, begin: number, until: number): boolean {
+  const { text, code, rows } = stream;
+  const at: TokenAt = (i) => code[i];
+  // COPY's rows stand below the whole line of its `;`: one before `begin` on the line counts too.
+  let i = statementStart(text, at, firstStartingAtOrAfter(code, rules.rowsWord === "STDIN" ? lineStart(text, begin) : begin), rules.client);
+  if (i >= code.length) return false;
+  const reader = rowsReader(text, rules.rowsWord!, i);
+  let held = firstStartingAtOrAfter(rows, code[i].start);
+  for (; i < code.length; i++) {
+    const inStatement = !reader.between, found = reader.read(at, i + 1);
+    if (found) {
+      const has = rows[held++];
+      if (!has || has.start !== found.start || has.end !== found.end) return true;
+    }
+    // Where a statement ends behind the edit, the old reading and the new one are the same again. COPY's rows stand below the whole
+    // line of its `;`.
+    if (inStatement && reader.between && code[i].start >= until && !(rules.rowsWord === "STDIN" && sameLine(text, code[i], code[i + 1]))) break;
+  }
+  return held < rows.length && rows[held].start < (code[i + 1]?.start ?? text.length);
 }
 
 function spliceShift(arr: Token[], from: number, to: number, ins: Token[], delta: number): Token[] {

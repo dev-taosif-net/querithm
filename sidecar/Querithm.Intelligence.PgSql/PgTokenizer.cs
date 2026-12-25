@@ -62,8 +62,22 @@ public static class PgTokenizer
     /// <paramref name="standardStrings"/> false reads '…' as a server with <c>standard_conforming_strings = off</c> does:
     /// a backslash escapes there too, not only in E'…' (the classifier's second reading, completion audit 2026-11-25 S1).
     /// </summary>
-    public static List<PgToken> Tokenize(string s, bool standardStrings)
+    public static List<PgToken> Tokenize(string s, bool standardStrings) => Tokenize(s, standardStrings, ClientSyntax.None);
+
+    /// <summary>
+    /// A script as written in the editor, which may hold psql's own lines (<see cref="ClientLines"/>). For a definition, a
+    /// function's body or an expression: <see cref="Tokenize(string)"/>, a <c>\</c> there is the server's to judge.
+    /// </summary>
+    public static List<PgToken> Script(string s) => Tokenize(s, standardStrings: true, ClientSyntax.Psql);
+
+    /// <inheritdoc cref="Script(string)"/>
+    /// <param name="standardStrings">See <see cref="Tokenize(string, bool)"/>.</param>
+    public static List<PgToken> Script(string s, bool standardStrings) => Tokenize(s, standardStrings, ClientSyntax.Psql);
+
+    /// <param name="client">Whose lines the text may hold: what starts on one ends with it.</param>
+    public static List<PgToken> Tokenize(string s, bool standardStrings, ClientSyntax client)
     {
+        var lines = client == ClientSyntax.None ? null : new ClientLines(client);
         // About one token per 5 characters (whitespace included): sized once, so a 10k-line body does not regrow the list (profiled).
         var list = new List<PgToken>(Math.Max(16, s.Length / 5));
         var i = 0;
@@ -77,6 +91,7 @@ public static class PgTokenizer
             var start = i;
             var startLine = line;
             var c = s[i];
+            var to = lines?.Limit(s, i) ?? s.Length;
             PgTokenKind kind;
             Tier2Cancellation.Check(list.Count); // a superseded completion stops here (no-op outside one)
             if (SqlChars.IsSpace(c))
@@ -99,7 +114,7 @@ public static class PgTokenizer
                     if (s[i] == '/' && At(s, i + 1) == '*') { depth++; i += 2; }
                     else if (s[i] == '*' && At(s, i + 1) == '/') { depth--; i += 2; }
                     else { if (s[i] == '\n') line++; i++; }
-                } while (i < s.Length && depth > 0);
+                } while (i < to && depth > 0);
                 kind = PgTokenKind.Comment;
             }
             else if (c == '\'' || ((c is 'E' or 'e') && At(s, i + 1) == '\''))
@@ -107,12 +122,12 @@ public static class PgTokenizer
                 var escapes = c != '\'' || !standardStrings || escapeRun && newline;
                 if (c != '\'') i++;
                 i++;
-                while (i < s.Length)
+                while (i < to)
                 {
                     if (escapes && s[i] == '\\')
                     {
                         i++;
-                        if (i < s.Length) { if (s[i] == '\n') line++; i++; }
+                        if (i < to) { if (s[i] == '\n') line++; i++; }
                         continue;
                     }
                     if (s[i] == '\'') { if (At(s, i + 1) == '\'') { i += 2; continue; } i++; break; }
@@ -124,13 +139,13 @@ public static class PgTokenizer
             else if (c == '"')
             {
                 i++;
-                while (i < s.Length) { if (s[i] == '"') { if (At(s, i + 1) == '"') { i += 2; continue; } i++; break; } i++; }
+                while (i < to) { if (s[i] == '"') { if (At(s, i + 1) == '"') { i += 2; continue; } i++; break; } i++; }
                 kind = PgTokenKind.QuotedIdent;
             }
             else if (c == '$' && DollarTag(s, i) is { } tag)
             {
-                var end = s.IndexOf(tag, i + tag.Length, StringComparison.Ordinal);
-                var stop = end < 0 ? s.Length : end + tag.Length;
+                var end = s.IndexOf(tag, i + tag.Length, to - i - tag.Length, StringComparison.Ordinal);
+                var stop = end < 0 ? to : end + tag.Length;
                 for (var k = i; k < stop; k++) if (s[k] == '\n') line++;
                 i = stop;
                 kind = PgTokenKind.DollarString;
@@ -175,6 +190,7 @@ public static class PgTokenizer
                 kind = PgTokenKind.Operator;
             }
             list.Add(new PgToken(kind, start, i - start, startLine, s.Substring(start, i - start)));
+            if (lines != null && kind is not (PgTokenKind.Whitespace or PgTokenKind.Comment)) lines.Pass(s, start, i);
             if (kind == PgTokenKind.String) (escapeRun, newline) = (s[start] != '\'' || escapeRun && newline, false);
             else if (kind == PgTokenKind.Whitespace) newline |= s.AsSpan(start, i - start).IndexOfAny('\n', '\r') >= 0;
             else if (kind != PgTokenKind.Comment || s[start] != '-') escapeRun = false;

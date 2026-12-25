@@ -2,6 +2,7 @@
 // OracleSplitter and OracleLanguageService.Binds, held to the same answers by one fixture both suites read
 // (__tests__/fixtures/oracle-statements.json; OracleEditorSupportTests on the .NET side). The sidecar still decides what
 // runs: this only places the cursor's statement (Execute current statement) and asks for the parameters a run needs.
+import { endsLine, isPlSql, sqlplusCommandAt, startsLine } from "./clientLines";
 import { getStream, type Token } from "./lexer";
 
 export type OracleStatementKind = "sql" | "plsql" | "client";
@@ -15,63 +16,8 @@ export interface OracleStatement {
   code: Token[];
 }
 
-/** SQL*Plus commands: the first word of a line, before any statement text, makes the line a client command. */
-const CLIENT_WORDS = new Set(`ACCEPT ACC APPEND ARCHIVE ATTRIBUTE BREAK BRE BTITLE CLEAR CL COLUMN COL COMPUTE COMP CONNECT CONN COPY
-DEFINE DEF DESCRIBE DESC DISCONNECT DISC EDIT ED EXECUTE EXEC EXIT QUIT GET HELP HOST HO INPUT LIST PASSWORD PAUSE PRINT PROMPT
-PRO RECOVER REMARK REM REPFOOTER REPHEADER RUN SAVE SET SHOW SHO SHUTDOWN SPOOL SPO START STA STARTUP STORE TIMING TTITLE UNDEFINE
-VARIABLE VAR WHENEVER XQUERY`.split(/\s+/));
-/** `SET x` forms that are SQL, not SQL*Plus. */
-const SQL_SET_WORDS = new Set(["TRANSACTION", "ROLE", "CONSTRAINT", "CONSTRAINTS"]);
-const PLSQL_UNITS = new Set(["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "LIBRARY", "JAVA"]);
-const CREATE_MODIFIERS = new Set(["EDITIONABLE", "NONEDITIONABLE", "EDITIONING", "FORCE", "NOFORCE", "SHARING", "AND", "RESOLVE", "COMPILE", "NO", "OR"]);
-
 const isWord = (t: Token | undefined, w?: string) => !!t && (t.kind === "keyword" || t.kind === "ident") && (w === undefined || t.upper === w);
 const isPunct = (t: Token, v: string) => t.kind === "punct" && t.value === v;
-
-/** A position with only spaces, tabs and carriage returns between it and the start of its line. */
-function startsLine(text: string, offset: number): boolean {
-  for (let i = offset - 1; i >= 0; i--) {
-    const c = text[i];
-    if (c === "\n") return true;
-    if (c !== " " && c !== "\t" && c !== "\r") return false;
-  }
-  return true;
-}
-
-function endsLine(text: string, offset: number): boolean {
-  for (let i = offset; i < text.length; i++) {
-    const c = text[i];
-    if (c === "\n") return true;
-    if (c !== " " && c !== "\t" && c !== "\r") return false;
-  }
-  return true;
-}
-
-/** The unit kind from its first words: anonymous blocks, stored PL/SQL, `TYPE BODY`, `WITH FUNCTION` (OracleSplitter.IsPlSql). */
-export function isPlSql(code: Token[]): boolean {
-  if (!code.length) return false;
-  const first = code[0];
-  if (isWord(first, "DECLARE") || isWord(first, "BEGIN") || (first.kind === "operator" && first.value === "<<")) return true;
-  if (isWord(first, "WITH")) return isWord(code[1], "FUNCTION") || isWord(code[1], "PROCEDURE");
-  if (!isWord(first, "CREATE")) return false;
-  let i = 1;
-  if (isWord(code[i], "OR") && isWord(code[i + 1], "REPLACE")) i += 2;
-  while (i < code.length && isWord(code[i]) && CREATE_MODIFIERS.has(code[i].upper)) i++;
-  if (i >= code.length) return false;
-  if (isWord(code[i], "TYPE")) return isWord(code[i + 1], "BODY");
-  return isWord(code[i]) && PLSQL_UNITS.has(code[i].upper);
-}
-
-function isClientStart(T: Token[], i: number): boolean {
-  const t = T[i];
-  if (t.kind === "operator" && (t.value[0] === "@" || t.value[0] === "!")) return true;
-  if (!isWord(t) || !CLIENT_WORDS.has(t.upper)) return false;
-  if (t.upper === "SET") {
-    const next = T[i + 1];
-    return !(next && isWord(next) && SQL_SET_WORDS.has(next.upper));
-  }
-  return true;
-}
 
 /** The statements of an Oracle script, as SQL*Plus and the sidecar draw them. Never throws. */
 export function oracleStatements(text: string): OracleStatement[] {
@@ -94,16 +40,9 @@ export function oracleStatements(text: string): OracleStatement[] {
       close();
       continue;
     }
-    if (!code.length && startsLine(src, t.start) && isClientStart(T, i)) {
+    const end = code.length ? -1 : sqlplusCommandAt(src, t, T[i + 1]);
+    if (end >= 0) {
       // To the end of its line; a trailing "-" continues it on the next one.
-      let end = t.start;
-      for (;;) {
-        const nl = src.indexOf("\n", end);
-        const lineEnd = nl < 0 ? src.length : nl;
-        end = lineEnd;
-        if (src.slice(t.start, lineEnd).trimEnd().endsWith("-") && nl >= 0) { end = nl + 1; continue; }
-        break;
-      }
       let raw = src.slice(t.start, end).trimEnd();
       if (raw.endsWith(";")) raw = raw.slice(0, -1).trimEnd();
       const own: Token[] = [];

@@ -31,7 +31,7 @@ public sealed class PgReferenceFinder : IReferenceFinder
     {
         // Straight from the tokenizer's list: a filtered copy of the code tokens and a LINQ pass over it were a fifth of a
         // search (Phase 2 slice 1a, dotnet-trace on 550 views), paid back to keep the scoped search as cheap as the flat one.
-        var raw = PgTokenizer.Tokenize(text);
+        var raw = PgTokenizer.Script(text);
         var code = 0;
         var plpgsql = false;
         var language = false;

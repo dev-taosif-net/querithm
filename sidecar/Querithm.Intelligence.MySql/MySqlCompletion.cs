@@ -91,7 +91,7 @@ public static class MySqlCompletion
         DocumentKey = LexKey(k.Item1),
         Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = k.Item2,
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,
-        Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
+        Client = ClientSyntax.MySql, Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
         StartState = static st => st is Started s ? s.Delimiter : "", StatementsFrom = (text, _, delimiter) => Statements(text, k.Item1, delimiter),
         Unquote = Unquote, Delimit = MySqlTokenizer.Quote, NamedArguments = false, MultiTableUpdate = true, DmlModifiers = Modifiers,
         StringAliases = true, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true, QueryHasAnySchema = true, AsOfClause = true, // TiDB's stale read; OF is reserved on MySQL

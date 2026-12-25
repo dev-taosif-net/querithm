@@ -312,6 +312,9 @@ public sealed class PgCompletionRules
     /// </summary>
     public Func<string, string, int, int, bool>? SameInPart { get; init; }
 
+    /// <summary>Whose lines <see cref="Tokenize"/> ends strings and comments at: a document is not read in part from the middle of one.</summary>
+    public ClientSyntax Client { get; init; }
+
     /// <summary>
     /// The text that, anywhere after a token, would make it another one — else null: ClickHouse reads <c>$tag$</c> as a name
     /// only while no <c>$tag$</c> follows. A document read in part looks for it (§14 #5g). Null: no token depends on text
@@ -365,7 +368,7 @@ public sealed class PgCompletionRules
         IsReserved = w => PgSplitter.Reserved.Contains(w),
         IsPlain = s => s.Length > 0 && (char.IsAsciiLetterLower(s[0]) || s[0] == '_') && s.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '_' or '$')
                        && !PgSplitter.Reserved.Contains(s),
-        DollarBodiesAreCode = true, Tokenize = PgTokenizer.Tokenize, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
+        DollarBodiesAreCode = true, Client = ClientSyntax.Psql, Tokenize = PgTokenizer.Script, Statements = (_, tokens) => PgTokenizer.Statements(tokens, cockroach),
         // CockroachDB: a CTE sees only the ones before it, WITH RECURSIVE or not (measured on v26.2.13).
         RecursiveForwardReference = !cockroach, ViewNullUnknown = true, AsOfClause = cockroach, ShorterNameAnswers = cockroach, OtherDatabases = cockroach ? OtherDatabaseNames.BeforeSchema : OtherDatabaseNames.None,
         BuiltinTypes =

@@ -438,7 +438,7 @@ public sealed class DuckDbLanguageService : IDialectService
     static PgCompletionRules CreateRules(string s) => new()
     {
         Id = "duckdb:" + s.ToLowerInvariant(), Dialect = Dialect.DuckDb, DocumentKey = "duckdb", StarExpressions = true, Names = StringComparer.OrdinalIgnoreCase, FoldsUnquoted = false, DefaultSchema = s,
-        IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false, Tokenize = DuckDbTokenizer.Tokenize, Statements = (_, tokens) => DuckDbTokenizer.Split(tokens),
+        IsReserved = ReservedWords.Contains, IsPlain = Plain, DollarBodiesAreCode = false, Client = ClientSyntax.Dot, Tokenize = DuckDbTokenizer.Tokenize, Statements = (_, tokens) => DuckDbTokenizer.Split(tokens),
         SameInPart = DuckDbTokenizer.SameInPart,
         // FROM t, (SELECT t.x) s and JOIN (SELECT t.x …) d both run: DuckDB's derived tables see the items before them.
         // INSERT OR REPLACE / OR IGNORE INTO t: the conflict clause stands before INTO.

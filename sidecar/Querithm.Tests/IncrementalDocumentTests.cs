@@ -228,11 +228,40 @@ public class IncrementalDocumentTests
     [InlineData("mysqldump", 15)]
     [InlineData("duckdb", 16)]
     [InlineData("sqlite", 17)]
-    public void Any_edit_reads_in_part_exactly_what_a_whole_read_gives(string engine, int seed)
+    public void Any_edit_reads_in_part_exactly_what_a_whole_read_gives(string engine, int seed) => EditAtRandom(engine, seed, Script(engine, 48_000), Inserts);
+
+    /// <summary>
+    /// A client's lines and ClickHouse's rows (ClientLinesTests): a string or comment ends with them, which a part of the script
+    /// read on its own has to see as the whole does, also when the edit is far above on the same line.
+    /// </summary>
+    [Theory]
+    [InlineData("pg", 21)]
+    [InlineData("cockroach", 22)]
+    [InlineData("mysql", 23)]
+    [InlineData("tidb", 24)]
+    [InlineData("oracle", 25)]
+    [InlineData("sqlite", 26)]
+    [InlineData("duckdb", 27)]
+    [InlineData("clickhouse", 28)]
+    public void Any_edit_around_lines_that_are_no_sql_reads_in_part_as_a_whole_read(string engine, int seed)
+    {
+        var line = engine switch
+        {
+            "pg" or "cockroach" => "\\echo it's {0}; don't\nSELECT {0} \\gset it's\n",
+            "mysql" or "tidb" => "\\! echo it's {0}; don't\nsource it's.sql\nSELECT {0}\\G SELECT 'a\nb';\n",
+            "oracle" => "REM it's {0}; don't\nPROMPT it's -\n one's /* line\n",
+            "clickhouse" => "INSERT INTO t FORMAT TSV\n{0}\tit's\n;\nINSERT INTO t FORMAT CSV {0},it's;\n",
+            _ => ".print it's {0}; don't\n",
+        };
+        var script = new StringBuilder();
+        for (var i = 0; script.Length < 48_000; i++) script.Append(Unit(engine, i)).Append(string.Format(System.Globalization.CultureInfo.InvariantCulture, line, i));
+        EditAtRandom(engine, seed, script.ToString(), [.. Inserts, "\\", "\n\\echo it's", "\n.", "\n.x ", "\nsystem ", "\nREM ", "\nSET ", " -\n", " format TSV\n", "INSERT INTO t FORMAT x ", "\n;\n", ";", ";", "'", "'"]);
+    }
+
+    static void EditAtRandom(string engine, int seed, string text, string[] inserts)
     {
         var rules = Rules(engine);
         var random = new Random(seed);
-        var text = Script(engine, 48_000);
         var docId = $"incremental-{engine}-{seed}-{Guid.NewGuid()}";
         using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
         var before = PgDocument.IncrementalBuilds;
@@ -249,7 +278,7 @@ public class IncrementalDocumentTests
                     at = random.Next(text.Length + 1);
                     text = text.Insert(at, piece);
                     break;
-                case 0 or 1: text = text.Insert(at, Inserts[random.Next(Inserts.Length)]); break;
+                case 0 or 1: text = text.Insert(at, inserts[random.Next(inserts.Length)]); break;
                 case 2: text = text.Remove(Math.Min(at, text.Length - 1), Math.Min(1 + random.Next(6), text.Length - Math.Min(at, text.Length - 1))); break;
                 default:
                     // Typing a word, as a keystroke at a time.
