@@ -964,26 +964,29 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     public void A_deeply_nested_script_is_read_in_one_pass(string open, int depth)
     {
         ReadNested(open, 100); // compiled
-        var quarter = ReadNested(open, depth / 4);
-        var whole = ReadNested(open, depth);
+        TimeSpan quarter = ReadNested(open, depth / 4), whole = ReadNested(open, depth);
         output.WriteLine($"{open}x {depth / 4}: {quarter.TotalMilliseconds:0.0} ms, x {depth}: {whole.TotalMilliseconds:0.0} ms");
         // Four times the depth takes four times as long; a second look at every level would take sixteen times.
         Assert.InRange(whole, TimeSpan.Zero, TestTime.Of(8 * quarter + TimeSpan.FromMilliseconds(200)));
     }
 
+    /// <summary>The least of five readings: a pause of the machine lengthens one of them, not the work (CI, 2026-12-25: 259 ms once).</summary>
     static TimeSpan ReadNested(string open, int depth)
     {
         var close = open switch { "BEGIN " => " END", "BEGIN TRY " => " END TRY BEGIN CATCH PRINT 1 END CATCH", _ => "" };
         var parsed = DeepStack.Run(() => TSqlParsing.ParseUncached(string.Concat(Enumerable.Repeat(open, depth)) + "COMMIT" + string.Concat(Enumerable.Repeat(close, depth))));
         Assert.Empty(parsed.Errors);
-        var effect = new BatchEffect(inTransaction: true);
-        var time = System.Diagnostics.Stopwatch.StartNew();
-        var reading = new Thread(() => TSqlBatchEffect.Read(parsed, effect), maxStackSize: 256 * 1024) { IsBackground = true };
-        reading.Start();
-        Assert.True(reading.Join(TestTime.Of(TimeSpan.FromSeconds(5))), "not one pass");
-        time.Stop();
-        Assert.True(effect.CommitsEarlierWork);
-        return time.Elapsed;
+        return Enumerable.Range(0, 5).Min(_ =>
+        {
+            var effect = new BatchEffect(inTransaction: true);
+            var time = System.Diagnostics.Stopwatch.StartNew();
+            var reading = new Thread(() => TSqlBatchEffect.Read(parsed, effect), maxStackSize: 256 * 1024) { IsBackground = true };
+            reading.Start();
+            Assert.True(reading.Join(TestTime.Of(TimeSpan.FromSeconds(5))), "not one pass");
+            time.Stop();
+            Assert.True(effect.CommitsEarlierWork);
+            return time.Elapsed;
+        });
     }
 
     [Theory, MemberData(nameof(Engines))]
