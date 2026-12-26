@@ -23,7 +23,7 @@ import { setChartSpec, setResultChart } from "./resultViews";
 import type { ChartSpec } from "../charts/chartSpec";
 import { Icon, type IconName } from "../app/icons";
 import type { MenuEntry } from "../app/ToolbarMenu";
-import { Chips, MenuButton, PanelFooter, PanelIconButton, PanelRow, Seg, SplitButton, usePanelWidth, type ChipModel } from "../app/panelKit";
+import { Chips, MenuButton, PanelFooter, PanelIconButton, PanelRow, Seg, SplitButton, useChipModels, usePanelWidth, type ChipModel } from "../app/panelKit";
 import { isFinal, isLatestRun, ledgerItems, lineOf, previousRun, selectPatch, selectedItem, type LedgerItem } from "./ledger";
 import { RunNotice } from "./RunNotice";
 import { revealEditorLine } from "./reveal";
@@ -78,6 +78,12 @@ export function selectedExportText(rs: ArrowResultSet, cols: readonly number[]):
   return { lead, title: `Only ${names.length === 1 ? "this column" : "these columns"}, left to right: ${listed}` };
 }
 
+/** Whether two items of one key make the same chip. */
+const sameItem = (a: LedgerItem, b: LedgerItem) =>
+  a.kind === "set"
+    ? b.kind === "set" && a.rows === b.rows && a.delta === b.delta && a.complete === b.complete && a.truncated === b.truncated && a.interrupted === b.interrupted
+    : b.kind === "error" && a.message === b.message;
+
 /** A ledger item as a chip. */
 export function chipOf(item: LedgerItem): ChipModel {
   if (item.kind === "set") {
@@ -88,7 +94,7 @@ export function chipOf(item: LedgerItem): ChipModel {
       // Written when the chip is drawn or listed: a ledger of thousands draws only the chips around the view.
       get text() { return `${rowsText(item.rows)}${state}`; },
       get aria() {
-        return `Result set ${item.resultIndex + 1}, ${rowsText(item.rows)}${item.truncated ? ", row limit reached" : item.complete ? "" : ", still loading"}${delta ? `, ${delta} since the previous run` : ""}`;
+        return `Result set ${item.resultIndex + 1}, ${rowsText(item.rows)}${item.interrupted ? ", stopped" : item.truncated ? ", row limit reached" : item.complete ? "" : ", still loading"}${delta ? `, ${delta} since the previous run` : ""}`;
       },
     };
   }
@@ -125,6 +131,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const prevId = previousRun(tab, executionId);
   const prevView = useExecutions((s) => (prevId ? s.views[prevId] : undefined));
   const items = ledgerItems(view, data, prevId ? { view: prevView, data: executionData.get(prevId) } : undefined);
+  const chips = useChipModels(items, sameItem, chipOf);
   const item = selectedItem(items, tab);
   const rs = item?.kind === "set" ? data?.byIndex(item.resultIndex) : undefined;
   // Sorting and filtering notify the shown set itself (not the execution): follow it too, at the same pace.
@@ -449,7 +456,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     <Chips
       key={executionId}
       label="Result sets and errors"
-      chips={items.map(chipOf)}
+      chips={chips}
       selected={item?.key}
       compared={tab.compare && tab.compare.executionId === executionId ? `s${tab.compare.resultIndex}` : undefined}
       onSelect={select}

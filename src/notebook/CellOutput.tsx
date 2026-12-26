@@ -28,7 +28,7 @@ const rowsText = (n: number) => `${NUMBER.format(n)} row${n === 1 ? "" : "s"}`;
 const chipOf = ({ index, rowCount, interrupted, truncated, complete }: ArrowResultSet): ChipModel => ({
   key: `s${index}`, n: String(index + 1), icon: "results",
   get text() { return `${rowsText(rowCount)}${interrupted ? " · stopped" : truncated ? " · limit" : complete ? "" : "…"}`; },
-  get aria() { return `Result set ${index + 1}, ${rowsText(rowCount)}${truncated ? ", row limit reached" : complete ? "" : ", still loading"}`; },
+  get aria() { return `Result set ${index + 1}, ${rowsText(rowCount)}${interrupted ? ", stopped" : truncated ? ", row limit reached" : complete ? "" : ", still loading"}`; },
 });
 
 /** How far outside the notebook's scroll view a cell's grid or chart stays mounted (H2: only cells near the view hold one). */

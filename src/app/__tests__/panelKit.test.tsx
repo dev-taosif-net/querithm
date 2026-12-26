@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import "./domPolyfills";
-import { Chips, CHIPS_ALL, CHIPS_DRAWN, ledgerListItems, PanelRow, PanelWidthContext, Seg, useWidthBucket, widthBucket, type ChipModel, type PanelWidth } from "../panelKit";
+import { Chips, CHIPS_ALL, CHIPS_DRAWN, ledgerListItems, PanelRow, PanelWidthContext, Seg, useChipModels, useWidthBucket, widthBucket, type ChipModel, type PanelWidth } from "../panelKit";
 import { Profiler, useRef, useState } from "react";
 import { stubLedgerLayout } from "./ledgerLayout";
 import { revealLeft } from "../ledgerStrip";
@@ -617,6 +617,30 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
     expect(within(tools as HTMLElement).getByRole("button", { name: "Export" })).toBeTruthy();
     expect(document.querySelector("[data-q-panel-row=ledger] [role=tablist]")).toBeTruthy();
     for (const r of document.querySelectorAll("[data-q-panel-row]")) expect(r.className).not.toMatch(/flex-wrap/);
+  });
+
+  it("useChipModels: an item that did not change keeps its chip, so its texts are not written again", () => {
+    const written: string[] = [];
+    const chipOf = (i: { key: string; rows: number }): ChipModel => ({ key: i.key, n: "1", icon: "results", aria: i.key, get text() { written.push(i.key); return `${i.rows}`; } });
+    const same = (a: { rows: number }, b: { rows: number }) => a.rows === b.rows;
+    let got: ChipModel[] = [];
+    const Strip = ({ items, sel }: { items: { key: string; rows: number }[]; sel: string }) => {
+      got = useChipModels(items, same, chipOf);
+      return <PanelWidthContext.Provider value="wide"><Chips label="L" chips={got} selected={sel} onSelect={() => {}} /></PanelWidthContext.Provider>;
+    };
+    const items = (rows: number) => Array.from({ length: 50 }, (_, i) => ({ key: `s${i}`, rows: i === 3 ? rows : 1 }));
+    const { rerender } = render(<Strip items={items(1)} sel="s0" />);
+    const first = got;
+    written.length = 0;
+    rerender(<Strip items={items(1)} sel="s1" />);
+    expect(got.every((c, i) => c === first[i])).toBe(true);
+    expect(written.sort()).toEqual(["s0", "s1"]); // the two that the selection changes
+    rerender(<Strip items={items(9)} sel="s1" />);
+    expect(got.map((c, i) => c === first[i]).indexOf(false)).toBe(3);
+    expect(screen.getAllByRole("tab")[3].textContent).toContain("9");
+    // Fewer items, and another key in a place: no chip of another item.
+    rerender(<Strip items={items(9).slice(5, 8)} sel="s5" />);
+    expect(got.map((c) => c.key)).toEqual(["s5", "s6", "s7"]);
   });
 
   it("chips that arrive while rows stream split the row once; it never goes back within the run, and a measure that changes nothing renders nothing", () => {

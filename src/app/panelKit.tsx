@@ -629,9 +629,22 @@ interface ChipProps {
   acts: ChipActs;
 }
 const CHIP_FIELDS = ["key", "n", "icon", "text", "meta", "delta", "error", "aria", "title"] as const satisfies readonly (keyof ChipModel)[];
-/** The callers build their chips anew with every render: compared by what they say. */
+/** A chip built anew is compared by what it says. */
 const sameChip = (a: ChipProps, b: ChipProps) =>
-  a.index === b.index && a.of === b.of && a.on === b.on && a.compared === b.compared && a.stop === b.stop && a.acts === b.acts && CHIP_FIELDS.every((f) => a.chip[f] === b.chip[f]);
+  a.index === b.index && a.of === b.of && a.on === b.on && a.compared === b.compared && a.stop === b.stop && a.acts === b.acts
+  && (a.chip === b.chip || CHIP_FIELDS.every((f) => a.chip[f] === b.chip[f]));
+
+/**
+ * The chips of `items`. An item that is the `same` as in the last draw keeps its chip, so a selection among 500 writes and
+ * compares no text of theirs. `same` compares items of one key; the items must be copies, not objects that change.
+ */
+export function useChipModels<T extends { key: string }>(items: readonly T[], same: (a: T, b: T) => boolean, chipOf: (item: T) => ChipModel): ChipModel[] {
+  const last = useRef<{ items: readonly T[]; chips: ChipModel[] }>({ items: [], chips: [] });
+  const { items: were, chips: had } = last.current;
+  const chips = items.map((it, i) => (i < were.length && were[i].key === it.key && same(were[i], it) ? had[i] : chipOf(it)));
+  last.current = { items, chips };
+  return chips;
+}
 
 /** One chip of the strip. Up to 500 of them stand there: a selection, a scroll or a batch of rows draws again only the ones it changes. */
 const Chip = memo(function Chip({ chip: c, index, of, on, compared: cmp, stop, acts }: ChipProps) {

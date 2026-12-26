@@ -108,6 +108,9 @@ describe("a cell with several result sets", () => {
       act(() => { data.notify(); vi.advanceTimersByTime(250); });
       expect(chip().getAttribute("aria-label")).toBe("Result set 2, 7 rows");
       expect(chip().textContent).toContain("7 rows");
+      Object.assign(growing, { complete: false, interrupted: true });
+      act(() => { data.notify(); vi.advanceTimersByTime(250); });
+      expect(chip().getAttribute("aria-label")).toBe("Result set 2, 7 rows, stopped");
     } finally {
       vi.useRealTimers();
     }
