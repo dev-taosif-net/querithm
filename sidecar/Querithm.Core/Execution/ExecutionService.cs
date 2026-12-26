@@ -724,6 +724,7 @@ public sealed class ExecutionService : IAsyncDisposable
         var progress = new RunProgress();
         // The connection's loss was told of, and what it means for the tab's own transaction (null: nothing to say).
         var lossTold = false;
+        var outcomeSaid = false; // the engine itself told what became of the statement that ran last
         var tunnelTold = false;
         string? transactionGone = null, rowsKept = null;
         var beginsItself = false; // autocommit may be off since an earlier run on the connection
@@ -781,6 +782,7 @@ public sealed class ExecutionService : IAsyncDisposable
         // Cancelled, and the statement had its answer: it may be done.
         void TellAnswered(string text)
         {
+            if (outcomeSaid) return;
             var wrote = ReadBatch(text)?.Wrote;
             if (wrote == Contract.Providers.WriteEffect.Write) Tell(WriteAnsweredCancel);
             else if (wrote == Contract.Providers.WriteEffect.Possible && !exec.InRows) Tell(MayWriteAnsweredCancel); // a query stopped among its rows is not done
@@ -880,6 +882,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 int? editorLine = m.Line is > 0 && b != null ? b.StartLine + m.Line.Value - 1 + lineOffset : null;
                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, b, m.Line, m.Column) : null;
                 var first = m.Severity == Severity.Error && firstError == null;
+                outcomeSaid |= m.SaysOutcome;
                 if (m.Severity == Severity.Error)
                 {
                     hadError = true;
@@ -936,6 +939,7 @@ public sealed class ExecutionService : IAsyncDisposable
                         try
                         {
                             if (counted) messages.Stop();
+                            outcomeSaid = false;
                             progress.Sent(batch);
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit,
                                 session.Provider.Traits.AnswerSettlesStatement ? () => progress.Answered(batch, failed: false) : null, ct).ConfigureAwait(false);

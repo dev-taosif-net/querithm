@@ -651,6 +651,10 @@ public enum StorageClass : byte { Null = 0, Integer = 1, Real = 2, Text = 3, Blo
 /// Failed. False by default: other after-batch rows are shown only (MySQL's SHOW WARNINGS may still list an earlier statement's
 /// error, such as a cancelled query's 1317, after a statement that does not clear the diagnostics area — D4 S13).
 /// </param>
+/// <param name="SaysOutcome">
+/// It says what became of the statement (Cassandra: "applied", "not applied", "done"), so a run that was cancelled at the same
+/// moment adds no guess of its own.
+/// </param>
 public sealed record ProviderMessage(
     Severity Severity,
     string Message,
@@ -660,4 +664,5 @@ public sealed record ProviderMessage(
     int? State = null,
     int? Class = null,
     int? Column = null,
-    bool FailsRun = false);
+    bool FailsRun = false,
+    bool SaysOutcome = false);

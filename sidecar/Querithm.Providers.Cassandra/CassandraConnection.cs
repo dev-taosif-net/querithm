@@ -95,10 +95,11 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         }
     }
 
-    internal void Warn(string text)
+    /// <param name="outcome">The text says what became of the statement (<see cref="ProviderMessage.SaysOutcome"/>).</param>
+    internal void Warn(string text, bool outcome = false)
     {
         foreach (var listener in _listeners.Values)
-            try { listener(new ProviderMessage(Severity.Warning, text)); } catch { /* a listener's own failure is not the statement's */ }
+            try { listener(new ProviderMessage(Severity.Warning, text, SaysOutcome: outcome)); } catch { /* a listener's own failure is not the statement's */ }
     }
 
     // ---------------------------------------------------------------- open
@@ -481,8 +482,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         {
             while (!await SchemaAgreesAsync(limit.Token).ConfigureAwait(false))
             {
-                if (waited.Elapsed + AgreementPause > AgreementLimit) { Warn(CassandraErrors.NotAgreed); return; }
-                if (command.StopRequested) { Warn(CassandraErrors.AgreementUnknown); return; }
+                if (waited.Elapsed + AgreementPause > AgreementLimit) { Warn(CassandraErrors.NotAgreed, outcome: true); return; }
+                if (command.StopRequested) { Warn(CassandraErrors.AgreementUnknown, outcome: true); return; }
                 await Task.Delay(AgreementPause, limit.Token).ConfigureAwait(false);
             }
         }
@@ -491,7 +492,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
             // The server went away, or did not answer within the limit here; a Cancel, a refusal or a reply without sense is no loss.
             _lossUntold = ex is not (CassandraProtocolException or CassandraServerException) && State != ConnectionState.Open && !ct.IsCancellationRequested && !command.StopRequested;
-            Warn(CassandraErrors.AgreementUnknown);
+            Warn(CassandraErrors.AgreementUnknown, outcome: true);
         }
     }
 
