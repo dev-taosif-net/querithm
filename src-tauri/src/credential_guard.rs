@@ -44,12 +44,13 @@ pub fn same_endpoint(a: &Value, b: &Value) -> bool {
     key(a) == key(b)
 }
 
-/// Serialize saves, deletes and secret injection for one profile across the entire RPC, including its awaits.
+/// Serialize saves, deletes, file revokes and secret injection for one profile across the entire RPC, including its awaits:
+/// no tab opens on a profile while its tabs are being closed.
 /// Dead gates are weak references and are removed on the next operation; other profiles never wait on this one.
 pub async fn lock_profile(method: &str, params: &Value) -> Option<OwnedMutexGuard<()>> {
     let key = match method {
         "profile.save" => "id",
-        "profile.delete" | "session.open" | "profile.test" => "profileId",
+        "profile.delete" | "grant.revoke" | "session.open" | "profile.test" => "profileId",
         _ => return None,
     };
     let id = params.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())?;
@@ -182,5 +183,18 @@ mod tests {
         drop(other);
         drop(held);
         assert!(waiting.await.unwrap().is_some());
+    }
+
+    /// A tab opened while the last ones close kept the revoked file open.
+    #[tokio::test]
+    async fn no_tab_opens_while_a_delete_or_a_revoke_closes_the_profiles_tabs() {
+        for closing in ["profile.delete", "grant.revoke"] {
+            let held = lock_profile(closing, &json!({"profileId": closing})).await.expect("the profile's gate");
+            let opening = tokio::spawn(async move { lock_profile("session.open", &json!({"profileId": closing})).await });
+            tokio::task::yield_now().await;
+            assert!(!opening.is_finished(), "{closing}");
+            drop(held);
+            assert!(opening.await.unwrap().is_some());
+        }
     }
 }

@@ -370,8 +370,9 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public async Task ProfileDelete(ProfileRef p)
     {
         if (string.IsNullOrEmpty(p?.ProfileId)) throw QuerithmException.Invalid("profile.delete needs a profileId.");
-        await CloseProfileSessionsAsync(p.ProfileId, () => new QuerithmException("profileBusy",
-            "A tab on this connection has an open transaction or a running query. Commit or roll back (or cancel the query) first, then delete the profile."));
+        await CloseProfileSessionsAsync(p.ProfileId, "profileBusy",
+            "A tab on this connection has an open transaction or a running query. Commit or roll back (or cancel the query) first, then delete the profile.",
+            "Querithm is still reading from a tab on this connection (a metadata refresh or a data compare). Wait until that is done, or close the tab, then delete the profile.");
         await s.Monitors.StopForProfileAsync(p.ProfileId);
         s.Sessions.ForgetProfile(p.ProfileId);
         s.Sessions.ForgetProdConfirms(p.ProfileId);
@@ -632,30 +633,44 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public async Task<GrantRevokeResult> GrantRevoke(GrantRevokeParams p)
     {
         if (string.IsNullOrEmpty(p?.ProfileId)) throw QuerithmException.Invalid("grant.revoke needs a profileId.");
-        var closed = await CloseProfileSessionsAsync(p.ProfileId, () => new QuerithmException("grantBusy",
-            "A tab on this file has an open transaction or a running query. Commit or roll back (or cancel the query) and close the tab first."));
+        var closed = await CloseProfileSessionsAsync(p.ProfileId, "grantBusy",
+            "A tab on this file has an open transaction or a running query. Commit or roll back (or cancel the query) and close the tab first.",
+            "Querithm is still reading from a tab on this file (a metadata refresh or a data compare). Wait until that is done, or close the tab, then try again.");
         s.Sessions.ForgetFileGrant(p.ProfileId);
         s.Objects.InvalidateCapabilities();
         return new GrantRevokeResult { ClosedSessions = closed };
     }
 
     /// <summary>
-    /// Closes every session of the profile, or none: refused with <paramref name="busy"/> while any has an open or unknown
-    /// transaction or a running query (the tab-close Commit / Roll back / Cancel prompt handles those first, §6 rule 5).
+    /// Closes every session of the profile, or none: refused with <paramref name="code"/> and <paramref name="users"/> while any
+    /// has an open or unknown transaction or a running query (the tab-close Commit / Roll back / Cancel prompt handles those
+    /// first, §6 rule 5), and with <paramref name="own"/> while Querithm's own work on one does not end.
     /// Each session's execution lock is taken before anything closes, so no query starts in between.
     /// </summary>
-    async Task<int> CloseProfileSessionsAsync(string profileId, Func<QuerithmException> busy)
+    async Task<int> CloseProfileSessionsAsync(string profileId, string code, string users, string own)
     {
         var locked = new List<Core.Sessions.Session>();
         var waited = System.Diagnostics.Stopwatch.StartNew();
+        // Looked up again after each wait: a tab opened meanwhile uses the profile too.
+        IEnumerable<Core.Sessions.Session> Open() => s.Sessions.All.Where(t => t.Profile.Id == profileId && !t.Closed);
+        bool InUse() => Open().Any(t => t.ActiveExecutionId != null || t.TxState != TxState.None);
         try
         {
-            // Looked up again after each wait: a tab opened meanwhile uses the profile too.
-            while (s.Sessions.All.FirstOrDefault(t => t.Profile.Id == profileId && !t.Closed && !locked.Contains(t)) is { } x)
+            // Every tab is asked before any is waited for: a query in the last one is said now, not after the first one's catalog read.
+            while (InUse())
             {
-                if (!await TakeIdleAsync(x, waited)) throw busy();
+                if (waited.Elapsed >= BusyGrace) throw new QuerithmException(code, users);
+                await Task.Delay(20);
+            }
+            while (Open().FirstOrDefault(t => !locked.Contains(t)) is { } x)
+            {
+                while (!await x.ExecLock.WaitAsync(BusyGrace))
+                {
+                    if (InUse()) throw new QuerithmException(code, users);
+                    if (waited.Elapsed >= OwnWorkLimit) throw new QuerithmException(code, own);
+                }
                 locked.Add(x);
-                if (x.ActiveExecutionId != null || x.TxState != TxState.None) throw busy();
+                if (x.ActiveExecutionId != null || x.TxState != TxState.None) throw new QuerithmException(code, users);
             }
             foreach (var x in locked)
             {
@@ -671,24 +686,14 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
         return locked.Count;
     }
 
+    /// <summary>What a run that just reported done may need to let go of its tab; a query or a transaction still there then is refused.</summary>
     static readonly TimeSpan BusyGrace = TimeSpan.FromMilliseconds(500);
 
-    /// <summary>How long closing a profile's tabs waits in all for Querithm's own work on them. Settable for tests.</summary>
-    internal TimeSpan OwnWorkLimit { get; set; } = TimeSpan.FromSeconds(10);
-
     /// <summary>
-    /// The tab's execution lock, or false for a running query or an open transaction: neither is waited for longer than a run that
-    /// just reported done needs to let go. Querithm's own read of the catalog holds the lock too, on a tab with one connection
-    /// (SQLite, DuckDB): the user sees nothing running then, so that one is waited for.
+    /// How long closing a profile's tabs waits in all for Querithm's own work on them: its read of the catalog holds the lock of
+    /// a tab with one connection (SQLite, DuckDB), and the user sees nothing running then. Settable for tests.
     /// </summary>
-    async Task<bool> TakeIdleAsync(Core.Sessions.Session x, System.Diagnostics.Stopwatch waited)
-    {
-        while (true)
-        {
-            if (await x.ExecLock.WaitAsync(BusyGrace)) return true;
-            if (x.ActiveExecutionId != null || x.TxState != TxState.None || waited.Elapsed >= OwnWorkLimit) return false;
-        }
-    }
+    internal TimeSpan OwnWorkLimit { get; set; } = TimeSpan.FromSeconds(10);
 
     public async Task SessionClose(SessionCloseParams p)
     {
