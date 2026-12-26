@@ -140,7 +140,7 @@ export interface Settings {
    * another (as SSMS shows them), or side by side. New tabs use it; each tab can choose its own in the Results tools.
    */
   resultLayout: "tabs" | "stacked" | "side";
-  /** CSV and TSV exports put `'` before a text that a spreadsheet would run as a formula (src/results/export.worker.ts guardFormula). */
+  /** CSV and TSV exports put `'` before a text that a spreadsheet would run as a formula (src/results/formulaGuard.ts), a chart's CSV too. */
   exportFormulaGuard: boolean;
   /** How every diff dialog (Compare with server, the Apply conflict) shows the two texts: side by side, or inline. */
   diffLayout: "sideBySide" | "inline";

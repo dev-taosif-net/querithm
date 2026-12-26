@@ -1394,6 +1394,20 @@ describe("execution notifications", () => {
       vi.useRealTimers();
     }
   });
+  it("a run's first set, while errors before it still wait, stands after them", () => {
+    vi.useFakeTimers();
+    try {
+      const n = A.SHOWN_ONE_BY_ONE + 1; // the last one waits, and the set with it
+      for (let i = 0; i < n; i++) fire("query.message", { executionId: "e1", severity: "error", message: `x${i}` });
+      fire("query.resultSet", { executionId: "e1", resultIndex: 0 });
+      const last = () => ledgerItems(useExecutions.getState().views.e1, { resultSets: [{ index: 0, rowCount: 1, complete: true }] } as never).at(-1)!.key;
+      expect(last()).toBe("s0");
+      vi.advanceTimersByTime(250);
+      expect(last()).toBe("s0");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("errors without result sets, one notification each, wait past the first ones as well; the log cleared meanwhile stays cleared", () => {
     vi.useFakeTimers();
     try {

@@ -1361,7 +1361,7 @@ function receiveResultSet(executionId: string, resultIndex: number, edit: Result
   else {
     waitingFor(executionId).sets.push(set);
     // Its rows may be drawn before it is applied, and errors that come after it are in the run's list at once: in place, as they are.
-    if (view?.setAfter) view.setAfter[resultIndex] = set.after;
+    if (view) (view.setAfter ??= {})[resultIndex] = set.after;
   }
 }
 
