@@ -214,6 +214,16 @@ static class SqlLexer
                 toks.Add(new Tok(TK.Variable, start, i - start, null));
                 continue;
             }
+            // A money literal, $1.50: digits and dots, so a word may follow it without a space. The server reads $1DROP TABLE t as a
+            // DROP, and $1END as an END: no exponent, though ScriptDom takes one. Told by the one character behind the $:
+            // LexIncremental keeps what ends before the character that changed.
+            if (c == '$' && i + 1 < n && (char.IsDigit(s[i + 1]) || s[i + 1] == '.'))
+            {
+                i++;
+                while (i < n && (char.IsDigit(s[i]) || s[i] == '.')) i++;
+                toks.Add(new Tok(TK.Number, start, i - start, null));
+                continue;
+            }
             if (char.IsDigit(c) || (c == '.' && i + 1 < n && char.IsDigit(s[i + 1])))
             {
                 if (c == '0' && i + 1 < n && (s[i + 1] == 'x' || s[i + 1] == 'X'))
