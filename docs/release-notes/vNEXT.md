@@ -67,6 +67,15 @@ Editor and results
 - **The comment commands leave comments that the server runs alone** (hints and `/*! … */`).
 - **A click on a change bar opens Compare with server at that change.**
 - **Selecting many lines no longer holds the window when you let go of the mouse.** In our test with 12,000 lines it took 338 to 577 milliseconds, now about 1.
+- **A run with thousands of results shows all of them.** Before, the last ones could be missing. If some never arrive, Querithm now says how many.
+- **The stacked view opens sooner with thousands of results.** In our test with 20,000 it took about 4 seconds, now less than half a second.
+- **CSV and TSV files can be protected against formulas.** A spreadsheet runs a cell that begins with `=` as a formula. With the new option, Querithm writes such text so that it stays text. It is off until you turn it on.
+- **JSON export keeps every column, in the order of the grid.** Before, a column named like a number moved to the front, and one named `__proto__` was missing.
+- **Exports, Copy, Duplicate and the fill handle keep every byte of a long binary value.** Before, files and copies held only the first 64 bytes, and Duplicate and fill did not take such a value whole. If a file or a copy cannot hold a value whole, Querithm tells you.
+- **Grid: cells that you type very quickly are all kept.** Long values can now be set to NULL, Ctrl+0 (set to NULL) also works in an open cell and on whole columns, and Shift+Enter opens the cell viewer.
+- **A paste that fails half-way changes nothing.** Before, the first cells could stay changed.
+- **PostgreSQL, CockroachDB and ClickHouse: the cell viewer no longer calls an array "Not valid JSON".**
+- **The Dependencies dialog shows each dependency's note.**
 
 Connections, import and compare
 

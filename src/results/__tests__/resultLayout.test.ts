@@ -8,7 +8,7 @@ import { useTabs } from "../../store/tabs";
 import { DEFAULT_GRID_FONT, gridFontOf, useGridFont } from "../gridScale";
 import { gridMetrics, MONO_FALLBACK } from "../../theme/fonts";
 import {
-  chosenLayout, cleanLayout, COLLAPSE_AFTER, fitHeight, heightRange, heightStep, keptPins, MAX_MOUNTED, MAX_PINS, mountedPanes, pinShown, pinUnavailable, setResultLayout,
+  chosenLayout, cleanLayout, COLLAPSE_AFTER, drawnGroups, fitHeight, heightRange, heightStep, keptPins, MAX_MOUNTED, MAX_PINS, mountedPanes, pinShown, pinUnavailable, setResultLayout,
   shownLayout, sideColumns, SIDE_TOO_NARROW, toggleResultMaximized, togglePin,
 } from "../resultLayout";
 
@@ -160,5 +160,18 @@ describe("pins", () => {
     expect(keptPins(pins, ["e2", "e3"])).toEqual([{ executionId: "e2", resultIndex: 0 }]);
     expect(keptPins(pins, ["e3"])).toBeUndefined();
     expect(keptPins(undefined, ["e3"])).toBeUndefined();
+  });
+});
+
+describe("drawnGroups", () => {
+  it("draws every group up to 500 items; above, the ones near the view and those to keep, the first before anything is known", () => {
+    expect([...drawnGroups(120, null, [])]).toEqual([0, 1, 2]);
+    expect(drawnGroups(500, new Set([3]), []).size).toBe(10);
+    expect([...drawnGroups(501, null, [])]).toEqual([0]);
+    expect([...drawnGroups(501, null, [7])]).toEqual([0, 7]);
+    expect([...drawnGroups(20_000, new Set([3, 4]), [399, 4])]).toEqual([3, 4, 399]);
+  });
+  it("a group that is no longer there (the run was replaced by a shorter one) is not drawn", () => {
+    expect([...drawnGroups(600, new Set([11, 12, 300]), [-1, 40])]).toEqual([11]);
   });
 });

@@ -27,7 +27,7 @@ export interface ExportTable {
 function liveTable(rs: ArrowResultSet): ExportTable {
   const cols = rs.columns.slice(0, EXPORT_COLUMNS);
   const rows: (string | null)[][] = [];
-  for (let r = 0; r < Math.min(rs.rowCount, EXPORT_ROWS); r++) rows.push(cols.map((_, c) => rs.textPhysical(r, c)));
+  for (let r = 0; r < Math.min(rs.rowCount, EXPORT_ROWS); r++) rows.push(cols.map((_, c) => rs.shownPhysical(r, c)));
   return { columns: cols.map((c) => c.name), rows, rowCount: rs.rowCount };
 }
 

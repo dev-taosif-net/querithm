@@ -201,6 +201,70 @@ describe("context menu (at a point, with a header and a submenu)", () => {
     }
   });
 
+  // OPEN-ITEMS 2026-12-22 (1) and (2).
+  it("in a window too short for either side it lies whole inside the window; above its trigger it opens upward", () => {
+    const at = (top: number) => ({ top, bottom: top + 22, left: 100, right: 160, width: 60, height: 22, x: 100, y: top, toJSON: () => ({}) }) as DOMRect;
+    const full = window.innerHeight;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => at(60));
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120);
+    try {
+      window.innerHeight = 150; // 52 px above, 60 px below
+      render(<Harness items={make().items} />);
+      let menu = screen.getByRole("menu");
+      expect(menu.style).toMatchObject({ top: `${150 - 120 - 4}px`, bottom: "", maxHeight: "142px" });
+      expect(menu).not.toHaveAttribute("data-up");
+      cleanup();
+      height.mockReturnValue(400); // taller than the window: from edge to edge, and it scrolls
+      render(<Harness items={make().items} />);
+      expect(screen.getByRole("menu").style).toMatchObject({ top: "4px", maxHeight: "142px" });
+      cleanup();
+      height.mockReturnValue(50); // small enough for the room below: its own place, never less than its height
+      render(<Harness items={make().items} />);
+      expect(screen.getByRole("menu").style).toMatchObject({ top: "86px", maxHeight: "60px" });
+      cleanup();
+      window.innerHeight = 480;
+      height.mockReturnValue(300);
+      rect.mockImplementation(() => at(400));
+      render(<Harness items={make().items} />);
+      menu = screen.getByRole("menu");
+      expect(menu.style).toMatchObject({ top: "", bottom: "84px", maxHeight: "392px" });
+      expect(menu).toHaveAttribute("data-up");
+    } finally {
+      window.innerHeight = full;
+      rect.mockRestore();
+      height.mockRestore();
+    }
+  });
+
+  it("an open submenu follows its item while the menu scrolls, and closes when the item is scrolled away", async () => {
+    let itemTop = 200;
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const [top, h] = this.getAttribute("role") === "menu" ? [50, 200] : [itemTop, 28];
+      return { top, bottom: top + h, left: 40, right: 300, width: 260, height: h, x: 40, y: top, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      render(<ContextHarness items={make().items} />);
+      const parent = screen.getByRole("menuitem", { name: /Script as/ });
+      fireEvent.keyDown(parent, { key: "Enter" });
+      parent.focus();
+      fireEvent.keyDown(parent, { key: "ArrowRight" });
+      await new Promise((r) => requestAnimationFrame(() => r(null)));
+      const subMenu = screen.getByRole("menu", { name: "Script as" });
+      expect(subMenu.style.top).toBe("196px");
+      expect(subMenu.contains(document.activeElement)).toBe(true);
+      itemTop = 120;
+      fireEvent.scroll(screen.getByRole("menu", { name: "Actions for dbo.Orders" }));
+      expect(screen.getByRole("menu", { name: "Script as" }).style.top).toBe("116px");
+      itemTop = 10;
+      fireEvent.scroll(screen.getByRole("menu", { name: "Actions for dbo.Orders" }));
+      expect(screen.queryByRole("menu", { name: "Script as" })).toBeNull();
+      expect(document.activeElement).toBe(parent); // the keys go on from there
+      expect(screen.getByRole("menu", { name: "Actions for dbo.Orders" })).toBeInTheDocument();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
   it("is kept inside the window", () => {
     render(<ContextHarness items={make().items} at={{ x: 5000, y: 5000 }} />);
     const menu = screen.getByRole("menu");

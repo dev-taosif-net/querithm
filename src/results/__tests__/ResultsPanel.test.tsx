@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoisted(() => ({
-  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), setNull: vi.fn() },
+  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), setNull: vi.fn(), note: vi.fn((): string | undefined => undefined) },
   chart: { props: null as Record<string, unknown> | null },
   // True: the file was saved (exportResultSet says so; a cancelled save dialog gives false and no row-limit warning).
   exportResultSet: vi.fn(async (..._a: unknown[]) => true),
@@ -21,7 +21,7 @@ vi.mock("../ResultGrid", async (orig) => {
       grid.all.push(props as never);
       if (props.handleRef) {
         grid.props = props as never;
-        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, setNull: grid.setNull };
+        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, setNull: grid.setNull, copyNote: grid.note };
       }
       return <div data-testid="grid" />;
     },
@@ -53,16 +53,16 @@ vi.mock("../../store/ui", async (orig) => ({ ...(await orig<typeof import("../..
 import type { ServerMessage } from "../../ipc/contract";
 import { useExecutions } from "../../store/executions";
 import { useProfiles } from "../../store/profiles";
+import { useSettings } from "../../store/settings";
 import { useTabs } from "../../store/tabs";
 import { useUi } from "../../store/ui";
 import { executionData } from "../model";
-import { Empty, ResultsPanel, useExecutionData } from "../ResultsPanel";
+import { Empty, ResultsPanel } from "../ResultsPanel";
 import { stagings } from "../staging";
 import { stagingFor } from "../gridEdit";
 import { editInfo, makeBatch, ordersSet, registerExecution, view } from "./fixtures";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
-import { Int32, Utf8 } from "apache-arrow";
-import { renderHook } from "@testing-library/react";
+import { Binary, Bool, Int32, Utf8 } from "apache-arrow";
 import { TabVisibleContext } from "../../app/tabVisibility";
 import { Profiler } from "react";
 import { PanelWidthContext } from "../../app/panelKit";
@@ -102,16 +102,10 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe("Empty / useExecutionData", () => {
+describe("Empty", () => {
   it("Empty renders its text", () => {
     render(<Empty text="nothing" />);
     expect(screen.getByText("nothing")).toBeTruthy();
-  });
-  it("useExecutionData returns the registered data or undefined", () => {
-    registerExecution("e1", ordersSet());
-    expect(renderHook(() => useExecutionData("e1")).result.current).toBe(executionData.get("e1"));
-    expect(renderHook(() => useExecutionData("zz")).result.current).toBeUndefined();
-    expect(renderHook(() => useExecutionData(undefined)).result.current).toBeUndefined();
   });
 });
 
@@ -226,6 +220,23 @@ describe("ResultsPanel with data", () => {
     expect(useTabs.getState().tabs.tab1.ledgerError).toBe(0);
     await waitFor(() => expect(document.querySelector("[data-q-error-card]")?.textContent).toContain("Error at line 12"));
     expect(screen.queryByTestId("grid")).toBeNull();
+  });
+
+  it("choosing an error beside one result set keeps the tools' row, so what is below does not jump; an error alone has none", async () => {
+    setup([ordersSet(0)], { messages: [err("Invalid object name 'dbo.Invoce'.", { editorLine: 12, number: 208, class: 16 })], setAfter: { 0: 0 } });
+    render(<PanelWidthContext.Provider value="mid"><LivePanel /></PanelWidthContext.Provider>);
+    await screen.findByTestId("grid");
+    const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
+    expect(rows()).toEqual(["ledger", "tools"]);
+    fireEvent.click(screen.getByRole("tab", { name: /^Error 1/ }));
+    await waitFor(() => expect(document.querySelector("[data-q-error-card]")).toBeTruthy());
+    expect(rows()).toEqual(["ledger", "tools"]);
+    expect(screen.queryByRole("toolbar", { name: "Result tools" })).toBeNull();
+    cleanup();
+    setup([], { state: "failed", messages: [err("Invalid object name 'dbo.Invoce'.", { editorLine: 12, number: 208, class: 16 })] });
+    render(<PanelWidthContext.Provider value="mid"><LivePanel /></PanelWidthContext.Provider>);
+    await waitFor(() => expect(document.querySelector("[data-q-error-card]")).toBeTruthy());
+    expect(rows()).toHaveLength(1);
   });
 
   it("an error after result sets: the sets stay, a notice line appears once the run has ended, and it can be dismissed", async () => {
@@ -344,6 +355,44 @@ describe("ResultsPanel with data", () => {
     expect(useTabs.getState().tabs.tab1.compare).toBeUndefined();
   });
 
+  // Regression: both were compared by the text the grid draws, 64 bytes, so a change behind them was not marked.
+  it("compare tells binary values apart by all their bytes", async () => {
+    const images = (index: number, last: number, cut = false) => {
+      const set = new (ordersSet(index).constructor as typeof import("../model").ArrowResultSet)(index);
+      const same = new Uint8Array(100).fill(1);
+      const other = Uint8Array.from({ length: 100 }, (_, i) => (i === 99 ? last : 1));
+      set.append(makeBatch([
+        { name: "img", type: new Binary(), values: [other, same, null, null, same] },
+        { name: "img__truncated", type: new Bool(), values: [false, false, false, false, cut], meta: { "q:hidden": "flag", "q:of": "img" } },
+      ]));
+      set.finish(false);
+      return set;
+    };
+    setup([images(0, 1), images(1, 2, true)]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("tab", { name: /Result set 2/ }), { ctrlKey: true });
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(2));
+    const tone = (grid.props as { tone: (r: number, c: number) => string | null }).tone;
+    expect([0, 1, 2, 3, 4].map((r) => tone(r, 0))).toEqual(["changed", null, null, null, "changed"]);
+    expect(screen.getByText(/2 cells differ ·/)).toBeTruthy();
+  });
+
+  it("compare counts fewer rows when their binary values are long, and says how many", async () => {
+    const images = (index: number) => {
+      const set = new (ordersSet(index).constructor as typeof import("../model").ArrowResultSet)(index);
+      set.append(makeBatch([{ name: "img", type: new Binary(), values: Array.from({ length: 5 }, () => new Uint8Array(100)) }]));
+      set.finish(false);
+      vi.spyOn(set, "binaryLengthPhysical").mockReturnValue(6 * 1024 * 1024);
+      return set;
+    };
+    setup([images(0), images(1)]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("tab", { name: /Result set 2/ }), { ctrlKey: true });
+    await waitFor(() => expect(screen.getByText(/No differences in the first 3 rows/)).toBeTruthy());
+  });
+
   it("compare starts from a chip's menu (Shift+F10)", async () => {
     useExecutions.setState({ views: { e0: view("e0"), e1: view("e1") } });
     registerExecution("e0", ordersSet(0));
@@ -411,6 +460,36 @@ describe("ResultsPanel with data", () => {
     expect(await engine()).toBe("cassandra");
     act(() => useProfiles.setState({ profiles: [] }));
     expect(await engine()).toBe("cassandra");
+  });
+
+  // OPEN-ITEMS 2026-12-24: a copy (IN clause) and an edit of old rows write the dialect of the engine they came from.
+  it("the grid keeps the engine the run went to when the tab moves to another connection; a run without one takes the tab's", async () => {
+    setup();
+    useExecutions.getState().patch("e1", { engine: "pg" });
+    useProfiles.setState({ profiles: [{ id: "p1", engine: "pg", environment: "dev" }, { id: "p2", engine: "cassandra", environment: "dev" }] as never });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(grid.props!.engine).toBe("pg");
+    act(() => useTabs.getState().update("tab1", { profileId: "p2", sessionId: undefined }));
+    expect(grid.props!.engine).toBe("pg");
+    act(() => useExecutions.getState().patch("e1", { engine: undefined }));
+    expect(grid.props!.engine).toBe("cassandra");
+  });
+
+  it("the run compared beside it, and a pinned set, keep the engine of their own run", async () => {
+    setup();
+    registerExecution("e0", ordersSet());
+    useExecutions.setState((s) => ({ views: { ...s.views, e1: { ...s.views.e1, engine: "cassandra" }, e0: view("e0", { engine: "pg" }) } }));
+    const over = { executions: ["e0", "e1"] };
+    useTabs.setState({ tabs: { tab1: tab({ ...over, compare: { executionId: "e0", resultIndex: 0 } }) } });
+    render(<LivePanel />);
+    const engines = () => Object.fromEntries(grid.all.map((p) => [p.executionId, p.engine]));
+    await waitFor(() => expect(engines()).toEqual({ e1: "cassandra", e0: "pg" }));
+    cleanup();
+    grid.all = [];
+    useTabs.setState({ tabs: { tab1: tab({ ...over, resultLayout: "side", pins: [{ executionId: "e0", resultIndex: 0 }] }) } });
+    render(<LivePanel />);
+    await waitFor(() => expect(engines()).toEqual({ e1: "cassandra", e0: "pg" }));
   });
 
   it("activating a cell opens the side viewer for it; re-sorting or closing removes it", async () => {
@@ -524,6 +603,10 @@ describe("ResultsPanel with data", () => {
       expect(grid.copy).toHaveBeenLastCalledWith(format);
       await waitFor(() => expect(toast).toHaveBeenCalledWith("success", said));
     }
+    // A shortened value: no plain success.
+    grid.note.mockReturnValueOnce("1 value is copied only in part.");
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith("warn", "Copied to clipboard. 1 value is copied only in part."));
     grid.copy.mockReturnValue(null);
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("info", "Select cells, rows or columns first."));
@@ -549,7 +632,7 @@ describe("ResultsPanel with data", () => {
     act(() => (grid.props as { onStatsChange: (s: unknown) => void }).onStatsChange({ count: 5, nullCount: 1, distinct: 4, numericCount: 4, sum: 150, avg: 37.5, min: 10, max: 50 }));
     const line = document.querySelector("[data-q-selection-stats]") as HTMLElement;
     expect(line.textContent).toBe("Count 5·NULL 1·Distinct 4·Sum ≈ 150·Avg ≈ 37.5·Min 10·Max 50");
-    act(() => (grid.props as { onStatsChange: (s: unknown) => void }).onStatsChange({ count: 60_000, sampled: true, nullCount: 2, distinct: 3, numericCount: 0, sum: 0, avg: 0, min: 0, max: 0 }));
+    act(() => (grid.props as { onStatsChange: (s: unknown) => void }).onStatsChange({ count: 60_000, read: 50_000, sampled: true, nullCount: 2, distinct: 3, numericCount: 0, sum: 0, avg: 0, min: 0, max: 0 }));
     expect((document.querySelector("[data-q-selection-stats]") as HTMLElement).textContent).toContain("NULL ≈ 2");
     expect(screen.getByText("first 50,000 cells")).toBeTruthy();
   });
@@ -599,7 +682,8 @@ describe("ResultsPanel: Export › Selected columns (2026-12-22)", () => {
       "Excel (.xlsx)", "CSV", "TSV", "JSON",
       "Selected 2 columns: Excel (.xlsx)", "Selected 2 columns: CSV", "Selected 2 columns: TSV", "Selected 2 columns: JSON",
     ]);
-    expect(document.querySelectorAll('[role="menu"] [role="separator"]')).toHaveLength(1);
+    // One line before the selected columns, one before the formula switch.
+    expect(document.querySelectorAll('[role="menu"] [role="separator"]')).toHaveLength(2);
     expect(menuItem("Selected 2 columns: CSV").getAttribute("title")).toBe("Only these columns, left to right: id, qty");
     fireEvent.click(menuItem("Selected 2 columns: CSV"));
     expect(exportResultSet).toHaveBeenCalledWith(rs, "csv", "orders-result1", [0, 2]);
@@ -607,6 +691,31 @@ describe("ResultsPanel: Export › Selected columns (2026-12-22)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     fireEvent.click(menuItem("CSV"));
     expect(exportResultSet).toHaveBeenLastCalledWith(rs, "csv", "orders-result1");
+  });
+
+  // Every column selected: the entries would write the same files as the full ones, beside them.
+  it("every column selected: no Selected entries", async () => {
+    const [rs] = setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 0, 1, 2);
+    expect(exportMenu()).toEqual(["Excel (.xlsx)", "CSV", "TSV", "JSON"]);
+  });
+
+  it("the menu's last entry turns the guard against formulas on and off, and says which it is", async () => {
+    setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    const guard = () => screen.getByRole("menuitemcheckbox", { name: /Protect against formulas/ });
+    expect(useSettings.getState().exportFormulaGuard).toBe(false);
+    exportMenu();
+    expect(guard().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(guard());
+    expect(useSettings.getState().exportFormulaGuard).toBe(true);
+    exportMenu();
+    expect(guard().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(guard());
+    expect(useSettings.getState().exportFormulaGuard).toBe(false);
   });
 
   it("one column: Selected column \"name\", a long name cut to 30 characters", async () => {
@@ -1226,6 +1335,27 @@ describe.each(["mssql", "pg", "mysql", "oracle", "sqlite", "duckdb"] as const)("
       fireEvent.focusOut(box(), { relatedTarget: toggle() });
       fireEvent.click(toggle());
       expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+    }
+  });
+
+  // OPEN-ITEMS 2026-12-22: Glide focuses a clicked cell again in the next frame; Ctrl+G within that frame opened the box and closed it at once.
+  it("focus that the grid takes in the box's first frame goes back to the box; later it closes the box", async () => {
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => frames.push(f));
+    try {
+      setup([joinSet()]);
+      render(<LivePanel />);
+      const canvas = await screen.findByTestId("grid");
+      canvas.tabIndex = 0;
+      fireEvent.click(button());
+      act(() => canvas.focus());
+      await waitFor(() => expect(document.activeElement).toBe(box()));
+      act(() => frames.splice(0).forEach((f) => f(0)));
+      act(() => canvas.focus());
+      expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+      expect(document.activeElement).toBe(canvas);
+    } finally {
+      raf.mockRestore();
     }
   });
 

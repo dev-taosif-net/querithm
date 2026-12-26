@@ -1,4 +1,4 @@
-import { useEffect, useReducer } from "react";
+import { useEffect, useReducer, useRef } from "react";
 
 export interface VersionSource {
   subscribe(cb: () => void): () => void;
@@ -15,22 +15,28 @@ export const CHROME_UPDATE_MS = 250;
  */
 export function useThrottledVersion(src: VersionSource | undefined, ms = CHROME_UPDATE_MS): number {
   const [, bump] = useReducer((x: number) => x + 1, 0);
+  const version = src?.getVersion() ?? 0;
+  const drawn = useRef(version);
+  drawn.current = version;
   useEffect(() => {
     if (!src) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let last = -Infinity;
-    const off = src.subscribe(() => {
+    const follow = () => {
       if (timer) return;
       timer = setTimeout(() => {
         timer = undefined;
         last = Date.now();
         bump();
       }, Math.max(0, last + ms - Date.now()));
-    });
+    };
+    const off = src.subscribe(follow);
+    // What came between the render and this effect: it may have been the last of it.
+    if (src.getVersion() !== drawn.current) follow();
     return () => {
       off();
       if (timer) clearTimeout(timer);
     };
   }, [src, ms]);
-  return src?.getVersion() ?? 0;
+  return version;
 }

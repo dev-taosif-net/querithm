@@ -17,13 +17,13 @@ import { ask, toast } from "../store/ui";
 import { useDismiss } from "../app/dismiss";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
 import { knownEngine } from "../engines";
-import { MAX_DUPLICATE, stagings, type GridStaging } from "./staging";
-import { applyChanges, scheduleTokens, stagingFor } from "./gridEdit";
+import { stagings, type GridStaging } from "./staging";
+import { applyChanges, duplicateRows, scheduleTokens, stagingFor } from "./gridEdit";
 import { setChartSpec, setResultChart } from "./resultViews";
 import type { ChartSpec } from "../charts/chartSpec";
 import { Icon, type IconName } from "../app/icons";
 import type { MenuEntry } from "../app/ToolbarMenu";
-import { Chips, MenuButton, PanelFooter, PanelIconButton, PanelRow, Seg, SplitButton, usePanelWidth, type ChipModel } from "../app/panelKit";
+import { Chips, MenuButton, PanelFooter, PanelIconButton, PanelRow, Seg, SplitButton, useChipModels, usePanelWidth, type ChipModel } from "../app/panelKit";
 import { isFinal, isLatestRun, ledgerItems, lineOf, previousRun, selectPatch, selectedItem, type LedgerItem } from "./ledger";
 import { RunNotice } from "./RunNotice";
 import { revealEditorLine } from "./reveal";
@@ -49,13 +49,6 @@ const EMPTY = { subscribe: () => () => {}, getVersion: () => 0 };
 
 /** Where the grid was when the result budget released a background tab's rows (P3). */
 export const RESULT_CLEARED_TEXT = `These rows were cleared to save memory while the tab was in the background (open results passed ${budgetText()}). Run the query again (F5) to see them; the run's messages are still under Messages.`;
-
-export function useExecutionData(executionId?: string) {
-  const data = executionId ? executionData.get(executionId) : undefined;
-  const src = data ?? EMPTY;
-  useSyncExternalStore(src.subscribe, src.getVersion);
-  return data;
-}
 
 // One formatter for every number the panel writes: toLocaleString() builds a new one per call, which was the top cost
 // of drawing 500 chips and captions (CPU profile of §14 metric 37, 2026-11-14: ~650 ms of a Tabs → Stacked switch run).
@@ -85,6 +78,12 @@ export function selectedExportText(rs: ArrowResultSet, cols: readonly number[]):
   return { lead, title: `Only ${names.length === 1 ? "this column" : "these columns"}, left to right: ${listed}` };
 }
 
+/** Whether two items of one key make the same chip. */
+const sameItem = (a: LedgerItem, b: LedgerItem) =>
+  a.kind === "set"
+    ? b.kind === "set" && a.rows === b.rows && a.delta === b.delta && a.complete === b.complete && a.truncated === b.truncated && a.interrupted === b.interrupted
+    : b.kind === "error" && a.message === b.message;
+
 /** A ledger item as a chip. */
 export function chipOf(item: LedgerItem): ChipModel {
   if (item.kind === "set") {
@@ -95,7 +94,7 @@ export function chipOf(item: LedgerItem): ChipModel {
       // Written when the chip is drawn or listed: a ledger of thousands draws only the chips around the view.
       get text() { return `${rowsText(item.rows)}${state}`; },
       get aria() {
-        return `Result set ${item.resultIndex + 1}, ${rowsText(item.rows)}${item.truncated ? ", row limit reached" : item.complete ? "" : ", still loading"}${delta ? `, ${delta} since the previous run` : ""}`;
+        return `Result set ${item.resultIndex + 1}, ${rowsText(item.rows)}${item.interrupted ? ", stopped" : item.truncated ? ", row limit reached" : item.complete ? "" : ", still loading"}${delta ? `, ${delta} since the previous run` : ""}`;
       },
     };
   }
@@ -132,6 +131,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const prevId = previousRun(tab, executionId);
   const prevView = useExecutions((s) => (prevId ? s.views[prevId] : undefined));
   const items = ledgerItems(view, data, prevId ? { view: prevView, data: executionData.get(prevId) } : undefined);
+  const chips = useChipModels(items, sameItem, chipOf);
   const item = selectedItem(items, tab);
   const rs = item?.kind === "set" ? data?.byIndex(item.resultIndex) : undefined;
   // Sorting and filtering notify the shown set itself (not the execution): follow it too, at the same pace.
@@ -144,7 +144,10 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   /** The cell open in the side viewer: its result set (`key`), view row and column, and the row order they refer to. */
   const [viewer, setViewer] = useState<{ key: string; row: number; col: number; order: number } | null>(null);
   const handle = useRef<ResultGridHandle | null>(null);
-  const engine = knownEngine(useProfiles((st) => st.profiles.find((x) => x.id === tab.profileId)?.engine));
+  const tabEngine = knownEngine(useProfiles((st) => st.profiles.find((x) => x.id === tab.profileId)?.engine));
+  // The run's own engine (kept with the run): a copy or an edit of its rows writes that engine's dialect, wherever the
+  // tab has moved since.
+  const engine = view?.engine ?? tabEngine;
   const edit = rs ? view?.edits?.[rs.index] : undefined;
   const key = rs ? `${executionId}:${rs.index}` : null;
   // The sidecar forgets a run's edit record when its session closes (disconnect, engine restart, profile switch): the
@@ -224,6 +227,8 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     const prs = executionData.get(pin.executionId)?.byIndex(pin.resultIndex);
     if (prs) pinPanes.push({ key: `${pin.executionId}:${prs.index}`, executionId: pin.executionId, rs: prs, current: false, pinned: true, run: runName(pin.executionId) });
   }
+  /** The engine of a run on screen: a pinned or compared set can come from a run on another connection. */
+  const engineOfRun = (id: string) => (id === executionId ? engine : useExecutions.getState().views[id]?.engine ?? tabEngine);
   const isPinned = (id: string, i: number) => !!tab.pins?.some((x) => samePin(x, { executionId: id, resultIndex: i }));
   const paneOf = (s: ArrowResultSet): PaneModel => ({ key: `${executionId}:${s.index}`, executionId: executionId!, rs: s, current: true, pinned: isPinned(executionId!, s.index) });
   const multi = sets.length + pinPanes.length >= 2;
@@ -287,12 +292,14 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   /**
    * A set's Export entries: every column, then — when whole columns are selected in its grid and the grid (not the chart)
    * is shown — the same formats for the selected columns only, in grid order. Read when the menu opens, so selecting
-   * columns renders nothing here. A cell range adds no entries (owner's decision 3, 2026-12-22).
+   * columns renders nothing here. A cell range adds no entries (owner's decision 3, 2026-12-22). `grid`: the set's grid is
+   * on screen, so the selection is one the user sees.
    */
   const exportItems = (s: ArrowResultSet, grid: boolean): MenuEntry[] => {
     const full: MenuEntry[] = exportFormats.map(({ format: f, label }) => ({ label, run: () => runExport(s, f) }));
     const cols = grid ? selectedColumns(s) : [];
-    if (!cols.length) return full;
+    // Every column selected: the entries would write the same files as the full ones.
+    if (!cols.length || cols.length === s.columns.length) return full;
     const { lead, title } = selectedExportText(s, cols);
     return [...full, "sep", ...exportFormats.map(({ format: f, label }) => ({ label: `${lead}: ${label}`, title, run: () => runExport(s, f, cols) }))];
   };
@@ -306,14 +313,29 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     })),
   ];
 
+  /** The Export menu's last entry: the setting that keeps spreadsheets from running a cell as a formula (off by default). */
+  const formulaGuardItem = (): MenuEntry[] => {
+    const on = useSettings.getState().exportFormulaGuard;
+    return [
+      "sep",
+      {
+        label: "Protect against formulas", detail: "CSV and TSV", checked: on,
+        note: "Puts ' before text that starts with =, +, - or @, so a spreadsheet does not run it. Numbers stay as they are.",
+        run: () => useSettings.getState().set({ exportFormulaGuard: !on }),
+      },
+    ];
+  };
+
   const copy = async (format: CopyFormat | boolean) => {
     try {
       const text = handle.current?.copySelection(format);
+      const part = handle.current?.copyNote?.();
       if (text == null) return toast("info", "Select cells, rows or columns first.");
       await navigator.clipboard.writeText(text);
       const msg = format === "in" ? "Copied as IN clause." : format === "markdown" ? "Copied as Markdown table." : format === true || format === "headers" ? "Copied with headers." : "Copied to clipboard.";
-      // A cut-off result set: the copy holds the rows that were fetched, and the user is told so.
-      toast(rs?.truncated ? "warn" : "success", rs?.truncated ? `${msg} The row limit cut this result set; the copy holds the fetched rows only.` : msg);
+      // A cut-off result set: the copy holds the rows that were fetched, and the user is told so. The same for a shortened value.
+      const lacks = [rs?.truncated ? "The row limit cut this result set; the copy holds the fetched rows only." : "", part ?? ""].filter(Boolean);
+      toast(lacks.length ? "warn" : "success", [msg, ...lacks].join(" "));
     } catch (error) {
       toast("error", error instanceof Error ? error.message : "Could not copy the selection.");
     }
@@ -366,7 +388,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     return (
       <Suspense fallback={<div className="flex-1 flex items-center justify-center"><LoadingStatus label="Loading the grid…" /></div>}>
         <ResultGrid
-          key={p.key} engine={engine} rs={p.rs} executionId={p.executionId}
+          key={p.key} engine={engineOfRun(p.executionId)} rs={p.rs} executionId={p.executionId}
           {...(selected ? {
             handleRef: handle, staging,
             onStaged: staging ? () => scheduleTokens(executionId!, staging) : undefined,
@@ -381,7 +403,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   };
 
   /** A pane caption's buttons: pin, show alone (the shown run's sets), and export. */
-  const paneTools = (p: PaneModel) => {
+  const paneTools = (p: PaneModel, gridShown: boolean) => {
     const n = p.rs.index + 1;
     const pinned = isPinned(p.executionId, p.rs.index);
     return (
@@ -390,7 +412,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         {p.current && (
           <PanelIconButton icon="maximize" label={`Show result set ${n} alone`} onClick={() => useTabs.getState().update(tab.id, { resultIndex: p.rs.index, ledgerError: undefined, resultMaximized: true })} />
         )}
-        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, !paneAsChart(p, p.key === key))} />
+        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, gridShown && !paneAsChart(p, p.key === key))} />
       </>
     );
   };
@@ -402,7 +424,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       title="Choose the result set this column shows"
       className="!h-[20px] !px-1 !border-transparent min-w-0"
       items={() => sets.map((x) => ({
-        label: `Result set ${x.index + 1}`, detail: rowsText(x.rowCount), checked: x.index === p.rs.index,
+        label: `Result set ${x.index + 1}`, detail: rowsText(x.rowCount), checked: x.index === p.rs.index, radio: true,
         unavailable: lockedWhy,
         run: () => {
           const cols = [...sideIdx];
@@ -436,7 +458,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     <Chips
       key={executionId}
       label="Result sets and errors"
-      chips={items.map(chipOf)}
+      chips={chips}
       selected={item?.key}
       compared={tab.compare && tab.compare.executionId === executionId ? `s${tab.compare.resultIndex}` : undefined}
       onSelect={select}
@@ -549,6 +571,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
             : []),
           ...exportItems(rs, !chartOn),
           ...exportAllItems(),
+          ...formulaGuardItem(),
         ]}
       >
         {width === "narrow" ? undefined : chartOn ? "Export rows" : "Export"}
@@ -567,7 +590,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         useTabs.getState().update(tab.id, { resultMaximized: undefined });
       }}
     >
-      <PanelRow label="Result tools" ledger={ledger} tools={tools} fill={!!staging} />
+      <PanelRow label="Result tools" ledger={ledger} tools={tools} fill={!!staging} keepTools={sets.length > 0} />
       {staging && <EnvRule profileId={tab.profileId} />}
       <RunNotice tab={tab} view={view} data={data} />
       <div key={executionId ?? "empty"} className="flex-1 min-h-0 flex">
@@ -613,7 +636,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
               {comparing && (
                 <Pane caption={compareCaption(tab, compareRs!)} onClose={() => useTabs.getState().update(tab.id, { compare: undefined })}>
                   <Suspense fallback={null}>
-                    <ResultGrid viewKey="compare" key={`cmp:${tab.compare!.executionId}:${compareRs!.index}`} engine={engine} rs={compareRs!} executionId={tab.compare!.executionId} tone={(r, c) => (differs(compareRs!, rs, r, c) ? "changed" : null)} />
+                    <ResultGrid viewKey="compare" key={`cmp:${tab.compare!.executionId}:${compareRs!.index}`} engine={engineOfRun(tab.compare!.executionId)} rs={compareRs!} executionId={tab.compare!.executionId} tone={(r, c) => (differs(compareRs!, rs, r, c) ? "changed" : null)} />
                   </Suspense>
                 </Pane>
               )}
@@ -623,7 +646,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         )}
         {shown && rs && !chartOn && !comparing && viewer?.key === key && viewer.order === rs.viewVersion && viewer.col < rs.columns.length && (
           <Suspense fallback={null}>
-            <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={view?.engine ?? engine} onClose={() => setViewer(null)} />
+            <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={engine} onClose={() => setViewer(null)} />
           </Suspense>
         )}
       </div>
@@ -650,11 +673,11 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   );
 }
 
-/** Two cells differ (compare): same view row and column, different text; a row or column only one side has differs. */
+/** Two cells differ (compare): same view row and column, different value; a row or column only one side has differs. */
 function differs(a: ArrowResultSet, b: ArrowResultSet, row: number, col: number): boolean {
   // Either side can be the shorter one (the footer count runs to the longer set's rows): read neither past its end.
   if (row >= a.visibleRows || col >= a.columns.length || row >= b.visibleRows || col >= b.columns.length) return true;
-  return a.text(row, col) !== b.text(row, col);
+  return !a.sameCell(row, col, b);
 }
 
 function compareCaption(tab: TabState, rs: ArrowResultSet): string {
@@ -799,7 +822,7 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
         {problems > 0 && <span className="text-err"> · {problems} invalid</span>} · {refused ? <span title={refused} data-q-edit-note>{refused}</span> : "stays local until applied as one transaction"}
       </span>
     ) : (
-      <span className="truncate" title={NULL_HINT}>Type or double-click to edit · Ctrl+0 or Delete NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply</span>
+      <span className="truncate" title={NULL_HINT}>{displayKeys("Type or double-click to edit · Ctrl+0 or Delete NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply")}</span>
     );
   } else if (comparing) {
     left = <CompareCount a={rs} b={comparing} />;
@@ -808,19 +831,25 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
 }
 
 /** The edit hint's tooltip: every way to NULL, and how the word NULL can still be saved as text. */
-const NULL_HINT = "Ctrl+0, Delete or the ⋯ menu set the selected cells to NULL. Typing NULL in a cell sets NULL too, and clearing a number, date or similar cell sets NULL (a text cell keeps an empty text). The cell viewer, which opens for multi-line, long, XML and JSON values, keeps the word NULL as text.";
+const NULL_HINT = displayKeys("Ctrl+0, Delete or the ⋯ menu set the selected cells to NULL. Typing NULL in a cell sets NULL too, and clearing a number, date or similar cell sets NULL (a text cell keeps an empty text). The cell viewer keeps the word NULL as text: Shift+Enter opens it on any cell, and multi-line, long, XML and JSON values always open in it.");
 
-/** How many cells differ, over the first 2,000 rows (read once per version of either side, not per render). */
+/** How many cells differ, over the first 2,000 rows, fewer with long binary values (read once per version of either side, not per render). */
 const COMPARE_COUNT_ROWS = 2000;
+/** Bytes are compared whole; 2,000 values of 64 KB took about 400 ms on a busy machine. */
+const COMPARE_COUNT_BYTES = 16 * 1024 * 1024;
 function CompareCount({ a, b }: { a: ArrowResultSet; b: ArrowResultSet }) {
-  const diff = useMemo(() => {
-    let n = 0;
-    const rows = Math.min(Math.max(a.visibleRows, b.visibleRows), COMPARE_COUNT_ROWS);
-    for (let r = 0; r < rows; r++) for (let c = 0; c < a.columns.length; c++) if (differs(a, b, r, c)) n++;
-    return n;
+  const all = Math.max(a.visibleRows, b.visibleRows);
+  const { diff, rows } = useMemo(() => {
+    let diff = 0, rows = 0, bytes = 0;
+    const binary = a.columns.flatMap((c, i) => (c.kind === "binary" ? [i] : []));
+    for (; rows < Math.min(all, COMPARE_COUNT_ROWS) && bytes < COMPARE_COUNT_BYTES; rows++) {
+      for (let c = 0; c < a.columns.length; c++) if (differs(a, b, rows, c)) diff++;
+      if (rows < a.visibleRows) for (const c of binary) bytes += a.binaryLengthPhysical(a.physicalRow(rows), c);
+    }
+    return { diff, rows };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [a, b, a.version, b.version, a.viewVersion, b.viewVersion]);
-  const capped = Math.max(a.visibleRows, b.visibleRows) > COMPARE_COUNT_ROWS ? ` in the first ${fmt(COMPARE_COUNT_ROWS)} rows` : "";
+  const capped = rows < all ? ` in the first ${fmt(rows)} rows` : "";
   return <span className="truncate">{diff ? `${fmt(diff)} ${diff === 1 ? "cell differs" : "cells differ"}${capped}` : `No differences${capped}`} · rows compared by position</span>;
 }
 
@@ -841,7 +870,7 @@ function StatsLine({ stats }: { stats: SelectionStats }) {
           {sep}<span>Max {v(formatStatNumber(stats.max))}</span>
         </>
       )}
-      {stats.sampled && <>{sep}<span title="Statistics read the first 50,000 cells of the selection">first 50,000 cells</span></>}
+      {stats.sampled && <>{sep}<span title={`Statistics read the first ${stats.read.toLocaleString("en-US")} cells of the selection`}>first {stats.read.toLocaleString("en-US")} cells</span></>}
     </span>
   );
 }
@@ -982,9 +1011,8 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
   const duplicate = () => {
     const rows = selected();
     if (!rows.length) return toast("info", "Select the rows to duplicate first (click a row number).");
-    const made = staging.duplicateRows(rows);
+    const made = duplicateRows(staging, rows);
     if (made.length) handle.current?.revealRow?.({ kind: "inserted", index: made[0] });
-    if (rows.length > made.length && made.length === MAX_DUPLICATE) toast("info", `Duplicated the first ${MAX_DUPLICATE.toLocaleString("en-US")} rows.`);
   };
   const remove = () => {
     const rows = selected();
@@ -1026,11 +1054,11 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
       <span className="flex-1" />
       {filterBox}
       {/* Fixed order, nothing ever hidden: the same button is always in the same place for repetitive work. */}
-      <EditAction icon="plus" label="Row" compact={compact} title="Add a row (Alt+Insert)" disabled={insertBlocked} onClick={() => staging.addRow()} />
-      <EditAction icon="copy" label="Duplicate" compact={compact} title="Copy the selected rows as new rows (Ctrl+D)" disabled={insertBlocked} onClick={duplicate} />
-      <EditAction icon="trash" label="Delete rows" compact={compact} title="Mark the selected rows for deletion, or unmark them (Ctrl+Delete)" disabled={busy ? WAIT : loading} onClick={remove} />
-      <PanelIconButton icon="undo" label="Undo (Ctrl+Z)" disabled={busy ? WAIT : staging.canUndo ? undefined : "Nothing to undo"} onClick={() => staging.undo()} />
-      <PanelIconButton icon="redo" label="Redo (Ctrl+Y)" disabled={busy ? WAIT : staging.canRedo ? undefined : "Nothing to redo"} onClick={() => staging.redo()} />
+      <EditAction icon="plus" label="Row" compact={compact} title={displayKeys("Add a row (Alt+Insert)")} disabled={insertBlocked} onClick={() => staging.addRow()} />
+      <EditAction icon="copy" label="Duplicate" compact={compact} title={displayKeys("Copy the selected rows as new rows (Ctrl+D)")} disabled={insertBlocked} onClick={duplicate} />
+      <EditAction icon="trash" label="Delete rows" compact={compact} title={displayKeys("Mark the selected rows for deletion, or unmark them (Ctrl+Delete)")} disabled={busy ? WAIT : loading} onClick={remove} />
+      <PanelIconButton icon="undo" label={displayKeys("Undo (Ctrl+Z)")} disabled={busy ? WAIT : staging.canUndo ? undefined : "Nothing to undo"} onClick={() => staging.undo()} />
+      <PanelIconButton icon="redo" label={displayKeys("Redo (Ctrl+Y)")} disabled={busy ? WAIT : staging.canRedo ? undefined : "Nothing to redo"} onClick={() => staging.redo()} />
       <MenuButton
         label="More edit actions"
         icon="more"
@@ -1063,7 +1091,7 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
         className={reviewFirst && env === "prod" ? "q-btn-danger" : "q-btn-primary"}
         // The longest label sets the width, so "Applying…" never moves Cancel.
         minWidth={reviewFirst ? undefined : 74}
-        title={reviewFirst ? `Shows the SQL, then writes ${plural(total, "change")} in one transaction (Ctrl+S)` : `Write ${plural(total, "change")} in one transaction (Ctrl+S)`}
+        title={`${reviewFirst ? "Shows the SQL, then writes" : "Write"} ${plural(total, "change")} in one transaction (${displayKeys("Ctrl+S")})`}
         disabled={applyBlocked}
         onClick={() => void applyChanges(tabId, executionId, staging)}
       />

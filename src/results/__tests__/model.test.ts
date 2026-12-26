@@ -351,6 +351,16 @@ describe("model: ArrowResultSet", () => {
     expect(rs.columns.map((c) => c.name)).toEqual(["id", "name"]);
     expect(rs.version).toBe(v);
   });
+  it("a binary cell's text has all its bytes, where the drawn text stops at 64", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "b", type: new Binary(), values: [new Uint8Array(100).fill(0xab), null] }, { name: "t", type: new Utf8(), values: ["0xAB", "x"] }]));
+    expect(rs.shownPhysical(0, 0)).toBe(`0x${"AB".repeat(64)}…`);
+    expect(rs.textPhysical(0, 0)).toBe(`0x${"AB".repeat(100)}`);
+    expect(rs.previewText(0, 0, 10)).toBe("0xABABABAB");
+    expect([rs.shownPhysical(1, 0), rs.textPhysical(1, 0), rs.previewText(1, 0, 10)]).toEqual([null, null, null]);
+    expect([rs.shownPhysical(0, 1), rs.textPhysical(0, 1)]).toEqual(["0xAB", "0xAB"]);
+  });
+
   it("truncation flags come from the hidden __truncated column", () => {
     const rs = new ArrowResultSet(0);
     rs.append(batch([
@@ -373,7 +383,8 @@ describe("model: ArrowResultSet", () => {
     expect([rs.text(0, 0), rs.text(1, 0)]).toEqual(["3", "2.5"]);
     expect([rs.text(0, 1), rs.text(1, 1)]).toEqual(["1", "0"]);
     expect(rs.text(0, 2)).toBe("0x0AFF");
-    expect(rs.text(1, 2)).toBe(`0x${"AB".repeat(64)}…`);
+    expect(rs.text(1, 2)).toBe(`0x${"AB".repeat(65)}`);
+    expect(rs.shownText(1, 2)).toBe(`0x${"AB".repeat(64)}…`);
   });
   it("timestamps use the companion __offset column and sort by raw value", () => {
     const rs = new ArrowResultSet(0);

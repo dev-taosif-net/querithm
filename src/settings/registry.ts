@@ -324,6 +324,11 @@ export const settingDefs: SettingDef[] = [
     keywords: ["multiple result sets", "layout", "ssms", "stacked", "side by side", "tabs", "grid"],
   },
   {
+    id: "exportFormulaGuard", keys: ["exportFormulaGuard"], page: "execution", group: "Results", label: "Protect exports against formulas",
+    description: "CSV and TSV: puts ' before text that starts with =, +, - or @, so a spreadsheet does not run it as a formula. The ' stays in the file. Numbers stay as they are.",
+    control: { kind: "switch" }, keywords: ["export", "csv", "tsv", "excel", "spreadsheet", "formula", "injection", "apostrophe"],
+  },
+  {
     id: "prodConfirmations", keys: ["prodConfirmations"], page: "execution", group: "Production safety", label: "Production confirmations",
     description: "Applies only to connections whose environment is set to Prod.",
     control: {

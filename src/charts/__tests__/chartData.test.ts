@@ -193,6 +193,13 @@ describe("output", () => {
     const h = computeChart(spec({ kind: "histogram", bins: 2 }), input(num(nums(0, 10)), []));
     expect(chartCsv(h)).toBe("bin_start,bin_end,count\r\n0,5,1\r\n5,10,1\r\n");
   });
+  it("the formula protection covers a chart's names and categories; numbers stay", () => {
+    const d = computeChart(spec({}), input(cat("=HYPERLINK(1)", "-5", "plain"), [["y", nums(-1, 2, 3)]]));
+    expect(chartCsv(d, true).split("\r\n").slice(0, 4).sort()).toEqual(["'=HYPERLINK(1),-1", "-5,2", "plain,3", "x,y"]);
+    expect(chartCsv(d)).toContain("\r\n=HYPERLINK(1),-1");
+    const line = computeChart(spec({ kind: "line", agg: "none", x: "@x", y: ["+y"] }), input(cat("=a", "b"), [["+y", nums(1, 2)]]));
+    expect(chartCsv(line, true)).toBe("'@x,'+y\r\n'=a,1\r\nb,2\r\n");
+  });
   it("lists each buffer once for transfer", () => {
     const d = computeChart(spec({ kind: "line", agg: "none" }), input(num(nums(1, 2)), [["y", nums(1, 2)]]));
     expect(transferables(d)).toHaveLength(2);

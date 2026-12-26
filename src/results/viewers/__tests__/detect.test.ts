@@ -51,9 +51,36 @@ describe("viewerKind", () => {
     expect(of("duckDb", "Varchar", '{"a": 1}')).toBe("json");
     expect(of("duckDb", "Varchar", "<a/>")).toBe("xml");
   });
-  it("every other engine goes by the look, as before", () => {
-    const others = (Object.keys(ENGINES) as Engine[]).filter((e) => e !== "cassandra" && e !== "duckDb");
-    expect(others).toHaveLength(8);
+  // NestedValueNamesIntegrationTests holds the usual type names and texts of the next two to the engines; the rest (a type of
+  // the user's own, citext, a Variant without a nested type, the other aggregates) is only read from their documentation.
+  it("a PostgreSQL or CockroachDB array, range or shape is that engine's literal; a text or JSON column keeps its viewer", () => {
+    const nested = [
+      ["integer[]", "{1,2,3}"], ["bigint[]", "{1,2,3}"], ["text[]", "{a,b c}"], ["jsonb[]", "{{}}"], ["app.mood[]", "{sad}"],
+      ["numrange", "[1,5]"], ["int4multirange", "{[1,3),[5,8)}"], ["path", "{(0,0),(1,1)}"], ["lseg", "[(0,0),(1,1)]"], ["line", "{1,2,3}"], ["circle", "<(0,0),2>"],
+    ];
+    for (const engine of ["pg", "cockroachDb"] as const) {
+      for (const [typeName, value] of nested) expect(of(engine, typeName, value), `${engine} ${typeName}`).toBe("text");
+      for (const typeName of ["text", "character varying(20)", "character(3)", "name", "citext"]) {
+        expect(of(engine, typeName, '{"a": 1}'), `${engine} ${typeName}`).toBe("json");
+        expect(of(engine, typeName, "[1]"), `${engine} ${typeName}`).toBe("json");
+        expect(of(engine, typeName, "<a/>"), `${engine} ${typeName}`).toBe("xml");
+      }
+      expect(of(engine, "jsonb", '{"a": 1}')).toBe("json");
+      expect(of(engine, "xml", "<a/>")).toBe("xml");
+    }
+  });
+  it("a ClickHouse array, map, tuple, variant or shape is a ClickHouse literal; a String of any kind and Json keep their viewer", () => {
+    for (const [typeName, value] of [
+      ["Array(UInt8)", "[1, 2, 3]"], ["Array(String)", "['a', 'b']"], ["Map(String, UInt8)", "{'k': 1}"], ["Tuple(UInt8,String)", "(1, 'a')"],
+      ["Nested(UInt8,String)", "[(1, 'a')]"], ["Variant(Array(UInt16),String)", "[1, 2]"], ["Dynamic", "[1,2]"], ["Ring", "[(0, 0), (1, 1)]"],
+      ["SimpleAggregateFunction(groupArrayArray, Array(UInt8))", "[1,2]"], ["SimpleAggregateFunction(sumMap, Map(String, UInt8))", "{'k': 1}"],
+    ]) expect(of("clickHouse", typeName, value), typeName).toBe("text");
+    for (const typeName of ["String", "Nullable(String)", "LowCardinality(String)", "FixedString(3)", "Json", "Variant(String,UInt64)", "SimpleAggregateFunction(anyLast, String)", "SimpleAggregateFunction(sum)"]) expect(of("clickHouse", typeName, '{"a":1}'), typeName).toBe("json");
+    expect(of("clickHouse", "String", "<a/>")).toBe("xml");
+  });
+  it("an engine without nested types goes by the look", () => {
+    const others = (Object.keys(ENGINES) as Engine[]).filter((e) => !["cassandra", "duckDb", "pg", "cockroachDb", "clickHouse"].includes(e));
+    expect(others.sort()).toEqual(["mssql", "mySql", "oracle", "sqlite", "tiDb"]);
     for (const engine of others)
       for (const typeName of ["text", "Struct", "List", "map<text, int>"]) {
         expect(of(engine, typeName, "[1, 2]"), `${engine} ${typeName}`).toBe("json");

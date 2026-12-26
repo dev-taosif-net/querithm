@@ -23,6 +23,8 @@ const { saveChunks, saved, toast, flags, workers } = vi.hoisted(() => {
   };
 });
 const cancelNext = vi.hoisted(() => ({ value: false }));
+/** What the worker's "done" says the file does not hold whole. */
+const lacking = vi.hoisted(() => ({ value: {} as { shortened?: number; both?: number; cut?: number } }));
 vi.mock("../../app/saveBytes", () => ({ saveChunks }));
 vi.mock("../../store/ui", () => ({ toast }));
 vi.mock("../../ipc/transport", () => ({ get isTauri() { return flags.isTauri; } }));
@@ -52,7 +54,7 @@ vi.mock("../export.worker?worker", () => ({
         else if (this.mode === "emptyCrash") this.onerror?.({ message: "" });
         else if (this.mode === "msgErr") this.onmessageerror?.();
         else if (this.sent < 2) this.onmessage?.({ data: { chunk: this.sent++ === 0 ? new Uint8Array([1, 2]) : new Uint8Array([3]) } });
-        else this.onmessage?.({ data: { done: true } });
+        else this.onmessage?.({ data: { done: true, ...lacking.value } });
       });
     }
     terminate() {
@@ -61,14 +63,16 @@ vi.mock("../export.worker?worker", () => ({
   },
 }));
 
-import { exportFormats, exportResultSet } from "../export";
+import { exportAllResultSets, exportFormats, exportResultSet } from "../export";
 import { ArrowResultSet } from "../model";
+import { useSettings } from "../../store/settings";
 import { ordersSet } from "./fixtures";
 
 beforeEach(() => {
   saveChunks.mockClear();
   saved.length = 0;
   cancelNext.value = false;
+  lacking.value = {};
   toast.mockClear();
   workers.length = 0;
   flags.isTauri = true;
@@ -113,6 +117,30 @@ describe("exportResultSet", () => {
     expect(workers).toHaveLength(0); // a cancelled dialog formats nothing: the worker starts on the first pull
   });
 
+  it("says which values the file does not hold whole, in the app and in the browser", async () => {
+    const part = (n: string) => `${n} in the file only in part: a result holds only the start of a very long value. Open its cell to read all of it.`;
+    lacking.value = { shortened: 1, cut: 0 };
+    await exportResultSet(ordersSet(), "csv", "n");
+    expect(toast).toHaveBeenLastCalledWith("warn", `Exported 3 rows to /tmp/out.csv. ${part("1 value is")}`);
+    lacking.value = { shortened: 1200, cut: 2 };
+    const both = `${part("1,200 values are")} 2 values are longer than the 32,767 characters an Excel cell holds and were cut; CSV, TSV and JSON have no such limit.`;
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
+    expect(toast).toHaveBeenLastCalledWith("warn", `Exported 2 result sets (6 rows) to /tmp/out.csv. ${both}`);
+    // In Excel a shortened value can lose more: the way to all that the grid has is named.
+    lacking.value = { shortened: 1, both: 1, cut: 0 };
+    await exportResultSet(ordersSet(), "xlsx", "n");
+    expect(toast).toHaveBeenLastCalledWith("warn", "Exported 3 rows to /tmp/out.csv. 1 value is in the file only in part: a result holds only the start of a very long value, and an Excel cell at most 32,767 characters of it (CSV, TSV and JSON have no such limit). Open its cell to read all of it.");
+    lacking.value = { shortened: 1200, cut: 2 };
+    flags.isTauri = false;
+    toast.mockClear();
+    await exportResultSet(ordersSet(), "xlsx", "n");
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
+    expect(toast.mock.calls).toEqual([["warn", both], ["warn", both]]);
+    lacking.value = {};
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
+    expect(toast).toHaveBeenCalledTimes(2);
+  });
+
   it("two tabs with the same title export their own rows; the same set clicked twice builds once (busy feedback)", async () => {
     // Regression: the busy key was the tab title, so tab B's export joined tab A's and saved A's rows.
     const a = ordersSet();
@@ -128,6 +156,24 @@ describe("exportResultSet", () => {
     // Another format of the same set is another export.
     await Promise.all([exportResultSet(a, "csv", "x"), exportResultSet(a, "json", "x")]);
     expect(workers).toHaveLength(3);
+  });
+
+  // Off, nothing is sent: the file the worker writes is what it always was.
+  it("the guard against formulas goes to the worker only while its setting is on, for one set and for all of them", async () => {
+    const requests = () => workers.map((w) => w.posted[0] as Record<string, unknown>);
+    expect(useSettings.getState().exportFormulaGuard).toBe(false);
+    await exportResultSet(ordersSet(), "csv", "a");
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "csv", "a");
+    expect(requests().map((r) => "formulaGuard" in r)).toEqual([false, false]);
+    workers.length = 0;
+    useSettings.setState({ exportFormulaGuard: true });
+    try {
+      await exportResultSet(ordersSet(), "csv", "a");
+      await exportAllResultSets([ordersSet(0), ordersSet(1)], "csv", "a");
+      expect(requests().map((r) => r.formulaGuard)).toEqual([true, true]);
+    } finally {
+      useSettings.setState({ exportFormulaGuard: false });
+    }
   });
 
   describe("only the selected columns (2026-12-22)", () => {

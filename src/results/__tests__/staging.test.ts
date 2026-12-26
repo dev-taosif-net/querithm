@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ResultEditInfo } from "../../ipc/contract";
-import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, pendingIn, stagingKey, stagings, typedCell, type StagingSource } from "../staging";
+import * as cellInput from "../cellInput";
+import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, ROW_BYTES, gridValue, jsonBytes, pendingIn, stagingKey, stagings, typedCell, valueBytes, type StagingSource } from "../staging";
 
 // orders(id PK identity, name NOT NULL, qty NULL, notes NULL truncatable, total computed); a fake Arrow source.
 function source(rows: (string | null)[][], truncated: Set<string> = new Set()): StagingSource {
@@ -15,6 +16,18 @@ function source(rows: (string | null)[][], truncated: Set<string> = new Set()): 
     ],
     textPhysical: (r, c) => rows[r][c],
     isTruncatedPhysical: (r, c) => truncated.has(`${r}:${c}`),
+  };
+}
+
+/** The same rows with a binary "notes" of 100 bytes: `whole` is its text, "0x…" what the grid draws. */
+function bytesSource(whole: string, onRead = () => {}): StagingSource {
+  const src = source(rows());
+  return {
+    ...src,
+    columns: src.columns.map((c) => (c.ordinal === 3 ? { ...c, typeName: "varbinary", kind: "binary" } : c)),
+    textPhysical: (r, c) => (c === 3 ? (onRead(), whole) : src.textPhysical(r, c)),
+    shownPhysical: (r, c) => (c === 3 ? "0x…" : src.textPhysical(r, c)),
+    binaryLengthPhysical: (_r, c) => (c === 3 ? 100 : 0),
   };
 }
 
@@ -64,6 +77,66 @@ describe("GridStaging", () => {
     expect(k.setCell(ex(1), 1, { value: "x" }, true)).toBe(false);
   });
 
+  it("a binary original is sent with all its bytes, not as the grid shortens it", () => {
+    const info = edit({ tokenKind: null });
+    const s = new GridStaging({ ...info, columns: info.columns.map((c) => (c.ordinal === 3 ? { ...c, comparable: true } : c)) }, bytesSource("0xALLBYTES"));
+    s.setCell(ex(0), 3, { value: null });
+    s.toggleDelete([ex(1)]);
+    const p = s.buildPatch("s", "e", 0);
+    expect(p.updates[0].original.notes.text).toBe("0xALLBYTES");
+    expect(p.deletes[0].original).toMatchObject({ notes: { text: "0xALLBYTES" }, name: { text: "two" } });
+    expect(s.rowsNeedingTokens()[0].expect.notes.text).toBe("0xALLBYTES");
+  });
+
+  it("a changed column that the check cannot compare is not read, and not sent back with the change", () => {
+    let read = 0;
+    const s = new GridStaging(edit({ tokenKind: null }), bytesSource("0xIMAGE", () => read++));
+    s.setCell(ex(0), 3, { value: null });
+    s.setCell(ex(0), 1, { value: "uno" });
+    s.setCell(ex(1), 3, { value: null });
+    const p = s.buildPatch("s", "e", 0);
+    expect(p.updates.map((u) => Object.keys(u.changes))).toEqual([["notes", "name"], ["notes"]]);
+    expect(p.updates.map((u) => u.original)).toEqual([{ name: { isNull: false, useDefault: false, text: "one" } }, {}]);
+    expect(read).toBe(0);
+    // An overwrite compares no values: none are sent.
+    s.toggleDelete([ex(2)]);
+    expect(Object.keys(s.buildPatch("s", "e", 0).deletes[0].original!)).toEqual(["id", "name", "qty", "total"]);
+    const forced = s.buildPatch("s", "e", 0, true);
+    expect([...forced.updates, ...forced.deletes].map((r) => r.original)).toEqual([{}, {}, {}]);
+    // With a version token they go too: the table may have lost the token's column since the query, and a deletion
+    // without either would have no check at all.
+    const t = new GridStaging(edit(), source(rows()));
+    t.setCell(ex(0), 1, { value: "uno" });
+    t.toggleDelete([ex(1)]);
+    const withTokens = t.buildPatch("s", "e", 0);
+    expect([withTokens.updates[0].original, withTokens.deletes[0].original!].map((o) => Object.keys(o))).toEqual([["name"], ["id", "name", "qty", "total"]]);
+    // A row of PostgreSQL or CockroachDB always has its token.
+    for (const tokenKind of ["xmin", "mvcc"]) {
+      const p = new GridStaging(edit({ tokenKind }), source(rows()));
+      p.setCell(ex(0), 1, { value: "uno" });
+      p.toggleDelete([ex(1)]);
+      const sent = p.buildPatch("s", "e", 0);
+      expect([sent.updates[0].original, sent.deletes[0].original], tokenKind).toEqual([{}, {}]);
+    }
+  });
+
+  it("jsonBytes counts a text as the request carries it", () => {
+    for (const s of ["", "plain", "\u00e9\u20ac\u09ac\u09be\u0982\u09b2\u09be", "\ud83d\ude00!", 'a"b\\c', "line\r\n\ttab\b\f", "\u0000\u0001\u001f\u007f", " !#[]~", "\ud800 alone", "\udc00\ud83d", "\ud83d\ud83d\ude00"])
+      expect(jsonBytes(s), JSON.stringify(s)).toBe(new TextEncoder().encode(JSON.stringify(s)).length - 2);
+  });
+
+  it("needsTokens says whether a changed row has no token yet", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    expect(s.needsTokens).toBe(false);
+    s.setCell(ex(0), 1, { value: "uno" });
+    s.toggleDelete([ex(1)]);
+    expect(s.needsTokens).toBe(true);
+    s.setTokens([0], ["t"]);
+    expect(s.needsTokens).toBe(true);
+    s.setTokens([1], [null]); // changed on the server: no token will come
+    expect(s.needsTokens).toBe(false);
+  });
+
   it("refuses locked columns, truncated values and rows marked for deletion", () => {
     const s = new GridStaging(edit(), source(rows(), new Set(["2:3"])));
     expect(s.lockReason(ex(0), 0)).toBe("identity values are generated by the server");
@@ -108,6 +181,19 @@ describe("GridStaging", () => {
     s.redo();
     expect(s.cell(ex(0), 3).value).toBe(big(19));
     expect(s.undoDepth.chars).toBeLessThanOrEqual(MAX_UNDO_CHARS);
+  });
+
+  it("a long text filled into many cells counts once: later edits keep their undo steps", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    const long = "x".repeat(3_000_000);
+    s.setCells([0, 1, 2].map((r) => ({ ref: ex(r), ordinal: 3, cell: { value: long } })));
+    s.setCell(ex(0), 1, { value: "a" });
+    s.setCell(ex(1), 1, { value: "b" });
+    expect(s.undoDepth.steps).toBe(3); // counted for every cell, one step held 9 million characters and the older ones went
+    s.undo();
+    s.undo();
+    s.undo();
+    expect(s.hasChanges).toBe(false);
   });
 
   it("undo and redo restore whole steps (a paste is one step)", () => {
@@ -221,6 +307,45 @@ describe("GridStaging", () => {
     s.batch(() => s.setCell(ex(0), 1, { value: "one" })); // same as the original
     expect(s.canUndo).toBe(false);
     expect(s.canRedo).toBe(true);
+  });
+
+  it("batch: subscribers hear of it once, whatever it holds; a change of only one part of the state is a change", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    let told = 0;
+    s.subscribe(() => void told++);
+    s.batch(() => {
+      for (let i = 0; i < 1000; i++) s.addRow(new Map([[1, { value: `r${i}` }]]));
+    });
+    expect(told).toBe(1);
+    expect(s.inserted).toHaveLength(1000);
+    // Nothing changed: nobody hears of it.
+    s.batch(() => s.setCell(ins(0), 1, { value: "r0" }));
+    expect(told).toBe(1);
+    // One that fails leaves the state as it was, and the next change is told as ever.
+    const steps = s.undoDepth.steps;
+    expect(() => s.batch(() => { s.setCell(ins(0), 1, { value: "half" }); throw new Error("stop"); })).toThrow("stop");
+    expect(s.cell(ins(0), 1).value).toBe("r0");
+    expect(s.undoDepth.steps).toBe(steps);
+    expect(told).toBe(2);
+    s.setCell(ins(0), 1, { value: "next" });
+    expect(told).toBe(3);
+    s.undo();
+    // The same number of cells, rows and deletions with another value, another kind of value, another row.
+    const undone = (f: () => void) => {
+      const steps = s.undoDepth.steps;
+      s.batch(f);
+      expect(s.undoDepth.steps).toBe(steps + 1);
+      s.undo();
+    };
+    undone(() => s.setCell(ins(999), 1, { value: "other" }));
+    undone(() => s.setCell(ins(0), 1, { value: null }));
+    s.setCell(ins(0), 1, { value: null });
+    undone(() => s.setCell(ins(0), 1, { value: null, isDefault: true }));
+    s.setCell(ex(0), 1, { value: "uno" });
+    undone(() => { s.revert([ex(0)]); s.setCell(ex(1), 1, { value: "uno" }); });
+    s.toggleDelete([ex(0)]);
+    undone(() => { s.toggleDelete([ex(0)]); s.toggleDelete([ex(1)]); });
+    undone(() => { s.toggleDelete([ins(999)]); s.addRow(new Map([[1, { value: "r999" }]])); });
   });
 
   it("busy notifies subscribers once per change", () => {
@@ -430,5 +555,78 @@ describe("typedCell (typed or pasted text → the staged cell)", () => {
   it("nullWord false (the cell viewer) keeps the word NULL as text, and still maps an empty number to NULL", () => {
     expect(typedCell("NULL", name, "mssql", { nullWord: false })).toEqual({ value: "NULL" });
     expect(typedCell("", qty, "mssql", { nullWord: false })).toEqual({ value: null });
+  });
+});
+
+describe("GridStaging: binary values that the grid draws in part", () => {
+  const WHOLE = `0x${"AB".repeat(100)}`;
+  const binary = () => edit({ columns: edit().columns.map((c) => (c.ordinal === 3 ? { ...c, type: "varbinary(max)" } : c)) });
+
+  it("drawing, clearing and changing a value never build its whole text; only the same length is compared", () => {
+    let read = 0;
+    const s = new GridStaging(binary(), bytesSource(WHOLE, () => read++));
+    expect(s.cell(ex(0), 3, true).value).toBe("0x…");
+    expect(s.toNull([{ ref: ex(0), ordinal: 3 }, { ref: ex(1), ordinal: 3 }])).toHaveLength(2);
+    s.setCells([{ ref: ex(0), ordinal: 3, cell: { value: null } }, { ref: ex(1), ordinal: 3, cell: { value: "0xAB" } }]);
+    expect(read).toBe(0);
+    expect(s.counts.updates).toBe(2);
+    // Set back to what it was: no change is left. Another value of that length stays one.
+    s.setCell(ex(0), 3, { value: WHOLE });
+    expect(s.cell(ex(0), 3)).toEqual({ value: WHOLE, staged: false, unknown: undefined });
+    s.setCell(ex(1), 3, { value: `0x${"CD".repeat(100)}` });
+    expect(s.cell(ex(1), 3).staged).toBe(true);
+    expect(s.problems()).toEqual([]);
+  });
+
+  it("a long value that is not hex is refused in every cell it is put into, and a good one after it is not", () => {
+    const s = new GridStaging(binary(), bytesSource(WHOLE));
+    const bad = `0x${"AB".repeat(1000)}…`, odd = `0x${"AB".repeat(1000)}A`;
+    s.setCells([0, 1, 2].map((r) => ({ ref: ex(r), ordinal: 3, cell: { value: bad } })));
+    expect(s.problems()).toHaveLength(3);
+    s.setCells([0, 1].map((r) => ({ ref: ex(r), ordinal: 3, cell: { value: bad.slice(0, -1) } })));
+    expect(s.problems()).toHaveLength(1);
+    s.setCell(ex(2), 3, { value: odd });
+    expect(s.problems()).toHaveLength(1);
+  });
+
+  it("Duplicate stops before its copies hold more than it may, and says so; one row is always copied", () => {
+    const s = new GridStaging(binary(), bytesSource(WHOLE));
+    expect(s.duplicateRows([ex(0), ex(1), ex(2)], 2.5 * (WHOLE.length + 400))).toHaveLength(2);
+    expect(s.duplicateCut).toBe(true);
+    expect(s.duplicateRows([ex(0), ex(1)], 10)).toHaveLength(1);
+    expect(s.duplicateRows([ex(0), ex(1)])).toHaveLength(2);
+    expect(s.duplicateCut).toBe(false);
+  });
+
+  it("a fill from several long values reads each of them once, not once for every cell, and undo reads none again", () => {
+    const check = vi.spyOn(cellInput, "validateCellInput");
+    const reads = () => check.mock.calls.filter(([, text]) => text.length > 1000).length;
+    const s = new GridStaging(binary(), bytesSource(WHOLE));
+    for (let i = 0; i < 600; i++) s.addRow();
+    // The grid's fill hands one cell object of each source to all its targets (ResultGrid onFillPattern).
+    const sources = Array.from({ length: 300 }, (_, i) => ({ value: `0x${i.toString(16).padStart(4, "0").repeat(300)}` }));
+    s.setCells(Array.from({ length: 600 }, (_, i) => ({ ref: { kind: "inserted" as const, index: i }, ordinal: 3, cell: sources[i % 300] })));
+    expect(reads()).toBe(300);
+    s.setCell(ex(0), 1, { value: "short" });
+    s.undo();
+    s.undo();
+    s.redo();
+    expect(reads()).toBe(300);
+    expect(s.cell({ kind: "inserted", index: 599 }, 3).value).toBe(sources[299].value);
+    check.mockRestore();
+  });
+
+  it("Duplicate counts the keys that Apply sends, though it does not copy them", () => {
+    const columns = edit().columns.map((c) => (c.ordinal === 0 ? { ...c, generated: false, locked: false, lockReason: null } : c));
+    const s = new GridStaging(edit({ columns }), source(rows()));
+    const perRow = (r: number) => columns.reduce((n, c) => (c.generated || c.locked ? n : n + valueBytes(c.column!, c.ordinal === 0 ? null : rows()[r][c.ordinal])), ROW_BYTES);
+    expect(s.duplicateRows([ex(0), ex(1)], perRow(0) + perRow(1))).toHaveLength(2);
+    expect(s.duplicateRows([ex(0), ex(1)], perRow(0) + perRow(1) - 1)).toHaveLength(1);
+    expect(s.duplicateCut).toBe(true);
+  });
+
+  it("a key of more than 64 bytes identifies its row whole", () => {
+    const s = new GridStaging({ ...binary(), keyOrdinals: [3] }, bytesSource(WHOLE));
+    expect(s.keyOf(0)).toEqual([gridValue({ value: WHOLE })]);
   });
 });

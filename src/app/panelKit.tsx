@@ -1,7 +1,7 @@
 // Building blocks every bottom-panel view shares (§12 bottom panel): one row height, one footer, one way to fold the
 // row at narrow widths, segmented controls, menu buttons and the statement chips. Sizes come from here only, so the
 // views cannot drift apart again (28/30/32 px rows before the redesign).
-import { createContext, useCallback, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { createContext, memo, useCallback, useContext, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { DropMenu, type MenuEntry } from "./ToolbarMenu";
 import { Icon, type IconName } from "./icons";
@@ -43,6 +43,8 @@ export const SPLIT_SPARE = 24;
 const ROW_PAD = 16;
 const TOOLS_GAP = 6;
 const LIST_GAP = 4;
+/** An element's width with its fraction: rounded widths added up missed 1 to 2 px at 125 % and 150 % scale, and cut the last chip. */
+const widthOf = (el: HTMLElement) => el.getBoundingClientRect().width || el.offsetWidth;
 
 /**
  * The wide row's split (chips overflow D2): two rows when the chips and "≡" need more than the row has beside the tools,
@@ -64,32 +66,33 @@ export function decideSplit(split: boolean, need: number, room: number, free: bo
  * re-render. In edit mode (`fill`) the tools fill their row, so their natural width cannot be read: the last width the
  * normal tools had stands in for it (none yet: nothing is decided).
  */
-function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>): boolean {
+function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>, width: PanelWidth): boolean {
   const [split, setSplitState] = useState(false);
   const shown = useRef(false);
   const filling = useRef(fill);
   filling.current = fill;
   const toolsWidth = useRef(0);
   const seen = useRef<{ list: Element | null; room: number } | null>(null);
-  const watch = useRef<{ ro?: ResizeObserver; targets: (Element | null)[] } | null>(null);
+  const watch = useRef<{ ro?: ResizeObserver; targets: (Element | null)[]; chips: number } | null>(null);
   const tablistOf = (b: HTMLElement | null) => b?.querySelector("[data-q-ledger] [role=tablist]") ?? null;
   const measure = useCallback(() => {
     const b = box.current;
     const t = toolsBox.current;
     if (!b || !t) return;
-    const room = b.clientWidth - ROW_PAD;
+    const room = (b.getBoundingClientRect().width || b.clientWidth) - ROW_PAD;
     // Hidden (a background tab, a collapsed panel): nothing to decide; measured again when the width comes back.
     if (room <= 0) return;
     const list = tablistOf(b) as HTMLElement | null;
     // "≡ N" sits beside the strip, after up to 500 chips: looked up among the ledger's own children, not the whole tree.
     const more = list?.closest("[data-q-ledger]")?.querySelector<HTMLElement>(":scope > [data-q-ledger-list]");
-    if (!filling.current) toolsWidth.current = Math.max(t.offsetWidth, t.scrollWidth);
+    if (!filling.current) toolsWidth.current = t.scrollWidth > t.offsetWidth ? t.scrollWidth : widthOf(t);
     if (!toolsWidth.current) return;
     // The tablist is `w-max`: its width is every chip's, in one row or two. The error pin is left out: it shows only
     // while chips are out of view, which is what a split ends.
     // Staged edits lock the ledger into one chip that says why (no tablist): that chip's width.
     const locked = list ? null : b.querySelector<HTMLElement>("[data-q-ledger-locked]");
-    const need = (list ? list.offsetWidth : (locked?.offsetWidth ?? 0)) + (more ? LIST_GAP + more.offsetWidth : 0) + TOOLS_GAP + toolsWidth.current;
+    const first = list ?? locked;
+    const need = (first ? widthOf(first) : 0) + (more ? LIST_GAP + widthOf(more) : 0) + TOOLS_GAP + toolsWidth.current;
     const last = seen.current;
     // A new tablist is a new run, except in edit mode, where the ledger locks and unlocks within the same run (the row
     // would jump under the cell just edited).
@@ -100,12 +103,16 @@ function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | n
     shown.current = next;
     setSplitState(next);
   }, [box, toolsBox]);
-  // Observe the row, its tablist and its tools; true when one of them is a new element (a new run keys the ledger anew).
+  // Observe the row, its tablist and its tools; true when one of them is a new element (a new run keys the ledger anew)
+  // or, on one row, chips came: measured with the render that brings them, no frame shows them cut before the split.
   const track = useCallback(() => {
     const w = watch.current;
     if (!w) return false;
     const targets = [box.current, toolsBox.current, tablistOf(box.current)];
-    if (targets.every((el, i) => el === w.targets[i])) return false;
+    const chips = targets[2]?.childElementCount ?? 0;
+    const more = chips > w.chips && !shown.current;
+    w.chips = chips;
+    if (targets.every((el, i) => el === w.targets[i])) return more;
     for (const el of w.targets) if (el) w.ro?.unobserve(el);
     for (const el of targets) if (el) w.ro?.observe(el);
     w.targets = targets;
@@ -114,7 +121,7 @@ function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | n
   useLayoutEffect(() => {
     if (!on) return;
     const ro = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(() => measure());
-    watch.current = { ro, targets: [] };
+    watch.current = { ro, targets: [], chips: 0 };
     track();
     measure();
     return () => {
@@ -122,7 +129,12 @@ function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | n
       watch.current = null;
     };
   }, [on, measure, track]);
-  // After every render of the row (a batch re-renders the panel): only a new tablist or tools box is measured here.
+  // The tools of another width bucket (their labels come and go with it), before that frame is painted.
+  useLayoutEffect(() => {
+    if (on) measure();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [width]);
+  // After every render of the row (a batch re-renders the panel): only new chips, a new tablist or tools box is measured here.
   useLayoutEffect(() => {
     if (on && track()) measure();
   });
@@ -134,14 +146,16 @@ function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | n
  *  scroll inside their own strip). The same elements in every layout, so a split never remounts the ledger or the tools
  *  (focus, the strip's scroll and a half-typed filter stay).
  *  It clips what overflows it, so a popup opened from inside must render outside it (DropMenu, or a portal to the body
- *  with fixed position): `openRowPopups` in the panel tests and the smoke's popup-clipped audit check that. */
-export function PanelRow({ ledger, tools, label, fill }: { ledger?: ReactNode; tools?: ReactNode; label: string; fill?: boolean }) {
+ *  with fixed position): `openRowPopups` in the panel tests and the smoke's popup-clipped audit check that.
+ *  `keepTools`: the other chips have tools and the selected one (an error) has none: their row stays, empty, so that
+ *  choosing it does not move everything below up by a row and down again. */
+export function PanelRow({ ledger, tools, label, fill, keepTools }: { ledger?: ReactNode; tools?: ReactNode; label: string; fill?: boolean; keepTools?: boolean }) {
   const width = usePanelWidth();
   const box = useRef<HTMLDivElement>(null);
   const toolsBox = useRef<HTMLDivElement>(null);
   const both = !!ledger && !!tools;
-  const wideSplit = useWideSplit(width !== "narrow" && both, !!fill, box, toolsBox);
-  const split = both && (width === "mid" || (width === "wide" && wideSplit));
+  const wideSplit = useWideSplit(width !== "narrow" && both, !!fill, box, toolsBox, width);
+  const split = (both || (!!ledger && !!keepTools)) && (width === "mid" || (width === "wide" && wideSplit));
   const row = "h-[28px] px-2 flex items-center gap-1.5 border-b border-line shrink-0 min-w-0 overflow-hidden whitespace-nowrap";
   return (
     <div ref={box} className={split ? "flex flex-col shrink-0 min-w-0" : row} data-q-panel-box data-q-panel-row={split ? undefined : "both"}>
@@ -160,6 +174,7 @@ export function PanelRow({ ledger, tools, label, fill }: { ledger?: ReactNode; t
           </div>
         </div>
       )}
+      {!tools && split && <div className={row} aria-hidden="true" data-q-panel-row="tools" />}
     </div>
   );
 }
@@ -323,7 +338,7 @@ export function ledgerListItems(chips: readonly ChipModel[], selected: string | 
     ...groups(0, drawn.from),
     ...chips.slice(drawn.from, drawn.to).map((c, n): MenuEntry => {
       const detail = [c.meta, c.error && !/^error\b/i.test(c.text) ? "Error" : undefined, c.key === compared ? "compared" : undefined].filter(Boolean).join(" · ");
-      return { label: `${c.n} · ${c.text}`, detail: detail || undefined, title: c.title, checked: c.key === selected, run: () => pick(c.key, drawn.from + n) };
+      return { label: `${c.n} · ${c.text}`, detail: detail || undefined, title: c.title, checked: c.key === selected, radio: true, run: () => pick(c.key, drawn.from + n) };
     }),
     ...groups(drawn.to, chips.length),
   ];
@@ -347,7 +362,7 @@ export const CHIPS_DRAWN = 200;
  * into one chip that opens the same list, with the first error chip pinned beside it. While `locked` (staged edits) the
  * chips say why and do nothing. A ledger of more than CHIPS_ALL chips draws only a part. Callers key it by run (`key={executionId}`): a new run gets a new strip, at its start.
  */
-export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked, listFooter }: {
+export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked, listFooter, pageScrolls }: {
   label: string;
   chips: ChipModel[];
   selected?: string;
@@ -358,6 +373,8 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   locked?: string;
   /** Entries after every chip in the list, past a separator (Results: "Show all, stacked"). */
   listFooter?: MenuEntry[];
+  /** The strip stands in a page that scrolls (a notebook): the wheel stays the page's. */
+  pageScrolls?: boolean;
 }) {
   const width = usePanelWidth();
   const [menu, setMenu] = useState<{ key: string; at?: { x: number; y: number } } | null>(null);
@@ -404,6 +421,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     selectedIndex: curIndex,
     errors,
     compared: comparedIndex,
+    wheel: !pageScrolls,
     from,
     inView,
     onEdge: (i) => {
@@ -418,11 +436,30 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   // A chip with the focus that is drawn no more hands it to the Tab stop: the keyboard stays in the ledger.
   const focused = useRef(false);
   const stopKey = chips[stop]?.key;
+  // The same for the error pin: when it goes while it has the focus (the strip got wider, or was scrolled to the error),
+  // the list button beside it takes over.
+  const pinFocused = useRef(false);
   useLayoutEffect(() => void (lastSel.current = selKey));
   useLayoutEffect(() => {
     if (focused.current && document.activeElement === document.body) refs.current[stopKey]?.focus({ preventScroll: true });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [from, many]);
+  // From the last measure: until the next one (a frame at most) the chips may have changed under it.
+  const pinned = stripOn && fit.hiddenErrors > 0 && fit.firstHiddenError != null && chips[fit.firstHiddenError]?.error ? chips[fit.firstHiddenError] : undefined;
+  const pinShown = !!pinned;
+  useLayoutEffect(() => {
+    if (pinShown || !pinFocused.current) return;
+    pinFocused.current = false;
+    if (document.activeElement === document.body) listBtn.current?.focus({ preventScroll: true });
+  }, [pinShown]);
+  // What a chip does, as this render knows it: the chips themselves are drawn again only when they change.
+  const acts = useRef<ChipActs>(null!);
+  const chipActs = useRef<ChipActs>({
+    ref: (key, el) => { if (el) refs.current[key] = el; else delete refs.current[key]; },
+    click: (e, key) => acts.current.click(e, key),
+    move: (e, i) => acts.current.move(e, i),
+    menu: (e, key) => acts.current.menu(e, key),
+  }).current;
   if (!chips.length) return null;
   const cur = chips[curIndex];
   /** Select and reveal from the list or the pin; focus goes to the chip (the menu item or the pin is about to go). */
@@ -498,7 +535,16 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     reveal(at);
     onSelect(c.key, { ctrl: false });
   };
-  const click = (e: MouseEvent, key: string) => onSelect(key, { ctrl: e.ctrlKey || e.metaKey });
+  acts.current = {
+    ...chipActs,
+    click: (e, key) => onSelect(key, { ctrl: e.ctrlKey || e.metaKey }),
+    move,
+    menu: (e, key) => {
+      if (!menuFor) return;
+      e.preventDefault();
+      setMenu({ key, at: { x: e.clientX, y: e.clientY } });
+    },
+  };
 
   // The strip (S1): the chips scroll sideways inside `q-ledger-scroller` (no scrollbar; the wheel scrolls it), the frame
   // draws the edge fades, and the selected chip is kept in view (ledgerStrip.ts). Then the list and the error pin (S2).
@@ -506,8 +552,6 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   const listLabel = fit.hidden
     ? `${fit.hidden} of ${chips.length} ${listName} out of view${fit.comparedHidden ? ", the compared one among them" : ""}`
     : `All ${listName}`;
-  // From the last measure: until the next one (a frame at most) the chips may have changed under it.
-  const pinned = fit.hiddenErrors > 0 && fit.firstHiddenError != null && chips[fit.firstHiddenError]?.error ? chips[fit.firstHiddenError] : undefined;
   const pinLabel = pinned && `${fit.hiddenErrors} ${fit.hiddenErrors === 1 ? "error" : "errors"} out of view: show ${pinned.aria}`;
   return (
     <div className="flex items-center gap-1 min-w-0" data-q-ledger>
@@ -516,39 +560,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           <div ref={tablist} role="tablist" aria-label={label} className="flex items-center gap-1 w-max" onFocus={() => void (focused.current = true)} onBlur={() => void (focused.current = false)}>
             {(many ? chips.slice(from, to) : chips).map((c, n) => {
               const i = from + n;
-              const on = c.key === cur.key;
-              const cmp = c.key === compared;
-              return (
-                <button
-                  key={c.key}
-                  ref={(el) => { if (el) refs.current[c.key] = el; else delete refs.current[c.key]; }}
-                  type="button"
-                  role="tab"
-                  aria-selected={on}
-                  tabIndex={i === stop ? 0 : -1}
-                  aria-setsize={many ? chips.length : undefined}
-                  aria-posinset={many ? i + 1 : undefined}
-                  aria-label={c.aria + (cmp ? ", compared" : "")}
-                  title={c.title}
-                  data-q-chip={c.key}
-                  className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[12px] shrink-0 ${cmp ? "border-dashed" : ""} ${
-                    c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
-                  }`}
-                  onClick={(e) => click(e, c.key)}
-                  onKeyDown={(e) => move(e, i)}
-                  onContextMenu={(e) => {
-                    if (!menuFor) return;
-                    e.preventDefault();
-                    setMenu({ key: c.key, at: { x: e.clientX, y: e.clientY } });
-                  }}
-                >
-                  <ChipBadge chip={c} on={on} />
-                  <Icon name={c.icon} size={12} strokeWidth={2} />
-                  <span>{c.text}</span>
-                  {c.meta && <span className="text-muted font-normal">{c.meta}</span>}
-                  {c.delta && <span className="text-muted font-normal q-mono text-[11px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
-                </button>
-              );
+              return <Chip key={c.key} chip={c} index={i} of={many ? chips.length : undefined} on={c.key === cur.key} compared={c.key === compared} stop={i === stop} acts={chipActs} />;
             })}
           </div>
         </div>
@@ -575,6 +587,8 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           type="button"
           className="flex items-center gap-1 h-[22px] px-1.5 rounded border border-err/60 text-err text-[12px] tabular-nums shrink-0 hover:bg-err/(--q-err-row-alpha)"
           data-q-ledger-err
+          onFocus={() => void (pinFocused.current = true)}
+          onBlur={() => void (pinFocused.current = false)}
           aria-label={pinLabel}
           title={pinned.title ? `${pinLabel}\n\n${pinned.title}` : pinLabel}
           onClick={() => pick(pinned.key, fit.firstHiddenError!)}
@@ -596,6 +610,71 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     </div>
   );
 }
+
+interface ChipActs {
+  ref: (key: string, el: HTMLButtonElement | null) => void;
+  click: (e: MouseEvent, key: string) => void;
+  move: (e: KeyboardEvent, i: number) => void;
+  menu: (e: MouseEvent, key: string) => void;
+}
+interface ChipProps {
+  chip: ChipModel;
+  index: number;
+  /** How many chips there are, while only a part of them is drawn. */
+  of?: number;
+  on: boolean;
+  compared: boolean;
+  /** The ledger's Tab stop. */
+  stop: boolean;
+  acts: ChipActs;
+}
+const CHIP_FIELDS = ["key", "n", "icon", "text", "meta", "delta", "error", "aria", "title"] as const satisfies readonly (keyof ChipModel)[];
+/** A chip built anew is compared by what it says. */
+const sameChip = (a: ChipProps, b: ChipProps) =>
+  a.index === b.index && a.of === b.of && a.on === b.on && a.compared === b.compared && a.stop === b.stop && a.acts === b.acts
+  && (a.chip === b.chip || CHIP_FIELDS.every((f) => a.chip[f] === b.chip[f]));
+
+/**
+ * The chips of `items`. An item that is the `same` as in the last draw keeps its chip, so a selection among 500 writes and
+ * compares no text of theirs. `same` compares items of one key; the items must be copies, not objects that change.
+ */
+export function useChipModels<T extends { key: string }>(items: readonly T[], same: (a: T, b: T) => boolean, chipOf: (item: T) => ChipModel): ChipModel[] {
+  const last = useRef<{ items: readonly T[]; chips: ChipModel[] }>({ items: [], chips: [] });
+  const { items: were, chips: had } = last.current;
+  const chips = items.map((it, i) => (i < were.length && were[i].key === it.key && same(were[i], it) ? had[i] : chipOf(it)));
+  last.current = { items, chips };
+  return chips;
+}
+
+/** One chip of the strip. Up to 500 of them stand there: a selection, a scroll or a batch of rows draws again only the ones it changes. */
+const Chip = memo(function Chip({ chip: c, index, of, on, compared: cmp, stop, acts }: ChipProps) {
+  return (
+    <button
+      ref={(el) => acts.ref(c.key, el)}
+      type="button"
+      role="tab"
+      aria-selected={on}
+      tabIndex={stop ? 0 : -1}
+      aria-setsize={of}
+      aria-posinset={of === undefined ? undefined : index + 1}
+      aria-label={c.aria + (cmp ? ", compared" : "")}
+      title={c.title}
+      data-q-chip={c.key}
+      className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[12px] shrink-0 ${cmp ? "border-dashed" : ""} ${
+        c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
+      }`}
+      onClick={(e) => acts.click(e, c.key)}
+      onKeyDown={(e) => acts.move(e, index)}
+      onContextMenu={(e) => acts.menu(e, c.key)}
+    >
+      <ChipBadge chip={c} on={on} />
+      <Icon name={c.icon} size={12} strokeWidth={2} />
+      <span>{c.text}</span>
+      {c.meta && <span className="text-muted font-normal">{c.meta}</span>}
+      {c.delta && <span className="text-muted font-normal q-mono text-[11px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
+    </button>
+  );
+}, sameChip);
 
 function ChipBadge({ chip, on }: { chip: ChipModel; on: boolean }) {
   return (
