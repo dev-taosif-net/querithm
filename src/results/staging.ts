@@ -8,11 +8,13 @@ import { emptyIsNull, validateCellInput } from "./cellInput";
 /** What the grid reads from the result set (ArrowResultSet implements it). */
 export interface StagingSource {
   rowCount: number;
-  columns: { ordinal: number; name: string; typeName: string }[];
+  columns: { ordinal: number; name: string; typeName: string; kind?: string }[];
   textPhysical(row: number, col: number): string | null;
   isTruncatedPhysical(row: number, col: number): boolean;
   /** A binary cell's bytes as one hex literal (textPhysical shows the first 64); undefined for every other column. */
   binaryPhysical?(row: number, col: number): string | undefined;
+  /** How many bytes that cell has. */
+  binaryLengthPhysical?(row: number, col: number): number;
 }
 
 /** A staged value: text (the grid's invariant form), SQL NULL (value null), or the server default (inserts only). */
@@ -167,6 +169,7 @@ export class GridStaging {
 
   private changed() {
     if (this.batching) return; // `batch` tells once, at its end: a paste of 50,000 rows told 50,001 times
+    if (this.whole.size && !this.hasChanges) this.whole.clear(); // nothing left to check with them
     this.version++;
     this.listeners.forEach((l) => l());
   }
@@ -581,6 +584,14 @@ export class GridStaging {
 
   // ------------------------------------------------------------------------------------------ tokens
 
+  /** Some edited or deleted row has no token yet ({@link rowsNeedingTokens} lists them with their values: costly). */
+  get needsTokens(): boolean {
+    const open = (row: number) => !this.tokens.has(row) && !this.conflicted.has(row);
+    for (const row of this.edits.keys()) if (open(row)) return true;
+    for (const row of this.deleted) if (open(row)) return true;
+    return false;
+  }
+
   /** Edited or deleted rows without a token yet, with the displayed values the server must still have. */
   rowsNeedingTokens(): { row: number; expect: Record<string, GridValue> }[] {
     const out: { row: number; expect: Record<string, GridValue> }[] = [];
@@ -611,24 +622,41 @@ export class GridStaging {
   wholeToRead(): { row: number; ordinal: number }[] {
     const out: { row: number; ordinal: number }[] = [];
     const needed = new Set<string>();
-    for (const row of new Set([...this.edits.keys(), ...this.deleted])) {
-      // A row's token says that it is unchanged; without one (no token kind) every patch compares the values again.
-      if (this.conflicted.has(row) || (this.edit.tokenKind && this.tokens.has(row))) continue;
-      for (const ordinal of this.compared(row)) {
-        if (!this.isTruncated(row, ordinal)) continue;
-        const k = `${row}:${ordinal}`;
-        needed.add(k);
-        if (!this.whole.has(k)) out.push({ row, ordinal });
-      }
-    }
+    this.eachChecked((row, ordinal) => {
+      if (!this.isTruncated(row, ordinal)) return;
+      const k = `${row}:${ordinal}`;
+      needed.add(k);
+      if (!this.whole.has(k)) out.push({ row, ordinal });
+    });
     for (const k of this.whole.keys()) if (!needed.has(k)) this.whole.delete(k);
     return out;
   }
 
-  /** The characters of the whole values held now. */
+  /** The cells whose original value the next check sends: comparable, and in no row that a token already covers. */
+  private eachChecked(visit: (row: number, ordinal: number) => void) {
+    // A row's token says that it is unchanged; without one (no token kind) every patch compares the values again.
+    const open = (row: number) => !this.conflicted.has(row) && !(this.edit.tokenKind && this.tokens.has(row));
+    const comparable = new Set(this.edit.columns.filter((c) => c.column && c.comparable).map((c) => c.ordinal));
+    for (const [row, cells] of this.edits) if (!this.deleted.has(row) && open(row)) for (const o of cells.keys()) if (comparable.has(o)) visit(row, o);
+    for (const row of this.deleted) if (open(row)) for (const o of comparable) visit(row, o);
+  }
+
+  /** The characters the next check sends beyond what the grid shows: the whole values held now, and binary cells as hex. */
   get wholeChars(): number {
     let n = 0;
     for (const v of this.whole.values()) n += v.length;
+    const binary = new Map<number, number>();
+    if (this.src.binaryLengthPhysical)
+      for (const c of this.edit.columns) {
+        const ci = this.colIndex.get(c.ordinal);
+        if (c.comparable && ci != null && this.src.columns[ci].kind === "binary") binary.set(c.ordinal, ci);
+      }
+    if (binary.size)
+      this.eachChecked((row, ordinal) => {
+        const ci = binary.get(ordinal);
+        if (ci == null || row >= this.src.rowCount || this.applied.get(row)?.has(ordinal) || this.isTruncated(row, ordinal)) return;
+        n += 2 + 2 * this.src.binaryLengthPhysical!(row, ci);
+      });
     return n;
   }
 
@@ -669,7 +697,8 @@ export class GridStaging {
         key: this.keyOf(row),
         token: this.edit.tokenKind ? this.tokens.get(row) ?? null : null,
         changes: Object.fromEntries([...m].map(([o, c]) => [name(o), gridValue(c)])),
-        original: Object.fromEntries([...m.keys()].map((o) => [name(o), this.checked(row, o)])),
+        // Only what the check can compare: a changed image in a column it cannot is never sent back to the server.
+        original: Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])),
       }));
     const inserts = this.inserted.map((r, i) => ({
       tempIndex: i,

@@ -6,7 +6,7 @@ namespace Querithm.Tests;
 /// <summary>
 /// The lost-update check on a value the grid shows shortened (over <see cref="ResultSetEncoder.TextLimitChars"/> characters):
 /// the shortened text never matches the row, the whole one (query.cell) does, and a change behind the cut is seen. So the
-/// grid sends the whole value as the original (src/results/gridEdit.ts readOriginals), and may then set the cell to NULL.
+/// grid sends the whole value as the original (src/results/gridEdit.ts readWhole), and may then set the cell to NULL.
 /// </summary>
 internal static class LongValueEdit
 {

@@ -192,7 +192,28 @@ describe("a value the grid holds only shortened", () => {
     staging.setCell(ex(2), 1, { value: null }, true);
     answer({ value: "x".repeat(MAX_WHOLE_CHARS / 2 + 1) });
     await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 16 million characters.*Change fewer rows/);
+    // Not on the next try either, when every value is held already.
+    await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 16 million characters/);
+    expect(cells()).toHaveLength(2);
     expect(rpc.mock.calls.every((c) => c[0] === "query.cell")).toBe(true);
+    staging.undo();
+    rpc.mockClear();
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(["data.rowTokens"]);
+  });
+
+  it("binary cells that the grid holds whole count too: they go as hex, two characters a byte", async () => {
+    const { rs, staging } = setup("mssql", "dev", null);
+    rs.columns[1].kind = "binary";
+    vi.spyOn(rs, "binaryPhysical").mockReturnValue("0xAB");
+    vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(MAX_WHOLE_CHARS / 4);
+    staging.toggleDelete([ex(0)]);
+    answer(null);
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(["data.rowTokens"]);
+    staging.toggleDelete([ex(1)]);
+    await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 16 million characters/);
+    expect(rpc).toHaveBeenCalledTimes(1);
   });
 
   it("an edit made while a whole value is read has its own read before the check", async () => {

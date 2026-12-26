@@ -35,9 +35,15 @@ function sessionOf(executionId: string): string | undefined {
 
 /**
  * The whole values one check may hold, in characters: they travel to the sidecar in one request, which it takes up to
- * 64 MB of (Infrastructure.cs), three bytes a character at worst.
+ * 64 MB of (Infrastructure.cs). A character of text is three bytes there at most; only control characters are six.
  */
 export const MAX_WHOLE_CHARS = 16 * 1024 * 1024;
+
+/** Refuses a check with more whole values than one request may carry. */
+function refuseTooMany(chars: number) {
+  if (chars > MAX_WHOLE_CHARS)
+    throw new Error(`These rows hold more than ${(MAX_WHOLE_CHARS / 1024 / 1024).toFixed(0)} million characters of long values, too many to check against the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
+}
 
 /**
  * Reads the whole value of every edited or deleted cell that the grid holds only shortened, for the lost-update check
@@ -46,14 +52,15 @@ export const MAX_WHOLE_CHARS = 16 * 1024 * 1024;
 async function readWhole(executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
   // Again after a read: a cell edited meanwhile may need one too.
   for (let todo = staging.wholeToRead(); todo.length; todo = staging.wholeToRead()) {
+    let chars = staging.wholeChars; // counted on from here: it looks at every changed row
     for (const { row, ordinal } of todo) {
       const name = escapeForDisplay(staging.column(ordinal)?.column ?? "");
       const full = await rpc("query.cell", { executionId, resultIndex, row, col: ordinal }).catch(() => null);
       if (!full || full.unavailable || full.value == null)
         throw new Error(`The full value of ${name} in row ${row + 1} is no longer available, so the change cannot be checked against the server. Undo it, or re-run the query and make it again.`);
-      staging.setWhole(row, ordinal, full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value);
-      if (staging.wholeChars > MAX_WHOLE_CHARS)
-        throw new Error(`These rows hold more than ${(MAX_WHOLE_CHARS / 1024 / 1024).toFixed(0)} million characters of long values, too many to check against the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
+      const value = full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value;
+      staging.setWhole(row, ordinal, value);
+      refuseTooMany((chars += value.length));
     }
   }
 }
@@ -65,20 +72,24 @@ const pendingTokenReads = new Map<GridStaging, Promise<void>>();
  * hold on the server. A row that no longer matches is marked as changed on the server (it cannot be edited until the
  * query is re-run), so a stale grid never overwrites someone else's change.
  */
-export function ensureTokens(executionId: string, staging: GridStaging): Promise<void> {
+export async function ensureTokens(executionId: string, staging: GridStaging): Promise<void> {
   const running = pendingTokenReads.get(staging);
   if (running) return running.then(() => ensureTokens(executionId, staging));
   const sessionId = sessionOf(executionId);
   const resultIndex = indexOf(executionId, staging);
-  if (!sessionId || (!staging.rowsNeedingTokens().length && !staging.wholeToRead().length)) return Promise.resolve();
-  if (resultIndex < 0) return Promise.reject(new Error(CLOSED));
+  if (!sessionId) return;
+  // Also when every value is held already: an earlier try or the cell viewer read them.
+  const toRead = staging.wholeToRead();
+  refuseTooMany(staging.wholeChars);
+  if (!toRead.length && !staging.needsTokens) return;
+  if (resultIndex < 0) throw new Error(CLOSED);
   const p = readTokens(sessionId, executionId, staging, resultIndex).finally(() => pendingTokenReads.delete(staging));
   pendingTokenReads.set(staging, p);
   return p;
 }
 
 async function readTokens(sessionId: string, executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
-  if (staging.wholeToRead().length) await readWhole(executionId, staging, resultIndex);
+  await readWhole(executionId, staging, resultIndex);
   const need = staging.rowsNeedingTokens();
   if (!need.length) return;
   const r = await rpc("data.rowTokens", {

@@ -203,10 +203,11 @@ export function shortestFloat32Uncached(v: number): number {
   return Number(v.toPrecision(9));
 }
 
+const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0").toUpperCase());
 function hex(bytes: Uint8Array, max = 64): string {
   let s = "0x";
   const n = Math.min(bytes.length, max);
-  for (let i = 0; i < n; i++) s += bytes[i].toString(16).padStart(2, "0").toUpperCase();
+  for (let i = 0; i < n; i++) s += HEX[bytes[i]];
   return bytes.length > max ? `${s}…` : s;
 }
 
@@ -588,6 +589,14 @@ export class ArrowResultSet {
     if (!vec.isValid(i)) return undefined;
     const bytes = vec.get(i) as Uint8Array;
     return hex(bytes, bytes.length);
+  }
+
+  /** The bytes of a binary cell; 0 for NULL. */
+  binaryLengthPhysical(row: number, colIndex: number): number {
+    const col = this.columns[colIndex];
+    if (col.kind !== "binary") return 0;
+    const [b, i] = this.locate(row);
+    return (this.vectors[b][col.field].get(i) as Uint8Array | null)?.length ?? 0;
   }
 
   isTruncatedPhysical(row: number, colIndex: number): boolean {
