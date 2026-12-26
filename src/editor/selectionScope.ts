@@ -10,6 +10,7 @@
 import type { monaco } from "./monaco";
 import { editorForTab, onEditorCreated, onModelDisposed, tabIdOfModel } from "./editors";
 import { runnableKind, type RunnableKind } from "./runnable";
+import { onPressEnd } from "./pressEnd";
 import { commentOptions, isApplyingCommentEdit } from "./commentMenu";
 import { computeCommentEdits } from "./smartComment";
 import { dialectForLanguage } from "../engines";
@@ -129,7 +130,8 @@ export function installSelectionScope(frame: (f: () => void) => unknown = nextFr
       editor.onDidChangeModel(() => schedule()),
       // A tab moved to another engine: the plain count until the next read (its comment rules changed).
       editor.onDidChangeModelLanguage(() => schedule()),
-      // The end of a mouse selection: the drag is over, so the kind is read once.
+      // The end of a mouse selection, over the editor or outside it: the drag is over, so the kind is read once.
+      onPressEnd(editor, () => schedule(true)),
       editor.onMouseUp(() => schedule(true)),
       // A comment command keeps the selection and changes what it holds (select, Ctrl+/: `2` becomes `2 --`). Typing
       // schedules nothing here: the selection listener above already follows it.

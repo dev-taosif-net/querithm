@@ -14,6 +14,19 @@ function separatorOnly(tok: Token, dialect: Dialect): boolean {
   return tok.kind === "go" || (tok.kind === "punct" && tok.value === ";") || (dialect === "oracle" && tok.kind === "operator" && tok.value === "/");
 }
 
+/** How much of a long text is read first: a selection of code says so in its first lines. */
+const HEAD_CHARS = 4_000;
+/**
+ * Whether the first lines of a long text hold code, read without the rest. The last token is left out: the cut can make
+ * something else of it (an open comment or string). False says nothing.
+ */
+function startsWithCode(text: string, dialect: Dialect): boolean {
+  if (text.length < 2 * HEAD_CHARS) return false;
+  const cut = text.lastIndexOf("\n", HEAD_CHARS);
+  const head = cut > 0 ? tokenize(text.slice(0, cut), dialect) : [];
+  return head.slice(0, -1).some((t) => t.kind !== "comment" && !t.open && !separatorOnly(t, dialect));
+}
+
 /**
  * What running `text` would send. The shared token stream: the editor's own text is usually cached already, and a
  * selection is lexed once here and found again by the run's parameter scan (undeclaredParameters) right after.
@@ -26,6 +39,7 @@ export function runnableKind(text: string, dialect: Dialect, { cache = true }: {
   let comments: Token[];
   if (cache) ({ code, comments } = getStream(text, dialect));
   else {
+    if (startsWithCode(text, dialect)) return "code";
     const all = tokenize(text, dialect);
     code = all.filter((t) => t.kind !== "comment");
     comments = all.filter((t) => t.kind === "comment");
