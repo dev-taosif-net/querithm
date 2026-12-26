@@ -98,6 +98,41 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false, bool beg
     /// <summary>The same reading, to go on with on its own.</summary>
     public BatchEffect Copy() => (BatchEffect)MemberwiseClone();
 
+    /// <summary>
+    /// The server may have read the last batch in another way, in which it did what <paramref name="other"/> says: a <see cref="Copy"/> from before
+    /// the batch, taken on. Where the two do not come to the same, nothing is certain from here on, and what only the other one did is possible.
+    /// </summary>
+    /// <param name="refused">Read so, the server refuses the batch at some point: that it did less by then than this reading says nothing.</param>
+    public void Or(BatchEffect other, bool refused = false)
+    {
+        var same = !Adds(this, other)
+            && (Certain, _open, _earlier, _fromBefore, _pending, EndsInTransaction) == (other.Certain, other._open, other._earlier, other._fromBefore, other._pending, other.EndsInTransaction);
+        if (!Adds(other, this) && (refused || same)) return;
+        Certain = false;
+        _open |= other._open;
+        _earlier |= other._earlier;
+        _fromBefore |= other._fromBefore;
+        _wrote = Possibly(_wrote, other._wrote);
+        _pending = Possibly(_pending, other._pending);
+        _applied = Possibly(_applied, other._applied);
+        Partly = Possibly(Partly, other.Partly);
+        _here = [.. _here.Union(other._here)];
+        _kept = [.. _kept.Union(other._kept)];
+        CommitsEarlierWork |= other.CommitsEarlierWork;
+        AlsoCommitsEarlierWork |= other.AlsoCommitsEarlierWork;
+        HeldWork |= other.HeldWork;
+        KeptWork |= other.KeptWork;
+        EndsInTransaction |= other.EndsInTransaction;
+
+        static WriteEffect Possibly(WriteEffect mine, WriteEffect its) => its > mine ? Max(mine, WriteEffect.Possible) : mine;
+
+        // The one did something that the other did not. (What is open or pending says nothing of that: a COMMIT ends both.)
+        static bool Adds(BatchEffect one, BatchEffect to) =>
+            one._wrote > to._wrote || one._applied > to._applied || one.Partly > to.Partly
+            || (one.CommitsEarlierWork && !to.CommitsEarlierWork) || (one.AlsoCommitsEarlierWork && !to.AlsoCommitsEarlierWork)
+            || one._here.Except(to._here).Any() || one._kept.Except(to._kept).Any();
+    }
+
     public void Statement(WriteEffect effect)
     {
         if (!_open && _mayBeginItself) NotCertain(mayBegin: true);

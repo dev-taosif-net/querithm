@@ -51,37 +51,82 @@ static class MySqlBatchEffect
 
     /// <summary>
     /// The session's sql_mode, the server's version and its features are not known here, and in <c>SELECT 'a\'; DELETE FROM t; -- '</c> they
-    /// decide whether there is a DELETE. So the batch is also read by itself in the other ways a server may, and what only one of them shows
-    /// may have happened. One that shows less changes nothing: data with a <c>\'</c> in it keeps its precise answer.
+    /// decide whether there is a DELETE. So the batch is also read by itself in the other ways a server of today may
+    /// (<see cref="BatchEffect.Or"/>). Data with a <c>\'</c> in it keeps its precise answer: read so, it is no SQL (<see cref="Refused"/>).
     /// </summary>
     /// <param name="cut">In <paramref name="mode"/> too the batch may read otherwise by itself than in its script: something before it is still open there.</param>
     static void OtherReadings(string batch, MySqlLexMode mode, bool cut, BatchEffect before, BatchEffect effect)
     {
-        if (!mode.TiDb && MySqlTokenizer.OpenReal(batch) >= 0) effect.Call(); // MySQL runs what no reading here shows
-        var readings = MySqlLanguageService.ReadsTheSameInEveryMode(batch) ? [mode] : MySqlLanguageService.ModesToRead(batch, mode).Select(OfToday).Distinct();
+        if (!mode.TiDb && (MySqlTokenizer.OpenReal(batch) >= 0 || MoreVersionsThanRead(batch))) effect.Call(); // a server may run what no reading here shows
+        var readings = MySqlLanguageService.ReadsTheSameInEveryMode(batch) ? [mode] : MySqlLanguageService.ModesToRead(batch, mode, everyVersion: true).Select(OfToday).Distinct();
         foreach (var m in readings)
         {
             if (m == mode && !cut) continue; // read in its script
             var other = before.Copy();
-            foreach (var st in MySqlSplitter.Split(batch, m, ""))
-                foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
-                {
-                    if (code.Count > 0 && (code.Exists(t => t.IsP("\\")) || !MySqlTokenizer.IsClosed(code[^1], m))) break; // refused, and nothing behind it runs
-                    Next(code, m, other);
-                }
-            if (other.Wrote > effect.Wrote || other.Lasting > effect.Lasting || other.Partly > effect.Partly) effect.Call();
-            else if ((other.MayBeOpen && !effect.MayBeOpen) || (other.EndsInTransaction && !effect.EndsInTransaction)
-                || (effect.Certain && (!other.Certain || !other.MayBeOpen && effect.MayBeOpen))) effect.NotCertain(mayBegin: other.MayBeOpen || other.EndsInTransaction);
-            if (other.CommitsEarlierWork && !effect.CommitsEarlierWork) effect.Commit();
-            if (other.AlsoCommitsEarlierWork && !effect.AlsoCommitsEarlierWork) effect.ImpliedCommit();
+            var refused = false;
+            foreach (var code in MySqlSplitter.Split(batch, m, "").SelectMany(st => MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList())))
+            {
+                if (refused = code.Count > 0 && Refused(code, m)) break; // and nothing behind it runs
+                Next(code, m, other);
+            }
+            effect.Or(other, refused);
         }
+    }
+
+    static bool MoreVersionsThanRead(string batch) =>
+        MySqlTokenizer.HasGatedComment(batch) && MySqlTokenizer.GateVersions(batch) is var (mysql, maria)
+        && (mysql.Count > MySqlLanguageService.MaxGateVersions || maria.Count > MySqlLanguageService.MaxGateVersions);
+
+    /// <summary>
+    /// Words that start a statement on MySQL, MariaDB or TiDB beside those of <see cref="RowWrites"/>, <see cref="Committing"/> and <see cref="Reads"/>, and are
+    /// followed by anything.
+    /// </summary>
+    static readonly HashSet<string> OtherStarts = Set("START XA SIGNAL RESIGNAL GET BINLOG CHANGE RESET PURGE STOP SHUTDOWN CLONE RESTART BACKUP ADMIN SPLIT CANCEL CALIBRATE DISTRIBUTE PLAN QUERY REFRESH TRAFFIC PAUSE RESUME RECOMMEND");
+
+    /// <summary>
+    /// No server takes the statement: a string in it is not closed, a <c>\</c> stands outside one (<c>\N</c> is NULL), or it does not start as one does.
+    /// Asked of a reading that is most likely not the server's, where the rest of a string is mostly prose ("don\'t; call me later").
+    /// </summary>
+    static bool Refused(List<MySqlToken> code, MySqlLexMode mode)
+    {
+        if (!MySqlTokenizer.IsClosed(code[^1], mode)) return true;
+        for (var i = 0; i < code.Count; i++)
+            if (code[i].IsP("\\") && !(i + 1 < code.Count && code[i + 1].Offset == code[i].Offset + 1 && code[i + 1].Text.StartsWith('N'))) return true;
+        bool Has(string word) => code.Exists(t => t.Is(word));
+        if (code.Count > 2 && code[1].IsP(":")) return !Has("END"); // a block's label
+        var first = code.Find(t => !t.IsP("("));
+        if (first is not { Kind: MySqlTokenKind.Word }) return true;
+        if (code[0].IsP("(") && !(first.Is("SELECT") || first.Is("VALUES") || first.Is("TABLE") || first.Is("WITH"))) return true;
+        var third = code.Count > 2 ? code[2].Text : null;
+        var word = first.Text.ToUpperInvariant();
+        if (code.Count == 1) return word is not ("COMMIT" or "ROLLBACK" or "BEGIN" or "SHUTDOWN" or "RESTART"); // the others need something behind them
+        return word switch
+        {
+            "INSERT" or "REPLACE" => !(Has("VALUES") || Has("VALUE") || Has("SET") || Has("SELECT") || Has("TABLE")),
+            "LOAD" => !(Is(code, 1, "DATA") || Is(code, 1, "XML") || Is(code, 1, "INDEX") || Is(code, 1, "STATS")),
+            "GRANT" => !Has("TO"),
+            "REVOKE" => !Has("FROM"),
+            "UPDATE" => !Has("SET"),
+            "DELETE" => !Has("FROM"),
+            "CREATE" or "DROP" or "ALTER" or "RENAME" => code.Count < 3,
+            "CALL" => third is not (null or "(" or "."),
+            "DO" => !code.Exists(t => t.IsP("(")),
+            "EXECUTE" => !(code.Count == 2 || Is(code, 1, "IMMEDIATE") || Is(code, 2, "USING")),
+            "COMMIT" or "ROLLBACK" => !(Is(code, 1, "WORK") || Is(code, 1, "AND") || Is(code, 1, "TO") || Is(code, 1, "RELEASE") || Is(code, 1, "NO")),
+            "CHANGE" => !(Is(code, 1, "MASTER") || Is(code, 1, "REPLICATION")),
+            "WITH" => !Has("AS"),
+            "BEGIN" => !(Is(code, 1, "WORK") || Is(code, 1, "PESSIMISTIC") || Is(code, 1, "OPTIMISTIC") || Has("END")),
+            "DECLARE" or "IF" or "CASE" or "FOR" or "LOOP" or "WHILE" or "REPEAT" => !Has("END"), // MariaDB runs a block without a procedure
+            _ => !(RowWrites.Contains(first.Text) || Committing.Contains(first.Text) || Reads.Contains(first.Text) || OtherStarts.Contains(first.Text)),
+        };
     }
 
     /// <summary>Every server of today runs a <c>/*!NNNNN</c> below this version.</summary>
     const int SkippedFrom = 50700;
 
     /// <summary>The guard also reads as a server that skips every version. None does: mysqldump's <c>/*!50001 CREATE … */</c> runs, and commits.</summary>
-    static MySqlLexMode OfToday(MySqlLexMode m) => m.AllCode ? m : m.TiDb ? m.TiDbGates : m with { CodeUpTo = Math.Max(m.CodeUpTo, SkippedFrom - 1) };
+    static MySqlLexMode OfToday(MySqlLexMode m) => m.AllCode ? m : m.TiDb ? m.TiDbGates
+        : m with { CodeUpTo = Math.Max(m.CodeUpTo, m.MariaDb ? 99_999 : SkippedFrom - 1) }; // MariaDB's own versions have six digits
 
     /// <summary>
     /// The marker of a comment that is code on some servers of today only: <c>/*!80000</c> (MariaDB skips 50700 to 99999, MySQL what is newer

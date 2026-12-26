@@ -602,6 +602,11 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData("DROP STATS", Engine.TiDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nDROP STATS notes;\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a commit in another sql_mode", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSELECT 'a\\'; COMMIT; -- ';\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a commit in another sql_mode", Engine.MySql, "open", "SELECT 'a\\'; COMMIT; -- orders'", "orders", 1, "C")]
+    [InlineData("a commit in another sql_mode, and a new transaction", Engine.MySql, "open", "SELECT 'a\\'; BEGIN; -- ';\nCOMMIT", "COMMIT", 1, "C")]
+    [InlineData("a commit in another sql_mode, and a new transaction", Engine.MySql, "open", "SELECT 'a\\'; BEGIN; -- ';\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("a commit in another sql_mode, and a new transaction", Engine.TiDb, "open", "SELECT 'a\\'; COMMIT AND CHAIN; -- ';\nCOMMIT", "COMMIT", 1, "C")]
+    [InlineData("a rollback in another sql_mode", Engine.MySql, "open", "START TRANSACTION;\nSELECT 'a\\'; ROLLBACK; SELECT 1 -- ';\nINSERT INTO notes VALUES (3);\nSELECT id FROM orders", "orders", 1, "U")]
+    [InlineData("a write in another sql_mode", Engine.MySql, "none", "INSERT INTO notes VALUES (1);\nBEGIN;\nSELECT 'a\\'; DELETE FROM notes WHERE id = 1; -- ';\nCOMMIT", "COMMIT", 1, "C")]
     [InlineData("a commit of some TiDB servers", Engine.TiDb, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\n/*T![x] COMMIT */;\nSELECT id FROM orders", "orders", 1, "U")]
     [InlineData("a skipped comment", Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\n/*!50700 CREATE TABLE more (id INT) */;\nCOMMIT", "COMMIT", 1, "C")]
     [InlineData("a quoted capital", Engine.CockroachDb, "none", "BEGIN;\nSAVEPOINT \"COCKROACH_RESTART\";\nINSERT INTO notes VALUES (1);\nRELEASE SAVEPOINT \"COCKROACH_RESTART\";\nCOMMIT", "COMMIT", 1, "C")]
@@ -639,6 +644,9 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.Pg, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nSAVEPOINT a;\nROLLBACK TO a;\nSELECT id FROM orders", "R")]
     [InlineData(Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES ('it\\'s; ok', \"a;b\");\nSELECT id FROM orders", "R")]
     [InlineData(Engine.MySql, "none", "INSERT INTO notes VALUES ('it\\'s; ok');\nINSERT INTO notes VALUES ('that\\'s; ok', 'it\\'s; too');\nSELECT id FROM orders", "")]
+    [InlineData(Engine.MySql, "none", "BEGIN;\nUPDATE notes SET body = '<p>it\\'s &lt;b&gt; ok</p>' WHERE id = 1;\nSELECT id FROM orders", "R")]
+    [InlineData(Engine.MySql, "none", "UPDATE notes SET body = '<p>it\\'s &lt;b&gt; ok</p>' WHERE id = 1;\nINSERT INTO notes VALUES (1, 'it\\'s :) a; b; c');\nSELECT id FROM orders", "")]
+    [InlineData(Engine.TiDb, "none", "UPDATE notes SET body = '<p>it\\'s &lt;b&gt; ok</p>' WHERE id = 1;\nSELECT id FROM orders", "")]
     [InlineData(Engine.TiDb, "none", "BEGIN;\nINSERT INTO notes VALUES ('it\\'s; ok');\n/*T! COMMIT */;\nSELECT id FROM orders", "")]
     [InlineData(Engine.MySql, "none", "SET autocommit = 1;\nBEGIN;\nINSERT INTO notes VALUES (1);\nSELECT id FROM orders", "R")]
     [InlineData(Engine.MySql, "none", "BEGIN;\nINSERT INTO notes VALUES (1);\nCREATE OR REPLACE VIEW v AS SELECT 1;\nSELECT id FROM orders", "")]
@@ -1037,6 +1045,25 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
 
     // ------------------------------------------------------------------ what each dialect reads
 
+    /// <summary>A run that waits is told that the transaction it was sent into is lost only where this run's text may leave one open.</summary>
+    [Theory]
+    [InlineData(Engine.MySql, "BEGIN; UPDATE t SET a = 1; COMMIT; SELECT 'it\\'s &lt;b&gt; ok'", false)]
+    [InlineData(Engine.MySql, "BEGIN; UPDATE t SET a = 1; COMMIT; SELECT 'a\\'; BEGIN; -- '", true)]
+    public void Data_with_an_escaped_quote_leaves_no_transaction_open(Engine engine, string batch, bool open)
+    {
+        var effect = new BatchEffect(inTransaction: false);
+        Of(engine).Language.ReadEffect(batch, effect);
+        Assert.Equal(open, effect.EndsInTransaction);
+    }
+
+    [Fact]
+    public void More_versions_than_are_read_may_hide_a_write()
+    {
+        var gates = string.Concat(Enumerable.Range(0, 17).Select(i => $"/*!{50701 + i} + 1 */ "));
+        Assert.Equal(WriteEffect.Possible, Lasting(Engine.MySql, $"SELECT 1 {gates}"));
+        Assert.Equal(WriteEffect.None, Lasting(Engine.TiDb, $"SELECT 1 {gates}")); // it runs them all
+    }
+
     static WriteEffect Lasting(Engine engine, string batch)
     {
         var effect = new BatchEffect(inTransaction: false);
@@ -1150,7 +1177,6 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.MySql, "SET GLOBAL autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.Write)]
     [InlineData(Engine.MySql, "SET @@global.autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.Write)]
     [InlineData(Engine.MySql, "SET @autocommit = 0; INSERT INTO t VALUES (1)", WriteEffect.Write)]
-    // TiDB
     // What only another reading of the server shows (sql_mode, a version, a feature, MySQL's 1.5e--).
     [InlineData(Engine.MySql, "SELECT 'a\\'; DELETE FROM t WHERE a = 1; -- '", WriteEffect.Possible)]
     [InlineData(Engine.TiDb, "SELECT 'a\\'; DELETE FROM t WHERE a = 1; -- '", WriteEffect.Possible)]
@@ -1164,6 +1190,23 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.MySql, "SELECT 'it\\'s; delete from t where a = 1'", WriteEffect.None)] // the other reading leaves a string open: refused
     [InlineData(Engine.MySql, "SELECT 'it\\'s; ok', 'that\\'s', \"it's\"", WriteEffect.None)] // … or a \ outside one
     [InlineData(Engine.MySql, "INSERT INTO t VALUES ('it\\'s; ok')", WriteEffect.Write)]
+    [InlineData(Engine.MySql, "SELECT \\N, 'a\\'; DELETE FROM t WHERE a = 1; -- '", WriteEffect.Possible)] // \N is NULL (MariaDB, MySQL 5.7)
+    [InlineData(Engine.MySql, "/*!99999 EXPLAIN */ /*!80000 DELETE FROM t WHERE a = 1 */", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "/*M! EXPLAIN */ /*!80000 DELETE FROM t WHERE a = 1 */", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "SELECT * FROM posts WHERE body = 'it\\'s &lt;b&gt; ok'", WriteEffect.None)] // prose behind a ; is no statement
+    [InlineData(Engine.MySql, "SELECT 'don\\'t; call me later; update it; drop it; do it; commit to it; if so; ok'", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SELECT 'it\\'s late; (see below); note: it is; with love'", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SELECT 'it\\'s late; (see below)'", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SELECT 'it\\'s late; note: it is'", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SELECT 'it\\'s late; load; insert it; grant access; begin'", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SELECT 'a\\'; LOAD DATA INFILE \"/tmp/a\" INTO TABLE t; -- '", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "SELECT 'a\\'; INSERT t () VALUES (); -- '", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "SELECT 'a\\'; REPLACE INTO t TABLE s; -- '", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "SELECT 'a\\'; GRANT ALL ON *.* TO u; -- '", WriteEffect.Possible)]
+    [InlineData(Engine.MySql, "SELECT 'a\\'; WITH c AS (SELECT 1 AS a) DELETE FROM t WHERE a IN (SELECT a FROM c); -- '", WriteEffect.Possible)]
+    [InlineData(Engine.TiDb, "SELECT 'don\\'t; call me later; update it; drop it; do it; commit to it; if so; ok'", WriteEffect.None)]
+    [InlineData(Engine.MySql, "SELECT 'a\\'; CALL p(); -- '", WriteEffect.Possible)]
+    // TiDB
     [InlineData(Engine.TiDb, "BATCH ON id LIMIT 1000 DELETE FROM t WHERE a = 1", WriteEffect.Write)]
     [InlineData(Engine.TiDb, "/*T! DELETE FROM t WHERE a = 1 */", WriteEffect.Write)]
     [InlineData(Engine.TiDb, "EXPLAIN ANALYZE DELETE FROM t WHERE a = 1", WriteEffect.Write)]
