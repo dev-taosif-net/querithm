@@ -392,22 +392,28 @@ public sealed class OracleLanguageService : IDialectService
     /// <summary>
     /// L4: <c>IDENTIFIED BY pw</c> (a bare word or a <c>"quoted"</c> password, Oracle's syntax), its <c>REPLACE old</c>,
     /// <c>IDENTIFIED BY VALUES 'hash'</c>, the database-link <c>CONNECT TO u IDENTIFIED BY pw</c>, and a SQL*Plus
-    /// <c>CONNECT u/pw</c> line. The password token is handed to the shared redactor as a literal.
+    /// <c>CONNECT u/pw</c> line (<see cref="OracleSignIn"/>). The password is handed to the shared redactor as a literal.
     /// </summary>
     public Redaction RedactSecrets(string text)
     {
         if (string.IsNullOrEmpty(text)) return new Redaction(text ?? "", []);
         if (!SecretRedaction.MayContainSecrets(text, SecretSyntax)) return new Redaction(text, []);
-        var significant = OracleSplitter.Read(text).Tokens.Where(t => !t.IsTrivia).ToList();
+        var (all, signIns) = OracleSignIn.Read(text);
+        var significant = all.FindAll(t => !t.IsTrivia);
         var list = new List<RedactToken>(significant.Count);
         var identified = false; // an IDENTIFIED stands before
         for (var i = 0; i < significant.Count; i++)
         {
             var t = significant[i];
+            if (signIns.TryGetValue(t.Offset, out var end))
+            {
+                var typed = text[t.Offset..end];
+                if (typed != SecretRedaction.Mask) list.Add(new RedactToken(RedactTokenKind.String, t.Offset, end - t.Offset, typed.StartsWith('"') ? typed : "\"" + typed + "\"", SignInPassword));
+                continue;
+            }
             identified |= i > 0 && significant[i - 1].Is("IDENTIFIED");
             var password = i >= 2 && significant[i - 1].Is("BY") && significant[i - 2].Is("IDENTIFIED") && !t.Is("VALUES")
-                || i >= 1 && identified && significant[i - 1].Is("REPLACE")
-                || i >= 2 && significant[i - 1].IsP("/") && (significant[0].Is("CONNECT") || significant[0].Is("CONN"));
+                || i >= 1 && identified && significant[i - 1].Is("REPLACE");
             if (password && t.Kind is OracleTokenKind.Word or OracleTokenKind.QuotedIdent or OracleTokenKind.Number)
             {
                 var inner = t.Kind == OracleTokenKind.QuotedIdent ? t.Text : "\"" + t.Text + "\"";
@@ -435,6 +441,9 @@ public sealed class OracleLanguageService : IDialectService
         return SecretRedaction.Apply(text, list, SecretSyntax);
     }
 
+    /// <summary>What <see cref="RedactToken.Name"/> of a string holds that <see cref="OracleSignIn"/> found.</summary>
+    const string SignInPassword = "sign-in";
+
     static readonly SecretRules SecretSyntax = new()
     {
         IdentifiedBy = true,
@@ -442,8 +451,8 @@ public sealed class OracleLanguageService : IDialectService
         // DBMS_CREDENTIAL.CREATE_CREDENTIAL(name, username, password …) and UPDATE_CREDENTIAL(name, attribute, value): the
         // value may be the password whatever the attribute literal says, so it is masked always.
         SecretArguments = new Dictionary<string, int[]> { ["CREATE_CREDENTIAL"] = [2], ["UPDATE_CREDENTIAL"] = [2] },
-        // IDENTIFIED BY VALUES 'hash': the hash after VALUES.
-        Extra = (tokens, i) => i >= 1 && tokens[i].Is("VALUES") && tokens[i - 1].Is("BY") && i + 1 < tokens.Count && tokens[i + 1].Kind == RedactTokenKind.String ? i + 1 : -1,
+        // A sign-in line's password, and IDENTIFIED BY VALUES 'hash': the hash after VALUES.
+        Extra = (tokens, i) => tokens[i] is { Kind: RedactTokenKind.String, Name: SignInPassword } ? i : i >= 1 && tokens[i].Is("VALUES") && tokens[i - 1].Is("BY") && i + 1 < tokens.Count && tokens[i + 1].Kind == RedactTokenKind.String ? i + 1 : -1,
     };
 
     public void ReadEffect(string batchText, BatchEffect effect) => OracleBatchEffect.Read(batchText, DdlVerbs, effect);

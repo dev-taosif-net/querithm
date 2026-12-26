@@ -2949,7 +2949,7 @@ Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Se
    host with `://`, `//` or `@` in it is refused, since a pasted address would be saved with its password (a Unix socket's path or
    `@name` is allowed). Deleting a profile deletes every one of its
    keyring entries in the shell, after the sidecar closed its sessions (L2). A secret typed in SQL (`ALTER LOGIN … PASSWORD`,
-   `IDENTIFIED BY`, `CREATE SECRET … SECRET`, a credential's `SECRET`, …) is masked as `<redacted>` on the engine's tokens
+   `IDENTIFIED BY`, `CREATE SECRET … SECRET`, a credential's `SECRET`, …, in double quotes too where the engine reads a name there) is masked as `<redacted>` on the engine's tokens
    before query history or the monitor's text store keep the text (`IDialectService.RedactSecrets`, L4) — not a literal in
    any engine (`<` cannot begin a value), so a statement re-run from history fails with a syntax error instead of setting
    the password to the mask (8a review: `'***'` was a literal; `RedactedTextFileEngineTests` / `RedactedTextIntegrationTests`
@@ -2960,7 +2960,7 @@ Build-time rules that must not be relaxed; each has a test in `Querithm.Tests/Se
    disposed only once the last connection made from it has closed (L19, 8a review). Oracle (Phase D4): ODP.NET's secret
    keywords — `Password`, `Proxy Password`, `WALLET_PASSWORD` / `Wallet Password` — fall under the "key ending in password"
    rule (`OracleSecurityTests.Oracle_secret_keywords_are_masked_in_logs`); a pasted proxy or wallet password is dropped, never
-   kept, and `IDENTIFIED BY` is redacted on Oracle tokens.
+   kept, and `IDENTIFIED BY` is redacted on Oracle tokens, as is the password of a `CONNECT user/password` line.
 2. **TLS on by default.** SQL Server: `Encrypt=Strict` where supported (2022+), else
    `Encrypt=Mandatory`; `TrustServerCertificate=false` unless toggled per profile with a warning.
    PostgreSQL: `SSL Mode=Require` default, `VerifyFull` offered with a CA path; while the certificate is not verified

@@ -191,8 +191,48 @@ public static class SecretRedaction
         return name.EndsWith("PASS", StringComparison.Ordinal) && !OtherPasses.Any(o => name.EndsWith(o, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// <c>password = "x"</c>, typed as in MySQL or in a program: SQLite takes the string, another engine refuses it as a column that is
+    /// not there, and the text is kept in the history all the same. So it counts as one. A name with a '.' or '(' behind it stays, and
+    /// so does a column that is called like a secret itself: <c>"password" = "old_password"</c>.
+    /// </summary>
+    static IReadOnlyList<RedactToken> QuotedValues(IReadOnlyList<RedactToken> tokens, SecretRules rules)
+    {
+        List<RedactToken>? changed = null;
+        for (var i = 2; i < tokens.Count; i++)
+        {
+            var t = tokens[i];
+            if (t.Kind != RedactTokenKind.QuotedName || t.Text[0] != '"' || tokens[i - 1] is not { Kind: RedactTokenKind.Punct, Text: "=" or ":=" or "=>" or "==" }
+                || !tokens[i - 2].Named || !NamesSecret(tokens[i - 2].Name, rules)
+                || i + 1 < tokens.Count && (tokens[i + 1].IsP(".") || tokens[i + 1].IsP("("))
+                || NamesSecret(t.Name, rules) && t.Name.All(c => char.IsLetter(c) || c == '_')) continue;
+            (changed ??= [.. tokens])[i] = t with { Kind = RedactTokenKind.String };
+        }
+        return changed ?? tokens;
+    }
+
+    /// <summary>
+    /// The passwords of the addresses in the comments, <c>-- postgres://app:x@db</c>: what stands between two tokens is a comment or a
+    /// blank. No other text of a comment is read: it says "password: see the wiki" as often as it holds one.
+    /// </summary>
+    static List<(int Start, int End)> InComments(string text, IReadOnlyList<RedactToken> tokens)
+    {
+        var found = new List<(int, int)>();
+        if (!HoldsUriPassword(text)) return found;
+        var from = 0;
+        for (var i = 0; i <= tokens.Count; i++)
+        {
+            var to = i < tokens.Count ? tokens[i].Offset : text.Length;
+            for (var at = from; at < to && UriPassword(text.AsSpan(at, to - at)) is { } password; at += password.End)
+                found.Add((at + password.Start, at + password.End));
+            if (i < tokens.Count) from = Math.Max(from, to + tokens[i].Length);
+        }
+        return found;
+    }
+
     public static Redaction Apply(string text, IReadOnlyList<RedactToken> tokens, SecretRules rules)
     {
+        tokens = QuotedValues(tokens, rules);
         var secret = new SortedSet<int>();
         var values = new Values(tokens, rules, secret);
         for (var i = 0; i < tokens.Count; i++)
@@ -224,18 +264,33 @@ public static class SecretRedaction
             if (rules.IdentifiedBy) Identified(tokens, i, secret);
             if (rules.Extra?.Invoke(tokens, i) is int x and >= 0) AddRun(tokens, x, secret);
         }
-        if (secret.Count == 0) return new Redaction(text, []);
+        var comments = InComments(text, tokens);
+        if (secret.Count == 0 && comments.Count == 0) return new Redaction(text, []);
         // Written once from the front: a script can hold tens of thousands of secrets (an import of INSERTs with a password column).
         var sb = new StringBuilder(text.Length);
         var texts = new List<string>();
         var copied = 0;
+        var comment = 0;
+        void CopyTo(int end)
+        {
+            for (; comment < comments.Count && comments[comment].End <= end; comment++)
+            {
+                var (from, to) = comments[comment];
+                if (from < copied) continue;
+                sb.Append(text, copied, from - copied).Append(Mask);
+                texts.Add(text[from..to]);
+                copied = to;
+            }
+            sb.Append(text, copied, end - copied);
+        }
         foreach (var k in secret)
         {
             var t = tokens[k];
             if (t.Kind != RedactTokenKind.String || t.Offset < copied) continue;
             texts.AddRange(Inner(t.Text));
+            CopyTo(t.Offset);
             // The whole token goes, a prefix too (N'…', E'…', X'…', $$…$$): what is left must not be a literal.
-            sb.Append(text, copied, t.Offset - copied).Append(t.Offset > 0 && OperatorChars.Contains(text[t.Offset - 1]) ? " " + Mask : Mask);
+            sb.Append(t.Offset > 0 && OperatorChars.Contains(text[t.Offset - 1]) ? " " + Mask : Mask);
             copied = t.Offset + t.Length;
             if (RestEnd(text, tokens, k) is var rest && rest > copied)
             {
@@ -246,7 +301,7 @@ public static class SecretRedaction
                 copied = rest;
             }
         }
-        sb.Append(text, copied, text.Length - copied);
+        CopyTo(text.Length);
         return new Redaction(sb.ToString(), texts.SelectMany(AsQuoted).Where(v => v.Length >= 3).Distinct().OrderByDescending(v => v.Length).ToArray());
     }
 
@@ -296,28 +351,35 @@ public static class SecretRedaction
     /// An address with a user's password in it, <c>scheme://user:password@host</c>, anywhere in a text. The password may hold a raw
     /// '/', '?' or '#', which belongs escaped; <c>https://h:8443/path@x</c> has a port there (the log scrubber's rule, PT6-4).
     /// </summary>
-    static bool HoldsUriPassword(string text)
+    static bool HoldsUriPassword(string text) => UriPassword(text) != null;
+
+    /// <summary>Where the first one's password stands. One that is masked already is none.</summary>
+    static (int Start, int End)? UriPassword(ReadOnlySpan<char> text)
     {
         int tokenEnd = 0, last = -1; // the token's last '@', looked for once: a token may hold thousands of "://"
-        for (var at = 0; (at = text.IndexOf("://", at, StringComparison.Ordinal)) >= 0;)
+        for (int at = 0, next; (next = text[at..].IndexOf("://", StringComparison.Ordinal)) >= 0;)
         {
-            at += 3;
-            var rest = text.AsSpan(at);
+            at += next + 3;
+            var rest = text[at..];
             var end = rest.IndexOfAny("/?#'\" \t\r\n");
             var authority = end < 0 ? rest : rest[..end];
             var user = authority.LastIndexOf('@');
-            if (user > 0 && authority[..user].Contains(':')) return true;
+            if (user > 0 && authority[..user].IndexOf(':') is >= 0 and var before)
+            {
+                if (authority[(before + 1)..user].SequenceEqual(Mask)) continue;
+                return (at + before + 1, at + user);
+            }
             if (authority.IndexOf(':') is not (>= 0 and var colon) || end < 0 || rest[end] is not ('/' or '?' or '#')) continue;
             if (colon + 1 < end && !rest[(colon + 1)..end].ContainsAnyExceptInRange('0', '9')) continue; // a port
             if (at + end >= tokenEnd)
             {
                 var stop = rest[end..].IndexOfAny("'\" \t\r\n");
                 tokenEnd = stop < 0 ? text.Length : at + end + stop;
-                last = text.LastIndexOf('@', tokenEnd - 1, tokenEnd - (at + end));
+                last = text[(at + end)..tokenEnd].LastIndexOf('@') is >= 0 and var found ? at + end + found : -1;
             }
-            if (last > at + end) return true;
+            if (last > at + end) return (at + colon + 1, last);
         }
-        return false;
+        return null;
     }
 
     /// <summary>A literal that is a JSON document with a secret's name in it: <c>'{"password": "x"}'</c>. A function's body that only writes one is none.</summary>

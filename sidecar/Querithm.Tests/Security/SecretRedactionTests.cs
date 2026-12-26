@@ -58,7 +58,95 @@ public class SecretRedactionTests
         { "SELECT app.set_login(name => 'u', password => 'pw2')", "SELECT app.set_login(name => 'u', password => <redacted>)" },
         { "ALTER ROLE app PASSWORD NULL", "ALTER ROLE app PASSWORD NULL" },
         { "SELECT 'PASSWORD' AS label", "SELECT 'PASSWORD' AS label" },
+        // Not in single quotes: the server refuses it, and the text is kept in the history all the same (OPEN-ITEMS 2026-12-23).
+        { "ALTER ROLE r PASSWORD \"Hunter2!\"", "ALTER ROLE r PASSWORD <redacted>" },
+        { "CREATE USER u WITH LOGIN ENCRYPTED PASSWORD \"my \"\"Hunter2\"\"\" VALID UNTIL '2027-01-01'; SELECT 1", "CREATE USER u WITH LOGIN ENCRYPTED PASSWORD <redacted> VALID UNTIL '2027-01-01'; SELECT 1" },
+        { "ALTER USER u PASSWORD = \"Hunter2!\"", "ALTER USER u PASSWORD = <redacted>" },
+        { "ALTER ROLE r PASSWORD Hunter2!--x9 VALID UNTIL '2027-01-01'", "ALTER ROLE r PASSWORD <redacted> VALID UNTIL '2027-01-01'" },
+        { "SELECT 1\nCREATE ROLE r LOGIN PASSWORD 12345678;", "SELECT 1\nCREATE ROLE r LOGIN PASSWORD <redacted>;" },
+        { "CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'remote', password \"fdw1\", other Hunter)", "CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'remote', password <redacted>, other Hunter)" },
+        { "ALTER USER MAPPING FOR u SERVER s OPTIONS (SET password fdw1)", "ALTER USER MAPPING FOR u SERVER s OPTIONS (SET password <redacted>)" },
+        { "UPDATE users SET password = \"Hunter2!\" WHERE id = 1", "UPDATE users SET password = <redacted> WHERE id = 1" },
+        { "SELECT * FROM users WHERE \"Password\" = \"hunter2\"", "SELECT * FROM users WHERE \"Password\" = <redacted>" },
+        // What only looks like one stays: an alias, a column, a role of that name.
+        { "SELECT password \"Alias\", \"password\" \"P\" FROM users", "SELECT password \"Alias\", \"password\" \"P\" FROM users" },
+        { "CREATE TABLE users (id int, password \"HashType\")", "CREATE TABLE users (id int, password \"HashType\")" },
+        { "UPDATE users SET \"password\" = \"new_password\" WHERE \"password\" = \"u\".\"x\"", "UPDATE users SET \"password\" = \"new_password\" WHERE \"password\" = \"u\".\"x\"" },
+        { "ALTER ROLE password LOGIN; ALTER ROLE a RENAME TO password", "ALTER ROLE password LOGIN; ALTER ROLE a RENAME TO password" },
+        { "ALTER ROLE r PASSWORD :pw; ALTER ROLE r PASSWORD :'pw'; ALTER ROLE r PASSWORD $1", "ALTER ROLE r PASSWORD :pw; ALTER ROLE r PASSWORD :'pw'; ALTER ROLE r PASSWORD $1" },
+        { "ALTER ROLE r NOLOGIN\nSELECT password \"Alias\" FROM users", "ALTER ROLE r NOLOGIN\nSELECT password \"Alias\" FROM users" },
+        // An address with a password in it, in a comment.
+        { "SELECT 1 -- from postgres://app:Hunter2@db.test/shop", "SELECT 1 -- from postgres://app:<redacted>@db.test/shop" },
+        { "/* a://u:p1@h b://v:p2@h */ SELECT 'x', 'postgres://app:Hunter2@db.test' /* c://w:p3@h */", "/* a://u:<redacted>@h b://v:<redacted>@h */ SELECT 'x', <redacted> /* c://w:<redacted>@h */" },
+        { "SELECT 1 -- see https://wiki.test:8443/page@home, user@wiki.test", "SELECT 1 -- see https://wiki.test:8443/page@home, user@wiki.test" },
     };
+
+    /// <summary>The server's error names the part of a password without quotes at which it stopped.</summary>
+    [Theory]
+    [InlineData("ALTER ROLE r PASSWORD Hunter2!x9y8", "syntax error at or near \"Hunter2\"", "syntax error at or near \"***\"")]
+    [InlineData("ALTER ROLE r PASSWORD \"Hunter2!\"", "syntax error at or near \"\"Hunter2!\"\"", "syntax error at or near \"\"***\"\"")]
+    [InlineData("SELECT 1 -- postgres://app:Hunter2@db.test", "could not translate \"app:Hunter2@db.test\"", "could not translate \"app:***@db.test\"")]
+    public void An_error_that_quotes_a_password_typed_without_quotes_is_masked(string sql, string error, string masked)
+    {
+        Assert.Equal(masked, new PgLanguageService().RedactSecrets(sql).Mask(error));
+        Assert.Equal(masked, new CockroachDbLanguageService().RedactSecrets(sql).Mask(error));
+    }
+
+    /// <summary>CockroachDB has PostgreSQL's rules; a masked text is masked again when it is run again.</summary>
+    [Theory, MemberData(nameof(Postgres))]
+    public void Postgres_rules_hold_on_CockroachDB_and_twice(string sql, string expected)
+    {
+        Assert.Equal(expected, Redact(new CockroachDbLanguageService(), sql));
+        Assert.Equal(expected, Redact(new PgLanguageService(), expected));
+    }
+
+    public static TheoryData<string, string> Oracle => new()
+    {
+        { "connect scott/tiger@db", "connect scott/ <redacted>@db" },
+        { "CONN scott/tiger", "CONN scott/ <redacted>" },
+        { "SELECT 1 FROM dual;\nCONNECT scott/\"Ti@ger 1\"@//db:1521/shop AS SYSDBA\nSELECT 2 FROM dual;", "SELECT 1 FROM dual;\nCONNECT scott/ <redacted>@//db:1521/shop AS SYSDBA\nSELECT 2 FROM dual;" },
+        // Below a statement without a ';' it is no command: this text is sent, and kept.
+        { "SELECT * FROM emp\n  Connect scott/Ti#ger--1!x;", "SELECT * FROM emp\n  Connect scott/ <redacted>;" },
+        { "SELECT * FROM emp -- all\nconnec app[scott]/p@ss@db\nSELECT 1 FROM dual", "SELECT * FROM emp -- all\nconnec app[scott]/ <redacted>@db\nSELECT 1 FROM dual" },
+        { "SELECT * FROM emp\nCONNECT scott/*tiger@db", "SELECT * FROM emp\nCONNECT scott/ <redacted>@db" },
+        { "SELECT * FROM emp\nCONNECT scott/ti'ger@db\nALTER USER a IDENTIFIED BY b", "SELECT * FROM emp\nCONNECT scott/ <redacted>@db\nALTER USER a IDENTIFIED BY <redacted>" },
+        { "CONNECT scott/ <redacted>@db", "CONNECT scott/ <redacted>@db" },
+        // No password, or no sign-in.
+        { "CONNECT / AS SYSDBA", "CONNECT / AS SYSDBA" },
+        { "CONNECT scott@db", "CONNECT scott@db" },
+        { "SELECT id FROM emp START WITH id = 1\nCONNECT BY id/2 = PRIOR id", "SELECT id FROM emp START WITH id = 1\nCONNECT BY id/2 = PRIOR id" },
+        { "SELECT id FROM emp\nconn WHERE id/2 = 1", "SELECT id FROM emp\nconn WHERE id/2 = 1" },
+        { "SELECT id, connect a/b FROM emp", "SELECT id, connect a/b FROM emp" },
+        { "CREATE DATABASE LINK l\nCONNECT TO u IDENTIFIED BY linkPw1", "CREATE DATABASE LINK l\nCONNECT TO u IDENTIFIED BY <redacted>" },
+    };
+
+    [Theory, MemberData(nameof(Oracle))]
+    public void Oracle_secrets_are_masked_on_its_tokens(string sql, string expected)
+    {
+        Assert.Equal(expected, Redact(new Querithm.Intelligence.Oracle.OracleLanguageService(), sql));
+        Assert.Equal(expected, Redact(new Querithm.Intelligence.Oracle.OracleLanguageService(), expected));
+    }
+
+    /// <summary>Each password hides the next line from the lexer.</summary>
+    [Fact]
+    public void Sign_in_lines_whose_passwords_open_a_string_are_all_masked()
+    {
+        var sql = "SELECT 1 FROM dual\n" + string.Concat(Enumerable.Range(0, 200).Select(i => $"connect u{i}/it's{i}pw\n"));
+        Assert.DoesNotContain("pw", Redact(new Querithm.Intelligence.Oracle.OracleLanguageService(), sql), StringComparison.Ordinal);
+    }
+
+    /// <summary><c>password = "x"</c>: a name to the engine, or a string to SQLite, and always a password to its author.</summary>
+    [Fact]
+    public void A_password_in_double_quotes_behind_an_equals_sign_is_masked_on_every_engine()
+    {
+        IDialectService[] all = [new TSqlLanguageService(), new PgLanguageService(), new CockroachDbLanguageService(), new MySqlLanguageService(), new Querithm.Intelligence.MySql.TiDbLanguageService(),
+            new SqliteLanguageService(), new DuckDbLanguageService(), new Querithm.Intelligence.Oracle.OracleLanguageService(), new Querithm.Intelligence.ClickHouse.ClickHouseLanguageService(), new CassandraLanguageService()];
+        foreach (var language in all)
+        {
+            Assert.Equal("UPDATE users SET password = <redacted> WHERE id = 1", Redact(language, "UPDATE users SET password = \"Hunter2!\" WHERE id = 1"));
+            Assert.Equal("SELECT 1 /* x://app:<redacted>@h */", Redact(language, "SELECT 1 /* x://app:Hunter2!@h */"));
+        }
+    }
 
     [Theory]
     [MemberData(nameof(Postgres))]
@@ -89,6 +177,12 @@ public class SecretRedactionTests
         { "CREATE SECRET (TYPE huggingface, TOKEN 'hf_x')", "CREATE SECRET (TYPE huggingface, TOKEN <redacted>)" },
         { "CREATE SECRET (TYPE postgres, HOST 'h', PASSWORD 'pg1')", "CREATE SECRET (TYPE postgres, HOST 'h', PASSWORD <redacted>)" },
         { "SELECT 'KEY_ID' AS k", "SELECT 'KEY_ID' AS k" },
+        // In double quotes, or in none.
+        { "CREATE SECRET (TYPE s3, KEY_ID \"AKIAEXAMPLE\", SECRET \"wJalr\", REGION \"eu-west-1\")", "CREATE SECRET (TYPE s3, KEY_ID <redacted>, SECRET <redacted>, REGION \"eu-west-1\")" },
+        { "CREATE OR REPLACE PERSISTENT SECRET IF NOT EXISTS s IN local_file (TYPE s3, KEY_ID AKIAEXAMPLE, SECRET wJ/al+r, REGION x);SELECT 1", "CREATE OR REPLACE PERSISTENT SECRET IF NOT EXISTS s IN local_file (TYPE s3, KEY_ID <redacted>, SECRET <redacted>, REGION x);SELECT 1" },
+        { "CREATE TEMP SECRET secret (TYPE postgres, HOST h, PASSWORD 12ab)", "CREATE TEMP SECRET secret (TYPE postgres, HOST h, PASSWORD <redacted>)" },
+        { "CREATE TABLE secret (password varchar, secret text, token \"text\")", "CREATE TABLE secret (password varchar, secret text, token \"text\")" },
+        { "CREATE SECRET (TYPE s3, SECRET 's'); CREATE TABLE t (password varchar)", "CREATE SECRET (TYPE s3, SECRET <redacted>); CREATE TABLE t (password varchar)" },
     };
 
     [Theory]
@@ -227,6 +321,13 @@ public class SecretRedactionTests
         { "SELECT password FROM t WHERE id = 'x' -- PASSWORD = 'in a comment'", "SELECT password FROM t WHERE id = 'x' -- PASSWORD = 'in a comment'" },
         { "SELECT key FROM t WHERE key = 'x'", "SELECT key FROM t WHERE key = 'x'" },
         { "SELECT 'PASSWORD' FROM t", "SELECT 'PASSWORD' FROM t" },
+        // Every string of a secret's value: in a call, in brackets, behind a longer cast; what comes after the value stays.
+        { "UPDATE t SET m['password'] = textAsBlob('pw1'), b = f('x') WHERE id = 'y'", "UPDATE t SET m['password'] = textAsBlob(<redacted>), b = f('x') WHERE id = 'y'" },
+        { "INSERT INTO t (id, m) VALUES (1, {'password': ('pw1'), 'token': (frozen<text>)'t1', 'realm': 'x'})", "INSERT INTO t (id, m) VALUES (1, {'password': (<redacted>), 'token': (frozen<text>)<redacted>, 'realm': 'x'})" },
+        { "UPDATE t SET m['password'] = ['pw1', 'pw2'] WHERE id = 'y'", "UPDATE t SET m['password'] = [<redacted>, <redacted>] WHERE id = 'y'" },
+        { "UPDATE t SET m['password'] = -ks.f((text)'pw1') WHERE id = 'y' IF b = 'z'", "UPDATE t SET m['password'] = -ks.f((text)<redacted>) WHERE id = 'y' IF b = 'z'" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] LIKE 'pw%' AND b LIKE 'x%'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] LIKE <redacted> AND b LIKE 'x%'" },
+        { "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] BETWEEN 'pw1' AND 'pw2' AND b = 'x'", "UPDATE t SET a = 1 WHERE id = 1 IF m['password'] BETWEEN <redacted> AND <redacted> AND b = 'x'" },
     };
 
     [Theory]

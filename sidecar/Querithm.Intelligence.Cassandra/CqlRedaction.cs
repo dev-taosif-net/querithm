@@ -156,6 +156,7 @@ internal static class CqlRedaction
         var depth = 0;
         var role = false; // a CREATE or ALTER of a ROLE or USER stands before
         var secrets = 0; // the depth inside m['password'] IN ( … ), else 0
+        var wrapped = -1; // the depth at which a secret's value began that is a call or stands in brackets, -textAsBlob('x'), else -1
         for (var i = 0; i < tokens.Count; i++)
         {
             var t = tokens[i];
@@ -171,19 +172,34 @@ internal static class CqlRedaction
                 i = end - 1;
                 continue;
             }
+            if (wrapped >= 0 && depth <= wrapped && EndsValue(t)) wrapped = -1;
+            else if (value && !missing && wrapped < 0 && (t.Text is "(" or "[" or "{" || t.Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent or PgTokenKind.Operator)) wrapped = depth;
             var command = missing || t.Is("LOGIN") && (list.Count == statement || (depth == 0 && StartsLine(tokens, i) && IsCommand(list, statement, tokens, i)));
             role |= (t.Is("ROLE") || t.Is("USER")) && list.Count > 0 && (list[^1].Is("CREATE") || list[^1].Is("ALTER"));
             var opensSecrets = secrets == 0 && t.Text == "(" && list.Count > 0 && list[^1].Is("IN") && IsSecretElement(list, list.Count - (list.Count > 1 && list[^2].Is("NOT") ? 3 : 2));
-            list.Add(secrets > 0 && t.Kind is PgTokenKind.String or PgTokenKind.DollarString ? Token(t) with { Name = Known } : Token(t));
+            list.Add(t.Kind is PgTokenKind.String or PgTokenKind.DollarString && (secrets > 0 || (wrapped >= 0 && !IsKey(tokens, i, list)) || IsCompared(list, list.Count)) ? Token(t) with { Name = Known } : Token(t));
             if (command) i = Login(tokens, i, list, typed);
             if (t.Kind != PgTokenKind.Punct) continue;
             if (t.Text is "(" or "[" or "{") depth++;
             else if (t.Text is ")" or "]" or "}") depth = Math.Max(0, depth - 1);
-            else if (t.Text == ";") (statement, depth, role) = (list.Count, 0, false);
+            else if (t.Text == ";") (statement, depth, role, wrapped) = (list.Count, 0, false, -1);
             secrets = opensSecrets ? depth : depth < secrets ? 0 : secrets;
         }
         return list;
     }
+
+    /// <summary>Behind a value at its own depth: the next one, the bracket around it, or the clause that follows.</summary>
+    static bool EndsValue(PgToken t) =>
+        t.Kind == PgTokenKind.Punct && t.Text is "," or ")" or "]" or "}" or ";" || t.Kind == PgTokenKind.Word && CqlKeywords.IsReserved(t.Text) || t.Is("LOGIN");
+
+    /// <summary>The string is a map's key, <c>'token': …</c> or <c>m['token']</c>, and no value.</summary>
+    static bool IsKey(List<PgToken> tokens, int i, List<RedactToken> before) =>
+        NextText(tokens, i) == ":" || before.Count > 1 && before[^1].IsP("[") && before[^2].Named && NextText(tokens, i) == "]";
+
+    /// <summary>What comes at <paramref name="i"/> is what a secret element is compared with by a word: <c>m['password'] LIKE 'x%'</c>, <c>BETWEEN 'a' AND 'b'</c>.</summary>
+    static bool IsCompared(List<RedactToken> t, int i) =>
+        i > 3 && ((t[i - 1].Is("LIKE") || t[i - 1].Is("BETWEEN") || t[i - 1].Is("CONTAINS")) && IsSecretElement(t, i - 2)
+                  || i > 5 && t[i - 1].Is("AND") && t[i - 3].Is("BETWEEN") && IsSecretElement(t, i - 4));
 
     static RedactToken Token(PgToken t)
     {
