@@ -156,6 +156,7 @@ public sealed class OracleRefactorTests
         await using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT price FROM q_s11r_vv WHERE id = 1";
         Assert.Equal(5m, Convert.ToDecimal(await cmd.ExecuteScalarAsync(Timeout()), System.Globalization.CultureInfo.InvariantCulture));
+        await ExecAsync(c, "BEGIN q_s11r_caller; END;"); // it calls the procedure that was created again: compiled by its next call
         await AllValidAsync();
     }
 

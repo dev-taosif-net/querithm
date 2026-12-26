@@ -159,6 +159,9 @@ public sealed class MySqlRefactorTests
         var (h, _, sid) = await SetupAsync(product, "CREATE VIEW v_outer AS SELECT c.price, c.id FROM v_cheap c",
             "CREATE VIEW v_all AS SELECT price FROM item UNION SELECT price FROM item ORDER BY price DESC");
         await using var _ = h;
+        const string read = "SELECT price FROM v_outer; SELECT price FROM v_all LIMIT 1"; // the server may leave out a view's own order: as before is what counts
+        var before = (await Run(h, sid, read)).Item2.Select(b => Text(b, "price")).ToArray();
+        Assert.Equal(["5.00"], before[..1]);
         var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
         {
             SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = Db2(product), Name = "item", Column = "price" }, NewName = "cost",
@@ -166,9 +169,9 @@ public sealed class MySqlRefactorTests
         Assert.Contains("v_all", preview.Objects.Select(o => o.Object.Name));
         var (done, _, id) = await Run(h, sid, preview.Sql);
         Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id).Select(m => m.Message))}\n{preview.Sql}");
-        var (check, batches, _) = await Run(h, sid, "SELECT price FROM v_outer; SELECT price FROM v_all LIMIT 1");
+        var (check, batches, _) = await Run(h, sid, read);
         Assert.True(check.Error == null, $"{check.Error?.Message}\n{preview.Sql}");
-        Assert.Equal(["5.00", "20.00"], batches.Select(b => Text(b, "price")));
+        Assert.Equal(before, batches.Select(b => Text(b, "price")));
     }
 
     [IntegrationTheory]

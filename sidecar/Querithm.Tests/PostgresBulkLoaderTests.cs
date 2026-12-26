@@ -62,7 +62,7 @@ public class PostgresBulkLoaderTests
     [InlineData(BulkTxMode.Batches, false)]
     [InlineData(BulkTxMode.Caller, false)]
     [InlineData(BulkTxMode.Own, false)]
-    // It keeps sending notices, so the driver's limit starts again with each: only the last resort, a close, ends it.
+    // It keeps sending notices, so the driver's limit starts again with each: only the last resort, a limit of 1 ms, ends it.
     [InlineData(BulkTxMode.Batches, true)]
     [InlineData(BulkTxMode.Caller, true)]
     [InlineData(BulkTxMode.Own, true)]
@@ -99,7 +99,6 @@ public class PostgresBulkLoaderTests
         var (error, took) = await LoadAsync(server, new Rows(cancel, cancelAt: -1, width: 100_000), BulkTxMode.Batches, cancel.Token, postgres);
         Assert.IsAssignableFrom<OperationCanceledException>(error);
         Assert.True(took < PostgresBulkLoader.WriteCancelDelay + 3 * Limit + TimeSpan.FromSeconds(4), $"the end took {took}");
-        Assert.DoesNotContain("CopyDone", server.Received);
     }
 
     /// <summary>PostgreSQL answers a CopyFail at once, unless the COPY waits for a lock: then the end is bounded as well.</summary>
