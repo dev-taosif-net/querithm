@@ -85,6 +85,7 @@ public class FileEngineReferenceTests
         {
             "SELECT list_transform(l, (id -> (id + 1))) FROM orders", "SELECT list_reduce(l, (main.\"row\"(id, y) -> (id + y))) FROM orders", "SELECT list_reduce(l, ((id, y) -> (id + y)), 0) FROM orders",
             "SELECT list_transform(l, (id -> list_transform(l, (y -> ((id * 10) + y))))) FROM orders", "SELECT l.list_transform(id -> id + 1) FROM orders", "SELECT list_transform(l, ((id -> (id)))) FROM orders",
+            "SELECT COLUMNS(id -> id LIKE 'n%') FROM orders", // its first argument, over the names of the columns
         })
             Assert.Empty(Hits(DuckDb, text, Column("orders", "id")));
         // Text still being typed.

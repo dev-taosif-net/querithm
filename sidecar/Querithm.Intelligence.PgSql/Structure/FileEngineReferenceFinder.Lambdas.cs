@@ -82,7 +82,9 @@ public sealed partial class FileEngineReferenceFinder
                 continue;
             }
             var name = d.Name(b - 1);
-            if (StatementStructure.DuckDbLambdas.Contains(name)) return AfterComma(d, b, part) || d.P(b - 2, ".") ? true : null; // l.list_transform(x -> …) has its list in front
+            if (StatementStructure.DuckDbLambdas.Contains(name))
+                // l.list_transform(x -> …) has its list in front, COLUMNS(c -> …) has none.
+                return AfterComma(d, b, part) || d.P(b - 2, ".") || name.Equals("COLUMNS", StringComparison.OrdinalIgnoreCase) ? true : null;
             return ctx.SchemasOf(name).Count > 0 && !(at + 1 < end && d[at + 1].Kind is PgTokenKind.String or PgTokenKind.Number) ? false : null;
         }
         return null;
