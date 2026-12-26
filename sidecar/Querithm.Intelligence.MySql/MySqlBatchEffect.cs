@@ -34,7 +34,11 @@ static class MySqlBatchEffect
         {
             if (st.Tokens.Exists(SkippedSomewhere)) effect.NotCertain();
             foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
-                if (code.Count > 0) Statement(code, mode.TiDb, effect, 0);
+            {
+                if (code.Count == 0) continue;
+                effect.GoesOn();
+                Statement(code, mode.TiDb, effect, 0);
+            }
         }
     }
 
@@ -104,9 +108,63 @@ static class MySqlBatchEffect
             if (tidb) effect.MayEnd(); // TiDB writes it beside the open transaction (measured for the role)
             effect.CommittingWrite();
         }
-        else if (Of(code) is var does && does == WriteEffect.Possible) effect.Call();
-        else effect.Statement(does);
+        else if (Of(code, effect.Catalog, out var function) is var does && does == WriteEffect.Possible && !function) effect.Call();
+        else
+        {
+            effect.Statement(does); // a function can neither begin nor end the transaction
+            if (does == WriteEffect.Write && effect.Catalog != null)
+                foreach (var (schema, table) in Targets(code)) effect.WritesTo(schema, table);
+        }
     }
+
+    /// <summary>
+    /// The tables a row write may change, as written. An UPDATE or DELETE of several tables names those it only reads as
+    /// well: which are changed is in its columns. A table only a subquery names is none.
+    /// </summary>
+    internal static IEnumerable<(string? Schema, string Table)> Targets(List<MySqlToken> code)
+    {
+        var at = code.FindIndex(t => RowWrites.Contains(t.Text) && t.Kind == MySqlTokenKind.Word && !t.Is("BATCH")); // after a WITH list, EXPLAIN ANALYZE, or TiDB's BATCH
+        if (at < 0) yield break;
+        var many = code[at].Is("UPDATE") || code[at].Is("DELETE");
+        var depth = 0;
+        var named = false; // a table is expected here: after the verb, INTO, TABLE, FROM, JOIN or a comma
+        for (var i = at; i < code.Count; i++)
+        {
+            var t = code[i];
+            if (t.IsP("(")) depth++;
+            else if (t.IsP(")")) depth--;
+            if (depth > 0) continue;
+            if (t.IsP("(") || t.IsP(")")) named = false;
+            else if ((i == at && !t.Is("LOAD")) || t.Is("INTO") || t.Is("TABLE") || t.Is("FROM") || t.Is("USING") || t.Is("JOIN") || t.Is("STRAIGHT_JOIN") || (many && t.IsP(","))) named = true;
+            else if (t.Is("SET") || t.Is("WHERE") || t.Is("SELECT") || t.Is("VALUES") || t.Is("VALUE")) yield break;
+            else if (named && !(t.Kind == MySqlTokenKind.Word && Modifiers.Contains(t.Text)) && t.Kind is MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent)
+            {
+                named = false;
+                var dotted = i + 2 < code.Count && code[i + 1].IsP(".") && code[i + 2].Kind is MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent;
+                yield return dotted ? (MySqlTokenizer.Unquote(t), MySqlTokenizer.Unquote(code[i + 2])) : (null, MySqlTokenizer.Unquote(t));
+                if (dotted) i += 2;
+                if (!many) yield break;
+            }
+        }
+    }
+
+    static readonly HashSet<string> Modifiers = Set("LOW_PRIORITY HIGH_PRIORITY DELAYED QUICK IGNORE LATERAL");
+
+    /// <summary>A function of the user's that the statement calls: <c>f(…)</c> or <c>db.f(…)</c>.</summary>
+    static bool CallsFunction(List<MySqlToken> code, CatalogNames? catalog)
+    {
+        if (catalog == null) return false;
+        for (var i = 1; i < code.Count; i++)
+        {
+            if (!code[i].IsP("(") || code[i - 1].Kind is not (MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent)) continue;
+            var schema = i >= 3 && code[i - 2].IsP(".") && code[i - 3].Kind is MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent ? MySqlTokenizer.Unquote(code[i - 3]) : null;
+            if (catalog.IsFunction(schema, MySqlTokenizer.Unquote(code[i - 1]))) return true;
+        }
+        return false;
+    }
+
+    /// <summary>These run the functions they call at once; EXPLAIN, PREPARE and the like do not.</summary>
+    static readonly HashSet<string> Queries = Set("SELECT VALUES TABLE SET");
 
     /// <summary>ANALYZE [LOCAL | NO_WRITE_TO_BINLOG] TABLE collects statistics; MariaDB's ANALYZE &lt;statement&gt; runs one.</summary>
     static bool Collects(List<MySqlToken> code) => Is(code, 1, "TABLE") || Is(code, 1, "TABLES") || Is(code, 1, "LOCAL") || Is(code, 1, "NO_WRITE_TO_BINLOG");
@@ -137,11 +195,26 @@ static class MySqlBatchEffect
         return found;
     }
 
+    /// <summary>
+    /// False: the batch has a statement that turns the session's autocommit off, or may, and later runs on the connection begin transactions
+    /// by themselves then. True: all it does is to turn it on. Null: it leaves it as it was.
+    /// </summary>
+    internal static bool? TurnsAutocommit(string batch)
+    {
+        if (!batch.Contains("autocommit", StringComparison.OrdinalIgnoreCase)) return null;
+        var statements = MySqlSplitter.Split(batch, MySqlLexMode.Default)
+            .SelectMany(st => MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList())).Where(code => code.Count > 0).ToList();
+        if (statements.Exists(code => SetsAutocommit(code, out var on) && on != true)) return false;
+        return statements is [var only] && SetsAutocommit(only, out _) ? true : null; // in a block a branch may hold it
+    }
+
     /// <summary>A name without <c>@@</c>, a scope or backticks, in capitals: <c>@@session.autocommit</c> → AUTOCOMMIT, whichever way the lexer cut it.</summary>
     static string Bare(MySqlToken t) => t.Text.TrimStart('@').Split('.')[^1].Trim('`').ToUpperInvariant();
 
-    static WriteEffect Of(List<MySqlToken> code)
+    /// <param name="function">What makes it <see cref="WriteEffect.Possible"/> is a function a query calls.</param>
+    static WriteEffect Of(List<MySqlToken> code, CatalogNames? catalog, out bool function)
     {
+        function = false;
         var at = 0;
         // EXPLAIN ANALYZE and MariaDB's ANALYZE [FORMAT = x] run the statement they are given.
         while (at < code.Count && (code[at].IsP("(") || (at + 1 < code.Count && code[at + 1].Is("ANALYZE") && (code[at].Is("EXPLAIN") || code[at].Is("DESCRIBE") || code[at].Is("DESC")))
@@ -153,6 +226,9 @@ static class MySqlBatchEffect
         }
         if (at >= code.Count) return WriteEffect.None;
         var verb = MySqlLanguageService.Verb(code.GetRange(at, code.Count - at));
-        return RowWrites.Contains(verb) ? WriteEffect.Write : Reads.Contains(verb) ? WriteEffect.None : WriteEffect.Possible;
+        if (RowWrites.Contains(verb)) return WriteEffect.Write;
+        if (!Reads.Contains(verb)) return WriteEffect.Possible;
+        function = Queries.Contains(verb) && CallsFunction(code, catalog);
+        return function ? WriteEffect.Possible : WriteEffect.None;
     }
 }

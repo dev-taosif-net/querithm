@@ -72,11 +72,11 @@ public sealed class DuckDbBulkLoader : IBulkLoader
             var name = r.GetString(0);
             var source = -1;
             for (var i = 0; i < target.Columns.Count; i++)
-                if (string.Equals(target.Columns[i].Name, name, StringComparison.OrdinalIgnoreCase)) { source = i; break; }
+                if (AsciiNames.Comparer.Equals(target.Columns[i].Name, name)) { source = i; break; }
             list.Add(new TableColumn(name, r.GetString(1), source));
         }
         if (list.Count == 0) throw new InvalidOperationException($"{target.Schema}.{target.Table} no longer exists.");
-        var missing = target.Columns.Where(tc => list.All(l => !string.Equals(l.Name, tc.Name, StringComparison.OrdinalIgnoreCase))).Select(tc => tc.Name).ToList();
+        var missing = target.Columns.Where(tc => list.All(l => !AsciiNames.Comparer.Equals(l.Name, tc.Name))).Select(tc => tc.Name).ToList();
         if (missing.Count > 0) throw new InvalidOperationException($"{target.Schema}.{target.Table} has no column {string.Join(", ", missing)}.");
         return list;
     }

@@ -11,7 +11,7 @@ public sealed class SqliteScripter : IObjectScripter
     public async Task<string> ScriptAsync(DbConnection connection, ObjectRef obj, ScriptKind kind, CancellationToken ct)
     {
         var e = (await SqliteMetadata.ReadSchemaAsync(connection, ct).ConfigureAwait(false))
-                    .FirstOrDefault(x => string.Equals(x.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Name, obj.Name, StringComparison.OrdinalIgnoreCase))
+                    .FirstOrDefault(x => string.Equals(x.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && AsciiNames.Comparer.Equals(x.Name, obj.Name))
                 ?? throw new InvalidOperationException($"{obj.Schema}.{obj.Name} no longer exists.");
         var name = $"{SqliteTokenizer.Quote(e.Schema)}.{SqliteTokenizer.Quote(e.Name)}";
         var create = (e.Sql ?? "").TrimEnd().TrimEnd(';') + ";";

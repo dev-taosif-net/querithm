@@ -600,11 +600,14 @@ public class GridApplyRecoveryTests
         Assert.Equal(inTransaction ? TxState.Open : TxState.None, s.TxState);
         rig.Provider.StillTable = (table, id) => { asked.Add((table, id, rig.Writes)); return still; };
 
-        // Ids made of names (SQLite, DuckDB, the MySQL family): not asked.
+        // Ids made of names (SQLite, DuckDB, the MySQL family): the provider has what tells the tables apart there.
         asked.Clear();
         rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = true };
+        Assert.Equal("schemaChanged", (await Assert.ThrowsAsync<QuerithmException>(async () => await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait))).Code);
+        Assert.Equal(writes, rig.Writes);
+        still = true;
         Assert.True((await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait)).Result.Ok);
-        Assert.Empty(asked);
+        Assert.Equal(2, asked.Count);
     }
 
     /// <summary>

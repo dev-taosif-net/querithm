@@ -25,8 +25,8 @@ public sealed class TableMovesTests
     };
 
     /// <summary>"a, s.b" for names, "*" for any, a word for each thing it does to a transaction, "before(…)" for what stands before the result, "since(…)" for what stands behind a ROLLBACK that surely ran, "" for nothing.</summary>
-    static string Said(TableMoves m) => string.Join(", ", m.Names.Select(n => n.Schema == null ? n.Name : $"{n.Schema}.{n.Name}").Concat(m.Any ? ["*"] : [])
-        .Concat(m.Undone ? ["undone"] : []).Concat(m.Settled ? ["settled"] : []).Concat(m.Begins ? ["begins"] : []).Concat(m.Commits ? ["commits"] : []).Concat(m.Implicit ? ["implicit"] : []).Concat(m.Skips ? ["skips"] : []).Concat(m.Before is { } b ? [$"before({Said(b)})"] : [])
+    static string Said(TableMoves m) => string.Join(", ", m.Names.Select(n => n.Schema == null ? n.Name : $"{n.Schema}.{n.Name}").Concat(m.Any ? ["*"] : []).Concat(m.Own ? ["own"] : [])
+        .Concat(m.Undone ? ["undone"] : []).Concat(m.Settled ? ["settled"] : []).Concat(m.Begins ? ["begins"] : []).Concat(m.Commits ? ["commits"] : []).Concat(m.Implicit ? ["implicit"] : []).Concat(m.Explicit ? ["explicit"] : []).Concat(m.Skips ? ["skips"] : []).Concat(m.Before is { } b ? [$"before({Said(b)})"] : [])
         .Concat(m.Since is { } s ? [$"since({Said(s)})"] : []));
 
     static readonly string[] ByName = ["mysql", "tidb", "oracle", "sqlite", "duckdb"];
@@ -56,6 +56,12 @@ public sealed class TableMovesTests
         Add("sqlite", "SAVEPOINT a", "begins"); // outside a transaction it is a BEGIN
         Add("sqlite", "RELEASE a", "");
 
+        // Later runs on the connection begin transactions by themselves then.
+        Add("mysql tidb", "SET autocommit = 0", "implicit");
+        Add("mysql tidb", "/*!40101 SET @a = 1, @@session.autocommit = OFF */", "*, implicit");
+        Add("mysql tidb", "SET autocommit = 1", "explicit");
+        Add("mysql tidb", "SELECT 'SET autocommit = 0' AS autocommit", "");
+
         Add("all", "CREATE TABLE emp (id INT)", "emp");
         Add("all", "CREATE TABLE emp_copy AS SELECT * FROM emp", "emp_copy");
         Add("mysql tidb oracle sqlite", "create /* x */ table \n s2 . Emp (id int);", "s2.Emp");
@@ -65,7 +71,11 @@ public sealed class TableMovesTests
         Add("sqlite duckdb oracle", "CREATE TABLE \"we.ird \"\"q\" (id INT)", "we.ird \"q");
         Add("mysql tidb sqlite", "CREATE TABLE `db`.`em``p` (id INT)", "db.em`p");
         Add("sqlite", "CREATE TABLE [main].[emp] (id INT)", "main.emp");
-        Add("sqlite duckdb", "CREATE TEMP TABLE emp (id INT)", "emp");
+        Add("sqlite duckdb", "CREATE TEMP TABLE emp (id INT)", "emp, own");
+        Add("duckdb", "CREATE OR REPLACE TEMP TABLE emp AS SELECT 1", "emp, own");
+        Add("sqlite", "CREATE TEMP VIEW emp AS SELECT 1", "emp, own");
+        Add("mysql", "CREATE TEMPORARY TABLE emp (id INT); DROP TEMPORARY TABLE IF EXISTS b, c", "emp, b, c, own");
+        Add("mysql", "CREATE TEMPORARY TABLE emp (id INT); DROP TABLE emp", "emp, emp");
         Add("oracle", "CREATE GLOBAL TEMPORARY TABLE emp (id INT)", "emp");
         Add("oracle duckdb mysql", "CREATE OR REPLACE VIEW emp AS SELECT 1 AS a", "emp");
         Add("oracle", "CREATE OR REPLACE PUBLIC SYNONYM emp FOR hr.emp", "emp");
@@ -169,6 +179,10 @@ public sealed class TableMovesTests
         foreach (var number in new[] { "1", "1e", "$1" }) Add("mssql", $"SELECT 1 AS [a\nb], {number}DROP TABLE emp", "*");
         foreach (var number in new[] { "1", "0x", "0xAB" }) Add("mssql", $"SELECT 1 AS [a\nb], {number}INTO emp FROM x", "*");
         Add("mssql", "SELECT 1 AS [a\nb], a1DROP, @1DROP FROM x", "");
+        // Tenth review: a number with its point before the exponent, or with none in front of it. a1.eDROP is a column.
+        foreach (var number in new[] { "1.", "1.e", "1.e5", "1.E", "1.e+5", ".5e", "12.34e5", "$1.e" }) Add("mssql", $"SELECT 1 AS [a\nb], {number}DROP TABLE emp", "*");
+        foreach (var number in new[] { "1.e", "1.e5" }) Add("mssql", $"SELECT 1 AS [a\nb], {number}COMMIT", "commits");
+        Add("mssql", "SELECT 1 AS [a\nb], a1.eDROP, t.e5DROP, x..e1COMMIT, a1.1.eDROPS FROM x", "");
         Add("mssql", "SELECT 1 AS [a\nb], 0xDROP, 1_COMMIT -- 2024_commit", "");
         Add("mssql", "sp_rename [a\nb], 'old'; COMMIT", "*, commits");
         // Seventh review: words that only hold one of them, in a column's header over two lines, say nothing.
@@ -190,11 +204,21 @@ public sealed class TableMovesTests
         // Eighth review: words of the lexer's list that T-SQL lets a schema or a procedure have as its name.
         foreach (var call in new[] { "source.load_emp 1", "target.load_emp", "Type.p", "local.p", "First 1", "..load_emp 1", "; ...p" }) Add("mssql", call, "*");
         Add("mssql", "ENABLE TRIGGER t ON emp", "");
+        // Tenth review: statements that begin with no reserved word, and a label. The server takes none of these words for a procedure's name.
+        foreach (var statement in new[] { "MOVE CONVERSATION @h TO @g", "GET CONVERSATION GROUP @g FROM q", "SEND ON CONVERSATION @h MESSAGE TYPE m", "RECONFIGURE", "RECONFIGURE WITH OVERRIDE", "RECEIVE TOP (1) * FROM q", "receive a FROM q", "again: SELECT 1 AS a", "; [again] : SELECT 1 AS a" })
+            Add("mssql", statement, "");
+        foreach (var call in new[] { "again 1", "reconfigure_all", "conversation.p", "[receive] 1", "again" }) Add("mssql", call, "*");
         Add("mssql", "END CONVERSATION @h", "");
         // Ninth review: the rows of OUTPUT go into a table that is there, whatever was selected before it.
         Add("mssql", "UPDATE t SET a = (SELECT MAX(b) FROM x) OUTPUT inserted.id INTO log_emp FROM t", "");
         Add("mssql", "MERGE INTO t USING x ON 1 = 0 WHEN NOT MATCHED THEN INSERT (a) VALUES ((SELECT 1)) OUTPUT $action, inserted.id INTO log_emp;", "");
         Add("mssql", "SELECT * FROM a fn UPDATE emp SET a = 1 OUTPUT 1 INTO log_emp", "");
+        // Tenth review: whichever way the clause names its rows. An INTO is a SELECT's where that SELECT is not in parentheses of its own.
+        foreach (var output in new[] { "[inserted].id", "GETDATE(), inserted.id", "\"inserted\".id, 1", "(SELECT 1), inserted.id", "@a" })
+            Add("mssql", $"UPDATE t SET a = (SELECT MAX(b) FROM x) OUTPUT {output} INTO log_emp FROM t", "");
+        Add("mssql", "INSERT INTO t (a) OUTPUT [inserted].id INTO log_emp VALUES ((SELECT 1)); SELECT (SELECT 1) AS a, (b) INTO emp FROM (SELECT 1 AS b) x", "emp");
+        Add("mssql", "IF EXISTS (SELECT 1) SELECT id INTO emp FROM x WHERE id IN (SELECT 1)", "emp");
+        Add("mssql", "SELECT 1)) SELECT id INTO emp FROM x", "emp"); // not T-SQL: it only must not fail
         Add("mssql", "SELECT output INTO emp FROM x", "emp");
         Add("mssql", "SELECT output inserted INTO emp FROM x", "emp");
         Add("mssql", "WITH c AS (SELECT 1 AS a) SELECT a FROM c", "");
@@ -202,8 +226,18 @@ public sealed class TableMovesTests
         Add("mssql", "BEGIN DISTRIBUTED TRANSACTION; COMMIT TRANSACTION", "begins, commits");
         Add("mssql", "SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
         Add("mssql", "SET ANSI_DEFAULTS, XACT_ABORT ON", "begins, implicit");
-        Add("mssql", "SET IMPLICIT_TRANSACTIONS OFF", "");
-        Add("mssql", "SET XACT_ABORT ON; SET ANSI_DEFAULTS, IMPLICIT_TRANSACTIONS OFF; SET NOCOUNT ON", "");
+        Add("mssql", "SET IMPLICIT_TRANSACTIONS OFF", "explicit");
+        Add("mssql", "SET XACT_ABORT ON; SET ANSI_DEFAULTS, IMPLICIT_TRANSACTIONS OFF; SET NOCOUNT ON", "explicit");
+        Add("mssql", "IF @a = 1 SET IMPLICIT_TRANSACTIONS OFF", "");
+        Add("mssql", "SET IMPLICIT_TRANSACTIONS ON; SET IMPLICIT_TRANSACTIONS OFF", "begins, implicit, explicit");
+        Add("mysql", "SET SESSION autocommit = ON, @a = 1", "explicit");
+        Add("mysql", "SET GLOBAL autocommit = 1", "");
+        Add("mysql", "SET autocommit = @old", "implicit");
+        // The COMMIT of an earlier transaction says nothing of the one behind it.
+        Add("mssql", "BEGIN TRAN; COMMIT; BEGIN TRAN", "begins");
+        Add("mssql", "BEGIN TRAN; COMMIT", "begins, commits");
+        Add("mysql", "USE shop; RENAME TABLE a TO b, other.c TO d", "shop.a, shop.b, other.c, shop.d");
+        Add("mysql", "DROP TABLE a; USE shop; DROP TABLE b; USE `x``y`; DROP TABLE c", "a, shop.b, x`y.c");
         Add("mssql", "SET IMPLICIT_TRANSACTIONS OFF; SET IMPLICIT_TRANSACTIONS ON", "begins, implicit");
         Add("mysql", "SIGNAL SQLSTATE '45000'", "");
         Add("mysql", "GET DIAGNOSTICS @a = ROW_COUNT", "");
@@ -277,6 +311,25 @@ public sealed class TableMovesTests
     }
 
     /// <summary>MySQL: a ';' in the data of a long INSERT may be the end of a statement under a DELIMITER, and past the limit nobody looks.</summary>
+    /// <summary>What counts the version of a SQLite file's schema up, without which another tab's grid took it for another program's work.</summary>
+    [Theory]
+    [InlineData("create index i on emp(name)", true)]
+    [InlineData("/* x */ DROP TRIGGER t", true)]
+    [InlineData("ALTER TABLE emp ADD COLUMN x", true)]
+    [InlineData("ANALYZE", true)]
+    [InlineData("VACUUM", true)]
+    [InlineData("whatever", true)]
+    [InlineData("INSERT INTO emp SELECT 'create'", false)]
+    [InlineData("REINDEX", false)]
+    [InlineData("CREATE TEMP TABLE a (b)", false)] // temp's own version (measured)
+    [InlineData("CREATE TABLE Temp.a (b)", false)]
+    [InlineData("DROP TABLE \"temp\".a", false)]
+    [InlineData("CREATE TABLE temp_a (b)", true)]
+    [InlineData("CREATE TABLE main.temp (b)", true)]
+    [InlineData("EXPLAIN CREATE TABLE a (b)", false)]
+    [InlineData("COMMIT", false)]
+    public void Sqlite_what_changes_the_structure_is_known(string sql, bool changes) => Assert.Equal(changes, new SqliteProvider().MovesTables(sql, -1, null).Structure);
+
     [Fact]
     public void Mysql_a_batch_too_long_to_be_read_is_not_known()
     {

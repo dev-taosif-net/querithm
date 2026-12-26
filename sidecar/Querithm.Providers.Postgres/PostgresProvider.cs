@@ -360,11 +360,11 @@ public sealed class PostgresProvider : IDbProvider
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => PgResultShape.Read(batchText).Refusal;
 
     /// <summary>By the name as the server reads it now: the catalog's rows are the ones of a REPEATABLE READ transaction's beginning.</summary>
-    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
     {
         command.CommandText = "SELECT to_regclass(@name)::oid::bigint";
-        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(schema) + "." + DataEdit.Quote(table) });
-        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == objectId;
+        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(rows.Schema) + "." + DataEdit.Quote(rows.Table) });
+        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == rows.ObjectId ? null : rows.Replaced;
     }
 
     /// <summary>OIDs below this belong to the system catalogs (PostgreSQL's FirstNormalObjectId): no snapshot lists them.</summary>

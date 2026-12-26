@@ -125,6 +125,23 @@ public sealed class PooledDatabaseTests
         }
     }
 
+    /// <summary>"Fetch all rows" runs the text again only where it ran: a run that switched says where it began, and not only where it ended (open item of 2026-12-22).</summary>
+    [Theory]
+    [InlineData("sqlserver")]
+    [InlineData("mysql")]
+    [InlineData("oracle")]
+    public async Task A_run_says_which_database_it_began_in_even_where_the_tab_picked_none(string engine)
+    {
+        await using var rig = new Rig(engine);
+        var tab = rig.Open();
+        await rig.Switch(tab, "other");
+        var done = Assert.Single(rig.Notifier.Of<QueryDoneEvent>());
+        Assert.Equal((rig.Provider.OpensIn is { Length: > 0 } login ? login : null, "other"), (done.StartDatabase, done.Database)); // MySQL's login has none
+        await rig.Run(tab, "DELETE FROM customers WHERE id = 1");
+        done = rig.Notifier.Of<QueryDoneEvent>().Last();
+        Assert.Equal(("other", "other"), (done.StartDatabase, done.Database));
+    }
+
     [Theory]
     [InlineData("sqlserver")]
     [InlineData("mysql")]

@@ -125,11 +125,15 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         return file.Select(f =>
         {
             if (target == null) return new ImportMapping { FileColumn = f.Name, TargetColumn = f.Name };
-            var t = target.FirstOrDefault(c => string.Equals(c.Name, f.Name, StringComparison.OrdinalIgnoreCase))
+            var t = Column(target, f.Name)
                     ?? target.FirstOrDefault(c => Normalize(c.Name) == Normalize(f.Name));
             return new ImportMapping { FileColumn = f.Name, TargetColumn = t?.Name };
         }).ToArray();
     }
+
+    /// <summary>The column of exactly that name (PostgreSQL has "name" and "Name" side by side), or the first one in another case.</summary>
+    static SnapColumn? Column(IReadOnlyList<SnapColumn> columns, string name) =>
+        columns.FirstOrDefault(c => c.Name == name) ?? columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
 
     public ImportTargetResult CheckTarget(ImportTargetParams p)
     {
@@ -169,7 +173,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         foreach (var m in map)
         {
             if (!profiles.TryGetValue(m.FileColumn, out var prof)) continue;
-            var target = m.TargetColumn == null ? null : table.Columns.FirstOrDefault(c => string.Equals(c.Name, m.TargetColumn, StringComparison.OrdinalIgnoreCase));
+            var target = m.TargetColumn == null ? null : Column(table.Columns, m.TargetColumn);
             if (target == null)
             {
                 list.Add(new ImportColumnVerdict
@@ -222,6 +226,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
     public async Task<ImportRunResult> RunAsync(ImportRunParams p)
     {
         var session = sessions.Get(p.SessionId);
+        var lostBefore = session.LostTransactions; // preparing it may take a while, and the open transaction may be lost meanwhile
         FeatureGuard.Require(session.Provider, Feature.Import);
         var ins = Get(p.InspectionId);
         var path = CheckedPath(p.FilePath);
@@ -255,7 +260,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         {
             if (m.TargetColumn == null || !fileIndex.TryGetValue(m.FileColumn, out var idx)) continue;
             // Names come from the sidecar's metadata, never from the request (it only says which column).
-            var target = table.Columns.FirstOrDefault(c => string.Equals(c.Name, m.TargetColumn, StringComparison.OrdinalIgnoreCase))
+            var target = Column(table.Columns, m.TargetColumn)
                          ?? throw QuerithmException.Invalid($"{table.Schema}.{table.Name} has no column {m.TargetColumn}.");
             if (target.Computed) throw QuerithmException.Invalid($"{target.Name} is a computed column; it cannot be loaded.");
             if (target.Identity && !options.KeepIdentity) continue;
@@ -293,7 +298,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
                         jobId = id;
                         log.LogInformation("Import {JobId}: started, waiting for the session and a connection", id);
                         started.TrySetResult(id);
-                    }).ConfigureAwait(false);
+                    }, lostBefore).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -400,6 +405,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
                     ? $"The import's transaction had already been rolled back when Querithm committed it (an interrupted statement ends it), so nothing was written to {target.Schema}.{target.Table}."
                     : $"A batch's transaction had already been rolled back when Querithm committed it (an interrupted statement ends it): {rows.CommittedRows:N0} row(s) are committed in {target.Schema}.{target.Table}, the batch after them was not written.";
             else error = cancelled ? "The import was cancelled." : ex is RejectLimitException ? ex.Message : session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+            if (!cancelled && executions.TunnelLost(session, db) is { } closed) error = $"{error} {closed}"; // the wizard shows this text alone
             // Inside the user's transaction nothing was written before the savepoint existed: then there is nothing to undo.
             if (tx.Mode != BulkTxMode.Caller || savepointSet) await UndoAsync(ctx, tx.Mode == BulkTxMode.Caller).ConfigureAwait(false);
         }

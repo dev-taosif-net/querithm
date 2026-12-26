@@ -3659,10 +3659,42 @@ describe("Fetch all rows", () => {
     expect(await A.runQuery(id)).toBe("e1");
     expect(executionData.get("e1")?.source?.database).toBeUndefined();
     executionData.get("e1")!.get(0).finish(true);
-    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, database: "master" });
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, startDatabase: "master", database: "master" });
     expect(tabOf(id).database).toBe("master");
     next.push({ executionId: "e2" });
     expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+  });
+
+  it("a run sent with no database picked that switched database itself is run again only from where it began", async () => {
+    const id = A.newQueryTab({ profileId: "ms1", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1", database: undefined });
+    h.exec = { sql: "select * from big; use Archive", lineOffset: 1, isSelection: false };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, startDatabase: "master", database: "Archive" });
+    // Run again from Archive, the select would read Archive's table of that name.
+    expect(tabOf(id).database).toBe("Archive");
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(toasts().at(-1)).toMatch(/another database than the run that was cut off \(master\)/);
+    expect(executed()).toHaveLength(1);
+    useTabs.getState().update(id, { database: "master" });
+    next.push({ executionId: "e2" });
+    expect(await A.fetchAllRows(id, "e1")).toBe("e2");
+    expect(executed()[1][1]).toMatchObject({ sql: "select * from big; use Archive", options: { maxRows: 0 } });
+  });
+
+  it("a MySQL run that began in no database is not run again in the one it switched to", async () => {
+    const id = A.newQueryTab({ profileId: "ms1", text: "x" });
+    useTabs.getState().update(id, { sessionId: "s1", database: undefined });
+    h.exec = { sql: "select * from a.big; use other", lineOffset: 1, isSelection: false };
+    next.push({ executionId: "e1" });
+    expect(await A.runQuery(id)).toBe("e1");
+    executionData.get("e1")!.get(0).finish(true);
+    fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 1, truncated: true, database: "other" });
+    expect(tabOf(id).database).toBe("other");
+    expect(await A.fetchAllRows(id, "e1")).toBeUndefined();
+    expect(executed()).toHaveLength(1);
   });
 
   it("a cut set keeps the text when a later statement failed (query.done then says not truncated)", async () => {

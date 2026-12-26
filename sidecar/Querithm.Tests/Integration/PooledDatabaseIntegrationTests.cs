@@ -109,6 +109,16 @@ public sealed class PooledDatabaseIntegrationTests(ITestOutputHelper output)
         await r.Cancelled(one, $"USE {Rig.Other}; SELECT SLEEP(60)");
         Assert.Equal((Rig.Other, Rig.Other), (await r.Shown(one), await r.Database(one)));
         await r.Run(one, $"USE {r.Own}");
+        // Nothing is asked before a statement that reads the row count, and TiDB says nothing of its own of the USE.
+        foreach (var counted in new[] { $"USE {Rig.Other}; SELECT ROW_COUNT()", $"USE {Rig.Other}; SELECT ROW_COUNT() + nope FROM nothing_here", $"USE {Rig.Other}; SELECT ROW_COUNT(); SELECT ROW_COUNT(); SELECT 1" })
+        {
+            await r.Run(one, counted);
+            Assert.Equal((counted, Rig.Other, Rig.Other), (counted, await r.Shown(one), await r.Database(one)));
+            await r.Run(one, $"USE {r.Own}");
+        }
+        await r.Cancelled(one, $"USE {Rig.Other}; SELECT SLEEP(60) + ROW_COUNT()");
+        Assert.Equal((Rig.Other, Rig.Other), (await r.Shown(one), await r.Database(one)));
+        await r.Run(one, $"USE {r.Own}");
         await r.Run(one, "ROLLBACK");
         Assert.Equal((r.Own.ToLowerInvariant(), r.Own.ToLowerInvariant()), ((await r.Shown(one))?.ToLowerInvariant(), (await r.Database(one)).ToLowerInvariant()));
         output.WriteLine($"{engine}: {r.Own}");

@@ -66,7 +66,7 @@ public sealed partial class SqlServerProvider : IDbProvider
         Name = "SQL Server", DefaultDatabase = null, DefaultSchema = "dbo", DefaultPort = 1433, DefaultAuth = AuthKind.Sql,
         AuthKinds = [AuthKind.Sql, AuthKind.Windows, AuthKind.Kerberos, AuthKind.EntraInteractive, AuthKind.EntraDeviceCode, AuthKind.EntraToken],
         Locations = [LocationKind.Server], NameMatch = StringComparer.OrdinalIgnoreCase,
-        ReadsRemainingRows = true, // TDS: leaving a result set reads its remaining rows (P2)
+        RoutinesMoveTransactions = true, ReadsRemainingRows = true, // TDS: leaving a result set reads its remaining rows (P2)
     };
 
     public string? ValidateProfile(Profile p)
@@ -256,15 +256,32 @@ public sealed partial class SqlServerProvider : IDbProvider
 
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => ResultSources.ChangesNames(batchText, snapshot);
 
-    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    /// <summary>Milliseconds: a <c>datetime</c> counts in steps of 3.33 ms, and a script may read its table right after it made it.</summary>
+    const int DateSlack = 10;
+
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
     {
-        // OBJECT_ID waits for that one name, as the write itself will; a query of sys.objects may wait for another table's DDL.
-        command.CommandText = "SELECT OBJECT_ID(@n, 'U')";
-        ((SqlCommand)command).Parameters.Add(new SqlParameter("@n", System.Data.SqlDbType.NVarChar, 600) { Value = Bracketed(schema) + "." + Bracketed(table) });
+        // OBJECT_ID waits for that one name, as the write itself will; a query of sys.objects by name may wait for another table's DDL, by id for this one's.
+        // Without a schema OBJECT_ID looks where the statement did: in the user's default schema, then in dbo.
+        command.CommandText = "SELECT OBJECT_ID(@n, 'U')"
+            + (rows.Bare == null ? "" : ", OBJECT_ID(@b), OBJECT_SCHEMA_NAME(OBJECT_ID(@b))")
+            // A new table and a renamed one both have a new date. In whole milliseconds, which an int holds for 24 days only.
+            + (rows.ReadAgo == null ? "" : """
+                , (SELECT 1000 * CAST(DATEDIFF(second, modify_date, GETDATE()) AS bigint) + DATEPART(millisecond, GETDATE()) - DATEPART(millisecond, modify_date)
+                   FROM sys.objects WHERE object_id = OBJECT_ID(@n, 'U'))
+                """);
+        ((SqlCommand)command).Parameters.Add(new SqlParameter("@n", System.Data.SqlDbType.NVarChar, 600) { Value = Bracketed(rows.Schema) + "." + Bracketed(rows.Table) });
+        if (rows.Bare is { } bare) ((SqlCommand)command).Parameters.Add(new SqlParameter("@b", System.Data.SqlDbType.NVarChar, 300) { Value = Bracketed(bare.Name) });
         var sql = (SqlConnection)command.Connection!;
         var asMessages = sql.FireInfoMessageEventOnUserErrors;
         sql.FireInfoMessageEventOnUserErrors = false; // a lock timeout is an error, not a table that is gone
-        try { return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is int id && id == objectId; }
+        try
+        {
+            await using var r = await command.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (!await r.ReadAsync(ct).ConfigureAwait(false) || r.IsDBNull(0) || r.GetInt32(0) != rows.ObjectId) return rows.Replaced;
+            if (rows.Bare is { } name && (r.IsDBNull(1) || r.GetInt32(1) != rows.ObjectId)) return rows.Taken(r.IsDBNull(2) ? name.Name : $"{r.GetString(2)}.{name.Name}");
+            return rows.ReadAgo is { } ago && (r.IsDBNull(r.FieldCount - 1) || r.GetInt64(r.FieldCount - 1) < (long)ago.TotalMilliseconds - DateSlack) ? rows.Newer : null;
+        }
         finally { sql.FireInfoMessageEventOnUserErrors = asMessages; }
     }
 
@@ -339,7 +356,7 @@ public sealed partial class SqlServerProvider : IDbProvider
             foreach (var table in predicted.Select(x => x.Origin?.ObjectId).OfType<long>().Distinct().Select(id => snapshot.Objects.First(o => o.Id == id)))
                 if (said.Skip(1).Select(n => n.Split('\u0002')).FirstOrDefault(n => (n[2].Length > 0 ? string.Equals(n[2], table.Schema, StringComparison.OrdinalIgnoreCase) : bare) && string.Equals(n[0], table.Name, StringComparison.OrdinalIgnoreCase) && !string.Equals(n[1], $"U.{table.Schema}", StringComparison.OrdinalIgnoreCase)) != null)
                     return new TracedOrigins(null, $"{table.Name} is not {table.Schema}.{table.Name} on this connection now (EXECUTE AS, or an object renamed or made a moment ago)", Stale: true);
-        return new TracedOrigins(predicted.Select(x => x.Origin).ToArray(), traced.Why, traced.Stale);
+        return new TracedOrigins(predicted.Select(x => x.Origin).ToArray(), traced.Why, traced.Stale) { Bare = ResultSources.TakenFirst(batchText, snapshot, resultInBatch) };
     }
 
     static string? NullIfEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
@@ -579,6 +596,8 @@ public sealed partial class SqlServerProvider : IDbProvider
         Task.FromResult<int?>(((SqlConnection)connection).ServerProcessId is var id and > 0 ? id : null);
 
     public ITransactionControl Transactions { get; } = new SqlServerTransactions();
+
+    public string? ReadsEarlierRun(string batchText) => StatementBefore.Read(batchText);
 
     public IDisposable SubscribeMessages(DbConnection connection, Action<ProviderMessage> onMessage)
     {

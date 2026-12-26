@@ -75,8 +75,8 @@ public interface IDialectService
     /// Reports what each statement of a text (a batch, or all the batches before it) does, in order, to
     /// <paramref name="effect"/>: a write, code the text does not show, or the start and end of a transaction. Asked only for
     /// a run whose batch got no answer (a lost connection, a write the server could not vouch for), so the user is told what
-    /// may stand (§7). Engine tokens or AST only. A statement no list here knows is <see cref="WriteEffect.Possible"/>; a
-    /// function called by a query counts as reading. Where the text does not settle which transaction is open, say so
+    /// may stand (§7). Engine tokens or AST only. A statement no list here knows is <see cref="WriteEffect.Possible"/>; so is a
+    /// query that calls a function of the user's (<see cref="BatchEffect.Catalog"/>), on an engine whose functions can write. Where the text does not settle which transaction is open, say so
     /// (<see cref="BatchEffect.NotCertain"/>, <see cref="BatchEffect.Call"/>, <see cref="BatchEffect.MayEnd"/>) rather than guess.
     /// No default: a new engine has to say it.
     /// </summary>

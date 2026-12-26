@@ -40,11 +40,11 @@ public sealed class ResultSetEncoder
         var fields = new List<Field>();
         var columns = new List<ResultColumn>();
         var encoders = new List<ColumnEncoder>();
-        var usedNames = new HashSet<string>(StringComparer.Ordinal);
+        var usedNames = new UniqueNames();
         for (var i = 0; i < reader.FieldCount; i++)
         {
             var dbCol = dbColumns.Count > i ? dbColumns[i] : null;
-            var name = Unique(usedNames, string.IsNullOrEmpty(reader.GetName(i)) ? $"(No column name)" : reader.GetName(i));
+            var name = usedNames.Take(string.IsNullOrEmpty(reader.GetName(i)) ? $"(No column name)" : reader.GetName(i));
             var shape = shapes != null && i < shapes.Count ? shapes[i] : null;
             var typeName = shape?.TypeName ?? SafeTypeName(reader, i);
             var clr = shape?.Clr ?? reader.GetFieldType(i);
@@ -78,21 +78,21 @@ public sealed class ResultSetEncoder
             var siblings = new List<ResultColumn>();
             if (enc.HasFlag)
             {
-                var flag = Unique(usedNames, name + "__truncated");
+                var flag = usedNames.Take(name + "__truncated");
                 fields.Add(new Field(flag, BooleanType.Default, true, new Dictionary<string, string> { ["q:hidden"] = "flag", ["q:of"] = name }));
                 col = col with { TruncatedFlagColumn = flag };
                 siblings.Add(new ResultColumn { Name = flag, TypeName = "bit", ArrowType = "bool", Nullable = true, Ordinal = -1, Hidden = true });
             }
             if (enc.HasOffset)
             {
-                var off = Unique(usedNames, name + "__offset");
+                var off = usedNames.Take(name + "__offset");
                 fields.Add(new Field(off, Int16Type.Default, true, new Dictionary<string, string> { ["q:hidden"] = "offset", ["q:of"] = name }));
                 col = col with { OffsetColumn = off };
                 siblings.Add(new ResultColumn { Name = off, TypeName = "smallint", ArrowType = "int16", Nullable = true, Ordinal = -1, Hidden = true });
             }
             if (enc.HasClass)
             {
-                var cls = Unique(usedNames, name + "__class");
+                var cls = usedNames.Take(name + "__class");
                 fields.Add(new Field(cls, UInt8Type.Default, false, new Dictionary<string, string> { ["q:hidden"] = "class", ["q:of"] = name }));
                 col = col with { Dynamic = true, ClassColumn = cls };
                 siblings.Add(new ResultColumn { Name = cls, TypeName = "tinyint", ArrowType = "uint8", Nullable = false, Ordinal = -1, Hidden = true });
@@ -130,11 +130,33 @@ public sealed class ResultSetEncoder
         }
     }
 
-    static string Unique(HashSet<string> used, string name)
+    /// <summary>
+    /// Gives each column a name of its own: "x", "x_1", "x_2". It goes on from the last number a name was given, so 32,768 columns of
+    /// one name (what Cassandra's client accepts) take one step each.
+    /// </summary>
+    internal sealed class UniqueNames
     {
-        var n = name;
-        for (var k = 1; !used.Add(n); k++) n = $"{name}_{k}";
-        return n;
+        readonly HashSet<string> _used = new(StringComparer.Ordinal);
+        readonly Dictionary<string, int> _last = new(StringComparer.Ordinal);
+
+        /// <summary>How many names were looked up (tests).</summary>
+        internal int Tried { get; private set; }
+
+        public string Take(string name)
+        {
+            if (Free(name)) return name;
+            var k = _last.GetValueOrDefault(name);
+            string n;
+            do n = $"{name}_{++k}"; while (!Free(n));
+            _last[name] = k;
+            return n;
+        }
+
+        bool Free(string name)
+        {
+            Tried++;
+            return _used.Add(name);
+        }
     }
 
     static string SafeTypeName(DbDataReader r, int i)

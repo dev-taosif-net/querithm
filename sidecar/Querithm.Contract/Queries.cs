@@ -290,6 +290,8 @@ public sealed record QueryDoneEvent
     public int StatisticsOmitted { get; init; }
     /// <summary>Totals over every statistics row of the run, also the omitted ones; null when there were none.</summary>
     public StatisticsTotals? StatisticsTotals { get; init; }
+    /// <summary>The session's database as the first statement ran; null when it had none, or the run got no connection.</summary>
+    public string? StartDatabase { get; init; }
     /// <summary>Session database after the execution (USE inside the batch).</summary>
     public string? Database { get; init; }
     public bool HadDdl { get; init; }

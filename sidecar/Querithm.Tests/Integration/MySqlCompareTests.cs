@@ -43,6 +43,33 @@ public sealed class MySqlCompareTests
 
     static DataCompareSide Side(string sid, string product, string table) => new() { SessionId = sid, Database = Db(product), Schema = Db(product), Table = table };
 
+    /// <summary>A temporary table that a run left on the connection the compare is given stands before the table, also under its full name: its rows were compared.</summary>
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task A_temporary_table_is_never_compared_in_the_place_of_the_table_it_hides(string product)
+    {
+        await ExecAsync(product, Table("h_src") + Table("h_tgt") + "INSERT INTO h_src (id, name) VALUES (1, 'one'); INSERT INTO h_tgt (id, name) VALUES (1, 'one');");
+        var (h, p, sid) = await OpenAsync(product);
+        await using var _ = h;
+        await RefreshAsync(h, p, sid, product, "h_src", "h_tgt");
+        async Task<DataCompareProgressEvent> Compare(string source, string target)
+        {
+            var start = await h.Rpc.DataCompareStart(new DataCompareParams { Source = Side(sid, product, source), Target = Side(sid, product, target) });
+            return await WaitAsync(h, start.CompareId);
+        }
+        Assert.Null((await Compare("h_src", "h_tgt")).Error);
+        // The pool gives its one idle connection back to whoever asks next.
+        Assert.Null((await Run(h, sid, $"CREATE TEMPORARY TABLE `{Db(product)}`.h_tgt (id INT PRIMARY KEY, name VARCHAR(50));\nINSERT INTO h_tgt VALUES (7, 'seven')")).Done.Error);
+        var refused = 0;
+        foreach (var (source, target) in new[] { ("h_src", "h_tgt"), ("h_tgt", "h_src") })
+        {
+            var done = await Compare(source, target);
+            if (done.Error?.Contains($"a TEMPORARY table hides {Db(product)}.h_tgt on this connection") == true) refused++;
+            else Assert.Equal((null, 1L, 0L, 0L), (done.Error, done.Identical, done.SourceOnly, done.TargetOnly)); // the other side was read on that connection
+        }
+        Assert.InRange(refused, 1, 2);
+    }
+
     static string Table(string name) => $"""
         DROP TABLE IF EXISTS {name};
         CREATE TABLE {name} (id INT PRIMARY KEY, name VARCHAR(50), price DECIMAL(10,2), ok TINYINT(1), at DATETIME, fl DOUBLE, code CHAR(5),
