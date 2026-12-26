@@ -38,6 +38,7 @@ public sealed class TiDbLanguageService : IDialectService
         }
         var refusal = primary.Refusal;
         bool ddl = primary.HasDdl, begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
+        var unseen = new HashSet<BatchInfo>();
         // The text, or a part of it that starts so many lines below its top.
         void Read(string part, int above)
         {
@@ -53,18 +54,15 @@ public sealed class TiDbLanguageService : IDialectService
             foreach (var mode in Readings(part))
             {
                 foreach (var f in TiDbFindings(part, mode)) Add(f with { Line = f.Line + above });
-                if (TiDbDdl(part, mode)) ddl = true;
+                var seams = part.Length == text.Length ? new MySqlSplitter.Seams() : null;
+                if (TiDbDdl(part, mode, seams)) ddl = true;
                 refusal ??= UnsupportedObject(part, mode);
+                if (seams != null) unseen.UnionWith(primary.Batches.Where(b => !seams.Hold(b.StartOffset, b.Length)));
             }
         }
         Read(text, 0);
-        // Each batch as it is sent too, where a server can read it in more than one way (as MySQL's classifier does).
-        foreach (var b in primary.Batches)
-        {
-            if (b.Length == text.Length) continue;
-            var part = text.Substring(b.StartOffset, b.Length);
-            if (!MySqlLanguageService.ReadsTheSameInEveryMode(part) || part.Contains("/*T!", StringComparison.Ordinal)) Read(part, b.StartLine - 1);
-        }
+        // As MySQL's classifier does: a batch that some reading of the whole text runs over is read as it is sent too.
+        foreach (var b in primary.Batches.Where(unseen.Contains)) Read(text.Substring(b.StartOffset, b.Length), b.StartLine - 1);
         return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }
 
@@ -77,17 +75,21 @@ public sealed class TiDbLanguageService : IDialectService
     internal static IEnumerable<MySqlLexMode> Readings(string text)
     {
         var seen = new HashSet<MySqlLexMode>();
-        foreach (var m in MySqlLanguageService.ModesToRead(text, TiDbMode))
-            if (seen.Add(m)) yield return m;
-        if (!HasTiDbComment(text)) yield break;
-        foreach (var m in MySqlLanguageService.ModesToRead(text, MySqlLexMode.Default))
-            if (seen.Add(m)) yield return m;
+        // TiDB runs /*!NNNNN whatever the version and never /*M!, which no MySQL server does: a reading of its own.
+        var maria = text.Contains("/*M!", StringComparison.Ordinal);
+        foreach (var from in HasTiDbComment(text) ? [TiDbMode, MySqlLexMode.Default] : new[] { TiDbMode })
+            foreach (var m in MySqlLanguageService.ModesToRead(text, from))
+            {
+                if (seen.Add(m)) yield return m;
+                if (maria && m.AllCode && m with { CodeUpTo = int.MaxValue - 1 } is var own && seen.Add(own)) yield return own;
+            }
     }
 
-    /// <summary>Whether a <c>/*T!</c> comment opens anywhere in the text, read on TiDB's tokens.</summary>
-    public static bool HasTiDbComment(string text) =>
-        text.Contains("/*T!", StringComparison.Ordinal) // exact shortcut before tokenizing: no marker, no such comment
-        && MySqlTokenizer.Tokenize(text, TiDbMode).Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal));
+    /// <summary>
+    /// The text holds a <c>/*T!</c>. A character check: which of them open a comment depends on the server's sql_mode, and one in
+    /// a string adds a reading at most needlessly.
+    /// </summary>
+    static bool HasTiDbComment(string text) => text.Contains("/*T!", StringComparison.Ordinal);
 
     /// <summary>Whether a <c>/*T!</c> or <c>/*!</c> executable comment opens anywhere in the text, read on TiDB's tokens.</summary>
     public static bool HasExecutableComment(string text) =>
@@ -130,12 +132,12 @@ public sealed class TiDbLanguageService : IDialectService
     }
 
     /// <summary>The DDL statements MySQL's reading does not count (FLASHBACK, RECOVER, RESTORE, IMPORT INTO, BATCH).</summary>
-    static bool TiDbDdl(string text, MySqlLexMode mode) =>
-        Statements(text, mode).Any(code => code.Count > 0 && (code[0].Is("FLASHBACK") || code[0].Is("RECOVER") || code[0].Is("RESTORE")));
+    static bool TiDbDdl(string text, MySqlLexMode mode, MySqlSplitter.Seams? seams) =>
+        Statements(text, mode, seams).Any(code => code.Count > 0 && (code[0].Is("FLASHBACK") || code[0].Is("RECOVER") || code[0].Is("RESTORE")));
 
-    static IEnumerable<List<MySqlToken>> Statements(string text, MySqlLexMode mode)
+    static IEnumerable<List<MySqlToken>> Statements(string text, MySqlLexMode mode, MySqlSplitter.Seams? seams = null)
     {
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        foreach (var st in MySqlSplitter.Split(text, mode, seams: seams))
             foreach (var piece in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
                 if (piece.Count > 0) yield return piece;
     }

@@ -74,6 +74,20 @@ public class MySqlVersionedCommentTests
         Assert.Contains("Give each statement its own comment", TiDb.Classify(text.Replace("/*!80000", "/*T![x]").Replace("/*!99999", "/*T![x]")).Refusal);
     }
 
+    /// <summary>
+    /// In the script the first "*/" ends the comment and the DROP is in a string. Sent on its own the statement holds another
+    /// comment, and the DROP runs.
+    /// </summary>
+    [Theory]
+    [InlineData("/*!40101 SELECT 1; SELECT 2*/* ' */ 3; DROP TABLE t; -- '")]
+    [InlineData("/*! SELECT 1; SELECT 2*/* ' */ 3; DROP TABLE t; -- '")]
+    [InlineData("SELECT 1 /*! , 2; SELECT 3 */")]
+    public void One_mark_between_the_code_of_a_statement_is_refused(string text)
+    {
+        Assert.Contains("Give each statement its own comment", My.Classify(text).Refusal);
+        Assert.Contains("Give each statement its own comment", TiDb.Classify(text.Replace("/*!40101", "/*!80000")).Refusal);
+    }
+
     [Fact]
     public void A_prepared_text_is_sent_whole_and_not_refused() =>
         Assert.Null(My.Classify("PREPARE s FROM '/*!50000 SELECT 1; */';").Refusal);

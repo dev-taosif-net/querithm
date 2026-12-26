@@ -379,6 +379,7 @@ public sealed class MySqlDataCompareTests
     [InlineData("SELECT 1 AS a /*!50000 , 2 AS b */; -- end", "SELECT 1 AS a /*!50000 , 2 AS b */")]
     [InlineData("/*!80000 SELECT 1 AS a */", "/*!80000 SELECT 1 AS a */")]
     [InlineData("DELIMITER $$\nSELECT 1 AS a; $$", "SELECT 1 AS a")]
+    [InlineData("DELIMITER $$\n/*!80000 SELECT 1 AS a; */ $$", "SELECT 1 AS a")]
     public void A_derived_query_keeps_the_marks_of_a_versioned_comment(string sql, string body) => Assert.Equal(("", body), Dc.DerivedQuery(sql));
 }
 

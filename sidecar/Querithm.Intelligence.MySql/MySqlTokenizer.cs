@@ -286,10 +286,10 @@ public static class MySqlTokenizer
     /// <summary>
     /// Whether the executable comment at <paramref name="i"/> is code on some servers of the reading's kind only. TiDB runs
     /// <c>/*!NNNNN</c> whatever the version, reads <c>/*M!</c> as a comment, and skips <c>/*T![feature]</c> without the feature.
-    /// Up to 5.5, the oldest server that the driver connects to, <c>/*!NNNNN</c> runs on every MySQL and MariaDB.
+    /// Up to 4.1.1 (<c>/*!40101</c>) it runs on every MySQL and MariaDB there is today.
     /// </summary>
     internal static bool RunsOnSomeOnly(string s, int i, bool tidb) =>
-        Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version > 50500));
+        Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version > 40101));
 
     /// <summary>The text holds a version-gated executable comment (a character check, so a reading is added at most needlessly).</summary>
     public static bool HasGatedComment(string s)
@@ -427,7 +427,8 @@ public static class MySqlSplitter
     {
         /// <summary>
         /// Some of its code stands in a comment that only some servers run and that begins or ends outside this statement:
-        /// sent on its own, that code would run on every server.
+        /// sent on its own, that code would run on every server. Or one mark of a comment that every server runs stands
+        /// between its code without the other: sent on its own, <c>2*/* ' */ 3</c> is no string but a comment.
         /// </summary>
         public bool CutsGate { get; init; }
         /// <summary>What ends it: ";" or what the last DELIMITER line before it chose.</summary>
@@ -436,8 +437,29 @@ public static class MySqlSplitter
         public bool InComment { get; init; }
     }
 
+    /// <summary>
+    /// Where a reading of the whole text stands between two statements. A part that begins and ends there is read the same by
+    /// itself; any other may read otherwise, since a comment or a string runs on over one of its ends.
+    /// </summary>
+    public sealed class Seams
+    {
+        readonly HashSet<int> _starts = [], _ends = [];
+        internal void Start(int offset) => _starts.Add(offset);
+        /// <summary>A statement ends behind its last code, or behind any blank or comment after that.</summary>
+        internal void End(List<MySqlToken> taken)
+        {
+            for (var i = taken.Count - 1; i >= 0; i--)
+            {
+                _ends.Add(taken[i].Offset + taken[i].Length);
+                if (!taken[i].IsTrivia) break;
+            }
+        }
+        public bool Hold(int offset, int length) => _starts.Contains(offset) && _ends.Contains(offset + length);
+    }
+
     /// <param name="delimiter">What ends a statement at the start of the text: ";", unless the text is a later part of a script.</param>
-    public static List<Statement> Split(string text, MySqlLexMode? mode = null, string delimiter = ";")
+    /// <param name="seams">Takes where this reading stands between two statements.</param>
+    public static List<Statement> Split(string text, MySqlLexMode? mode = null, string delimiter = ";", Seams? seams = null)
     {
         var result = new List<Statement>();
         var pos = 0;
@@ -479,6 +501,7 @@ public static class MySqlSplitter
             foreach (var t in MySqlTokenizer.Lex(text, pos, line, reading, lexState))
             {
                 var abs = t;
+                if (!startedCode && open.Count == 0) seams?.Start(t.Offset);
                 // Only the lexer knows whether "/*!" and "*/" are marks here.
                 if (lexState.InExecutable > open.Count) open.Add((t.Offset, MySqlTokenizer.RunsOnSomeOnly(text, t.Offset, reading.TiDb)));
                 else if (lexState.InExecutable < open.Count)
@@ -511,15 +534,16 @@ public static class MySqlSplitter
                 pos = nl < 0 ? text.Length : nl + 1;
                 continue;
             }
+            if (open.Count == 0) seams?.End(taken);
             if (!startedCode) break; // only trivia left
             var code = taken.Where(t => !t.IsTrivia).ToList();
             if (code.Count > 0)
             {
                 int first = code[0].Offset, last = code[^1].Offset, from = first, to = last + code[^1].Length;
-                var cuts = open.Exists(m => m.SomeOnly && m.Mark < last);
+                var cuts = open.Exists(m => m.Mark < last && (m.SomeOnly || m.Mark > first));
                 foreach (var m in closed ?? [])
                 {
-                    if (m.Mark < pos) { cuts |= m.SomeOnly && m.Close > first; continue; } // an earlier statement opened it
+                    if (m.Mark < pos) { cuts |= m.Close > first && (m.SomeOnly || m.Close < last); continue; } // an earlier statement opened it
                     if (m.Mark < first && m.Close > first) from = Math.Min(from, m.Mark);
                     if (m.Mark < last && m.Close > last) to = Math.Max(to, m.End);
                 }

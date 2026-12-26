@@ -183,7 +183,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // mysqldump file sets SQL_MODE inside /*!40101 … */).
         var modeMatters = flagReadingChanges || SqlModeMatters(text);
         // The batches are the primary reading's, and only the text of the call itself is sent in batches.
-        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent: depth == 0);
+        var delimiters = new List<string>(); // what ends each batch in the editor
+        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent: depth == 0, delimiters: delimiters);
         if (!mayMisread) return primary;
         var findings = primary.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(Key));
@@ -202,12 +203,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                     findings.Add(f with { Description = f.Description + OtherReading(mode) });
         }
         // The gated comments of one part, read by itself once per version it names.
-        void ReadGates(int start, int end, MySqlLexMode m)
+        void ReadGates(int start, int end, MySqlLexMode m, string delimiter)
         {
             var part = text[start..end];
             if (!MySqlTokenizer.HasGatedComment(part)) return;
             int PartLine(int offset) => lineAt(start + offset);
-            foreach (var gate in GateReadings(part, m, perVersion: true)) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth), gate);
+            foreach (var gate in GateReadings(part, m, perVersion: true)) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth, delimiter: delimiter), gate);
             var (mysql, maria) = MySqlTokenizer.GateVersions(part);
             if ((mysql.Count > MaxGateVersions || maria.Count > MaxGateVersions) && seen.Add(("unparsed", lineAt(start), "")))
                 findings.Add(new DestructiveFinding
@@ -217,22 +218,23 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 });
         }
         var readings = ModesToRead(text, primaryMode).ToList();
+        var alone = new HashSet<(int, MySqlLexMode)>(); // read by itself with its comments as code, and in every version it names
         foreach (var mode in readings)
         {
             if (mode == primaryMode) continue;
-            var whole = ClassifyIn(text, mode, lineAt, modeMatters, depth);
-            Merge(whole, mode);
+            var seams = depth == 0 ? new MySqlSplitter.Seams() : null; // a prepared text is sent whole
+            Merge(ClassifyIn(text, mode, lineAt, modeMatters, depth, seams: seams), mode);
             // The server gets each batch by itself. In this reading of the whole text a comment or a string before it may run on
             // into it and hide what the server will run (review 2026-12-26), so it is read as it is sent too.
-            if (depth > 0) continue; // a prepared text is sent whole
-            var statements = whole.Batches.Select(b => (b.StartOffset, b.Length)).ToHashSet();
             foreach (var b in primary.Batches)
             {
-                if (statements.Contains((b.StartOffset, b.Length)) || b.Length == text.Length) continue;
+                if (seams == null || seams.Hold(b.StartOffset, b.Length) || alone.Contains((b.Index, mode with { CodeUpTo = int.MaxValue, MariaDb = false }))) continue;
                 var part = text.Substring(b.StartOffset, b.Length);
                 if (ReadsTheSameInEveryMode(part)) continue;
-                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth), mode);
-                if (mode.AllCode) ReadGates(b.StartOffset, b.StartOffset + b.Length, mode);
+                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth, delimiter: delimiters[b.Index]), mode);
+                if (!mode.AllCode) continue;
+                ReadGates(b.StartOffset, b.StartOffset + b.Length, mode, delimiters[b.Index]);
+                alone.Add((b.Index, mode));
             }
         }
         // Gates that change no split: each statement that holds some is read once per version it names (C1).
@@ -244,7 +246,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 // skipped gates can only change a statement from within: it is read once per version it holds, not the whole
                 // text once per version in it.
                 foreach (var st in MySqlSplitter.Split(text, m))
-                    if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m);
+                    if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m, st.Delimiter);
             }
         if (TooManyGates(text))
             findings.Add(new DestructiveFinding
@@ -344,13 +346,17 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     };
 
     const string CutGateRefusal =
-        "A comment that only some server versions run (/*!NNNNN … */, /*M! … */, /*T![…] … */) holds the end of a statement here, or is never closed. "
-        + "Querithm sends each statement on its own, so a server that skips the comment would run what is in it. "
+        "A comment that servers run (/*! … */, /*!NNNNN … */, /*M! … */, /*T! … */) holds the end of a statement here, or is never closed. "
+        + "Querithm sends each statement on its own, without the rest of the comment, so a server could run something else than the script says. "
         + "Give each statement its own comment and put the semicolon after it: /*!80000 DROP TABLE a */;";
 
     /// <param name="flagReadingChanges">Report <c>readingChanged</c>: only when the text has characters the readings differ on.</param>
     /// <param name="sent">The batches of this reading are what the server gets.</param>
-    static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth, bool sent = false)
+    /// <param name="seams">Takes where this reading stands between two statements.</param>
+    /// <param name="delimiter">What ends a statement at the start of the text: a routine from a <c>DELIMITER $$</c> script is one to its end.</param>
+    /// <param name="delimiters">Takes what ends each batch.</param>
+    static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth, bool sent = false,
+        MySqlSplitter.Seams? seams = null, string delimiter = ";", List<string>? delimiters = null)
     {
         var nesting = 0; // SET STATEMENT … FOR / ANALYZE / EXPLAIN ANALYZE inside each other
         var destructive = new List<DestructiveFinding>();
@@ -358,11 +364,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         string? refusal = null, use = null;
         bool ddl = false, begins = false, ends = false;
         var prepared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        foreach (var st in MySqlSplitter.Split(text, mode, delimiter, seams))
         {
             var code = st.Tokens.Where(t => !t.IsTrivia).ToList();
             if (code.Count == 0) continue;
             if (sent && st.CutsGate) refusal ??= CutGateRefusal;
+            delimiters?.Add(st.Delimiter);
             // Token lines count from where each statement was tokenized: lines are taken from offsets in the whole text.
             var startLine = lineAt(st.Start);
             batches.Add(new BatchInfo

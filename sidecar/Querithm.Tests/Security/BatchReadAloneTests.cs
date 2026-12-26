@@ -39,6 +39,8 @@ public class BatchReadAloneTests
     [InlineData(TiDbBefore + " /*T![x] SELECT '*/ SHUTDOWN -- ' */", "shutdown", 2)]
     [InlineData(ModeBefore + " SELECT 'x\\'; SHUTDOWN; -- '", "shutdown", 1)]
     [InlineData(GateBefore + " /*!99999 SELECT '*/ SHUTDOWN -- ' */", "shutdown", 2)]
+    [InlineData("SELECT 'x\\' /*T![x] -- */ ; DROP TABLE t; -- '", "drop", 1)] // a string to a server with backslash escapes
+    [InlineData("/*M! EXPLAIN */ /*!50000 SHUTDOWN */", "shutdown", 1)] // TiDB runs the second and never the first
     public void And_on_tidb(string text, string rule, int line) =>
         Assert.Equal(line, Assert.Single(TiDb.Classify(text).Destructive, f => f.Rule == rule).Line);
 
@@ -50,6 +52,17 @@ public class BatchReadAloneTests
     {
         Assert.Equal(line, Assert.Single(new PgLanguageService().Classify(text).Destructive, f => f.Rule == "drop").Line);
         Assert.Equal(line, Assert.Single(new CockroachDbLanguageService().Classify(text).Destructive, f => f.Rule == "drop").Line);
+    }
+
+    /// <summary>A routine is one statement to the server, whatever its script's DELIMITER: what its body does is asked about when it is called.</summary>
+    [Theory]
+    [InlineData("INSERT INTO msg VALUES ('it\\'s');\nDELIMITER $$\nCREATE PROCEDURE p() BEGIN SET @a = \"x\"; DROP TEMPORARY TABLE IF EXISTS tmp; DELETE FROM work; COMMIT; END$$\nDELIMITER ;")]
+    [InlineData("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT /*!40001 SQL_NO_CACHE */ 1; DELETE FROM work; END$$")]
+    public void A_routine_of_a_script_with_its_own_delimiter_is_read_whole(string script)
+    {
+        var c = My.Classify(script);
+        Assert.Empty(c.Destructive);
+        Assert.False(c.EndsTransaction);
     }
 
     /// <summary>What every server reads as plain queries asks nothing, and nothing is asked twice.</summary>
