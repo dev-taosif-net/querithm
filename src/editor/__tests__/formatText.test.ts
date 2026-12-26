@@ -463,12 +463,22 @@ describe("Format below a line that is no SQL", () => {
     for (const kept of ["'User-agent: *\nDisallow: /tmp/*'", "'*/*'", "'a -- b'", "'-- c'", "'*/5 * * * *'"]) expect(r.text).toContain(kept);
   });
 
-  it("looks at the strings of a long line, or at many over two lines, once", async () => {
-    const { strayQuote } = await import("../formatParts");
-    const text = `insert into t values ${"(1, 'a', 'b -- c'), ".repeat(60_000)}(2, 'c');`, started = performance.now();
-    for (const dialect of ["pg", "mySql", "oracle"] as const) for (const t of [text, `R it's\n' ${text}`, `select 'a\nb'; ${text}`, "select '/usr/*\n/var/*';\n".repeat(40_000), "select 'a\n-- b', 1;\n".repeat(40_000), `select ${"'a\\', b -- c' , ".repeat(40_000)}1;`, `select ${"x'a b'c, ".repeat(40_000)}1;`, "/*!40101 SET a */;\n".repeat(10_000) + "/*!50001 create table t (a int /* x */) */;\n".repeat(10_000)]) strayQuote(t, dialect);
-    // Linear it is a few tenths of a second, the lexer's own reading included; quadratic it was 2 s for each.
-    expect(performance.now() - started).toBeLessThan(20_000);
+  const list = (n: number) => `insert into t values ${"(1, 'a', 'b -- c'), ".repeat(n)}(2, 'c');`;
+  it.each([
+    ["a long line", list], ["a stray apostrophe above a long line", (n) => `R it's\n' ${list(n)}`], ["a string over two lines above a long line", (n) => `select 'a\nb'; ${list(n)}`],
+    ["strings over two lines that end as a comment does", (n) => "select '/usr/*\n/var/*';\n".repeat(n)], ["strings over two lines that end in a comment", (n) => "select 'a\n-- b', 1;\n".repeat(n)],
+    ["strings with a \\' on one line", (n) => `select ${"'a\\', b -- c' , ".repeat(n)}1;`], ["strings between words on one line", (n) => `select ${"x'a b'c, ".repeat(n)}1;`],
+    ["comments that run", (n) => "/*!40101 SET a */;\n".repeat(n / 2) + "/*!50001 create table t (a int /* x */) */;\n".repeat(n / 2)],
+  ] as [string, (n: number) => string][])("looks at each string once: %s", async (_, make) => {
+    const { strayQuote } = await import("../formatParts"), { getStream } = await import("../completion/lexer");
+    const timeOf = (text: string, dialect: Dialect) => { getStream(text, dialect); const from = performance.now(); strayQuote(text, dialect); return performance.now() - from; };
+    // Eight times the text takes about eight times as long, with a loop over all of it for each string about 64 times. The least of a few runs counts: others use the computer too.
+    for (const dialect of ["pg", "mySql", "oracle"] as const) {
+      const small = make(2_500), large = make(20_000);
+      let least = Infinity, most = Infinity;
+      for (let i = 0; i < 4 && (!i || most > 24 * Math.max(least, 2)); i++) [least, most] = [Math.min(least, timeOf(small, dialect), timeOf(small, dialect)), Math.min(most, timeOf(large, dialect))];
+      expect(most, dialect).toBeLessThan(24 * Math.max(least, 2));
+    }
   }, 60_000);
 
   // A string may hold what looks like a comment.
