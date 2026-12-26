@@ -374,6 +374,81 @@ public class CompareLeftOutTableTests
         Assert.Contains("main.v fails after this script: it reads main.t.total, which is not there then.", r.Warnings);
     }
 
+    static ModelTable Ints(string table, params string[] columns) => Table("sqlite", table, [.. columns.Select(c => Col(c, "INTEGER"))]) with { Definition = $"CREATE TABLE {table} ({string.Join(", ", columns.Select(c => c + " INTEGER"))})" };
+
+    /// <summary>`sum(total) AS total` reads the table's column: a select list does not see the names it gives. A view that works stays.</summary>
+    [Fact]
+    public void Sqlite_a_view_that_names_a_sum_like_its_column_reads_that_column()
+    {
+        const string e = "sqlite";
+        var r = Migrate(e, ([Ints("t", "id", "total")], [View(e, "v", "SELECT sum(total) AS total FROM t", "t")]), ([Ints("t", "id", "x")], [View(e, "v", "SELECT sum(x) AS total FROM t", "t")]), ["t", "v"], dataLoss: false);
+        Assert.Contains("main.v is left as it is: it reads main.t.total, and that table is left as it is.", r.Warnings);
+        Assert.Empty(Statements(r, "VIEW"));
+        // Nobody chose v, and w, which was chosen, reads it.
+        var back = Migrate(e, ([Ints("a", "id", "k"), Ints("t", "id", "total")], [View(e, "v", "SELECT a.id, sum(total) AS total FROM a JOIN t", "a", "t"), View(e, "w", "SELECT id, total AS k FROM v", "v")]),
+            ([Ints("a", "id", "gone"), Ints("t", "id", "x")], [View(e, "v", "SELECT a.id, sum(x) AS total FROM a JOIN t", "a", "t"), View(e, "w", "SELECT id FROM v", "v")]), ["a", "w"]);
+        Assert.Contains("sum(x) AS total", back.Sql);
+        Assert.DoesNotContain("sum(total)", back.Sql);
+    }
+
+    /// <summary>v0 cannot be helped by its old form, but v1 above it can, with the views that read it: that was not tried once v0 had failed.</summary>
+    [Fact]
+    public void Sqlite_a_view_goes_back_with_its_readers_though_one_under_it_could_not()
+    {
+        const string e = "sqlite";
+        (ModelTable[], ModelModule[]) Side(bool source)
+        {
+            string[] more = source ? ["more"] : [];
+            var a = Ints("a", "id") with { Uniques = source ? [new ModelKey { Name = "u", Columns = ["id"] }] : [], Definition = $"CREATE TABLE a (id INTEGER{(source ? " UNIQUE" : "")})" };
+            var column = source ? "z" : "w";
+            return ([a, Ints("b", "id"), Ints("t", "id", column)],
+            [
+                View(e, "x1", $"SELECT id{(source ? ", 1 AS more" : "")} FROM b", "b"), View(e, "y1", $"SELECT id{(source ? ", 1 AS more" : "")} FROM b", "b"), View(e, "y2", $"SELECT id{(source ? ", 1 AS more" : "")} FROM b", "b"),
+                View(e, "v0", "SELECT a.id FROM a JOIN x1 JOIN y1 JOIN y2", "a", "x1", "y1", "y2"),
+                View(e, "v1", $"SELECT v0.id, t.{column} AS k FROM v0 JOIN t", "v0", "t"), View(e, "v2", "SELECT k FROM v1", "v1"), View(e, "v3", "SELECT k FROM v1", "v1"),
+            ]);
+        }
+        var r = Migrate(e, Side(true), Side(false), ["a", "y1", "y2"]);
+        Assert.Contains("SELECT v0.id, t.w AS k FROM v0 JOIN t", r.Sql);
+        Assert.DoesNotContain("t.z", r.Sql);
+    }
+
+    /// <summary>A view that goes with a dropped table is not there, though the source has a table of its name, which nobody chose.</summary>
+    [Fact]
+    public void Sqlite_a_view_that_goes_with_its_table_is_not_there_for_what_reads_it()
+    {
+        const string e = "sqlite";
+        var v = View(e, "v", "SELECT a.id, x.id AS k FROM a JOIN x", "a", "x");
+        var r = Migrate(e, ([Ints("a", "id", "now"), Ints("x", "id")], [v]), ([Ints("a", "id", "was"), Ints("d", "id")], [View(e, "x", "SELECT id FROM d", "d"), v]), ["a", "d"], [("a", "was", "now")]);
+        Assert.Contains("main.v fails after this script: it reads main.x, which is not there then.", r.Warnings);
+    }
+
+    /// <summary>A table that a view of the same name takes the place of: what reads it stays.</summary>
+    [Fact]
+    public void Sqlite_a_view_stays_where_a_view_takes_the_place_of_its_table()
+    {
+        const string e = "sqlite";
+        var v = View(e, "v", "SELECT x.id FROM x", "x");
+        var (d, engine, schema) = Dialects[e];
+        SchemaModel M(ModelTable[] tables, params ModelModule[] views) => new() { Engine = engine, ServerVersion = "3", MajorVersion = 3, Database = "db", Schemas = [schema], Tables = tables, Modules = views };
+        var cmp = SchemaComparer.Compare(M([Ints("b", "id")], View(e, "x", "SELECT id FROM b", "b"), v), M([Ints("b", "id"), Ints("x", "id")], v), d);
+        var r = new MigrationScriptBuilder(cmp).Build([.. cmp.Items.Where(i => i.Name == "x").Select(i => i.Key)], [], includeDataLoss: true, "-- h");
+        Assert.Contains("CREATE VIEW x AS SELECT id FROM b", r.Sql);
+        Assert.Contains("CREATE VIEW v AS SELECT x.id FROM x", r.Sql);
+        Assert.True(r.Sql.IndexOf("DROP TABLE", StringComparison.Ordinal) < r.Sql.IndexOf("CREATE VIEW x", StringComparison.Ordinal));
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("dropped too", StringComparison.Ordinal) || w.Contains("will fail", StringComparison.Ordinal));
+    }
+
+    /// <summary>Of a doubt and a sure failure the script names the failure.</summary>
+    [Fact]
+    public void The_worst_a_chosen_view_meets_is_what_the_script_says()
+    {
+        const string e = "mssql";
+        var r = Migrate(e, ([Table(e, "a", Col("id"))], [Bound("u", null, "a"), Bound("v", null, "a"), Bound("w", "SELECT u.id, v.id AS k FROM dbo.u JOIN dbo.v ON v.id = u.id", "u", "v")]),
+            ([Table(e, "a", Col("id", "int")), Table(e, "d", Col("id"))], [Bound("u", "SELECT id FROM dbo.a", "a"), Bound("v", "SELECT a.id FROM dbo.a JOIN dbo.d ON d.id = a.id", "a", "d"), Bound("w", "SELECT id FROM dbo.u", "u")]), ["a", "d", "w"]);
+        Assert.Contains("dbo.w fails after this script: it reads dbo.v, which is not there then.", r.Warnings);
+    }
+
     /// <summary>A chosen view that is left as it is and comes back with its table is named once to what reads it.</summary>
     [Fact]
     public void Sqlite_says_once_that_a_view_is_left_as_it_is()

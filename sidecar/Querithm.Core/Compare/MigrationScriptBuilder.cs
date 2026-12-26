@@ -261,9 +261,10 @@ public sealed class MigrationScriptBuilder
             }
         }
         BringBack(back, staying.ContainsKey, targetModules, sourceModules, drop, create, droppedTables, id => droppedTables.Contains(id) ? null : ColumnsAfter(id));
-        // Modules that do not block a dropped table (not schema-bound on SQL Server) still break with it.
+        // Modules that do not block a dropped table (not schema-bound on SQL Server) still break with it, unless a view takes its place.
+        var made = create.Values.Where(m => m.Kind != ModuleKind.Trigger).Select(m => (m.Schema, m.Name)).ToHashSet(_pairs);
         foreach (var (key, m) in targetModules)
-            if (!drop.ContainsKey(key) && m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name))))
+            if (!drop.ContainsKey(key) && m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name)) && !made.Contains((r.Schema, r.Name))))
                 _warnings.Add($"{Name(m.Schema, m.Name)} reads a table that is dropped; it will fail until it is changed or dropped too.");
         foreach (var key in DropOrder(drop))
             Emit(MigrationPhase.DropModules, _d.DropModule(drop[key]), $"drop {drop[key].Kind.ToString().ToLowerInvariant()} {Name(drop[key].Schema, drop[key].Name)}");
@@ -413,7 +414,10 @@ public sealed class MigrationScriptBuilder
         var isBack = back.ToHashSet(_names);
         var asItWas = back.Where(k => stays(k) || inSource.GetValueOrDefault(k)?.Definition == null).ToHashSet(_names);
         ModelModule Form(string key) => asItWas.Contains(key) ? inTarget[key] : inSource[key];
-        bool GoesWithItsTable(ModelModule m) => m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name)));
+        // By name, as a reference has it. Nothing reads a trigger, and PostgreSQL's are often named like the function they call.
+        ILookup<(string, string), string> Names(Dictionary<string, ModelModule> side) => side.Where(x => x.Value.Kind != ModuleKind.Trigger).ToLookup(x => (x.Value.Schema, x.Value.Name), x => x.Key, _pairs);
+        var (ownKeys, sourceKeys) = (Names(inTarget), Names(inSource));
+        bool GoesWithItsTable(ModelModule m) => m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name)) && !sourceKeys[(r.Schema, r.Name)].Any(create.ContainsKey)); // else a view takes its place
         // What stands under a key once the script has run, null for nothing.
         ModelModule? There(string key) => create.TryGetValue(key, out var made) ? made
             : isBack.Contains(key) ? Form(key) is { Definition: not null } m && !GoesWithItsTable(m) ? m : null
@@ -423,11 +427,8 @@ public sealed class MigrationScriptBuilder
         string? Text(ModelModule m) => texts.TryGetValue(m, out var text) ? text : texts[m] = m.Definition == null ? null : _d.NormalizeBody(m.Definition);
         var tables = new Dictionary<string, HashSet<string>?>(_names);
         HashSet<string>? ColumnsThen(string id) => tables.TryGetValue(id, out var there) ? there : tables[id] = columnsAfter(id);
-        // By name, as a reference has it. Nothing reads a trigger, and PostgreSQL's are often named like the function they call.
-        ILookup<(string, string), string> Names(Dictionary<string, ModelModule> side) => side.Where(x => x.Value.Kind != ModuleKind.Trigger).ToLookup(x => (x.Value.Schema, x.Value.Name), x => x.Key, _pairs);
-        var (ownKeys, sourceKeys) = (Names(inTarget), Names(inSource));
         // What is a table on one side may be a view on the other.
-        bool ModuleThen(ModelRef r) => ownKeys[(r.Schema, r.Name)].Any(k => isBack.Contains(k) || !drop.ContainsKey(k)) || sourceKeys[(r.Schema, r.Name)].Any(create.ContainsKey);
+        bool ModuleThen(ModelRef r) => ownKeys[(r.Schema, r.Name)].Concat(sourceKeys[(r.Schema, r.Name)]).Any(k => There(k) != null);
         var (ownLacks, sourceLacks) = (Lacks(_c.Target.Tables, ColumnsThen, ModuleThen), Lacks(_c.Source.Tables, ColumnsThen, ModuleThen));
 
         // How sure a form is to fail (each doubt counts), and the first reason.
@@ -455,6 +456,7 @@ public sealed class MigrationScriptBuilder
             if (read.Count == 0) return (0, null);
             if (read.TrueForAll(k => There(k) == null)) return ColumnsThen(TableId(r.Schema, r.Name)) != null ? (0, null) : (fails, $"{name} fails after this script: it reads {reads}, which is not there then.");
             if (!read.Exists(k => There(k) is not { } then || Text(then) != Text(side[k]))) return (0, null);
+            if (read.Exists(k => There(k) == null)) return (mayFail, $"{name} fails if it needs the {reads} that is not there after this script."); // one of its overloads
             return (mayFail, own ? $"{name} comes back as it was, and fails if it needs the old form of {reads}, which this script changes."
                 : $"{name} fails if it needs the new form of {reads}, which {(read.Exists(isBack.Contains) ? "comes back" : "stays")} as it was.");
         }
@@ -486,27 +488,39 @@ public sealed class MigrationScriptBuilder
             asItWas.ExceptWith(keys);
             return false;
         }
-        // Ends: each turn that goes on has put at least one more back in its own form.
+        // The view with those that read it, which then need its old form; null for more than `most`.
+        List<string>? WithReaders(string key, int most)
+        {
+            var all = new List<string> { key };
+            var seen = new HashSet<string>(all, _names);
+            for (var i = 0; i < all.Count; i++)
+            {
+                all.AddRange(ReadersOf(all[i]).Where(k => MayGoBack(k) && seen.Add(k)));
+                if (all.Count > most) return null;
+            }
+            return all;
+        }
+        // A view comes before those that read it. A large group that did not help is not tried again without its first view, and then
+        // without its second: that would take the square of a long chain. Ends: each turn that goes on has put one more back in its own form.
+        const int small = 50;
+        var order = ModuleOrder.Create(back.ToDictionary(k => k, k => inTarget[k], _names), _names, _ => { }).ToList();
         for (var more = true; more;)
         {
             more = false;
-            var tried = new HashSet<string>(_names); // in a group that did not help: a part of it is not tried by itself, or a long chain would take its length squared
-            foreach (var key in back)
+            var tried = new HashSet<string>(_names);
+            foreach (var key in order)
             {
                 if (!MayGoBack(key) || Cost(key) == 0) continue;
                 if (Better([key])) { more = true; continue; }
-                if (tried.Contains(key)) continue;
-                var all = new List<string> { key }; // with those that read it, which then need its old form
-                var seen = new HashSet<string>(all, _names);
-                for (var i = 0; i < all.Count; i++) all.AddRange(ReadersOf(all[i]).Where(k => MayGoBack(k) && seen.Add(k)));
-                if (all.Count > 1 && Better(all)) more = true;
+                if (WithReaders(key, tried.Contains(key) ? small : int.MaxValue) is not { Count: > 1 } all) continue;
+                if (Better(all)) more = true;
                 else tried.UnionWith(all);
             }
         }
 
         // One that stays as it is was named to those that read it, unless it is gone in the end.
         foreach (var (_, m) in create)
-            if (m.References.Where(r => sourceKeys[(r.Schema, r.Name)].Any(k => isBack.Contains(k) && (!stays(k) || There(k) == null))).Select(r => Read(m, r, own: false).Why).FirstOrDefault(why => why != null) is { } reason)
+            if (m.References.Where(r => sourceKeys[(r.Schema, r.Name)].Any(k => isBack.Contains(k) && (!stays(k) || There(k) == null))).Select(r => Read(m, r, own: false)).DefaultIfEmpty().MaxBy(x => x.Cost).Why is { } reason)
                 _warnings.Add(reason);
         var again = new List<(string Key, ModelModule Form)>();
         foreach (var key in back)
@@ -548,7 +562,7 @@ public sealed class MigrationScriptBuilder
             var id = TableId(r.Schema, r.Name);
             foreach (var column in gone(id) ?? [])
             {
-                if (ReadsColumn(m, r.Name, column) is not { } sure) continue;
+                if (ColumnReading.Reads(_d, m, r.Name, column, _names) is not { } sure) continue;
                 if (sure && m.References.All(o => _names.Equals(TableId(o.Schema, o.Name), id) || columnsAfter(TableId(o.Schema, o.Name)) is { } others && !others.Contains(column)))
                     return (Name(r.Schema, r.Name), column, true);
                 maybe ??= (Name(r.Schema, r.Name), column, false);
@@ -567,49 +581,6 @@ public sealed class MigrationScriptBuilder
 
     /// <summary>Whether an expression or a definition names a column, read on the dialect's tokens and never as text.</summary>
     bool Reads(string? expression, string column) => expression != null && _d.RenameIdentifier(expression, column, column + "_q") != expression;
-
-    /// <summary>
-    /// Whether a module reads a column of this name: null when it does not, false when the name may be one it gives itself. A view gives
-    /// the names in front of its first AS (its own, its column list), those after an AS, and one straight after a qualified column
-    /// (`a.x total`); read again (ORDER BY total), such a name may be either. Behind the table's own name or alias it is the column.
-    /// </summary>
-    bool? ReadsColumn(ModelModule m, string table, string column)
-    {
-        const string mark = "querithm__mark";
-        if (m.Definition == null || (column.AsSpan().IndexOfAny("\"'`]") < 0 && !m.Definition.Contains(column, StringComparison.OrdinalIgnoreCase))) return null;
-        var marked = _d.RenameIdentifier(m.Definition, column, mark);
-        if (marked == m.Definition) return null;
-        var tokens = _d.CodeTokens(marked);
-        string Bare(int i) => i >= 0 && i < tokens.Count ? tokens[i].Trim('"', '[', ']', '`') : "";
-        bool Is(int i, params ReadOnlySpan<string> words)
-        {
-            if (i < 0 || i >= tokens.Count) return false;
-            foreach (var word in words) if (tokens[i].Equals(word, StringComparison.OrdinalIgnoreCase)) return true;
-            return false;
-        }
-
-        var (gives, hits) = (false, new List<int>());
-        var from = 0;
-        if (m.Kind is ModuleKind.View or ModuleKind.MaterializedView) while (from < tokens.Count && !Is(from, "AS")) from++;
-        for (var i = from; i < tokens.Count; i++)
-        {
-            if (!tokens[i].Contains(mark, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!Bare(i).Equals(mark, StringComparison.OrdinalIgnoreCase)) return true; // a routine's whole body in one token
-            if (Is(i - 1, "AS") || (Is(i - 2, ".") && !Is(i - 1, "."))) gives = true;
-            else hits.Add(i);
-        }
-        if (hits.Count == 0) return null;
-        HashSet<string>? named = null; // the table's name, and what stands behind it: its alias
-        bool OfTheTable(string qualifier)
-        {
-            if (named != null) return named.Contains(qualifier);
-            named = new HashSet<string>(_names) { table };
-            for (var i = 0; i < tokens.Count; i++) if (_names.Equals(Bare(i), table)) named.Add(Bare(Is(i + 1, "AS") ? i + 2 : i + 1));
-            return named.Contains(qualifier);
-        }
-        // Behind a bracket it may be an alias (`max(x) total`), behind FROM a table of that name.
-        return hits.Exists(i => Is(i - 1, ".") ? !gives || OfTheTable(Bare(i - 2)) : !gives && !Is(i - 1, ")", "FROM", "JOIN"));
-    }
 
     /// <summary>Null when a confirmed rename cannot run: every later step names the column by its new name, so the whole table is left as it is.</summary>
     TablePlan? Plan(ModelTable s, ModelTable t, TableDiff original, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
