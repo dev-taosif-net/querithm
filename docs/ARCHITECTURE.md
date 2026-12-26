@@ -2128,7 +2128,10 @@ stay as written; the SQL between them is laid out
 and the library gets a stand-in for every string, quoted name and quoted bind, and for each name that is a word of
 the library's where letter case counts: every name on ClickHouse, a table's on MySQL (`src/editor/localFormat.ts`, `formatNames.ts`).
 What comes back must hold the script's tokens in the same order, but for a keyword's case and a comment's indentation; then each text
-is put back as it was written. When a token is gone or new, the script stays as it is and says so, with the line. PostgreSQL's,
+is put back as it was written. When a token is gone or new, the script stays as it is and says so, with the line. The lexer cuts a run
+of signs by a short list (`<->` is two tokens on DuckDB), so Format finds the whole operators itself (`formatOperators.ts`): on
+PostgreSQL and DuckDB any run by their scanner's rule, on the others by a list. One the library does not know gets a stand-in. Where a
+blank came or went between two signs that no rule tells apart (`a==b` on MySQL), the script stays as it is. PostgreSQL's,
 CockroachDB's and DuckDB's strings with a line break between them stay on their lines. So the script stays as it is, too, when an apostrophe seems to have opened a string on a line the lexer
 does not know for a client's (`strayQuote`). The script then has a string over several lines, and some string in it either has a
 word that is no keyword directly behind it, or ends inside a comment when its text is read alone, while a string over several lines

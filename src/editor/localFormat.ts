@@ -1,12 +1,13 @@
 // Format with the bundled sql-formatter, offline (all engines but SQL Server, whose text the sidecar lays out, and CQL, cqlFormat.ts).
 // The library reads SQL with patterns of its own: it takes `q'[…]'` over two lines, `n'…'` and a quoted name's `\"` apart, puts PostgreSQL's
 // two strings on two lines on one, and writes ClickHouse's `name` as NAME. So the editor's lexer reads the script first, and the library
-// gets a stand-in for every string, quoted name and such a name (formatNames.ts). What it lays out is taken only when it
+// gets a stand-in for every string, quoted name, such a name (formatNames.ts) and operator it does not know (formatOperators.ts). What it lays out is taken only when it
 // holds the tokens of the text, each in its place; then every text is put back as it was written. An error names the place in the script.
 import type { Dialect } from "../ipc/contract";
 import type { SqlLanguage } from "sql-formatter";
 import { keptParts, sameLiterals, strayQuote, stays } from "./formatParts";
 import { namesIn } from "./formatNames";
+import { isOwnOperator, isSign, standAlone, wholeOperators } from "./formatOperators";
 import { firstStartingAtOrAfter, getStream, nestsBlockComments, tokenize, type Token } from "./completion/lexer";
 import { oracleStatements } from "./completion/oracleStatements";
 
@@ -42,6 +43,22 @@ function keywordsOf(lib: Library, language: SqlLanguage): ReadonlySet<string> {
   return words;
 }
 
+/** The operators the library reads, per language: `*` and these belong to every one. */
+const signs = new Map<SqlLanguage, ReadonlySet<string>>();
+function operatorsOf(lib: Library, language: SqlLanguage): ReadonlySet<string> {
+  let own = signs.get(language);
+  if (!own) signs.set(language, (own = new Set(["*", "+", "-", "/", ">", "<", "=", "<>", "<=", ">=", "!=", ...((lib as unknown as Record<string, import("sql-formatter").DialectOptions>)[language].tokenizerOptions.operators ?? [])])));
+  return own;
+}
+/** What the library gets for one it does not know: an operator to every dialect, which none joins to its neighbours. */
+const OPERATOR = "<>";
+
+/** Whether the lone `:` at `t` (`a[lo : hi]`, `json_object('k' : v)`) would be a parameter's with the token `next` directly behind it, where the library may write it. */
+function wouldBind(text: string, t: Token, next: Token | undefined, dialect: Dialect): boolean {
+  return (dialect === "pg" || dialect === "cockroachDb" || dialect === "oracle") && t.value === ":" && !!next && next.start > t.end && text[t.start - 1] !== ":"
+    && tokenize(`:${text.slice(next.start, next.start + 2)}`, dialect)[0].kind === "param";
+}
+
 /** Whether only blanks, with a line break in them, and `--` comments stand between two tokens. */
 function onTwoLines(text: string, a: Token, b: Token, between: readonly Token[]): boolean {
   return between.every((c) => c.kind === "comment" && c.line) && text.slice(a.end, b.start).includes("\n");
@@ -56,9 +73,9 @@ function standIn(text: string, t: Token): string {
 
 /** The tokens of `text` from `from` to `to`, in order, with what the library gets for each. */
 function piecesOf(text: string, from: number, to: number, dialect: LocalDialect, lib: Library): Piece[] {
-  const { code, comments } = getStream(text, dialect), words = keywordsOf(lib, LANGUAGE[dialect]), out: Piece[] = [];
-  let c = firstStartingAtOrAfter(code, from), m = firstStartingAtOrAfter(comments, from);
-  const own = code.slice(c, firstStartingAtOrAfter(code, to)), names = namesIn(own, dialect);
+  const { code: all, comments } = getStream(text, dialect), words = keywordsOf(lib, LANGUAGE[dialect]), operators = operatorsOf(lib, LANGUAGE[dialect]), out: Piece[] = [];
+  const own = all.slice(firstStartingAtOrAfter(all, from), firstStartingAtOrAfter(all, to)), names = namesIn(own, dialect), code = wholeOperators(text, own, dialect);
+  let c = 0, m = firstStartingAtOrAfter(comments, from);
   /** The library's own reading of `/* /* *\/ *\/` is another one. */
   const nests = nestsBlockComments(dialect) && dialect === "clickHouse";
   for (;;) {
@@ -78,6 +95,8 @@ function piecesOf(text: string, from: number, to: number, dialect: LocalDialect,
         piece.end = next.end;
       }
     } else if (t.kind === "param" && source.includes('"')) piece.shown = `:${"_".repeat(source.length - 1)}`;
+    else if (t.kind === "param" && source[0] === "#") piece.shown = "1".repeat(source.length);
+    else if (t.kind === "operator" && ((!operators.has(source) && isOwnOperator(source, dialect)) || wouldBind(text, t, code[c], dialect))) piece.shown = OPERATOR;
     // Beside a `.` the library takes every word for a name, but not in `source.1`: a word and the number `.1`.
     else if (names.has(t) && words.has(t.upper) && (text[t.end] !== "." || (code[c]?.kind === "number" && code[c].start === t.end)) && text[t.start - 1] !== ".") piece.shown = text[t.end] === "(" ? "count" : "z".repeat(source.length);
     else if (t.kind === "comment" && nests && source.includes("/*", 2)) piece.shown = `/*${"_".repeat(source.length - 4)}*/`;
@@ -141,12 +160,12 @@ function layOut(text: string, written: string, from: number, to: number, dialect
   return putBack(text, written, laid, pieces, dialect);
 }
 
-/** What the library laid out, with the texts that its stand-ins stand for. It must hold them all, in their order, and so the comments. */
+/** What the library laid out, with the texts that its stand-ins stand for. It must hold them all, in their order, and so the comments; and a blank may come or go between two signs only where they are no operator together. */
 function putBack(text: string, written: string, laid: string, pieces: readonly Piece[], dialect: Dialect): string {
   const comments = pieces.filter((p) => p.token.kind === "comment"), code = pieces.filter((p) => p.token.kind !== "comment");
-  let out = "", at = 0, c = 0, m = 0, last: Piece | undefined;
+  let out = "", at = 0, c = 0, m = 0, last: Piece | undefined, end = -1;
   const refuse = (p: Piece | undefined) => new Refused(stays(p && lineOf(written, p.start)));
-  for (const t of tokenize(laid, dialect)) {
+  for (const t of wholeOperators(laid, tokenize(laid, dialect), dialect)) {
     const p = t.kind === "comment" ? comments[m++] : code[c++], now = laid.slice(t.start, t.end);
     if (!p) throw refuse(pieces.at(-1));
     let own = text.slice(p.start, p.end);
@@ -155,11 +174,12 @@ function putBack(text: string, written: string, laid: string, pieces: readonly P
       if (!(isWord(t) && inOneCase(now) === inOneCase(p.shown)) && !(t.kind === "comment" && inOneLine(now) === inOneLine(p.shown))) throw refuse(p);
       own = now;
     }
+    if (isSign(p.token) && isSign(last?.token) && (last.end === p.start) !== (end === t.start) && !standAlone(last.token.value, p.token.value, dialect)) throw refuse(p);
     // `(1, 2).1`: a tuple's element, but behind a blank a number.
     const glued = t.kind === "number" && now[0] === "." && last?.end === p.start;
     out += (glued ? "" : laid.slice(at, t.start)) + own;
     at = t.end;
-    if (t.kind !== "comment") last = p;
+    if (t.kind !== "comment") [last, end] = [p, t.end];
   }
   if (c < code.length || m < comments.length) throw refuse(code[c] ?? comments[m]);
   return out + laid.slice(at);

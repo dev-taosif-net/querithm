@@ -8,6 +8,7 @@ vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => rpc(...a), onNoti
 
 const { formatText } = await import("../providers");
 const { namesIn } = await import("../formatNames");
+const { wholeOperators } = await import("../formatOperators");
 const { tokenize } = await import("../completion/lexer");
 
 // The formatter loads on the first format; here before the tests, so that none of them waits for the disk in its 5 s.
@@ -301,6 +302,87 @@ alter table t add index if not exists i ${name} type minmax; alter table t add i
 
 // A line that is no SQL holds an apostrophe that begins no string. Read as one, it ended at the comment's own apostrophe, and the
 // rest of the comment came out as a statement of its own.
+describe("Format leaves every operator whole", () => {
+  const inOneLine = (text: string) => text.replace(/\s+/g, " ");
+  // What each engine has beside `= < > + -`; the lexer reads most of the longer ones as two.
+  it.each([
+    ["pg", "<<#>> *<> *= <-> <=> <#> <+> |=| <<->> <<<-> ~>=~ &&& && @> <@ @@ @@@ @? ?| ?& ? #- #> #>> -> ->> ^@ <% %> -|- &< &> <<| |>> ~~ !~~* !~* === ` ||- %- &~ @-"],
+    ["cockroachDb", "<-> <=> <#> // <<= >>= && @> <@ @@ ?| ?& ? #- #> #>> -> ->> ~* !~ !~* || << >>"],
+    ["duckDb", "&& <-> <=> @> <@ ^@ // ** ~~ !~~ ~~~ !~~* ~~* !~ ~* == || << >> >>= <<= -> ->> === %- &~ ||-"],
+    ["sqlite", "->> -> || == != <> <= >= << >> % &"],
+    ["mySql", "<=> ->> -> || && != <> <= >= << >> % ^"],
+    ["oracle", "<-> <=> <#> || ** != ^= <> <= >="],
+    ["clickHouse", "<=> || == != <> <= >= -> %"],
+  ] as const)("%s", async (dialect, operators) => {
+    for (const op of operators.split(" ")) for (const text of [`select a from t where b ${op} c;`, `select a from t where b${op}c;`]) {
+      const r = await formatText(text, dialect);
+      expect([text, r.error, inOneLine(r.text)]).toEqual([text, undefined, `SELECT a FROM t WHERE b ${op} c;`]);
+      expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    }
+  });
+  it.each(["pg", "cockroachDb", "duckDb", "sqlite", "mySql", "oracle", "clickHouse"] as const)("%s takes a minus behind an operator for the number's", async (dialect) => {
+    const r = await formatText("select a from t where b=-1 and c<=-2 and d*-1>e - -1;", dialect);
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = -1 AND c <= -2 AND d * -1 > e - -1;"]);
+  });
+  // PostgreSQL's scanner: a run of signs is one operator, whose last + and - are its own only with one of ~ ! @ # % ^ & | ` ? in it. DuckDB 1.5.6 was asked and does the same.
+  it.each([["pg", "+-*/<>=~!@#%^&|`?"], ["duckDb", "+-*/<>=~!@%^&|`"]] as const)("%s cuts a run of signs as its server does", async (dialect, signs) => {
+    let seed = 7;
+    const random = (n: number) => { seed = (seed + 0x6d2b79f5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) % n; };
+    const cut = (run: string): string[] => {
+      let op = run;
+      if (!/[~!@#%^&|`?]/.test(op)) while (op.length > 1 && /[+-]$/.test(op)) op = op.slice(0, -1);
+      return op === run ? [op] : [op, ...cut(run.slice(op.length))];
+    };
+    for (let i = 0; i < 400; i++) {
+      const run = Array.from({ length: 1 + random(6) }, () => signs[random(signs.length)]).join("");
+      if (run.includes("--") || run.includes("/*") || run.includes("*/")) continue;
+      const r = await formatText(`select a from t where b${run}c`, dialect);
+      expect([run, r.error, inOneLine(r.text)]).toEqual([run, undefined, `SELECT a FROM t WHERE b ${cut(run).join(" ")} c`]);
+    }
+  });
+  it("reads a long run of signs once", () => {
+    const text = `a ${"+-".repeat(100_000)} b`, T = tokenize(text, "pg"), from = performance.now();
+    expect(wholeOperators(text, T, "pg")).toHaveLength(200_002);
+    expect(performance.now() - from).toBeLessThan(5_000); // about 30 ms; read to the run's end from each sign it would be minutes
+  }, 60_000);
+  it.each([["cockroachDb", "a <<#>> b"], ["mySql", "a==b"], ["mySql", "a=>b"], ["sqlite", "a<=>b"], ["sqlite", "a&&b"], ["clickHouse", "a%%b"]] as const)("%s refuses a script with an operator that nobody listed: %s", async (dialect, sql) => {
+    const text = `select 1;\nselect ${sql} from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: "This script stays as it is: formatting line 2 would change more than its layout." });
+  });
+  it("cql refuses a script with an operator that nobody listed", async () => {
+    const text = "select a from t where b==c;";
+    expect(await formatText(text, "cql")).toEqual({ text, error: "This script stays as it is: formatting it would change more than its layout." });
+    expect(inOneLine((await formatText("update t set a=-b, c=c+-1, d={'k':-1} where e=-1;", "cql")).text)).toBe("UPDATE t SET a = - b, c = c + -1, d = {'k': -1} WHERE e = -1;");
+  });
+  it("duckDb keeps a column by its place, a star and its own prefix operators", async () => {
+    const r = await formatText("select #1, @ -5, 5!, count(*), t.* from (select 5 a) t order by #1, #12;", "duckDb");
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT #1, @ -5, 5 !, count(*), t.* FROM ( SELECT 5 a ) t ORDER BY #1, #12;"]);
+  });
+  it("pg formats the statements that make and name an operator", async () => {
+    const r = await formatText("create operator === (leftarg = int, rightarg = int, function = f); select a operator(s.<<#>>) b from t; drop operator @#@ (int, int);", "pg");
+    expect(r.error).toBeFalsy();
+    for (const s of ["CREATE OPERATOR === (", "a operator(s.<<#>>) b", "DROP OPERATOR @#@ (int, int);"]) expect(inOneLine(r.text)).toContain(s);
+  });
+  it.each(["mySql", "sqlite", "duckDb"] as const)("%s formats a script with ? for its values", async (dialect) => {
+    const r = await formatText("select a from t where b=? and c>=?-1 and ?<>d;", dialect);
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = ? AND c >= ? -1 AND ? <> d;"]);
+  });
+  it("oracle keeps substitution variables", async () => {
+    const r = await formatText("select a from t where b=&v and c=&&w;", "oracle");
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = &v AND c = &&w;"]);
+  });
+  // `:hi` is a parameter to the editor. The library takes every blank beside a `:` away.
+  it.each(["pg", "cockroachDb", "duckDb"] as const)("%s formats an array's slice", async (dialect) => {
+    const r = await formatText("select a[1:n], b[lo : hi], b[lo: hi], b[1 : 2], b[lo::int : n + 1], b[1:-1] from t", dialect), hi = dialect === "duckDb" ? "lo:hi" : "lo : hi";
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, `SELECT a[1:n], b[${hi}], b[${hi}], b[1:2], b[lo::int${dialect === "duckDb" ? ":" : " : "}n + 1], b[1:-1] FROM t`]);
+    expect((await formatText(r.text, dialect)).text).toBe(r.text);
+  });
+  it.each(["pg", "oracle"] as const)("%s formats a JSON object's names and values", async (dialect) => {
+    const r = await formatText("select json_object('a': b, 'c' : d) from t", dialect);
+    expect([r.error, inOneLine(r.text).replace("object (", "object(")]).toEqual([undefined, "SELECT json_object('a' : b, 'c' : d) FROM t"]);
+  });
+});
+
 describe("Format below a line that is no SQL", () => {
   const NOTE = "-- it's old; delete from b;";
   /** [engine, the lines before the comment as they must come out, the statement below it]. */
