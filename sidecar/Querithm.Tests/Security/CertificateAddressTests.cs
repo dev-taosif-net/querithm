@@ -105,6 +105,25 @@ public sealed class CertificateAddressTests : IAsyncLifetime
         Assert.Contains(Convert.ToBase64String("u:pw-of-the-test"u8), _read, StringComparison.Ordinal);
     }
 
+    /// <summary>TiDB under Verify full with the system's CAs: the driver asked whether the certificate was revoked, and Querithm asks in its place.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_revoked_certificate_is_told_from_a_good_one(bool revoked)
+    {
+        if (OperatingSystem.IsMacOS()) return; // its own trust service, with rules of its own
+        var name = $"{Guid.NewGuid():N}.crl";
+        var (ca, leaf) = Issue(null, WebUrl(name));
+        var list = new CertificateRevocationListBuilder();
+        if (revoked) list.AddEntry(leaf);
+        lock (_files) _files["/" + name] = list.Build(ca, 1, DateTimeOffset.UtcNow.AddDays(1), HashAlgorithmName.SHA256, thisUpdate: DateTimeOffset.UtcNow.AddHours(-1));
+        Assert.Equal(!revoked, await Task.Run(() => MySqlProvider.IsNotRevoked(leaf, null, [ca])));
+        Assert.Contains("/" + name, await Asked());
+        // Nobody answers for this one: refused, as the driver does.
+        var (another, unknown) = Issue(null, WebUrl("none.crl"));
+        Assert.False(await Task.Run(() => MySqlProvider.IsNotRevoked(unknown, null, [another])));
+    }
+
     string WebUrl(string file) => $"http://127.0.0.1:{((IPEndPoint)_web.LocalEndpoint).Port}/{file}";
 
     static (X509Certificate2 Ca, X509Certificate2 Leaf) Issue(string? issuerUrl, string? revocationUrl)
