@@ -1,0 +1,184 @@
+using Querithm.Contract;
+using Querithm.Contract.Providers;
+using Querithm.Core.Compare;
+using Querithm.Providers.MySql;
+using Querithm.Providers.Oracle;
+using Querithm.Providers.Postgres;
+using Querithm.Providers.Postgres.CockroachDb;
+using Querithm.Providers.Sqlite;
+using Querithm.Providers.SqlServer;
+
+namespace Querithm.Tests;
+
+/// <summary>
+/// A chosen table that stays as it is all the same (TiDB: a confirmed rename its computed clustered key refuses; SQLite: a rebuild
+/// that would lose data) and what names the columns it does not get: foreign keys and views. Their steps used to run against names
+/// that are not there, on engines whose DDL no transaction takes back.
+/// </summary>
+public class CompareLeftOutTableTests
+{
+    static readonly Dictionary<string, (ISchemaCompareDialect D, Engine Engine, string Schema)> Dialects = new()
+    {
+        ["mssql"] = (new SqlServerSchemaCompare(), Engine.Mssql, "dbo"), ["pg"] = (new PostgresSchemaCompare(), Engine.Pg, "public"),
+        ["mysql"] = (new MySqlSchemaCompare(), Engine.MySql, "db"), ["oracle"] = (new OracleSchemaCompare(), Engine.Oracle, "APP"),
+        ["cockroach"] = (new CockroachDbSchemaCompare(), Engine.CockroachDb, "public"), ["tidb"] = (new TiDbSchemaCompare(), Engine.TiDb, "db"),
+        ["sqlite"] = (new SqliteSchemaCompare(), Engine.Sqlite, "main"),
+    };
+    /// <summary>The engines whose foreign keys are added and dropped on their own (SQLite's are in the CREATE TABLE).</summary>
+    public static TheoryData<string> WithForeignKeySteps => [.. Dialects.Keys.Where(k => k != "sqlite")];
+
+    static ModelColumn Col(string name, string type = "bigint") => new() { Name = name, Type = type };
+    static ModelTable Table(string engine, string name, params ModelColumn[] columns) => new() { Schema = Dialects[engine].Schema, Name = name, Columns = columns };
+    static ModelFk Fk(string engine, string name, string column, string table, string refColumn) =>
+        new() { Name = name, Columns = [column], RefSchema = Dialects[engine].Schema, RefTable = table, RefColumns = [refColumn] };
+    static ModelModule View(string engine, string name, string body, params string[] reads) => new()
+    {
+        Schema = Dialects[engine].Schema, Name = name, Kind = ModuleKind.View, Definition = $"CREATE VIEW {name} AS {body}",
+        References = [.. reads.Select(r => new ModelRef(Dialects[engine].Schema, r))],
+    };
+
+    static SchemaMigrationResult Migrate(string engine, (ModelTable[] Tables, ModelModule[] Views) source, (ModelTable[] Tables, ModelModule[] Views) target,
+        string[] chosen, (string Table, string From, string To)[]? renames = null, bool dataLoss = true)
+    {
+        var (d, e, schema) = Dialects[engine];
+        SchemaModel M((ModelTable[] Tables, ModelModule[] Views) m) => new()
+            { Engine = e, ServerVersion = "8.5.8", MajorVersion = 16, Database = "db", Schemas = [schema], Tables = m.Tables, Modules = m.Views };
+        var cmp = SchemaComparer.Compare(M(source), M(target), d);
+        string Key(string name) => cmp.Items.Single(i => i.Name == name).Key;
+        return new MigrationScriptBuilder(cmp).Build([.. chosen.Select(Key)],
+            [.. (renames ?? []).Select(r => new PossibleRename { TableKey = Key(r.Table), From = r.From, To = r.To, Type = "bigint" })], dataLoss, "-- h");
+    }
+
+    /// <summary>TiDB's table that a rename of x leaves as it is: its clustered key is computed from x.</summary>
+    static ModelTable Clustered(string x, params ModelFk[] fks) => Table("tidb", "t", Col(x), Col("id") with { Nullable = false, Computed = $"`{x}` + 1", Persisted = true, Uses = [x] }, Col("p")) with
+    {
+        PrimaryKey = new ModelKey { Name = "PRIMARY", Columns = ["id"], Kind = "CLUSTERED" }, Fks = fks,
+        Uniques = [new ModelKey { Name = "u", Columns = [x] }],
+    };
+
+    /// <summary>The foreign key steps of a script, without the lines that only say what is done.</summary>
+    static string[] Statements(SchemaMigrationResult r, string name) =>
+        [.. r.Sql.Split('\n').Where(l => !l.TrimStart().StartsWith("--", StringComparison.Ordinal) && l.Contains(name, StringComparison.Ordinal)).Select(l => l.Trim())];
+
+    [Fact]
+    public void A_left_out_tables_own_key_follows_the_column_its_other_table_renames()
+    {
+        // p.x → p.y goes; t.x → t.z does not. The unique key on p changes with it, so t's key goes and comes back: to p.y, not to p.x.
+        ModelTable P(string column, string key) => Table("tidb", "p", Col(column), Col("n")) with { Uniques = [new ModelKey { Name = key, Columns = [column] }] };
+        var r = Migrate("tidb", ([Clustered("z", Fk("tidb", "fk_p", "p", "p", "y")), P("y", "u2")], []), ([Clustered("x", Fk("tidb", "fk_p", "p", "p", "x")), P("x", "u1")], []),
+            ["t", "p"], [("t", "x", "z"), ("p", "x", "y")]);
+        Assert.Contains("RENAME COLUMN `x` TO `y`", r.Sql);
+        var steps = Statements(r, "fk_p");
+        Assert.Equal(2, steps.Length);
+        Assert.Contains("DROP", steps[0]);
+        Assert.Contains("REFERENCES `db`.`p` (`y`)", steps[1]);
+        Assert.Contains(r.Warnings, w => w.StartsWith("db.t is left as it is", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("changed")]
+    [InlineData("new")]
+    [InlineData("new table")]
+    public void A_key_to_a_column_a_left_out_table_was_to_get_is_neither_dropped_nor_added(string form)
+    {
+        var c = Table("tidb", "c", Col("a"), Col("b"));
+        var source = c with { Fks = [Fk("tidb", "fk_t", "a", "t", "z")] };
+        var target = form == "changed" ? c with { Fks = [Fk("tidb", "fk_t", "a", "t", "x")] } : c;
+        var r = Migrate("tidb", ([Clustered("z"), source], []), (form == "new table" ? [Clustered("x")] : [Clustered("x"), target], []), ["t", "c"], [("t", "x", "z")]);
+        Assert.Empty(Statements(r, "fk_t"));
+        Assert.Equal(form == "new table", r.Sql.Contains("CREATE TABLE `db`.`c`", StringComparison.Ordinal));
+        Assert.Contains(r.Warnings, w => w == $"Foreign key fk_t on db.c is {(form == "changed" ? "left as it is" : "not added")}: it references db.t.z, and that table is left as it is.");
+    }
+
+    [Fact]
+    public void A_changed_key_whose_own_column_goes_is_not_said_to_stay()
+    {
+        var r = Migrate("tidb", ([Clustered("z"), Table("tidb", "c", Col("b")) with { Fks = [Fk("tidb", "fk_t", "b", "t", "z")] }], []),
+            ([Clustered("x"), Table("tidb", "c", Col("a"), Col("b")) with { Fks = [Fk("tidb", "fk_t", "a", "t", "x")] }], []), ["t", "c"], [("t", "x", "z")]);
+        Assert.Contains("DROP", Assert.Single(Statements(r, "fk_t")));
+        Assert.Contains(r.Warnings, w => w.StartsWith("Foreign key fk_t on db.c is dropped and not added again", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_view_that_reads_a_column_the_left_out_table_does_not_get_is_not_created_and_neither_is_one_that_reads_it()
+    {
+        var source = new[]
+        {
+            View("tidb", "v_z", "select `db`.`t`.`z` AS `z` from `db`.`t`", "t"), View("tidb", "v_v", "select `db`.`v_z`.`z` AS `z` from `db`.`v_z`", "v_z"),
+            View("tidb", "v_p", "select `db`.`t`.`p` AS `p` from `db`.`t`", "t"), View("tidb", "v_old", "select `db`.`t`.`z` AS `k` from `db`.`t`", "t"),
+        };
+        var r = Migrate("tidb", ([Clustered("z")], source), ([Clustered("x")], [View("tidb", "v_old", "select `db`.`t`.`x` AS `k` from `db`.`t`", "t")]),
+            ["t", "v_z", "v_v", "v_p", "v_old"], [("t", "x", "z")]);
+        Assert.Empty(Statements(r, "v_z"));
+        Assert.Empty(Statements(r, "v_v"));
+        Assert.Empty(Statements(r, "v_old"));
+        Assert.NotEmpty(Statements(r, "v_p"));
+        Assert.Contains("db.v_z is not created: it reads db.t.z, and that table is left as it is.", r.Warnings);
+        Assert.Contains("db.v_v is not created: it reads db.v_z, which is not created.", r.Warnings);
+        Assert.Contains("db.v_old is left as it is: it reads db.t.z, and that table is left as it is.", r.Warnings);
+    }
+
+    [Fact]
+    public void Where_another_table_has_a_column_of_that_name_the_view_is_created_and_the_script_says_what_may_fail()
+    {
+        var o = Table("tidb", "o", Col("z"));
+        var r = Migrate("tidb", ([Clustered("z"), o], [View("tidb", "v", "select `o`.`z` AS `z`, `t`.`p` AS `p` from `db`.`o` join `db`.`t`", "o", "t")]),
+            ([Clustered("x"), o], []), ["t", "v"], [("t", "x", "z")]);
+        Assert.NotEmpty(Statements(r, "VIEW v"));
+        Assert.Contains(r.Warnings, w => w.StartsWith("db.v fails if its z is the one of db.t", StringComparison.Ordinal));
+    }
+
+    /// <summary>SQLite makes such a view without a word, and every read of it fails.</summary>
+    [Fact]
+    public void Sqlite_leaves_a_view_that_reads_a_column_of_a_table_it_does_not_rebuild()
+    {
+        const string e = "sqlite";
+        (ModelTable[], ModelModule[]) source = ([Table(e, "t", Col("id", "INTEGER"), Col("z", "TEXT")) with { Definition = "CREATE TABLE t (id INTEGER, z TEXT)" }], [View(e, "v", "SELECT z FROM t", "t")]);
+        (ModelTable[], ModelModule[]) target = ([Table(e, "t", Col("id", "INTEGER"), Col("x", "TEXT"))], []);
+        var held = Migrate(e, source, target, ["t", "v"], dataLoss: false);
+        Assert.Contains(held.Skipped, s => s.StartsWith("rebuild table main.t", StringComparison.Ordinal));
+        Assert.Contains("main.v is not created: it reads main.t.z, and that table is left as it is.", held.Warnings);
+        Assert.Empty(Statements(held, "VIEW"));
+        // With the data loss included the table is rebuilt, and the view comes with it.
+        var all = Migrate(e, source, target, ["t", "v"]);
+        Assert.NotEmpty(Statements(all, "VIEW"));
+        Assert.DoesNotContain(all.Warnings, w => w.Contains("left as it is", StringComparison.Ordinal));
+    }
+
+    /// <summary>The key of a table that is not chosen, to a column that goes: it was dropped, and the ADD of it failed.</summary>
+    [Theory]
+    [MemberData(nameof(WithForeignKeySteps))]
+    public void A_key_to_a_dropped_column_goes_with_it_and_the_script_says_so(string engine)
+    {
+        var c = Table(engine, "c", Col("a")) with { Fks = [Fk(engine, "fk_t", "a", "t", "x")] };
+        var t = Table(engine, "t", Col("id"), Col("x")) with { Uniques = [new ModelKey { Name = "u", Columns = ["x"] }] };
+        var r = Migrate(engine, ([Table(engine, "t", Col("id")), c], []), ([t, c], []), ["t"]);
+        Assert.Contains("DROP", Assert.Single(Statements(r, "fk_t")));
+        Assert.Contains(r.Warnings, w => w.StartsWith($"Foreign key fk_t on {Dialects[engine].Schema}.c is dropped and not added again: it references {Dialects[engine].Schema}.t.x", StringComparison.Ordinal));
+    }
+
+    /// <summary>A chosen table's new key to a column of a table that differs and is not chosen: its ADD failed as the last step but the views.</summary>
+    [Theory]
+    [MemberData(nameof(WithForeignKeySteps))]
+    public void A_key_to_a_column_a_table_that_was_not_chosen_does_not_have_is_not_added(string engine)
+    {
+        var c = Table(engine, "c", Col("a"));
+        var r = Migrate(engine, ([Table(engine, "t", Col("id"), Col("z")), c with { Fks = [Fk(engine, "fk_t", "a", "t", "z")] }], []), ([Table(engine, "t", Col("id")), c], []), ["c"]);
+        Assert.Empty(Statements(r, "fk_t"));
+        Assert.Contains(r.Warnings, w => w.Contains($"fk_t on {Dialects[engine].Schema}.c is not added: it references {Dialects[engine].Schema}.t.z, which is not there after this script", StringComparison.Ordinal));
+    }
+
+    /// <summary>A key that is not in the way of a rename stays, and one that has to go and come back does so under the new name.</summary>
+    [Theory]
+    [MemberData(nameof(WithForeignKeySteps))]
+    public void A_key_of_a_table_that_was_not_chosen_comes_back_under_the_renamed_column(string engine)
+    {
+        ModelTable T(string column, string key) => Table(engine, "t", Col("id"), Col(column)) with { Uniques = [new ModelKey { Name = key, Columns = [column] }] };
+        ModelTable C(string column) => Table(engine, "c", Col("a")) with { Fks = [Fk(engine, "fk_t", "a", "t", column)] };
+        var r = Migrate(engine, ([T("y", "u2"), C("y")], []), ([T("x", "u1"), C("x")], []), ["t"], [("t", "x", "y")]);
+        var steps = Statements(r, "fk_t");
+        Assert.Equal(2, steps.Length);
+        var q = Dialects[engine].D;
+        Assert.Contains(q.AddFk(C("y"), C("y").Fks[0]).Trim(), steps[1]);
+    }
+}
