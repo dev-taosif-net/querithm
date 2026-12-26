@@ -74,6 +74,7 @@ public class SecretRedactionTests
         { "UPDATE users SET \"password\" = \"new_password\" WHERE \"password\" = \"u\".\"x\"", "UPDATE users SET \"password\" = \"new_password\" WHERE \"password\" = \"u\".\"x\"" },
         { "ALTER ROLE password LOGIN; ALTER ROLE a RENAME TO password", "ALTER ROLE password LOGIN; ALTER ROLE a RENAME TO password" },
         { "ALTER ROLE r PASSWORD :pw; ALTER ROLE r PASSWORD :'pw'; ALTER ROLE r PASSWORD $1", "ALTER ROLE r PASSWORD :pw; ALTER ROLE r PASSWORD :'pw'; ALTER ROLE r PASSWORD $1" },
+        { "ALTER ROLE r NOLOGIN\nCOMMENT ON COLUMN t.password IS 'x'", "ALTER ROLE r NOLOGIN\nCOMMENT ON COLUMN t.password IS 'x'" },
         { "ALTER ROLE r NOLOGIN\nSELECT password \"Alias\" FROM users", "ALTER ROLE r NOLOGIN\nSELECT password \"Alias\" FROM users" },
         // An address with a password in it, in a comment.
         { "SELECT 1 -- from postgres://app:Hunter2@db.test/shop", "SELECT 1 -- from postgres://app:<redacted>@db.test/shop" },
@@ -113,6 +114,9 @@ public class SecretRedactionTests
         { "CONNECT scott/ <redacted>@db", "CONNECT scott/ <redacted>@db" },
         // No password, or no sign-in.
         { "CONNECT / AS SYSDBA", "CONNECT / AS SYSDBA" },
+        { "CONNECT scott /tiger@db", "CONNECT scott / <redacted>@db" },
+        { "conn scott / tiger", "conn scott / <redacted>" },
+        { "SELECT a,\n conn *b/c FROM t;\nALTER USER a IDENTIFIED BY b", "SELECT a,\n conn *b/c FROM t;\nALTER USER a IDENTIFIED BY <redacted>" },
         { "CONNECT scott@db", "CONNECT scott@db" },
         { "SELECT id FROM emp START WITH id = 1\nCONNECT BY id/2 = PRIOR id", "SELECT id FROM emp START WITH id = 1\nCONNECT BY id/2 = PRIOR id" },
         { "SELECT id FROM emp\nconn WHERE id/2 = 1", "SELECT id FROM emp\nconn WHERE id/2 = 1" },
@@ -182,6 +186,7 @@ public class SecretRedactionTests
         { "CREATE OR REPLACE PERSISTENT SECRET IF NOT EXISTS s IN local_file (TYPE s3, KEY_ID AKIAEXAMPLE, SECRET wJ/al+r, REGION x);SELECT 1", "CREATE OR REPLACE PERSISTENT SECRET IF NOT EXISTS s IN local_file (TYPE s3, KEY_ID <redacted>, SECRET <redacted>, REGION x);SELECT 1" },
         { "CREATE TEMP SECRET secret (TYPE postgres, HOST h, PASSWORD 12ab)", "CREATE TEMP SECRET secret (TYPE postgres, HOST h, PASSWORD <redacted>)" },
         { "CREATE TABLE secret (password varchar, secret text, token \"text\")", "CREATE TABLE secret (password varchar, secret text, token \"text\")" },
+        { "CREATE SECRET (TYPE s3, SECRET getenv('X'), KEY_ID 'k')", "CREATE SECRET (TYPE s3, SECRET getenv('X'), KEY_ID <redacted>)" },
         { "CREATE SECRET (TYPE s3, SECRET 's'); CREATE TABLE t (password varchar)", "CREATE SECRET (TYPE s3, SECRET <redacted>); CREATE TABLE t (password varchar)" },
     };
 

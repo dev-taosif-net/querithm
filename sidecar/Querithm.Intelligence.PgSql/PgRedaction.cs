@@ -59,7 +59,7 @@ public static class PgRedaction
             else if (t[i].Is("SELECT") || t[i].Is("INSERT") || t[i].Is("UPDATE") || t[i].Is("DELETE")) gives = false; // the next statement, without a ';'
             else if ((t[i].Is("CREATE") || t[i].Is("ALTER")) && i + 1 < t.Count)
                 (gives, brackets) = (t[i + 1].Is("ROLE") || t[i + 1].Is("USER") || t[i + 1].Is("GROUP") || t[i + 1].Is("SERVER") || t[i + 1].Is("SUBSCRIPTION"), 0);
-            if (!gives || !t[i].Is("PASSWORD") || BeforeName.Any(t[i - 1].Is)) continue;
+            if (!gives || !t[i].Is("PASSWORD") || t[i - 1].IsP(".") || BeforeName.Any(t[i - 1].Is)) continue;
             var at = i + 1 < t.Count && t[i + 1].IsP("=") ? i + 2 : i + 1;
             if (at >= t.Count || t[at].Kind is RedactTokenKind.String or RedactTokenKind.Variable or RedactTokenKind.Other || t[at].Is("NULL")
                 || t[at] is { Kind: RedactTokenKind.Punct, Text: "," or ";" or "." or ":" or "(" or ")" or "=" or "<" or "=<" }) continue;

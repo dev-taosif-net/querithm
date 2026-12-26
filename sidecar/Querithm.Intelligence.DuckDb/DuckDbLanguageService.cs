@@ -91,7 +91,8 @@ public sealed class DuckDbLanguageService : IDialectService
             else if (brackets >= 0 && t[i].IsP("(")) brackets++;
             else if (brackets > 0 && t[i].IsP(")")) brackets--;
             if (brackets != 1 || !t[i].Named || !(t[i - 1].IsP("(") || t[i - 1].IsP(",")) || !SecretRedaction.NamesSecret(t[i].Name, SecretSyntax)
-                || i + 1 >= t.Count || t[i + 1].Kind is not (RedactTokenKind.QuotedName or RedactTokenKind.Word or RedactTokenKind.Number)) continue;
+                || i + 1 >= t.Count || t[i + 1].Kind is not (RedactTokenKind.QuotedName or RedactTokenKind.Word or RedactTokenKind.Number)
+                || t[i + 1].Is("GETENV") && i + 2 < t.Count && t[i + 2].IsP("(")) continue; // SECRET getenv('X') names no secret
             int from = t[i + 1].Offset, to = from + t[i + 1].Length, last = i + 1;
             if (t[last].Kind != RedactTokenKind.QuotedName)
                 while (to < text.Length && !char.IsWhiteSpace(text[to]) && text[to] is not (',' or ')' or ';')) to++;
