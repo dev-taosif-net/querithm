@@ -292,7 +292,7 @@ describe("MessagesPanel", () => {
     const list = document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
     expect(list.getAttribute("aria-haspopup")).toBe("menu");
     fireEvent.click(list);
-    const items = screen.getAllByRole("menuitemcheckbox");
+    const items = screen.getAllByRole("menuitemradio");
     expect(items).toHaveLength(11);
     expect(items[5].getAttribute("aria-label")).toBe("! · Error · line 12");
     expect(within(screen.getByRole("menu")).queryAllByRole("menuitem")).toHaveLength(0);

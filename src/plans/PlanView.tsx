@@ -121,11 +121,11 @@ export function PlanView({ tab }: { tab: TabState }) {
   if (!view || view.plans.length === 0) {
     return <Empty text={view && ["running", "streaming", "queued"].includes(view.state) ? "Waiting for the plan…" : "No plan yet. Estimated plan: Ctrl+L. Actual plan: Plan ▾ › Actual plan (Ctrl+M includes it on every run)."} />;
   }
-  return <PlanDiagram plans={view.plans} />;
+  return <PlanDiagram plans={view.plans} run={view.id} />;
 }
 
 /** Renders plans that are already loaded (a query tab's plans, or a running request's plan from the activity monitor). */
-export function PlanDiagram({ plans }: { plans: { plan: PlanTree; raw: string }[] }) {
+export function PlanDiagram({ plans, run }: { plans: { plan: PlanTree; raw: string }[]; /** The run the plans are of: another run gets a new chip strip, at its start. */ run?: string }) {
   const themeMode = useThemeMode();
   const width = usePanelWidth();
   const statements = useMemo(() => plans.flatMap((p) => p.plan.statements.map((s) => ({ s, raw: p.raw }))), [plans]);
@@ -150,7 +150,7 @@ export function PlanDiagram({ plans }: { plans: { plan: PlanTree; raw: string }[
     <div className="flex-1 flex flex-col min-h-0" data-q-plan>
       <PanelRow
         label="Plan tools"
-        ledger={<Chips label="Plan statements" chips={chips} selected={String(index)} onSelect={(k) => { setIndex(Number(k)); setSelected(null); }} />}
+        ledger={<Chips key={run} label="Plan statements" chips={chips} selected={String(index)} onSelect={(k) => { setIndex(Number(k)); setSelected(null); }} />}
         tools={
           <>
             <Seg label="Plan view" value={mode} compact={width === "narrow"} options={[{ value: "graph", label: "Graph", icon: "plan" }, { value: "table", label: "Table", icon: "table" }]} onChange={setMode} />

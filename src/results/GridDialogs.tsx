@@ -70,6 +70,11 @@ export function GridPreviewDialog({ d }: { d: Extract<Dialog, { kind: "gridPrevi
   );
 }
 
+/** The three values of a conflict stay whole, since any part may be what changed: they wrap, keep their
+ * spaces and line breaks, and a long one scrolls in its cell.
+ * Rows out of sight are not laid out (`content-visibility`): 50 rows of three 64 KB values took seconds. */
+const wholeValue = "max-h-[120px] overflow-auto whitespace-pre-wrap break-words";
+
 /** Rows that changed on the server since the query: shows the server's current values next to the staged ones. */
 export function GridConflictsDialog({ d }: { d: Extract<Dialog, { kind: "gridConflicts" }> }) {
   const s = d.staging;
@@ -98,26 +103,26 @@ export function GridConflictsDialog({ d }: { d: Extract<Dialog, { kind: "gridCon
         {shown.map((c) => {
           const staged = s.edits.get(c.rowIndex);
           return (
-            <div key={c.rowIndex} className="border border-line rounded p-2">
-              <div className="text-[11px] font-semibold text-fg mb-1">
+            <div key={c.rowIndex} className="border border-line rounded p-2 [content-visibility:auto] [contain-intrinsic-size:auto_70px]">
+              <div className="text-[11px] font-semibold text-fg mb-1 break-words">
                 Row {c.rowIndex + 1} · key {s.keyOf(c.rowIndex).map((k) => k.text ?? "NULL").join(", ")} ·{" "}
                 <span className={c.reason === "deletedOnServer" ? "text-err" : "text-warn"}>{c.reason === "deletedOnServer" ? "deleted on the server" : "changed on the server"}</span>
               </div>
               {c.current && staged && (
-                <table className="w-full text-[11px] q-mono">
+                <table className="w-full table-fixed text-[11px] q-mono">
                   <thead>
-                    <tr className="text-muted text-left"><th className="pr-3 font-normal">Column</th><th className="pr-3 font-normal">You read</th><th className="pr-3 font-normal">Server now</th><th className="font-normal">Yours</th></tr>
+                    <tr className="text-muted text-left"><th className="pr-3 font-normal w-[20%]">Column</th><th className="pr-3 font-normal">You read</th><th className="pr-3 font-normal">Server now</th><th className="font-normal">Yours</th></tr>
                   </thead>
                   <tbody>
                     {[...staged].map(([ordinal, cell]) => {
                       const col = s.column(ordinal)?.column ?? String(ordinal);
                       const server = c.current?.[col];
                       return (
-                        <tr key={ordinal}>
-                          <td className="pr-3 text-muted">{col}</td>
-                          <td className="pr-3">{s.original(c.rowIndex, ordinal) ?? "NULL"}</td>
-                          <td className="pr-3 text-warn">{server ? (server.isNull ? "NULL" : server.text) : "?"}</td>
-                          <td className="text-accent">{cell.isDefault ? "DEFAULT" : cell.value ?? "NULL"}</td>
+                        <tr key={ordinal} className="align-top">
+                          <td className="pr-3 text-muted break-words">{col}</td>
+                          <td className="pr-3"><div className={wholeValue}>{s.original(c.rowIndex, ordinal) ?? "NULL"}</div></td>
+                          <td className="pr-3 text-warn"><div className={wholeValue}>{server ? (server.isNull ? "NULL" : server.text) : "?"}</div></td>
+                          <td className="text-accent"><div className={wholeValue}>{cell.isDefault ? "DEFAULT" : cell.value ?? "NULL"}</div></td>
                         </tr>
                       );
                     })}

@@ -9,13 +9,13 @@ const SIGNS = "+-*/<>=~!@#%^&|`?", SPECIAL = "~!@#%^&|`?";
 const takesRuns = (dialect: Dialect) => dialect === "pg" || dialect === "duckDb";
 /** The operators of the other engines that the lexer's list cuts. */
 const LONGER: Partial<Record<Dialect, readonly string[]>> = {
-  cockroachDb: ["<=>", "<->", "<#>", "<<=", ">>=", "||/", "!~*", "?|", "?&", "|/", "//", "@@", "#-"],
+  cockroachDb: ["<=>", "<->", "<#>", "<<=", ">>=", "||/", "!~*", "?|", "?&", "|/", "//", "@@", "@?", "#-"],
   oracle: ["<=>", "<->", "<#>"],
   clickHouse: ["<=>"],
 };
-/** The signs that begin an operand, so that one behind an operator is not a part of it: `a=-1`, Oracle's `a=&value`. */
+/** The signs that begin an operand, so that one behind an operator is not a part of it: `a=-1`, Oracle's `a=&value`, psql's `a=:'value'`. */
 const FIRST: Partial<Record<Dialect, readonly string[]>> = { cockroachDb: ["|/", "||/"], oracle: ["&", "&&"] };
-const BEFORE_OPERAND = ["-", "+", "~", "!", "@"];
+const BEFORE_OPERAND = ["-", "+", "~", "!", "@", ":"];
 
 const isSigns = (s: string, dialect: Dialect) => [...s].every((c) => SIGNS.includes(c)) && !(dialect === "duckDb" && s.includes("#"));
 
@@ -27,10 +27,13 @@ export const isSign = (t: Token | undefined): t is Token => t?.kind === "operato
 
 /** Whether two signs side by side say the same with a blank between them as without one. */
 export function standAlone(a: string, b: string, dialect: Dialect): boolean {
-  return BEFORE_OPERAND.includes(b) || !!FIRST[dialect]?.includes(b) || (a.endsWith(":") && b[0] !== ":" && b[0] !== "=");
+  // A `?` for a value, or of `a ? b : c`: the operators with one are all on the list, and in a run on PostgreSQL.
+  if (!takesRuns(dialect) && (a === "?") !== (b === "?")) return true;
+  // `::`, `:::` and `:=` are operators; nothing goes on a `:=`.
+  return a.endsWith(":") ? b[0] !== ":" && b[0] !== "=" : a === ":=" || BEFORE_OPERAND.includes(b) || !!FIRST[dialect]?.includes(b);
 }
 
-/** `tokens` of `text` with each operator in one token, and DuckDB's `#1` too. The `*` of `t.*` is no operator, and MySQL's `?` a value. */
+/** `tokens` of `text` with each operator in one token, and DuckDB's `#1` too. The `*` of `t.*` is no operator. */
 export function wholeOperators(text: string, tokens: readonly Token[], dialect: Dialect): Token[] {
   const out: Token[] = [], runs = takesRuns(dialect), longer = LONGER[dialect] ?? [];
   let before: Token | undefined;
@@ -48,11 +51,9 @@ export function wholeOperators(text: string, tokens: readonly Token[], dialect: 
       out.push(t);
       if (t.kind !== "comment") before = t;
       i++;
-    } else if (t.value === "*" && before?.value === "." && before.kind === "punct") {
+    } else if (t.value === "*" && before?.value === "." && before.kind === "punct" && !(runs && next?.start === t.end && next.kind === "operator" && isSigns(next.value, dialect))) {
+      // PostgreSQL has operators like `pg_catalog.*<>`, and reads `t.*=u.*` that way too.
       out.push((before = { ...t, kind: "punct" }));
-      i++;
-    } else if (dialect === "mySql" && t.value === "?") {
-      out.push((before = { ...t, kind: "param" }));
       i++;
     } else if (dialect === "duckDb" && t.value === "#" && next?.kind === "number" && next.start === t.end) i = join(i, next.end, "param");
     else if (runs && isSigns(t.value, dialect)) {

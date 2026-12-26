@@ -54,7 +54,14 @@ export function GoToColumnPopover({ columns, anchor, inside, onPick, onClose }: 
   const WIDTH = 400;
   const [pos, setPos] = useState(() => place(anchor, WIDTH));
   useLayoutEffect(() => setPos(place(anchor, WIDTH)), [anchor]);
-  useEffect(() => input.current?.focus(), []);
+  // A click on a cell asks for the grid's focus in the next frame (Glide's focus()). With the box opened in between
+  // (Ctrl+G right after the click), that frame takes the focus from it: until the frame is over, the box takes it back.
+  const opening = useRef(true);
+  useEffect(() => {
+    input.current?.focus();
+    const frame = requestAnimationFrame(() => (opening.current = false));
+    return () => cancelAnimationFrame(frame);
+  }, []);
   useDismiss(true, [pop, ...inside], () => onClose("stay"), () => {
     onClose("back");
     return true;
@@ -96,7 +103,10 @@ export function GoToColumnPopover({ columns, anchor, inside, onPick, onClose }: 
         const next = e.relatedTarget as Node | null;
         // Focus moving to the box's own toggles (the tools button, the readout) is not "elsewhere": their click closes
         // the box. Closing here first would let that click open it again (WebView2 focuses a button on mousedown).
-        if (next && !pop.current?.contains(next) && !inside.some((r) => r.current?.contains(next))) onClose("stay");
+        if (!next || pop.current?.contains(next) || inside.some((r) => r.current?.contains(next))) return;
+        // A press outside has closed the box already (useDismiss), so in its first frame this is no wish to leave it.
+        if (opening.current) queueMicrotask(() => input.current?.focus());
+        else onClose("stay");
       }}
     >
       <input

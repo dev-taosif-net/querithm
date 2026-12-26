@@ -980,6 +980,7 @@ function DependenciesDialog({ d, close }: { d: Extract<Dialog, { kind: "dependen
                 {groups[k].map((x, i) => (
                   <button key={i} className="w-full text-left px-2 py-1 rounded hover:bg-raised q-mono text-[12px]" onClick={() => open(x)}>
                     <span className="text-muted">{x.object.kind}</span> {x.object.database ? `${x.object.database}.` : ""}{x.object.schema}.{x.object.name}
+                    {x.note && <span className="text-muted font-sans"> · {x.note}</span>}
                   </button>
                 ))}
                 {!groups[k].length && <div className="text-muted px-2">None</div>}

@@ -1,11 +1,13 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { Table, tableToIPC } from "apache-arrow";
-import { Bool, Float64, Int32, Utf8 } from "apache-arrow";
+import { Binary, Bool, Float64, Int32, Utf8 } from "apache-arrow";
 import { dynamicColumn, makeBatch, ordersBatch, type DynamicCell } from "./fixtures";
 import { unzip } from "./zip";
 
 type Handler = (e: { data: unknown }) => Promise<void>;
 const posted: unknown[] = [];
+/** What the worker said with its last "done": the values it could not write whole. */
+let notes: { shortened?: number; both?: number; cut?: number } = {};
 // As a real worker: the transfer list detaches what it names, so a buffer sent twice fails as it would in the webview.
 const fakeSelf: { onmessage?: Handler; postMessage: (m: unknown, transfer?: Transferable[]) => void } = {
   postMessage: (m, transfer = []) => void posted.push(structuredClone(m, { transfer })),
@@ -32,6 +34,7 @@ async function drive(data: unknown): Promise<void> {
     else {
       posted.length = start;
       if (m.done) {
+        notes = m as typeof notes;
         const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
         let off = 0;
         for (const p of parts) (out.set(p, off), (off += p.length));
@@ -269,6 +272,66 @@ describe("export worker: only the selected columns (2026-12-22)", () => {
   });
 });
 
+describe("export worker: JSON keys", () => {
+  const set = (...cols: [string, unknown[]][]) => ipc(makeBatch(cols.map(([name, values]) => ({ name, type: new Int32(), values }))));
+
+  it("a column named like an object's own parts, and names that are numbers, keep their value and their place", async () => {
+    const raw = text(await run("json", [set(["zeta", [1]], ["__proto__", [2]], ["2024", [3]], ["1999", [4]])]));
+    expect(raw).toBe('[\n  {"zeta":1,"__proto__":2,"2024":3,"1999":4}\n]\n');
+  });
+
+  it("names that repeat are told apart as the sidecar does, so no value is lost", async () => {
+    const { jsonKeys } = await import("../export.worker");
+    expect(jsonKeys(["id", "id", "id_1", "id", "name"])).toEqual(["id", "id_1", "id_1_1", "id_2", "name"]);
+    expect(jsonKeys(["a", "b"])).toEqual(["a", "b"]);
+  });
+});
+
+describe("export worker: the guard against formulas (CSV and TSV, off by default)", () => {
+  const RISKY = ["=1+1", "+cmd", "-cmd|x", "@SUM(A1)", "\t=1", "\r\n@x", "\uff1d1", "a=b", " =1", "-5", "+1.5e3", "-", "", null];
+  const GUARDED = ["'=1+1", "'+cmd", "'-cmd|x", "'@SUM(A1)", "'\t=1", "'\r\n@x", "'\uff1d1", "a=b", " =1", "-5", "+1.5e3", "'-", "", null];
+  const texts = (name = "t") => ipc(makeBatch([{ name, type: new Utf8(), values: RISKY }, { name: "n", type: new Int32(), values: RISKY.map((_, i) => -i) }]));
+  const file = async (format: string, batches: ArrayBuffer[], over = {}) => {
+    posted.length = 0;
+    await drive({ format, batches, sheetName: "S", ...over });
+    return text(posted[0]);
+  };
+  const quoted = (v: string | null, sep: string) => (v == null ? "" : /["\n\r]/.test(v) || v.includes(sep) ? `"${v}"` : v);
+  const expected = (cells: (string | null)[], sep: string, header = `t${sep}n`) => [header, ...cells.map((v, i) => `${quoted(v, sep)}${sep}${-i}`)].join("\r\n") + "\r\n";
+
+  it.each([["csv", ","], ["tsv", "\t"]])("%s: absent or false, the file is what it always was", async (format, sep) => {
+    expect(await file(format, [texts()])).toBe(expected(RISKY, sep));
+    expect(await file(format, [texts()], { formulaGuard: false })).toBe(expected(RISKY, sep));
+  });
+
+  it.each([["csv", ","], ["tsv", "\t"]])("%s: on, a text that would run gets the mark in front; numbers and other texts stay", async (format, sep) => {
+    expect(await file(format, [texts()], { formulaGuard: true })).toBe(expected(GUARDED, sep));
+  });
+
+  it("a column's name is guarded too, and so are the selected columns only", async () => {
+    expect((await file("csv", [texts("=evil()")], { formulaGuard: true })).split("\r\n")[0]).toBe("'=evil(),n");
+    expect((await file("csv", [texts("=evil()")], { formulaGuard: true, columns: [1] })).split("\r\n").slice(0, 2)).toEqual(["n", "0"]);
+  });
+
+  it("a dynamically typed column (SQLite) is judged cell by cell; JSON is left alone", async () => {
+    const cells: DynamicCell[] = [[1, "-5"], [2, "-1.5"], [3, "=1"], [3, "-x"], [0, null]];
+    const b = () => ipc(makeBatch(dynamicColumn("v", cells)));
+    expect(await file("csv", [b()], { formulaGuard: true })).toBe("v\r\n-5\r\n-1.5\r\n'=1\r\n'-x\r\n\r\n");
+    expect(JSON.parse(await file("json", [b()], { formulaGuard: true }))).toEqual([{ v: -5 }, { v: -1.5 }, { v: "=1" }, { v: "-x" }, { v: null }]);
+  });
+
+  it("every result set of a run in one save follows the setting", async () => {
+    const all = () => [{ name: "R1", batches: [texts()] }, { name: "R2", batches: [texts()] }];
+    for (const [formulaGuard, cells] of [[false, RISKY], [true, GUARDED]] as const) {
+      posted.length = 0;
+      await drive({ format: "csv", batches: [], sheetName: "", all: all(), formulaGuard });
+      const files = [...unzip(posted[0] as Uint8Array).values()];
+      expect(files).toHaveLength(2);
+      for (const f of files) expect(f).toBe(expected(cells, ","));
+    }
+  });
+});
+
 describe("export worker: all result sets of a run (one save)", () => {
   const schemaOnly = () => {
     const t = new Table([makeBatch([{ name: "x", type: new Int32(), values: [] }])]);
@@ -310,5 +373,79 @@ describe("export worker: all result sets of a run (one save)", () => {
     expect(zipEntryNames(["../etc/passwd", "a:b*c?", "Same", "same", "dots. ", ""], "csv")).toEqual([
       ".._etc_passwd.csv", "a_b_c_.csv", "Same.csv", "same (2).csv", "dots.csv", "result.csv",
     ]);
+  });
+});
+
+// The grid draws a binary value's first 64 bytes; until 2026-12-26 the exports wrote that, and said nothing.
+describe("export worker: long binary values", () => {
+  const LONG = Uint8Array.from({ length: 100 }, (_, i) => i);
+  const HEX = `0x${[...LONG].map((b) => b.toString(16).padStart(2, "0").toUpperCase()).join("")}`;
+  const flagged = (values: (Uint8Array | null)[], cut: boolean[] = values.map(() => false)) => makeBatch([
+    { name: "id", type: new Int32(), values: values.map((_, i) => i + 1) },
+    { name: "img", type: new Binary(), values },
+    { name: "img__truncated", type: new Bool(), values: cut, meta: { "q:hidden": "flag", "q:of": "img" } },
+  ]);
+  const sheet = (u: unknown) => unzip(u as Uint8Array).get("xl/worksheets/sheet1.xml")!;
+
+  it("every byte is written in CSV, TSV, JSON and Excel, also for selected columns", async () => {
+    const batch = () => ipc(flagged([LONG, null, LONG.subarray(0, 65)]));
+    const short = HEX.slice(0, 2 + 2 * 65);
+    expect(text(await run("csv", [batch()]))).toBe(`id,img\r\n1,${HEX}\r\n2,\r\n3,${short}\r\n`);
+    expect(notes).toMatchObject({ shortened: 0, cut: 0 });
+    posted.length = 0;
+    expect(text(await run("tsv", [batch()], "S", [1]))).toBe(`img\r\n${HEX}\r\n\r\n${short}\r\n`);
+    posted.length = 0;
+    expect(JSON.parse(text(await run("json", [batch()])))).toEqual([{ id: 1, img: HEX }, { id: 2, img: null }, { id: 3, img: short }]);
+    posted.length = 0;
+    const xml = sheet(await run("xlsx", [batch()]));
+    expect(xml).toContain(`>${HEX}</t>`);
+    expect(xml).toContain(`>${short}</t>`);
+    expect(notes).toMatchObject({ shortened: 0, cut: 0 });
+  });
+
+  it("every byte is written when all result sets go into one file", async () => {
+    await drive({ format: "csv", batches: [], all: [{ name: "R1", batches: [ipc(flagged([LONG]))] }, { name: "R2", batches: [ipc()] }] });
+    expect(unzip(posted.pop() as Uint8Array).get("R1.csv")).toBe(`id,img\r\n1,${HEX}\r\n`);
+    await drive({ format: "xlsx", batches: [], all: [{ name: "R1", batches: [ipc(flagged([LONG]))] }] });
+    expect(sheet(posted.pop())).toContain(`>${HEX}</t>`);
+  });
+
+  it("a value the grid holds only in part keeps its mark, and is counted; so is a shortened text", async () => {
+    expect(text(await run("csv", [ipc(flagged([LONG, LONG], [true, false]))]))).toBe(`id,img\r\n1,${HEX}…\r\n2,${HEX}\r\n`);
+    expect(notes).toMatchObject({ shortened: 1, cut: 0 });
+    const words = makeBatch([
+      { name: "t", type: new Utf8(), values: ["start", "whole", null] },
+      { name: "t__truncated", type: new Bool(), values: [true, false, false], meta: { "q:hidden": "flag", "q:of": "t" } },
+    ]);
+    for (const format of ["tsv", "json", "xlsx"]) {
+      posted.length = 0;
+      await run(format, [ipc(words)]);
+      expect(notes, format).toMatchObject({ shortened: 1, cut: 0 });
+    }
+    posted.length = 0;
+    await drive({ format: "json", batches: [], all: [{ name: "a", batches: [ipc(words)] }, { name: "b", batches: [ipc(words)] }] });
+    expect(notes).toMatchObject({ shortened: 2, cut: 0 });
+  });
+
+  it("Excel's cell limit: a binary value too long for a cell is marked, and every value cut there is counted", async () => {
+    const big = new Uint8Array(20_000).fill(0xab);
+    const fits = new Uint8Array(16_382).fill(0xcd); // 0x and 32,764 digits: one character under the limit
+    const xml = sheet(await run("xlsx", [ipc(flagged([big, fits]))]));
+    expect(xml).toContain(`>0x${"AB".repeat(16_382)}…</t>`);
+    expect(xml).toContain(`>0x${"CD".repeat(16_382)}</t>`);
+    expect(notes).toMatchObject({ shortened: 0, cut: 1 });
+    posted.length = 0;
+    await run("xlsx", [ipc(makeBatch([{ name: "t", type: new Utf8(), values: ["x".repeat(32_768), "x".repeat(32_767)] }]))]);
+    expect(notes).toMatchObject({ shortened: 0, cut: 1 });
+    // One that the sidecar cut is too long as well: said once.
+    posted.length = 0;
+    await run("xlsx", [ipc(flagged([big, big, LONG], [true, false, true]))]);
+    expect(notes).toMatchObject({ shortened: 2, both: 1, cut: 1 });
+    await drive({ format: "xlsx", batches: [], all: [{ name: "R1", batches: [ipc(flagged([big, big], [true, false]))] }] });
+    expect(notes).toMatchObject({ shortened: 1, both: 1, cut: 1 });
+    // The text formats have no such limit.
+    posted.length = 0;
+    expect(text(await run("csv", [ipc(flagged([big]))]))).toContain(`,0x${"AB".repeat(20_000)}\r\n`);
+    expect(notes).toMatchObject({ shortened: 0, cut: 0 });
   });
 });

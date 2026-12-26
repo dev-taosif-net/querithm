@@ -1,11 +1,11 @@
 // The Stacked and Side by side layouts of the Results panel (§12 bottom panel): the panes of several result sets,
 // their captions, splitters and mount window. What a pane shows (grid or chart) and its tools come from the panel; the
 // selected pane is the one the tool row, the footer, Edit and the cell viewer act on.
-import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ArrowResultSet } from "./model";
 import { Icon } from "../app/icons";
 import { toast } from "../store/ui";
-import { COLLAPSE_AFTER, fitHeight, heightRange, heightStep, mountedPanes } from "./resultLayout";
+import { COLLAPSE_AFTER, drawnGroups, fitHeight, heightRange, heightStep, mountedPanes, STACK_ALL, STACK_GROUP, STACK_MARGIN_PX } from "./resultLayout";
 import { useGridFont } from "./gridScale";
 
 /** One result set on screen: of the shown run, or pinned from another kept run (read-only). */
@@ -42,8 +42,8 @@ interface PaneCallbacks {
   locked?: string;
   renderBody: (pane: PaneModel, selected: boolean) => ReactNode;
   onSelect: (pane: PaneModel) => void;
-  /** The caption's buttons (pin, maximize, export). */
-  tools: (pane: PaneModel) => ReactNode;
+  /** The caption's buttons (pin, maximize, export); `gridShown`: the pane's body is drawn, not held back as a placeholder. */
+  tools: (pane: PaneModel, gridShown: boolean) => ReactNode;
 }
 
 /**
@@ -141,7 +141,7 @@ function Splitter({ label, height, range, target, onChange, onFit }: {
 
 interface StackPaneProps {
   pane: PaneModel; index: number; selected: boolean; mounted: boolean; avail: number; height?: number; collapsed: boolean;
-  setHeight: (h: number | undefined) => void; setCollapsed: (c: boolean) => void; observe: (el: HTMLElement | null) => void; chart: boolean; cb: PaneCallbacks;
+  setHeight: (h: number | undefined) => void; setCollapsed: (c: boolean) => void; observe: (el: HTMLElement | null) => (() => void) | undefined; chart: boolean; cb: PaneCallbacks;
   /** What the caption shows of the set (rows and state): a pane re-renders when it changes. */
   stamp: string;
   /** The grid's row and header height (Settings → results grid font): a fitted pane takes a new size at once. */
@@ -157,11 +157,16 @@ const samePane = (a: StackPaneProps, b: StackPaneProps) =>
   a.index === b.index && a.mounted === b.mounted && a.avail === b.avail && a.height === b.height && a.collapsed === b.collapsed && a.chart === b.chart &&
   a.cb.locked === b.cb.locked && a.rowSize === b.rowSize;
 
+/** A pane's caption, its splitter, and an error's line with its margins (InlineError), for the height of a pane that is not drawn. */
+const CAPTION_PX = 24;
+const SPLITTER_PX = 5;
+const ERROR_PX = 34;
+const paneFit = (rs: ArrowResultSet, avail: number, chart: boolean) => Math.max(fitHeight(rs.rowCount, avail), chart ? 240 : 0);
+
 const StackPane = memo(function StackPane({ pane, index, selected, mounted, avail, height, collapsed, setHeight, setCollapsed, observe, chart, cb }: StackPaneProps) {
   const body = useRef<HTMLDivElement>(null);
   const handlers = useSelectHandlers(pane, selected, cb);
-  const fit = Math.max(fitHeight(pane.rs.rowCount, avail), chart ? 240 : 0);
-  const h = height ?? fit;
+  const h = height ?? paneFit(pane.rs, avail, chart);
   const n = pane.rs.index + 1;
   // Staged edits live in the selected set's grid: it stays open until they are applied or discarded.
   const keepOpen = selected && !!cb.locked && !collapsed;
@@ -174,7 +179,7 @@ const StackPane = memo(function StackPane({ pane, index, selected, mounted, avai
       className={`flex flex-col min-w-0 ${index ? "border-t border-line" : ""}`}
       // Panes far from the view skip layout and paint (their size is reserved), so 500 sets lay out like the few in
       // view: laying out every pane was ~150 ms of a 500-set switch (CPU profile, §14 metric 37, 2026-11-14).
-      style={{ contentVisibility: "auto", containIntrinsicSize: `auto ${24 + (collapsed ? 0 : h + 5)}px` }}
+      style={{ contentVisibility: "auto", containIntrinsicSize: `auto ${CAPTION_PX + (collapsed ? 0 : h + SPLITTER_PX)}px` }}
       data-q-pane-key={pane.key}
       data-q-stack-key={pane.key}
       data-q-pane-selected={selected ? "" : undefined}
@@ -199,7 +204,7 @@ const StackPane = memo(function StackPane({ pane, index, selected, mounted, avai
         }
       >
         {/* A collapsed pane is one line: its tools come with it when it opens (500 rows of buttons cost the switch). */}
-        {!collapsed && cb.tools(pane)}
+        {!collapsed && cb.tools(pane, mounted)}
       </Caption>
       {!collapsed && (
         <>
@@ -222,7 +227,8 @@ const StackPane = memo(function StackPane({ pane, index, selected, mounted, avai
  * Stacked: every set of the run one under another in one scroll, its errors in place, pinned sets first. A grid's
  * height fits its rows (3 rows up to 60 % of the panel; its splitter changes it); sets after the 20th start collapsed;
  * only the panes near the view (and the selected one) hold a live grid. Selecting a set elsewhere (a chip,
- * Alt+PageDown) brings it into view; a run never scrolls the stack by itself.
+ * Alt+PageDown) brings it into view; a run never scrolls the stack by itself. Above STACK_ALL items only the groups
+ * near the view are drawn at all: 20,000 panes were 20,000 captions to build, observe and lay out (§14 metric 37).
  */
 export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items: StackItem[]; chartKeys: ReadonlySet<string> }) {
   const box = useRef<HTMLDivElement>(null);
@@ -231,6 +237,14 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [visible, setVisible] = useState<Set<string> | null>(null);
   const io = useRef<IntersectionObserver | null>(null);
+  const seenPanes = useRef(new Set<string>());
+  // The groups near the view, once their observer has reported; what a group's real height had more than its computed
+  // one when it left (kept, so the scroll does not move when it is an empty box again).
+  const [near, setNear] = useState<ReadonlySet<number> | null>(null);
+  const seenGroups = useRef(new Set<number>());
+  const groupEls = useRef<(HTMLDivElement | null)[]>([]);
+  const extra = useRef(new Map<number, number>());
+  const computed = useRef<number[]>([]);
   const [live, setLive] = useState<string[]>([]);
   const liveRef = useRef<string[]>([]);
   // A new grid row or header height re-fits every pane (fitHeight reads the grid font): a rare change, never a scroll.
@@ -255,7 +269,7 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
   useEffect(() => {
     const root = box.current;
     if (!root || typeof IntersectionObserver === "undefined") return;
-    const seen = new Set<string>();
+    const seen = seenPanes.current;
     const obs = new IntersectionObserver(
       (entries) => {
         let changed = false;
@@ -275,8 +289,45 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
     return () => {
       obs.disconnect();
       io.current = null;
+      seen.clear();
     };
   }, []);
+  const observe = useCallback((el: HTMLElement | null) => {
+    if (!el) return;
+    io.current?.observe(el);
+    return () => {
+      io.current?.unobserve(el);
+      seenPanes.current.delete(el.dataset.qPaneKey!);
+    };
+  }, []);
+
+  // Which groups of a long stack are near the view: a far larger margin than the panes' own, and only 1/50 of the boxes.
+  // Known before it is needed: a run that grows past STACK_ALL must not take away the panes on screen.
+  const watched = items.length > STACK_ALL / 2;
+  const groups = Math.ceil(items.length / STACK_GROUP);
+  useEffect(() => {
+    const root = box.current;
+    if (!root || !watched || typeof IntersectionObserver === "undefined") return;
+    const seen = seenGroups.current;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        for (const e of entries) {
+          const g = Number((e.target as HTMLElement).dataset.qStackGroup);
+          if (e.isIntersecting) seen.add(g);
+          // Its height came with the report: no layout is forced for it.
+          else if (seen.delete(g) && computed.current[g] !== undefined) extra.current.set(g, e.boundingClientRect.height - computed.current[g]);
+        }
+        // The group that holds the focus stays, however far it is scrolled away: the keys would be lost with it.
+        const held = document.activeElement?.closest<HTMLElement>("[data-q-stack-group]");
+        const next = new Set(seen);
+        if (held && root.contains(held)) next.add(Number(held.dataset.qStackGroup));
+        setNear((s) => (s && s.size === next.size && [...next].every((g) => s.has(g)) ? s : next));
+      },
+      { root, rootMargin: `${STACK_MARGIN_PX}px 0px` },
+    );
+    for (const el of groupEls.current) if (el) obs.observe(el);
+    return () => obs.disconnect();
+  }, [watched, groups]);
 
   // The selected item opens and comes into view when it changes (a chip, Alt+PageDown); nothing else scrolls the
   // stack. A set collapsed while selected stays collapsed until it is selected again.
@@ -285,8 +336,9 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
     const k = cb.selectedKey;
     // Only a set that is collapsed costs a state change (a 500-set switch must not re-render for nothing).
     setCollapsed((s) => (s[k] ?? orderRef.current.indexOf(k) >= COLLAPSE_AFTER ? { ...s, [k]: false } : s));
-    const el = [...(box.current?.querySelectorAll<HTMLElement>("[data-q-stack-key]") ?? [])].find((x) => x.dataset.qStackKey === cb.selectedKey);
-    el?.scrollIntoView?.({ block: "nearest" });
+    // Its group is drawn with the render that selected it.
+    const at = selectedAt.current;
+    groupEls.current[Math.floor(at / STACK_GROUP)]?.children[at % STACK_GROUP]?.scrollIntoView?.({ block: "nearest" });
   }, [cb.selectedKey]);
 
   const panes = items.filter((i): i is Extract<StackItem, { kind: "pane" }> => i.kind === "pane").map((i) => i.pane);
@@ -316,39 +368,69 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
     return () => cancelAnimationFrame(id);
   }, [targetKey]);
   const mounted = new Set([...live.filter((k) => target.includes(k)), ...keep]);
-  const observe = (el: HTMLElement | null) => el && io.current?.observe(el);
+  const at = cb.selectedKey === undefined ? -1 : items.findIndex((i) => (i.kind === "error" ? i.key : i.pane.key) === cb.selectedKey);
+  const selectedAt = useRef(at);
+  selectedAt.current = at;
+  const drawn = drawnGroups(items.length, near, at < 0 ? [] : [Math.floor(at / STACK_GROUP)]);
+  const isCollapsed = (key: string, i: number) => collapsed[key] ?? i >= COLLAPSE_AFTER;
+  /** How high a group's items are, `n` panes before it. */
+  const groupHeight = (from: number, n: number) => {
+    let px = 0;
+    for (const it of items.slice(from, from + STACK_GROUP)) {
+      if (it.kind === "error") {
+        px += ERROR_PX;
+        continue;
+      }
+      const k = it.pane.key;
+      px += CAPTION_PX + (n ? 1 : 0) + (isCollapsed(k, n) ? 0 : (heights[k] ?? paneFit(it.pane.rs, avail, chartKeys.has(k))) + SPLITTER_PX);
+      n++;
+    }
+    return px;
+  };
   let n = 0;
 
   return (
     <div ref={box} className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden" role="group" aria-label={`Result sets, ${panes.length}, stacked`} data-q-layout="stacked">
-      {items.map((it) => {
-        if (it.kind === "error") return <div key={it.key} data-q-stack-key={it.key}>{it.node}</div>;
-        const p = it.pane;
-        const i = n++;
-        const selected = p.key === cb.selectedKey;
+      {Array.from({ length: groups }, (_, g) => {
+        const from = g * STACK_GROUP;
+        const part = items.slice(from, from + STACK_GROUP);
+        const px = watched ? groupHeight(from, n) : 0;
+        computed.current[g] = px;
+        const show = drawn.has(g);
+        if (!show) for (const it of part) if (it.kind === "pane") n++;
         return (
-          <StackPane
-            key={p.key}
-            pane={p}
-            index={i}
-            selected={selected}
-            mounted={mounted.has(p.key)}
-            avail={avail}
-            height={heights[p.key]}
-            collapsed={collapsed[p.key] ?? i >= COLLAPSE_AFTER}
-            setHeight={(h) => setHeights((s) => {
-              const next = { ...s };
-              if (h === undefined) delete next[p.key];
-              else next[p.key] = h;
-              return next;
+          <div key={g} ref={(el) => void (groupEls.current[g] = el)} data-q-stack-group={g} style={show ? undefined : { height: Math.max(0, px + (extra.current.get(g) ?? 0)) }}>
+            {show && part.map((it) => {
+              if (it.kind === "error") return <div key={it.key} data-q-stack-key={it.key}>{it.node}</div>;
+              const p = it.pane;
+              const i = n++;
+              const selected = p.key === cb.selectedKey;
+              return (
+                <StackPane
+                  key={p.key}
+                  pane={p}
+                  index={i}
+                  selected={selected}
+                  mounted={mounted.has(p.key)}
+                  avail={avail}
+                  height={heights[p.key]}
+                  collapsed={isCollapsed(p.key, i)}
+                  setHeight={(h) => setHeights((s) => {
+                    const next = { ...s };
+                    if (h === undefined) delete next[p.key];
+                    else next[p.key] = h;
+                    return next;
+                  })}
+                  setCollapsed={(c) => setCollapsed((s) => ({ ...s, [p.key]: c }))}
+                  observe={observe}
+                  chart={chartKeys.has(p.key)}
+                  cb={cb}
+                  stamp={`${p.rs.rowCount}|${p.rs.complete}|${p.rs.truncated}|${p.rs.interrupted}`}
+                  rowSize={rowSize}
+                />
+              );
             })}
-            setCollapsed={(c) => setCollapsed((s) => ({ ...s, [p.key]: c }))}
-            observe={observe}
-            chart={chartKeys.has(p.key)}
-            cb={cb}
-            stamp={`${p.rs.rowCount}|${p.rs.complete}|${p.rs.truncated}|${p.rs.interrupted}`}
-            rowSize={rowSize}
-          />
+          </div>
         );
       })}
     </div>
@@ -384,7 +466,7 @@ function SidePane({ pane, selected, picker, cb }: { pane: PaneModel; selected: b
       data-q-pane-selected={selected ? "" : undefined}
       {...handlers}
     >
-      <Caption pane={pane} selected={selected} title={picker} lead={<SetBadge pane={pane} selected={selected} />}>{cb.tools(pane)}</Caption>
+      <Caption pane={pane} selected={selected} title={picker} lead={<SetBadge pane={pane} selected={selected} />}>{cb.tools(pane, true)}</Caption>
       <div className="flex-1 min-h-0 relative flex" data-q-pane-body>
         {cb.renderBody(pane, selected)}
         {cb.locked && !selected && pane.current && <LockVeil why={cb.locked} />}

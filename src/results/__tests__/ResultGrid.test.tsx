@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
+import { Binary, Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
 import { forwardRef, Profiler, useImperativeHandle } from "react";
+import { createPortal } from "react-dom";
 
-const { latest, scrollTo, focusGrid, getBounds, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0 }, scrollTo: vi.fn(), focusGrid: vi.fn(), getBounds: vi.fn(), rpc: vi.fn() }));
+const { latest, scrollTo, focusGrid, getBounds, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0, overlay: undefined as any }, scrollTo: vi.fn(), focusGrid: vi.fn(), getBounds: vi.fn(), rpc: vi.fn() }));
 
 vi.mock("@glideapps/glide-data-grid", async (orig) => {
   const actual = await orig<typeof import("@glideapps/glide-data-grid")>();
@@ -14,7 +15,7 @@ vi.mock("@glideapps/glide-data-grid", async (orig) => {
       latest.props = props;
       latest.renders++;
       useImperativeHandle(ref, () => ({ scrollTo, focus: focusGrid, getBounds }) as never);
-      return <div className="dvn-scroller" data-testid="scroll"><canvas data-testid="glide" /></div>;
+      return <div className="dvn-scroller" data-testid="scroll"><canvas data-testid="glide" />{latest.overlay}</div>;
     }),
   };
 });
@@ -322,6 +323,36 @@ describe("fit-to-data widths", () => {
     setGridFont(M);
     render(<ResultGrid rs={build()} executionId="max-w2" />);
     expect(P().maxColumnWidth).toBe(500);
+  });
+
+  it("a double click on a resize edge fits a column up to 500 px, or its own fitted width; only a drag goes further (regression: one wide column raised it for all)", () => {
+    setGridFont(metricsAt(16));
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([textCol("n".repeat(64), ["a"]), textCol("notes", ["x".repeat(400)])]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="auto-w" />);
+    const wide = widthOf(0) as number;
+    expect(wide).toBeGreaterThan(500);
+    // Glide's double click: the value's width up to maxColumnWidth, sent after the press has ended (data-editor normalSizeColumn).
+    // The press is the grid's own mouse-down: Glide's onColumnResizeStart does not come for an edge just outside the last column.
+    const press = (_i: number, end: () => void) => {
+      fireEvent.mouseDown(screen.getByTestId("glide"));
+      act(end);
+    };
+    const doubleClick = (i: number, fit: number) => {
+      for (let n = 0; n < 2; n++) press(i, () => P().onColumnResizeEnd({ id: String(i) }, P().minColumnWidth, i, P().minColumnWidth));
+      act(() => P().onColumnResize({ id: String(i) }, Math.min(fit, P().maxColumnWidth), i, 0));
+    };
+    doubleClick(1, 3000);
+    expect(widthOf(1)).toBe(500);
+    doubleClick(1, 320);
+    expect(widthOf(1)).toBe(320);
+    // The wide one keeps the width its whole name needs.
+    doubleClick(0, 3000);
+    expect(widthOf(0)).toBe(wide);
+    // A drag has the cap of the widest column, and is not cut to 500.
+    press(1, () => P().onColumnResize({ id: "1" }, wide - 5, 1, 0));
+    expect(widthOf(1)).toBe(wide - 5);
   });
 
   it("uses a type-based width until rows arrive (and for a set without rows)", () => {
@@ -1907,6 +1938,91 @@ describe("editable grid", () => {
       expect(staging.cell(ex(0), 2).value).toBeNull();
     });
 
+    it("a cell shown shortened can be NULL too, by Delete, Ctrl+0 and the ⋯ menu; typing in it still needs the viewer", () => {
+      const { staging, ref } = setup();
+      useUi.setState({ toasts: [] });
+      const set = [() => press("Delete"), () => press("0", { ctrlKey: true }), () => act(() => ref.current!.setNull!())];
+      for (const toNull of set) {
+        expect(staging.lockReason(ex(2), 1)).toMatch(/shortened in the grid/);
+        select(1, 2);
+        toNull();
+        expect(staging.cell(ex(2), 1)).toMatchObject({ value: null, staged: true });
+        expect(cell(1, 2).displayData).toBe("NULL");
+        expect(useUi.getState().toasts).toEqual([]);
+        act(() => void staging.undo());
+      }
+      act(() => P().onCellEdited([1, 2], { kind: "text", data: "typed" }));
+      expect(staging.hasChanges).toBe(false);
+    });
+
+    it("whole columns selected: Ctrl+0 and the ⋯ menu set them to NULL, Delete says which key does; the limit holds", () => {
+      const { staging, ref, rs } = setup();
+      const columns = (...at: number[]) => act(() => P().onGridSelectionChange({ columns: at.reduce((s, x) => s.add(x), CompactSelection.empty()), rows: CompactSelection.empty(), current: undefined }));
+      const nulls = () => [0, 1, 2].map((r) => [2, 3].map((o) => staging.edits.get(r)?.get(o)?.value));
+      columns(2, 3);
+      press("Delete");
+      expect(staging.hasChanges).toBe(false);
+      expect(useUi.getState().toasts.at(-1)?.text).toBe("Delete sets the selected cells to NULL. To set whole columns to NULL press Ctrl+0.");
+      press("0", { ctrlKey: true });
+      expect(nulls()).toEqual([[null, null], [undefined, null], [null, undefined]]); // what was NULL already is not staged
+      act(() => void staging.undo());
+      act(() => ref.current!.setNull!());
+      expect(staging.counts.updates).toBe(3);
+      act(() => void staging.undo());
+      vi.spyOn(rs, "visibleRows", "get").mockReturnValue(MAX_FILL_CELLS + 1);
+      act(() => staging.addRow()); // the grid renders again and reads the row count
+      columns(2);
+      press("0", { ctrlKey: true });
+      expect(useUi.getState().toasts.at(-1)?.text).toMatch(/^Up to 100,000 cells can be set to NULL at once/);
+      expect(staging.counts.updates).toBe(0);
+    });
+
+    it("Shift+Enter opens the viewer on any cell, and there the word NULL is saved as text", () => {
+      const { staging } = setup();
+      useUi.setState({ dialogs: [] });
+      select(1, 0);
+      const e = press("Enter", { shiftKey: true });
+      expect(e.cancel).toHaveBeenCalled(); // Glide's own Shift+Enter opens the inline editor
+      const d = useUi.getState().dialogs.at(-1) as unknown as { kind: string; value: string; onSave: (v: string) => void };
+      expect(d).toMatchObject({ kind: "cellViewer", value: "one" });
+      act(() => d.onSave("NULL"));
+      expect(staging.cell(ex(0), 1)).toMatchObject({ value: "NULL", staged: true });
+      // A locked cell opens to read; Enter alone and Ctrl+Enter are not this key.
+      select(0, 0);
+      press("Enter", { shiftKey: true });
+      expect((useUi.getState().dialogs.at(-1) as { onSave?: unknown }).onSave).toBeUndefined();
+      const open = useUi.getState().dialogs.length;
+      for (const init of [{}, { shiftKey: true, ctrlKey: true }]) expect(press("Enter", init).cancel).not.toHaveBeenCalled();
+      expect(useUi.getState().dialogs).toHaveLength(open);
+    });
+
+    it("Ctrl+0 in the open cell editor closes it without its text and sets NULL; its other keys stay its own", () => {
+      const { staging } = setup();
+      select(2, 0);
+      const portal = document.createElement("div");
+      portal.id = "portal";
+      document.body.append(portal);
+      const keys: string[] = [];
+      const Editor = () => createPortal(<textarea defaultValue="99" onKeyDown={(e) => keys.push(e.key)} />, portal);
+      latest.overlay = <Editor />;
+      try {
+        act(() => staging.addRow()); // draws the grid again, now with an open editor
+        const box = portal.querySelector("textarea")!;
+        box.focus();
+        for (const init of [{ key: "0" }, { key: "9", ctrlKey: true }, { key: "0", ctrlKey: true, shiftKey: true }]) fireEvent.keyDown(box, init);
+        expect(staging.edits.size).toBe(0);
+        // A range around the edited cell stays as it is: only that cell is NULL.
+        act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [2, 0], range: { x: 1, y: 0, width: 2, height: 2 }, rangeStack: [] } }));
+        fireEvent.keyDown(box, { key: "0", ctrlKey: true });
+        expect(keys).toEqual(["0", "9", "0", "Escape"]);
+        expect(staging.cell(ex(0), 2)).toMatchObject({ value: null, staged: true });
+        expect([...staging.edits].map(([row, m]) => [row, [...m.keys()]])).toEqual([[0, [2]]]);
+      } finally {
+        latest.overlay = undefined;
+        portal.remove();
+      }
+    });
+
     it("the handle's setNull (the ⋯ menu) sets the selection to NULL", () => {
       const { staging, ref } = setup();
       select(2, 0);
@@ -2011,7 +2127,10 @@ describe("editable grid", () => {
     expect((useUi.getState().dialogs[1] as { value: string }).value).toContain("Re-run the query to edit it");
     rpc.mockResolvedValueOnce({ value: "AA==", isBinary: true });
     await act(async () => P().onCellActivated([1, 2]));
-    expect((useUi.getState().dialogs[2] as { value: string }).value).toContain("no longer available");
+    // Bytes behind the grid's limit are shown whole and not edited here; they are there, so nothing says "re-run".
+    const bytes = useUi.getState().dialogs[2] as { value: string; onSave?: unknown };
+    expect(bytes.value).toBe("0x00\n\n— The grid holds only the start of this binary value: change it with an UPDATE statement.");
+    expect(bytes.onSave).toBeUndefined();
     rpc.mockResolvedValueOnce({ value: "FULL" });
     await act(async () => P().onCellActivated([1, 2]));
     const d = useUi.getState().dialogs[3] as { value: string; onSave: (v: string) => void };
@@ -2027,7 +2146,7 @@ describe("editable grid", () => {
       staging.setCell(ex(0), 1, { value: "uno" });
       staging.toggleDelete([ex(1)]);
     });
-    const ctx = { strokeStyle: "", lineWidth: 0, fillStyle: "", beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fillRect: vi.fn() };
+    const ctx = { strokeStyle: "", lineWidth: 0, fillStyle: "", beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fillRect: vi.fn(), save: vi.fn(), restore: vi.fn() };
     const draw = (col: number, row: number) => {
       const content = vi.fn();
       P().drawCell({ ctx, rect: { x: 0, y: 0, width: 100, height: 20 }, col, row }, content);
@@ -2040,6 +2159,39 @@ describe("editable grid", () => {
     draw(9, 0); // column that does not exist
     draw(1, 2);
     expect(ctx.fillRect).toHaveBeenCalledTimes(1);
+  });
+
+  // OPEN-ITEMS 2026-12-22: Glide sets the text colour once and keeps it for the cells that follow, so a colour left on the
+  // canvas drew the unchanged cell below a changed one in the warning orange (and one below a "###" muted).
+  it("a cell's marks leave the canvas as they found it: changed, deleted, and a number that does not fit", () => {
+    const { staging } = setup();
+    act(() => {
+      staging.setCell(ex(0), 1, { value: "uno" });
+      staging.toggleDelete([ex(1)]);
+    });
+    const kept: Record<string, unknown>[] = [];
+    const used: string[] = [];
+    const state = { fillStyle: "#text", strokeStyle: "#line", lineWidth: 3, textAlign: "start", direction: "inherit", font: "12px x" };
+    const ctx = {
+      ...state,
+      save() { kept.push({ fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth, textAlign: this.textAlign, direction: this.direction, font: this.font }); },
+      restore() { Object.assign(this, kept.pop()); },
+      beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() { used.push(this.strokeStyle); },
+      fillRect() { used.push(this.fillStyle); },
+      fillText() { used.push(this.fillStyle); },
+      measureText: (t: string) => ({ width: t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }),
+    };
+    const theme = { cellHorizontalPadding: 8, baseFontStyle: "12px", fontFamily: "marks", baseFontFull: "12px marks", textDark: "#text", textMedium: "#muted", bgCell: "#fff" };
+    const rect = { x: 0, y: 0, width: 40, height: 22 };
+    P().drawCell({ ctx, rect, col: 1, row: 0, theme }, vi.fn());
+    P().drawCell({ ctx, rect, col: 1, row: 1, theme }, vi.fn());
+    drawFitted({ ctx, rect, theme, cell: { kind: GridCellKind.Text, data: "123456789", displayData: "123456789", contentAlign: "right" }, highlighted: false } as never, vi.fn());
+    expect(used).toHaveLength(3); // the bar, the strike line, the "###"
+    expect(used[2]).toBe("#muted");
+    expect(used.slice(0, 2)).not.toContain("#text");
+    expect(ctx).toMatchObject(state);
+    expect(kept).toEqual([]);
   });
 
   it("hover tooltips show validation errors and the original value of staged cells", () => {
@@ -2074,8 +2226,16 @@ describe("editable grid", () => {
     });
     act(() => P().onGridSelectionChange({ current: { cell: [1, 0], range: { x: 1, y: 0, width: 1, height: 4 }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
     expect(ref.current!.copySelection(true)).toBe("name\nuno\ntwo\nlines\n" + "x".repeat(400) + "\nDEFAULT");
-    expect(ref.current!.copySelection("in")).toContain("IN ('uno', 'two\nlines'");
     expect(ref.current!.copySelection("markdown")).toContain("| name |");
+    // An IN list with the start of a shortened text would find other rows, or none: refused, as outside edit mode.
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy truncated cells");
+    const names = (height: number) => act(() => P().onGridSelectionChange({ current: { cell: [1, 0], range: { x: 1, y: 0, width: 1, height }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+    names(2);
+    expect(ref.current!.copySelection("in")).toContain("IN ('uno', 'two\nlines')");
+    // A staged value over the shortened one is whole.
+    act(() => void staging.setCell(ex(2), 1, { value: "tres" }, true)); // from the cell viewer, which read the full value
+    names(3);
+    expect(ref.current!.copySelection("in")).toContain("IN ('uno', 'two\nlines', 'tres')");
     act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(0) }));
     expect(ref.current!.copySelection(false)!.split("\t")).toHaveLength(4);
   });
@@ -3371,5 +3531,202 @@ describe("grid font", () => {
     const need = 13 * 0.6 * size + 2 * m.padding;
     expect(fits(Math.ceil(need))).toBe(true);
     expect(fits(Math.floor(need) - 1)).toBe(false);
+  });
+});
+
+/**
+ * A binary value over 64 bytes: the grid draws its start, everything else works with the whole value. Until 2026-12-26
+ * the drawn text was copied, duplicated, filled and opened for editing. Binary columns that can be edited: SQL Server
+ * binary / varbinary / image, PostgreSQL bytea, CockroachDB BYTES, MySQL / MariaDB / TiDB binary, varbinary and the blob
+ * types, DuckDB BLOB, Oracle RAW. SQLite's BLOB columns and Oracle's BLOB, LONG RAW and BFILE are locked, and
+ * ClickHouse and Cassandra have no grid edit.
+ */
+describe("ResultGrid: long binary values", () => {
+  const bytes = (n: number, first = 0) => Uint8Array.from({ length: n }, (_, i) => (i + first) & 255);
+  const hexOf = (b: Uint8Array) => `0x${[...b].map((x) => x.toString(16).padStart(2, "0").toUpperCase()).join("")}`;
+  const A = bytes(100), B = bytes(100, 7), SMALL = bytes(64);
+  /** id, img: 100 bytes, 100 other bytes, 64 bytes, a value the sidecar cut, NULL. */
+  function images(over: { values?: (Uint8Array | null)[]; cut?: boolean[] } = {}) {
+    const values = over.values ?? [A, B, SMALL, bytes(200), null];
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "id", type: new Int32(), values: values.map((_, i) => i + 1), meta: { "q:pk": "1", "q:typeName": "int", "q:ordinal": "0" } },
+      { name: "img", type: new Binary(), values, meta: { "q:typeName": "varbinary", "q:ordinal": "1" } },
+      { name: "img__truncated", type: new Bool(), values: over.cut ?? values.map((_, i) => i === 3), meta: { "q:hidden": "flag", "q:of": "img" } },
+    ]));
+    rs.finish(false);
+    return rs;
+  }
+  const info = () => editInfo({
+    columns: [editInfo().columns[0], { ordinal: 1, column: "img", type: "varbinary(max)", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: false, key: false }],
+  });
+  function setup(rs = images()) {
+    const staging = new GridStaging(info(), rs, "mssql");
+    const ref = handle();
+    render(<ResultGrid rs={rs} executionId="e1" staging={staging} handleRef={ref} />);
+    return { rs, staging, ref };
+  }
+  const ex = (row: number) => ({ kind: "existing" as const, row });
+  const select = (x: number, y: number, width: number, height: number) => act(() => P().onGridSelectionChange({
+    columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [x, y], range: { x, y, width, height }, rangeStack: [] },
+  }));
+  /** The dialog opened last. */
+  const dialog = () => useUi.getState().dialogs.at(-1) as unknown as { value: string; onSave?: (v: string) => void };
+  const DRAWN = `${hexOf(SMALL)}…`;
+
+  it("draws the first 64 bytes; Ctrl+C and the Copy button take all of them", () => {
+    const ref = handle();
+    render(<ResultGrid rs={images()} executionId="e1" handleRef={ref} />);
+    expect(cell(1, 0)).toMatchObject({ data: DRAWN, displayData: DRAWN, copyData: hexOf(A) }); // Glide's Ctrl+C reads copyData
+    expect(cell(1, 2)).toMatchObject({ displayData: hexOf(SMALL), copyData: hexOf(SMALL) });
+    expect(cell(1, 3)).toMatchObject({ copyData: `${hexOf(bytes(200))}…` }); // cut by the sidecar: still marked
+    select(1, 0, 1, 2);
+    expect(ref.current!.copySelection()).toBe(`${hexOf(A)}\n${hexOf(B)}`);
+    expect(ref.current!.copySelection("headers")).toBe(`img\n${hexOf(A)}\n${hexOf(B)}`);
+    expect(ref.current!.copySelection("markdown")).toContain(`| ${hexOf(A)} |`);
+  });
+
+  it("edit mode copies them whole too", () => {
+    const { ref } = setup();
+    expect(cell(1, 0)).toMatchObject({ data: DRAWN, displayData: DRAWN, copyData: hexOf(A) });
+    select(1, 0, 1, 2);
+    expect(ref.current!.copySelection()).toBe(`${hexOf(A)}\n${hexOf(B)}`);
+  });
+
+  it("opens in the viewer with every byte, never inline; saving a change keeps the rest of the value", async () => {
+    const { staging } = setup();
+    expect(cell(1, 0)).toMatchObject({ allowOverlay: false, readonly: false });
+    expect(cell(1, 2)).toMatchObject({ allowOverlay: true }); // drawn whole: the inline editor has it whole
+    await act(async () => P().onCellActivated([1, 0]));
+    expect(rpc).not.toHaveBeenCalled(); // the grid holds it
+    expect(dialog().value).toBe(hexOf(A));
+    act(() => dialog().onSave!(hexOf(A)));
+    expect(staging.hasChanges).toBe(false); // saved unchanged
+    act(() => dialog().onSave!(hexOf(A).replace(/63$/, "FF")));
+    expect(staging.cell(ex(0), 1).value).toBe(`${hexOf(A).slice(0, -2)}FF`);
+    expect(staging.problems()).toEqual([]);
+    // The staged value is as long: it opens in the viewer as well, and only its start is drawn, written into the page and
+    // shown as the old value; a copy has all of it.
+    expect(cell(1, 0)).toMatchObject({ allowOverlay: false, data: DRAWN, displayData: DRAWN, copyData: `${hexOf(A).slice(0, -2)}FF` });
+    act(() => P().onItemHovered({ kind: "cell", location: [1, 0], bounds: { x: 0, y: 0, width: 20, height: 22 } }));
+    expect(document.querySelector('[role="tooltip"]')!.textContent).toBe(`Was: ${DRAWN}`);
+  });
+
+  it("the fill handle and Duplicate copy every byte", () => {
+    const { staging } = setup();
+    act(() => P().onFillPattern({ patternSource: { x: 1, y: 0, width: 1, height: 1 }, fillDestination: { x: 1, y: 0, width: 1, height: 3 }, preventDefault: vi.fn() }));
+    expect([1, 2].map((r) => staging.cell(ex(r), 1).value)).toEqual([hexOf(A), hexOf(A)]);
+    act(() => void staging.undo());
+    let made: number[] = [];
+    act(() => void (made = staging.duplicateRows([ex(1)])));
+    expect(staging.cell({ kind: "inserted", index: made[0] }, 1).value).toBe(hexOf(B));
+    expect(staging.problems()).toEqual([]);
+  });
+
+  it("a fill reads a source once, whatever its type, not once for every cell it fills", () => {
+    const { staging } = setup();
+    const read = vi.spyOn(staging, "copyable");
+    for (const x of [0, 1]) {
+      read.mockClear();
+      act(() => P().onFillPattern({ patternSource: { x, y: 0, width: 1, height: 1 }, fillDestination: { x, y: 0, width: 1, height: 3 }, preventDefault: vi.fn() }));
+      expect(read, `column ${x}`).toHaveBeenCalledTimes(1);
+    }
+    read.mockRestore();
+  });
+
+  it("a value the sidecar cut is not edited, filled or duplicated, and each says why", async () => {
+    const { staging } = setup();
+    expect(staging.lockReason(ex(3), 1)).toBe("The grid holds only the start of this binary value: change it with an UPDATE statement");
+    act(() => P().onFillPattern({ patternSource: { x: 1, y: 3, width: 1, height: 1 }, fillDestination: { x: 1, y: 3, width: 1, height: 2 }, preventDefault: vi.fn() }));
+    expect(staging.hasChanges).toBe(false);
+    expect(useUi.getState().toasts.at(-1)?.text).toBe("Not filled: 1 cell whose source is a binary value that the grid holds only the start of (use an UPDATE statement).");
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(3) }));
+    act(() => P().onKeyDown({ key: "d", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, preventDefault: vi.fn(), cancel: vi.fn() }));
+    expect(staging.cell({ kind: "inserted", index: 0 }, 1).value).toBeNull();
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "warn", text: "Not copied: 1 value that the grid holds only shortened. The new row has NULL or the column's default there." });
+    // NULL needs no value.
+    act(() => void staging.setCell(ex(3), 1, { value: null }, true));
+    expect(staging.cell(ex(3), 1)).toMatchObject({ value: null, staged: true });
+  });
+
+  it("an IN clause says what to do instead: a binary value can be copied, a shortened one opened", () => {
+    const ref = handle();
+    render(<ResultGrid rs={images()} executionId="e1" handleRef={ref} engine="mssql" />);
+    select(1, 0, 1, 1);
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy binary cells. Use Copy instead.");
+    cleanup();
+    render(<ResultGrid rs={build()} executionId="e1" handleRef={ref} engine="mssql" />);
+    select(1, 2, 1, 1);
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy truncated cells: the grid holds only their start. Open the cell to read the full value.");
+  });
+
+  /**
+   * Ctrl+C or Ctrl+X with the focus in the grid; whether Glide, which listens on the window, gets it. Chromium sends the
+   * event to `target`: the focused element, or text selected elsewhere on the page.
+   */
+  const press = (type: "copy" | "cut", target: "grid" | "page" = "grid", focus = true) => {
+    const el = screen.getByTestId("glide");
+    el.tabIndex = 0;
+    if (focus) el.focus();
+    else el.blur();
+    const glide = vi.fn();
+    window.addEventListener(type, glide);
+    act(() => void (target === "grid" ? el : document.body).dispatchEvent(new Event(type, { bubbles: true, cancelable: true })));
+    window.removeEventListener(type, glide);
+    return glide.mock.calls.length === 1;
+  };
+  const WHY = "The selected values are too large to copy at once (more than 64 million characters). Select fewer cells.";
+
+  it("a selection with too many bytes is refused with the reason, by the button, Ctrl+C and Ctrl+X", () => {
+    const { rs, ref } = setup();
+    vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(20 * 1024 * 1024);
+    select(1, 0, 1, 1);
+    expect(press("copy")).toBe(true); // 20 MB: Glide copies
+    select(0, 0, 2, 2);
+    expect(() => ref.current!.copySelection()).toThrow(WHY);
+    for (const [type, target] of [["copy", "grid"], ["cut", "grid"], ["copy", "page"], ["cut", "page"]] as const) {
+      useUi.setState({ toasts: [] });
+      expect(press(type, target)).toBe(false);
+      expect(useUi.getState().toasts).toMatchObject([{ kind: "error", text: WHY }]);
+    }
+    expect(press("copy", "page", false)).toBe(true); // the focus is elsewhere: not this grid's copy
+    select(0, 0, 1, 2); // the ids alone
+    expect(press("copy")).toBe(true);
+  });
+
+  it("values staged here count for that limit as they are now", () => {
+    const { rs, ref, staging } = setup();
+    const lengths = vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(100);
+    const long = "x".repeat(23 * 1024 * 1024);
+    act(() => staging.setCells([0, 1, 2].map((r) => ({ ref: ex(r), ordinal: 1, cell: { value: long } }))));
+    select(1, 0, 1, 2);
+    expect(ref.current!.copyNote!()).toBeUndefined();
+    expect(press("copy")).toBe(true); // 46 million
+    select(1, 0, 1, 3);
+    expect(() => ref.current!.copySelection()).toThrow(WHY);
+    expect(press("copy")).toBe(false);
+    // The other way round: large values that are NULL now.
+    lengths.mockReturnValue(20 * 1024 * 1024);
+    act(() => staging.setCells([0, 1, 2].map((r) => ({ ref: ex(r), ordinal: 1, cell: { value: null } }))));
+    expect(ref.current!.copySelection()).toBe("NULL\nNULL\nNULL");
+    expect(press("copy")).toBe(true);
+  });
+
+  it("a copy of a shortened value says that it is only the start, in and outside edit mode", () => {
+    const one = "1 value is copied only in part: the grid holds its start. Open a cell to read its full value.";
+    const ref = handle();
+    render(<ResultGrid rs={build()} executionId="e1" handleRef={ref} />);
+    select(1, 0, 1, 2);
+    expect(ref.current!.copyNote!()).toBeUndefined();
+    select(0, 0, 2, 3); // with the text that the sidecar cut
+    expect(ref.current!.copyNote!()).toBe(one);
+    expect(press("copy")).toBe(true); // copied, and said
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "warn", text: one });
+    cleanup();
+    const { staging, ref: edit } = setup(images({ cut: [true, false, false, true, false] }));
+    select(1, 0, 1, 5);
+    expect(edit.current!.copyNote!()).toBe("2 values are copied only in part: the grid holds their start. Open a cell to read its full value.");
+    act(() => void staging.setCell(ex(3), 1, { value: null }, true));
+    expect(edit.current!.copyNote!()).toBe(one);
   });
 });

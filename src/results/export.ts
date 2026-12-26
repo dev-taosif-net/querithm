@@ -1,11 +1,12 @@
 import { Table, tableToIPC } from "apache-arrow";
 import { ipcBuffer, type ArrowResultSet } from "./model";
 import ExportWorker from "./export.worker?worker";
-import type { ExportFormat, ExportRequest } from "./export.worker";
+import type { ExportFormat, ExportNotes, ExportRequest } from "./export.worker";
 import { isTauri } from "../ipc/transport";
 import { toast } from "../store/ui";
 import { saveChunks } from "../app/saveBytes";
 import { busyKey, trackBusy } from "../app/busy";
+import { useSettings } from "../store/settings";
 
 /**
  * One number per result set object, for export busy keys: tab titles repeat ("SELECT Orders.sql" twice) and a re-run
@@ -28,6 +29,9 @@ export const exportFormats: { format: ExportFormat; label: string; filter: strin
 
 const toBuffer = ipcBuffer;
 
+/** The setting as part of a request (CSV and TSV only: the worker ignores it for the other formats). */
+const formulaGuard = () => (useSettings.getState().exportFormulaGuard ? { formulaGuard: true } : {});
+
 /** A set's rows as Arrow IPC streams; a set without rows sends its schema, so its export still has the header. */
 function setBuffers(rs: ArrowResultSet): ArrayBuffer[] {
   if (rs.batches.length) return rs.batches.map((b) => toBuffer(tableToIPC(new Table([b]), "stream")));
@@ -38,6 +42,7 @@ function setBuffers(rs: ArrowResultSet): ArrayBuffer[] {
  * The export's bytes from a worker, a part per call (memory audit 2026-11-27 M3): each `next` asks the worker for one
  * part, so nothing is built ahead of the file writer. Null at the end. `close` ends the worker (also after an error).
  * The worker starts only on the first `next`, after the save dialog, so a cancelled dialog formats nothing.
+ * `notes` holds what the file does not have whole, once the last part came.
  */
 export function workerChunks(
   prepare: () => { request: ExportRequest; transfer: ArrayBuffer[] },
@@ -45,6 +50,7 @@ export function workerChunks(
 ) {
   let worker: Worker | undefined;
   let finished = false;
+  const notes: ExportNotes = { shortened: 0, both: 0, cut: 0 };
   let settlePending: (() => void) | undefined;
   const close = () => {
     finished = true;
@@ -73,10 +79,15 @@ export function workerChunks(
       settlePending = () => resolve(null);
       w.onmessage = (e) => {
         settlePending = undefined;
-        const d = e.data as { chunk?: Uint8Array; done?: boolean; error?: string };
+        const d = e.data as { chunk?: Uint8Array; done?: boolean; error?: string } & Partial<ExportNotes>;
         if (d.chunk) return resolve(d.chunk);
         close();
-        if (d.done) resolve(null);
+        if (d.done) {
+          notes.shortened = d.shortened ?? 0;
+          notes.both = d.both ?? 0;
+          notes.cut = d.cut ?? 0;
+          resolve(null);
+        }
         else reject(new Error(d.error ?? "The export failed."));
       };
       w.onerror = (e) => {
@@ -92,7 +103,17 @@ export function workerChunks(
       w.postMessage("next");
     });
   };
-  return { next, close };
+  return { next, close, notes };
+}
+
+/** What a saved file does not hold whole, as sentences for its toast; empty when it holds everything. */
+function notWhole({ shortened, both, cut }: ExportNotes): string {
+  const values = (n: number) => (n === 1 ? "1 value is" : `${n.toLocaleString("en-US")} values are`);
+  const less = both ? ", and an Excel cell at most 32,767 characters of it (CSV, TSV and JSON have no such limit)" : "";
+  return [
+    shortened ? `${values(shortened)} in the file only in part: a result holds only the start of a very long value${less}. Open its cell to read all of it.` : "",
+    cut ? `${values(cut)} longer than the 32,767 characters an Excel cell holds and ${cut === 1 ? "was" : "were"} cut; CSV, TSV and JSON have no such limit.` : "",
+  ].filter(Boolean).join(" ");
 }
 
 /** Exports being built or saved; a second click on the same one while it is open is ignored. */
@@ -119,13 +140,15 @@ export async function exportResultSet(rs: ArrowResultSet, format: ExportFormat, 
     const info = exportFormats.find((f) => f.format === format)!;
     const chunks = workerChunks(() => {
       const batches = setBuffers(rs);
-      return { request: { format, batches, sheetName: baseName, ...(picked ? { columns: picked } : {}) }, transfer: batches };
+      return { request: { format, batches, sheetName: baseName, ...(picked ? { columns: picked } : {}), ...formulaGuard() }, transfer: batches };
     });
     try {
       const of = picked ? ` (${picked.length.toLocaleString()} of ${rs.columns.length.toLocaleString()} columns)` : "";
       const path = await saveChunks(`${baseName}.${format}`, chunks.next, { name: info.filter, extension: format, mime: info.mime },
         (f) => trackBusy(key, `Exporting ${rs.rowCount.toLocaleString()} rows${of} to ${format.toUpperCase()}…`, f, { short: "Exporting…" }));
-      if (path && isTauri) toast("success", `Exported ${rs.rowCount.toLocaleString()} rows${of} to ${path}`);
+      const lacks = path ? notWhole(chunks.notes) : "";
+      if (path && isTauri) toast(lacks ? "warn" : "success", `Exported ${rs.rowCount.toLocaleString()} rows${of} to ${path}${lacks && `. ${lacks}`}`);
+      else if (lacks) toast("warn", lacks);
       return !!path;
     } finally {
       chunks.close();
@@ -164,7 +187,7 @@ async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportForma
   const filter = format === "xlsx" ? exportFormats.find((f) => f.format === "xlsx")! : { filter: `${format.toUpperCase()} files (zip)`, mime: "application/zip" };
   const chunks = workerChunks(() => {
     const all = sets.map((rs) => ({ name: `Result set ${rs.index + 1}`, batches: setBuffers(rs) }));
-    return { request: { format, batches: [], all }, transfer: all.flatMap((a) => a.batches as ArrayBuffer[]) };
+    return { request: { format, batches: [], all, ...formulaGuard() }, transfer: all.flatMap((a) => a.batches as ArrayBuffer[]) };
   });
   let path: string | null;
   try {
@@ -175,6 +198,15 @@ async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportForma
   }
   const rows = sets.reduce((n, rs) => n + rs.rowCount, 0);
   const cut = sets.filter((rs) => rs.truncated).length;
-  if (path && isTauri) toast(cut ? "warn" : "success", `Exported ${sets.length} result sets (${rows.toLocaleString()} rows) to ${path}${cut ? `. The row limit cut ${cut === 1 ? "one of them" : `${cut} of them`}: they hold the fetched rows only.` : ""}`);
-  else if (path && cut) toast("warn", `The row limit cut ${cut === 1 ? "one result set" : `${cut} result sets`}: the export holds the fetched rows only.`);
+  if (!path) return;
+  const lacks = notWhole(chunks.notes);
+  if (isTauri) {
+    const limit = cut ? `The row limit cut ${cut === 1 ? "one of them" : `${cut} of them`}: they hold the fetched rows only.` : "";
+    const more = [limit, lacks].filter(Boolean).join(" ");
+    toast(more ? "warn" : "success", `Exported ${sets.length} result sets (${rows.toLocaleString()} rows) to ${path}${more && `. ${more}`}`);
+  } else {
+    const limit = cut ? `The row limit cut ${cut === 1 ? "one result set" : `${cut} result sets`}: the export holds the fetched rows only.` : "";
+    const more = [limit, lacks].filter(Boolean).join(" ");
+    if (more) toast("warn", more);
+  }
 }

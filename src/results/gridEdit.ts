@@ -1,6 +1,6 @@
 // Grid edit actions: token reads, preview, apply with the sidecar's guards, conflicts. Components call these;
 // they never call data.* directly, so the Prod/destructive confirmations and conflict handling live in one place.
-import type { Engine, GridApplyResult, GridConflictRow, GridPatchParams, ResultEditInfo } from "../ipc/contract";
+import type { Engine, GridApplyResult, GridConflictRow, GridPatchParams, GridValue, ResultEditInfo } from "../ipc/contract";
 import { knownEngine } from "../engines";
 import { rpc, RpcError } from "../ipc/client";
 import { useTabs } from "../store/tabs";
@@ -8,8 +8,10 @@ import { useProfiles } from "../store/profiles";
 import { ask, toast } from "../store/ui";
 import { useExecutions } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
-import { GridStaging, pendingIn, stagingKey, stagings } from "./staging";
+import { GridStaging, MAX_DUPLICATE, pendingIn, ROW_BYTES, stagingKey, stagings, valueBytes, type RowRef } from "./staging";
 import { escapeForDisplay } from "../monitor/format";
+import { plural } from "../app/plural";
+import { base64ToBytes, hexLiteral } from "./viewers/detect";
 
 export function editInfo(executionId: string, resultIndex: number): ResultEditInfo | undefined {
   return useExecutions.getState().views[executionId]?.edits?.[resultIndex];
@@ -32,6 +34,64 @@ function sessionOf(executionId: string): string | undefined {
   return useExecutions.getState().views[executionId]?.sessionId;
 }
 
+/**
+ * The bytes of values that one check or one patch may hold: it travels to the sidecar in one request, which it takes up
+ * to 64 MB of (Infrastructure.cs). The rest is room for what `bytesOf` only estimates.
+ */
+export const MAX_VALUE_BYTES = 56 * 1024 * 1024;
+
+/** The bytes that one Duplicate copies at most: the rest of a request is room for the keys that the user types into the new rows. */
+const MAX_DUPLICATE_BYTES = 48 * 1024 * 1024;
+
+/** Refuses values that one request may not carry, and says what to do instead. */
+function refuseTooMany(bytes: number) {
+  if (bytes > MAX_VALUE_BYTES)
+    throw new Error(`These rows hold more than ${(MAX_VALUE_BYTES / 1024 / 1024).toFixed(0)} MB of values, too much to send to the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
+}
+
+/**
+ * The bytes of these rows in a request: every value with its name and its two flags; a row's key and token are estimated.
+ * Counted until they are too many: one long value filled into 100,000 cells is not read 100,000 times.
+ */
+function bytesOf(rows: readonly (Record<string, GridValue> | null | undefined)[]): number {
+  let n = 0;
+  for (const row of rows) {
+    n += ROW_BYTES;
+    for (const name in row) n += valueBytes(name, row[name].text);
+    if (n > MAX_VALUE_BYTES) break;
+  }
+  return n;
+}
+
+/**
+ * Reads the whole value of every edited or deleted cell that the grid holds only shortened, for the lost-update check
+ * (GridStaging.wholeToRead). A value that is gone refuses: without it nobody can say whether the row changed.
+ */
+async function readWhole(executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
+  // Again after a read: a cell edited meanwhile may need one too.
+  for (let todo = staging.wholeToRead(); todo.length; todo = staging.wholeToRead()) {
+    let bytes = staging.wholeBytes; // counted on from here: it looks at every changed row
+    for (const { row, ordinal } of todo) {
+      const name = escapeForDisplay(staging.column(ordinal)?.column ?? "");
+      const full = await rpc("query.cell", { executionId, resultIndex, row, col: ordinal }).catch(() => null);
+      if (!full || full.unavailable || full.value == null)
+        throw new Error(`The full value of ${name} in row ${row + 1} is no longer available, so the change cannot be checked against the server. Undo it, or re-run the query and make it again.`);
+      bytes += staging.setWhole(row, ordinal, full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value);
+      refuseTooMany(bytes);
+    }
+  }
+}
+
+/** Duplicate (the button and Ctrl+D): copies rows into new ones, returns their indexes and says what was left out. */
+export function duplicateRows(staging: GridStaging, refs: RowRef[]): number[] {
+  const made = staging.duplicateRows(refs, MAX_DUPLICATE_BYTES);
+  if (staging.duplicateCut) toast("info", `Duplicated the first ${plural(made.length, "row")}. More would be too large for one Apply.`);
+  else if (refs.length > made.length && made.length === MAX_DUPLICATE) toast("info", `Duplicated the first ${MAX_DUPLICATE.toLocaleString("en-US")} rows.`);
+  const n = made.length ? staging.notCopied : 0;
+  if (n) toast("warn", `Not copied: ${n === 1 ? "1 value" : `${n.toLocaleString("en-US")} values`} that the grid holds only shortened. ${made.length === 1 ? "The new row has" : "The new rows have"} NULL or the column's default there.`);
+  return made;
+}
+
 const pendingTokenReads = new Map<GridStaging, Promise<void>>();
 
 /**
@@ -39,25 +99,33 @@ const pendingTokenReads = new Map<GridStaging, Promise<void>>();
  * hold on the server. A row that no longer matches is marked as changed on the server (it cannot be edited until the
  * query is re-run), so a stale grid never overwrites someone else's change.
  */
-export function ensureTokens(executionId: string, staging: GridStaging): Promise<void> {
+export async function ensureTokens(executionId: string, staging: GridStaging): Promise<void> {
   const running = pendingTokenReads.get(staging);
   if (running) return running.then(() => ensureTokens(executionId, staging));
-  const need = staging.rowsNeedingTokens();
   const sessionId = sessionOf(executionId);
   const resultIndex = indexOf(executionId, staging);
-  if (!need.length || !sessionId) return Promise.resolve();
-  if (resultIndex < 0) return Promise.reject(new Error(CLOSED));
-  const p = rpc("data.rowTokens", {
-    sessionId, executionId, resultIndex, keys: need.map((n) => staging.keyOf(n.row)), expect: need.map((n) => n.expect),
-  })
-    .then((r) => {
-      staging.setTokens(need.map((n) => n.row), r.tokens);
-      const lost = r.tokens.filter((t) => t == null).length;
-      if (lost) toast("warn", `${lost} edited row${lost === 1 ? " has" : "s have"} changed on the server since the query ran. Re-run the query to edit ${lost === 1 ? "it" : "them"}.`);
-    })
-    .finally(() => pendingTokenReads.delete(staging));
+  if (!sessionId) return;
+  // Also when every value is held already: an earlier try or the cell viewer read them.
+  const toRead = staging.wholeToRead();
+  refuseTooMany(staging.wholeBytes);
+  if (!toRead.length && !staging.needsTokens) return;
+  if (resultIndex < 0) throw new Error(CLOSED);
+  const p = readTokens(sessionId, executionId, staging, resultIndex).finally(() => pendingTokenReads.delete(staging));
   pendingTokenReads.set(staging, p);
   return p;
+}
+
+async function readTokens(sessionId: string, executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
+  await readWhole(executionId, staging, resultIndex);
+  const need = staging.rowsNeedingTokens();
+  if (!need.length) return;
+  refuseTooMany(bytesOf(need.map((n) => n.expect)));
+  const r = await rpc("data.rowTokens", {
+    sessionId, executionId, resultIndex, keys: need.map((n) => staging.keyOf(n.row)), expect: need.map((n) => n.expect),
+  });
+  staging.setTokens(need.map((n) => n.row), r.tokens);
+  const lost = r.tokens.filter((t) => t == null).length;
+  if (lost) toast("warn", `${lost} edited row${lost === 1 ? " has" : "s have"} changed on the server since the query ran. Re-run the query to edit ${lost === 1 ? "it" : "them"}.`);
 }
 
 /** The result set a staging edits; -1 once its execution was disposed (never a guess: a patch must not reach another set). */
@@ -172,7 +240,14 @@ async function preparePatch(executionId: string, staging: GridStaging, force: bo
       if (!staging.hasChanges) return null;
     }
   }
-  return staging.buildPatch(sessionId, executionId, indexOf(executionId, staging), force);
+  const patch = staging.buildPatch(sessionId, executionId, indexOf(executionId, staging), force);
+  try {
+    refuseTooMany(bytesOf([...patch.updates.flatMap((u) => [u.changes, u.original]), ...patch.inserts.map((i) => i.values), ...patch.deletes.map((d) => d.original)]));
+  } catch (e) {
+    toast("error", (e as Error).message);
+    return null;
+  }
+  return patch;
 }
 
 /** The Apply in flight per staging (H6): a second Ctrl+S, a key repeat or the button joins it instead of writing again. */

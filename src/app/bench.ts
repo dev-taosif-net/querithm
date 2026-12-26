@@ -772,7 +772,7 @@ async function ledgerStrip(sets = 500) {
   ledgerBench.passes = [];
   ledgerBench.on = true;
   const frames: number[] = [];
-  let end = { ms: [] as number[], revealed: false };
+  let end = { ms: [] as number[], strip: [] as number[], revealed: false };
   try {
     // The strip resized: the ledger's box narrowed to half its row and back.
     const ledger = scroller()?.closest<HTMLElement>("[data-q-ledger]");
@@ -801,14 +801,15 @@ async function ledgerStrip(sets = 500) {
   }
   end = await ledgerEnd(scroller, chips, sets);
   return {
-    sets, chips: chips().length, rows, passes: ledgerBench.passes.splice(0), endMs: end.ms, endRevealed: end.revealed,
+    sets, chips: chips().length, rows, passes: ledgerBench.passes.splice(0), endMs: end.ms, endStripMs: end.strip, endRevealed: end.revealed,
     scrollFrames: frames, longScrollFrames: frames.filter((f) => f > 32).length, worstScrollFrameMs: frames.length ? Math.max(...frames) : 0,
     longTasks, longTasksObserved: !!observer,
   };
 }
 
 /** End on the first chip → the last chip selected and the strip at its end, painted (a warm-up press, then 7 samples,
- *  Home before each). */
+ *  Home before each). `strip`: 7 more presses, each only up to the strip laid out at its end; the rest of a press is the
+ *  new set's grid and the paint. */
 async function ledgerEnd(scroller: () => HTMLElement | null, chips: () => ArrayLike<HTMLElement>, sets: number) {
   const key = (k: string) => {
     const on = Array.from(chips()).find((c) => c.getAttribute("aria-selected") === "true");
@@ -828,13 +829,23 @@ async function ledgerEnd(scroller: () => HTMLElement | null, chips: () => ArrayL
     const s = scroller();
     if (!s || chips()[sets - 1]?.getAttribute("aria-selected") !== "true" || s.scrollLeft < s.scrollWidth - s.clientWidth - 1) revealed = false;
   }
+  const strip: number[] = [];
+  for (let i = 0; i < 7; i++) {
+    key("Home");
+    await sleep(150);
+    await raf();
+    const t0 = performance.now();
+    key("End");
+    await Promise.resolve(); // React draws a key's changes before the next microtask
+    if ((scroller()?.scrollLeft ?? 0) > 0) strip.push(performance.now() - t0); // the read lays the strip out
+  }
   key("Home");
   await sleep(150);
-  return { ms, revealed };
+  return { ms, strip, revealed };
 }
 
 /** What the active tab showed before `manyResultSets`, put back by `manyResultSetsDone`. */
-let beforeMany: { tabId: string; patch: Record<string, unknown> } | null = null;
+let beforeMany: { tabId: string; patch?: Record<string, unknown> } | null = null;
 
 /**
  * UI smoke (chips overflow S4): a finished run of `sets` synthetic result sets in the active tab, in Tabs, with an
@@ -844,13 +855,15 @@ async function manyResultSets(sets = 10, errorAt?: number) {
   const id = useTabs.getState().activeId;
   const t = id ? useTabs.getState().tabs[id] : undefined;
   if (t) beforeMany = { tabId: t.id, patch: { activeExecutionId: t.activeExecutionId, executions: t.executions, resultIndex: t.resultIndex, ledgerError: t.ledgerError, bottomOpen: t.bottomOpen, bottomTab: t.bottomTab, resultLayout: t.resultLayout } };
-  const { exId } = await syntheticSets(sets, { errorAt });
+  const { exId, tabId } = await syntheticSets(sets, { errorAt });
+  if (!t) beforeMany = { tabId }; // the tab opened for it
   return exId;
 }
 
 function manyResultSetsDone() {
   if (!beforeMany) return;
-  useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  if (beforeMany.patch) useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  else void closeTab(beforeMany.tabId);
   beforeMany = null;
 }
 

@@ -99,6 +99,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             };
         }
         public Task<RowTokensResult> Tokens(RowTokensParams p) => host.Rpc.DataRowTokens(p);
+        public Task<CellResult> Cell(CellParams p) => host.Rpc.QueryCell(p);
         public async ValueTask DisposeAsync()
         {
             await connection.DisposeAsync();

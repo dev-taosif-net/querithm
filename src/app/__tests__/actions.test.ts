@@ -85,6 +85,7 @@ import { useProfiles } from "../../store/profiles";
 import { useConnections } from "../../store/connections";
 import { useExecutions } from "../../store/executions";
 import { executionData, ExecutionData } from "../../results/model";
+import { ledgerItems } from "../../results/ledger";
 import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import { displayKeys } from "../shortcuts";
@@ -1076,6 +1077,68 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       vi.advanceTimersByTime(1);
       expect(h.stopStream).toHaveBeenCalledWith("e8");
       expect(executionData.get("e8")!.streamEnded).toBe(true);
+      expect(useExecutions.getState().views.e8.messages).toEqual([]); // only the end was lost: nothing is missing
+      off();
+    } finally {
+      h.isStreaming.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it("frames that still arrive after query.done keep the stream open; only 30 s without one end it, and sets that never came are said", () => {
+    vi.useFakeTimers();
+    try {
+      const off = A.installExecutionListeners();
+      const id = A.newQueryTab({ profileId: "ms1" });
+      view("e12", id, "streaming");
+      const data = new ExecutionData("e12");
+      executionData.set("e12", data);
+      h.isStreaming.mockReturnValue(true);
+      const arrive = (i: number) => { data.get(i).finish(false); data.notify(); };
+      arrive(0);
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e12", state: "done", resultSetCount: 1_005 }));
+      // More than a minute of result sets, one every 20 s: before, the stream was cut 30 s after the end and the rest was lost.
+      for (let i = 1; i <= 4; i++) {
+        vi.advanceTimersByTime(20_000);
+        arrive(i);
+      }
+      expect(h.stopStream).not.toHaveBeenCalled();
+      expect(data.streamEnded).toBe(false);
+      data.get(5).setSchema({ fields: [] } as any); // its rows and its end never come: it is missing as well
+      vi.advanceTimersByTime(10_000); // the look at 90 s sees the frames that came since the one at 60 s
+      vi.advanceTimersByTime(A.STREAM_LINGER_MS - 1);
+      expect(h.stopStream).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(h.stopStream).toHaveBeenCalledTimes(1);
+      expect(data.streamEnded).toBe(true);
+      const v = useExecutions.getState().views.e12;
+      expect(v.resultSetCount).toBe(5);
+      expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["warning", "1,000 result sets that this run began did not arrive."]]);
+      expect(useUi.getState().toasts.filter((x) => x.text.includes("did not arrive")).map((x) => [x.kind, x.text]))
+        .toEqual([["warn", `Query${/\d+/.exec(tabOf(id).title)}, run of ${new Date(0).toLocaleTimeString(undefined, { hour12: false })}: 1,000 result sets that this run began did not arrive.`]]);
+      off();
+    } finally {
+      h.isStreaming.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["cancelled", "failed"])("a run that ended %s says which sets never came too, and keeps its state", (state) => {
+    vi.useFakeTimers();
+    try {
+      const off = A.installExecutionListeners();
+      const id = A.newQueryTab({ profileId: "ms1" });
+      view("e13", id, "streaming");
+      const data = new ExecutionData("e13");
+      executionData.set("e13", data);
+      data.get(0).finish(false);
+      data.get(1).setSchema({ fields: [] } as any); // failed or cancelled before its first row: all of it came
+      h.isStreaming.mockReturnValue(true);
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e13", state, resultSetCount: 3 }));
+      vi.advanceTimersByTime(A.STREAM_LINGER_MS);
+      expect(h.stopStream).toHaveBeenCalledWith("e13");
+      expect(useExecutions.getState().views.e13).toMatchObject({ state, resultSetCount: 1, messages: [{ severity: "warning", message: "1 result set that this run began did not arrive." }] });
+      expect(toasts().filter((x) => x.includes("did not arrive"))).toHaveLength(1);
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);
@@ -1298,12 +1361,12 @@ describe("execution notifications", () => {
     const stop = useExecutions.subscribe(() => void changes++);
     try {
       const set = (i: number) => fire("query.resultSet", { executionId: "e1", resultIndex: i, edit: i % 2 ? { editable: true, table: `t${i}` } : null });
-      for (let i = 0; i < A.SETS_ONE_BY_ONE; i++) set(i);
-      expect(changes).toBe(A.SETS_ONE_BY_ONE);
-      for (let i = A.SETS_ONE_BY_ONE; i < 20_000; i++) set(i);
-      expect(changes).toBe(A.SETS_ONE_BY_ONE);
+      for (let i = 0; i < A.SHOWN_ONE_BY_ONE; i++) set(i);
+      expect(changes).toBe(A.SHOWN_ONE_BY_ONE);
+      for (let i = A.SHOWN_ONE_BY_ONE; i < 20_000; i++) set(i);
+      expect(changes).toBe(A.SHOWN_ONE_BY_ONE);
       vi.advanceTimersByTime(250);
-      expect(changes).toBe(A.SETS_ONE_BY_ONE + 1);
+      expect(changes).toBe(A.SHOWN_ONE_BY_ONE + 1);
       expect(useExecutions.getState().views.e1).toMatchObject({ state: "streaming", resultSetCount: 20_000 });
       set(20_000);
       set(20_001);
@@ -1329,9 +1392,9 @@ describe("execution notifications", () => {
       const say = (i: number, severity = "info") => fire("query.messages", { executionId: "e1", messages: [{ executionId: "e1", severity, message: `m${i}` }] });
       const view = () => useExecutions.getState().views.e1;
       say(-1);
-      for (let i = 0; i < A.SETS_ONE_BY_ONE; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
+      for (let i = 0; i < A.SHOWN_ONE_BY_ONE; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
       const stop = useExecutions.subscribe(() => void changes++);
-      for (let i = A.SETS_ONE_BY_ONE; i < 5_000; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
+      for (let i = A.SHOWN_ONE_BY_ONE; i < 5_000; i++) { fire("query.resultSet", { executionId: "e1", resultIndex: i }); say(i); }
       expect(changes).toBe(0);
       vi.advanceTimersByTime(250);
       expect(changes).toBe(1);
@@ -1351,6 +1414,103 @@ describe("execution notifications", () => {
       expect(view().plans).toHaveLength(1);
       stop();
     } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("a run's first errors show one by one, thousands more together with their sets, and their markers are set once for all of them", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    try {
+      const n = 10_000;
+      const statement = (i: number) => {
+        fire("query.resultSet", { executionId: "e1", resultIndex: i });
+        fire("query.messages", { executionId: "e1", messages: [{ executionId: "e1", severity: "error", message: `x${i}`, editorLine: 1 }] });
+      };
+      const view = () => useExecutions.getState().views.e1;
+      for (let i = 0; i < A.SHOWN_ONE_BY_ONE; i++) {
+        statement(i);
+        expect(view().messages).toHaveLength(i + 1);
+      }
+      h.markers.mockClear();
+      const stop = useExecutions.subscribe(() => void changes++);
+      for (let i = A.SHOWN_ONE_BY_ONE; i < n; i++) statement(i);
+      expect(changes).toBe(0);
+      expect(h.markers).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(1);
+      expect(h.markers).toHaveBeenCalledTimes(1);
+      expect(h.markers.mock.calls[0][2]).toHaveLength(n);
+      expect(view().messages).toHaveLength(n);
+      // Every set keeps its place among the errors, also one that still waits.
+      const order = () => ledgerItems(view(), { resultSets: Array.from({ length: view().messages.length }, (_, index) => ({ index, rowCount: 1, complete: true })) } as never).slice(-4).map((i) => i.key);
+      expect(order()).toEqual([`s${n - 2}`, `e${n - 2}`, `s${n - 1}`, `e${n - 1}`]);
+      expect([0, 99, 100, 101, n - 1].map((i) => view().setAfter![i])).toEqual([0, 99, 100, 101, n - 1]);
+      // What still waits shows before the run's end.
+      statement(n);
+      expect(order()).toEqual([`s${n - 1}`, `e${n - 1}`, `s${n}`, `e${n}`]);
+      fire("query.done", { executionId: "e1", state: "failed", elapsedMs: 5, resultSetCount: n + 1 });
+      expect(view()).toMatchObject({ state: "failed", resultSetCount: n + 1 });
+      expect(view().messages.at(-1)!.message).toBe(`x${n}`);
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("a run's first set, while errors before it still wait, stands after them", () => {
+    vi.useFakeTimers();
+    try {
+      const n = A.SHOWN_ONE_BY_ONE + 1; // the last one waits, and the set with it
+      for (let i = 0; i < n; i++) fire("query.message", { executionId: "e1", severity: "error", message: `x${i}` });
+      fire("query.resultSet", { executionId: "e1", resultIndex: 0 });
+      const last = () => ledgerItems(useExecutions.getState().views.e1, { resultSets: [{ index: 0, rowCount: 1, complete: true }] } as never).at(-1)!.key;
+      expect(last()).toBe("s0");
+      vi.advanceTimersByTime(250);
+      expect(last()).toBe("s0");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("errors without result sets, one notification each, wait past the first ones as well; the log cleared meanwhile stays cleared", () => {
+    vi.useFakeTimers();
+    try {
+      const fail = (i: number) => fire("query.message", { executionId: "e1", severity: "error", message: `x${i}`, editorLine: 1 });
+      const view = () => useExecutions.getState().views.e1;
+      for (let i = 0; i < A.SHOWN_ONE_BY_ONE; i++) fail(i);
+      const shown = view();
+      for (let i = A.SHOWN_ONE_BY_ONE; i < 5_000; i++) fail(i);
+      expect(view()).toBe(shown);
+      vi.advanceTimersByTime(250);
+      expect(view()).not.toBe(shown);
+      expect(view().messages).toHaveLength(5_000);
+      fail(5_000);
+      useExecutions.getState().patch("e1", { messages: [] });
+      vi.advanceTimersByTime(250);
+      expect(view().messages).toEqual([]);
+      fail(5_001);
+      expect(view().messages.map((m) => m.message)).toEqual(["x5001"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("a run's first actual plans show one by one, thousands more together, in their order and all before its end", () => {
+    vi.useFakeTimers();
+    let changes = 0;
+    const stop = useExecutions.subscribe(() => void changes++);
+    try {
+      const plan = (i: number) => fire("query.plan", { executionId: "e1", batchIndex: i, plan: { statements: [] }, raw: `<p${i}/>` });
+      const plans = () => useExecutions.getState().views.e1.plans;
+      for (let i = 0; i < A.SHOWN_ONE_BY_ONE; i++) plan(i);
+      expect(plans()).toHaveLength(A.SHOWN_ONE_BY_ONE);
+      changes = 0;
+      for (let i = A.SHOWN_ONE_BY_ONE; i < 10_000; i++) plan(i);
+      expect(changes).toBe(0);
+      vi.advanceTimersByTime(250);
+      expect(changes).toBe(1);
+      plan(10_000);
+      fire("query.done", { executionId: "e1", state: "done", elapsedMs: 5, resultSetCount: 0 });
+      expect(plans().map((p) => p.batchIndex)).toEqual(Array.from({ length: 10_001 }, (_, i) => i));
+    } finally {
+      stop();
       vi.useRealTimers();
     }
   });
@@ -1381,7 +1541,7 @@ describe("execution notifications", () => {
   it("result sets that still wait when their run is closed bring nothing back", () => {
     vi.useFakeTimers();
     try {
-      fire("query.resultSet", { executionId: "e1", resultIndex: A.SETS_ONE_BY_ONE });
+      fire("query.resultSet", { executionId: "e1", resultIndex: A.SHOWN_ONE_BY_ONE });
       expect(vi.getTimerCount()).toBe(1);
       h.rpc.mockResolvedValue({});
       A.disposeExecution("e1");

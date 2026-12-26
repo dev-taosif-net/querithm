@@ -53,10 +53,15 @@ function operatorsOf(lib: Library, language: SqlLanguage): ReadonlySet<string> {
 /** What the library gets for one it does not know: an operator to every dialect, which none joins to its neighbours. */
 const OPERATOR = "<>";
 
-/** Whether the lone `:` at `t` (`a[lo : hi]`, `json_object('k' : v)`) would be a parameter's with the token `next` directly behind it, where the library may write it. */
-function wouldBind(text: string, t: Token, next: Token | undefined, dialect: Dialect): boolean {
-  return (dialect === "pg" || dialect === "cockroachDb" || dialect === "oracle") && t.value === ":" && !!next && next.start > t.end && text[t.start - 1] !== ":"
-    && tokenize(`:${text.slice(next.start, next.start + 2)}`, dialect)[0].kind === "param";
+/**
+ * Whether the lone `:` at `t` (`a[lo : hi]`, `json_object('k' : v)`) needs a stand-in. PostgreSQL's library takes the blank behind it away, and
+ * `:hi` is a parameter, as `:'v'` and `:"v"` are to psql; Oracle's does not read one at all.
+ */
+function isLoneColon(text: string, t: Token, next: Token | undefined, dialect: Dialect): boolean {
+  if (t.value !== ":") return false;
+  if (dialect === "oracle") return true;
+  return (dialect === "pg" || dialect === "cockroachDb") && !!next && next.start > t.end && text[t.start - 1] !== ":"
+    && (next.kind === "string" || next.kind === "qident" || tokenize(`:${text.slice(next.start, next.start + 2)}`, dialect)[0].kind === "param");
 }
 
 /** Whether only blanks, with a line break in them, and `--` comments stand between two tokens. */
@@ -96,7 +101,7 @@ function piecesOf(text: string, from: number, to: number, dialect: LocalDialect,
       }
     } else if (t.kind === "param" && source.includes('"')) piece.shown = `:${"_".repeat(source.length - 1)}`;
     else if (t.kind === "param" && source[0] === "#") piece.shown = "1".repeat(source.length);
-    else if (t.kind === "operator" && ((!operators.has(source) && isOwnOperator(source, dialect)) || wouldBind(text, t, code[c], dialect))) piece.shown = OPERATOR;
+    else if (t.kind === "operator" && ((!operators.has(source) && isOwnOperator(source, dialect)) || isLoneColon(text, t, code[c], dialect))) piece.shown = OPERATOR;
     // Beside a `.` the library takes every word for a name, but not in `source.1`: a word and the number `.1`.
     else if (names.has(t) && words.has(t.upper) && (text[t.end] !== "." || (code[c]?.kind === "number" && code[c].start === t.end)) && text[t.start - 1] !== ".") piece.shown = text[t.end] === "(" ? "count" : "z".repeat(source.length);
     else if (t.kind === "comment" && nests && source.includes("/*", 2)) piece.shown = `/*${"_".repeat(source.length - 4)}*/`;

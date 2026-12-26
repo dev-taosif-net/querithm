@@ -18,6 +18,8 @@ const MAX_LIST_BYTES = 16 * 1024 * 1024;
 
 const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0"));
 
+export const CUT_IN_LIST = "IN clauses cannot copy truncated cells: the grid holds only their start. Open the cell to read the full value.";
+
 /** The IN clause of the cells of `rows` × `cols`. Throws with the reason when a cell has no literal, or the list is larger than a server takes. */
 export function cqlIn(rs: ArrowResultSet, rows: number[], cols: number[]): string {
   const literals: string[] = [];
@@ -50,7 +52,7 @@ export function cqlLiteral(rs: ArrowResultSet, row: number, column: number): str
   if (!known) throw new Error(`Copy as IN takes single values, and the column ${name} holds ${typeName}. Select other columns, or write the list yourself.`);
   const raw = rs.raw(row, field);
   if (raw === null) throw new Error("CQL takes no null in an IN list. Select only cells that hold a value.");
-  if (rs.isTruncated(row, column)) throw new Error("IN clauses cannot copy truncated cells. Export or fetch the full value first.");
+  if (rs.isTruncated(row, column)) throw new Error(CUT_IN_LIST);
   if (typeName === "boolean") return raw ? "true" : "false";
   if (typeName === "blob") {
     let text = "0x";
