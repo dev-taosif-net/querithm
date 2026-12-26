@@ -96,7 +96,7 @@ public sealed class MySqlDumpIntegrationTests
 
     /// <summary>
     /// "--" right behind a number that ends in e: a comment behind 0x1e everywhere, a minus behind 1.5e on MySQL (its lexer takes
-    /// the first sign into the number and drops both), and a syntax error on MariaDB. The guard reads such a text both ways.
+    /// the first sign into the number and drops both), and a syntax error on MariaDB. The guard asks about the second kind.
     /// </summary>
     [IntegrationTheory]
     [InlineData("mysql", "-7")]

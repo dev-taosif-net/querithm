@@ -72,11 +72,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     /// <summary>
     /// The text reads the same in every reading: it holds no <c>\</c> and no <c>"</c>, the only characters ANSI_QUOTES and
-    /// NO_BACKSLASH_ESCAPES read differently, and no executable comment that a server may skip (a version-gated one, or
-    /// TiDB's that names a feature).
+    /// NO_BACKSLASH_ESCAPES read differently, no executable comment that a server may skip (a version-gated one, or
+    /// TiDB's that names a feature), and no number that MySQL reads on into a comment's dashes.
     /// </summary>
     public static bool ReadsTheSameInEveryMode(string text) =>
-        text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text) && !MySqlTokenizer.NamesTiDbFeature(text);
+        text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text) && !MySqlTokenizer.NamesTiDbFeature(text)
+        && MySqlTokenizer.OpenReal(text) < 0;
 
     /// <summary>
     /// The readings that can differ from <paramref name="mode"/>'s on this text, <paramref name="mode"/> first: only a
@@ -256,6 +257,13 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 foreach (var st in MySqlSplitter.Split(text, m))
                     if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m);
             }
+        if (!primaryMode.TiDb && MySqlTokenizer.OpenReal(text) is var open and >= 0)
+            findings.Add(new DestructiveFinding
+            {
+                Rule = "unparsed", Statement = "", Line = lineAt(open), Column = 1,
+                Description = "MySQL does not start a comment at \"--\" right behind a number like 1.5e: it reads a minus, and what follows can run. "
+                    + "Querithm could not check this text for destructive statements. Put a space before the comment, or complete the number.",
+            });
         if (TooManyGates(text))
             findings.Add(new DestructiveFinding
             {

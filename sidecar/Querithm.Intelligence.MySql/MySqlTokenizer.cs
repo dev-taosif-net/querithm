@@ -83,7 +83,6 @@ public static class MySqlTokenizer
         var st = state ?? new LexState(); // open executable comments: their "*/" closes the marker, not a comment
         var lines = st.Lines;
         var lexed = 0;
-        var afterName = false; // the token before is a word
         while (i < s.Length)
         {
             Tier2Cancellation.Check(lexed++);
@@ -171,9 +170,8 @@ public static class MySqlTokenizer
             }
             else if (SqlChars.IsDigit(c) || (c == '.' && i + 1 < s.Length && SqlChars.IsDigit(s[i + 1])))
             {
-                // A sign belongs to the number before a digit: in "0x1e-- '" the comment starts right behind the number.
+                // A sign belongs to the number only before a digit: in "0x1e-- '" the comment starts right behind the number.
                 while (i < s.Length && (SqlChars.IsNumberPart(s[i]) || s[i] == '$' || ((s[i] is '+' or '-') && s[i - 1] is 'e' or 'E' && SqlChars.IsDigit(At(s, i + 1))))) i++;
-                if (!mode.TiDb && s[i - 1] is 'e' or 'E' && At(s, i) == '-' && IsOpenReal(s, start, i, afterName)) i++;
                 kind = MySqlTokenKind.Number;
             }
             else if (c is '(' or ')' or ',' or ';')
@@ -187,7 +185,6 @@ public static class MySqlTokenizer
                 {
                     if (s[i] == '/' && At(s, i + 1) == '*') break;
                     if (st.InExecutable > 0 && s[i] == '*' && At(s, i + 1) == '/') break;
-                    if (i > start && s[i] == '.' && SqlChars.IsDigit(At(s, i + 1))) break; // "+.5" is a sign and a number
                     if (s[i] == '-' && At(s, i + 1) == '-' && (i + 2 >= s.Length || DashCommentEnd(s[i + 2]))) break;
                     i++;
                 }
@@ -200,7 +197,6 @@ public static class MySqlTokenizer
                 lines.Pass(s, start, i, kind == MySqlTokenKind.Word && lines.IsWord(s, start, i) && !IsLabel(s, i, line, mode));
                 if (state != null) lines.Fresh &= s[start] != ';'; // the splitter says where its statements start
             }
-            afterName = kind == MySqlTokenKind.Word;
             yield return new MySqlToken(kind, start, i - start, startLine, s.Substring(start, i - start));
         }
     }
@@ -310,77 +306,31 @@ public static class MySqlTokenizer
     internal static bool RunsOnSomeOnly(string s, int i, bool tidb) =>
         Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version > 40101));
 
-    /// <summary>The comment token of a reading that runs every executable comment is a mark of one: "/*!" (on TiDB "/*T!" too) or the "*/" that ends it.</summary>
-    public static bool IsExecutableMark(string s, MySqlToken t, bool tidb = false) =>
-        t.Text == "*/" || (t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset, tidb) != null);
+    /// <summary>The comment token of a reading that runs every executable comment is a mark of one: "/*!" or the "*/" that ends it.</summary>
+    public static bool IsExecutableMark(string s, MySqlToken t) =>
+        t.Text == "*/" || (t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset) != null);
 
     /// <summary>
-    /// Whether the <c>e</c> before <paramref name="end"/> is the exponent, without digits, of a number with a decimal point. MySQL's
-    /// lexer then takes the sign behind it into the number and goes on with the next character: <c>1.5e-- 7; DROP TABLE t</c> is a
-    /// minus, a 7 and a DROP, not a comment (measured on 8.4 and 9.7, 2026-12-26; MariaDB 11.8 refuses the text, TiDB starts the
-    /// comment). Follows the lexer's own steps (<c>MY_LEX_NUMBER_IDENT</c> to <c>MY_LEX_REAL</c>) from the token's start, because the
-    /// <c>e</c> can also belong to a name (<c>1e</c>, <c>t.5e</c>, <c>1a.5e</c>) or stand behind a whole number (<c>1.5e5e</c>).
+    /// Where a number with a decimal point and an <c>e</c> without digits stands right before <c>-- </c>, or -1. This tokenizer
+    /// starts the comment there, as TiDB does; MariaDB refuses the text; MySQL's lexer takes the first <c>-</c> into the number and
+    /// drops both, so <c>1.5e-- 7; DROP TABLE t</c> is a minus, a 7 and a DROP (measured on 8.4 and 9.7, 2026-12-26). No script means
+    /// that, so such a text is asked about, and gets no plan and no compare, instead of being read as MySQL's lexer steps through it.
+    /// A character check, at most needless: behind a name (<c>t.5e-- </c>, <c>t1.e-- </c>) every server starts the comment.
     /// </summary>
-    static bool IsOpenReal(string s, int start, int end, bool afterName)
+    public static int OpenReal(string s)
     {
-        var p = start;
-        var name = afterName && s[p] == '.'; // a name's first character, or the '.' before it, stands at p
-        while (p < end)
+        for (var e = s.IndexOf("e--", StringComparison.OrdinalIgnoreCase); e >= 0; e = s.IndexOf("e--", e + 1, StringComparison.OrdinalIgnoreCase))
         {
-            if (name)
-            {
-                p++;
-                while (p < end && SqlChars.IsIdentPart(s[p])) p++;
-                name = p + 1 < end && s[p] == '.' && SqlChars.IsIdentPart(s[p + 1]);
-                continue;
-            }
-            if (SqlChars.IsDigit(s[p]))
-            {
-                var digits = Digits(p);
-                if (digits == p + 1 && s[p] == '0' && digits < end && s[digits] is 'x' or 'b')
-                {
-                    var q = digits + 1;
-                    while (q < end && (s[digits] == 'x' ? char.IsAsciiHexDigit(s[q]) : s[q] is '0' or '1')) q++;
-                    name = q == digits + 1 || (q < end && SqlChars.IsIdentPart(s[q])); // 0x, 0x1g: names
-                    if (!name) p = q;
-                    continue;
-                }
-                if (digits < end && SqlChars.IsIdentPart(s[digits]))
-                {
-                    var real = Exponent(digits);
-                    name = real == 0; // 1e, 1abc
-                    if (!name) p = real;
-                    continue;
-                }
-                p = digits;
-                if (p == end || s[p] != '.') continue; // a whole number
-            }
-            else if (s[p] != '.' || !(p + 1 < end && SqlChars.IsDigit(s[p + 1])))
-            {
-                name = SqlChars.IsIdentPart(s[p]) || (s[p] == '.' && p + 1 < end && SqlChars.IsIdentPart(s[p + 1]));
-                if (!name) p++; // a sign, or a '.' by itself
-                continue;
-            }
-            p = Digits(p + 1); // the decimals
-            if (p == end || s[p] is not ('e' or 'E')) continue;
-            if (p + 1 == end) return true;
-            p = Exponent(p) is var exponent and > 0 ? exponent : p + 1;
+            if (e + 3 >= s.Length || !DashCommentEnd(s[e + 3])) continue;
+            var dot = e - 1;
+            while (dot >= 0 && SqlChars.IsDigit(s[dot])) dot--;
+            if (dot < 0 || s[dot] != '.') continue;
+            var from = dot;
+            while (from > 0 && SqlChars.IsIdentPart(s[from - 1])) from--;
+            // Before the '.': nothing (.5e), what starts with a digit (1.e, 0x1e.5e), or the N of \N (\N1.e), which is no name.
+            if (from == dot ? dot + 1 < e : SqlChars.IsDigit(s[from]) || (from > 0 && s[from - 1] == '\\')) return from;
         }
-        return false;
-
-        int Digits(int q)
-        {
-            while (q < end && SqlChars.IsDigit(s[q])) q++;
-            return q;
-        }
-
-        // The end of the "e5", "e+5" or "e-5" at q, else 0.
-        int Exponent(int q)
-        {
-            if (s[q] is not ('e' or 'E')) return 0;
-            var d = q + 1 < end && s[q + 1] is '+' or '-' ? q + 2 : q + 1;
-            return d < end && SqlChars.IsDigit(s[d]) ? Digits(d) : 0;
-        }
+        return -1;
     }
 
     /// <summary>

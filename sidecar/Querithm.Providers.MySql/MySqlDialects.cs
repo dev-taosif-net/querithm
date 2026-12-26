@@ -552,13 +552,12 @@ public class MySqlDataCompare : IDataCompareDialect
     /// <summary>MySQL 8's default collation (utf8mb4_0900_ai_ci) is NO PAD; the compare matches text keys exactly.</summary>
     public virtual bool PadsTrailingSpaces => false;
 
-    /// <summary>How this engine's server reads the query of a compare.</summary>
-    protected virtual MySqlLexMode Reading => MySqlLexMode.Default;
-
     public string? QueryRefusal(string sql)
     {
+        if (MySqlTokenizer.OpenReal(sql) >= 0)
+            return "Servers read a number like 1.5e right before \"--\" differently: to MySQL no comment starts there. Put a space before the comment, or complete the number.";
         // Each as the server reads it. Under a DELIMITER a statement of the script may hold a ';', which ends it on the server.
-        var statements = MySqlPlans.Statements(sql, Reading).Select(st => st.Code).Where(c => c.Exists(t => !t.IsP(";"))).ToList();
+        var statements = MySqlPlans.Statements(sql, MySqlLexMode.Default).Select(st => st.Code).Where(c => c.Exists(t => !t.IsP(";"))).ToList();
         if (statements.Count == 0) return "The query is empty.";
         if (statements.Count > 1) return "A compared query must be exactly one statement.";
         var code = statements[0];
@@ -575,12 +574,12 @@ public class MySqlDataCompare : IDataCompareDialect
     /// <summary>MySQL takes WITH and ORDER BY inside a derived table: only trailing semicolons and comments go.</summary>
     public (string Prefix, string Body) DerivedQuery(string sql)
     {
-        var query = MySqlSplitter.Split(sql, Reading).Find(st => st.Tokens.Exists(t => !t.IsTrivia && t.Text != ";"));
+        var query = MySqlSplitter.Split(sql).Find(st => st.Tokens.Exists(t => !t.IsTrivia && t.Text != ";"));
         if (query == null) return ("", sql);
         // As a run would send it, with the marks of a versioned comment at its ends. (A ';' of its own: under another DELIMITER.)
         var last = query.Tokens.FindLast(t => !t.IsTrivia && t.Text != ";");
         // The closing mark goes with an opening one that is sent: one before query.Start belongs to an earlier statement.
-        var marks = query.Tokens.FindAll(t => t.Offset >= query.Start && t.Kind == MySqlTokenKind.Comment && MySqlTokenizer.IsExecutableMark(sql, t, Reading.TiDb));
+        var marks = query.Tokens.FindAll(t => t.Offset >= query.Start && t.Kind == MySqlTokenKind.Comment && MySqlTokenizer.IsExecutableMark(sql, t));
         var next = marks.FindIndex(t => t.Offset > last.Offset);
         var open = next > 0 && marks[next].Text == "*/" && marks[next - 1].Text != "*/";
         return ("", sql[query.Start..(last.Offset + last.Length)] + (open ? " */" : ""));

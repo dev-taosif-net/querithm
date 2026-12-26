@@ -14,9 +14,8 @@ using Querithm.Providers.MySql;
 namespace Querithm.Tests.Security;
 
 /// <summary>
-/// §13 rule 7: whether the first <c>-</c> of <c>--</c> belongs to a number that ends in <c>e</c> decides if a comment starts there.
-/// Taken into the number, it hid the comment, the apostrophe in it opened a string, and the statement behind it ran without a
-/// question; left out, a comment hid the statement that MySQL runs behind <c>1.5e-- 7;</c>.
+/// §13 rule 7: a number that ends in <c>e</c> takes a sign only when a digit follows. Read as part of the number, the first <c>-</c>
+/// of <c>--</c> hid the comment, the apostrophe in it opened a string, and the statement behind it ran without a question.
 /// </summary>
 public class NumberBeforeCommentTests
 {
@@ -54,45 +53,40 @@ public class NumberBeforeCommentTests
         Assert.Contains(c.Destructive, f => f.Rule == "drop");
     }
 
-    /// <summary>MySQL takes the first sign into a number with a decimal point: a minus, a 7, and the next statement runs.</summary>
-    [Theory]
-    [InlineData("1.5e")]
-    [InlineData(".5E")]
-    [InlineData("1.e")]
-    [InlineData("0x1e-5.5e")]
-    [InlineData("1e5.5e")]
-    [InlineData("+.5e")]
-    [InlineData("2-.5e")]
-    public void Mysql_reads_a_minus_behind_a_number_with_a_point(string number)
-    {
-        var text = $"SELECT {number}-- 7; DROP TABLE t; SELECT 1\n, 2";
-        var c = new MySqlLanguageService().Classify(text);
-        Assert.Equal(3, c.Batches.Length); // what is sent is cut as MySQL reads it
-        Assert.Contains(c.Destructive, f => f.Rule == "drop");
-        Assert.NotNull(new MySqlPlans().Refusal(text, PlanMode.Actual));
-        Assert.NotNull(new MySqlDataCompare().QueryRefusal(text));
-        var secret = new MySqlLanguageService().RedactSecrets($"SELECT {number}-- 7; CREATE USER u IDENTIFIED BY 'made-up-key'; SELECT 1\n, 2");
-        Assert.DoesNotContain("made-up-key", secret.Text);
-        // TiDB starts the comment there in every case: the whole text is one SELECT.
-        Assert.Empty(new TiDbLanguageService().Classify(text).Destructive);
-    }
-
     /// <summary>
-    /// Behind a whole number and behind a name the comment starts at once, also with a decimal point before it. Each kind can stand
-    /// in one text (all measured on MySQL 8.4 and 9.7).
+    /// MySQL alone reads on into the dashes behind a number with a decimal point, so the comment is a minus and the next statement
+    /// runs. The text is asked about, whatever it holds, and gets no plan and no compare. In every row but the last three, MySQL 8.4 and
+    /// 9.7 ran a SELECT put in the DROP's place.
     /// </summary>
     [Theory]
-    [InlineData("SELECT 1.5e5e-- '\n; DROP TABLE t; -- '")]
-    [InlineData("SELECT 1.5a5e-- '\n; DROP TABLE t; -- '")]
-    [InlineData("SELECT q.5e-- '\n; DROP TABLE t; -- '")]
-    [InlineData("SELECT 1a.5e-- '\n; DROP TABLE t; -- '")]
-    [InlineData("SELECT q .5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
-    [InlineData("SELECT `q`.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
-    [InlineData("SELECT 1.5e5e-- '\n, 0x1e-- `\n; DROP TABLE t; -- '`")]
+    [InlineData("SELECT 1.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT 1.5e--\t7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT .5E-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT 1.e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT +.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT 0x1e-5.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT 1.5e5e-- '\n, 1.5e-- 7; DROP TABLE t; -- '")]
-    [InlineData("SELECT 1 /*!50000.5e-- 7; DROP TABLE t; SELECT 1\n, 2 */")]
-    public void Each_number_is_read_as_mysql_reads_it(string text) =>
-        Assert.Contains(new MySqlLanguageService().Classify(text).Destructive, f => f.Rule == "drop");
+    [InlineData("SELECT /*!0x1e.5e-- 7 */; DROP TABLE t; SELECT 1\n */")]
+    [InlineData("SELECT q 1.5e.5e-- '\n FROM (SELECT 1 AS `5e`) q; DROP TABLE t; -- '")]
+    [InlineData("SELECT q 1.5e-.5e-- '\n FROM (SELECT 1 AS `5e`) q; DROP TABLE t; -- '")]
+    [InlineData("SELECT \\N1.e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT `q`.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("PREPARE s FROM 'SELECT 1\\.5e-- 7\n'; EXECUTE s")]
+    public void Mysql_reads_on_into_the_dashes_behind_a_number_with_a_point(string text)
+    {
+        Assert.Contains(new MySqlLanguageService().Classify(text).Destructive, f => f.Rule == "unparsed");
+        Assert.False(MySqlLanguageService.ReadsTheSameInEveryMode(text)); // so a row limit never stops it early
+        if (text.StartsWith("PREPARE", StringComparison.Ordinal)) return;
+        Assert.NotNull(new MySqlPlans().Refusal(text, PlanMode.Estimated));
+        Assert.NotNull(new MySqlPlans().Refusal(text, PlanMode.Actual));
+        Assert.NotNull(new MySqlDataCompare().QueryRefusal(text));
+        Assert.NotNull(new TiDbPlans().Refusal(text, PlanMode.Actual));
+        Assert.NotNull(new TiDbDataCompare().QueryRefusal(text));
+    }
+
+    [Fact]
+    public void The_question_names_the_line_of_the_number() =>
+        Assert.Equal(2, Assert.Single(new MySqlLanguageService().Classify("SELECT 1.5e5e-- a\n, 1.5e-- 7\n, 2").Destructive).Line);
 
     /// <summary>What every server reads as a comment is one: nothing is asked, and nothing of it is sent as a statement.</summary>
     [Theory]
@@ -100,8 +94,12 @@ public class NumberBeforeCommentTests
     [InlineData("SELECT 0x1e-- 7; DROP TABLE t\n AS x", 1)]
     [InlineData("SELECT 1.5e5e-- 7; DROP TABLE t\n, 2", 1)]
     [InlineData("SELECT 1.5-- 7; DROP TABLE t\n AS x", 1)]
+    [InlineData("SELECT 1.5e-5-- 7; DROP TABLE t\n AS x", 1)]
     [InlineData("SELECT name-- 7; DROP TABLE t\nFROM t", 1)]
-    public void A_comment_behind_a_number_asks_nothing(string text, int batches)
+    [InlineData("SELECT t1.e-- 7; DROP TABLE t\nFROM t1", 1)]
+    [InlineData("SELECT t1.5e-- 7; DROP TABLE t\nFROM t1", 1)]
+    [InlineData("SELECT `t1`.e-- 7; DROP TABLE t\nFROM t1", 1)]
+    public void A_comment_behind_a_number_or_a_name_asks_nothing(string text, int batches)
     {
         foreach (var service in new IDialectService[] { new MySqlLanguageService(), new TiDbLanguageService() })
         {
@@ -109,21 +107,6 @@ public class NumberBeforeCommentTests
             Assert.Empty(c.Destructive);
             Assert.Equal(batches, c.Batches.Length);
         }
-    }
-
-    /// <summary>A compared query is read as its own engine reads it: TiDB starts the comment, MySQL does not.</summary>
-    [Fact]
-    public void A_compared_query_is_read_as_its_engine_reads_it()
-    {
-        const string onTiDb = "SELECT 1.5e-- '\n FROM (SELECT 2 AS 5e) AS `1`) q; DROP TABLE t; -- '";
-        Assert.NotNull(new TiDbDataCompare().QueryRefusal(onTiDb));
-        const string onAll = "SELECT 1.5e5e-- '\n) q; DROP TABLE t; -- '";
-        Assert.NotNull(new TiDbDataCompare().QueryRefusal(onAll));
-        Assert.NotNull(new MySqlDataCompare().QueryRefusal(onAll));
-        // Code in TiDB's own comment goes with its marks, and is checked.
-        Assert.Null(new TiDbDataCompare().QueryRefusal("SELECT 1 /*T! + 1 */;"));
-        Assert.Equal("SELECT 1 /*T! + 1 */", new TiDbDataCompare().DerivedQuery("SELECT 1 /*T! + 1 */;").Body);
-        Assert.NotNull(new TiDbDataCompare().QueryRefusal("SELECT 1 /*T! INTO OUTFILE 'x' */"));
     }
 
     /// <summary>SQL Server is the other way round: it takes the <c>-</c> into the number and reads the string (measured on 2022).</summary>
