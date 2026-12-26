@@ -2446,12 +2446,15 @@ a pane click), after the strip is resized (if it was in view: one scrolled away 
 starts (a new strip, at its start; Results and Messages key the ledger by run);
 chips that arrive or grow while rows stream never scroll it. After the strip, outside the tablist (Tab order: chips,
 list, pin, tools), "≡ N" counts the chips not entirely in view (the icon alone when none; shown from two chips) and opens
-a list of every chip (`n · text`, its detail, Error, compared, a check on the selected one); a pick selects and reveals.
+a list of every chip (`n · text`, its detail, Error, compared, a check on the selected one, where it opens); a pick selects and reveals.
+A chip wider than the strip counts as in view while it fills it; the pin hands its focus to "≡" when it goes.
 While error chips are out of view a red "⊗ K" pin beside it shows the first of them, so an error chip never leaves the
-screen at any width. The ledger re-renders only when what is out of view changes, at most one measure per frame. A
+screen at any width. The ledger re-renders only when what is out of view changes, at most one measure per frame, and of its
+chips only those that changed. A
 run of more than 500 chips draws 200 of them, those around the view (`panelKit.tsx` `CHIPS_ALL`, `CHIPS_DRAWN`): the drawn part
 moves on as the strip scrolls or a chip is selected, the list shows the others as groups of 200, and past its first 100 result
-sets a run's sets are applied to its view together, at most every 250 ms (`actions.ts` `SETS_ONE_BY_ONE`). Ctrl+click (or the
+sets a run's sets are applied to its view together, at most every 250 ms (`actions.ts` `SHOWN_ONE_BY_ONE`); so are its errors and its
+actual plans past their first 100. Ctrl+click (or the
 chip menu, Shift+F10, or the palette's "Compare the shown result set with another") shows a second result set — of
 this run or any kept run — beside the first, read-only; differing cells are tinted and the footer counts them (first
 2,000 rows, by position). **Errors never take the view away**: earlier result sets stay, and the error reaches the user

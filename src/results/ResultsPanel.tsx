@@ -50,13 +50,6 @@ const EMPTY = { subscribe: () => () => {}, getVersion: () => 0 };
 /** Where the grid was when the result budget released a background tab's rows (P3). */
 export const RESULT_CLEARED_TEXT = `These rows were cleared to save memory while the tab was in the background (open results passed ${budgetText()}). Run the query again (F5) to see them; the run's messages are still under Messages.`;
 
-export function useExecutionData(executionId?: string) {
-  const data = executionId ? executionData.get(executionId) : undefined;
-  const src = data ?? EMPTY;
-  useSyncExternalStore(src.subscribe, src.getVersion);
-  return data;
-}
-
 // One formatter for every number the panel writes: toLocaleString() builds a new one per call, which was the top cost
 // of drawing 500 chips and captions (CPU profile of §14 metric 37, 2026-11-14: ~650 ms of a Tabs → Stacked switch run).
 const NUMBER = new Intl.NumberFormat();
@@ -422,7 +415,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       title="Choose the result set this column shows"
       className="!h-[20px] !px-1 !border-transparent min-w-0"
       items={() => sets.map((x) => ({
-        label: `Result set ${x.index + 1}`, detail: rowsText(x.rowCount), checked: x.index === p.rs.index,
+        label: `Result set ${x.index + 1}`, detail: rowsText(x.rowCount), checked: x.index === p.rs.index, radio: true,
         unavailable: lockedWhy,
         run: () => {
           const cols = [...sideIdx];
@@ -588,7 +581,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         useTabs.getState().update(tab.id, { resultMaximized: undefined });
       }}
     >
-      <PanelRow label="Result tools" ledger={ledger} tools={tools} fill={!!staging} />
+      <PanelRow label="Result tools" ledger={ledger} tools={tools} fill={!!staging} keepTools={sets.length > 0} />
       {staging && <EnvRule profileId={tab.profileId} />}
       <RunNotice tab={tab} view={view} data={data} />
       <div key={executionId ?? "empty"} className="flex-1 min-h-0 flex">

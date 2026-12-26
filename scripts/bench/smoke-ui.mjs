@@ -1286,10 +1286,13 @@ try {
         console.log(`  ${at}: rows ${layout.rows.join(" + ")}; ≡ "${layout.list}"`);
         // "≡ N" → set 1.
         await page.evaluate(() => document.querySelector("[data-q-results] [data-q-ledger-list]")?.click());
-        const listed = await page.waitForFunction(() => document.querySelectorAll('[role="menu"] [role="menuitemcheckbox"]').length > 0, { timeout: 3_000 }).then(() => true, () => false);
+        const listed = await page.waitForFunction(() => document.querySelectorAll('[role="menu"] [role="menuitemradio"]').length > 0, { timeout: 3_000 }).then(() => true, () => false);
         if (!listed) errors.push(`${at}: ≡ did not open the list of result sets`);
         else {
-          await page.evaluate(() => document.querySelector('[role="menu"] [role="menuitemcheckbox"]')?.click());
+          // It opens on the set that is shown (the last one, chosen with End above), not on the first line.
+          const on = await page.evaluate(() => { const a = document.activeElement; return { checked: a?.getAttribute("aria-checked"), text: a?.textContent?.slice(0, 40) }; });
+          if (on.checked !== "true") errors.push(`${at}: the list of result sets did not open on the chosen one (${JSON.stringify(on)})`);
+          await page.evaluate(() => document.querySelector('[role="menu"] [role="menuitemradio"]')?.click());
           await sleep(300);
           const first = await shown("s0");
           if (!first.selected || !first.inView) errors.push(`${at}: picking set 1 from the list did not select and show it (${JSON.stringify(first)})`);
@@ -1329,17 +1332,18 @@ try {
     }
     return pinSeen;
   };
-  // A synthetic run of 10 result sets with an error after the 9th (no database: runs before the fixture steps, in every
-  // default run); the same checks on 10 real SELECTs run on SQLite in the file engine step.
+  // A synthetic run of 20 result sets with an error after the 9th, more than any of the two windows has room for (no
+  // database: runs before the fixture steps, in every default run); the same checks on 10 real SELECTs run on SQLite in
+  // the file engine step.
   {
     console.log("[step] Many result sets: the chip strip, ≡ N, the error pin and the wide row (synthetic run)");
     NARROW.add("03b-results-ten");
     await closeDialogs();
     try {
-      const exId = await page.evaluate(() => window.__bench.manyResultSets(10, 9));
-      const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s9"]'), { timeout: 10_000 }).then(() => true, () => false);
-      if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 10th chip`);
-      else if (!(await checkManyChips("many result sets", { shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
+      const exId = await page.evaluate(() => window.__bench.manyResultSets(20, 9));
+      const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s19"]'), { timeout: 10_000 }).then(() => true, () => false);
+      if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 20th chip`);
+      else if (!(await checkManyChips("many result sets", { last: "s19", shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
     } catch (e) {
       errors.push(`many result sets: ${e.message}`);
     } finally {

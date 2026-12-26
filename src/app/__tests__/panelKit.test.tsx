@@ -6,6 +6,7 @@ import { Chips, CHIPS_ALL, CHIPS_DRAWN, ledgerListItems, PanelRow, PanelWidthCon
 import { Profiler, useRef, useState } from "react";
 import { stubLedgerLayout } from "./ledgerLayout";
 import { revealLeft } from "../ledgerStrip";
+import * as iconModule from "../icons";
 
 afterEach(cleanup);
 
@@ -110,7 +111,7 @@ describe("Chips (the ledger)", () => {
     fireEvent.click(screen.getByRole("button", { name: /Error 1, line 12/ }));
     expect(onSelect).toHaveBeenCalledWith("e0", { ctrl: false });
     fireEvent.click(fold);
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /2 · 18 rows/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /2 · 18 rows/ }));
     expect(onSelect).toHaveBeenLastCalledWith("s1", { ctrl: false });
   });
 
@@ -285,9 +286,11 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
   });
 
   it("a hidden strip (0 px: a background tab, a collapsed panel) measures nothing and scrolls nothing", () => {
+    lay.setHidden(true);
     lay.setView(0);
     render(<Ledger items={many(10)} start="s9" />);
     expect(lay.scroller().scrollLeft).toBe(0);
+    lay.setHidden(false);
     lay.setView(300);
     lay.resized(lay.scroller());
     lay.flush();
@@ -324,7 +327,7 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
   afterEach(() => lay.restore());
   const listButton = () => document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
   const pin = () => document.querySelector<HTMLElement>("[data-q-ledger-err]");
-  const listItems = () => screen.getAllByRole("menuitemcheckbox").map((x) => x.getAttribute("aria-label"));
+  const listItems = () => screen.getAllByRole("menuitemradio").map((x) => x.getAttribute("aria-label"));
 
   it("≡ N counts the chips out of view, follows the scroll, and is the icon alone when every chip fits", () => {
     render(<Ledger items={many(10)} start="s0" />);
@@ -372,8 +375,8 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
     expect(listButton().getAttribute("aria-label")).toBe("8 of 10 result sets and errors out of view, the compared one among them");
     fireEvent.click(listButton());
     expect(listItems()).toEqual(["1 · 1 rows", "2 · 2 rows", "3 · 3 rows", "4 · 4 rows", "5 · 5 rows", "6 · 6 rows", "! · Error · line 7", "8 · 8 rows", "9 · 9 rows, compared", "10 · 10 rows"]);
-    expect(screen.getByRole("menuitemcheckbox", { name: "2 · 2 rows" }).getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "9 · 9 rows, compared" }));
+    expect(screen.getByRole("menuitemradio", { name: "2 · 2 rows" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "9 · 9 rows, compared" }));
     expect(onSelect).toHaveBeenLastCalledWith("s8");
     expect(lay.inView()).toContain("s8");
     expect(screen.queryByRole("menu")).toBeNull();
@@ -381,7 +384,7 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
     // Picking the selected chip after scrolling it away brings it back.
     lay.scrollTo(0);
     fireEvent.click(listButton());
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "9 · 9 rows, compared" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "9 · 9 rows, compared" }));
     expect(lay.inView()).toContain("s8");
   });
 
@@ -400,7 +403,7 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
     at("narrow", <Chips label="L" chips={many(10)} selected="s0" onSelect={() => {}} listFooter={footer} />);
     fireEvent.click(screen.getByRole("button", { name: /10 in all/ }));
     expect(screen.getByRole("menuitem", { name: "Show all, stacked" })).toBeTruthy();
-    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(10);
   });
 
   it("the error pin shows only while error chips are out of view, and shows the first of them", () => {
@@ -476,13 +479,97 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
     expect(listButton().getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("a chip wider than the strip counts as shown while it fills it; its cut end has the shade", () => {
+    lay.widths.set("e2", 420); // 208 … 628, in a strip of 300
+    render(<Ledger items={many(5, [2])} start="s0" />);
+    expect(pin()?.textContent).toBe("1");
+    lay.scrollTo(150); // s1 is cut on the left, the wide one ends past the right edge: neither is shown whole
+    expect(listButton().textContent).toBe("5");
+    for (const x of [208, 260, 328]) {
+      lay.scrollTo(x);
+      expect(listButton().textContent, `scrolled to ${x}`).toBe("4");
+      expect(pin(), `scrolled to ${x}`).toBeNull();
+    }
+    const fades = () => [lay.frame().hasAttribute("data-q-fade-l"), lay.frame().hasAttribute("data-q-fade-r")];
+    lay.scrollTo(208);
+    expect(fades()).toEqual([false, true]);
+    lay.scrollTo(260);
+    expect(fades()).toEqual([true, true]);
+    lay.scrollTo(328);
+    expect(fades()).toEqual([true, false]);
+  });
+
+  it("a strip the tools leave no room keeps the error pin and counts every chip as out of view; a hidden one keeps what it had", () => {
+    render(<Ledger items={many(5, [4])} start="s0" />);
+    lay.setView(0);
+    lay.resized(lay.scroller());
+    lay.flush();
+    expect(pin()?.getAttribute("aria-label")).toBe("1 error out of view: show Error at line 5");
+    expect(listButton().textContent).toBe("5");
+    lay.setView(2000);
+    lay.resized(lay.scroller());
+    lay.flush();
+    expect(pin()).toBeNull();
+    lay.setHidden(true);
+    lay.setView(0);
+    lay.resized(lay.scroller());
+    lay.flush();
+    expect(pin()).toBeNull();
+    expect(listButton().getAttribute("aria-label")).toBe("All result sets and errors");
+  });
+
+  it("an error pin that goes while it has the focus hands it to the list button; one without the focus takes nothing", () => {
+    render(<Ledger items={many(10, [9])} start="s0" />);
+    const widen = (px: number) => { lay.setView(px); lay.resized(lay.scroller()); lay.flush(); };
+    pin()!.focus();
+    widen(2000);
+    expect(pin()).toBeNull();
+    expect(document.activeElement).toBe(listButton());
+    listButton().blur();
+    widen(300);
+    expect(pin()).toBeTruthy();
+    widen(2000);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("the list is a pick of one: radio items, opened on the selected one", () => {
+    render(<Ledger items={many(10)} start="s6" />);
+    fireEvent.click(listButton());
+    const on = screen.getByRole("menuitemradio", { checked: true });
+    expect(on.getAttribute("aria-label")).toBe("7 · 7 rows");
+    expect(document.activeElement).toBe(on);
+    expect(screen.queryByRole("menuitemcheckbox")).toBeNull();
+  });
+
+  it("draws again only the chips that change: a selection two, a new count one, the panel's own render none", () => {
+    const icons = vi.spyOn(iconModule, "Icon");
+    // Every drawn chip draws one icon of its own name; the caller builds all of them anew, as the panel does.
+    const drawn = () => { const n = icons.mock.calls.filter(([p]) => p.name === "results").length; icons.mockClear(); return n; };
+    const wrap = (items: ChipModel[], selected: string, onSelect = () => {}) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={items} selected={selected} onSelect={onSelect} /></PanelWidthContext.Provider>;
+    const { rerender } = render(wrap(many(200), "s0"));
+    expect(drawn()).toBeGreaterThanOrEqual(200);
+    rerender(wrap(many(200), "s0"));
+    expect(drawn()).toBe(0);
+    rerender(wrap(many(200), "s1"));
+    expect(drawn()).toBe(2);
+    const more = many(200);
+    more[7] = { ...more[7], text: "8,000 rows" };
+    const latest = vi.fn();
+    rerender(wrap(more, "s1", latest));
+    expect(drawn()).toBe(1);
+    // A chip that was not drawn again still calls the newest handler.
+    fireEvent.click(screen.getByRole("tab", { name: "Result set 4" }));
+    expect(latest).toHaveBeenCalledWith("s3", { ctrl: false });
+    icons.mockRestore();
+  });
+
   it("500 chips: the count, the error pin and the list cover every chip", () => {
     render(<Ledger items={many(500, [250, 499])} start="s0" />);
     expect(listButton().textContent).toBe("498");
     expect(pin()?.textContent).toBe("2");
     fireEvent.click(listButton());
-    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(500);
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "! · Error · line 500" }));
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(500);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "! · Error · line 500" }));
     expect(lay.inView()).toContain("e499");
   });
 });
@@ -542,6 +629,47 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
     expect(renders).toBe(1); // the panel's own render; the measures render nothing
     for (let i = 0; i < 3; i++) lay.resized(lay.tablist());
     expect(renders).toBe(1);
+  });
+
+  it("chips that no longer fit split the row in the render that brings them, before any observer runs", () => {
+    const { rerender } = render(<Row items={many(2)} />);
+    expect(rows()).toEqual(["both"]);
+    rerender(<Row items={many(8)} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+  });
+
+  it("widths are added up with their fractions: three parts 0.4 px over (125 % scale) together do not fit one row", () => {
+    // 104 n + 750 for 4 chips and 700 px of tools is 1,166; the row has 1,184.
+    lay.setTools(718);
+    const { unmount } = render(<Row items={many(4)} />);
+    expect(rows()).toEqual(["both"]);
+    unmount();
+    lay.restore();
+    lay = stubLedgerLayout({ chip: 100.1, row: 1200, tools: 718.4, list: 44.4 }); // 1,185.2; 1,184 in whole pixels
+    render(<Row items={many(4)} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+  });
+
+  it("an item without tools (an error) keeps the tools' row when the others have them, empty and silent", () => {
+    const Err = ({ tools, keep = true, width = "mid" }: { tools: boolean; keep?: boolean; width?: PanelWidth }) => (
+      <PanelWidthContext.Provider value={width}>
+        <PanelRow label="Result tools" ledger={<Chips key="r" label="L" chips={many(10)} selected="s0" onSelect={() => {}} />} tools={tools ? <button type="button">Export</button> : undefined} keepTools={keep} />
+      </PanelWidthContext.Provider>
+    );
+    const { rerender, unmount } = render(<Err tools />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    rerender(<Err tools={false} />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    expect(screen.queryByRole("toolbar")).toBeNull();
+    expect(document.querySelector("[data-q-panel-row=tools]")?.getAttribute("aria-hidden")).toBe("true");
+    rerender(<Err tools={false} keep={false} />);
+    expect(rows()).toHaveLength(1);
+    unmount();
+    // Wide: the row that was split for the chips stays split too.
+    const wide = render(<Err tools width="wide" />);
+    expect(rows()).toEqual(["ledger", "tools"]);
+    wide.rerender(<Err tools={false} width="wide" />);
+    expect(rows()).toEqual(["ledger", "tools"]);
   });
 
   it("a new run decides again: it starts on one row and splits once its chips no longer fit", () => {
@@ -789,7 +917,7 @@ describe("Chips: a ledger of thousands draws the chips around the view", () => {
     render(<Ledger items={many(N, [12_345])} start="s0" />);
     lay.flush();
     fireEvent.click(document.querySelector("[data-q-ledger-list]")!);
-    const items = screen.getAllByRole("menuitemcheckbox").length;
+    const items = screen.getAllByRole("menuitemradio").length;
     expect(items).toBe(CHIPS_DRAWN);
     const group = screen.getByText("201 to 400 of 20,000", { exact: false }).closest<HTMLElement>("[role^=menuitem]")!;
     expect(screen.getAllByRole("menuitem")).toHaveLength(N / CHIPS_DRAWN - 1);

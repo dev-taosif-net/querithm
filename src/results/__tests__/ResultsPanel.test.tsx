@@ -57,13 +57,12 @@ import { useSettings } from "../../store/settings";
 import { useTabs } from "../../store/tabs";
 import { useUi } from "../../store/ui";
 import { executionData } from "../model";
-import { Empty, ResultsPanel, useExecutionData } from "../ResultsPanel";
+import { Empty, ResultsPanel } from "../ResultsPanel";
 import { stagings } from "../staging";
 import { stagingFor } from "../gridEdit";
 import { editInfo, makeBatch, ordersSet, registerExecution, view } from "./fixtures";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
 import { Int32, Utf8 } from "apache-arrow";
-import { renderHook } from "@testing-library/react";
 import { TabVisibleContext } from "../../app/tabVisibility";
 import { Profiler } from "react";
 import { PanelWidthContext } from "../../app/panelKit";
@@ -103,16 +102,10 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe("Empty / useExecutionData", () => {
+describe("Empty", () => {
   it("Empty renders its text", () => {
     render(<Empty text="nothing" />);
     expect(screen.getByText("nothing")).toBeTruthy();
-  });
-  it("useExecutionData returns the registered data or undefined", () => {
-    registerExecution("e1", ordersSet());
-    expect(renderHook(() => useExecutionData("e1")).result.current).toBe(executionData.get("e1"));
-    expect(renderHook(() => useExecutionData("zz")).result.current).toBeUndefined();
-    expect(renderHook(() => useExecutionData(undefined)).result.current).toBeUndefined();
   });
 });
 
@@ -227,6 +220,23 @@ describe("ResultsPanel with data", () => {
     expect(useTabs.getState().tabs.tab1.ledgerError).toBe(0);
     await waitFor(() => expect(document.querySelector("[data-q-error-card]")?.textContent).toContain("Error at line 12"));
     expect(screen.queryByTestId("grid")).toBeNull();
+  });
+
+  it("choosing an error beside one result set keeps the tools' row, so what is below does not jump; an error alone has none", async () => {
+    setup([ordersSet(0)], { messages: [err("Invalid object name 'dbo.Invoce'.", { editorLine: 12, number: 208, class: 16 })], setAfter: { 0: 0 } });
+    render(<PanelWidthContext.Provider value="mid"><LivePanel /></PanelWidthContext.Provider>);
+    await screen.findByTestId("grid");
+    const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
+    expect(rows()).toEqual(["ledger", "tools"]);
+    fireEvent.click(screen.getByRole("tab", { name: /^Error 1/ }));
+    await waitFor(() => expect(document.querySelector("[data-q-error-card]")).toBeTruthy());
+    expect(rows()).toEqual(["ledger", "tools"]);
+    expect(screen.queryByRole("toolbar", { name: "Result tools" })).toBeNull();
+    cleanup();
+    setup([], { state: "failed", messages: [err("Invalid object name 'dbo.Invoce'.", { editorLine: 12, number: 208, class: 16 })] });
+    render(<PanelWidthContext.Provider value="mid"><LivePanel /></PanelWidthContext.Provider>);
+    await waitFor(() => expect(document.querySelector("[data-q-error-card]")).toBeTruthy());
+    expect(rows()).toHaveLength(1);
   });
 
   it("an error after result sets: the sets stay, a notice line appears once the run has ended, and it can be dismissed", async () => {

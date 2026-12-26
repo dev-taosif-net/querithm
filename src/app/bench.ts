@@ -835,7 +835,7 @@ async function ledgerEnd(scroller: () => HTMLElement | null, chips: () => ArrayL
 }
 
 /** What the active tab showed before `manyResultSets`, put back by `manyResultSetsDone`. */
-let beforeMany: { tabId: string; patch: Record<string, unknown> } | null = null;
+let beforeMany: { tabId: string; patch?: Record<string, unknown> } | null = null;
 
 /**
  * UI smoke (chips overflow S4): a finished run of `sets` synthetic result sets in the active tab, in Tabs, with an
@@ -845,13 +845,15 @@ async function manyResultSets(sets = 10, errorAt?: number) {
   const id = useTabs.getState().activeId;
   const t = id ? useTabs.getState().tabs[id] : undefined;
   if (t) beforeMany = { tabId: t.id, patch: { activeExecutionId: t.activeExecutionId, executions: t.executions, resultIndex: t.resultIndex, ledgerError: t.ledgerError, bottomOpen: t.bottomOpen, bottomTab: t.bottomTab, resultLayout: t.resultLayout } };
-  const { exId } = await syntheticSets(sets, { errorAt });
+  const { exId, tabId } = await syntheticSets(sets, { errorAt });
+  if (!t) beforeMany = { tabId }; // the tab opened for it
   return exId;
 }
 
 function manyResultSetsDone() {
   if (!beforeMany) return;
-  useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  if (beforeMany.patch) useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  else void closeTab(beforeMany.tabId);
   beforeMany = null;
 }
 

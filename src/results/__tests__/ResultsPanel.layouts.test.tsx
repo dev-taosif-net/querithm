@@ -310,11 +310,11 @@ describe("Side by side", () => {
     await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(3));
     expect(sections().map((s) => s.dataset.qPaneKey)).toEqual(["e1:0", "e1:1", "e1:2"]);
     fireEvent.click(screen.getByRole("button", { name: /^Result set 1 · / }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Result set 4/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Result set 4/ }));
     expect(useTabs.getState().tabs.tab1).toMatchObject({ sideSets: [3, 1, 2], resultIndex: 3 });
     await waitFor(() => expect(sections().map((s) => s.dataset.qPaneKey)).toEqual(["e1:3", "e1:1", "e1:2"]));
     fireEvent.click(screen.getByRole("button", { name: /^Result set 2 · / }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Result set 4/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Result set 4/ }));
     expect(useTabs.getState().tabs.tab1.sideSets).toEqual([1, 3, 2]);
   });
 
@@ -586,7 +586,7 @@ describe("the chip list's Show all, stacked (chips overflow S2, D3)", () => {
     render(<LivePanel />);
     await screen.findByTestId("grid");
     fireEvent.click(listButton()!);
-    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(10);
     const menu = screen.getByRole("menu");
     expect([...menu.children].at(-2)?.getAttribute("role")).toBe("separator");
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Show all, stacked, one under another" }));
@@ -599,7 +599,7 @@ describe("the chip list's Show all, stacked (chips overflow S2, D3)", () => {
     const { unmount } = render(<LivePanel />);
     await waitFor(() => expect(screen.getAllByTestId("grid").length).toBeGreaterThan(1));
     fireEvent.click(listButton()!);
-    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(10);
     expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
     unmount();
     executionData.clear();
@@ -679,7 +679,7 @@ describe("the error pin with many result sets (chips overflow S2)", () => {
     const list = document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
     expect(list.getAttribute("aria-label")).toBe("8 of 10 result sets and errors out of view, the compared one among them");
     fireEvent.click(list);
-    expect(screen.getByRole("menuitemcheckbox", { name: /^9 · .*, compared$/ })).toBeTruthy();
+    expect(screen.getByRole("menuitemradio", { name: /^9 · .*, compared$/ })).toBeTruthy();
     // The comparison keeps the panel in Tabs: Show all, stacked would seem to do nothing, so it is not offered.
     expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
   });

@@ -33,7 +33,10 @@ export interface ChipBox {
   width: number;
 }
 
-/** The range of chips entirely inside [scrollLeft, scrollLeft + width], by binary search (boxes in strip order). */
+/**
+ * The range of chips entirely inside [scrollLeft, scrollLeft + width], by binary search (boxes in strip order). With
+ * none, the chip that fills the strip: one wider than the strip can never be shown better than that.
+ */
 export function visibleRange(count: number, box: (i: number) => ChipBox, scrollLeft: number, width: number): { first: number; last: number } {
   const lo = scrollLeft - SLACK;
   const hi = scrollLeft + width + SLACK;
@@ -54,6 +57,12 @@ export function visibleRange(count: number, box: (i: number) => ChipBox, scrollL
     const r = box(m);
     if (r.left + r.width <= hi) a = m;
     else b = m - 1;
+  }
+  if (a < first && width > 0) {
+    for (const i of [first, first - 1]) {
+      const r = i >= 0 && i < count ? box(i) : undefined;
+      if (r && r.left <= scrollLeft + SLACK && r.left + r.width >= hi - 2 * SLACK) return { first: i, last: i };
+    }
   }
   return { first, last: a };
 }
@@ -174,8 +183,9 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
       const t0 = ledgerBench.on ? performance.now() : 0;
       const { count, errors, compared, from = 0, inView, onEdge } = latest.current;
       const view = s.clientWidth;
-      // Hidden (a background tab, a collapsed panel): nothing to measure; the list still lists every chip.
-      if (view <= 0) return;
+      // Hidden (a background tab, a collapsed panel): nothing to measure; the list still lists every chip. A strip on
+      // screen that the tools leave no room is measured: every chip is out of view, and an error keeps its pin.
+      if (view <= 0 && !s.getClientRects().length) return;
       const n = Math.min(count, list.children.length);
       const box = (i: number): ChipBox => {
         const el = list.children[i] as HTMLElement;
@@ -199,11 +209,16 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
           fadeL = sl > SLACK;
           fadeR = sl + view < s.scrollWidth - SLACK;
         } else {
+          // The chip beside the ones shown, or the one shown, when it is wider than the strip.
+          const first = box(range.first);
+          const last = box(range.last);
+          fadeL = first.left < sl - SLACK;
+          fadeR = last.left + last.width > sl + view + SLACK;
           if (range.first > 0) {
             const b = box(range.first - 1);
-            fadeL = b.left + b.width > sl + SLACK;
+            fadeL ||= b.left + b.width > sl + SLACK;
           }
-          if (range.last < n - 1) fadeR = box(range.last + 1).left < sl + view - SLACK;
+          if (range.last < n - 1) fadeR ||= box(range.last + 1).left < sl + view - SLACK;
         }
         f.toggleAttribute("data-q-fade-l", fadeL);
         f.toggleAttribute("data-q-fade-r", fadeR);
