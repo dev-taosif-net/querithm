@@ -11,10 +11,14 @@ namespace Querithm.Intelligence.PgSql;
 public static class PgRoutineBody
 {
     /// <summary>The text is one such routine and nothing else.</summary>
-    public static bool IsOne(string text)
+    public static bool IsOne(string text) =>
+        text.Contains("ATOMIC", StringComparison.OrdinalIgnoreCase) && IsOne(PgTokenizer.Script(text));
+
+    /// <inheritdoc cref="IsOne(string)"/>
+    public static bool IsOne(List<PgToken> tokens)
     {
-        if (!text.Contains("ATOMIC", StringComparison.OrdinalIgnoreCase)) return false;
-        var statements = PgTokenizer.Statements(PgTokenizer.Script(text)).ConvertAll(Code);
+        var statements = PgTokenizer.Statements(tokens).ConvertAll(Code);
+        statements.RemoveAll(s => s.Count == 0);
         return statements.Count > 1 && Length(statements, 0) == statements.Count;
     }
 
