@@ -367,11 +367,17 @@ describe("Format below a line that is no SQL", () => {
   // Under NO_BACKSLASH_ESCAPES the string ends at `\'`, and a comment follows.
   it("mySql refuses a script whose comment is cut behind a `\\'` on its line", async () => {
     for (const line of ["select 'C:\\', 1 -- it's old; delete from b;", "select 'C:\\', 1; -- the users' list; delete from b;", "select f('C:\\') /* it's old; delete from b; */ from t;", "select 'C:\\' from t; # the users' list; delete from b;",
-      "select \"C:\\\", 1 -- 5\" pipe; delete from b;", "select 'C:\\', ',', 1 -- the users' list; delete from b;", "select 'C:\\', 'x' from t;"]) {
+      "select \"C:\\\", 1 -- 5\" pipe; delete from b;", "select 'C:\\', ',', 1 -- the users' list; delete from b;", "select 'C:\\', 'x' from t;",
+      "select 'C:\\'-- the users' list; delete from b;", "select 'C:\\'# the users' list; delete from b;", "select 'C:\\'/* it's old; delete from b; */ from t;"]) {
       const text = `${line}\nselect 2 from t;`, r = await formatText(text, "mySql");
       expect(r.text, line).toBe(text);
       expect(r.error, line).toMatch(/^A quote on line 1 may stand in a comment\. /);
     }
+  });
+  // `#4` in a value is a number, `#1 users' table` a comment whose DELETE would be laid out as a statement.
+  it.each(["mySql", "clickHouse"] as const)("%s refuses a script whose comment begins with a number and is cut", async (dialect) => {
+    const text = `${dialect === "mySql" ? "R" : "select 1 as"} it's\n#${dialect === "mySql" ? "" : " "}1 users' table; delete from b;\nselect 2 from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(/^The quote on line 2 ends a text that starts on line 1, /) });
   });
   it.each([
     ["pg", "select date'2024-01-01' d, interval'1'day, point'(1,2)' p from t; select 2;"], ["pg", "select'some text'x from t; "], ["pg", "select'some text'from t; select 2 from t where a='x'and b='y'; select 3;"],

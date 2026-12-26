@@ -131,9 +131,9 @@ export function strayQuote(text: string, dialect: Dialect, from = text.length, u
     const found = cutComment(text, code[i], astray, dialect, begin);
     return !!found && (astray || (dialect !== "tsql" && (found.open ? closesNone(code[i]) : goesOn(i))));
   };
-  /** Whether a `*\/` at `at` may end MySQL's `/*! … *\/`: the lexer ends that at the first one, a comment's in it. */
+  /** Whether a `*\/` at `at` may end MySQL's `/*! … *\/`, MariaDB's `/*M! … *\/` or TiDB's `/*T! … *\/`: the lexer ends that at the first one, a comment's in it. */
   const endsExecutable = (at: number) => {
-    executable ??= comments.find((c) => dialect === "mySql" && text.startsWith("/*!", c.start) && text.slice(c.start + 2, c.end).includes("/*"))?.start ?? Infinity;
+    executable ??= comments.find((c) => dialect === "mySql" && ["/*!", "/*M!", "/*T!"].some((s) => text.startsWith(s, c.start)) && text.slice(c.start + 2, c.end).includes("/*"))?.start ?? Infinity;
     return executable < at;
   };
   for (const t of code) {
@@ -170,7 +170,7 @@ const partsLeftAlone = (text: string, dialect: Dialect): Span[] =>
  * The comment that string `t`'s text ends inside of. Behind a stray quote its own line is the client's, so the text is read from
  * the next line on too, and its last line alone, as a line between may hold another quote. Unless the text has a stray quote, a
  * comment counts only as people write one: with a word in it, and behind a blank or a `;`. `'-----'`, `'-- done'`, `'image/*'`,
- * `'a--b'`, `'Apt. #4'` and a URL's `//` or `#` are values, and `/*+` begins a hint.
+ * `'a--b'`, `'Apt. #4'` and a URL's `//` or `#` are values (not `#1 users'`), and `/*+` begins a hint.
  */
 function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect, begin = opening(text, t)): Token | undefined {
   const end = t.end - (t.tag ?? 1), nl = text.slice(begin, end).indexOf("\n");
@@ -179,13 +179,21 @@ function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect, b
     if (last?.kind !== "comment" || last.end < own.length || !(last.line || last.open)) return undefined;
     if (astray) return last;
     const at = from + last.start;
-    if (at === begin ? nl < 0 : !" \t\r\n;".includes(text[at - 1])) return undefined;
-    const c = text.charCodeAt(at + 1);
-    if ((text[at] === "#" && c >= 48 && c <= 57) || text.startsWith("/*+", at)) return undefined;
+    // `'-- done'` is a value; behind an early end (`'C:\'-- x'`) the comment stands in the code.
+    if (at === begin ? nl < 0 && begin === opening(text, t) : !" \t\r\n;".includes(text[at - 1])) return undefined;
+    if ((text[at] === "#" && isNumber(text, at + 1, end)) || text.startsWith("/*+", at)) return undefined;
     for (let k = at; k < end; k++) if (isWordChar(text.charCodeAt(k))) return last;
     return undefined;
   };
   return nl < 0 ? lastIn(begin) : lastIn(text.lastIndexOf("\n", end - 1) + 1) ?? lastIn(begin + nl + 1) ?? lastIn(begin);
+}
+
+/** Whether a number stands at `at` with no word behind it up to `end`: `4`, `12-B`. */
+function isNumber(text: string, at: number, end: number): boolean {
+  if (!isDigit(text.charCodeAt(at))) return false;
+  while (at < end && !isSpace(text.charCodeAt(at))) at++;
+  while (at < end && !isWordChar(text.charCodeAt(at))) at++;
+  return at >= end;
 }
 
 /** What an apostrophe is followed by inside an English word: `don't`, `it's`, `we're`. */
@@ -243,10 +251,10 @@ function hasLetter(text: string, t: Token): boolean {
   return false;
 }
 
-/** MySQL: where string `t` ends under NO_BACKSLASH_ESCAPES, behind the first `\'` in it, if what follows can stand behind a string (`'C:\', 1`). */
+/** MySQL: where string `t` ends under NO_BACKSLASH_ESCAPES, behind the first `\'` in it, if what follows can stand behind a string (`'C:\', 1`, `'C:\'-- x`). */
 function earlyEnd(text: string, t: Token): number | undefined {
   const own = text.slice(t.start, t.end - 1), k = own.indexOf("\\" + text[t.end - 1]) + 2;
-  return k > 1 && k < own.length && " \t\r\n,;)".includes(own[k]) ? t.start + k : undefined;
+  return k > 1 && k < own.length && (" \t\r\n,;)#".includes(own[k]) || own.startsWith("--", k) || own.startsWith("/*", k)) ? t.start + k : undefined;
 }
 
 /** Where a string's text begins, behind its prefix and quote or its `$tag$`. */
