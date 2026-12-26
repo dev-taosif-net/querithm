@@ -974,10 +974,11 @@ public sealed class ExecutionService : IAsyncDisposable
                     // returned to the pool for the next borrower.
                     if (conn.IsOpen) nothingOpen = await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false) && session.TxState == TxState.None;
                     stateRead = conn.IsOpen;
-                    if (TransactionEndedUnder(txWasOpen, cancelled || hadError, session, conn)) session.TransactionLost();
+                    var cutShort = session.SettleTransactionDoubt() || cancelled || hadError; // the run, or a read of Querithm's own just before it
+                    if (TransactionEndedUnder(txWasOpen, cutShort, session, conn)) session.TransactionLost();
                     // SQL Server with XACT_ABORT ON rolls the transaction back on a cancel or an error (B0 row 3). Querithm
                     // never does, but the user is told that the transaction they had open is gone.
-                    if (txWasOpen && (cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
+                    if (txWasOpen && cutShort && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
                 }
@@ -2018,7 +2019,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     catch (Exception ex) { _log.LogWarning("Identifying the connection again after the write failed: {Message}", ex.Message); }
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     toolStateRead = conn.IsOpen;
-                    if (TransactionEndedUnder(txWasOpen, error != null, session, conn)) session.TransactionLost();
+                    if (TransactionEndedUnder(txWasOpen, session.SettleTransactionDoubt() || error != null, session, conn)) session.TransactionLost();
                 }
                 catch (Exception ex) { _log.LogWarning("Post-write state check failed: {Message}", ex.Message); }
                 var aborted = exec.LetGo();

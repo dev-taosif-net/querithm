@@ -367,6 +367,28 @@ public sealed class SessionResetTests
         rig.Pool.Return(next);
     }
 
+    /// <summary>SqlClient reports a cancel as an error of the server's: that one says nothing about the other connections, and none of them is asked for it.</summary>
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public async Task A_question_that_a_cancel_stopped_puts_no_other_connection_in_doubt(bool cancelled, int losses)
+    {
+        using var rig = new PoolRig();
+        await rig.MarkedIdleAsync("a");
+        rig.Pool.Doubt(); // so it is asked
+        var lost = 0;
+        rig.Pool.Lost += () => lost++;
+        using var cts = new CancellationTokenSource();
+        rig.Provider.OnValidate = (_, _) =>
+        {
+            if (cancelled) cts.Cancel();
+            return Task.FromException(new FakeDbException("Operation cancelled by user."));
+        };
+        try { rig.Pool.Return(await rig.Pool.BorrowForTabAsync(null, null, cts.Token, "a").WaitAsync(Wait)); }
+        catch (OperationCanceledException) when (cancelled) { }
+        Assert.Equal(losses, lost);
+    }
+
     /// <summary>
     /// A loss is noticed by whoever uses the connection first, also by a reset or by the question whether the server is there: the others,
     /// used a moment ago, are asked before they are handed out.

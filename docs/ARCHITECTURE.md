@@ -414,7 +414,10 @@ savepoint commands have the cleanup bound, never the deadline; after a read that
 cancelled on any engine (SQL Server with XACT_ABORT ON rolls back on the attention), the state is read again and sent
 (`session.stateChanged`), and a transaction that ended or a connection that broke fails the RPC with `txLost` instead of
 `timeout`. A savepoint that cannot be set (the connection busy with the tab's own query, a transaction already failed)
-leaves the read as before, with no state read on a connection Querithm may not hold. Long work with a progress view and a cancel of its own (`query.*`, `import.*`, `dataCompare.*`, `meta.refresh`)
+leaves the read as before, with no state read on a connection Querithm may not hold. The state is read only with the tab in
+hand (`Session.ExecLock`), since it gives the connection back where no transaction is left: a run that took the tab meanwhile
+reads it when it ends, and the read leaves its word for it (`Session.DoubtTransaction`), so the run says that the transaction
+is gone and the runs queued into it are refused, as after a run of its own that was cut short. Long work with a progress view and a cancel of its own (`query.*`, `import.*`, `dataCompare.*`, `meta.refresh`)
 is unchanged.
 
 **Notifications** (sidecar → webview, JSON-RPC notifications relayed by Rust as the Tauri event

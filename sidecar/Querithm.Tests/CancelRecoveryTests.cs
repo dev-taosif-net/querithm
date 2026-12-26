@@ -1277,10 +1277,80 @@ public class CancelRecoveryTests
             Assert.Equal(0, stateReads);
         }
         finally { s.ExecLock.Release(); }
-        // With the tab in hand it is asked, by a caller that holds the lock and by one that does not.
+        // Nor with the tab free again: the connection is not the tab's any more.
         s.Pinned = conn;
-        Assert.Equal("txLost", (await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.PinnedReadAsync(s, conn, Read, CancellationToken.None))).Code);
-        Assert.Equal((1, null, ConnLifecycle.Idle, 1), (stateReads, s.Pinned, conn.State, s.ExecLock.CurrentCount));
+        Assert.Same(error, await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, conn, () => { s.Pinned = null; return Read(); }, CancellationToken.None)));
+        Assert.Equal((0, 1), (stateReads, s.ExecLock.CurrentCount));
+    }
+
+    /// <summary>With the tab in hand the transaction is asked for, whether the read took the tab itself or its caller has it (a lease, the grid's row tokens).</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_read_that_failed_with_the_tab_in_hand_asks_and_leaves_the_lock_as_it_was(bool lockHeld)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        if (lockHeld) await s.ExecLock.WaitAsync();
+        var why = await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.PinnedReadAsync(s, conn, () => LostTransaction(conn), CancellationToken.None, lockHeld));
+        Assert.Equal("txLost", why.Code);
+        Assert.Equal((null, ConnLifecycle.Idle, lockHeld ? 0 : 1), (s.Pinned, conn.State, s.ExecLock.CurrentCount));
+    }
+
+    /// <summary>What the server answers a read that it chose as a deadlock's victim: the transaction went with it.</summary>
+    static Task<int> LostTransaction(PhysicalConnection conn)
+    {
+        ((FakeDbConnection)conn.Db).TxDepth = 0;
+        return Task.FromException<int>(new ReadError("40001"));
+    }
+
+    /// <summary>
+    /// A read ended the tab's transaction and a run of the tab took the tab before the read could ask: the run's own statement was saved on
+    /// its own. It succeeded, so nothing but the read's word tells it that the work before it is gone, and the run queued behind it too.
+    /// </summary>
+    [Fact]
+    public async Task A_transaction_that_a_read_lost_beside_a_run_is_told_by_that_run()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn("UPDATE a", async (_, _) => { await goOn.Task; return FakeResult.None; });
+        var first = rig.Run(s, "UPDATE a SET v = 1");
+        await rig.Entered.Task.WaitAsync(Wait);
+        var queued = rig.Run(s, "UPDATE b SET v = 1");
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
+        goOn.SetResult();
+        Assert.Equal(ExecState.Done, (await rig.Done(first)).State);
+        Assert.Contains(rig.Messages(first), m => m.Severity == Severity.Warning && m.Message.Contains("has ended on the server"));
+        var refused = await rig.Done(queued);
+        Assert.Equal(ExecState.Failed, refused.State);
+        Assert.Contains("ended while this run waited", refused.Error!.Message);
+    }
+
+    /// <summary>The word of such a read is about the transaction it ran in. One begun since, with BEGIN in a run or with the button, is not said to be lost when its own COMMIT ends it.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_reads_word_about_one_transaction_is_not_told_of_the_next(bool button)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        await s.ExecLock.WaitAsync(); // a run that has read the state already and is about to end
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
+        await rig.Sessions.RefreshTxStateAsync(s, s.Pinned!, CancellationToken.None);
+        s.ExecLock.Release();
+        if (button) await rig.Sessions.TxAsync(s.Id, "begin", default);
+        else await rig.Done(rig.Run(s, "BEGIN TRAN"));
+        Assert.Equal(TxState.Open, s.TxState);
+        var commit = rig.Run(s, "COMMIT");
+        Assert.Equal(ExecState.Done, (await rig.Done(commit)).State);
+        Assert.Equal(TxState.None, s.TxState);
+        Assert.DoesNotContain(rig.Messages(commit), m => m.Severity == Severity.Warning);
+        Assert.Equal(0, s.LostTransactions);
     }
 
     /// <summary>

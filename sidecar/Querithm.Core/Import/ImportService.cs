@@ -346,7 +346,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         // batches ends it when the loader asks for the next row (MappedRows). Disposed before the savepoint's release.
         await using var driver = ctx.DriverScope();
         // IDENTITY_INSERT is on around such a load, and a load cut short may leave it on (§6 rule 8).
-        if (tx.Mode == BulkTxMode.Caller && options.KeepIdentity) ctx.Connection.WillLeave(session.Id, SessionTrace.Perhaps);
+        if (tx.Mode == BulkTxMode.Caller && options.KeepIdentity && target.Columns.Any(c => c.Identity)) ctx.Connection.WillLeave(session.Id, SessionTrace.Perhaps);
         try
         {
             if (tx.Mode == BulkTxMode.Caller)

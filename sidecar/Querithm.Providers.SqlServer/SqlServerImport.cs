@@ -219,8 +219,10 @@ public sealed class SqlServerBulkLoader : IBulkLoader
                 }
                 finally
                 {
+                    // Never in the place of the load's own error: on a lost connection SqlClient refuses this one with an InvalidOperationException.
                     if (identity is var (_, off))
-                        try { using var cleanup = Cleanup.Start(); await RunAsync(conn, off, cleanup.Token).ConfigureAwait(false); } catch (SqlException) { /* the session state is re-read afterwards */ }
+                        try { using var cleanup = Cleanup.Start(); await RunAsync(conn, off, cleanup.Token).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is SqlException or InvalidOperationException or OperationCanceledException) { /* the session state is re-read afterwards */ }
                 }
                 return;
             }

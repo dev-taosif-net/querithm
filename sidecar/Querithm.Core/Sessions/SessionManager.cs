@@ -1118,6 +1118,7 @@ public sealed class SessionManager : IAsyncDisposable
                 s.TxState = TxState.Open;
                 s.TxStartedAt = Time.NowMs();
                 s.CommitOutcomeUnknown = false;
+                s.SettleTransactionDoubt();
             }
             else
             {
@@ -1250,7 +1251,7 @@ public sealed class SessionManager : IAsyncDisposable
     /// already failed) leaves the read as it was: unguarded, and no state read on a connection Querithm may not hold.
     /// Where no transaction is left, that state read gives the connection back to the pool, so it is made only with the tab in hand
     /// (<see cref="Session.ExecLock"/>; <paramref name="lockHeld"/> = the caller has it): a run of the tab that has the connection meanwhile
-    /// reads the state itself when it ends.
+    /// reads the state itself when it ends, and says what became of the transaction (<see cref="Session.DoubtTransaction"/>).
     /// </summary>
     public async Task<T> PinnedReadAsync<T>(Session s, PhysicalConnection conn, Func<Task<T>> work, CancellationToken ct, bool lockHeld = false)
     {
@@ -1300,9 +1301,12 @@ public sealed class SessionManager : IAsyncDisposable
                 _notifier.Notify("session.stateChanged", s.State());
                 throw new QuerithmException("txLost", $"{what}, and its connection broke: the transaction that was open on this tab is gone (the server rolled it back).");
             }
+            // Said before the tab is tried for: whoever has it instead finds the word when it ends.
+            if (wasOpen && !guarded) s.DoubtTransaction();
             if (lockHeld || s.ExecLock.Wait(0))
                 try
                 {
+                    s.SettleTransactionDoubt(); // asked right here
                     if (s.Pinned != conn) throw; // a run that ended just now has settled it
                     try { await RefreshTxStateAsync(s, conn, limit.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
@@ -1361,6 +1365,7 @@ public sealed class SessionManager : IAsyncDisposable
                 // A transaction is open: one begun in the editor since, or the one whose COMMIT did not go through after all.
                 // Either way an earlier COMMIT's unknown outcome says nothing about it.
                 s.CommitOutcomeUnknown = false;
+                s.SettleTransactionDoubt();
             }
             s.TxState = TxState.Open;
         }
