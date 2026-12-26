@@ -20,6 +20,7 @@ import { lastStartingBefore } from "./completion/scanner";
 import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
+import { addCommentEnter } from "./commentEnter";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
 import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestRowFocused, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
@@ -36,8 +37,7 @@ import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
 import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields } from "../engines";
 import { lineStart } from "./completion/clientLines";
-import { CHANGED, clientLinesOf, formatBetween, isLiteral, keptParts, sameLiterals, strayQuote } from "./formatParts";
-import { formatOracleScript } from "./oracleFormat";
+import { CHANGED, clientLinesOf, delimitedParts, isLiteral, keptParts, sameLiterals, strayQuote } from "./formatParts";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
 import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
@@ -882,40 +882,12 @@ function scheduleDiagnostics(tabId: string, model: monaco.editor.ITextModel, ski
   );
 }
 
-/** Formats with the bundled sql-formatter in one of its languages (no network, no sidecar). */
-async function formatLocally(text: string, dialect: Dialect, language: "postgresql" | "sqlite" | "mysql" | "duckdb" | "plsql" | "clickhouse"): Promise<{ text: string; error?: string | null }> {
-  const s = useSettings.getState(), stray = strayQuote(text, dialect);
-  if (stray) return { text, error: stray };
-  try {
-    const { format } = await import("sql-formatter");
-    const one = (sql: string) => format(sql, {
-      language, keywordCase: s.keywordCase === "preserve" ? "preserve" : s.keywordCase, tabWidth: s.indentSize,
-      logicalOperatorNewline: "before",
-    });
-    // Oracle: statement by statement, so / lines, PL/SQL units and SQL*Plus lines survive (oracleFormat.ts).
-    const r: { text: string; error?: string | null } = dialect === "oracle" ? formatOracleScript(text, one) : { text: formatBetween(text, keptParts(text, dialect), one) };
-    if (r.error) return { ...r, error: inOneSentence(r.error) };
-    // sql-formatter reads the text with rules of its own. Where they differ from ours, a comment may have become a statement.
-    return sameLiterals(text, r.text, dialect) ? r : { text, error: CHANGED };
-  } catch (e) {
-    return { text, error: inOneSentence(e instanceof Error ? e.message : String(e)) };
-  }
-}
-
-/**
- * sql-formatter's message up to the place it names; its whole grammar comes after that, about 75,000 characters. Before the
- * place it may quote the text it stopped at, with the line breaks in it.
- */
-function inOneSentence(message: string): string {
-  const first = (/^.*? at line \d+ column \d+/s.exec(message)?.[0] ?? message.split("\n", 1)[0]).replace(/\s+/g, " ");
-  return first.length > 160 ? `${first.slice(0, 159)}…` : first;
-}
-
 const warn = async (reason: string) => (await import("../store/ui")).toast("warn", reason);
 
 const STARTS_INSIDE = "The selection starts inside a comment or a string. Select whole statements to format them.";
 const CUTS_NO_SQL = "The selection leaves out a part of a line or of rows that are no SQL. Select whole lines and statements to format them.";
 const BESIDE_COMMENT = "What stands before the selection on its line may be a comment. Select whole lines to format them.";
+const IN_DELIMITERS = "The selection stands between two DELIMITER lines, where Format leaves the text as it is. Select statements outside of them to format them.";
 const HELD: Partial<Record<Token["kind"], string>> = { comment: "a comment", string: "a string", qident: "a quoted name" };
 
 /**
@@ -950,6 +922,8 @@ function cutBySelection(text: string, from: number, to: number, dialect: Dialect
   const end = start + to - from, misplaced = strayQuote(code, dialect, start, end, text.slice(0, from - start));
   if (misplaced) return misplaced;
   const alone = code.slice(start, end), inside = (t: { start: number }) => t.start >= start && t.start < end;
+  // Read alone it would have `;` for its delimiter, and `select 1//` would become a division.
+  if (delimitedParts(code, dialect).some((p) => p.start < start && start < p.end)) return IN_DELIMITERS;
   const lines = clientLinesOf(code, dialect), aloneLines = new Set(clientLinesOf(alone, dialect).map((l) => l.start + start));
   if (lines.some((l) => (l.start < start && start < l.end) || (inside(l) && !aloneLines.has(l.start)))) return CUTS_NO_SQL;
   const there = tokenize(code, dialect).filter((t) => isLiteral(t) && inside(t)), here = tokenize(alone, dialect).filter(isLiteral);
@@ -978,15 +952,10 @@ export async function formatText(text: string, dialect: Dialect): Promise<{ text
     if (last?.open && !keptParts(text, dialect).some((p) => p.start <= last.start && last.end <= p.end)) return { text, error: "The last comment has no end. Close it with */ to format the text." };
   }
   switch (dialect) {
-    case "pg":
-    case "cockroachDb":
-      return formatLocally(text, dialect, "postgresql");
-    case "sqlite": return formatLocally(text, dialect, "sqlite");
-    case "mySql": return formatLocally(text, dialect, "mysql");
-    case "duckDb": return formatLocally(text, dialect, "duckdb");
-    // Oracle: sql-formatter's PL/SQL language on each SQL statement; PL/SQL units and / lines as written (D4 S06).
-    case "oracle": return formatLocally(text, dialect, "plsql");
-    case "clickHouse": return formatLocally(text, dialect, "clickhouse");
+    case "pg": case "cockroachDb": case "sqlite": case "mySql": case "duckDb": case "oracle": case "clickHouse": {
+      const [lib, { formatLocally }] = await Promise.all([import("sql-formatter"), import("./localFormat")]);
+      return formatLocally(text, dialect, { keywordCase: s.keywordCase, tabWidth: s.indentSize }, lib);
+    }
     // sql-formatter with a dialect of ours, on stand-ins for what it cannot read (cqlFormat.ts, Phase D8 S6).
     case "cql": {
       const stray = strayQuote(text, dialect);
@@ -1086,7 +1055,9 @@ export function installProviders() {
         }
         const r = await formatText(selected, ctx.dialect);
         if (r.error) {
-          await warn(r.error);
+          // Once more where it stands, so that the message has the script's own line and column.
+          const where = "\n".repeat(range.startLineNumber - 1) + " ".repeat(range.startColumn - 1);
+          await warn((await formatText(where + selected, ctx.dialect)).error ?? r.error);
           return [];
         }
         // Most formatters drop the blanks around the text. Without them two words would join, or the next statement the line, even behind
@@ -1247,7 +1218,8 @@ export function installProviders() {
     lastDiagnosed.delete(key);
     // M4: the token cache keeps the texts it lexed; drop those no open model still has (matched by length, cheap).
     const live = new Set<number>();
-    for (const m of monaco.editor.getModels()) if (!m.isDisposed()) live.add(m.getValueLength());
+    // Not the plain ones: the closed tab's quick-diff baseline can still be there, as long as its text, and is never lexed.
+    for (const m of monaco.editor.getModels()) if (!m.isDisposed() && m.getLanguageId() !== "plaintext") live.add(m.getValueLength());
     retainTokenStreams((n) => live.has(n));
     cancelTier2(key);
     rpc("lang.forget", { docId: key }).catch(() => {});
@@ -1269,6 +1241,7 @@ export function installProviders() {
           }
         : undefined;
     addCommentMenu(editor, chords);
+    addCommentEnter(editor, monaco.KeyCode.Enter);
     editor.addAction({
       id: "querithm.surroundWith", label: "Surround With…", ...(chords ? { keybindings: chords.surround } : {}),
       precondition: "!editorReadonly", contextMenuGroupId: "1_modification", contextMenuOrder: 9,

@@ -40,14 +40,35 @@ public class BatchReadAloneTests
     [InlineData("SELECT 1 /*M! + ' /* */ ; DROP TABLE t; -- ' */", 1)]
     [InlineData("SELECT 1 /*M!100100 + ' /* */ ; DROP TABLE t; -- ' */", 1)]
     [InlineData("SELECT 1;\nSELECT 1 /*M! + ' /* */ ; DROP TABLE t; -- ' */", 2)]
-    // A delimiter that is also a command of the client ends the statement and makes the rest of its line the client's.
-    [InlineData("DELIMITER \\!\nSELECT 1 \\! SELECT 'x\n' ; DROP TABLE t; -- '", 3)]
+    // A delimiter that is also a command of the client only ends the statement: the rest of its line is SQL.
+    [InlineData("DELIMITER prompt\nSELECT 1 prompt SELECT 'x\n' ; DROP TABLE t; -- '", 3)]
     [InlineData("DELIMITER prompt\nprompt SELECT 'x\n' ; DROP TABLE t; -- '", 3)]
     [InlineData("DELIMITER source\nSELECT 1\nsource SELECT /* \n */ 2; DROP TABLE t; /* */", 4)]
     public void A_drop_that_the_text_before_it_hides_is_asked_about_on_mysql(string text, int line)
     {
         Assert.Equal(line, Assert.Single(My.Classify(text).Destructive, f => f.Rule == "drop").Line);
         Assert.Contains(TiDb.Classify(text).Destructive, f => f.Rule == "drop");
+    }
+
+    /// <summary>
+    /// mysql refuses a delimiter that holds a backslash and keeps the one it has. So the <c>\!</c> below stands in the text that is sent, where
+    /// no server has a token for it: it refuses the text there, and the DROP behind it does not run. One behind a delimiter that counts is asked about.
+    /// </summary>
+    [Theory]
+    [InlineData("DELIMITER \\!\n")]
+    [InlineData("\\d \\!\n")]
+    [InlineData("")]
+    public void A_delimiter_with_a_backslash_is_none(string line)
+    {
+        const string sent = "SELECT 1 \\! SELECT 'x\n' ; DROP TABLE t; -- '";
+        foreach (IDialectService language in new IDialectService[] { My, TiDb })
+        {
+            var batch = Assert.Single(language.Classify(line + sent).Batches);
+            Assert.Equal(sent, (line + sent).Substring(batch.StartOffset, batch.Length));
+            var c = language.Classify(line + "SELECT 1 \\! it's\n; DROP TABLE t \\!");
+            Assert.Equal(2, c.Batches.Length);
+            Assert.Single(c.Destructive, f => f.Rule == "drop");
+        }
     }
 
     const string TiDbBefore = "SELECT 1 /*T![x] -- */ '\n */;";
@@ -115,7 +136,7 @@ public class BatchReadAloneTests
 
     /// <summary>A plan sends each statement by itself too, behind an EXPLAIN.</summary>
     [Theory]
-    [InlineData("DELIMITER \\!\nSELECT 1 \\! SELECT 'x\n' ; DROP TABLE t; -- '", MySqlPlans.DelimiterRefusal)]
+    [InlineData("DELIMITER prompt\nSELECT 1 prompt SELECT 'x\n' ; DROP TABLE t; -- '", MySqlPlans.DelimiterRefusal)]
     [InlineData("DELIMITER prompt\nprompt SELECT 'x\n' ; DROP TABLE t; -- '", MySqlPlans.DelimiterRefusal)]
     [InlineData("SELECT 1 /*M! + ' /* */ ; DROP TABLE t; -- ' */", MySqlPlans.ReadingRefusal)]
     [InlineData("DELIMITER $$\nSELECT 1$$\nSELECT 2$$", null)]
@@ -129,7 +150,7 @@ public class BatchReadAloneTests
 
     /// <summary>TiDB runs what is in its comment, so a text gets no plan when any reading of a statement as it is sent shows one.</summary>
     [Theory]
-    [InlineData("DELIMITER \\!\nSELECT 1 \\! SELECT 'x\n' /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , 'y'")]
+    [InlineData("DELIMITER prompt\nSELECT 1 prompt SELECT 'x\n' /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , 'y'")]
     [InlineData("SELECT 'x\\' /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , 'y\\', 'z'")]
     [InlineData("SELECT \"'\" /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , '\"'")]
     public void A_plan_on_tidb_sees_every_executable_comment(string text)

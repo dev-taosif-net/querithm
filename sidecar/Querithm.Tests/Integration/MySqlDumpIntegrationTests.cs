@@ -110,4 +110,20 @@ public sealed class MySqlDumpIntegrationTests
         if (withPoint == null) Assert.Equal(ExecState.Failed, (await Execute(h, sid, "SELECT 1.5e-- 7\n AS x")).State);
         else Assert.Equal(withPoint, await Value(h, sid, "SELECT 1.5e-- 7\n AS x"));
     }
+
+    /// <summary>No server has a token for the client's <c>\!</c>: it refuses the batch there, and nothing behind it runs. The guard asks nothing for that reason.</summary>
+    [IntegrationTheory]
+    [InlineData("mysql")]
+    [InlineData("mysql97")]
+    [InlineData("mariadb")]
+    public async Task A_client_command_in_a_statement_stops_it(string product)
+    {
+        var (h, _, sid) = await MySqlIntegrationTests.OpenAsync(product);
+        await using var _ = h;
+        Assert.Equal(ExecState.Done, (await Execute(h, sid, "DROP TABLE IF EXISTS zz_client; CREATE TABLE zz_client (id INT)")).State);
+        foreach (var line in new[] { "", "DELIMITER \\!\n" })
+            Assert.Equal(ExecState.Failed, (await Execute(h, sid, line + "SELECT 1 \\! SELECT 'x\n' ; DROP TABLE zz_client; -- '")).State);
+        Assert.Equal("1", await Value(h, sid, "SELECT COUNT(*) AS x FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'zz_client'"));
+        await Execute(h, sid, "DROP TABLE zz_client");
+    }
 }

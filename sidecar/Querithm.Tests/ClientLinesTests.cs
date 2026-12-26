@@ -96,6 +96,15 @@ public sealed class ClientLinesTests
         Assert.Single(new MySqlLanguageService().Classify(text).Destructive);
     }
 
+    /// <summary>What a script is sent as: <c>\d</c> cuts it as DELIMITER does, and neither line goes to the server. Behind code it is no command of its own: the server refuses the text.</summary>
+    [Theory]
+    [InlineData("\\d //\nselect 1;select 2//\n\\d ;\nselect 3;", new[] { "select 1;select 2", "select 3" })]
+    [InlineData("delimiter //\nselect 1//\n\\d ;\nselect 2;select 3;", new[] { "select 1", "select 2", "select 3" })]
+    [InlineData("select 1; \\d $$\r\nselect 2;select 3$$", new[] { "select 1", "select 2;select 3" })]
+    [InlineData("select 1 \\d //\n;select 2;", new[] { "select 1 \\d //", "select 2" })]
+    public void Mysql_scripts_are_cut_by_the_short_form_of_delimiter_too(string text, string[] statements) =>
+        Assert.Equal(statements, MySqlSplitter.Split(text).Select(st => text[st.Start..st.End]));
+
     /// <summary>The guard reports a real DELETE below such a line, and none that stands in a comment there.</summary>
     [Theory]
     [MemberData(nameof(CaseNames))]
@@ -111,9 +120,12 @@ public sealed class ClientLinesTests
     [InlineData("pg", "\\echo it's\nALTER ROLE a PASSWORD 'geheim';")]
     [InlineData("cockroachDb", "\\echo it's\nALTER ROLE a WITH PASSWORD 'geheim';")]
     [InlineData("mySql", "\\! echo it's\nSELECT 1;\nALTER USER a IDENTIFIED BY 'geheim';")]
+    [InlineData("mySql", "delimiter //\nselect 1//\nsource it's.sql\n//\nALTER USER a IDENTIFIED BY 'geheim'//\ndelimiter ;")]
+    [InlineData("mySql", "\\d //\nselect 1//\nsource it's.sql\n//\nALTER USER a IDENTIFIED BY 'geheim'//\n\\d ;")]
     [InlineData("oracle", "REM it's\nALTER USER a IDENTIFIED BY \"geheim\";")]
     [InlineData("duckDb", ".print it's\nSELECT 1;\nCREATE SECRET s (TYPE s3, SECRET 'geheim');")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n;\nCREATE USER a IDENTIFIED BY 'geheim';")]
+    [InlineData("clickHouse", "INSERT INTO t FORMAT \"TSV\"\n1\tit's\n;\nCREATE USER a IDENTIFIED BY 'geheim';")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\ta\n\nCREATE USER a IDENTIFIED BY 'geheim';")] // no ';' behind the rows: the server reads it as one of them
     [InlineData("clickHouse", "INSERT INTO t FORMAT CSV\n1,\"a\nCREATE USER a IDENTIFIED BY 'geheim';")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n\nCREATE USER a\nIDENTIFIED BY 'geheim';")]

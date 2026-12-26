@@ -561,8 +561,9 @@ public class MySqlDataCompare : IDataCompareDialect
         if (statements.Count == 0) return "The query is empty.";
         if (statements.Count > 1) return "A compared query must be exactly one statement.";
         var code = statements[0];
-        while (code[^1].IsP(";")) code.RemoveAt(code.Count - 1);
-        if (code.Exists(t => t.IsP(";"))) return "A compared query must be exactly one statement.";
+        while (code.Count > 0 && code[^1].IsP(";")) code.RemoveAt(code.Count - 1);
+        // Under a DELIMITER of its own a statement may hold others, which the server runs: `select 1 a) q; drop table t; …`.
+        if (code.Count == 0 || code.Exists(t => t.IsP(";"))) return "A compared query must be exactly one statement.";
         if (!(code[0].Is("SELECT") || code[0].Is("WITH") || code[0].Is("TABLE") || code[0].Is("VALUES") || code[0].Text == "("))
             return "A compared query must be a SELECT (or TABLE / VALUES).";
         var verb = MySqlLanguageService.Verb(code);

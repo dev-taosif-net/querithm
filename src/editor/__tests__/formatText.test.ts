@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { Dialect } from "../../ipc/contract";
 
 vi.mock("../monaco", () => ({ monaco: { languages: { CompletionItemKind: {} } } }));
 vi.mock("../editors", () => ({ tabIdOfModel: () => "t1", modelOwner: (k?: string) => k, onEditorCreated: () => {}, onModelContent: () => {} }));
@@ -6,6 +7,9 @@ const rpc = vi.fn();
 vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => rpc(...a), onNotify: () => () => {}, shell: {}, RpcError: class extends Error {} }));
 
 const { formatText } = await import("../providers");
+const { namesIn } = await import("../formatNames");
+const { wholeOperators } = await import("../formatOperators");
+const { tokenize } = await import("../completion/lexer");
 
 // The formatter loads on the first format; here before the tests, so that none of them waits for the disk in its 5 s.
 beforeAll(async () => { await import("sql-formatter"); }, 60_000);
@@ -85,7 +89,7 @@ describe("formatText per engine", () => {
     expect(rpc).not.toHaveBeenCalled();
   });
 
-  // D4 S06: Oracle formats statement by statement (oracleFormat.ts).
+  // D4 S06: Oracle formats statement by statement (localFormat.ts).
   it("oracle keeps q'' literals, binds and every / line alone on its line; formats only plain SQL, never asks the sidecar", async () => {
     rpc.mockClear();
     const src = "select q'[it's; /]' a, :b from dual where x = 1;\ncreate or replace procedure p as begin dbms_output.put_line('x'); end;\n/\nselect 2 from dual\n/\n";
@@ -110,8 +114,275 @@ describe("formatText per engine", () => {
   });
 });
 
+// The library reads names and literals with patterns of its own (localFormat.ts): each of these came out changed, or refused the script.
+describe("Format puts every name and literal back as it was written", () => {
+  const same = (text: string) => text.replace(/\s+/g, "");
+  /** The words of `text` that `out` has in another case. */
+  const recased = (text: string, out: string) => { const now = out.match(/\w+/g)!; return text.match(/\w+/g)!.filter((w, i) => w !== now[i]); };
+
+  it.each([
+    "select d, m, name, type, t.key, s from s where name = 'a' order by key, format", "select a name, b as type, count() events from events e join data d on e.key = d.key",
+    "select start, end, desc, limit, offset, order from data where end > start and offset > 1 order by end, desc", "select format('{}', a), url(b), hash(c) x from url('u', CSV) s3",
+    "select top, sample, final, settings from server where (query, role) in (select query, role from roles)", "select sum(d) over (partition by host order by time) change from metrics",
+    "select a from t where date > today() - interval 1 day group by data, key having level > 1 limit 1 by name", "with data as (select 1 as n) select n + 1, m.n[key] from data, memory m",
+    "alter table events add column name String default 'x' after key", "alter table events drop column name, rename column type to kind", "drop table if exists data", "insert into data (key, name, type) values (1, 'x', 2)",
+    "create table events (key String, name String default 'x', type UInt8 comment 'y', d Date) engine = Memory", "create materialized view data to events as select key, name from source",
+    "create table t (key String, d Date) engine = MergeTree partition by d primary key key order by (key, d) ttl d + interval 1 month settings index_granularity = 1",
+  ])("clickHouse keeps the case of names, where a word is a keyword elsewhere too: %s", async (text) => {
+    const r = await formatText(`${text};`, "clickHouse");
+    expect(r.error).toBeFalsy();
+    expect(same(r.text).toLowerCase()).toBe(same(`${text};`).toLowerCase());
+    const KEYWORDS = "select from where order by group having limit as and in is null with join on over partition interval insert into values alter table add column default after drop rename to if exists create engine comment materialized view primary key ttl settings".split(" ");
+    expect(recased(text, r.text).filter((w) => !KEYWORDS.includes(w))).toEqual([]);
+    expect(r.text).toMatch(/^(SELECT|WITH|ALTER TABLE|DROP TABLE|INSERT INTO|CREATE)\b/);
+    expect((await formatText(r.text, "clickHouse")).text).toBe(r.text);
+  });
+  it("clickHouse writes its keywords in capitals and keeps a name between them", async () => {
+    const r = await formatText("select key, name from events final sample 0.1 where key = 1 order by name desc nulls last limit 5 offset 3 settings max_threads = 1 format JSON;", "clickHouse");
+    expect(r.text.replace(/\s+/g, " ")).toBe("SELECT key, name FROM events FINAL SAMPLE 0.1 WHERE key = 1 ORDER BY name DESC NULLS LAST LIMIT 5 OFFSET 3 SETTINGS max_threads = 1 FORMAT JSON;");
+    const ddl = await formatText("create table if not exists events (key String default 'x' codec(ZSTD), type UInt8) engine = Memory order by key; optimize table data final;", "clickHouse");
+    expect(ddl.text.replace(/\s+/g, " ")).toBe("CREATE TABLE IF NOT EXISTS events (key String DEFAULT 'x' CODEC (ZSTD), type UInt8) ENGINE = Memory ORDER BY key; OPTIMIZE TABLE data FINAL;");
+  });
+  it("clickHouse keeps a tuple's element and a nested comment", async () => {
+    const r = await formatText("select (1, 2).1, a.2 /* a /* b */ c */ from t;", "clickHouse");
+    expect(r.error).toBeFalsy();
+    for (const s of ["(1, 2).1", "a.2", "/* a /* b */ c */"]) expect(r.text).toContain(s);
+  });
+  // A server with lower_case_table_names=0 has them as two tables. MySQL 8 reserves `groups` and `system`, MariaDB does not.
+  it("mySql keeps the case of a table's name that is a word of the language", async () => {
+    const r = await formatText("select rank from groups g join handler on g.a = handler.a; update system set a = 1; insert into help values (1); select a from t limit 1 offset 2;", "mySql");
+    expect(r.error).toBeFalsy();
+    for (const s of ["groups g", "JOIN handler ON", "UPDATE system", "help\nVALUES", "OFFSET"]) expect(r.text).toContain(s);
+  });
+
+  // Review 2026-12-26: a name in capitals in one place and as written in another is worse than capitals in both.
+  it.each(["groups", "system", "handler", "help", "offset", "reset", "execute"])("mySql writes the table %s alike in every place", async (name) => {
+    const text = `create table if not exists ${name} (a int); create index i on ${name} (a); create table b (a int, foreign key (a) references ${name} (a)); create table c like ${name};
+insert into ${name} values (1); insert ignore ${name} (a) values (1); select * from b, ${name} where 1; select ${name}.a from b join ${name} using (a); update b, ${name} set b.a = 1; update ${name} h set h.a = 1; update ignore ${name} h, b set h.a = 1; delete ${name} from ${name} join b on 1; delete b, ${name} from b join ${name};
+delete from b using b join ${name}; lock tables b read, ${name} write; rename table ${name} to d, d to ${name}; alter table b rename to ${name}; truncate ${name}; describe ${name}; drop index i on ${name}; drop table if exists b, ${name};
+create trigger ${name} after insert on ${name} for each row set @a = 1; drop trigger ${name}; with ${name} (n) as (select 1), c as (select 1), ${name} (n) as (select 2) select * from ${name}; grant select on ${name} to u; create view ${name} as select 1;`;
+    const r = await formatText(text, "mySql");
+    expect(r.error).toBeFalsy();
+    const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w.toLowerCase() === name);
+    expect(words(r.text)).toEqual(words(text));
+  });
+  it("mySql still writes the words around a table's name in capitals", async () => {
+    const r = await formatText("insert into t values (1) on duplicate key update a = 1; show columns from t; create table a (b timestamp default 1 on update current_timestamp, foreign key (b) references c (d) on delete cascade) engine = innodb; select rank() over (order by a groups between 1 preceding and current row) from t; drop user if exists u;", "mySql");
+    for (const s of ["ON DUPLICATE KEY UPDATE", "SHOW COLUMNS", "ON UPDATE", "ON DELETE CASCADE", "GROUPS BETWEEN", "DROP USER"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+  it.each(["totals", "cube", "fill", "ties", "rollup", "recursive", "execute", "global", "full", "all"])("clickHouse writes the query %s alike where it is named and read", async (name) => {
+    const text = `with ${name} as (select 1 a) select * from ${name}; create view v as with ${name} as (select 1 a) select a from t join ${name} on 1; select a from t global any left join ${name} using (a); insert into ${name} values (1); grant select on data.* to ${name};`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name);
+    expect(words(r.text)).toHaveLength(words(text).length - (name === "global" ? 1 : 0));
+  });
+  it.each(["type", "source", "host", "first", "comment", "order", "index", "database", "query", "table", "setting", "interval"])("clickHouse writes the column %s alike in a check, an index and a key", async (name) => {
+    const text = `create table t (${name} Int8, b String materialized ${name}, constraint c check ${name} = 1, constraint d assume ${name} > 1, index i ${name} type minmax granularity 1, index j (${name}) type minmax, index k lower(${name}) type minmax, index l (a, ${name}) type minmax) engine = MergeTree partition by ${name} order by ${name}; alter table t add constraint c check ${name} = 1; alter table t add index i ${name} type minmax; alter table t update a = 1, ${name} = 2 where b = 1; optimize table t deduplicate by a, ${name}, b;`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, own = ({ type: 5, order: 1, index: 5, table: 5 } as Record<string, number>)[name] ?? 0; // where the word is the keyword
+    expect(count(r.text)).toBe(count(text) - own);
+    for (const s of ["CHECK", "MATERIALIZED", "TYPE minmax", "CONSTRAINT c", "INDEX i", "PARTITION BY", "ORDER BY"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+    const columns = await formatText("create table t (index Tuple(type String, v Int8), constraint String, key UInt8) engine = Memory; alter table t modify column a remove comment; alter table t drop index i settings mutations_sync = 1; check table t;", "clickHouse");
+    for (const s of ["index Tuple", "constraint String", "key UInt8", "REMOVE COMMENT", "SETTINGS", "CHECK TABLE t"]) expect(columns.text.replace(/\s+/g, " ")).toContain(s);
+  });
+  it.each(["show", "remove", "modify", "drop", "check", "view", "host", "type", "comment", "interval"])("clickHouse writes the column %s alike before a clause and behind an index's name in quotes or behind IF NOT EXISTS", async (name) => {
+    const text = `create table t (a Int8 alias ${name} comment 'y', b Int8 materialized ${name}, index \`m\` ${name} type minmax) engine = MergeTree partition by ${name} order by ${name} primary key ${name} sample by ${name} ttl d + interval 1 day settings x = 1;
+create table u (a Int8) engine = MergeTree order by ${name} comment 'z'; alter table t modify column ${name} comment 'x'; alter table t drop column ${name} settings x = 1;
+alter table t add index if not exists i ${name} type minmax; alter table t add index "i" ${name} type minmax; optimize table t deduplicate by a, ${name} settings x = 1; check table ${name} partition 1;`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, own = ({ drop: 1, modify: 1, check: 1, type: 3, comment: 3, interval: 1 } as Record<string, number>)[name] ?? 0; // where the word is the keyword
+    expect(count(r.text)).toBe(count(text) - own);
+    for (const s of [`INDEX \`m\` ${name} TYPE minmax`, `ADD INDEX IF NOT EXISTS i ${name} TYPE minmax`, `ADD INDEX "i" ${name} TYPE minmax`]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+  it("clickHouse keeps the case of a tuple whose element is read by its number", async () => {
+    const r = await formatText("select source.1, limit.2, interval.1, a.type.1 from t order by source.1 limit 5", "clickHouse");
+    expect(r.error).toBeFalsy();
+    for (const s of ["source.1", "limit.2", "interval.1", "a.type.1", "ORDER BY source.1 LIMIT 5"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+    expect((await formatText("select case when a then.5 else.3 end from t", "clickHouse")).error).toBeFalsy(); // a number beside a word of CASE
+  });
+  it("clickHouse tells a column named interval from an interval", async () => {
+    const text = "create table t (interval String, a Int8, interval2 Int8) engine = MergeTree order by interval; create table u (a Int8, interval LowCardinality(String) comment 'x') engine = Memory; select interval, count() from t group by interval order by interval desc limit 1; select interval as day, interval \"b\" from t; alter table t modify column interval String, comment column interval 'x', comment column if exists interval 'x', rename column interval to day; create table interval (interval Array(Int8)) engine = MergeTree order by interval[1]; insert into interval (interval) values ([1]); create view interval (a Int8) as select 1 a; create table v (day Date, interval Int8) engine = MergeTree order by interval ttl day + toIntervalMonth(1); select i.a from interval window n as (order by a);";
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    expect(r.text).not.toContain("INTERVAL");
+    for (const s of ["GROUP BY interval ORDER BY interval DESC LIMIT 1", "ENGINE = MergeTree ORDER BY interval"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+    const kept = await formatText("select d + interval 1 day, d + interval n days, d + interval t.n hour, d + interval toUInt8(n + (1)) month, d + interval '1 day', d + interval (n) day, d + interval {n:UInt8} day from t;", "clickHouse");
+    expect(kept.text.split("INTERVAL")).toHaveLength(8);
+  });
+  it.each(["ttl", "limit", "end", "first", "comment", "order"])("clickHouse keeps the case of the column %s in an interval's value", async (name) => {
+    const text = `create table t (d DateTime, ${name} UInt32) engine = MergeTree order by d ttl d + interval ${name} * 60 second; alter table t delete where d < now() - interval ${name} + 1 day; select d + interval ${name}::UInt32 minute, d - interval a[1] - ${name} hours, d + interval 5 * ${name} day, d + interval ${name} div 60 minute, d + interval ${name} * cfg.1 hour, d + interval ${name} h from t;`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const count = (s: string, w: string) => s.split(/[^A-Za-z]+/).filter((x) => x === w).length;
+    expect(count(r.text, name)).toBe(count(text, name) - (name === "ttl" || name === "order" ? 1 : 0)); // where the word is the keyword
+    expect(count(r.text, "INTERVAL")).toBe(8);
+  });
+  it("clickHouse still writes the verbs of ALTER, of rights and of a view in capitals", async () => {
+    const r = await formatText("alter table t (drop column a), (modify column b remove comment); alter table t drop column a, modify order by (a, b), reset setting y; grant show tables, create table on d.* to u; create materialized view v to t as select 1; exists temporary table t;", "clickHouse");
+    for (const s of ["DROP COLUMN a", "MODIFY COLUMN b REMOVE COMMENT", "MODIFY ORDER BY", "RESET SETTING y", "GRANT SHOW TABLES, CREATE TABLE ON", "CREATE MATERIALIZED VIEW v TO t", "EXISTS TEMPORARY TABLE t"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+  it("clickHouse and mySql read many brackets that nothing closes once", () => {
+    for (const d of ["clickHouse", "mySql"] as const) {
+      const T = tokenize("with a ( ".repeat(20_000), d), from = performance.now();
+      namesIn(T, d);
+      expect(performance.now() - from).toBeLessThan(5_000); // took 45 s: read to the end from each bracket; now about 20 ms
+    }
+  }, 120_000);
+  it.each(["pg", "cockroachDb", "duckDb", "sqlite", "oracle", "clickHouse"] as const)("%s refuses a script where two names have no closing quote", async (dialect) => {
+    const text = 'select "a, b from t;\nselect "c", "d from u;';
+    expect(await formatText(text, dialect)).toMatchObject({ text, error: expect.stringMatching(/./) as string });
+  });
+  it("clickHouse still writes WITH's own words in capitals", async () => {
+    const r = await formatText("select a, sum(b) from t group by a with totals; with recursive r as (select 1) select * from r; select a from t order by a with fill from 1 to 10; select a from t limit 1 with ties; insert into table function file('x', CSV) select 1; select 1 into outfile 'x';", "clickHouse");
+    for (const s of ["WITH TOTALS", "WITH RECURSIVE", "WITH FILL FROM 1 TO 10", "WITH TIES", "INSERT INTO TABLE FUNCTION", "INTO OUTFILE"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+
+  it.each(["pg", "cockroachDb", "duckDb"] as const)("%s keeps a string that goes on on the next line there", async (dialect) => {
+    for (const value of ["'a'\n'b'", "'a'\n  'it''s'\n'c'", "'a' -- one\n'b'", "E'a\\'\n'\n'b'"]) {
+      const text = `select ${value} as c, 'd' from t;`, r = await formatText(text, dialect);
+      expect(r.error, value).toBeFalsy();
+      expect(r.text).toContain(`${value} AS c,\n`);
+      expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    }
+  });
+  it.each(["pg", "cockroachDb"] as const)("%s formats a script with an n'…'", async (dialect) => {
+    const r = await formatText("select n'x  y', N'z', b'01', x'ff', U&'d\\0061t' from t; select 2;", dialect);
+    expect(r.error).toBeFalsy();
+    for (const s of ["n'x  y'", "N'z'", "b'01'", "x'ff'", "U&'d\\0061t'"]) expect(r.text).toContain(s);
+  });
+  it.each(["pg", "cockroachDb", "duckDb", "sqlite", "oracle", "clickHouse", "mySql"] as const)("%s formats a script with a quoted name over two lines, wherever it stands", async (dialect) => {
+    const q = dialect === "mySql" ? "`" : '"', eol = dialect === "sqlite" ? "\r\n" : "\n", name = `${q}b${eol}  c${q}`;
+    const r = await formatText(`select 1;\nselect ${name}, a from ${name} where x = 'y';`, dialect);
+    expect(r).toEqual({ text: `SELECT\n    1;\n\nSELECT\n    ${name},\n    a\nFROM\n    ${name}\nWHERE\n    x = 'y';` });
+    expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    // The line of an error counts the name's own lines; a name without an end is still an error.
+    const bad = await formatText(`select ${name} from t;\nselect (1 from t;`, dialect);
+    expect(bad.error).toMatch(/line 3\b/);
+    expect((await formatText(`select a from t;\nselect ${q}b from t;`, dialect)).error).toBeTruthy();
+  });
+  it("oracle formats a statement with a q'[…]' over two lines", async () => {
+    for (const value of ["q'[a\n  it's; b]'", "nq'!a\nb!'", "Q'{a\n/\n}'"]) {
+      const r = await formatText(`select ${value} x, 1 from dual;`, "oracle");
+      expect(r.error).toBeFalsy();
+      expect(r.text).toBe(`SELECT\n    ${value} x,\n    1\nFROM\n    dual;`);
+    }
+  });
+  it("oracle leaves WITH FUNCTION behind INSERT as written, and formats a query named function", async () => {
+    const unit = "insert /*+ with_plsql */ into t with function f return number is begin return 1; end; select f from dual\n/\n";
+    expect((await formatText(`${unit}select 1 from dual;`, "oracle")).text).toBe(`${unit}\nSELECT\n    1\nFROM\n    dual;`);
+    const r = await formatText("with function as (select 1 a from dual) select a from function; select 2 from dual;", "oracle");
+    expect(r.error).toBeFalsy();
+    expect(r.text.toUpperCase()).toMatch(/^WITH\s+FUNCTION\s+AS \(\s+SELECT\s+1 A\s+FROM\s+DUAL\s+\)\s+SELECT\s+A\s+FROM\s+FUNCTION;\s+SELECT\s+2\s+FROM\s+DUAL;$/);
+  });
+  it("clickHouse formats a name with an escaped quote", async () => {
+    expect((await formatText('select "a\\"b" from t;', "clickHouse")).text).toBe('SELECT\n    "a\\"b"\nFROM\n    t;');
+  });
+  it("mySql leaves what stands between \\d // and \\d ; as written", async () => {
+    const part = "\\d //\nselect 1//\ncreate procedure p() begin select 2; end//\n\\d ;";
+    expect((await formatText(`select 1,2;\n${part}\nselect 3,4;`, "mySql")).text).toBe(`SELECT\n    1,\n    2;\n${part}\nSELECT\n    3,\n    4;`);
+  });
+  it("oracle formats a statement with a quoted bind", async () => {
+    expect((await formatText('select a from t where b = :"Q x";', "oracle")).text).toBe('SELECT\n    a\nFROM\n    t\nWHERE\n    b = :"Q x";');
+  });
+
+  // Oracle's and what stands between a client's lines is laid out piece by piece.
+  it.each([["pg", "\\echo a"], ["cockroachDb", "\\echo a"], ["mySql", "system a"], ["sqlite", ".print a"], ["duckDb", ".print a"], ["oracle", "PROMPT a"], ["clickHouse", "insert into t format TSV\n1;"]] as const)(
+    "%s counts the lines and columns of an error from the top of the script", async (dialect, line) => {
+      for (const [bad, what] of [["select 'x', (1 from t;", '";"'], ["select 'x', q from", null], ["select 'x' 'y", null]] as const) {
+        const text = `select 1 from dual;\n${line}\nselect 2 from dual;\n  ${bad}`, r = await formatText(text, dialect);
+        if (what || r.error) expect(r.error, bad).toMatch(new RegExp(`^Parse error: Unexpected ${what ?? ".*"} at line ${dialect === "clickHouse" ? 5 : 4} column \\d+$`));
+        if (what) expect(r.error).toMatch(/column 24$/);
+        expect(r.text).toBe(r.error ? text : r.text);
+      }
+    });
+});
+
 // A line that is no SQL holds an apostrophe that begins no string. Read as one, it ended at the comment's own apostrophe, and the
 // rest of the comment came out as a statement of its own.
+describe("Format leaves every operator whole", () => {
+  const inOneLine = (text: string) => text.replace(/\s+/g, " ");
+  // What each engine has beside `= < > + -`; the lexer reads most of the longer ones as two.
+  it.each([
+    ["pg", "<<#>> *<> *= <-> <=> <#> <+> |=| <<->> <<<-> ~>=~ &&& && @> <@ @@ @@@ @? ?| ?& ? #- #> #>> -> ->> ^@ <% %> -|- &< &> <<| |>> ~~ !~~* !~* === ` ||- %- &~ @-"],
+    ["cockroachDb", "<-> <=> <#> // <<= >>= && @> <@ @@ ?| ?& ? #- #> #>> -> ->> ~* !~ !~* || << >>"],
+    ["duckDb", "&& <-> <=> @> <@ ^@ // ** ~~ !~~ ~~~ !~~* ~~* !~ ~* == || << >> >>= <<= -> ->> === %- &~ ||-"],
+    ["sqlite", "->> -> || == != <> <= >= << >> % &"],
+    ["mySql", "<=> ->> -> || && != <> <= >= << >> % ^"],
+    ["oracle", "<-> <=> <#> || ** != ^= <> <= >="],
+    ["clickHouse", "<=> || == != <> <= >= -> %"],
+  ] as const)("%s", async (dialect, operators) => {
+    for (const op of operators.split(" ")) for (const text of [`select a from t where b ${op} c;`, `select a from t where b${op}c;`]) {
+      const r = await formatText(text, dialect);
+      expect([text, r.error, inOneLine(r.text)]).toEqual([text, undefined, `SELECT a FROM t WHERE b ${op} c;`]);
+      expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    }
+  });
+  it.each(["pg", "cockroachDb", "duckDb", "sqlite", "mySql", "oracle", "clickHouse"] as const)("%s takes a minus behind an operator for the number's", async (dialect) => {
+    const r = await formatText("select a from t where b=-1 and c<=-2 and d*-1>e - -1;", dialect);
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = -1 AND c <= -2 AND d * -1 > e - -1;"]);
+  });
+  // PostgreSQL's scanner: a run of signs is one operator, whose last + and - are its own only with one of ~ ! @ # % ^ & | ` ? in it. DuckDB 1.5.6 was asked and does the same.
+  it.each([["pg", "+-*/<>=~!@#%^&|`?"], ["duckDb", "+-*/<>=~!@%^&|`"]] as const)("%s cuts a run of signs as its server does", async (dialect, signs) => {
+    let seed = 7;
+    const random = (n: number) => { seed = (seed + 0x6d2b79f5) | 0; let x = Math.imul(seed ^ (seed >>> 15), 1 | seed); x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x; return ((x ^ (x >>> 14)) >>> 0) % n; };
+    const cut = (run: string): string[] => {
+      let op = run;
+      if (!/[~!@#%^&|`?]/.test(op)) while (op.length > 1 && /[+-]$/.test(op)) op = op.slice(0, -1);
+      return op === run ? [op] : [op, ...cut(run.slice(op.length))];
+    };
+    for (let i = 0; i < 400; i++) {
+      const run = Array.from({ length: 1 + random(6) }, () => signs[random(signs.length)]).join("");
+      if (run.includes("--") || run.includes("/*") || run.includes("*/")) continue;
+      const r = await formatText(`select a from t where b${run}c`, dialect);
+      expect([run, r.error, inOneLine(r.text)]).toEqual([run, undefined, `SELECT a FROM t WHERE b ${cut(run).join(" ")} c`]);
+    }
+  });
+  it("reads a long run of signs once", () => {
+    const text = `a ${"+-".repeat(100_000)} b`, T = tokenize(text, "pg"), from = performance.now();
+    expect(wholeOperators(text, T, "pg")).toHaveLength(200_002);
+    expect(performance.now() - from).toBeLessThan(5_000); // about 30 ms; read to the run's end from each sign it would be minutes
+  }, 60_000);
+  it.each([["cockroachDb", "a <<#>> b"], ["mySql", "a==b"], ["mySql", "a=>b"], ["sqlite", "a<=>b"], ["sqlite", "a&&b"], ["clickHouse", "a%%b"]] as const)("%s refuses a script with an operator that nobody listed: %s", async (dialect, sql) => {
+    const text = `select 1;\nselect ${sql} from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: "This script stays as it is: formatting line 2 would change more than its layout." });
+  });
+  it("cql refuses a script with an operator that nobody listed", async () => {
+    const text = "select a from t where b==c;";
+    expect(await formatText(text, "cql")).toEqual({ text, error: "This script stays as it is: formatting it would change more than its layout." });
+    expect(inOneLine((await formatText("update t set a=-b, c=c+-1, d={'k':-1} where e=-1;", "cql")).text)).toBe("UPDATE t SET a = - b, c = c + -1, d = {'k': -1} WHERE e = -1;");
+  });
+  it("duckDb keeps a column by its place, a star and its own prefix operators", async () => {
+    const r = await formatText("select #1, @ -5, 5!, count(*), t.* from (select 5 a) t order by #1, #12;", "duckDb");
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT #1, @ -5, 5 !, count(*), t.* FROM ( SELECT 5 a ) t ORDER BY #1, #12;"]);
+  });
+  it("pg formats the statements that make and name an operator", async () => {
+    const r = await formatText("create operator === (leftarg = int, rightarg = int, function = f); select a operator(s.<<#>>) b from t; drop operator @#@ (int, int);", "pg");
+    expect(r.error).toBeFalsy();
+    for (const s of ["CREATE OPERATOR === (", "a operator(s.<<#>>) b", "DROP OPERATOR @#@ (int, int);"]) expect(inOneLine(r.text)).toContain(s);
+  });
+  it.each(["mySql", "sqlite", "duckDb"] as const)("%s formats a script with ? for its values", async (dialect) => {
+    const r = await formatText("select a from t where b=? and c>=?-1 and ?<>d;", dialect);
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = ? AND c >= ? -1 AND ? <> d;"]);
+  });
+  it("oracle keeps substitution variables", async () => {
+    const r = await formatText("select a from t where b=&v and c=&&w;", "oracle");
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = &v AND c = &&w;"]);
+  });
+  // `:hi` is a parameter to the editor. The library takes every blank beside a `:` away.
+  it.each(["pg", "cockroachDb", "duckDb"] as const)("%s formats an array's slice", async (dialect) => {
+    const r = await formatText("select a[1:n], b[lo : hi], b[lo: hi], b[1 : 2], b[lo::int : n + 1], b[1:-1] from t", dialect), hi = dialect === "duckDb" ? "lo:hi" : "lo : hi";
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, `SELECT a[1:n], b[${hi}], b[${hi}], b[1:2], b[lo::int${dialect === "duckDb" ? ":" : " : "}n + 1], b[1:-1] FROM t`]);
+    expect((await formatText(r.text, dialect)).text).toBe(r.text);
+  });
+  it.each(["pg", "oracle"] as const)("%s formats a JSON object's names and values", async (dialect) => {
+    const r = await formatText("select json_object('a': b, 'c' : d) from t", dialect);
+    expect([r.error, inOneLine(r.text).replace("object (", "object(")]).toEqual([undefined, "SELECT json_object('a' : b, 'c' : d) FROM t"]);
+  });
+});
+
 describe("Format below a line that is no SQL", () => {
   const NOTE = "-- it's old; delete from b;";
   /** [engine, the lines before the comment as they must come out, the statement below it]. */
@@ -279,11 +550,17 @@ describe("Format below a line that is no SQL", () => {
   // Under NO_BACKSLASH_ESCAPES the string ends at `\'`, and a comment follows.
   it("mySql refuses a script whose comment is cut behind a `\\'` on its line", async () => {
     for (const line of ["select 'C:\\', 1 -- it's old; delete from b;", "select 'C:\\', 1; -- the users' list; delete from b;", "select f('C:\\') /* it's old; delete from b; */ from t;", "select 'C:\\' from t; # the users' list; delete from b;",
-      "select \"C:\\\", 1 -- 5\" pipe; delete from b;", "select 'C:\\', ',', 1 -- the users' list; delete from b;", "select 'C:\\', 'x' from t;"]) {
+      "select \"C:\\\", 1 -- 5\" pipe; delete from b;", "select 'C:\\', ',', 1 -- the users' list; delete from b;", "select 'C:\\', 'x' from t;",
+      "select 'C:\\'-- the users' list; delete from b;", "select 'C:\\'# the users' list; delete from b;", "select 'C:\\'/* it's old; delete from b; */ from t;"]) {
       const text = `${line}\nselect 2 from t;`, r = await formatText(text, "mySql");
       expect(r.text, line).toBe(text);
       expect(r.error, line).toMatch(/^A quote on line 1 may stand in a comment\. /);
     }
+  });
+  // `#4` in a value is a number, `#1 users' table` a comment whose DELETE would be laid out as a statement.
+  it.each(["mySql", "clickHouse"] as const)("%s refuses a script whose comment begins with a number and is cut", async (dialect) => {
+    const text = `${dialect === "mySql" ? "R" : "select 1 as"} it's\n#${dialect === "mySql" ? "" : " "}1 users' table; delete from b;\nselect 2 from t;`;
+    expect(await formatText(text, dialect)).toEqual({ text, error: expect.stringMatching(/^The quote on line 2 ends a text that starts on line 1, /) });
   });
   it.each([
     ["pg", "select date'2024-01-01' d, interval'1'day, point'(1,2)' p from t; select 2;"], ["pg", "select'some text'x from t; "], ["pg", "select'some text'from t; select 2 from t where a='x'and b='y'; select 3;"],
@@ -382,12 +659,22 @@ describe("Format below a line that is no SQL", () => {
     for (const kept of ["'User-agent: *\nDisallow: /tmp/*'", "'*/*'", "'a -- b'", "'-- c'", "'*/5 * * * *'"]) expect(r.text).toContain(kept);
   });
 
-  it("looks at the strings of a long line, or at many over two lines, once", async () => {
-    const { strayQuote } = await import("../formatParts");
-    const text = `insert into t values ${"(1, 'a', 'b -- c'), ".repeat(60_000)}(2, 'c');`, started = performance.now();
-    for (const dialect of ["pg", "mySql", "oracle"] as const) for (const t of [text, `R it's\n' ${text}`, `select 'a\nb'; ${text}`, "select '/usr/*\n/var/*';\n".repeat(40_000), "select 'a\n-- b', 1;\n".repeat(40_000), `select ${"'a\\', b -- c' , ".repeat(40_000)}1;`, `select ${"x'a b'c, ".repeat(40_000)}1;`, "/*!40101 SET a */;\n".repeat(10_000) + "/*!50001 create table t (a int /* x */) */;\n".repeat(10_000)]) strayQuote(t, dialect);
-    // Linear it is a few tenths of a second, the lexer's own reading included; quadratic it was 2 s for each.
-    expect(performance.now() - started).toBeLessThan(20_000);
+  const list = (n: number) => `insert into t values ${"(1, 'a', 'b -- c'), ".repeat(n)}(2, 'c');`;
+  it.each([
+    ["a long line", list], ["a stray apostrophe above a long line", (n) => `R it's\n' ${list(n)}`], ["a string over two lines above a long line", (n) => `select 'a\nb'; ${list(n)}`],
+    ["strings over two lines that end as a comment does", (n) => "select '/usr/*\n/var/*';\n".repeat(n)], ["strings over two lines that end in a comment", (n) => "select 'a\n-- b', 1;\n".repeat(n)],
+    ["strings with a \\' on one line", (n) => `select ${"'a\\', b -- c' , ".repeat(n)}1;`], ["strings between words on one line", (n) => `select ${"x'a b'c, ".repeat(n)}1;`],
+    ["comments that run", (n) => "/*!40101 SET a */;\n".repeat(n / 2) + "/*!50001 create table t (a int /* x */) */;\n".repeat(n / 2)],
+  ] as [string, (n: number) => string][])("looks at each string once: %s", async (_, make) => {
+    const { strayQuote } = await import("../formatParts"), { getStream } = await import("../completion/lexer");
+    const timeOf = (text: string, dialect: Dialect) => { getStream(text, dialect); const from = performance.now(); strayQuote(text, dialect); return performance.now() - from; };
+    // Eight times the text takes about eight times as long, with a loop over all of it for each string about 64 times. The least of a few runs counts: others use the computer too.
+    for (const dialect of ["pg", "mySql", "oracle"] as const) {
+      const small = make(2_500), large = make(20_000);
+      let least = Infinity, most = Infinity;
+      for (let i = 0; i < 4 && (!i || most > 24 * Math.max(least, 2)); i++) [least, most] = [Math.min(least, timeOf(small, dialect), timeOf(small, dialect)), Math.min(most, timeOf(large, dialect))];
+      expect(most, dialect).toBeLessThan(24 * Math.max(least, 2));
+    }
   }, 60_000);
 
   // A string may hold what looks like a comment.

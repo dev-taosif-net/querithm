@@ -38,17 +38,24 @@ const entries = new Map<string, Entry>();
  * Monaco removes an editor's own decorations from a model it switches away from (`_postDetachModelCleanup`), so one
  * collection per editor is set again each time it shows a bound tab.
  */
-const mains = new Map<monaco.editor.ICodeEditor, monaco.editor.IEditorDecorationsCollection>();
+const mains = new Map<monaco.editor.ICodeEditor, Drawn>();
+/** An editor's bars, and the changes they were drawn for, in the same order. */
+interface Drawn { bars: monaco.editor.IEditorDecorationsCollection; changes: readonly LineDiff[] }
 let installed = false;
-let barClicked: (tabId: string, line: number) => void = () => {};
+let barClicked: (tabId: string, line: () => number) => void = () => {};
 let baselineSeq = 0;
 
 /**
  * For the bench (§14 #3qdDiff): each diff's time, request to bars drawn (ms; the last 500), whether it was a tab's first
  * (its baseline copied to the worker then), and how many answers were dropped for a newer edit or request.
  */
-export const quickDiffTimes: number[] = [];
-export const quickDiffStats = { first: [] as number[], dropped: 0 };
+const timed = { first: [] as number[], firstCount: 0, later: [] as number[], laterCount: 0, dropped: 0 };
+/** Counts from now: the answer gives what was timed and dropped since (of more than 50 first or 500 later diffs, the last). */
+export function quickDiffsFrom(): () => { first: number[]; later: number[]; dropped: number } {
+  const { firstCount, laterCount, dropped } = timed;
+  const since = (kept: number[], n: number) => (n > 0 ? kept.slice(-n) : []);
+  return () => ({ first: since(timed.first, timed.firstCount - firstCount), later: since(timed.later, timed.laterCount - laterCount), dropped: timed.dropped - dropped });
+}
 
 /** The tab's baseline: the definition as opened or applied. Bars show while the tab is bound and has one. */
 export function setBaseline(tabId: string, text: string) {
@@ -59,6 +66,8 @@ export function setBaseline(tabId: string, text: string) {
     e.text = text;
     // A diff of the old baseline still on its way is dropped: its bars are not this baseline's.
     e.seq++;
+    // Nor are the old one's changes: a tab shown again before the next diff draws none.
+    e.changes = undefined;
     if (e.model && !e.model.isDisposed()) e.model.setValue(text);
   } else entries.set(tabId, { text, seq: 0, fresh: true });
   if (installed) schedule(tabId, 0);
@@ -78,19 +87,51 @@ export function clearBaseline(tabId: string) {
   e.model?.dispose();
   // An editor showing another tab has no bars of this one (Monaco removed them at the switch).
   const model = getModel(tabId);
-  if (model) for (const [ed, bars] of mains) if (ed.getModel() === model) bars.clear();
+  if (model) for (const [ed, { bars }] of mains) if (ed.getModel() === model) bars.clear();
 }
 
-/** The change a bar on `line` stands for, and the line of the right text the compare opens on for it. */
-export function barAt(changes: readonly LineDiff[], line: number): number | undefined {
-  for (const c of changes) {
-    const { start, endExclusive } = c.modified;
-    if (start === endExclusive) {
-      // Removed lines: marked on the line above them (on line 1 when they were at the top).
-      if (Math.max(1, start - 1) === line) return start;
-    } else if (line >= start && line < endExclusive) return start;
+/**
+ * The line of the right text the compare opens on for the bar at `line` (`removed`: the mark of removed lines), read from
+ * where that bar is now (`rangeOf`): the text can have been edited since the diff.
+ */
+export function barAt(
+  changes: readonly LineDiff[], rangeOf: (i: number) => { startLineNumber: number; endLineNumber: number } | null, line: number, removed: boolean,
+): number | undefined {
+  for (let i = 0; i < changes.length; i++) {
+    const { start, endExclusive } = changes[i].modified;
+    if ((start === endExclusive) !== removed) continue;
+    const r = rangeOf(i);
+    if (!r || line < r.startLineNumber || line > r.endLineNumber) continue;
+    // Removed lines are marked on the line above them (on line 1 when they were at the top).
+    return removed && start > 1 ? r.startLineNumber + 1 : r.startLineNumber;
   }
   return undefined;
+}
+
+/** The clicked change's place, followed through edits until the compare opens (the server is read first). One at a time. */
+let followed: { model: monaco.editor.ITextModel; ids: string[] } | undefined;
+function follow(model: monaco.editor.ITextModel, line: number): () => number {
+  if (followed && !followed.model.isDisposed()) followed.model.deltaDecorations(followed.ids, []);
+  // Removed at the end: the line behind the last one.
+  const at = Math.min(line, model.getLineCount());
+  const ids = model.deltaDecorations([], [{ range: { startLineNumber: at, startColumn: 1, endLineNumber: at, endColumn: 1 }, options: {} }]);
+  followed = { model, ids };
+  return () => ((model.isDisposed() ? null : model.getDecorationRange(ids[0]))?.startLineNumber ?? at) + line - at;
+}
+
+/** A left press on a bar opens the compare at its change; false for any other press. */
+function pressedBar(ed: monaco.editor.ICodeEditor, e: MouseEvent): boolean {
+  const el = e.target as HTMLElement | null;
+  if (e.button !== 0 || !el?.classList?.contains("q-qd")) return false;
+  // The bar's own line: the removed-lines mark reaches 4 px into the next one, which can have a mark too.
+  const box = el.getBoundingClientRect();
+  const line = ed.getTargetAtClientPoint(e.clientX, Math.max(box.top + 1, Math.min(e.clientY, box.bottom - 1)))?.position?.lineNumber;
+  const model = ed.getModel(), drawn = mains.get(ed), tabId = tabIdOfModel(model);
+  if (!line || !model || !drawn || !tabId) return false;
+  const at = barAt(drawn.changes, (i) => drawn.bars.getRange(i), line, el.classList.contains("q-qd-del"));
+  if (at === undefined) return false;
+  barClicked(tabId, follow(model, at));
+  return true;
 }
 
 /** The bars for a diff: added and changed lines, and a mark where lines were removed. */
@@ -117,38 +158,40 @@ const bar = (from: number, to: number, cls: string, what: string): monaco.editor
   },
 });
 
-/** Once, at start: follows edits, the main editors and their models, and tabs that stop being bound or close. */
-export function installQuickDiff(onBarClick: (tabId: string, line: number) => void) {
+/**
+ * Once, at start: follows edits, the main editors and their models, and tabs that stop being bound or close.
+ * `onBarClick`'s `line` gives the clicked change's line as the text is when it is asked.
+ */
+export function installQuickDiff(onBarClick: (tabId: string, line: () => number) => void) {
   barClicked = onBarClick;
   if (installed) return;
   installed = true;
   onEditorCreated((ed) => {
     if (mains.has(ed)) return;
-    mains.set(ed, ed.createDecorationsCollection());
+    const noBars = (): Drawn => ({ bars: ed.createDecorationsCollection(), changes: [] });
+    mains.set(ed, noBars());
     ed.onDidChangeModel(() => {
       // The previous model's bars went with it (Monaco): a new collection, so their ids never reach this model (an id
       // can repeat across models, and a delta removes by id whoever owns it).
-      mains.set(ed, ed.createDecorationsCollection());
+      mains.set(ed, noBars());
       const tabId = tabIdOfModel(ed.getModel());
       if (!tabId || !entries.has(tabId)) return;
       // The tab just shown: its last bars at once when they are of its text as it is, then a fresh diff.
       paint(tabId);
       schedule(tabId, 0);
     });
-    ed.onMouseDown((e) => {
-      if (!e.event.leftButton || e.target.type !== monaco.editor.MouseTargetType.GUTTER_LINE_DECORATIONS) return;
-      const el = e.target.element as HTMLElement | null;
-      if (!el?.classList?.contains("q-qd")) return;
-      const tabId = tabIdOfModel(ed.getModel());
-      const line = e.target.position?.lineNumber;
-      const changes = tabId ? entries.get(tabId)?.changes : undefined;
-      // The removed-lines mark reaches 4 px into the next line: a click there is on the line below its bar.
-      const at = changes && line ? barAt(changes, line) ?? (el.classList.contains("q-qd-del") ? barAt(changes, line - 1) : undefined) : undefined;
-      if (!tabId || at === undefined) return;
-      e.event.preventDefault();
-      barClicked(tabId, at);
+    // Before Monaco sees the press: it would select the line, and lines more with a drag before the release.
+    const box = ed.getContainerDomNode();
+    const press = (e: MouseEvent) => {
+      if (!pressedBar(ed, e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+    };
+    box.addEventListener("mousedown", press, true);
+    ed.onDidDispose(() => {
+      mains.delete(ed);
+      box.removeEventListener("mousedown", press, true);
     });
-    ed.onDidDispose(() => mains.delete(ed));
   });
   onModelContent((tabId) => {
     if (entries.has(tabId)) schedule(tabId, QUICK_DIFF_DEBOUNCE_MS);
@@ -194,18 +237,23 @@ async function compute(tabId: string) {
   }
   // Dropped: a newer request, the baseline replaced or gone, or the text edited meanwhile (that edit has its own).
   if (seq !== e.seq || entries.get(tabId) !== e || model.isDisposed() || model.getVersionId() !== version) {
-    quickDiffStats.dropped++;
+    timed.dropped++;
     return;
   }
   e.changes = changes ?? [];
   e.version = version;
   paint(tabId);
   const ms = performance.now() - t0;
-  if (e.fresh) quickDiffStats.first.push(ms);
-  else quickDiffTimes.push(ms);
+  if (e.fresh) {
+    timed.firstCount++;
+    timed.first.push(ms);
+    if (timed.first.length > 50) timed.first.shift();
+  } else {
+    timed.laterCount++;
+    timed.later.push(ms);
+    if (timed.later.length > 500) timed.later.shift();
+  }
   e.fresh = false;
-  if (quickDiffTimes.length > 500) quickDiffTimes.shift();
-  if (quickDiffStats.first.length > 50) quickDiffStats.first.shift();
 }
 
 /** Draws the tab's last bars in every main editor that shows it now. */
@@ -215,5 +263,9 @@ function paint(tabId: string) {
   // Changes of an older text (edited while no main editor showed it) would mark the wrong lines: the next diff draws.
   if (!e?.changes || !model || e.version !== model.getVersionId()) return;
   const decorations = barDecorations(e.changes);
-  for (const [ed, bars] of mains) if (ed.getModel() === model) bars.set(decorations);
+  for (const [ed, drawn] of mains)
+    if (ed.getModel() === model) {
+      drawn.bars.set(decorations);
+      drawn.changes = e.changes;
+    }
 }

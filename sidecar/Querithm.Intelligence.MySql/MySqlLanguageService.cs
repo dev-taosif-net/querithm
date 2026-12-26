@@ -190,8 +190,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // mysqldump file sets SQL_MODE inside /*!40101 … */).
         var modeMatters = flagReadingChanges || SqlModeMatters(text);
         // The batches are the primary reading's, and only the text of the call itself is sent in batches (a prepared text is
-        // sent whole). A batch with something of the client's in it reads otherwise to the server, in the primary reading too: under
-        // DELIMITER \! the rest of that line is the client's, and a string that starts there ends with it only in the script.
+        // sent whole). A batch with something of the client's in it reads otherwise to the server, in the primary reading too: a
+        // string that starts on a line of the client's ends with it only in the script.
         var primarySeams = depth == 0 ? new MySqlSplitter.Seams() : null;
         var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent, primarySeams);
         if (!mayMisread && (primarySeams == null || Array.TrueForAll(primary.Batches, b => primarySeams.Hold(b.StartOffset, b.Length)))) return primary;

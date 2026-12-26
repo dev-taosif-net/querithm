@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { IStorageService } from "monaco-editor/esm/vs/platform/storage/common/storage.js";
 import {
   SUGGEST_DETAILS_KEY, SUGGEST_DETAILS_VISIBLE_KEY, SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, bindSuggestDetails, clearSemanticTokens,
   detailsVisibleKey, forgetDiffEditor, retriggerOpenSuggest, setOpenSuggestDetails, suggestDetailsStorage, suggestListManual, suggestWidgetVisible,
-  workerLineDiff, type DetailsStorage,
+  WORKER_ANSWER_MS, workerLineDiff, type DetailsStorage,
 } from "../monacoInternals";
 import { IEditorWorkerService } from "monaco-editor/esm/vs/editor/common/services/editorWorker.js";
 
@@ -333,6 +333,23 @@ describe("the one Monaco internal Querithm reads (L23)", () => {
       expect(await workerLineDiff(withService(undefined), uri("a"), uri("b"))).toBeUndefined();
       expect(await workerLineDiff({} as never, uri("a"), uri("b"))).toBeUndefined();
       expect(await workerLineDiff({ invokeWithinContext: () => { throw new Error("disposed"); } } as never, uri("a"), uri("b"))).toBeUndefined();
+    });
+    it("a worker that never answers counts as given up after a while, and a late failure of it is nobody's", async () => {
+      vi.useFakeTimers();
+      try {
+        let fail: (e: Error) => void = () => {};
+        const asked = workerLineDiff(withService({ computeDiff: () => new Promise((_, reject) => { fail = reject; }) }), uri("a"), uri("b"));
+        await vi.advanceTimersByTimeAsync(WORKER_ANSWER_MS);
+        expect(await asked).toBeUndefined();
+        fail(new Error("worker gone"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(vi.getTimerCount()).toBe(0);
+        // An answer in time leaves no timer behind.
+        await workerLineDiff(withService({ computeDiff: async () => null }), uri("a"), uri("b"));
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
     it("the bundled Monaco still has the service, its computeDiff(original, modified, options, algorithm) and the shape it answers in", () => {
       const root = new URL("../../../node_modules/monaco-editor/esm/vs/", import.meta.url);

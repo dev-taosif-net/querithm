@@ -33,15 +33,6 @@ declare module "monaco-editor/esm/vs/editor/common/services/editorWorker.js" {
   export const IEditorWorkerService: unknown;
 }
 
-// Monaco's Enter rule matcher: languages.test.ts runs the dialects' onEnterRules through it, as the editor does.
-declare module "monaco-editor/esm/vs/editor/common/languages/supports/onEnter.js" {
-  import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";
-  export class OnEnterSupport {
-    constructor(opts: { brackets?: Monaco.languages.CharacterPair[]; onEnterRules?: Monaco.languages.OnEnterRule[] });
-    onEnter(autoIndent: number, previousLineText: string, beforeEnterText: string, afterEnterText: string): Monaco.languages.EnterAction | null;
-  }
-}
-
 // Monaco's auto-closing pair check: languages.test.ts asks it where each dialect's `/*` closes itself.
 declare module "monaco-editor/esm/vs/editor/common/languages/languageConfiguration.js" {
   import type * as Monaco from "monaco-editor/esm/vs/editor/editor.api";
@@ -49,5 +40,10 @@ declare module "monaco-editor/esm/vs/editor/common/languages/languageConfigurati
     constructor(source: Monaco.languages.IAutoClosingPairConditional);
     /** 0 = other, 1 = comment, 2 = string, 3 = regex (StandardTokenType). */
     isOK(standardTokenType: number): boolean;
+    readonly open: string;
+  }
+  export class AutoClosingPairs {
+    constructor(pairs: StandardAutoClosingPairConditional[]);
+    readonly autoClosingPairsOpenByEnd: Map<string, StandardAutoClosingPairConditional[]>;
   }
 }

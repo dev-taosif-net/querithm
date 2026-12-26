@@ -3,6 +3,7 @@ using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Compare;
+using Querithm.Providers.MySql;
 using Querithm.Providers.Postgres;
 using Querithm.Providers.SqlServer;
 
@@ -408,6 +409,21 @@ public class DataCompareTests
     public void Postgres_queries_must_be_one_statement(string sql, string? refusal)
     {
         var r = new PostgresDataCompare().QueryRefusal(sql);
+        if (refusal == null) Assert.Null(r); else Assert.Contains(refusal, r);
+    }
+
+    [Theory]
+    [InlineData("SELECT id, name FROM t WHERE id > 1", null)]
+    [InlineData("WITH c AS (SELECT 1 AS id) SELECT id FROM c;", null)]
+    [InlineData("DELIMITER //\nSELECT ';' AS semi; //", null)]
+    [InlineData("DELETE FROM t", "SELECT")]
+    [InlineData("SELECT 1; DROP TABLE t", "one statement")]
+    [InlineData("DELIMITER //\nSELECT 1 a) q; COMMIT; DROP TABLE t; SELECT * FROM (SELECT 1 a //", "one statement")]
+    [InlineData("\\d //\nSELECT 1 a) q; COMMIT; DROP TABLE t; SELECT * FROM (SELECT 1 a //", "one statement")]
+    [InlineData("DELIMITER //\n; ; //", "is empty")]
+    public void Mysql_queries_must_be_one_statement(string sql, string? refusal)
+    {
+        var r = new MySqlDataCompare().QueryRefusal(sql);
         if (refusal == null) Assert.Null(r); else Assert.Contains(refusal, r);
     }
 

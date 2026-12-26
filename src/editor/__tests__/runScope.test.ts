@@ -10,7 +10,8 @@ const refresh = vi.hoisted(() => vi.fn());
 vi.mock("../selectionScope", () => ({ refreshSelectionScope: refresh }));
 
 import { clearRunScope, markedRange, runScopeRange, scopeClasses, showCommentScope, showRunScope } from "../runScope";
-import { dialectOf, ENGINE_LIST, ENGINES } from "../../engines";
+import { applyTextEdits, computeCommentEdits } from "../smartComment";
+import { dialectOf, ENGINE_LIST, ENGINES, languageOf } from "../../engines";
 import type { Engine } from "../../ipc/contract";
 
 const SCRIPT = "SELECT 1;\n\nDELETE FROM t\nWHERE id < 5;\n";
@@ -166,8 +167,26 @@ describe("showRunScope / clearRunScope", () => {
     }
     // Cleared marks stop listening.
     showRunScope("t1", "auto");
+    expect(ed.liveListeners() + ed.disposeCbs.size).toBeGreaterThan(0);
     clearRunScope();
-    expect(ed.selectionCbs.size).toBe(0);
+    expect(ed.liveListeners() + ed.disposeCbs.size).toBe(0);
+  });
+
+  it("the mark ends with its editor (a split group closed while it shows)", () => {
+    showRunScope("t1", "auto");
+    ed.dispose();
+    expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(false);
+    expect(ed.liveListeners() + ed.disposeCbs.size).toBe(0);
+  });
+
+  it("a selection over several lines has a box on its blank lines too, as Monaco draws the selection", () => {
+    ed.selection = new FakeRange(1, 1, 4, 3);
+    showRunScope("t1", "auto");
+    expect(decorations()[0].options).toEqual({ className: "q-run-scope", isWholeLine: false, showIfCollapsed: true });
+    // The statement or script without one is marked as its text only.
+    ed.selection = null;
+    showRunScope("t1", "auto");
+    expect(decorations()[0].options).toEqual({ className: "q-run-scope", isWholeLine: false });
   });
 
   it("the whole script is marked without the blank lines around it", () => {
@@ -235,6 +254,19 @@ describe("showRunScope / clearRunScope", () => {
     expect(bar.options).toEqual({ linesDecorationsClassName: "q-run-scope-bar", isWholeLine: false });
     expect(barLines()).toEqual([3, 4]);
     expect(ed.dom.hasAttribute("data-q-run-preview")).toBe(true);
+  });
+
+  it.each(Object.keys(ENGINES) as Engine[])("%s: Toggle current statement previews the statement at the selection's start, the one the command comments", (engine) => {
+    model.lang = languageOf(engine);
+    model.text = "SELECT 1;\nSELECT 2;\n";
+    ed.selection = new FakeRange(1, 3, 2, 5); // selected downwards: the cursor is in the second statement
+    ed.position = { lineNumber: 2, column: 5 };
+    showCommentScope("t1");
+    expect(markedText(decorations()[0])).toBe("SELECT 1;");
+    const at = (l: number, c: number) => model.getOffsetAt({ lineNumber: l, column: c });
+    const { edits } = computeCommentEdits(model.text, [{ start: at(1, 3), end: at(2, 5) }], dialectOf(engine), "statement");
+    expect(applyTextEdits(model.text, edits).split("\n")[1]).toBe("SELECT 2;");
+    expect(edits.length).toBeGreaterThan(0);
   });
 
   it("clearing removes the marks; a new preview replaces the previous one", () => {

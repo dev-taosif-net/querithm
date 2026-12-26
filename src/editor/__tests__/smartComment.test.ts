@@ -189,6 +189,20 @@ describe("smartComment — dialect-specific rules", () => {
     expect(run("--+ FULL(e)|", "oracle", "toggle").out).toBe("-- --+ FULL(e)");
   });
 
+  // MariaDB runs /*M! … */, TiDB /*T! … */, and pg_hint_plan reads /*+ … */: Run sends them, so no command takes them for a comment.
+  it.each([["mySql", "/*M!100100 SELECT 1 */"], ["mySql", "/*M! SELECT 1 */"], ["mySql", "/*T! SELECT 1 */"], ["mySql", "/*T!50000 SELECT 1 */"], ["pg", "/*+ SeqScan(t) */"]] as const)(
+    "%s: %s is code to the server: neither removed nor unwrapped", (d, code) => {
+      expect(run(`SELECT 1 /* a */ ${code} -- b`, d, "strip").out).toBe(`SELECT 1 ${code}`);
+      const cursor = `${code.slice(0, 6)}|${code.slice(6)}`;
+      expect(run(cursor, d, "toggle").out).toBe(`-- ${code}`);
+      expect(run(cursor, d, "block").out).toBe(d === "pg" ? `/* ${code} */` : `-- ${code}`); // PostgreSQL's comments nest
+      expect(run(`-- ${cursor}`, d, "toggle").out).toBe(code);
+    });
+  it("the same signs begin a plain comment on the other engines", () => {
+    for (const d of ["tsql", "sqlite", "duckDb", "clickHouse", "cql", "cockroachDb"] as const) for (const code of ["/*M! a */", "/*T! a */", "/*+ a */", "/*! a */"])
+      expect(run(`SELECT 1 ${code}`, d, "strip").out, `${d} ${code}`).toBe("SELECT 1");
+  });
+
   it("CQL: comments with -- and uncomments both -- and //", () => {
     expect(run("SELECT 1| FROM t", "cql", "toggle").out).toBe("-- SELECT 1 FROM t");
     expect(run("-- SELECT 1| FROM t", "cql", "toggle").out).toBe("SELECT 1 FROM t");

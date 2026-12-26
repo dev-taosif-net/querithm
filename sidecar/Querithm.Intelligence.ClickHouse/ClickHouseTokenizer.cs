@@ -182,10 +182,11 @@ public static class ClickHouseTokenizer
             _before = t;
             if (t is { Kind: PgTokenKind.Punct, Text: ";" }) { _at = At.Start; _depth = 0; _select = _input = false; }
             else if (_at == At.Start) _at = t.Is("INSERT") ? At.Insert : At.Other;
-            else if (_at == At.FormatName && (t.Kind == PgTokenKind.Word || !_select))
+            else if (_at == At.FormatName && (t.Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent || !_select))
             {
                 _at = At.Other;
-                if (t.Kind != PgTokenKind.Word || t.Is("VALUES") || StatementWords.Contains(t.Text)) return;
+                // The server takes FORMAT "CSV" too.
+                if (!(t.Kind == PgTokenKind.Word && !StatementWords.Contains(t.Text) || t.Kind == PgTokenKind.QuotedIdent) || FormatOf(t).Equals("VALUES", StringComparison.OrdinalIgnoreCase)) return;
                 if (_break < t.Offset + t.Length) _break = s.IndexOf('\n', t.Offset + t.Length) is >= 0 and var nl ? nl : s.Length;
                 (RowsStart, RowsEnd) = Rows(s, t, _break);
                 if (RowsStart >= 0) _starts.Add(RowsStart);
@@ -228,7 +229,7 @@ public static class ClickHouseTokenizer
         var own = start < nl ? nl : -1;
         while (IsBlank(At(s, start)) || At(s, start) == '\n') start++;
         if (start >= s.Length || s[start] == ';') return (-1, -1);
-        var (quotes, json) = ValuesOf(name.Text);
+        var (quotes, json) = ValuesOf(FormatOf(name));
         var end = s.Length;
         for (var p = start; p < s.Length; p++)
         {
@@ -248,6 +249,8 @@ public static class ClickHouseTokenizer
         while (IsBlank(s[end - 1]) || s[end - 1] == '\n') end--;
         return (start, end);
     }
+
+    static string FormatOf(PgToken name) => name.Kind == PgTokenKind.QuotedIdent ? UnquoteText(name.Text) : name.Text;
 
     /// <summary>Whether the format's values stand in "…", and whether they are JSON's.</summary>
     static (bool Quotes, bool Json) ValuesOf(string format)
