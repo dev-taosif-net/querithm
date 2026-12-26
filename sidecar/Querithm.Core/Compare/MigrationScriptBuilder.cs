@@ -479,6 +479,9 @@ public sealed class MigrationScriptBuilder
         // rename rewrites their expression on the server (measured v26.2.13).
         var computedKeys = _d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } held
             ? t.Columns.Where(c => c.Computed != null && held.Columns.Contains(c.Name, _names)).ToList() : [];
+        // Whether two computed columns have one expression, the confirmed renames aside.
+        bool SameExpression(ModelColumn was, ModelColumn now) => was.Computed != null && now.Computed != null
+            && _d.NormalizeExpression(newNames.Aggregate(was.Computed, (e, r) => _d.RenameIdentifier(e, r.Key, r.Value))) == _d.NormalizeExpression(now.Computed);
         // The computed key column that reads a target column, by the name that column has after the confirmed renames.
         ModelColumn? KeyReading(string column) => computedKeys.FirstOrDefault(k => (k.Uses ?? []).Any(u => _names.Equals(newNames.GetValueOrDefault(u, u), column)));
         // One goes only after a new key took over from it (below), with the computed key column that reads it.
@@ -487,6 +490,9 @@ public sealed class MigrationScriptBuilder
             _warnings.Add($"{name}.{c.Name} is not dropped: the primary key column {KeyReading(c.Name)!.Name} is computed from it.");
             dropped.Remove(c);
         }
+        // Computed columns whose own expression stays (CockroachDB): the server rewrites it with a confirmed rename, and changes
+        // nullability and visibility in place, so the column stays too, unless one it reads is dropped, retyped or made again.
+        var following = new List<(ModelColumn From, ModelColumn To)>();
         foreach (var (was, now) in altered)
         {
             if (read.Contains(was.Name))
@@ -497,8 +503,7 @@ public sealed class MigrationScriptBuilder
             if (computedKeys.Any(k => _names.Equals(newNames.GetValueOrDefault(k.Name, k.Name), was.Name)))
             {
                 // Only the confirmed renames differ: the server rewrites the expression with them.
-                var expression = newNames.Aggregate(was.Computed!, (e, r) => _d.RenameIdentifier(e, r.Key, r.Value));
-                if (now.Computed != null && _d.NormalizeExpression(expression) == _d.NormalizeExpression(now.Computed) && was with { Computed = now.Computed, Uses = now.Uses } == now) continue;
+                if (SameExpression(was, now) && was with { Computed = now.Computed, Uses = now.Uses } == now) continue;
                 _warnings.Add($"{name}.{now.Name} is computed and part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
                 continue;
             }
@@ -506,6 +511,13 @@ public sealed class MigrationScriptBuilder
                 && (now.Computed != null || SchemaComparer.TypeChanged(was, now) || !string.Equals(was.Collation, now.Collation, StringComparison.OrdinalIgnoreCase)))
             {
                 _warnings.Add($"{name}.{now.Name} is not changed to {now.Type}{(now.Computed != null ? " (computed)" : "")}: the primary key column {reader.Name} is computed from it, and neither can be dropped and added again.");
+                continue;
+            }
+            if (_d.AltersComputedInPlace && SameExpression(was, now) && was with { Computed = now.Computed, Uses = now.Uses, Nullable = now.Nullable, Hidden = now.Hidden } == now)
+            {
+                following.Add((was, now));
+                if (was.Nullable != now.Nullable || was.Hidden != now.Hidden) alter.Add((was with { Computed = now.Computed, Uses = now.Uses }, now));
+                if (was.Nullable && !now.Nullable) _warnings.Add($"{name}.{now.Name} becomes NOT NULL: the script fails if it holds NULLs.");
                 continue;
             }
             if (was.Computed != null || now.Computed != null)
@@ -543,8 +555,17 @@ public sealed class MigrationScriptBuilder
         for (var more = true; more;)
         {
             more = false;
+            foreach (var f in following.Where(f => (f.From.Uses ?? []).Any(u => touched.Contains(u) || touched.Contains(newNames.GetValueOrDefault(u, u)))).ToList())
+            {
+                following.Remove(f);
+                alter.RemoveAll(a => ReferenceEquals(a.To, f.To));
+                replace.Add(f);
+                touched.Add(f.From.Name);
+                more = true;
+            }
             foreach (var c in t.Columns)
             {
+                if (following.Any(f => _names.Equals(f.From.Name, newNames.GetValueOrDefault(c.Name, c.Name)))) continue; // above
                 if (c.Computed == null || touched.Contains(c.Name) || computedKeys.Contains(c) || !(c.Uses ?? []).Any(u => touched.Contains(u) || renameBlocks.Contains(u))) continue;
                 var wanted = s.Columns.FirstOrDefault(x => _names.Equals(x.Name, c.Name));
                 if (wanted == null) continue; // dropped anyway

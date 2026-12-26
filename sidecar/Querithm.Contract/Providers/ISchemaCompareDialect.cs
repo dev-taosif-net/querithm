@@ -318,6 +318,12 @@ public interface ISchemaCompareDialect : IRenameScripts
     /// </summary>
     bool ReplacesPrimaryKeyInPlace => false;
 
+    /// <summary>
+    /// A computed column whose expression stays takes a rename (its own, or of a column it reads: the server rewrites the
+    /// expression), a nullability and a visibility change in place, so it is not dropped and added again for one. CockroachDB.
+    /// </summary>
+    bool AltersComputedInPlace => false;
+
     /// <summary>The statement that makes <paramref name="to"/> the primary key of <paramref name="t"/>, and what it leaves behind of an explicit old key.</summary>
     (string Sql, string OldKeyNote) ReplacePrimaryKey(ModelTable t, ModelKey to) => throw new NotSupportedException("This engine drops and adds a primary key.");
 

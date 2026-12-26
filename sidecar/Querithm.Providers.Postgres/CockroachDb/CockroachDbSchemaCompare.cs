@@ -398,6 +398,7 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
             : null;
 
     public bool ReplacesPrimaryKeyInPlace => true;
+    public bool AltersComputedInPlace => true;
 
     /// <summary>ALTER PRIMARY KEY USING COLUMNS, from the implicit rowid key or from another explicit one; its columns must be NOT NULL.</summary>
     public (string Sql, string OldKeyNote) ReplacePrimaryKey(ModelTable t, ModelKey to) =>
