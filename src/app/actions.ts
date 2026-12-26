@@ -1443,9 +1443,9 @@ export function installExecutionListeners() {
         const data = executionData.get(e.executionId);
         const effectiveResultSets = data?.streamEnded ? data.resultSets.length : e.resultSetCount;
         // A run sent with no database picked (the session took the server's default) learns its name here, so "Fetch all
-        // rows" can match the tab, which takes the same name below. Not the start database if the run itself switched
-        // (query.done names only the end one): OPEN-ITEMS.
-        if (data?.source && data.source.database === undefined && e.database) data.source.database = e.database;
+        // rows" can match the tab, which takes the same name below. The one it began in, which its own USE may have left; none
+        // stays none (MySQL).
+        if (data?.source && data.source.database === undefined && e.startDatabase) data.source.database = e.startDatabase;
         ex().patch(e.executionId, {
           state: e.state, elapsedMs: e.elapsedMs, serverElapsedMs: e.serverElapsedMs, serverCpuMs: e.serverCpuMs, affectedRows: e.affectedRows,
           truncated: e.truncated, error: e.error, statistics: e.statistics ?? [], statisticsOmitted: e.statisticsOmitted,

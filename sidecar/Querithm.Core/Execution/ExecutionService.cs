@@ -1020,7 +1020,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 ServerElapsedMs = stats.ServerElapsedMs, ServerCpuMs = stats.ServerCpuMs,
                 Error = cancelled ? null : firstError, Truncated = truncatedAny, ResultSetCount = exec.NextResultIndex,
                 Statistics = stats.Kept, StatisticsOmitted = stats.Omitted, StatisticsTotals = stats.Totals,
-                Database = session.Database, HadDdl = classification.HasDdl,
+                StartDatabase = startDatabase, Database = session.Database, HadDdl = classification.HasDdl,
             });
             _notifier.Notify("session.stateChanged", session.State());
             var endDatabase = session.Database; // before the lock goes: the next queued run may USE another database
