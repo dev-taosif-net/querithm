@@ -35,6 +35,24 @@ public sealed class LongValueEditFileEngineTests
             async sql => Convert.ToInt32(await Scalar(async () => (await h.RunAsync(sid, sql)).Batches[0]))));
     }
 
+    [Fact]
+    public async Task DuckDb_writes_a_long_binary_value_whole()
+    {
+        await using var h = new DuckDbHost();
+        var (p, sid) = await h.OpenFileAsync(h.NewDatabase("bytes.duckdb", string.Join(";\n", LongValueEdit.BinarySetup("duckdb")) + ";"), FileAccessMode.ReadWrite);
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "bytes", SessionId = sid, Full = true });
+        await h.Services.Metadata.WaitAsync(p.Id, "bytes", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        await LongValueEdit.CheckBinaryAsync(new(sid,
+            async sql => { var r = await h.RunAsync(sid, sql); return (r.ExecutionId, h.Notifier.Of<QueryResultSetEvent>().Single(e => e.ExecutionId == r.ExecutionId).Edit); },
+            x => h.Rpc.QueryCell(x), x => h.Rpc.DataRowTokens(x), x => h.Rpc.DataApplyPatch(x), _ => Task.CompletedTask,
+            async sql => Convert.ToInt32(await Scalar(async () => (await h.RunAsync(sid, sql)).Batches[0]))), "duckdb");
+    }
+
+    /// <summary>SQLite's BLOB columns are locked: their values are shown, copied and exported, never written from the grid.</summary>
+    [Fact]
+    public void Sqlite_locks_a_blob_column() =>
+        Assert.Contains("UPDATE statement", new Querithm.Providers.Sqlite.SqliteDataEdit().LockReason(new SnapColumn { Name = "v", Type = "BLOB" }));
+
     /// <summary>
     /// DuckDB compares a BLOB too (the other engines only a short one, or none). The grid shows 64 bytes of it and an ellipsis:
     /// sent as the original, that text was refused, so a longer BLOB could not be set to NULL and its row not be deleted. The grid sends all bytes.

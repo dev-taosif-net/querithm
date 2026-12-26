@@ -81,4 +81,59 @@ internal static class LongValueEdit
         Assert.True(gone is { Ok: true, AppliedDeletes: 1 }, gone.Error ?? gone.Conflicts?.FirstOrDefault()?.Message);
         Assert.Equal(3, await w.Read("SELECT COUNT(*) FROM lv"));
     }
+
+    /// <summary>
+    /// The binary type each engine's grid edits: the bytes a changed or a copied value has. Not here: SQLite's BLOB columns and
+    /// Oracle's BLOB, LONG RAW and BFILE are locked; ClickHouse and Cassandra refuse grid edits.
+    /// </summary>
+    static (string Type, int Bytes, Func<string, string> Literal) Binary(string engine) => engine switch
+    {
+        "mssql" => ("varbinary(max)", 60_000, hex => $"0x{hex}"),
+        "pg" or "pg17" or "crdb" => ("bytea", 60_000, hex => $"'\\x{hex}'::bytea"),
+        "oracle" => ("RAW(2000)", 1_500, hex => $"HEXTORAW('{hex}')"),
+        "duckdb" => ("BLOB", 60_000, hex => $"unhex('{hex}')"),
+        _ => ("LONGBLOB", 60_000, hex => $"X'{hex}'"),
+    };
+
+    static string Hex(int bytes, byte last) => Convert.ToHexString([.. Enumerable.Range(0, bytes - 1).Select(i => (byte)(i * 7)), last]);
+
+    /// <summary>lb (id, v): row 1 holds a long binary value, row 2 the one that the test changes it to, row 3 the first again.</summary>
+    public static string[] BinarySetup(string engine)
+    {
+        var (type, n, literal) = Binary(engine);
+        return [$"CREATE TABLE lb (id INTEGER NOT NULL PRIMARY KEY, v {type})", .. new byte[] { 1, 2, 1 }.Select((last, i) => $"INSERT INTO lb VALUES ({i + 1}, {literal(Hex(n, last))})")];
+    }
+
+    /// <summary>
+    /// The grid draws 64 bytes of a binary value and works with all of it: a change of its last byte and a copy in a new row
+    /// (Duplicate, the fill handle) reach the table whole. The drawn text is refused, so it never replaces the value.
+    /// </summary>
+    public static async Task CheckBinaryAsync(Way w, string engine)
+    {
+        var n = Binary(engine).Bytes;
+        var (id, edit) = await w.Run("SELECT id, v FROM lb ORDER BY id");
+        Assert.True(edit is { Editable: true }, edit?.Reason);
+        var v = edit!.Columns.Single(c => c.Column!.Equals("v", StringComparison.OrdinalIgnoreCase));
+        Assert.False(v.Locked, v.LockReason);
+        string key = edit.Columns.Single(c => c.Key).Column!, col = v.Column!, before = "0x" + Hex(n, 1), after = "0x" + Hex(n, 2);
+        var original = v.Comparable ? new Dictionary<string, GridValue> { [col] = V(before) } : [];
+        var token = (await w.Tokens(new RowTokensParams { SessionId = w.Session, ExecutionId = id, Keys = [[V("1")]], Expect = [original] })).Tokens[0];
+        GridPatchParams Patch(string value) => new()
+        {
+            SessionId = w.Session, ExecutionId = id,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [V("1")], Token = edit.TokenKind == null ? null : token, Original = original, Changes = new() { [col] = V(value) } }],
+            Inserts = [new GridRowInsert { TempIndex = 0, Values = new() { [key] = V("4"), [col] = V(value) } }],
+        };
+        var refused = await Record.ExceptionAsync(async () =>
+        {
+            var cut = await w.Apply(Patch(before[..130] + "…"));
+            if (!cut.Ok) throw new InvalidOperationException(cut.Error);
+        });
+        Assert.Contains("shortened in the grid", refused?.ToString());
+        Assert.Equal(1, await w.Read("SELECT COUNT(*) FROM lb a JOIN lb b ON b.id = 3 AND a.v = b.v WHERE a.id = 1"));
+
+        var done = await w.Apply(Patch(after));
+        Assert.True(done is { Ok: true, AppliedUpdates: 1 }, done.Error ?? done.Conflicts?.FirstOrDefault()?.Message);
+        Assert.Equal(2, await w.Read("SELECT COUNT(*) FROM lb a JOIN lb b ON b.id = 2 AND a.v = b.v WHERE a.id IN (1, 4)"));
+    }
 }
