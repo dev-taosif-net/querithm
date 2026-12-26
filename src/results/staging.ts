@@ -47,7 +47,7 @@ export const ROW_BYTES = 150;
 /** The bytes of one value in a request, with its name and its two flags. */
 export const valueBytes = (name: string, text: string | null | undefined): number => jsonBytes(name) + 50 + jsonBytes(text ?? "");
 
-/** A text for a tooltip or a small table: a long one in part. */
+/** A text for a tooltip: a long one in part. */
 export const brief = (text: string): string => (text.length > 300 ? `${text.slice(0, 300)}…` : text);
 
 /**
@@ -121,8 +121,8 @@ function snapshotChars(s: StateSnapshot): number {
   for (const r of s.inserted) if (n <= MAX_UNDO_CHARS) cells(r.values);
   return n;
 }
-/** The long values of one column type whose check is remembered. */
-const MAX_CHECKED = 256;
+/** Long enough that reading it for every cell of a fill is seen. */
+const isLong = (value: string | null): value is string => value != null && value.length > 1000;
 /** Rows one Duplicate copies at most. */
 export const MAX_DUPLICATE = 1000;
 /** Why a binary value that the sidecar cut is not edited: the cell viewer writes text, and such a value can have megabytes. */
@@ -207,10 +207,7 @@ export class GridStaging {
 
   private changed() {
     if (this.batching) return; // `batch` tells once, at its end: a paste of 50,000 rows told 50,001 times
-    if (!this.hasChanges) {
-      this.whole.clear(); // nothing left to check with them
-      this.checkedLong.clear();
-    }
+    if (this.whole.size && !this.hasChanges) this.whole.clear(); // nothing left to check with them
     this.version++;
     this.listeners.forEach((l) => l());
   }
@@ -243,12 +240,11 @@ export class GridStaging {
   /** The row's original value is `value`. The whole text of a binary value is built only when it is as long and starts alike. */
   private isOriginal(row: number, ordinal: number, value: string | null): boolean {
     const shown = this.original(row, ordinal, true);
-    if (value == null || shown == null) return value === shown;
     const ci = this.colIndex.get(ordinal);
-    if (ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal) && this.src.columns[ci].kind === "binary") {
-      if (this.src.binaryLengthPhysical && value.length !== 2 + 2 * this.src.binaryLengthPhysical(row, ci)) return false;
-      if (shown.endsWith("…") && !value.startsWith(shown.slice(0, -1))) return false; // as long, but another start
-    }
+    if (value == null || shown == null || ci == null || this.src.columns[ci].kind !== "binary" || row >= this.src.rowCount || this.applied.get(row)?.has(ordinal))
+      return value === shown; // shown whole
+    if (this.src.binaryLengthPhysical && value.length !== 2 + 2 * this.src.binaryLengthPhysical(row, ci)) return false;
+    if (shown.endsWith("…") && !value.startsWith(shown.slice(0, -1))) return false; // as long, but another start
     return value === this.original(row, ordinal);
   }
 
@@ -465,7 +461,8 @@ export class GridStaging {
 
   private put(ref: RowRef, ordinal: number, cell: Cell) {
     const col = this.column(ordinal)!;
-    const next: Cell = cell.isDefault ? { value: null, isDefault: true } : { value: cell.value };
+    // A long value stays the object it came in: a fill hands one to many cells, and its check is remembered by it.
+    const next: Cell = cell.isDefault ? { value: null, isDefault: true } : isLong(cell.value) ? cell : { value: cell.value };
     this.show(ordinal, next.value, next.isDefault);
     if (ref.kind === "inserted") {
       this.insertedRow(ref.index)?.values.set(ordinal, next);
@@ -494,19 +491,18 @@ export class GridStaging {
     if (c.isDefault) return ref.kind === "existing" ? "DEFAULT is only allowed on new rows" : null;
     if (c.value == null) return col.nullable ? null : `${col.column} does not allow NULL`;
     const type = col.type ?? "";
-    if (c.value.length <= 1000) return validateCellInput(type, c.value, this.engine);
-    // A fill writes a few values into many cells: a long one is read once for each type, not once for each cell.
-    let checked = this.checkedLong.get(type);
-    if (!checked) this.checkedLong.set(type, (checked = new Map()));
-    let error = checked.get(c.value);
-    if (error === undefined) {
-      if (checked.size >= MAX_CHECKED) checked.delete(checked.keys().next().value!); // the oldest
-      checked.set(c.value, (error = validateCellInput(type, c.value, this.engine)));
-    }
+    if (!isLong(c.value)) return validateCellInput(type, c.value, this.engine);
+    let checked = this.checkedLong.get(c);
+    if (!checked) this.checkedLong.set(c, (checked = new Map()));
+    let error = checked.get(type);
+    if (error === undefined) checked.set(type, (error = validateCellInput(type, c.value, this.engine)));
     return error;
   }
-  /** Long staged values and their errors, by column type; emptied when nothing is staged. */
-  private readonly checkedLong = new Map<string, Map<string, string | null>>();
+  /**
+   * The error of a long staged value by column type. A cell object is never changed, and the cells of a fill and the undo
+   * steps share it: its text is read once, not for every cell and every undo, and forgotten with it.
+   */
+  private readonly checkedLong = new WeakMap<Cell, Map<string, string | null>>();
 
   private revalidate() {
     this.errors.clear();
@@ -584,6 +580,7 @@ export class GridStaging {
         if (!col.column || col.generated || col.locked) continue;
         if (col.key || this.edit.keyOrdinals.includes(o)) {
           values.set(o, col.hasDefault ? { value: null, isDefault: true } : { value: null });
+          bytes += valueBytes(col.column, null);
           continue;
         }
         const copy = this.copyable(ref, o);

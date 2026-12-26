@@ -16,7 +16,7 @@ import { useProfiles } from "../../store/profiles";
 import { useTabs } from "../../store/tabs";
 import { applyChanges, duplicateRows, editInfo as getEditInfo, ensureTokens, MAX_VALUE_BYTES, resolvePendingEdits, reviewChanges, scheduleTokens, stagingFor } from "../gridEdit";
 import { executionData } from "../model";
-import { stagingKey, stagings, type GridStaging } from "../staging";
+import { GridStaging, stagingKey, stagings } from "../staging";
 import { editInfo, ordersSet, registerExecution, view } from "./fixtures";
 
 const EX = "ex1";
@@ -118,14 +118,39 @@ describe("ensureTokens", () => {
       toast.mockClear();
       const staging = { duplicateRows: vi.fn(() => refs.slice(0, made).map((r) => r.row)), duplicateCut: false, notCopied: 0, ...over };
       expect(duplicateRows(staging as unknown as GridStaging, refs)).toHaveLength(made);
-      expect(staging.duplicateRows).toHaveBeenCalledWith(refs, MAX_VALUE_BYTES);
+      expect(staging.duplicateRows).toHaveBeenCalledWith(refs, 48 * 1024 * 1024);
       return toast.mock.calls;
     };
     expect(said(3, {})).toEqual([]); // deleted rows among them: nothing to say
     expect(said(1000, {})).toEqual([["info", "Duplicated the first 1,000 rows."]]);
-    expect(said(7, { duplicateCut: true })).toEqual([["info", "Duplicated the first 7 rows: one Apply cannot send more than these hold."]]);
+    expect(said(7, { duplicateCut: true })).toEqual([["info", "Duplicated the first 7 rows. More would be too large for one Apply."]]);
     expect(said(2, { notCopied: 3 })).toEqual([["warn", "Not copied: 3 values that the grid holds only shortened. The new rows have NULL or the column's default there."]]);
     expect(said(0, { notCopied: 3 })).toEqual([]);
+  });
+
+  it("what Duplicate copies can be applied: its limit counts keys, names and bytes as Apply does", async () => {
+    for (const text of ["x".repeat(60_000), "\u0995".repeat(20_000), "x".repeat(64_000)]) {
+      const { rs } = setup("mssql", "dev", null);
+      const edit = editInfo({ tokenKind: null });
+      edit.columns[0] = { ...edit.columns[0], type: "nvarchar(max)", generated: false, locked: false, lockReason: null }; // a key the user types
+      edit.columns[1] = { ...edit.columns[1], type: "nvarchar(max)" };
+      const staging = new GridStaging(edit, {
+        rowCount: 1000, columns: rs.columns, isTruncatedPhysical: () => false,
+        textPhysical: (r: number, c: number) => (c === 0 ? String(r) : c === 1 ? text : "1"),
+      }, "mssql");
+      stagings.set(stagingKey(EX, 0), staging); // the open result's
+      const made = duplicateRows(staging, Array.from({ length: 1000 }, (_, i) => ex(i)));
+      expect(made.length).toBeGreaterThan(700);
+      expect(made.length).toBeLessThan(1000);
+      expect(toast).toHaveBeenLastCalledWith("info", expect.stringMatching(/^Duplicated the first \d+ rows\. More would be too large/));
+      made.forEach((index) => staging.setCell({ kind: "inserted", index }, 0, { value: "k".repeat(4000) })); // long keys typed in
+      rpc.mockReset();
+      rpc.mockResolvedValue({ ok: true, appliedUpdates: 0, appliedInserts: made.length, appliedDeletes: 0, inserted: [] });
+      toast.mockClear();
+      await applyChanges("tab1", EX, staging).catch(() => undefined);
+      expect(toast.mock.calls.filter((c) => c[0] === "error")).toEqual([]);
+      expect(rpc.mock.calls.some((c) => c[0] === "data.applyPatch")).toBe(true); // sent, not refused as too large
+    }
   });
 
   it("scheduleTokens debounces and reports failures as a toast", async () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ResultEditInfo } from "../../ipc/contract";
 import * as cellInput from "../cellInput";
-import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, jsonBytes, pendingIn, stagingKey, stagings, typedCell, type StagingSource } from "../staging";
+import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, ROW_BYTES, gridValue, jsonBytes, pendingIn, stagingKey, stagings, typedCell, valueBytes, type StagingSource } from "../staging";
 
 // orders(id PK identity, name NOT NULL, qty NULL, notes NULL truncatable, total computed); a fake Arrow source.
 function source(rows: (string | null)[][], truncated: Set<string> = new Set()): StagingSource {
@@ -598,21 +598,31 @@ describe("GridStaging: binary values that the grid draws in part", () => {
     expect(s.duplicateCut).toBe(false);
   });
 
-  it("a fill from several long values reads each of them once, not once for every cell", () => {
+  it("a fill from several long values reads each of them once, not once for every cell, and undo reads none again", () => {
     const check = vi.spyOn(cellInput, "validateCellInput");
+    const reads = () => check.mock.calls.filter(([, text]) => text.length > 1000).length;
     const s = new GridStaging(binary(), bytesSource(WHOLE));
-    const long = [1, 2, 3].map((b) => `0x${`0${b}`.repeat(600)}`);
-    const rowsOf = (n: number) => Array.from({ length: n }, (_, i) => ({ ref: ex(i % 3), ordinal: 3, cell: { value: long[i % 3] } }));
-    s.setCells(rowsOf(3));
-    s.setCells(rowsOf(3).map((c, i) => ({ ...c, cell: { value: long[(i + 1) % 3] } })));
+    for (let i = 0; i < 600; i++) s.addRow();
+    // The grid's fill hands one cell object of each source to all its targets (ResultGrid onFillPattern).
+    const sources = Array.from({ length: 300 }, (_, i) => ({ value: `0x${i.toString(16).padStart(4, "0").repeat(300)}` }));
+    s.setCells(Array.from({ length: 600 }, (_, i) => ({ ref: { kind: "inserted" as const, index: i }, ordinal: 3, cell: sources[i % 300] })));
+    expect(reads()).toBe(300);
+    s.setCell(ex(0), 1, { value: "short" });
     s.undo();
-    expect(check.mock.calls.filter(([, text]) => text.length > 1000)).toHaveLength(3);
-    // Emptied with the last change: nothing long is kept.
     s.undo();
-    check.mockClear();
-    s.setCells(rowsOf(3));
-    expect(check.mock.calls.filter(([, text]) => text.length > 1000)).toHaveLength(3);
+    s.redo();
+    expect(reads()).toBe(300);
+    expect(s.cell({ kind: "inserted", index: 599 }, 3).value).toBe(sources[299].value);
     check.mockRestore();
+  });
+
+  it("Duplicate counts the keys that Apply sends, though it does not copy them", () => {
+    const columns = edit().columns.map((c) => (c.ordinal === 0 ? { ...c, generated: false, locked: false, lockReason: null } : c));
+    const s = new GridStaging(edit({ columns }), source(rows()));
+    const perRow = (r: number) => columns.reduce((n, c) => (c.generated || c.locked ? n : n + valueBytes(c.column!, c.ordinal === 0 ? null : rows()[r][c.ordinal])), ROW_BYTES);
+    expect(s.duplicateRows([ex(0), ex(1)], perRow(0) + perRow(1))).toHaveLength(2);
+    expect(s.duplicateRows([ex(0), ex(1)], perRow(0) + perRow(1) - 1)).toHaveLength(1);
+    expect(s.duplicateCut).toBe(true);
   });
 
   it("a key of more than 64 bytes identifies its row whole", () => {

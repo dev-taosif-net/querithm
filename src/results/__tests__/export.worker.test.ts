@@ -437,6 +437,12 @@ describe("export worker: long binary values", () => {
     posted.length = 0;
     await run("xlsx", [ipc(makeBatch([{ name: "t", type: new Utf8(), values: ["x".repeat(32_768), "x".repeat(32_767)] }]))]);
     expect(notes).toMatchObject({ shortened: 0, cut: 1 });
+    // One that the sidecar cut is too long as well: said once.
+    posted.length = 0;
+    await run("xlsx", [ipc(flagged([big, big, LONG], [true, false, true]))]);
+    expect(notes).toMatchObject({ shortened: 2, cut: 1 });
+    await drive({ format: "xlsx", batches: [], all: [{ name: "R1", batches: [ipc(flagged([big, big], [true, false]))] }] });
+    expect(notes).toMatchObject({ shortened: 1, cut: 1 });
     // The text formats have no such limit.
     posted.length = 0;
     expect(text(await run("csv", [ipc(flagged([big]))]))).toContain(`,0x${"AB".repeat(20_000)}\r\n`);

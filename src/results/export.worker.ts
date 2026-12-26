@@ -1,7 +1,7 @@
 // Export runs off the main thread over the same Arrow data (§7 Grid wiring): CSV, TSV, JSON or Excel.
 import { tableFromIPC, Type, type Vector } from "apache-arrow";
 import { buildColumns, exactNumber, formatValue, isCut, StorageClass, storageClassAt, type ColumnModel } from "./model";
-import { XlsxWriter, zipParts } from "./xlsx";
+import { MAX_CELL_CHARS, XlsxWriter, zipParts } from "./xlsx";
 import { guardFormula } from "./formulaGuard";
 
 export type ExportFormat = "csv" | "json" | "tsv" | "xlsx";
@@ -28,7 +28,7 @@ export interface ExportRequest {
 export interface ExportNotes {
   /** The sidecar cut them: the grid has only their start. */
   shortened: number;
-  /** Longer than an Excel cell holds. */
+  /** Longer than an Excel cell holds; not those counted above. */
   cut: number;
 }
 
@@ -41,6 +41,10 @@ function rowTexts(cols: ColumnModel[], vectors: Vector[], i: number, notes: Expo
     return formatValue(c, vec, i, vectors);
   });
 }
+
+/** The values of a row that the sidecar cut and that are too long for an Excel cell as well: one notice is enough for them. */
+const shortenedLong = (cols: ColumnModel[], vectors: Vector[], i: number, values: (string | null)[]): number =>
+  values.reduce((n, v, k) => (v != null && v.length > MAX_CELL_CHARS && isCut(cols[k], vectors, i) ? n + 1 : n), 0);
 
 /**
  * The columns to write: `cols` picked by `columns` (the grid's column indices), in the order given. The request is
@@ -101,6 +105,7 @@ export function* drain(batches: (ArrayBuffer | null)[]): Generator<ArrayBuffer> 
 
 async function xlsx({ batches, sheetName, columns }: ExportRequest, notes: ExportNotes): Promise<Uint8Array[]> {
   let writer: XlsxWriter | undefined;
+  let both = 0;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
     const cols = pickColumns(buildColumns(table.schema), columns);
@@ -110,18 +115,20 @@ async function xlsx({ batches, sheetName, columns }: ExportRequest, notes: Expor
       const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
       for (let i = 0; i < batch.numRows; i++) {
         const values = rowTexts(cols, vectors, i, notes);
+        both += shortenedLong(cols, vectors, i, values);
         // A number Excel cannot hold exactly (beyond 15 digits, NaN) stays text: the writer checks each one.
         writer.addRow(values, dynamic ? cols.map((c) => dynamicKind(c, vectors, i)) : undefined);
       }
     }
   }
-  notes.cut = writer?.cutValues ?? 0;
+  notes.cut = (writer?.cutValues ?? 0) - both;
   return (writer ?? new XlsxWriter([], { sheetName })).finishParts();
 }
 
 /** Every result set in one workbook, a sheet each (more when a set passes Excel's row limit). */
 async function xlsxAll(all: NonNullable<ExportRequest["all"]>, notes: ExportNotes): Promise<Uint8Array[]> {
   const writer = new XlsxWriter([]);
+  let both = 0;
   for (const set of all) {
     let started = false;
     for (const buf of drain(set.batches)) {
@@ -134,13 +141,14 @@ async function xlsxAll(all: NonNullable<ExportRequest["all"]>, notes: ExportNote
         const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
         for (let i = 0; i < batch.numRows; i++) {
           const values = rowTexts(cols, vectors, i, notes);
+          both += shortenedLong(cols, vectors, i, values);
           writer.addRow(values, dynamic ? cols.map((c) => dynamicKind(c, vectors, i)) : undefined);
         }
       }
     }
     if (!started) writer.nextResult([], set.name);
   }
-  notes.cut = writer.cutValues;
+  notes.cut = writer.cutValues - both;
   return writer.finishParts();
 }
 

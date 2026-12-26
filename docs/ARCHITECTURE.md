@@ -1200,7 +1200,8 @@ of a 64 KB value takes about 1.2 ms to build, too long for a drawn frame), and a
 export hold the same. Copy and Ctrl+C, the exports, the viewer, compare, fill, Duplicate and the values a grid edit sends take the
 whole value (`text`). The quick filter and the sort read only the start (OPEN-ITEMS). (SQLite's blobs come as hex text and are drawn like text.)
 One copy takes at most 64 million characters of binary and of staged values (`MAX_COPY_CHARS`, 32 MB of bytes); more is refused with a
-toast, for Ctrl+C and Ctrl+X in a listener that runs before Glide's own. A value that the sidecar cut is copied and exported as
+toast, for Ctrl+C and Ctrl+X in a listener that runs before Glide's own. One Duplicate copies at most 1,000 rows and 48 MB
+(`MAX_DUPLICATE_BYTES`, counted as Apply counts a request). A value that the sidecar cut is copied and exported as
 far as the grid has it, a binary one with `…` at its end; the copy and the saved file say how many such values they hold, and the
 file also how many were longer than an Excel cell's 32,767 characters.
 The columns go to the worker as grid column indices (`ExportRequest.columns`, in grid order) and are picked from the

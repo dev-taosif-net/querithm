@@ -7,7 +7,7 @@ export type XlsxColumn = Pick<ColumnModel, "name" | "kind" | "arrowTypeId">;
 
 /** Excel's grid: 1,048,576 rows (one is the header) and 32,767 characters per cell. */
 export const MAX_SHEET_ROWS = 1_048_575;
-const MAX_CELL_CHARS = 32_767;
+export const MAX_CELL_CHARS = 32_767;
 
 // Style ids in styles.xml's cellXfs.
 const S_HEADER = 1, S_DATETIME = 2, S_DATETIME_MS = 3, S_DATE = 4, S_TIME = 5, S_TIME_MS = 6;

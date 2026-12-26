@@ -40,6 +40,9 @@ function sessionOf(executionId: string): string | undefined {
  */
 export const MAX_VALUE_BYTES = 56 * 1024 * 1024;
 
+/** The bytes that one Duplicate copies at most: the rest of a request is room for the keys that the user types into the new rows. */
+const MAX_DUPLICATE_BYTES = 48 * 1024 * 1024;
+
 /** Refuses values that one request may not carry, and says what to do instead. */
 function refuseTooMany(bytes: number) {
   if (bytes > MAX_VALUE_BYTES)
@@ -81,8 +84,8 @@ async function readWhole(executionId: string, staging: GridStaging, resultIndex:
 
 /** Duplicate (the button and Ctrl+D): copies rows into new ones, returns their indexes and says what was left out. */
 export function duplicateRows(staging: GridStaging, refs: RowRef[]): number[] {
-  const made = staging.duplicateRows(refs, MAX_VALUE_BYTES); // more could not be applied (refuseTooMany)
-  if (staging.duplicateCut) toast("info", `Duplicated the first ${plural(made.length, "row")}: one Apply cannot send more than these hold.`);
+  const made = staging.duplicateRows(refs, MAX_DUPLICATE_BYTES);
+  if (staging.duplicateCut) toast("info", `Duplicated the first ${plural(made.length, "row")}. More would be too large for one Apply.`);
   else if (refs.length > made.length && made.length === MAX_DUPLICATE) toast("info", `Duplicated the first ${MAX_DUPLICATE.toLocaleString("en-US")} rows.`);
   const n = made.length ? staging.notCopied : 0;
   if (n) toast("warn", `Not copied: ${n === 1 ? "1 value" : `${n.toLocaleString("en-US")} values`} that the grid holds only shortened. ${made.length === 1 ? "The new row has" : "The new rows have"} NULL or the column's default there.`);

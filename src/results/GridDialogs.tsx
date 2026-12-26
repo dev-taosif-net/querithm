@@ -7,7 +7,6 @@ import { initMonaco, monaco } from "../editor/monaco";
 import { languageOf } from "../engines";
 import { fontOptions } from "../app/fontEffects";
 import { GuardTarget, SafetySettingsButton } from "../app/GuardTarget";
-import { brief } from "./staging";
 
 /**
  * Read-only Monaco view of the generated statements (values shown as literals; they are sent as parameters). With a
@@ -77,7 +76,6 @@ export function GridConflictsDialog({ d }: { d: Extract<Dialog, { kind: "gridCon
   const deleted = d.conflicts.filter((c) => c.reason === "deletedOnServer").length;
   const changed = d.conflicts.length - deleted;
   const shown = d.conflicts.slice(0, 50);
-  const text = (value: string | null | undefined) => (value == null ? "NULL" : brief(value));
   return (
     <Modal
       title="Rows changed on the server"
@@ -117,9 +115,9 @@ export function GridConflictsDialog({ d }: { d: Extract<Dialog, { kind: "gridCon
                       return (
                         <tr key={ordinal}>
                           <td className="pr-3 text-muted">{col}</td>
-                          <td className="pr-3">{text(s.original(c.rowIndex, ordinal, true))}</td>
-                          <td className="pr-3 text-warn">{server ? text(server.isNull ? null : server.text) : "?"}</td>
-                          <td className="text-accent">{cell.isDefault ? "DEFAULT" : text(cell.value)}</td>
+                          <td className="pr-3">{s.original(c.rowIndex, ordinal) ?? "NULL"}</td>
+                          <td className="pr-3 text-warn">{server ? (server.isNull ? "NULL" : server.text) : "?"}</td>
+                          <td className="text-accent">{cell.isDefault ? "DEFAULT" : cell.value ?? "NULL"}</td>
                         </tr>
                       );
                     })}

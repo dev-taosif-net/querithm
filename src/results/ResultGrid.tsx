@@ -1611,13 +1611,12 @@ export function ResultGrid({
         return;
       }
       const changes: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
-      // A binary source's whole text is built once, not for every cell it fills.
-      const binary = new Map<number, Cell | undefined>();
+      // A source is read once, not for every cell it fills: they share its cell object, which remembers its check too (staging).
+      const read = new Map<number, Cell | undefined>();
       const source = (x: number, y: number) => {
-        if (rs.columns[x].kind !== "binary") return staging.copyable(refAt(y), rs.columns[x].ordinal);
         const k = y * rs.columns.length + x;
-        if (!binary.has(k)) binary.set(k, staging.copyable(refAt(y), rs.columns[x].ordinal));
-        return binary.get(k);
+        if (!read.has(k)) read.set(k, staging.copyable(refAt(y), rs.columns[x].ordinal));
+        return read.get(k);
       };
       let notHeld = 0;
       let cutBinary = 0;
