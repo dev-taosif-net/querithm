@@ -337,7 +337,11 @@ public sealed class ResultProofTests
         // What the server said right before the run: EMP is the current schema's own table, or it is not.
         var notOwn = $"{OracleResultSources.OwnMark}";
         var own = $"{notOwn}\0{OracleResultSources.OwnMark}EMP";
-        Assert.DoesNotContain(notOwn, new[] { IDbProvider.NamesUnknown, IDbProvider.NamesNotAsked, IDbProvider.NamesTooMany });
+        // Every answer that is none, whatever it is called: a new one had this mark, and Oracle's rows were "of an earlier time" (2026-12-26).
+        var none = typeof(IDbProvider).GetFields().Where(f => f.IsLiteral && f.Name.StartsWith("Names", StringComparison.Ordinal)).Select(f => (string)f.GetRawConstantValue()!).ToList();
+        Assert.Contains(IDbProvider.NamesPast, none);
+        Assert.Equal(none.Count, none.Distinct().Count());
+        Assert.DoesNotContain(notOwn, none);
         DbColumn[] columns = [new NamedColumn("ID"), new NamedColumn("NAME")];
         TracedOrigins Origins(SchemaSnapshot snapshot, string? names, string sql = "SELECT id, name FROM emp") => driver.ResultOrigins(columns, sql, 0, snapshot, names == null ? "ME" : "ME\0" + names);
         long? Reached(TracedOrigins o) => o.Columns?[0]?.ObjectId;

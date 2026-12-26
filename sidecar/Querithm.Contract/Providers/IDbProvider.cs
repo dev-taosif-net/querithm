@@ -286,7 +286,7 @@ public interface IDbProvider
     Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct, bool view = false) => Task.FromResult<string?>(null);
 
     /// <summary>The answers of <see cref="ReadNamesAsync"/> that are none: no result of the run is edited.</summary>
-    const string NamesUnknown = "\u0001", NamesNotAsked = "\u0003", NamesTooMany = "\u0004", NamesPast = "\u0005";
+    const string NamesUnknown = "\u0001", NamesNotAsked = "\u0003", NamesTooMany = "\u0004", NamesPast = "\u0006";
 
     /// <summary>See <see cref="BatchResults"/>; null when a result set is its statement's beyond doubt (one statement a batch) or the batch is not read.</summary>
     BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => null;

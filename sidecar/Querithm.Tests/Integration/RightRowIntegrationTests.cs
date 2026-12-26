@@ -228,16 +228,28 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         var (_, _, now) = (await o.RunAll(select)).Single();
         Assert.True(now.Editable, now.Reason);
         set = string.Format(System.Globalization.CultureInfo.InvariantCulture, set, at);
-        // In the run that sets it, and in the next one.
-        foreach (var sql in new[] { $"{set}; {select}", select })
+        // TiDB asks how far back it has collected garbage before it reads the past, and the fixture's single process never did: the row is what
+        // TiDB's own tests write there.
+        var safePoint = set.Contains("tidb_snapshot", StringComparison.Ordinal);
+        const string mark = "20060102-15:04:05 -0700";
+        if (safePoint) await Exec(o.Connection, $"INSERT IGNORE INTO mysql.tidb VALUES ('tikv_gc_safe_point', '{mark}', '')");
+        try
         {
-            var (_, _, old) = (await o.RunAll(sql)).Single();
-            output.WriteLine($"{engine}: {old.Reason}");
-            Assert.False(old.Editable, sql);
+            // In the run that sets it, and in the next one.
+            foreach (var sql in new[] { $"{set}; {select}", select })
+            {
+                var (_, _, old) = (await o.RunAll(sql)).Single();
+                output.WriteLine($"{engine}: {old.Reason}");
+                Assert.False(old.Editable, sql);
+            }
+            await o.RunAll(back);
+            (_, _, now) = (await o.RunAll(select)).Single();
+            Assert.True(now.Editable, now.Reason);
         }
-        await o.RunAll(back);
-        (_, _, now) = (await o.RunAll(select)).Single();
-        Assert.True(now.Editable, now.Reason);
+        finally
+        {
+            if (safePoint) await Exec(o.Connection, $"DELETE FROM mysql.tidb WHERE variable_name = 'tikv_gc_safe_point' AND variable_value = '{mark}'");
+        }
     }
 
     /// <summary>
@@ -519,11 +531,12 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             read.CommandText = $"SELECT title FROM dept WHERE {key} = 101";
             return (string?)await read.ExecuteScalarAsync();
         }
-        async Task Refused(string run)
+        async Task Refused(string run, string? view = null)
         {
             var e = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(async () => await o.Apply(await To(run, "x")));
             output.WriteLine($"{engine}: {e.Code} {e.Message}");
-            Assert.Equal("schemaChanged", e.Code);
+            if (view == null) Assert.Equal("schemaChanged", e.Code);
+            else Assert.Contains(view, e.Message); // on a connection that moved names itself the question asked first tells it (tableHidden)
         }
 
         // Another program replaced the table; this tab's metadata does not know.
@@ -560,7 +573,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             Assert.True(edit.Editable, edit.Reason);
             await Exec(o.Connection, "ALTER TABLE dept RENAME TO dept_old");
             await Exec(o.Connection, "CREATE VIEW dept AS SELECT * FROM dept_old");
-            await Refused(id);
+            await Refused(id, view: $"{Own}.dept is a view now");
             foreach (var sql in new[] { "DROP VIEW dept", back[1] }) await Exec(o.Connection, sql);
         }
 
@@ -584,7 +597,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
 
     /// <summary>
     /// The table is not in the cached metadata, which is read again after the run for the verdict, and another session replaces the table in
-    /// between: the verdict names the new one, with its own id, for the rows of the old one. What the run itself made and read stays editable.
+    /// between: the verdict names the new one, with its own id, for the rows of the old one. What the run itself made and read stays editable,
+    /// where the metadata had no table of the name (SQL Server and Oracle refuse at Apply where it had one, OPEN-ITEMS 2026-12-26).
     /// </summary>
     [IntegrationTheory]
     [InlineData("mssql")]
@@ -633,6 +647,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             Assert.Equal(1, await o.Scalar($"SELECT COUNT(*) FROM {name} WHERE name = 'n'"));
 
             await Drop(o.Connection);
+            await o.Refresh();
             (id, index, edit) = (await o.RunAll(string.Join(engine == "mssql" ? "\nGO\n" : ";\n", [.. make, $"SELECT id, name FROM {name}"]))).Single();
             Assert.True(edit.Editable, edit.Reason);
             var applied = await o.Apply(To(id, index, "mine"));
@@ -677,7 +692,11 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         Assert.True((await o.Apply(To(id, "second", "first"))).Ok);
         Assert.Equal((1, 1), (await o.Scalar("SELECT COUNT(*) FROM dbo.dept WHERE title = 'second'"), await o.Scalar("SELECT COUNT(*) FROM s2.dept WHERE title = 'first'")));
         await o.Refresh();
-        (id, _, edit) = (await o.RunAll(select)).Single();
+        // The metadata has both now, and not which of them the login's default schema is.
+        (_, _, edit) = (await o.RunAll(select)).Single();
+        Assert.False(edit.Editable);
+        Assert.Contains("dept exists in more than one schema", edit.Reason);
+        (id, _, edit) = (await o.RunAll("SELECT id, title FROM s2.dept")).Single();
         Assert.Equal((true, "s2"), (edit.Editable, edit.Schema));
         Assert.True((await o.Apply(To(id, "own", "first"))).Ok);
         Assert.Equal(1, await o.Scalar("SELECT COUNT(*) FROM s2.dept WHERE title = 'own'"));
@@ -713,6 +732,46 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         finally { await Exec(o.Connection, "ROLLBACK"); }
     }
 
+    const string SwapDept = "DROP TABLE dept; CREATE TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO dept VALUES (101, 'dept.title.0', 1)";
+
+    /// <summary>The rows <paramref name="sql"/> shows are of a table that is gone with its transaction: no edit of theirs reaches the one under its name.</summary>
+    async Task TakenAsync(Opened o, string what, string sql, bool button = false, bool nested = false, bool open = false)
+    {
+        if (button) await o.Begin();
+        var (id, _, edit) = (await o.RunAll(sql)).Single();
+        if (button)
+        {
+            Assert.True(edit.Editable, $"{what}: {edit.Reason}"); // while it is open the rows are its table's
+            if (nested) await o.Commit(); // counts from 2 to 1: the transaction stays open
+            await o.Rollback();
+        }
+        else
+        {
+            if (open) await o.Rollback();
+            output.WriteLine($"{what}: {edit.Editable} {edit.Reason}");
+            Assert.False(edit.Editable, what);
+        }
+        await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => o.Apply(new GridPatchParams
+        {
+            SessionId = o.Session, ExecutionId = id,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "101" }], Changes = new() { ["title"] = new GridValue { Text = what } }, Original = new() { ["title"] = new GridValue { Text = "dept.title.0" } } }]
+        }));
+        await o.Refresh();
+        Assert.Equal(1, await o.Scalar($"SELECT COUNT(*) FROM dept WHERE id = 101 AND title = 'dept.title.0'"));
+        Assert.Equal(3, await o.Scalar("SELECT COUNT(*) FROM dept"));
+    }
+
+    /// <summary>
+    /// Fifth review: the first ROLLBACK is passed over. A tab of its own: a connection that was told to pass statements over is not asked about its
+    /// transaction any more (<c>SkipsStatements</c>), which costs later runs on it an edit where a procedure may have opened one.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Sql_server_a_rollback_under_set_noexec_ends_no_transaction()
+    {
+        await using var o = await OpenAsync("mssql");
+        await TakenAsync(o, "a ROLLBACK under SET NOEXEC ON", $"BEGIN TRAN; {SwapDept}\nGO\nSET NOEXEC ON\nGO\nROLLBACK\nGO\nSET NOEXEC OFF\nGO\nSELECT id, title FROM dept\nGO\nROLLBACK");
+    }
+
     /// <summary>
     /// First review: a table made in a transaction that did not last, on the engine whose batch is read as a whole. The cached metadata has the
     /// old table under the name (a new table is no change of names in dbo), so the verdict names it, and once the transaction is gone Apply would
@@ -722,32 +781,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
     public async Task Sql_server_a_table_made_in_a_transaction_that_did_not_last_is_not_edited_as_the_one_before_it()
     {
         await using var o = await OpenAsync("mssql");
-        const string swap = "DROP TABLE dept; CREATE TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO dept VALUES (101, 'dept.title.0', 1)", select = "SELECT id, title FROM dept";
-        async Task Taken(string what, string sql, bool button = false, bool nested = false, bool open = false)
-        {
-            if (button) await o.Begin();
-            var (id, _, edit) = (await o.RunAll(sql)).Single();
-            if (button)
-            {
-                Assert.True(edit.Editable, $"{what}: {edit.Reason}"); // while it is open the rows are its table's
-                if (nested) await o.Commit(); // counts from 2 to 1: the transaction stays open
-                await o.Rollback();
-            }
-            else
-            {
-                if (open) await o.Rollback();
-                output.WriteLine($"{what}: {edit.Editable} {edit.Reason}");
-                Assert.False(edit.Editable, what);
-            }
-            await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => o.Apply(new GridPatchParams
-            {
-                SessionId = o.Session, ExecutionId = id,
-                Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "101" }], Changes = new() { ["title"] = new GridValue { Text = what } }, Original = new() { ["title"] = new GridValue { Text = "dept.title.0" } } }]
-            }));
-            await o.Refresh();
-            Assert.Equal(1, await o.Scalar($"SELECT COUNT(*) FROM dept WHERE id = 101 AND title = 'dept.title.0'"));
-            Assert.Equal(3, await o.Scalar("SELECT COUNT(*) FROM dept"));
-        }
+        const string swap = SwapDept, select = "SELECT id, title FROM dept";
+        Task Taken(string what, string sql, bool button = false, bool nested = false, bool open = false) => TakenAsync(o, what, sql, button, nested, open);
         await Taken("a ROLLBACK in the text", $"BEGIN TRAN; {swap}\nGO\n{select}\nGO\nROLLBACK");
         await Taken("behind an EXEC", $"BEGIN TRAN; {swap}\nGO\n{select}\nGO\nEXEC sp_executesql N'PRINT 1'; ROLLBACK");
         await Taken("an error with XACT_ABORT", $"SET XACT_ABORT ON\nGO\nBEGIN TRAN; {swap}\nGO\n{select}\nGO\nSELECT id / 0 AS x INTO #q FROM dept");
@@ -776,9 +811,6 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             Assert.True(tried.Editable, $"{sql}: {tried.Reason}");
         }
         await Taken("inside the transaction the procedure was tried in", $"BEGIN TRAN; EXEC try_out\nGO\n{select}\nGO\nROLLBACK");
-
-        // Fifth review: the first ROLLBACK is passed over.
-        await Taken("a ROLLBACK under SET NOEXEC ON", $"BEGIN TRAN; {swap}\nGO\nSET NOEXEC ON\nGO\nROLLBACK\nGO\nSET NOEXEC OFF\nGO\n{select}\nGO\nROLLBACK");
 
         // Open item of 2026-12-25: what a procedure does to the transaction is in no text, and the server is asked. The procedure opens it itself, and an
         // error or another procedure ends it; an earlier COMMIT is another transaction's, or a word of a comment in a batch too long to be read.
