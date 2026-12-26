@@ -72,7 +72,8 @@ public class PostgresIntegrationTests
         // An error in the body is shown on its line, and what comes after the routine did not run with it.
         var (failed, _, _) = await h.RunAsync(sid, "SELECT 1;\nCREATE FUNCTION pg_temp.zz_bad() RETURNS int\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT nope;\nEND;\nDROP TABLE zz_log;");
         Assert.Equal((ExecState.Failed, 5), (failed.State, failed.Error!.EditorLine));
-        Assert.Equal(ExecState.Done, (await h.RunAsync(sid, "SELECT * FROM zz_log")).Item1.State);
+        var (kept, _, last) = await h.RunAsync(sid, "SELECT * FROM zz_log");
+        Assert.True(kept.State == ExecState.Done, string.Join("\n", h.Messages(last)));
     }
 
     [IntegrationFact]

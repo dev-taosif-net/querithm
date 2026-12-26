@@ -5,7 +5,7 @@ using Querithm.Intelligence.PgSql;
 namespace Querithm.Tests;
 
 /// <summary>Phase D8, S6: after an edit the live checks read a CQL script again only around it (<see cref="CqlOutline"/>), and know the same.</summary>
-[Collection("lang-caches")] // Another script read meanwhile can push the one that was kept out of the cache.
+[Collection("lang-caches")] // A script that another test reads meanwhile can push the one that was kept out of the cache.
 public class CqlOutlineTests
 {
     static readonly string[] Pieces =
@@ -123,9 +123,9 @@ public class CqlOutlineTests
                 }
             }
             Assert.True(kept);
+            Assert.Same(read, CqlOutline.Of(id, text)); // asked first: two texts of this size nearly fill the cache, so a third may push it out
             CqlOutline.Forget("fresh");
             Assert.Equal(Shown(CqlOutline.Of("fresh", text)), Shown(read));
-            Assert.Same(read, CqlOutline.Of(id, text));
             CqlOutline.Forget(id);
         }
         CqlOutline.Forget("fresh");
