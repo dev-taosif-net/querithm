@@ -87,13 +87,16 @@ function piecesOf(text: string, from: number, to: number, dialect: LocalDialect,
 
 /**
  * `text` with the line breaks in its quoted names as `_`, which leaves every offset. A name without its closing quote ends with its line for the
- * editor's lexer, so that the one being typed takes no statement below it; to the servers it goes on.
+ * editor's lexer, so that the one being typed takes no statement below it; to the servers it goes on. With a word directly beside a quote of
+ * such a name, two closing quotes are rather forgotten (`select "a from t;⏎select "b", "c from u;`): the text comes back as it is, and is refused.
  */
 function namesOnOneLine(text: string, dialect: LocalDialect): string {
   if (!getStream(text, dialect).code.some((t) => t.kind === "qident" && t.open)) return text;
   let out = "", at = 0;
-  for (const t of tokenize(text, dialect, { longNames: true })) {
-    if (t.kind !== "qident" || t.open) continue;
+  const all = tokenize(text, dialect, { longNames: true }), touches = (t: Token | undefined, a: number, b: number) => !!t && a === b && !["punct", "operator", "comment"].includes(t.kind);
+  for (const [i, t] of all.entries()) {
+    if (t.kind !== "qident" || t.open || !text.slice(t.start, t.end).includes("\n")) continue;
+    if (touches(all[i - 1], all[i - 1]?.end, t.start) || touches(all[i + 1], all[i + 1]?.start, t.end)) return text;
     out += text.slice(at, t.start) + text.slice(t.start, t.end).replaceAll("\r", "_").replaceAll("\n", "_");
     at = t.end;
   }

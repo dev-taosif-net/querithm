@@ -21,7 +21,7 @@ const BEFORE_NAME = set(`TABLE VIEW DATABASE DICTIONARY FUNCTION COLUMN INDEX CO
   EXISTS USER ROLE POLICY QUOTA PROFILE PARTITION PART TYPE CHECK ASSUME UPDATE STATISTICS GRANULARITY SETTING COMMENT KEY CODEC REPLICA FOR TABLES DESCRIBE`);
 /** Behind a value or a name, in a statement that is no query: `a String default 1 comment 'x'`, `… ) engine = Memory`. */
 const GOES_ON = set(`DEFAULT MATERIALIZED ALIAS EPHEMERAL CODEC TTL COMMENT ENGINE TYPE GRANULARITY AFTER FIRST PRIMARY PARTITION SAMPLE SETTINGS POPULATE TO ADD MODIFY DROP
-  RENAME UPDATE DELETE CLEAR ATTACH DETACH FREEZE FETCH MOVE REPLACE RESET REMOVE MATERIALIZE DEFINER REFRESH EMPTY IDENTIFIED HOST GRANTEES FINAL DEDUPLICATE SYNC ASYNC PERMANENTLY SOURCE LAYOUT LIFETIME SET`);
+  RENAME UPDATE DELETE CLEAR ATTACH DETACH FREEZE FETCH MOVE REPLACE RESET REMOVE MATERIALIZE CHECK ASSUME DEFINER REFRESH EMPTY IDENTIFIED HOST GRANTEES FINAL DEDUPLICATE SYNC ASYNC PERMANENTLY SOURCE LAYOUT LIFETIME SET`);
 /** Those of them behind which nothing has to come. */
 const MAY_END = set("FIRST SYNC ASYNC FINAL POPULATE PERMANENTLY DEDUPLICATE TTL COMMENT SETTINGS DELETE IDENTIFIED");
 const JOINS = set("LEFT RIGHT FULL INNER OUTER CROSS ANY ALL ASOF SEMI ANTI GLOBAL PASTE ARRAY JOIN");
@@ -41,17 +41,48 @@ const isWord = (t: Token | undefined): boolean => !!t && (t.kind === "keyword" |
 const sign = (t: Token | undefined): string => (t && (t.kind === "punct" || t.kind === "operator") ? t.value : "");
 /** What stands behind a value: nothing, a sign that is no bracket's beginning, or a word that goes on with the query. */
 const endsValue = (next: Token | undefined): boolean => !next || (sign(next) !== "" && !["(", "[", "{"].includes(sign(next))) || (isWord(next) && ALWAYS.has(next.upper));
-/** `name as`, or `name (a, b) as`: a query's name behind WITH. */
-function isQueryName(T: readonly Token[], i: number): boolean {
-  let k = i + 1;
-  if (sign(T[k]) === "(") for (let depth = 0; k < T.length; k++) if (sign(T[k]) === "(") depth++; else if (sign(T[k]) === ")" && --depth === 0) { k++; break; }
-  return T[k]?.upper === "AS";
+/** Whether token `i` of `T` is `name as`, or `name (a, b) as`: a query's name behind WITH. */
+function queryNames(T: readonly Token[]): (i: number) => boolean {
+  /** The bracket that closes each `(`; read once, since they may stand in one another. */
+  let closing: Int32Array | undefined;
+  const read = (): Int32Array => {
+    const close = new Int32Array(T.length).fill(-1);
+    let open: number[] = [];
+    T.forEach((t, i) => {
+      const s = sign(t);
+      if (s === "(") open.push(i);
+      else if (s === ")" && open.length) close[open.pop()!] = i;
+      else if (s === ";") open = [];
+    });
+    return close;
+  };
+  return (i) => {
+    if (sign(T[i + 1]) !== "(") return T[i + 1]?.upper === "AS";
+    const end = (closing ??= read())[i + 1];
+    return end >= 0 && T[end + 1]?.upper === "AS";
+  };
+}
+/** Of the words that VERBS and OBJECTS hold, those that only go with some: `comment order by`, `materialized comment` are a column and a keyword. */
+const goTogether = (a: string, b: string): boolean => VERBS.has(a) && OBJECTS.has(b) && (a !== "COMMENT" || b === "COLUMN") && (a !== "MATERIALIZED" || b === "VIEW") && ((b !== "ORDER" && b !== "COMMENT") || a === "MODIFY");
+/** Whether `index` or `constraint` in a table's list of columns is the keyword: `index i a type minmax`, `constraint c check a > 1`. Else a column has that name. */
+function namesPart(T: readonly Token[], i: number): boolean {
+  if (T[i].upper === "CONSTRAINT") return ["CHECK", "ASSUME"].includes(T[i + 2]?.upper);
+  if (T[i].upper !== "INDEX") return false;
+  // No expression is longer; brackets that nothing closes would be read to the end from each of them.
+  for (let k = i + 2, depth = 0; k < Math.min(T.length, i + 500); k++) {
+    const s = sign(T[k]);
+    if (s === ";" || (depth === 0 && (s === "," || s === ")"))) return false;
+    if (s === "(") depth++;
+    else if (s === ")") depth--;
+    else if (T[k].upper === "TYPE" && isWord(T[k]) && isWord(T[k + 1])) return true;
+  }
+  return false;
 }
 const isNumber = (t: Token | undefined): boolean => t?.kind === "number" || t?.kind === "param" || sign(t) === "{";
 
 /** ClickHouse: the words of `T` that are names. */
 function clickHouseNames(T: readonly Token[]): Set<Token> {
-  const names = new Set<Token>();
+  const names = new Set<Token>(), isQueryName = queryNames(T);
   /** The statement is a query, or was one from a SELECT on. */
   let query = false, selected = false, verb = "";
   /** FROM or JOIN is the last clause's word at each depth, so FINAL may follow. */
@@ -60,9 +91,12 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
   let keyword = "";
   /** The last WITH begins a query. */
   let opens = false;
+  /** `index i`, with the expression next. */
+  let indexed = false;
   for (let i = 0; i < T.length; i++) {
-    const t = T[i], prev = T[i - 1], next = T[i + 1], before = keyword, w = t.upper;
+    const t = T[i], prev = T[i - 1], next = T[i + 1], before = keyword, w = t.upper, expression = indexed;
     keyword = "";
+    indexed = false;
     if (!isWord(t)) {
       if (sign(t) === ";") from = [false];
       else if (sign(t) === "(") from.push(false);
@@ -70,15 +104,15 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       continue;
     }
     const first = !prev || sign(prev) === ";";
-    const pair = (a: string, b: string) => PAIRS.has(`${a}_${b}`) || (JOINS.has(a) && a !== "JOIN" && JOINS.has(b) && (b === "JOIN" || JOINS.has(T[i + 2]?.upper ?? "") || a !== "ANY")) || (!query && VERBS.has(a) && OBJECTS.has(b));
+    const pair = (a: string, b: string) => PAIRS.has(`${a}_${b}`) || (JOINS.has(a) && a !== "JOIN" && JOINS.has(b) && (b === "JOIN" || JOINS.has(T[i + 2]?.upper ?? "") || a !== "ANY")) || (!query && goTogether(a, b));
     /** Behind these the word that follows tells: a table may be named `function`, and an INSERT's `outfile`. */
-    const goesWith = (): boolean => (before === "WITH" && (opens ? w === "RECURSIVE" && isWord(next) && !isQueryName(T, i) : WITH_WORDS.has(w) && !isQueryName(T, i)))
+    const goesWith = (): boolean => (before === "WITH" && (opens ? w === "RECURSIVE" && isWord(next) && !isQueryName(i) : WITH_WORDS.has(w) && !isQueryName(i)))
       || (before === "TABLE" && w === "FUNCTION" && ["INSERT", "DESCRIBE", "DESC", "EXPLAIN"].includes(verb) && isWord(next) && sign(T[i + 2]) === "(")
       || (before === "INTO" && w === "OUTFILE" && next?.kind === "string") || (!query && before === "TO" && (w === "TABLE" ? isWord(next) : (w === "DISK" || w === "VOLUME") && next?.kind === "string"));
-    const paired = !(before === "WITH" && isQueryName(T, i)) && ((isWord(next) && (pair(w, next.upper) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || goesWith())));
+    const paired = !(before === "WITH" && isQueryName(i)) && ((isWord(next) && (pair(w, next.upper) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || goesWith())));
     // A value or a name begins here.
-    const begins = before !== "" ? BEFORE_VALUE.has(before) || before === "TABLE" || (!query && BEFORE_NAME.has(before))
-      : !first && ["(", ",", "[", "{"].includes(sign(prev)) || prev?.kind === "operator" && !["]", "}"].includes(sign(prev)) && !(sign(prev) === "*" && sign(T[i - 2]) === ".");
+    const begins = expression || (before !== "" ? BEFORE_VALUE.has(before) || before === "TABLE" || (!query && BEFORE_NAME.has(before))
+      : !first && ["(", ",", "[", "{"].includes(sign(prev)) || prev?.kind === "operator" && !["]", "}"].includes(sign(prev)) && !(sign(prev) === "*" && sign(T[i - 2]) === "."));
     const isKeyword = (): boolean => {
       if (sign(prev) === "." || sign(next) === ".") return false;
       if (first) return true;
@@ -86,7 +120,7 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       if (before === "FORMAT" || before === "ENGINE") return w === "VALUES";
       if (before === "EXPLAIN") return true;
       if (ALWAYS.has(w) || paired) return true;
-      if (begins) return w === "INTERVAL" && !endsValue(next);
+      if (begins) return (w === "INTERVAL" && !endsValue(next)) || (!query && !expression && ["(", ","].includes(sign(prev)) && namesPart(T, i));
       if (before !== "" && !["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "FINAL", "FIRST", "LAST"].includes(before)) return BEHIND_VALUE.has(w);
       if (BEHIND_VALUE.has(w)) return true;
       switch (w) {
@@ -105,7 +139,7 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       }
       return !query && GOES_ON.has(w) && (!endsValue(next) || sign(next) === "=" || MAY_END.has(w));
     };
-    if (!isKeyword()) { names.add(t); continue; }
+    if (!isKeyword()) { names.add(t); indexed = !query && before === "INDEX"; continue; }
     keyword = w;
     if (w === "WITH") opens = first || before === "AS" || before === "EXPLAIN" || sign(prev) === "(" || (verb === "INSERT" && !selected);
     selected = !first && (selected || w === "SELECT");
@@ -117,10 +151,10 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
   return names;
 }
 
-/** MySQL: a table's or a database's name stands behind them. */
-const BEFORE_TABLE = set("FROM JOIN STRAIGHT_JOIN INTO UPDATE TABLE TABLES REFERENCES VIEW DATABASE SCHEMA");
+/** MySQL: a table's, a trigger's or a database's name stands behind them, whose case counts alike. */
+const BEFORE_TABLE = set("FROM JOIN STRAIGHT_JOIN INTO UPDATE TABLE TABLES REFERENCES VIEW DATABASE SCHEMA TRIGGER");
 /** The same for a statement's first word. */
-const FIRST_BEFORE_TABLE = set("INSERT REPLACE DELETE TRUNCATE DESCRIBE DESC EXPLAIN HANDLER USE");
+const FIRST_BEFORE_TABLE = set("INSERT REPLACE UPDATE DELETE TRUNCATE DESCRIBE DESC EXPLAIN HANDLER USE");
 /** Words that may stand between such a word and the name. */
 const BETWEEN_TABLE = set("LOW_PRIORITY HIGH_PRIORITY DELAYED QUICK IGNORE IF NOT EXISTS TABLE TABLES INTO FROM ONLY");
 /** The words behind such a word that are no table's name. */
@@ -136,17 +170,19 @@ const NEWLY_RESERVED = set("GROUPS SYSTEM RANK EMPTY LEAD LAG CUBE GROUPING");
  * `create table handler` and `on HANDLER (a)` are two tables there.
  */
 function mySqlNames(T: readonly Token[]): Set<Token> {
-  const names = new Set<Token>(), reserved = reservedWords("mySql");
+  const names = new Set<Token>(), reserved = reservedWords("mySql"), isQueryName = queryNames(T);
   /** The statement's first word, and words that it has shown so far. */
   let verb = "", seen = new Set<string>();
   /** A table's name is next; the word at this depth takes a list of them. */
   let expects = false, list: boolean[] = [false];
+  /** Per depth: WITH stands before, and no query yet. */
+  let ctes: boolean[] = [false];
   for (let i = 0; i < T.length; i++) {
     const t = T[i], prev = T[i - 1], next = T[i + 1], s = sign(t), w = t.upper;
     if (!isWord(t)) {
-      if (s === ";") { verb = ""; seen = new Set(); list = [false]; }
-      else if (s === "(") list.push(false);
-      else if (s === ")" && list.length > 1) list.pop();
+      if (s === ";") { verb = ""; seen = new Set(); list = [false]; ctes = [false]; }
+      else if (s === "(") { list.push(false); ctes.push(false); }
+      else if (s === ")" && list.length > 1) { list.pop(); ctes.pop(); }
       else if (s === "=") list[list.length - 1] = false;
       // `from (a, groups)`
       expects = (s === "," && list[list.length - 1]) || (s === "(" && expects);
@@ -155,8 +191,10 @@ function mySqlNames(T: readonly Token[]): Set<Token> {
     }
     // Beside a `.` every word is a name to the formatter. `a.groups`: the table is the second one.
     if (s === "" && sign(next) === "." && expects) { if (T[i + 2]) i += 2; expects = false; continue; }
-    const first = verb === "";
+    const first = verb === "", depth = ctes.length - 1;
     if (first) verb = w;
+    if (ctes[depth] && (prev.upper === "WITH" || prev.upper === "RECURSIVE" || sign(prev) === ",") && isQueryName(i)) { names.add(t); continue; }
+    ctes[depth] = w === "WITH" || (ctes[depth] && (w === "RECURSIVE" || w === "AS"));
     if (expects) {
       if (BETWEEN_TABLE.has(w) && isWord(next) && !(w !== "IF" && w !== "NOT" && reserved.has(next.upper) && !BETWEEN_TABLE.has(next.upper) && !NEWLY_RESERVED.has(next.upper))) { seen.add(w); continue; }
       expects = false;
@@ -167,7 +205,7 @@ function mySqlNames(T: readonly Token[]): Set<Token> {
       : BEFORE_TABLE.has(w) || (w === "ON" && ((create && (seen.has("INDEX") || seen.has("TRIGGER"))) || verb === "GRANT" || verb === "REVOKE"))
       || (w === "USING" && verb === "DELETE" && isWord(next)) || (w === "LIKE" && create && verb === "CREATE" && seen.has("TABLE"))
       || (w === "TO" && plain && (verb === "RENAME" || (verb === "ALTER" && prev?.upper === "RENAME")));
-    if (expects) list[list.length - 1] = first ? w === "DELETE" : LISTS_TABLES.has(w) && verb !== "ALTER" && !(verb === "CREATE" && w === "TABLE");
+    if (expects) list[list.length - 1] = first ? w === "DELETE" || w === "UPDATE" : LISTS_TABLES.has(w) && verb !== "ALTER" && !(verb === "CREATE" && w === "TABLE");
     else if (reserved.has(w) && !NEWLY_RESERVED.has(w) && !["AS", "READ", "WRITE", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "NATURAL"].includes(w)) list[list.length - 1] = false;
     seen.add(w);
     if (expects || first) continue;

@@ -7,6 +7,8 @@ const rpc = vi.fn();
 vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => rpc(...a), onNotify: () => () => {}, shell: {}, RpcError: class extends Error {} }));
 
 const { formatText } = await import("../providers");
+const { namesIn } = await import("../formatNames");
+const { tokenize } = await import("../completion/lexer");
 
 // The formatter loads on the first format; here before the tests, so that none of them waits for the disk in its 5 s.
 beforeAll(async () => { await import("sql-formatter"); }, 60_000);
@@ -155,9 +157,9 @@ describe("Format puts every name and literal back as it was written", () => {
   // Review 2026-12-26: a name in capitals in one place and as written in another is worse than capitals in both.
   it.each(["groups", "system", "handler", "help", "offset", "reset", "execute"])("mySql writes the table %s alike in every place", async (name) => {
     const text = `create table if not exists ${name} (a int); create index i on ${name} (a); create table b (a int, foreign key (a) references ${name} (a)); create table c like ${name};
-insert into ${name} values (1); insert ignore ${name} (a) values (1); select * from b, ${name} where 1; select ${name}.a from b join ${name} using (a); update b, ${name} set b.a = 1; delete ${name} from ${name} join b on 1; delete b, ${name} from b join ${name};
+insert into ${name} values (1); insert ignore ${name} (a) values (1); select * from b, ${name} where 1; select ${name}.a from b join ${name} using (a); update b, ${name} set b.a = 1; update ${name} h set h.a = 1; update ignore ${name} h, b set h.a = 1; delete ${name} from ${name} join b on 1; delete b, ${name} from b join ${name};
 delete from b using b join ${name}; lock tables b read, ${name} write; rename table ${name} to d, d to ${name}; alter table b rename to ${name}; truncate ${name}; describe ${name}; drop index i on ${name}; drop table if exists b, ${name};
-create trigger g after insert on ${name} for each row set @a = 1; grant select on ${name} to u; create view ${name} as select 1;`;
+create trigger ${name} after insert on ${name} for each row set @a = 1; drop trigger ${name}; with ${name} (n) as (select 1), c as (select 1), ${name} (n) as (select 2) select * from ${name}; grant select on ${name} to u; create view ${name} as select 1;`;
     const r = await formatText(text, "mySql");
     expect(r.error).toBeFalsy();
     const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w.toLowerCase() === name);
@@ -173,6 +175,27 @@ create trigger g after insert on ${name} for each row set @a = 1; grant select o
     expect(r.error).toBeFalsy();
     const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name);
     expect(words(r.text)).toHaveLength(words(text).length - (name === "global" ? 1 : 0));
+  });
+  it.each(["type", "source", "host", "first", "comment", "order"])("clickHouse writes the column %s alike in a check, an index and a key", async (name) => {
+    const text = `create table t (${name} Int8, b String materialized ${name}, constraint c check ${name} = 1, constraint d assume ${name} > 1, index i ${name} type minmax granularity 1) engine = MergeTree partition by ${name} order by ${name}; alter table t add constraint c check ${name} = 1; alter table t add index i ${name} type minmax;`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, type = name === "type" ? 2 : 0, order = name === "order" ? 1 : 0;
+    expect(count(r.text)).toBe(count(text) - type - order);
+    for (const s of ["CHECK", "MATERIALIZED", "TYPE minmax", "CONSTRAINT c", "INDEX i", "PARTITION BY", "ORDER BY"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+    const columns = await formatText("create table t (index String default 'x', constraint String, key UInt8) engine = Memory;", "clickHouse");
+    for (const s of ["index String", "constraint String", "key UInt8"]) expect(columns.text).toContain(s);
+  });
+  it("clickHouse and mySql read many brackets that nothing closes once", () => {
+    for (const d of ["clickHouse", "mySql"] as const) {
+      const T = tokenize("with a ( ".repeat(20_000), d), from = performance.now();
+      namesIn(T, d);
+      expect(performance.now() - from).toBeLessThan(5_000); // took 45 s: read to the end from each bracket; now about 20 ms
+    }
+  }, 120_000);
+  it.each(["pg", "cockroachDb", "duckDb", "sqlite", "oracle", "clickHouse"] as const)("%s refuses a script where two names have no closing quote", async (dialect) => {
+    const text = 'select "a, b from t;\nselect "c", "d from u;';
+    expect(await formatText(text, dialect)).toMatchObject({ text, error: expect.stringMatching(/./) as string });
   });
   it("clickHouse still writes WITH's own words in capitals", async () => {
     const r = await formatText("select a, sum(b) from t group by a with totals; with recursive r as (select 1) select * from r; select a from t order by a with fill from 1 to 10; select a from t limit 1 with ties; insert into table function file('x', CSV) select 1; select 1 into outfile 'x';", "clickHouse");

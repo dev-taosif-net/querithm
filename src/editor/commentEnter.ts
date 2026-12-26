@@ -65,8 +65,8 @@ export function runCommentEnter(ed: monaco.editor.IStandaloneCodeEditor): void {
   const lines = (ed.getSelections() ?? []).map((s) => commentEnter(text, model.getOffsetAt({ lineNumber: s.startLineNumber, column: s.startColumn }),
     model.getOffsetAt({ lineNumber: s.endLineNumber, column: s.endColumn }), dialect, model.getEOL()));
   const inOrder = lines.every((l) => l !== undefined) ? [...lines].sort((a, b) => a.start - b.start) : [];
-  // Two cursors in one empty comment would both replace what stands before its end.
-  if (!inOrder.length || inOrder.some((l, i) => i > 0 && inOrder[i - 1].end > l.start)) {
+  // Two cursors in one empty comment would both open it.
+  if (!inOrder.length || inOrder.some((l, i) => i > 0 && inOrder[i - 1].end >= l.start)) {
     ed.trigger("keyboard", "type", { text: "\n" });
     return;
   }

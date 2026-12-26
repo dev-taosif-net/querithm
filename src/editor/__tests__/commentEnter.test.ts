@@ -85,11 +85,11 @@ describe("the action on Enter", () => {
     expect(shown()).toBe("/*\n * a|\n */\nselect 2\n * b|;");
   });
 
-  it("types a plain line break for two cursors in one empty comment, whose edits would overlap", () => {
-    const { ed, press, shown } = open("/*| | */");
+  it.each(["/*| | */", "/*| |*/"])("types a plain line break for two cursors in one empty comment, which both would open: %j", (text) => {
+    const { ed, press, shown } = open(text);
     press();
     expect(ed.triggered).toEqual(["keyboard:type"]);
-    expect(shown()).toBe("/*| | */");
+    expect(shown()).toBe(text);
   });
 
   it("is bound only behind a line's leading * or /*, and never over an open suggest list", () => {
