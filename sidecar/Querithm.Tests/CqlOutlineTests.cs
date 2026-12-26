@@ -5,6 +5,7 @@ using Querithm.Intelligence.PgSql;
 namespace Querithm.Tests;
 
 /// <summary>Phase D8, S6: after an edit the live checks read a CQL script again only around it (<see cref="CqlOutline"/>), and know the same.</summary>
+[Collection("lang-caches")] // Another script read meanwhile can push the one that was kept out of the cache.
 public class CqlOutlineTests
 {
     static readonly string[] Pieces =
