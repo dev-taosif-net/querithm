@@ -269,6 +269,66 @@ describe("export worker: only the selected columns (2026-12-22)", () => {
   });
 });
 
+describe("export worker: JSON keys", () => {
+  const set = (...cols: [string, unknown[]][]) => ipc(makeBatch(cols.map(([name, values]) => ({ name, type: new Int32(), values }))));
+
+  it("a column named like an object's own parts, and names that are numbers, keep their value and their place", async () => {
+    const raw = text(await run("json", [set(["zeta", [1]], ["__proto__", [2]], ["2024", [3]], ["1999", [4]])]));
+    expect(raw).toBe('[\n  {"zeta":1,"__proto__":2,"2024":3,"1999":4}\n]\n');
+  });
+
+  it("names that repeat are told apart as the sidecar does, so no value is lost", async () => {
+    const { jsonKeys } = await import("../export.worker");
+    expect(jsonKeys(["id", "id", "id_1", "id", "name"])).toEqual(["id", "id_1", "id_1_1", "id_2", "name"]);
+    expect(jsonKeys(["a", "b"])).toEqual(["a", "b"]);
+  });
+});
+
+describe("export worker: the guard against formulas (CSV and TSV, off by default)", () => {
+  const RISKY = ["=1+1", "+cmd", "-cmd|x", "@SUM(A1)", "\t=1", "\r\n@x", "\uff1d1", "a=b", " =1", "-5", "+1.5e3", "-", "", null];
+  const GUARDED = ["'=1+1", "'+cmd", "'-cmd|x", "'@SUM(A1)", "'\t=1", "'\r\n@x", "'\uff1d1", "a=b", " =1", "-5", "+1.5e3", "'-", "", null];
+  const texts = (name = "t") => ipc(makeBatch([{ name, type: new Utf8(), values: RISKY }, { name: "n", type: new Int32(), values: RISKY.map((_, i) => -i) }]));
+  const file = async (format: string, batches: ArrayBuffer[], over = {}) => {
+    posted.length = 0;
+    await drive({ format, batches, sheetName: "S", ...over });
+    return text(posted[0]);
+  };
+  const quoted = (v: string | null, sep: string) => (v == null ? "" : /["\n\r]/.test(v) || v.includes(sep) ? `"${v}"` : v);
+  const expected = (cells: (string | null)[], sep: string, header = `t${sep}n`) => [header, ...cells.map((v, i) => `${quoted(v, sep)}${sep}${-i}`)].join("\r\n") + "\r\n";
+
+  it.each([["csv", ","], ["tsv", "\t"]])("%s: absent or false, the file is what it always was", async (format, sep) => {
+    expect(await file(format, [texts()])).toBe(expected(RISKY, sep));
+    expect(await file(format, [texts()], { formulaGuard: false })).toBe(expected(RISKY, sep));
+  });
+
+  it.each([["csv", ","], ["tsv", "\t"]])("%s: on, a text that would run gets the mark in front; numbers and other texts stay", async (format, sep) => {
+    expect(await file(format, [texts()], { formulaGuard: true })).toBe(expected(GUARDED, sep));
+  });
+
+  it("a column's name is guarded too, and so are the selected columns only", async () => {
+    expect((await file("csv", [texts("=evil()")], { formulaGuard: true })).split("\r\n")[0]).toBe("'=evil(),n");
+    expect((await file("csv", [texts("=evil()")], { formulaGuard: true, columns: [1] })).split("\r\n").slice(0, 2)).toEqual(["n", "0"]);
+  });
+
+  it("a dynamically typed column (SQLite) is judged cell by cell; JSON is left alone", async () => {
+    const cells: DynamicCell[] = [[1, "-5"], [2, "-1.5"], [3, "=1"], [3, "-x"], [0, null]];
+    const b = () => ipc(makeBatch(dynamicColumn("v", cells)));
+    expect(await file("csv", [b()], { formulaGuard: true })).toBe("v\r\n-5\r\n-1.5\r\n'=1\r\n'-x\r\n\r\n");
+    expect(JSON.parse(await file("json", [b()], { formulaGuard: true }))).toEqual([{ v: -5 }, { v: -1.5 }, { v: "=1" }, { v: "-x" }, { v: null }]);
+  });
+
+  it("every result set of a run in one save follows the setting", async () => {
+    const all = () => [{ name: "R1", batches: [texts()] }, { name: "R2", batches: [texts()] }];
+    for (const [formulaGuard, cells] of [[false, RISKY], [true, GUARDED]] as const) {
+      posted.length = 0;
+      await drive({ format: "csv", batches: [], sheetName: "", all: all(), formulaGuard });
+      const files = [...unzip(posted[0] as Uint8Array).values()];
+      expect(files).toHaveLength(2);
+      for (const f of files) expect(f).toBe(expected(cells, ","));
+    }
+  });
+});
+
 describe("export worker: all result sets of a run (one save)", () => {
   const schemaOnly = () => {
     const t = new Table([makeBatch([{ name: "x", type: new Int32(), values: [] }])]);

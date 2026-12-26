@@ -1181,6 +1181,10 @@ Sorting and filtering operate on an index array over the Arrow table (client sid
 rows). Export to CSV/JSON runs in a web worker over the same Arrow data.
 The user can export only the whole columns selected in the grid (Ctrl+click / Shift+click on headers; a cell range adds
 none): the Export menu then adds `Selected N columns: …` entries below the full ones, which keep writing every column.
+**Protect against formulas** (the menu's last entry, and Settings → Results; off by default) puts `'` before a CSV / TSV text
+that starts with `=`, `+`, `-` or `@`, the column names included; a number stays a number, and with it off the file is
+byte for byte what it always was. Copies and edits of a result write the dialect of the engine its run went to
+(`ExecutionView.engine`), also after the tab has moved to another connection.
 The columns go to the worker as grid column indices (`ExportRequest.columns`, in grid order) and are picked from the
 worker's own column list (`pickColumns`), not by dropping Arrow fields, so a picked column still reads its hidden sibling
 fields (`__truncated`, `__offset`, `__class`). The panel reads the selection from the grid's memory

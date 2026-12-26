@@ -6,6 +6,7 @@ import { isTauri } from "../ipc/transport";
 import { toast } from "../store/ui";
 import { saveChunks } from "../app/saveBytes";
 import { busyKey, trackBusy } from "../app/busy";
+import { useSettings } from "../store/settings";
 
 /**
  * One number per result set object, for export busy keys: tab titles repeat ("SELECT Orders.sql" twice) and a re-run
@@ -27,6 +28,9 @@ export const exportFormats: { format: ExportFormat; label: string; filter: strin
 ];
 
 const toBuffer = ipcBuffer;
+
+/** The setting as part of a request (CSV and TSV only: the worker ignores it for the other formats). */
+const formulaGuard = () => (useSettings.getState().exportFormulaGuard ? { formulaGuard: true } : {});
 
 /** A set's rows as Arrow IPC streams; a set without rows sends its schema, so its export still has the header. */
 function setBuffers(rs: ArrowResultSet): ArrayBuffer[] {
@@ -119,7 +123,7 @@ export async function exportResultSet(rs: ArrowResultSet, format: ExportFormat, 
     const info = exportFormats.find((f) => f.format === format)!;
     const chunks = workerChunks(() => {
       const batches = setBuffers(rs);
-      return { request: { format, batches, sheetName: baseName, ...(picked ? { columns: picked } : {}) }, transfer: batches };
+      return { request: { format, batches, sheetName: baseName, ...(picked ? { columns: picked } : {}), ...formulaGuard() }, transfer: batches };
     });
     try {
       const of = picked ? ` (${picked.length.toLocaleString()} of ${rs.columns.length.toLocaleString()} columns)` : "";
@@ -164,7 +168,7 @@ async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportForma
   const filter = format === "xlsx" ? exportFormats.find((f) => f.format === "xlsx")! : { filter: `${format.toUpperCase()} files (zip)`, mime: "application/zip" };
   const chunks = workerChunks(() => {
     const all = sets.map((rs) => ({ name: `Result set ${rs.index + 1}`, batches: setBuffers(rs) }));
-    return { request: { format, batches: [], all }, transfer: all.flatMap((a) => a.batches as ArrayBuffer[]) };
+    return { request: { format, batches: [], all, ...formulaGuard() }, transfer: all.flatMap((a) => a.batches as ArrayBuffer[]) };
   });
   let path: string | null;
   try {

@@ -144,7 +144,7 @@ function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: stri
               </div>
             ) : (
               <div className="relative border border-line rounded overflow-hidden" style={{ height: gridHeight(rs) }}>
-                <ResultGrid key={`${executionId}:${rs.index}`} rs={rs} executionId={executionId} engine={engine} />
+                <ResultGrid key={`${executionId}:${rs.index}`} rs={rs} executionId={executionId} engine={view.engine ?? engine} />
               </div>
             )}
           </Suspense>

@@ -144,7 +144,10 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   /** The cell open in the side viewer: its result set (`key`), view row and column, and the row order they refer to. */
   const [viewer, setViewer] = useState<{ key: string; row: number; col: number; order: number } | null>(null);
   const handle = useRef<ResultGridHandle | null>(null);
-  const engine = knownEngine(useProfiles((st) => st.profiles.find((x) => x.id === tab.profileId)?.engine));
+  const tabEngine = knownEngine(useProfiles((st) => st.profiles.find((x) => x.id === tab.profileId)?.engine));
+  // The run's own engine (kept with the run): a copy or an edit of its rows writes that engine's dialect, wherever the
+  // tab has moved since.
+  const engine = view?.engine ?? tabEngine;
   const edit = rs ? view?.edits?.[rs.index] : undefined;
   const key = rs ? `${executionId}:${rs.index}` : null;
   // The sidecar forgets a run's edit record when its session closes (disconnect, engine restart, profile switch): the
@@ -224,6 +227,8 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     const prs = executionData.get(pin.executionId)?.byIndex(pin.resultIndex);
     if (prs) pinPanes.push({ key: `${pin.executionId}:${prs.index}`, executionId: pin.executionId, rs: prs, current: false, pinned: true, run: runName(pin.executionId) });
   }
+  /** The engine of a run on screen: a pinned or compared set can come from a run on another connection. */
+  const engineOfRun = (id: string) => (id === executionId ? engine : useExecutions.getState().views[id]?.engine ?? tabEngine);
   const isPinned = (id: string, i: number) => !!tab.pins?.some((x) => samePin(x, { executionId: id, resultIndex: i }));
   const paneOf = (s: ArrowResultSet): PaneModel => ({ key: `${executionId}:${s.index}`, executionId: executionId!, rs: s, current: true, pinned: isPinned(executionId!, s.index) });
   const multi = sets.length + pinPanes.length >= 2;
@@ -287,12 +292,14 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   /**
    * A set's Export entries: every column, then — when whole columns are selected in its grid and the grid (not the chart)
    * is shown — the same formats for the selected columns only, in grid order. Read when the menu opens, so selecting
-   * columns renders nothing here. A cell range adds no entries (owner's decision 3, 2026-12-22).
+   * columns renders nothing here. A cell range adds no entries (owner's decision 3, 2026-12-22). `grid`: the set's grid is
+   * on screen, so the selection is one the user sees.
    */
   const exportItems = (s: ArrowResultSet, grid: boolean): MenuEntry[] => {
     const full: MenuEntry[] = exportFormats.map(({ format: f, label }) => ({ label, run: () => runExport(s, f) }));
     const cols = grid ? selectedColumns(s) : [];
-    if (!cols.length) return full;
+    // Every column selected: the entries would write the same files as the full ones.
+    if (!cols.length || cols.length === s.columns.length) return full;
     const { lead, title } = selectedExportText(s, cols);
     return [...full, "sep", ...exportFormats.map(({ format: f, label }) => ({ label: `${lead}: ${label}`, title, run: () => runExport(s, f, cols) }))];
   };
@@ -305,6 +312,19 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       run: () => void exportAllResultSets(sets, f, tab.title.replace(/\.sql$/, "")).catch((e) => toast("error", String(e))),
     })),
   ];
+
+  /** The Export menu's last entry: the setting that keeps spreadsheets from running a cell as a formula (off by default). */
+  const formulaGuardItem = (): MenuEntry[] => {
+    const on = useSettings.getState().exportFormulaGuard;
+    return [
+      "sep",
+      {
+        label: "Protect against formulas", detail: "CSV and TSV", checked: on,
+        note: "Puts ' before text that starts with =, +, - or @, so a spreadsheet does not run it. Numbers stay as they are.",
+        run: () => useSettings.getState().set({ exportFormulaGuard: !on }),
+      },
+    ];
+  };
 
   const copy = async (format: CopyFormat | boolean) => {
     try {
@@ -366,7 +386,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     return (
       <Suspense fallback={<div className="flex-1 flex items-center justify-center"><LoadingStatus label="Loading the grid…" /></div>}>
         <ResultGrid
-          key={p.key} engine={engine} rs={p.rs} executionId={p.executionId}
+          key={p.key} engine={engineOfRun(p.executionId)} rs={p.rs} executionId={p.executionId}
           {...(selected ? {
             handleRef: handle, staging,
             onStaged: staging ? () => scheduleTokens(executionId!, staging) : undefined,
@@ -381,7 +401,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   };
 
   /** A pane caption's buttons: pin, show alone (the shown run's sets), and export. */
-  const paneTools = (p: PaneModel) => {
+  const paneTools = (p: PaneModel, gridShown: boolean) => {
     const n = p.rs.index + 1;
     const pinned = isPinned(p.executionId, p.rs.index);
     return (
@@ -390,7 +410,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         {p.current && (
           <PanelIconButton icon="maximize" label={`Show result set ${n} alone`} onClick={() => useTabs.getState().update(tab.id, { resultIndex: p.rs.index, ledgerError: undefined, resultMaximized: true })} />
         )}
-        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, !paneAsChart(p, p.key === key))} />
+        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, gridShown && !paneAsChart(p, p.key === key))} />
       </>
     );
   };
@@ -549,6 +569,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
             : []),
           ...exportItems(rs, !chartOn),
           ...exportAllItems(),
+          ...formulaGuardItem(),
         ]}
       >
         {width === "narrow" ? undefined : chartOn ? "Export rows" : "Export"}
@@ -613,7 +634,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
               {comparing && (
                 <Pane caption={compareCaption(tab, compareRs!)} onClose={() => useTabs.getState().update(tab.id, { compare: undefined })}>
                   <Suspense fallback={null}>
-                    <ResultGrid viewKey="compare" key={`cmp:${tab.compare!.executionId}:${compareRs!.index}`} engine={engine} rs={compareRs!} executionId={tab.compare!.executionId} tone={(r, c) => (differs(compareRs!, rs, r, c) ? "changed" : null)} />
+                    <ResultGrid viewKey="compare" key={`cmp:${tab.compare!.executionId}:${compareRs!.index}`} engine={engineOfRun(tab.compare!.executionId)} rs={compareRs!} executionId={tab.compare!.executionId} tone={(r, c) => (differs(compareRs!, rs, r, c) ? "changed" : null)} />
                   </Suspense>
                 </Pane>
               )}
@@ -623,7 +644,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         )}
         {shown && rs && !chartOn && !comparing && viewer?.key === key && viewer.order === rs.viewVersion && viewer.col < rs.columns.length && (
           <Suspense fallback={null}>
-            <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={view?.engine ?? engine} onClose={() => setViewer(null)} />
+            <CellViewerPanel key={`${viewer.row}:${viewer.col}`} tabId={tab.id} executionId={executionId!} rs={rs} row={viewer.row} col={viewer.col} engine={engine} onClose={() => setViewer(null)} />
           </Suspense>
         )}
       </div>

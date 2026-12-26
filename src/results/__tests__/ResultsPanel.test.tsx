@@ -53,6 +53,7 @@ vi.mock("../../store/ui", async (orig) => ({ ...(await orig<typeof import("../..
 import type { ServerMessage } from "../../ipc/contract";
 import { useExecutions } from "../../store/executions";
 import { useProfiles } from "../../store/profiles";
+import { useSettings } from "../../store/settings";
 import { useTabs } from "../../store/tabs";
 import { useUi } from "../../store/ui";
 import { executionData } from "../model";
@@ -413,6 +414,36 @@ describe("ResultsPanel with data", () => {
     expect(await engine()).toBe("cassandra");
   });
 
+  // OPEN-ITEMS 2026-12-24: a copy (IN clause) and an edit of old rows write the dialect of the engine they came from.
+  it("the grid keeps the engine the run went to when the tab moves to another connection; a run without one takes the tab's", async () => {
+    setup();
+    useExecutions.getState().patch("e1", { engine: "pg" });
+    useProfiles.setState({ profiles: [{ id: "p1", engine: "pg", environment: "dev" }, { id: "p2", engine: "cassandra", environment: "dev" }] as never });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    expect(grid.props!.engine).toBe("pg");
+    act(() => useTabs.getState().update("tab1", { profileId: "p2", sessionId: undefined }));
+    expect(grid.props!.engine).toBe("pg");
+    act(() => useExecutions.getState().patch("e1", { engine: undefined }));
+    expect(grid.props!.engine).toBe("cassandra");
+  });
+
+  it("the run compared beside it, and a pinned set, keep the engine of their own run", async () => {
+    setup();
+    registerExecution("e0", ordersSet());
+    useExecutions.setState((s) => ({ views: { ...s.views, e1: { ...s.views.e1, engine: "cassandra" }, e0: view("e0", { engine: "pg" }) } }));
+    const over = { executions: ["e0", "e1"] };
+    useTabs.setState({ tabs: { tab1: tab({ ...over, compare: { executionId: "e0", resultIndex: 0 } }) } });
+    render(<LivePanel />);
+    const engines = () => Object.fromEntries(grid.all.map((p) => [p.executionId, p.engine]));
+    await waitFor(() => expect(engines()).toEqual({ e1: "cassandra", e0: "pg" }));
+    cleanup();
+    grid.all = [];
+    useTabs.setState({ tabs: { tab1: tab({ ...over, resultLayout: "side", pins: [{ executionId: "e0", resultIndex: 0 }] }) } });
+    render(<LivePanel />);
+    await waitFor(() => expect(engines()).toEqual({ e1: "cassandra", e0: "pg" }));
+  });
+
   it("activating a cell opens the side viewer for it; re-sorting or closing removes it", async () => {
     setup();
     render(<LivePanel />);
@@ -599,7 +630,8 @@ describe("ResultsPanel: Export › Selected columns (2026-12-22)", () => {
       "Excel (.xlsx)", "CSV", "TSV", "JSON",
       "Selected 2 columns: Excel (.xlsx)", "Selected 2 columns: CSV", "Selected 2 columns: TSV", "Selected 2 columns: JSON",
     ]);
-    expect(document.querySelectorAll('[role="menu"] [role="separator"]')).toHaveLength(1);
+    // One line before the selected columns, one before the formula switch.
+    expect(document.querySelectorAll('[role="menu"] [role="separator"]')).toHaveLength(2);
     expect(menuItem("Selected 2 columns: CSV").getAttribute("title")).toBe("Only these columns, left to right: id, qty");
     fireEvent.click(menuItem("Selected 2 columns: CSV"));
     expect(exportResultSet).toHaveBeenCalledWith(rs, "csv", "orders-result1", [0, 2]);
@@ -607,6 +639,31 @@ describe("ResultsPanel: Export › Selected columns (2026-12-22)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
     fireEvent.click(menuItem("CSV"));
     expect(exportResultSet).toHaveBeenLastCalledWith(rs, "csv", "orders-result1");
+  });
+
+  // Every column selected: the entries would write the same files as the full ones, beside them.
+  it("every column selected: no Selected entries", async () => {
+    const [rs] = setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    selectColumns(rs, 0, 1, 2);
+    expect(exportMenu()).toEqual(["Excel (.xlsx)", "CSV", "TSV", "JSON"]);
+  });
+
+  it("the menu's last entry turns the guard against formulas on and off, and says which it is", async () => {
+    setup();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    const guard = () => screen.getByRole("menuitemcheckbox", { name: /Protect against formulas/ });
+    expect(useSettings.getState().exportFormulaGuard).toBe(false);
+    exportMenu();
+    expect(guard().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(guard());
+    expect(useSettings.getState().exportFormulaGuard).toBe(true);
+    exportMenu();
+    expect(guard().getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(guard());
+    expect(useSettings.getState().exportFormulaGuard).toBe(false);
   });
 
   it("one column: Selected column \"name\", a long name cut to 30 characters", async () => {

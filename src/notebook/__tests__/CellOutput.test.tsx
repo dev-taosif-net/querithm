@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
 
-vi.mock("../../results/ResultGrid", () => ({ ResultGrid: () => <div data-testid="grid" /> }));
+vi.mock("../../results/ResultGrid", () => ({ ResultGrid: (p: { engine: string }) => <div data-testid="grid" data-engine={p.engine} /> }));
 vi.mock("../../charts/ChartView", () => ({ ChartView: () => <div data-testid="chart" /> }));
 vi.mock("../runtime", () => ({ setCellChart: vi.fn() }));
 // The real one pulls in the whole results panel (Monaco among it); the cell only needs the registered data.
@@ -54,6 +54,15 @@ describe("CellOutput mounts a grid or chart only near the view (H2)", () => {
     expect(await screen.findByTestId("grid")).toBeTruthy();
     report(false);
     expect(screen.queryByTestId("grid")).toBeNull();
+  });
+
+  it("the grid keeps the engine its run went to when the notebook moves to another connection", async () => {
+    const { rerender } = render(<CellOutput tabId="nb" cell={cell()} engine="cassandra" />);
+    report(true);
+    expect((await screen.findByTestId("grid")).dataset.engine).toBe("cassandra"); // a run that kept none
+    act(() => useExecutions.getState().patch("e1", { engine: "pg" }));
+    rerender(<CellOutput tabId="nb" cell={cell()} engine="cassandra" />);
+    expect(screen.getByTestId("grid").dataset.engine).toBe("pg");
   });
 
   it("a chart cell too; a hidden notebook mounts neither", async () => {

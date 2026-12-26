@@ -19,6 +19,8 @@ export interface ExportRequest {
    * means every column. Not used with `all` (a selection belongs to one result set).
    */
   columns?: number[];
+  /** CSV and TSV: `'` before a text cell a spreadsheet would run as a formula ({@link guardFormula}). Absent: off. */
+  formulaGuard?: boolean;
 }
 
 /**
@@ -43,6 +45,34 @@ export function pickColumns(cols: ColumnModel[], columns: readonly unknown[] | u
 function csvCell(v: string | null, sep: string): string {
   if (v == null) return "";
   return /["\n\r]/.test(v) || v.includes(sep) ? `"${v.replace(/"/g, '""')}"` : v;
+}
+
+/** What a spreadsheet starts a formula with, the full-width forms included (some programs read them alike). */
+const FORMULA_START = "=+-@\uff1d\uff0b\uff0d\uff20";
+const PLAIN_NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+
+/**
+ * A text that a spreadsheet would run as a formula, with `'` before it: it starts with `=`, `+`, `-` or `@`, also after
+ * tabs or line breaks (some programs drop them). A text that is a plain number ("-5") stays: it is read as that number.
+ */
+export function guardFormula(v: string): string {
+  let i = 0;
+  while (i < v.length && (v[i] === "\t" || v[i] === "\r" || v[i] === "\n")) i++;
+  return i < v.length && FORMULA_START.includes(v[i]) && !PLAIN_NUMBER.test(v) ? `'${v}` : v;
+}
+
+/**
+ * The JSON key of each column. The sidecar names repeated columns apart (`id`, `id_1`); names that still repeat follow
+ * the same rule, so no value of a row is lost.
+ */
+export function jsonKeys(names: readonly string[]): string[] {
+  const used = new Set<string>();
+  return names.map((name) => {
+    let key = name;
+    for (let k = 1; used.has(key); k++) key = `${name}_${k}`;
+    used.add(key);
+    return key;
+  });
 }
 
 /** A dynamically typed cell's kind (Phase D0f, SQLite): integers and reals are numbers, everything else stays text. */
@@ -130,10 +160,10 @@ export async function* exportChunks(request: ExportRequest): AsyncGenerator<Uint
     if (format === "xlsx") yield* await xlsxAll(all);
     else {
       const names = zipEntryNames(all.map((a) => a.name), format);
-      yield* await zipParts(all.map((a, i) => [names[i], [...textParts(format, a.batches)]]));
+      yield* await zipParts(all.map((a, i) => [names[i], [...textParts(format, a.batches, undefined, request.formulaGuard)]]));
     }
   } else if (format === "xlsx") yield* await xlsx(request);
-  else yield* textParts(format, batches, request.columns);
+  else yield* textParts(format, batches, request.columns, request.formulaGuard);
 }
 
 /**
@@ -174,8 +204,11 @@ export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayB
   return out;
 }
 
-/** {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. `columns`: {@link pickColumns}. */
-export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[]): Generator<Uint8Array> {
+/**
+ * {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. `columns`:
+ * {@link pickColumns}; `guard`: {@link guardFormula} on the header and on every cell that is no number (CSV and TSV).
+ */
+export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[], guard = false): Generator<Uint8Array> {
   const encoder = new TextEncoder();
   let header = false;
   const sep = format === "tsv" ? "\t" : ",";
@@ -184,8 +217,9 @@ export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (Arra
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
     const cols = pickColumns(buildColumns(table.schema), columns);
+    const keys = format === "json" ? jsonKeys(cols.map((c) => c.name)).map((k) => JSON.stringify(k)) : [];
     if (!header && format !== "json") {
-      yield encoder.encode(cols.map((c) => csvCell(c.name, sep)).join(sep) + "\r\n");
+      yield encoder.encode(cols.map((c) => csvCell(guard ? guardFormula(c.name) : c.name, sep)).join(sep) + "\r\n");
       header = true;
     }
     for (const batch of table.batches) {
@@ -194,16 +228,23 @@ export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (Arra
       for (let i = 0; i < batch.numRows; i++) {
         const values = cols.map((c) => (vectors[c.field].isValid(i) ? formatValue(c, vectors[c.field], i, vectors) : null));
         if (format === "json") {
-          const obj: Record<string, string | number | null> = {};
-          cols.forEach((c, k) => {
+          // Written key by key: on an object a column named "__proto__" would be lost, and names like "2024" would move first.
+          const row = cols.map((c, k) => {
             const v = values[k];
+            let out: string | number | null = v;
             // A dynamically typed cell (SQLite) is a number when its class says so and its text converts exactly.
-            if (v != null && c.classField != null) obj[c.name] = exactNumber(storageClassAt(c, vectors, i), v) ?? v;
+            if (v != null && c.classField != null) out = exactNumber(storageClassAt(c, vectors, i), v) ?? v;
             // A number sent as exact text (M11: wide decimals, unsigned BIGINT) stays the exact string it is.
-            else obj[c.name] = v != null && c.kind === "number" && c.arrowTypeId !== Type.Utf8 && c.scale === 0 && /^-?\d{1,15}$/.test(v) ? Number(v) : v;
+            else if (v != null && c.kind === "number" && c.arrowTypeId !== Type.Utf8 && c.scale === 0 && /^-?\d{1,15}$/.test(v)) out = Number(v);
+            return `${keys[k]}:${JSON.stringify(out)}`;
           });
-          lines.push((firstRow ? "  " : ",\n  ") + JSON.stringify(obj));
+          lines.push(`${firstRow ? "  " : ",\n  "}{${row.join(",")}}`);
           firstRow = false;
+        } else if (guard) {
+          lines.push(cols.map((c, k) => {
+            const v = values[k];
+            return csvCell(v == null || (c.classField == null ? c.kind : dynamicKind(c, vectors, i)) === "number" ? v : guardFormula(v), sep);
+          }).join(sep));
         } else lines.push(values.map((v) => csvCell(v, sep)).join(sep));
       }
       yield encoder.encode(format === "json" ? lines.join("") : lines.join("\r\n") + (lines.length ? "\r\n" : ""));

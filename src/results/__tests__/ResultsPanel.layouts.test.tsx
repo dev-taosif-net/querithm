@@ -465,6 +465,33 @@ describe("Export › Selected columns in a layout of several sets (2026-12-22)",
     expect(items()).toContain('Selected column "id": CSV');
   });
 
+  it("a stacked pane whose grid is not on screen: its export button brings the grid back with the selection the entries name", async () => {
+    setup(MAX_MOUNTED + 1, "stacked");
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(MAX_MOUNTED));
+    const last = String(MAX_MOUNTED);
+    const shown = () => screen.getAllByTestId("grid").map((g) => g.dataset.set);
+    expect(shown()).not.toContain(last);
+    selectColumns(executionData.get("e1")!.resultSets[MAX_MOUNTED], 2, 1);
+    fireEvent.click(screen.getByRole("button", { name: `Export result set ${MAX_MOUNTED + 1}` }));
+    expect(shown()).toContain(last);
+    expect(items()).toEqual(["CSV", "Selected 2 columns: CSV"]);
+  });
+
+  // The panel is locked, so the pane is not selected and its grid stays away: no highlight on screen says which columns.
+  it("a stacked pane whose grid stays off the screen offers no selected-columns entries", async () => {
+    setup(MAX_MOUNTED + 1, "stacked", { edits: { 0: editInfo() } });
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(MAX_MOUNTED));
+    act(() => void stagingFor("e1", executionData.get("e1")!.resultSets[0], "mssql")!.addRow());
+    for (const s of executionData.get("e1")!.resultSets) selectColumns(s, 2, 1);
+    fireEvent.click(screen.getByRole("button", { name: `Export result set ${MAX_MOUNTED + 1}` }));
+    expect(items()).toEqual(["CSV"]);
+    close();
+    fireEvent.click(screen.getByRole("button", { name: "Export result set 2" }));
+    expect(items()).toEqual(["CSV", "Selected 2 columns: CSV"]);
+  });
+
   it("a pane shown as a chart offers no selected-columns entries", async () => {
     setup(2, "side");
     useTabs.setState({ tabs: { tab1: tab({ resultLayout: "side", charts: { 1: { view: "chart", spec: null } } }) } });

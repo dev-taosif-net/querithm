@@ -42,8 +42,8 @@ interface PaneCallbacks {
   locked?: string;
   renderBody: (pane: PaneModel, selected: boolean) => ReactNode;
   onSelect: (pane: PaneModel) => void;
-  /** The caption's buttons (pin, maximize, export). */
-  tools: (pane: PaneModel) => ReactNode;
+  /** The caption's buttons (pin, maximize, export); `gridShown`: the pane's body is drawn, not held back as a placeholder. */
+  tools: (pane: PaneModel, gridShown: boolean) => ReactNode;
 }
 
 /**
@@ -199,7 +199,7 @@ const StackPane = memo(function StackPane({ pane, index, selected, mounted, avai
         }
       >
         {/* A collapsed pane is one line: its tools come with it when it opens (500 rows of buttons cost the switch). */}
-        {!collapsed && cb.tools(pane)}
+        {!collapsed && cb.tools(pane, mounted)}
       </Caption>
       {!collapsed && (
         <>
@@ -384,7 +384,7 @@ function SidePane({ pane, selected, picker, cb }: { pane: PaneModel; selected: b
       data-q-pane-selected={selected ? "" : undefined}
       {...handlers}
     >
-      <Caption pane={pane} selected={selected} title={picker} lead={<SetBadge pane={pane} selected={selected} />}>{cb.tools(pane)}</Caption>
+      <Caption pane={pane} selected={selected} title={picker} lead={<SetBadge pane={pane} selected={selected} />}>{cb.tools(pane, true)}</Caption>
       <div className="flex-1 min-h-0 relative flex" data-q-pane-body>
         {cb.renderBody(pane, selected)}
         {cb.locked && !selected && pane.current && <LockVeil why={cb.locked} />}

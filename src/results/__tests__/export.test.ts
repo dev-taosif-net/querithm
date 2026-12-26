@@ -61,8 +61,9 @@ vi.mock("../export.worker?worker", () => ({
   },
 }));
 
-import { exportFormats, exportResultSet } from "../export";
+import { exportAllResultSets, exportFormats, exportResultSet } from "../export";
 import { ArrowResultSet } from "../model";
+import { useSettings } from "../../store/settings";
 import { ordersSet } from "./fixtures";
 
 beforeEach(() => {
@@ -128,6 +129,24 @@ describe("exportResultSet", () => {
     // Another format of the same set is another export.
     await Promise.all([exportResultSet(a, "csv", "x"), exportResultSet(a, "json", "x")]);
     expect(workers).toHaveLength(3);
+  });
+
+  // Off, nothing is sent: the file the worker writes is what it always was.
+  it("the guard against formulas goes to the worker only while its setting is on, for one set and for all of them", async () => {
+    const requests = () => workers.map((w) => w.posted[0] as Record<string, unknown>);
+    expect(useSettings.getState().exportFormulaGuard).toBe(false);
+    await exportResultSet(ordersSet(), "csv", "a");
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "csv", "a");
+    expect(requests().map((r) => "formulaGuard" in r)).toEqual([false, false]);
+    workers.length = 0;
+    useSettings.setState({ exportFormulaGuard: true });
+    try {
+      await exportResultSet(ordersSet(), "csv", "a");
+      await exportAllResultSets([ordersSet(0), ordersSet(1)], "csv", "a");
+      expect(requests().map((r) => r.formulaGuard)).toEqual([true, true]);
+    } finally {
+      useSettings.setState({ exportFormulaGuard: false });
+    }
   });
 
   describe("only the selected columns (2026-12-22)", () => {
