@@ -240,7 +240,6 @@ The reports: [security](AuditReport/security-audit-2026-12-25-cassandra.md), [st
 
 ## Left by exporting the selected columns (2026-12-22)
 
-- **2026-12-22 · App menus · three small gaps in the new upward placement of button menus (review round 2 nits, left).** [ToolbarMenu.tsx](../src/app/ToolbarMenu.tsx) `DropMenu`: (1) in a window so short that neither side has 80 px the menu still takes 80 px and can cover its trigger or pass the window edge; (2) its open animation (`q-popover-in`, `transform-origin: top left` in tokens.css) slides an upward menu down toward its trigger; (3) button menus can now scroll (`maxHeight`), and a submenu placed when it opened does not follow its item when the menu scrolls. Next: measure what fits at a 480 px window; a `bottom left` origin for upward menus; close or re-place the submenu on scroll; a ToolbarMenu test each.
 
 ## Left by setting NULL on existing rows (2026-12-22)
 
