@@ -5,13 +5,13 @@ using Querithm.Contract.Providers;
 namespace Querithm.Intelligence.MySql;
 
 /// <summary>
-/// TiDB's language (Phase D7): MySQL's dialect read the way TiDB reads it, plus the statements only TiDB has. Built on two
+/// TiDB's language (Phase D7): MySQL's dialect read the way TiDB reads it, plus the statements only TiDB has. Built on
 /// <see cref="MySqlLanguageService"/> readings, never on text matching:
 /// <list type="bullet">
 /// <item>TiDB runs the code inside <c>/*T! … */</c> and <c>/*T![feature] … */</c> (a feature it lacks leaves a comment) and
 /// inside every <c>/*!NNNNN … */</c> whatever the version (measured on 8.5.8: <c>/*!99999 DELETE FROM t … */</c> deletes).
-/// MySQL reads a <c>/*T!</c> as a comment, so a destructive statement inside one passed MySQL's guard. Both readings are
-/// classified — TiDB's comments as code, and as comments (an unknown feature) — and every finding of either counts.</item>
+/// MySQL reads a <c>/*T!</c> as a comment, so a destructive statement inside one passed MySQL's guard. A text that names a
+/// feature is read twice — by a TiDB that knows every feature and by one that knows none — and every finding of either counts.</item>
 /// <item>Statements MySQL has not: <c>BATCH … DELETE / UPDATE / INSERT</c> (non-transactional DML, committed in pieces),
 /// <c>FLASHBACK CLUSTER</c>, <c>RESTORE</c>, <c>IMPORT INTO</c>, <c>ADMIN</c> commands that change the cluster and
 /// <c>SHUTDOWN</c> are destructive findings.</item>
@@ -24,8 +24,12 @@ public sealed class TiDbLanguageService : IDialectService
     /// <summary>TiDB's reading: its executable comments are code.</summary>
     public static readonly MySqlLexMode TiDbMode = new(TiDb: true);
 
+    /// <summary>A TiDB that knows none of the features the text names: their comments are comments, <c>/*T! … */</c> is code.</summary>
+    static readonly MySqlLexMode NoFeatures = TiDbMode with { TiDbFeatures = false };
+
     readonly MySqlLanguageService _tidb = new(TiDbMode);
-    readonly MySqlLanguageService _plain = new();
+    readonly MySqlLanguageService _noFeatures = new(NoFeatures);
+    readonly MySqlLanguageService _plain = new(); // MySQL's own reading: secrets are masked in it too
 
     public Classification Classify(string text)
     {
@@ -43,14 +47,14 @@ public sealed class TiDbLanguageService : IDialectService
         // The text, or a part of it that starts so many lines below its top.
         void Read(string part, int above)
         {
-            if (HasTiDbComment(part))
+            if (NamesFeature(part))
             {
-                var other = _plain.Classify(part, sent: false);
+                var other = _noFeatures.Classify(part, sent: false);
                 refusal ??= other.Refusal;
                 ddl |= other.HasDdl;
                 begins |= other.BeginsTransaction;
                 ends |= other.EndsTransaction;
-                foreach (var f in other.Destructive) Add(f with { Line = f.Line + above }, " (Read with TiDB's /*T! … */ comments as comments: a server without the feature they name skips them.)");
+                foreach (var f in other.Destructive) Add(f with { Line = f.Line + above }, " (Read with TiDB's /*T![feature] … */ comments as comments: a server without the feature skips them.)");
             }
             foreach (var mode in Readings(part))
             {
@@ -69,7 +73,7 @@ public sealed class TiDbLanguageService : IDialectService
         foreach (var b in primary.Batches.Where(unseen.Contains))
         {
             var part = text.Substring(b.StartOffset, b.Length);
-            if (client.Contains(b) || HasTiDbComment(part) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
+            if (client.Contains(b) || NamesFeature(part) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
         }
         return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }
@@ -77,22 +81,22 @@ public sealed class TiDbLanguageService : IDialectService
     /// <summary>
     /// Every reading the TiDB-only rules check: TiDB's (its comments as code) in each sql_mode reading MySQL's classifier
     /// reads (ANSI_QUOTES, NO_BACKSLASH_ESCAPES, gated versions: <see cref="MySqlLanguageService.ModesToRead"/>), and the same
-    /// with TiDB's comments as comments when the text has one. A statement only some reading sees still counts (review
+    /// of a TiDB that knows no feature when the text names one. A statement only some reading sees still counts (review
     /// 2026-12-08: <c>SELECT 'x'; FLASHBACK CLUSTER …; -- '</c> under NO_BACKSLASH_ESCAPES).
     /// </summary>
     internal static IEnumerable<MySqlLexMode> Readings(string text)
     {
         var seen = new HashSet<MySqlLexMode>();
-        foreach (var from in HasTiDbComment(text) ? [TiDbMode, MySqlLexMode.Default] : new[] { TiDbMode })
+        foreach (var from in NamesFeature(text) ? [TiDbMode, NoFeatures] : new[] { TiDbMode })
             foreach (var m in MySqlLanguageService.ModesToRead(text, from))
                 if (seen.Add(m)) yield return m;
     }
 
     /// <summary>
-    /// The text holds a <c>/*T!</c>. A character check: which of them open a comment depends on the server's sql_mode, and one in
-    /// a string adds a reading at most needlessly.
+    /// The text holds a <c>/*T![</c>. A character check: which of them open a comment depends on the server's sql_mode, and one in
+    /// a string adds a reading at most needlessly. (A <c>/*T!</c> without a feature is code on every TiDB.)
     /// </summary>
-    static bool HasTiDbComment(string text) => text.Contains("/*T!", StringComparison.Ordinal);
+    static bool NamesFeature(string text) => text.Contains("/*T![", StringComparison.Ordinal);
 
     /// <summary>Whether a <c>/*T!</c> or <c>/*!</c> executable comment opens anywhere in the text, read on TiDB's tokens.</summary>
     public static bool HasExecutableComment(string text) =>

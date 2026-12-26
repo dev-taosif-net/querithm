@@ -63,6 +63,13 @@ public class BatchReadAloneTests
     [InlineData("/*M! SELECT ' /* */ SHUTDOWN -- ' */", "shutdown", 1)]
     [InlineData("SELECT 1 /*M! + ' /* */ ; /*!100000 DROP /*!50000 TABLE t */ -- ' */", "drop", 1)]
     [InlineData("/*M! EXPLAIN */ /*!100000 DROP */ /*!50000 TABLE t */", "drop", 1)]
+    // A TiDB without the feature runs neither of the first two.
+    [InlineData("/*T![x] EXPLAIN */ /*M! EXPLAIN */ /*!50000 SHUTDOWN */", "shutdown", 1)]
+    [InlineData("/*T![x] EXPLAIN */ /*M! EXPLAIN */ /*!100000 DROP TABLE t */", "drop", 1)]
+    // It runs a comment that names no feature all the same.
+    [InlineData("/*T![x] EXPLAIN */ /*T! DROP TABLE t */", "drop", 1)]
+    [InlineData("/*T![x] EXPLAIN */ /*T! SHUTDOWN */", "shutdown", 1)]
+    [InlineData("SELECT 1 /*T![a$b,\u00e9] + ' */ ; DROP TABLE t; -- '", "drop", 1)]
     [InlineData("DELIMITER prompt\nprompt SELECT 'x\n' ; SHUTDOWN; -- '", "shutdown", 3)]
     public void And_on_tidb(string text, string rule, int line) =>
         Assert.Equal(line, Assert.Single(TiDb.Classify(text).Destructive, f => f.Rule == rule).Line);
