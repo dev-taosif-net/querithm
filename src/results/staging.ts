@@ -712,7 +712,7 @@ export class GridStaging {
     const name = (o: number) => this.column(o)!.column!;
     // What the check can compare: a changed image in a column that it cannot is never sent back to the server. Beside a
     // SQL Server rowversion too: a table can lose that column after the query, and then they are the only check (a value
-    // that the grid holds shortened counts as changed there). PostgreSQL's and CockroachDB's tokens belong to every row.
+    // whose whole text is no longer held goes as the grid shows it, and then counts as changed). PostgreSQL's and CockroachDB's tokens belong to every row.
     const kind = this.edit.tokenKind;
     const originals = (row: number) => (force || (kind && kind !== "rowversion") ? {} : Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])));
     const updates = [...this.edits]

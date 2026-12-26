@@ -2916,7 +2916,7 @@ a run (a tab closing mid-stream, a run pushed out of the tab's last three — Ex
 or deleted) stops its loop and discards its frames in the shell (§5). An engine restart stops every loop without
 discarding (the shell's buffers went with the engine) and marks each run still going failed with "its outcome is
 unknown: a statement that was running may or may not have completed" (the banner names the tabs); the rows that arrived
-stay, marked interrupted. A loop that brings no frame between two looks 30 s apart after its run's `query.done` lost its end frame and is stopped too, and Messages says how many result sets of a completed run never came; the
+stay, marked interrupted. A loop that brings no frame between two looks 30 s apart after its run's `query.done` lost its end frame and is stopped too, and a notice and Messages say how many result sets never came; the
 loop starts before notifications that arrived ahead of the view are applied, so an early `query.done` arms that timer as
 well (W3). A data compare's run is a view under its tool tab's id (W6): a restart marks it failed like any run, the
 banner names the compare, and the tab says it was interrupted (Compare again) instead of "Reading…".

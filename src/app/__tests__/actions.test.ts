@@ -1113,7 +1113,8 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       expect(data.streamEnded).toBe(true);
       const v = useExecutions.getState().views.e12;
       expect(v.resultSetCount).toBe(5);
-      expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["warning", "1,000 result sets of this run did not arrive, although the run itself completed."]]);
+      expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["warning", "1,000 result sets that this run began did not arrive."]]);
+      expect(toasts().filter((x) => x.includes("did not arrive"))).toEqual([expect.stringMatching(/: 1,000 result sets that this run began did not arrive\.$/)]);
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);
@@ -1121,18 +1122,20 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
     }
   });
 
-  it.each(["cancelled", "failed"])("a run that ended %s says nothing about missing sets: it also counts one that it never sent", (state) => {
+  it.each(["cancelled", "failed"])("a run that ended %s says which sets never came too, and keeps its state", (state) => {
     vi.useFakeTimers();
     try {
       const off = A.installExecutionListeners();
       const id = A.newQueryTab({ profileId: "ms1" });
       view("e13", id, "streaming");
-      executionData.set("e13", new ExecutionData("e13"));
+      const data = new ExecutionData("e13");
+      executionData.set("e13", data);
+      data.get(0).finish(false);
       h.isStreaming.mockReturnValue(true);
-      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e13", state, resultSetCount: 1 }));
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e13", state, resultSetCount: 2 }));
       vi.advanceTimersByTime(A.STREAM_LINGER_MS);
       expect(h.stopStream).toHaveBeenCalledWith("e13");
-      expect(useExecutions.getState().views.e13).toMatchObject({ state, resultSetCount: 0, messages: [] });
+      expect(useExecutions.getState().views.e13).toMatchObject({ state, resultSetCount: 1, messages: [{ severity: "warning", message: "1 result set that this run began did not arrive." }] });
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);

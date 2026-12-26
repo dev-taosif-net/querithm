@@ -1178,7 +1178,7 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
  * before query.done is sent, but thousands of small ones can still be on their way then (of 10,000 result sets 1,001 had
  * not arrived 30 s later, on a busy machine), so only silence counts: a stream that brought no frame between two looks,
  * this long apart, lost its end frame (a data plane that reconnected, §5) and is stopped instead of polling for good. Sets
- * that never came are said for a run that ended well: one that failed or was cancelled also counts a set it never sent.
+ * that never came are said, whatever the run's end: the sidecar counts every set that began, also one it could not send.
  */
 export const STREAM_LINGER_MS = 30_000;
 
@@ -1192,19 +1192,16 @@ function lingerStream(executionId: string) {
     stopStream(executionId);
     if (data) {
       data.finishStream(); // drops the sets that never got a row or an end
-      useExecutions.getState().patch(executionId, (v) => {
-        const missing = v.state === "done" ? v.resultSetCount - data.resultSets.length : 0;
-        return {
-          resultSetCount: data.resultSets.length,
-          // A warning: the run did its work, and running it again would do it twice.
-          ...(missing > 0 && {
-            messages: [...v.messages, {
-              executionId, severity: "warning" as const, batchIndex: 0, ts: Date.now(),
-              message: `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} of this run did not arrive, although the run itself completed.`,
-            }],
-          }),
-        };
-      });
+      const view = useExecutions.getState().views[executionId];
+      const missing = (view?.resultSetCount ?? 0) - data.resultSets.length;
+      // A warning, not an error: it says nothing about the run, which did its work, so nobody is told to run it again.
+      const message = `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} that this run began did not arrive.`;
+      useExecutions.getState().patch(executionId, (v) => ({
+        resultSetCount: data.resultSets.length,
+        ...(missing > 0 && { messages: [...v.messages, { executionId, severity: "warning" as const, message, batchIndex: 0, ts: Date.now() }] }),
+      }));
+      const t = view && tab(view.tabId);
+      if (missing > 0 && t) toast("warn", `${tabTitleText(t.title)}: ${message}`); // Messages alone would not be seen
     }
     enforceResultBudget();
   }, STREAM_LINGER_MS);
