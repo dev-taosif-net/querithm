@@ -2727,7 +2727,7 @@ legend) and the chart's data as CSV through the save dialog.
 **Cell viewer** (`src/results/viewers/`, Phase C2). Double-clicking or pressing Enter on a cell in a read-only grid opens
 a 400 px side panel next to the grid (Esc or ✕ closes it; re-sorting closes it, since its row moved). The header gives the
 column, its type and the row. A truncated cell's full value comes from `query.cell`; when the execution is closed, the
-panel shows what the grid holds and says so. JSON (json/jsonb columns, or text shaped `{…}`/`[…]`; not a nested value of Cassandra or DuckDB, which is that engine's own literal and opens as text: the column's type and the engine the run went to decide) is formatted in a web
+panel shows what the grid holds and says so. JSON (json/jsonb columns, or text shaped `{…}`/`[…]`; not a nested value of Cassandra, ClickHouse, CockroachDB, DuckDB or PostgreSQL (an array, a built-in range, a map…), which is that engine's own literal and opens as text: the column's type and the engine the run went to decide) is formatted in a web
 worker by a scanner that keeps numbers and strings exactly as written (cap 10 MB; deeper than 512 levels or bigger is
 shown raw with the reason). XML (xml columns, or text shaped `<…>`) is formatted with DOMParser as `application/xml`.
 Both are drawn as a windowed line list with fold toggles, Fold/Unfold, and a case-insensitive search (Enter /
