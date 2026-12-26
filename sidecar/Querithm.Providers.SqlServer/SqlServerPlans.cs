@@ -22,6 +22,9 @@ public sealed class SqlServerPlans : IPlanProvider
     public const string PlanOptionRefusal =
         "The text changes the plan options itself (SET SHOWPLAN_XML / _ALL / _TEXT, SET STATISTICS XML / PROFILE), so the statements after it could really run instead of being planned. Remove those SET statements to get the estimated plan.";
 
+    public const string ParseOnlyRefusal =
+        "The text turns SET PARSEONLY ON, which the server applies even while it only plans: every later statement on this connection would be passed over without a word. Remove it to get the estimated plan.";
+
     /// <summary>
     /// SHOWPLAN_XML ON compiles every later batch without running it; a SET of a showplan or statistics option in the text
     /// would switch that off (or on) for the batches after it, which would then execute. Found on the ScriptDom AST
@@ -38,6 +41,7 @@ public sealed class SqlServerPlans : IPlanProvider
             var v = new PlanOptionVisitor();
             parsed.Script?.Accept(v);
             if (v.Found) return PlanOptionRefusal;
+            if (v.ParseOnly) return ParseOnlyRefusal;
             // Text too deep to lex has no tokens to look for SET in: refused, not passed (Gemini review 2026-11-26).
             if (parsed.Errors.Count > 0 && parsed.Tokens.Count == 0)
                 return $"Querithm could not read this text ({parsed.Errors[0].Message}), so it cannot check that none of it turns SHOWPLAN off (which would run the statements after it).";
@@ -47,14 +51,23 @@ public sealed class SqlServerPlans : IPlanProvider
         });
     }
 
-    /// <summary>SET SHOWPLAN_XML / _ALL / _TEXT and SET STATISTICS XML / PROFILE (IO and TIME only add messages).</summary>
+    /// <summary>
+    /// SET SHOWPLAN_XML / _ALL / _TEXT and SET STATISTICS XML / PROFILE (IO and TIME only add messages); and PARSEONLY ON, which
+    /// acts while the batch is parsed, so the SET SHOWPLAN_XML OFF after it would only be parsed. NOEXEC and FMTONLY are planned
+    /// like any statement and change nothing (measured).
+    /// </summary>
     sealed class PlanOptionVisitor : TSqlFragmentVisitor
     {
         const SetOptions Showplan = SetOptions.ShowPlanAll | SetOptions.ShowPlanText | SetOptions.ShowPlanXml;
         const SetStatisticsOptions PlanStatistics = SetStatisticsOptions.Xml | SetStatisticsOptions.Profile;
         public bool Found { get; private set; }
         public override void Visit(SetStatisticsStatement node) => Found |= (node.Options & PlanStatistics) != 0;
-        public override void Visit(PredicateSetStatement node) => Found |= (node.Options & Showplan) != 0;
+        public bool ParseOnly { get; private set; }
+        public override void Visit(PredicateSetStatement node)
+        {
+            Found |= (node.Options & Showplan) != 0;
+            ParseOnly |= node.IsOn && (node.Options & SetOptions.ParseOnly) != 0;
+        }
     }
 
     public async Task<PlanResult> GetPlanAsync(DbConnection c, string sql, PlanMode mode, CancellationToken ct)
