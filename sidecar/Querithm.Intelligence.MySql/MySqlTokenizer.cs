@@ -373,9 +373,10 @@ public static class MySqlTokenizer
     /// <summary>
     /// The version-gated comments whose reading as code or as a comment can change more than their own content (third
     /// round): the comment reading ends somewhere else than the code reading's closing marker (a quote, a nested comment,
-    /// a <c>--</c> inside), or the code inside holds a ';', an unbalanced parenthesis or a compound-statement word. Only
-    /// these get a reading per server version; the others (mysqldump's) change only their own content, which the
-    /// all-comment reading covers. Read in <paramref name="mode"/> with every executable comment as code.
+    /// a <c>--</c> inside), or the code inside holds a ';', an unbalanced parenthesis, a compound-statement word or the
+    /// client's delimiter command (DELIMITER, <c>\d</c>). Only these get a reading per server version; the others
+    /// (mysqldump's) change only their own content, which the all-comment reading covers. Read in
+    /// <paramref name="mode"/> with every executable comment as code.
     /// </summary>
     public static List<(bool Maria, int? Version)> SplitChangingGates(string s, MySqlLexMode mode)
     {
@@ -405,7 +406,7 @@ public static class MySqlTokenizer
             if (t.IsP("(")) top.Parens++;
             else if (t.IsP(")")) top.Parens--;
             else if (t.IsP(";") || (t.Kind == MySqlTokenKind.Comment && !t.Text.StartsWith("/*!", StringComparison.Ordinal)) || t.Kind == MySqlTokenKind.Hint
-                     || (t.Kind == MySqlTokenKind.Word && CompoundWords.Contains(t.Text))) top.Risky = true;
+                     || (t.Kind == MySqlTokenKind.Word && CompoundWords.Contains(t.Text)) || (t.IsP("\\") && At(s, t.Offset + 1) == 'd')) top.Risky = true;
             open.Push(top);
         }
         foreach (var unclosed in open)
