@@ -170,7 +170,8 @@ public static class MySqlTokenizer
             }
             else if (SqlChars.IsDigit(c) || (c == '.' && i + 1 < s.Length && SqlChars.IsDigit(s[i + 1])))
             {
-                while (i < s.Length && (SqlChars.IsNumberPart(s[i]) || s[i] == '$' || ((s[i] is '+' or '-') && s[i - 1] is 'e' or 'E'))) i++;
+                // A sign belongs to the number only before a digit: in "0x1e-- '" the comment starts right behind the number.
+                while (i < s.Length && (SqlChars.IsNumberPart(s[i]) || s[i] == '$' || ((s[i] is '+' or '-') && s[i - 1] is 'e' or 'E' && SqlChars.IsDigit(At(s, i + 1))))) i++;
                 kind = MySqlTokenKind.Number;
             }
             else if (c is '(' or ')' or ',' or ';')
