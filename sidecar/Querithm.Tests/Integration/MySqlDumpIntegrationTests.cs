@@ -93,4 +93,21 @@ public sealed class MySqlDumpIntegrationTests
         Assert.Equal("1", await Value(h, sid, "SELECT COUNT(*) AS x FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'zz_open'"));
         await Execute(h, sid, "DROP TABLE zz_open");
     }
+
+    /// <summary>
+    /// "--" right behind a number that ends in e: a comment behind 0x1e everywhere, a minus behind 1.5e on MySQL (its lexer takes
+    /// the first sign into the number and drops both), and a syntax error on MariaDB. The guard reads such a text both ways.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mysql", "-7")]
+    [InlineData("mysql97", "-7")]
+    [InlineData("mariadb", null)]
+    public async Task Where_a_comment_starts_behind_a_number(string product, string? withPoint)
+    {
+        var (h, _, sid) = await MySqlIntegrationTests.OpenAsync(product);
+        await using var _ = h;
+        Assert.Equal("31", await Value(h, sid, "SELECT 0x1e-- 7\n + 1 AS x"));
+        if (withPoint == null) Assert.Equal(ExecState.Failed, (await Execute(h, sid, "SELECT 1.5e-- 7\n AS x")).State);
+        else Assert.Equal(withPoint, await Value(h, sid, "SELECT 1.5e-- 7\n AS x"));
+    }
 }

@@ -21,9 +21,11 @@ public readonly record struct MySqlToken(MySqlTokenKind Kind, int Offset, int Le
 /// TiDB: it ends at the first <c>*/</c>. With <paramref name="TiDb"/> (Phase D7) TiDB's own
 /// executable comments, <c>/*T! … */</c> and <c>/*T![feature,…] … */</c>, are code too (TiDB runs them; MySQL reads a comment);
 /// without <paramref name="TiDbFeatures"/> it is a TiDB that knows no named feature, and the second kind is a plain comment.
+/// <paramref name="OtherSign"/>: a number that ends in <c>e</c> right before <c>-- </c> is read the other way than usual, see
+/// <see cref="MySqlTokenizer.HasOpenExponent"/>.
 /// </summary>
 public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscapes = false, int CodeUpTo = int.MaxValue, bool MariaDb = false, bool TiDb = false,
-    bool TiDbFeatures = true)
+    bool TiDbFeatures = true, bool OtherSign = false)
 {
     public static readonly MySqlLexMode Default = new();
 
@@ -170,8 +172,9 @@ public static class MySqlTokenizer
             }
             else if (SqlChars.IsDigit(c) || (c == '.' && i + 1 < s.Length && SqlChars.IsDigit(s[i + 1])))
             {
-                // A sign belongs to the number only before a digit: in "0x1e-- '" the comment starts right behind the number.
+                // A sign belongs to the number before a digit. Before "-- " it depends on the server: see HasOpenExponent.
                 while (i < s.Length && (SqlChars.IsNumberPart(s[i]) || s[i] == '$' || ((s[i] is '+' or '-') && s[i - 1] is 'e' or 'E' && SqlChars.IsDigit(At(s, i + 1))))) i++;
+                if (!mode.TiDb && OpenExponent(s, i) && TakesSign(s, start, i) != mode.OtherSign) i++;
                 kind = MySqlTokenKind.Number;
             }
             else if (c is '(' or ')' or ',' or ';')
@@ -309,6 +312,33 @@ public static class MySqlTokenizer
     /// <summary>The comment token of a reading that runs every executable comment is a mark of one: "/*!" or the "*/" that ends it.</summary>
     public static bool IsExecutableMark(string s, MySqlToken t) =>
         t.Text == "*/" || (t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset) != null);
+
+    /// <summary>
+    /// The text holds what may be a number that ends in <c>e</c> right before <c>-- </c>. In <c>0x1e-- </c>, and where <c>1e</c> is a
+    /// name, the comment starts there. Behind a number with a decimal point MySQL's lexer takes the first <c>-</c> into the number:
+    /// <c>1.5e-- 7; DROP TABLE t</c> is a minus, a 7 and a DROP (measured on 8.4 and 9.7, 2026-12-26; MariaDB 11.8 refuses the text).
+    /// <see cref="TakesSign"/> tells the two apart by the point alone, which is not all of the server's rule (<c>1.5e5e-- </c> is a
+    /// comment), so such a text is read the other way too (<see cref="MySqlLexMode.OtherSign"/>). TiDB always starts the comment. A
+    /// character check, so a reading is added at most needlessly.
+    /// </summary>
+    public static bool HasOpenExponent(string s)
+    {
+        for (var i = s.IndexOf("e--", StringComparison.OrdinalIgnoreCase); i >= 0; i = s.IndexOf("e--", i + 1, StringComparison.OrdinalIgnoreCase))
+        {
+            if (!OpenExponent(s, i + 1)) continue;
+            for (var k = i - 1; k >= 0 && (SqlChars.IsNumberPart(s[k]) || s[k] == '$'); k--)
+                if (SqlChars.IsDigit(s[k]) && (k == 0 || !SqlChars.IsIdentPart(s[k - 1]))) return true; // a number can start here
+        }
+        return false;
+    }
+
+    /// <summary>An <c>e</c> before <paramref name="i"/> and <c>--</c> with what makes it a comment at it.</summary>
+    static bool OpenExponent(string s, int i) =>
+        At(s, i) == '-' && At(s, i + 1) == '-' && s[i - 1] is 'e' or 'E' && (i + 2 >= s.Length || DashCommentEnd(s[i + 2]));
+
+    /// <summary>The number has a decimal point, which is not the one between two names (<c>t.5e</c>).</summary>
+    static bool TakesSign(string s, int start, int end) =>
+        s.IndexOf('.', start, end - start) >= 0 && !(s[start] == '.' && start > 0 && SqlChars.IsIdentPart(s[start - 1]));
 
     /// <summary>
     /// The text holds a <c>/*T![</c>: whether TiDB runs the comment depends on the features it knows. A character check, so a reading

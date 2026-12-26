@@ -78,7 +78,7 @@ public class BatchReadAloneTests
     public void And_on_tidb(string text, string rule, int line) =>
         Assert.Equal(line, Assert.Single(TiDb.Classify(text).Destructive, f => f.Rule == rule).Line);
 
-    /// <summary>What a history entry keeps is masked in every reading, also of a text that no server runs.</summary>
+    /// <summary>What a history entry keeps is masked with TiDB's comments as code and as comments, also in a text that no server runs.</summary>
     [Theory]
     [InlineData("/*T! don't run twice */ BACKUP DATABASE d TO 's3://b/k?access-key=AK&secret-access-key=made-up-key'")]
     [InlineData("/*T! 'x */ SET GLOBAL tidb_cloud_storage_uri = 's3://b/k?access-key=AK&secret-access-key=made-up-key'")]
