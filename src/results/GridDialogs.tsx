@@ -70,9 +70,10 @@ export function GridPreviewDialog({ d }: { d: Extract<Dialog, { kind: "gridPrevi
   );
 }
 
-/** The three values of a conflict stay whole, since any part may be what changed: they wrap, and a long one scrolls in its cell.
+/** The three values of a conflict stay whole, since any part may be what changed: they wrap, keep their
+ * spaces and line breaks, and a long one scrolls in its cell.
  * Rows out of sight are not laid out (`content-visibility`): 50 rows of three 64 KB values took seconds. */
-const wholeValue = "max-h-[120px] overflow-auto break-words";
+const wholeValue = "max-h-[120px] overflow-auto whitespace-pre-wrap break-words";
 
 /** Rows that changed on the server since the query: shows the server's current values next to the staged ones. */
 export function GridConflictsDialog({ d }: { d: Extract<Dialog, { kind: "gridConflicts" }> }) {

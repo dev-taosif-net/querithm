@@ -155,8 +155,9 @@ describe("GridConflictsDialog", () => {
     staging.setCell({ kind: "existing", row: 0 }, 1, { value: `${long}02` });
     const current = { name: { isNull: false, useDefault: false, text: `${long}01` } };
     render(<GridConflictsDialog d={{ kind: "gridConflicts", conflicts: [{ rowIndex: 0, insert: false, reason: "changedOnServer", current }] as never, staging, resolve: vi.fn() }} />);
-    for (const value of [`${long}01`, `${long}02`]) expect(screen.getByText(value).className).toMatch(/max-h-.*overflow-auto break-words/);
+    for (const value of [`${long}01`, `${long}02`]) expect(screen.getByText(value).className).toMatch(/max-h-.*overflow-auto whitespace-pre-wrap break-words/);
     expect(screen.getByRole("table").className).toContain("table-fixed");
+    expect(screen.getByRole("table").parentElement!.className).toContain("[content-visibility:auto]"); // many such rows: only those in sight are laid out
   });
 
   it("truncates long conflict lists to 50 and says how many more", () => {
