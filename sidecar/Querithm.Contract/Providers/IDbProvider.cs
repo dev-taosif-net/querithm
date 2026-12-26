@@ -287,6 +287,12 @@ public interface IDbProvider
     bool ServerAnswered(Exception ex) => OutcomeKnown(ex);
 
     /// <summary>
+    /// After an open the server refused for the database alone (there is none of that name, or this login may not enter it): a database
+    /// that every login may enter, to list the others from. Null after any other failure, and where a connection needs no database.
+    /// </summary>
+    string? ListingDatabaseAfter(Exception refused) => null;
+
+    /// <summary>
     /// The connection runs through an SSH tunnel; <paramref name="tunnelAlive"/> says whether that is still up. For a provider whose text
     /// about a lost connection names a cause: the tunnel's end is another one, which Core tells.
     /// </summary>

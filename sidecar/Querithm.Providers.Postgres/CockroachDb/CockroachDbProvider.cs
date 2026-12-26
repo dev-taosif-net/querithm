@@ -316,6 +316,9 @@ public sealed class CockroachDbProvider : IDbProvider
         });
     }
 
+    /// <summary><c>system</c>: every cluster has it, nobody can drop it, and any user may connect to it. There is no template1, and 26.2 refuses nobody for CONNECT.</summary>
+    public string? ListingDatabaseAfter(Exception refused) => _pg.ListingDatabaseAfter(refused) != null ? "system" : null;
+
     /// <summary>Every database the login may connect to; <c>system</c> and <c>postgres</c> are the cluster's own.</summary>
     public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct) =>
         await CockroachDbErrors.ReadAsync(async t =>

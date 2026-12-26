@@ -90,6 +90,12 @@ public class MetadataRefreshTests
         public IActivityProvider? Activity => null;
         /// <summary>What <see cref="ListDatabasesAsync"/> answers (default: no databases).</summary>
         public Func<CancellationToken, Task<DatabaseInfo[]>>? Databases { get; init; }
+        /// <summary>The databases an open asked for, and what refuses one of them (default: every open works, or <c>openFails</c>).</summary>
+        public System.Collections.Concurrent.ConcurrentQueue<string?> OpenedOn { get; } = new();
+        public Func<string?, Exception?>? RefuseDatabase { get; init; }
+        /// <summary>What <see cref="ListingDatabaseAfter"/> answers (default: none).</summary>
+        public string? ListingDatabase { get; init; }
+        public string? ListingDatabaseAfter(Exception refused) => ListingDatabase;
         /// <summary>What <see cref="FeatureRefusal"/> answers (default: every feature is supported).</summary>
         public Func<Feature, string?>? Refuse { get; init; }
         /// <summary>Whether closing the connection aborts a running command (SQL Server); default false.</summary>
@@ -104,8 +110,11 @@ public class MetadataRefreshTests
         public (string Host, int Port, string? Refusal) TunnelTarget(Profile profile) => (profile.Host ?? "", profile.Port ?? 0, null);
         public ParseConnectionStringResult ParseConnectionString(string connectionString, Profile basis) => throw new NotSupportedException();
         public TracedOrigins ResultOrigins(IReadOnlyList<DbColumn> columns, string batchText, int resultInBatch, SchemaSnapshot? snapshot, string? scope) => TracedOrigins.None;
-        public Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct) =>
-            openFails != null ? Task.FromException<DbConnection>(openFails) : Task.FromResult<DbConnection>(new FakeConnection());
+        public Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
+        {
+            OpenedOn.Enqueue(database);
+            return (openFails ?? RefuseDatabase?.Invoke(database)) is { } fails ? Task.FromException<DbConnection>(fails) : Task.FromResult<DbConnection>(new FakeConnection());
+        }
         public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => Task.CompletedTask;
         public string? CurrentDatabase(DbConnection connection) => "db";
         public string ServerVersion(DbConnection connection) => "Fake 1";

@@ -720,6 +720,9 @@ public sealed class PostgresProvider : IDbProvider
         }).ConfigureAwait(false);
     }
 
+    /// <summary>template1: every server has it, and everybody may connect to it unless its owner took that away. 3D000 no such database, 42501 no CONNECT.</summary>
+    public string? ListingDatabaseAfter(Exception refused) => refused is PostgresException { SqlState: "3D000" or "42501" } ? "template1" : null;
+
     public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();

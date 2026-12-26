@@ -293,6 +293,19 @@ describe("Database list: the field and its button", () => {
     expect(picker().getAttribute("aria-label")).toBe("List this server's databases (runs Test connection)");
   });
 
+  it.each(["pg", "cockroachDb"] as Engine[])("%s: a test refused for the database alone still offers the list it brought, and says where it is from", async (engine) => {
+    const note = "The list of databases was read from template1: choose one this login may open.";
+    m.rpc.mockImplementation(async (method: unknown) =>
+      (method === "profile.test" ? { ok: false, error: "42501: permission denied for database \"postgres\"", elapsedMs: 1, notes: [], databases: DBS, databasesNote: note } : undefined));
+    render(<ProfileEditor preset={engine} onClose={() => {}} />);
+    await userEvent.click(testBtn());
+    await waitFor(() => expect(screen.getByText(`42501: permission denied for database "postgres" — ${note}`)).toBeTruthy());
+    expect(hint()).toBe("3 databases found. Click the field to choose one, or type a name.");
+    await userEvent.click(dbField());
+    await userEvent.click(within(list()!).getByRole("option", { name: /^sales/ }));
+    expect(dbField().value).toBe("sales");
+  });
+
   it("a saved profile's own database shows no tip, even the engine's default", async () => {
     const saved: Profile = {
       id: "a", name: "Saved", engine: "pg", host: "db.local", port: null, auth: "password", username: "u", databaseDefault: "postgres",

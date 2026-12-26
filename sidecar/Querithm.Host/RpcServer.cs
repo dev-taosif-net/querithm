@@ -432,7 +432,21 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
             if (Core.Sessions.ProfileRules.LocationOf(profile) == LocationKind.File && (p.FileGrant is not { } g || g.GrantId != profile.File?.GrantId))
                 return new ProfileTestResult { Ok = false, Error = "Pick the database file first (no access to it was granted).", ElapsedMs = sw.Elapsed.TotalMilliseconds };
             if (p.FileGrant != null) Core.Logging.LogScrubber.RegisterPath(p.FileGrant.Path);
-            await using var conn = await s.Sessions.OpenConnectionAsync(profile, provider, p.Secret, p.SshSecret, profile.DatabaseDefault, cts.Token, tunnel, file: p.FileGrant);
+            Task<System.Data.Common.DbConnection> Open(string? database) => s.Sessions.OpenConnectionAsync(profile, provider, p.Secret, p.SshSecret, database, cts.Token, tunnel, file: p.FileGrant);
+            System.Data.Common.DbConnection opened;
+            try { opened = await Open(profile.DatabaseDefault); }
+            catch (Exception ex) when (p.ListDatabases && provider.ListingDatabaseAfter(ex) is { } other)
+            {
+                // The list is for the user who does not know the name: it comes with the refusal, read from a database this login may enter.
+                var elsewhere = await ListFromAsync(provider, () => Open(other), cts.Token);
+                return new ProfileTestResult
+                {
+                    Ok = false, Error = Core.Logging.LogScrubber.Scrub(Core.Sessions.DriverText.Of(provider, ex)), ElapsedMs = sw.Elapsed.TotalMilliseconds, Notes = notes.ToArray(),
+                    Databases = elsewhere?.Databases,
+                    DatabasesNote = elsewhere?.Databases == null ? null : string.Join(" ", new[] { $"The list of databases was read from {other}: choose one this login may open.", elsewhere.Note }.OfType<string>()),
+                };
+            }
+            await using var conn = opened;
             var version = provider.ServerVersion(conn);
             var elapsed = sw.Elapsed.TotalMilliseconds;
             // The editor's Database list: read after the connect was timed, and never a reason for the test to fail.
@@ -456,6 +470,17 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
             return new ProfileTestResult { Ok = false, Error = QuerithmJsonRpc.Describe(ex, Core.Logging.LogScrubber.Scrub(msg)), ElapsedMs = sw.Elapsed.TotalMilliseconds, Notes = notes.ToArray() };
         }
         finally { tunnel?.Dispose(); }
+    }
+
+    /// <summary>The list through another database, or null: whatever goes wrong here, the test's own error is what the user needs.</summary>
+    static async Task<Core.Sessions.TestDatabaseList.Result?> ListFromAsync(Contract.Providers.IDbProvider provider, Func<Task<System.Data.Common.DbConnection>> open, CancellationToken ct)
+    {
+        try
+        {
+            await using var conn = await open();
+            return await Core.Sessions.TestDatabaseList.ReadAsync(provider, conn, ct);
+        }
+        catch (Exception) { return null; }
     }
 
     internal const string EndpointChangedMessage = "The connection settings changed: type the password again to test them.";
