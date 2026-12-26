@@ -5,6 +5,7 @@ import { CLICKHOUSE_FUNCTIONS, CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, clickhouse
 import { CQL_FUNCTIONS, CQL_KEYWORDS, CQL_TYPES, cqlLanguage, cqlLanguageConfiguration } from "./cqlLanguage";
 import type { Dialect } from "../ipc/contract";
 import { pgFamily } from "../engines";
+import { nestsBlockComments } from "./completion/lexer";
 
 export const TSQL_KEYWORDS = `ADD ALL ALTER AND ANY APPLY AS ASC AUTHORIZATION BACKUP BEGIN BETWEEN BREAK BROWSE BULK BY CASCADE CASE CATCH CHECK
 CHECKPOINT CLOSE CLUSTERED COALESCE COLLATE COLUMN COMMIT COMPUTE CONSTRAINT CONTAINS CONTAINSTABLE CONTINUE CONVERT CREATE CROSS CURRENT
@@ -422,19 +423,12 @@ export function mysqlLanguage(): Monaco.languages.IMonarchLanguage {
   } as Monaco.languages.IMonarchLanguage;
 }
 
-/** A line that opens a block comment and does not close it: `/*`, `/** text`. */
-const COMMENT_OPEN_LINE = /^\s*\/\*(?!\/)([^*]|\*(?!\/))*$/;
-/** A ` * text` line that does not close the comment. */
-const COMMENT_STAR_LINE = /^[ \t]* \*(\ ([^*]|\*(?!\/))*)?$/;
-/** The line above a ` * ` line inside a comment: the opening line or another ` * ` line. */
-const COMMENT_BODY_ABOVE = new RegExp(`${COMMENT_OPEN_LINE.source}|${COMMENT_STAR_LINE.source}`);
-
+/** What every dialect has; `configurationOf` adds how `/*` closes itself. Enter in a block comment is commentEnter.ts's. */
 const sharedConfiguration: Monaco.languages.LanguageConfiguration = {
   comments: { lineComment: "--", blockComment: ["/*", "*/"] },
   autoClosingPairs: [
     { open: "[", close: "]" },
     { open: "(", close: ")" },
-    { open: "/*", close: " */", notIn: ["string"] },
     { open: "'", close: "'", notIn: ["string", "comment"] },
     { open: '"', close: '"', notIn: ["string"] },
   ],
@@ -444,26 +438,21 @@ const sharedConfiguration: Monaco.languages.LanguageConfiguration = {
     { open: "'", close: "'" },
     { open: '"', close: '"' },
   ],
-  // Smart block-comment continuation on Enter (`/*| */` expands to `/*\n * |\n */`, continuing `* ` lines cleanly).
-  // Uses Monaco's IndentAction enum values (0 = None, 2 = IndentOutdent) to avoid a runtime monaco-editor import here.
-  // A ` * ` line continues only under a comment line: in SQL ` * FROM t` is `SELECT a,` + `*` on its own line, and
-  // continuing it put `* ` on every new line.
-  onEnterRules: [
-    { beforeText: COMMENT_OPEN_LINE, afterText: /^\s*\*\/$/, action: { indentAction: 2, appendText: " * " } },
-    { beforeText: COMMENT_OPEN_LINE, action: { indentAction: 0, appendText: " * " } },
-    { beforeText: COMMENT_STAR_LINE, previousLineText: COMMENT_BODY_ABOVE, action: { indentAction: 0, appendText: "* " } },
-    { beforeText: /^[ \t]* \*\/\s*$/, action: { indentAction: 0, removeText: 1 } },
-  ],
   wordPattern: /(-?\d*\.\d\w*)|([^`~!%^&*()\-=+[{\]}\\|;:'",.<>/?\s]+)/g,
 };
 
 /**
- * The auto-closing pairs of a dialect whose block comments do not nest (MySQL, SQLite, Oracle): `/*` typed inside a
- * comment gets no ` *\/`, as that would end the comment there and turn the rest of it into code.
+ * How a typed `/*` closes itself. Inside a comment it does only where comments nest: elsewhere a ` *\/` would end the comment there
+ * and turn the rest of it into code. Monaco asks the token of the `/`, and right behind a comment that is its `*\/`: the longer pair
+ * wins there and closes nothing.
  */
-const nonNestingAutoClosingPairs: Monaco.languages.IAutoClosingPairConditional[] = (sharedConfiguration.autoClosingPairs ?? []).map((p) =>
-  p.open === "/*" ? { ...p, notIn: ["string", "comment"] } : p,
-);
+const commentPairs = (dialect: Dialect): Monaco.languages.IAutoClosingPairConditional[] => [
+  { open: "/*", close: " */", notIn: nestsBlockComments(dialect) ? ["string"] : ["string", "comment"] },
+  { open: "*/*", close: " */", notIn: ["string", "comment"] },
+];
+
+const configurationOf = (dialect: Dialect): Monaco.languages.LanguageConfiguration =>
+  ({ ...sharedConfiguration, autoClosingPairs: [...(sharedConfiguration.autoClosingPairs ?? []), ...commentPairs(dialect)] });
 
 /**
  * T-SQL: `[ ]` quote a name (`[Order]`, `[a]]b]`), they never nest, so they are not bracket pairs. As pairs, the `]]`
@@ -471,24 +460,23 @@ const nonNestingAutoClosingPairs: Monaco.languages.IAutoClosingPairConditional[]
  * (monaco bracketPairsTree.js). Auto-close and surround still work from the shared lists.
  */
 export const tsqlLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
-  ...sharedConfiguration,
+  ...configurationOf("tsql"),
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
 };
 
 /** SQLite: `[ ]` and backticks quote names, like T-SQL's brackets; only `( )` pair. */
 export const sqliteLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
-  ...sharedConfiguration,
-  autoClosingPairs: nonNestingAutoClosingPairs,
+  ...configurationOf("sqlite"),
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
 };
 
 /** MySQL: `#` also starts a line comment, but the toggle uses `-- `; backticks quote names. */
 export const mysqlLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
-  ...sharedConfiguration,
+  ...configurationOf("mySql"),
   comments: { lineComment: "-- ", blockComment: ["/*", "*/"] },
-  autoClosingPairs: [...nonNestingAutoClosingPairs, { open: "`", close: "`", notIn: ["string", "comment"] }],
+  autoClosingPairs: [...configurationOf("mySql").autoClosingPairs!, { open: "`", close: "`", notIn: ["string", "comment"] }],
   surroundingPairs: [...(sharedConfiguration.surroundingPairs ?? []), { open: "`", close: "`" }],
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
@@ -496,7 +484,7 @@ export const mysqlLanguageConfiguration: Monaco.languages.LanguageConfiguration 
 
 /** PostgreSQL: `[ ]` index and build arrays, so they match; only `( )` take the syntax theme's bracket colors. */
 export const pgLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
-  ...sharedConfiguration,
+  ...configurationOf("pg"),
   brackets: [
     ["[", "]"],
     ["(", ")"],
@@ -506,7 +494,7 @@ export const pgLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
 
 /** DuckDB: `[ ]` build lists and `{ }` structs, so they match; only `( )` take the syntax theme's bracket colors. */
 export const duckdbLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
-  ...sharedConfiguration,
+  ...configurationOf("duckDb"),
   brackets: [
     ["[", "]"],
     ["{", "}"],
@@ -725,8 +713,7 @@ export function oracleLanguage(): Monaco.languages.IMonarchLanguage {
 
 /** Oracle: "" quote names (never nested, so not pairs); only ( ) pair. Folding is the sidecar splitter's, per statement and PL/SQL unit. */
 export const oracleLanguageConfiguration: Monaco.languages.LanguageConfiguration = {
-  ...sharedConfiguration,
-  autoClosingPairs: nonNestingAutoClosingPairs,
+  ...configurationOf("oracle"),
   brackets: [["(", ")"]],
   colorizedBracketPairs: [["(", ")"]],
 };
@@ -771,14 +758,14 @@ export const LANGUAGES: Record<Dialect, EditorLanguage> = {
   clickHouse: {
     aliases: ["ClickHouse", "clickhouse"], extensions: [],
     tokens: () => clickhouseLanguage(wordLists("clickHouse", CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS), wordCases("clickHouse")),
-    configuration: clickhouseLanguageConfiguration(sharedConfiguration),
+    configuration: clickhouseLanguageConfiguration(configurationOf("clickHouse")),
     words: [CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, CLICKHOUSE_FUNCTIONS],
   },
   // Phase D8. No file extensions: .cql files are not claimed, a tab takes its language from its connection.
   cql: {
     aliases: ["CQL", "cql"], extensions: [],
     tokens: () => cqlLanguage(wordLists("cql", CQL_KEYWORDS, CQL_TYPES, CQL_FUNCTIONS), wordCases("cql")),
-    configuration: cqlLanguageConfiguration(sharedConfiguration, nonNestingAutoClosingPairs),
+    configuration: cqlLanguageConfiguration(configurationOf("cql")),
     words: [CQL_KEYWORDS, CQL_TYPES, CQL_FUNCTIONS],
   },
   // Phase D6: PostgreSQL's tokenizer and brackets under CockroachDB's own language id (so its tabs reach its provider).

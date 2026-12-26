@@ -17,6 +17,7 @@ export class FakeModel {
   constructor(public text: string, public lang: string, public uri: { toString(): string }) {}
   getValue() { return this.text; }
   getValueLength() { return this.text.length; }
+  getEOL() { return this.text.includes("\r\n") ? "\r\n" : "\n"; }
   getLanguageId() { return this.lang; }
   getVersionId() { return this.version; }
   isDisposed() { return this.disposed; }
@@ -68,6 +69,9 @@ export class FakeEditor {
   triggered: string[] = [];
   actions: Array<{ id: string; label: string; precondition?: string; contextMenuGroupId?: string; run: (ed: FakeEditor) => void }> = [];
   addAction(a: FakeEditor["actions"][number]) { this.actions.push(a); return { dispose() {} }; }
+  /** Context keys made with createContextKey, by name. */
+  keys = new Map<string, unknown>();
+  createContextKey(name: string, value: unknown) { this.keys.set(name, value); return { set: (v: unknown) => void this.keys.set(name, v), reset: () => void this.keys.set(name, value), get: () => this.keys.get(name) }; }
   undoStops = 0;
   suggestVisible = false;
   /** A row of the open list is focused (Ctrl+Space or an arrow key in an auto list). */

@@ -20,6 +20,7 @@ import { lastStartingBefore } from "./completion/scanner";
 import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { findInsertMatchingHighlight, findSyntaxPairHighlight } from "./syntaxPairs";
 import { tier1SignatureHelp } from "./signature";
+import { addCommentEnter } from "./commentEnter";
 import { addCommentMenu, isApplyingCommentEdit } from "./commentMenu";
 import { SUGGEST_FOCUSED_KEY, SUGGEST_VISIBLE_KEY, retriggerOpenSuggest, suggestListManual, suggestRowFocused, suggestWidgetVisible } from "./monacoInternals";
 import { installSemanticTokens } from "./semanticTokens";
@@ -1239,6 +1240,7 @@ export function installProviders() {
           }
         : undefined;
     addCommentMenu(editor, chords);
+    addCommentEnter(editor, monaco.KeyCode.Enter);
     editor.addAction({
       id: "querithm.surroundWith", label: "Surround With…", ...(chords ? { keybindings: chords.surround } : {}),
       precondition: "!editorReadonly", contextMenuGroupId: "1_modification", contextMenuOrder: 9,

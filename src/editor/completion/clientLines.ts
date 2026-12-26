@@ -50,7 +50,8 @@ const isWord = (t: Token | undefined, w?: string) => !!t && (t.kind === "keyword
 const isQuoted = (t: Token) => t.kind === "string" || t.kind === "qident";
 const isPunct = (t: Token | undefined, v: string) => !!t && t.kind === "punct" && t.value === v;
 const isBlank = (c: number) => c === 32 || c === 9 || c === 13 || c === 11 || c === 12;
-const skipBlanks = (text: string, i: number): number => {
+/** The first character from `i` on that is no blank of the line. */
+export const skipBlanks = (text: string, i: number): number => {
   while (isBlank(text.charCodeAt(i))) i++;
   return i;
 };
