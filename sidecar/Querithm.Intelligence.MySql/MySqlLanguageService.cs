@@ -119,6 +119,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// </summary>
     static IEnumerable<MySqlLexMode> GateReadings(string text, MySqlLexMode m, bool perVersion)
     {
+        if (m.TiDb && text.Contains("/*M!", StringComparison.Ordinal)) yield return m.TiDbGates;
         yield return m with { CodeUpTo = 0, MariaDb = false };
         yield return m with { CodeUpTo = 0, MariaDb = true };
         if (!perVersion) yield break;
@@ -185,15 +186,18 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // A SET of sql_mode matters only where \ or " is (a gated comment alone adds readings, not this finding: every
         // mysqldump file sets SQL_MODE inside /*!40101 … */).
         var modeMatters = flagReadingChanges || SqlModeMatters(text);
-        // The batches are the primary reading's, and only the text of the call itself is sent in batches.
-        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent);
-        if (!mayMisread) return primary;
+        // The batches are the primary reading's, and only the text of the call itself is sent in batches (a prepared text is
+        // sent whole). A batch with something of the client's in it reads otherwise to the server, in the primary reading too: under
+        // DELIMITER \! the rest of that line is the client's, and a string that starts there ends with it only in the script.
+        var primarySeams = depth == 0 ? new MySqlSplitter.Seams() : null;
+        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent, primarySeams);
+        if (!mayMisread && (primarySeams == null || Array.TrueForAll(primary.Batches, b => primarySeams.Hold(b.StartOffset, b.Length)))) return primary;
         var findings = primary.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(Key));
         var refusal = primary.Refusal;
         var ddl = primary.HasDdl;
         bool begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
-        void Merge(Classification other, MySqlLexMode mode)
+        void Merge(Classification other, MySqlLexMode mode, bool asSent = false)
         {
             refusal ??= other.Refusal;
             ddl |= other.HasDdl;
@@ -202,7 +206,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
             ends |= other.EndsTransaction;
             foreach (var f in other.Destructive)
                 if (seen.Add(Key(f)))
-                    findings.Add(f with { Description = f.Description + OtherReading(mode) });
+                    findings.Add(f with { Description = f.Description + (asSent ? SentReading : OtherReading(mode)) });
         }
         // The gated comments of one part, read by itself once per version it names.
         void ReadGates(int start, int end, MySqlLexMode m)
@@ -223,17 +227,17 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         var alone = new HashSet<(int, MySqlLexMode)>(); // read by itself with its comments as code, and in every version it names
         foreach (var mode in readings)
         {
-            if (mode == primaryMode) continue;
-            var seams = depth == 0 ? new MySqlSplitter.Seams() : null; // a prepared text is sent whole
-            Merge(ClassifyIn(text, mode, lineAt, modeMatters, depth, seams: seams), mode);
+            var first = mode == primaryMode; // read above
+            var seams = first ? primarySeams : depth == 0 ? new MySqlSplitter.Seams() : null;
+            if (!first) Merge(ClassifyIn(text, mode, lineAt, modeMatters, depth, seams: seams), mode);
             // The server gets each batch by itself. In this reading of the whole text a comment or a string before it may run on
             // into it and hide what the server will run (review 2026-12-26), so it is read as it is sent too.
             foreach (var b in primary.Batches)
             {
                 if (seams == null || seams.Hold(b.StartOffset, b.Length) || alone.Contains((b.Index, mode with { CodeUpTo = int.MaxValue, MariaDb = false }))) continue;
                 var part = text.Substring(b.StartOffset, b.Length);
-                if (ReadsTheSameInEveryMode(part)) continue;
-                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth, alone: true), mode);
+                if (!first && ReadsTheSameInEveryMode(part)) continue; // as the primary reading, which comes first, reads it
+                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth, alone: true), mode, asSent: first);
                 if (!mode.AllCode) continue;
                 ReadGates(b.StartOffset, b.StartOffset + b.Length, mode);
                 alone.Add((b.Index, mode));
@@ -337,6 +341,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     static string OtherReading(MySqlLexMode mode) => (mode.AnsiQuotes, mode.NoBackslashEscapes) switch
     {
+        _ when mode.TiDb && mode == mode.TiDbGates => OtherReading(mode with { CodeUpTo = int.MaxValue }) + " It reads this way on TiDB, which runs every /*!NNNNN … */ comment and skips MariaDB's /*M! … */.",
         _ when !mode.AllCode => OtherReading(mode with { CodeUpTo = int.MaxValue, MariaDb = false })
             + (mode.CodeUpTo == 0
                 ? $" It reads this way on {(mode.MariaDb ? "MariaDB" : "MySQL")} when the server skips the version-gated comments (/*!NNNNN … */, /*M! … */)."
@@ -346,6 +351,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         (false, true) => " The text reads this way when the server's sql_mode has NO_BACKSLASH_ESCAPES.",
         _ => " The text reads this way with the server's default sql_mode (no ANSI_QUOTES or NO_BACKSLASH_ESCAPES).",
     };
+
+    const string SentReading = " The server reads it this way: it gets this statement by itself and knows no command of the mysql client (DELIMITER, \\!, source …).";
 
     const string CutGateRefusal =
         "A comment that servers run (/*! … */, /*!NNNNN … */, /*M! … */, /*T! … */) holds the end of a statement here, or is never closed. "
@@ -389,6 +396,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                     break;
                 }
             var pieces = ServerStatements(code);
+            if ((sent || alone) && pieces.Count > 1 && !mode.TiDb && OpenAtCut(text, st.Tokens, pieces) is { } cut)
+                destructive.Add(new DestructiveFinding
+                {
+                    Rule = "unparsed", Statement = Shorten(text, st.Start, st.End), Line = lineAt(cut), Column = 1,
+                    Description = "A comment that servers run (/*! … */) is still open at a semicolon here. A server that reads on without the comment runs something else than the text says, so what follows could not be checked for destructive statements.",
+                });
             for (var p = 0; p < pieces.Count; p++)
                 Statement(pieces[p], p == 0 ? "" : HiddenStatement, inBlock: false);
         }
@@ -544,6 +557,29 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     /// <summary>At most 200 characters of the statement, copied without the rest (third round: a copy per nested statement was quadratic).</summary>
     static string Shorten(string text, int from, int to) => to - from > 200 ? text.Substring(from, 200) + "…" : text[from..to];
+
+    /// <summary>
+    /// The first statement of a batch that begins while an executable comment is open. The servers measured refuse the batch
+    /// there (MySQL 8.4 and 9.7, MariaDB 11.8); their lexers would read on without the comment, so an older one is not trusted.
+    /// TiDB keeps the comment open, as this reading does.
+    /// </summary>
+    static int? OpenAtCut(string text, List<MySqlToken> tokens, List<List<MySqlToken>> pieces)
+    {
+        var next = 1;
+        var open = false;
+        foreach (var t in tokens)
+        {
+            if (t.Offset == pieces[next][0].Offset)
+            {
+                if (open) return t.Offset;
+                if (++next == pieces.Count) return null;
+            }
+            // A comment that this reading skips is one token to its "*/"; a mark is a token of its own.
+            if (t.Kind != MySqlTokenKind.Comment || !MySqlTokenizer.IsExecutableMark(text, t)) continue;
+            open = !t.Text.EndsWith("*/", StringComparison.Ordinal);
+        }
+        return null;
+    }
 
     const string HiddenStatement = " The server runs it as a statement of its own: it ignores the client DELIMITER, and a semicolon outside a stored program's body ends a statement.";
 

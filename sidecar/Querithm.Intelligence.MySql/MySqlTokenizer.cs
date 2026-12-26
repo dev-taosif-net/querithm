@@ -17,7 +17,8 @@ public readonly record struct MySqlToken(MySqlTokenKind Kind, int Offset, int Le
 /// set the reading is a server of that version: MySQL runs <c>/*!NNNNN</c> when NNNNN ≤ it and never MariaDB's
 /// <c>/*M!</c>; with <paramref name="MariaDb"/>, MariaDB runs <c>/*M!NNNNNN</c> when ≤ it, <c>/*M!</c> always, and
 /// <c>/*!NNNNN</c> below 50700 (MySQL 5.7+ comments are skipped) or a six-digit one ≤ it. A skipped one is a comment that
-/// may hold one nested <c>/* … */</c> (the server's consume_comment(lip, 1)). With <paramref name="TiDb"/> (Phase D7) TiDB's own
+/// may hold one nested <c>/* … */</c> (the server's consume_comment(lip, 1)), but <c>/*M!</c> is a plain comment to MySQL and
+/// TiDB: it ends at the first <c>*/</c>. With <paramref name="TiDb"/> (Phase D7) TiDB's own
 /// executable comments, <c>/*T! … */</c> and <c>/*T![feature,…] … */</c>, are code too (TiDB runs them; MySQL reads a comment).
 /// </summary>
 public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscapes = false, int CodeUpTo = int.MaxValue, bool MariaDb = false, bool TiDb = false)
@@ -26,6 +27,9 @@ public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscap
 
     /// <summary>Every executable comment is code (no server version assumed).</summary>
     public bool AllCode => CodeUpTo == int.MaxValue && !MariaDb;
+
+    /// <summary>TiDB runs <c>/*!NNNNN</c> whatever the version and never <c>/*M!</c>, which no MySQL or MariaDB server does.</summary>
+    public MySqlLexMode TiDbGates => this with { CodeUpTo = int.MaxValue - 1, MariaDb = false };
 
     /// <summary>Whether this reading's server runs the executable comment of this kind and version.</summary>
     public bool Runs(bool mariaMarker, int? version)
@@ -114,7 +118,7 @@ public static class MySqlTokenizer
                 else
                 {
                     // Skipped by this reading's server: a comment, which may hold one nested comment (third round).
-                    i = SkippedEnd(s, marker.End, ref line);
+                    i = SkippedEnd(s, marker.End, nests: !marker.Maria || mode.MariaDb, ref line);
                 }
                 kind = MySqlTokenKind.Comment;
             }
@@ -258,11 +262,14 @@ public static class MySqlTokenizer
         return (maria, j - from >= 5 ? version : null, j);
     }
 
-    /// <summary>The end of a skipped executable comment from <paramref name="i"/>: its <c>*/</c>, stepping over one nested comment.</summary>
-    static int SkippedEnd(string s, int i, ref int line)
+    /// <summary>
+    /// The end of a skipped executable comment from <paramref name="i"/>: its <c>*/</c>, stepping over one nested comment where
+    /// the server does (<paramref name="nests"/>). It is not looked for past <paramref name="to"/>.
+    /// </summary>
+    static int SkippedEnd(string s, int i, bool nests, ref int line, int to = int.MaxValue)
     {
         var nested = false;
-        while (i < s.Length)
+        while (i < s.Length && i < to)
         {
             if (s[i] == '*' && At(s, i + 1) == '/')
             {
@@ -271,7 +278,7 @@ public static class MySqlTokenizer
                 i += 2;
                 continue;
             }
-            if (!nested && s[i] == '/' && At(s, i + 1) == '*') { nested = true; i += 2; continue; }
+            if (nests && !nested && s[i] == '/' && At(s, i + 1) == '*') { nested = true; i += 2; continue; }
             if (s[i] == '\n') line++;
             i++;
         }
@@ -293,7 +300,8 @@ public static class MySqlTokenizer
         Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version > 40101));
 
     /// <summary>The comment token of a reading that runs every executable comment is a mark of one: "/*!" or the "*/" that ends it.</summary>
-    public static bool IsExecutableMark(string s, MySqlToken t) => t.Text == "*/" || Executable(s, t.Offset) != null;
+    public static bool IsExecutableMark(string s, MySqlToken t) =>
+        t.Text == "*/" || (t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset) != null);
 
     /// <summary>The text holds a version-gated executable comment (a character check, so a reading is added at most needlessly).</summary>
     public static bool HasGatedComment(string s)
@@ -328,8 +336,8 @@ public static class MySqlTokenizer
                 foreach (var m in open)
                 {
                     if (!m.Maria && m.Version == null) continue;
-                    var line = 0;
-                    if (nested || m.Risky || m.Parens != 0 || SkippedEnd(s, Executable(s, m.Offset, mode.TiDb)!.Value.End, ref line) != t.Offset + 2) result.Add((m.Maria, m.Version));
+                    if (nested || m.Risky || m.Parens != 0 || EndsElsewhere(m.Offset, t.Offset + 2, nests: true) || (m.Maria && EndsElsewhere(m.Offset, t.Offset + 2, nests: false)))
+                        result.Add((m.Maria, m.Version));
                 }
                 open.Clear();
                 continue;
@@ -344,6 +352,13 @@ public static class MySqlTokenizer
         foreach (var unclosed in open)
             if (unclosed.Maria || unclosed.Version != null) result.Add((unclosed.Maria, unclosed.Version));
         return result;
+
+        // Whether a server that skips the comment ends it at another place than its closing mark.
+        bool EndsElsewhere(int mark, int close, bool nests)
+        {
+            var line = 0;
+            return SkippedEnd(s, Executable(s, mark, mode.TiDb)!.Value.End, nests, ref line, close) != close;
+        }
     }
 
     /// <summary>
@@ -447,7 +462,7 @@ public static class MySqlSplitter
 
     /// <summary>
     /// Where a reading of the whole text stands between two statements. A part that begins and ends there is read the same by
-    /// itself, unless something of the client's stands in it: the server knows no <c>DELIMITER</c> and no <c>\!</c> line.
+    /// itself, unless something of the client's stands in it (<see cref="Client"/>): the server knows no <c>DELIMITER</c> and no <c>\!</c> line.
     /// Any other part may read otherwise, since a comment or a string runs on over one of its ends.
     /// </summary>
     public sealed class Seams
@@ -464,7 +479,10 @@ public static class MySqlSplitter
                 if (!taken[i].IsTrivia) break;
             }
         }
-        /// <summary>A DELIMITER line, a delimiter other than ";", or a token on one of the client's lines.</summary>
+        /// <summary>
+        /// A DELIMITER line, a delimiter other than ";", or a token on one of the client's lines; also the start of a statement
+        /// inside an executable comment that an earlier one opened (a server may not know the comment there any more).
+        /// </summary>
         internal void Client(int offset) => _client.Add(offset);
         public bool Hold(int offset, int length)
         {
@@ -526,7 +544,7 @@ public static class MySqlSplitter
             {
                 var abs = t;
                 if (!startedCode && open.Count == 0) seams?.Start(t.Offset);
-                if (lexState.Lines.Holds(t.Offset)) seams?.Client(t.Offset);
+                if (lexState.Lines.Holds(t.Offset) || (!startedCode && open.Count > 0)) seams?.Client(t.Offset);
                 // Only the lexer knows whether "/*!" and "*/" are marks here.
                 if (lexState.InExecutable > open.Count)
                 {

@@ -39,6 +39,7 @@ public sealed class TiDbLanguageService : IDialectService
         var refusal = primary.Refusal;
         bool ddl = primary.HasDdl, begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
         var unseen = new HashSet<BatchInfo>();
+        var client = new HashSet<BatchInfo>(); // those that already TiDB's own reading, the first, does not hold by themselves
         // The text, or a part of it that starts so many lines below its top.
         void Read(string part, int above)
         {
@@ -57,7 +58,10 @@ public sealed class TiDbLanguageService : IDialectService
                 var seams = part.Length == text.Length ? new MySqlSplitter.Seams() : null;
                 if (TiDbDdl(part, mode, seams)) ddl = true;
                 refusal ??= UnsupportedObject(part, mode);
-                if (seams != null) unseen.UnionWith(primary.Batches.Where(b => !seams.Hold(b.StartOffset, b.Length)));
+                if (seams == null) continue;
+                var off = primary.Batches.Where(b => !seams.Hold(b.StartOffset, b.Length)).ToList();
+                unseen.UnionWith(off);
+                if (mode == TiDbMode) client.UnionWith(off);
             }
         }
         Read(text, 0);
@@ -65,7 +69,7 @@ public sealed class TiDbLanguageService : IDialectService
         foreach (var b in primary.Batches.Where(unseen.Contains))
         {
             var part = text.Substring(b.StartOffset, b.Length);
-            if (HasTiDbComment(part) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
+            if (client.Contains(b) || HasTiDbComment(part) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
         }
         return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }
@@ -79,14 +83,9 @@ public sealed class TiDbLanguageService : IDialectService
     internal static IEnumerable<MySqlLexMode> Readings(string text)
     {
         var seen = new HashSet<MySqlLexMode>();
-        // TiDB runs /*!NNNNN whatever the version and never /*M!, which no MySQL server does: a reading of its own.
-        var maria = text.Contains("/*M!", StringComparison.Ordinal);
         foreach (var from in HasTiDbComment(text) ? [TiDbMode, MySqlLexMode.Default] : new[] { TiDbMode })
             foreach (var m in MySqlLanguageService.ModesToRead(text, from))
-            {
                 if (seen.Add(m)) yield return m;
-                if (maria && m.AllCode && m with { CodeUpTo = int.MaxValue - 1 } is var own && seen.Add(own)) yield return own;
-            }
     }
 
     /// <summary>

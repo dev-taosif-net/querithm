@@ -435,8 +435,23 @@ public sealed class MySqlPlans : IPlanProvider
 
     static bool Hint(string sql, List<MySqlToken> tokens) => tokens.Exists(t => MySqlTokenizer.HintEndsElsewhere(sql, t));
 
-    static List<(int Start, int End, List<MySqlToken> Tokens, List<MySqlToken> Code)> Statements(string sql, MySqlLexMode mode) =>
-        MySqlSplitter.Split(sql, mode).Select(st => (st.Start, st.End, st.Tokens, Code: st.Tokens.Where(t => !t.IsTrivia).ToList())).Where(x => x.Code.Count > 0).ToList();
+    /// <summary>
+    /// The statements of the text, each read as the server gets it: by itself, where something of the client's (a DELIMITER that
+    /// is also a command, a <c>\!</c> line) or a comment before it makes the whole text read otherwise (review 2026-12-26).
+    /// </summary>
+    static List<(int Start, int End, List<MySqlToken> Tokens, List<MySqlToken> Code)> Statements(string sql, MySqlLexMode mode)
+    {
+        var seams = new MySqlSplitter.Seams();
+        var result = new List<(int, int, List<MySqlToken>, List<MySqlToken>)>();
+        foreach (var st in MySqlSplitter.Split(sql, mode, seams: seams))
+        {
+            var tokens = seams.Hold(st.Start, st.End - st.Start) ? st.Tokens
+                : MySqlSplitter.Split(sql[st.Start..st.End], mode, delimiter: "").SelectMany(s => s.Tokens).Select(t => t with { Offset = t.Offset + st.Start }).ToList();
+            var code = tokens.Where(t => !t.IsTrivia).ToList();
+            if (code.Count > 0) result.Add((st.Start, st.End, tokens, code));
+        }
+        return result;
+    }
 
     public async Task<PlanResult> GetPlanAsync(DbConnection c, string sql, PlanMode mode, CancellationToken ct)
     {

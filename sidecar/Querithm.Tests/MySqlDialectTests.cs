@@ -383,6 +383,9 @@ public sealed class MySqlDataCompareTests
     [InlineData("DELIMITER $$\nSELECT 1 AS a /*!80000 , 2 AS b */; $$", "SELECT 1 AS a /*!80000 , 2 AS b */")]
     [InlineData("DELIMITER $$\n/*!40101 SELECT */ 1 AS a; -- note\n; $$", "/*!40101 SELECT */ 1 AS a")]
     [InlineData("DELIMITER $$\nSELECT 1 AS a /*!80000 ; */ $$", "SELECT 1 AS a")]
+    [InlineData("/*!80000 SELECT 1 AS a # ! note\n */", "/*!80000 SELECT 1 AS a */")] // no mark, though a '!' stands third in it
+    [InlineData("/*! ; SELECT 1 AS a */", "SELECT 1 AS a")] // the mark before the ';' is not sent
+    [InlineData("/*! ; */ /*!80000 SELECT 1 AS a */", "/*!80000 SELECT 1 AS a */")]
     public void A_derived_query_keeps_the_marks_of_a_versioned_comment(string sql, string body) => Assert.Equal(("", body), Dc.DerivedQuery(sql));
 }
 

@@ -71,4 +71,26 @@ public sealed class MySqlDumpIntegrationTests
         Assert.True(done.State == ExecState.Done, done.Error?.Message ?? done.State.ToString());
         Assert.Equal(runs ? "0" : "1", await Value(h, sid, "SELECT COUNT(*) AS x FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'zz_gate'"));
     }
+
+    /// <summary>
+    /// Two rules the guard's reading rests on. MariaDB's comment is a plain one to MySQL and ends at the first "*/"; on MariaDB
+    /// it is code. And these servers take no statement whose executable comment is still open at its ';': nothing of the batch
+    /// runs (the guard asks all the same, for the versions that are not measured here).
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mysql", "1")]
+    [InlineData("mysql97", "1")]
+    [InlineData("mariadb", "15")]
+    public async Task Where_a_server_ends_a_comment(string product, string value)
+    {
+        var (h, _, sid) = await MySqlIntegrationTests.OpenAsync(product);
+        await using var _ = h;
+        Assert.Equal(value, await Value(h, sid, "SELECT 1 /*M! + LENGTH('/* */ AS x -- ') */ AS x"));
+
+        Assert.Equal(ExecState.Done, (await Execute(h, sid, "DROP TABLE IF EXISTS zz_open; CREATE TABLE zz_open (id INT);")).State);
+        var done = await Execute(h, sid, "DELIMITER $$\n/*!40101 SELECT 1; SELECT 2*/* ' */ 3; DROP TABLE zz_open; -- ' $$");
+        Assert.Equal(ExecState.Failed, done.State);
+        Assert.Equal("1", await Value(h, sid, "SELECT COUNT(*) AS x FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'zz_open'"));
+        await Execute(h, sid, "DROP TABLE zz_open");
+    }
 }

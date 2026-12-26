@@ -574,8 +574,11 @@ public class MySqlDataCompare : IDataCompareDialect
         if (query == null) return ("", sql);
         // As a run would send it, with the marks of a versioned comment at its ends. (A ';' of its own: under another DELIMITER.)
         var last = query.Tokens.FindLast(t => !t.IsTrivia && t.Text != ";");
-        var mark = query.Tokens.Find(t => t.Offset > last.Offset && t.Kind == MySqlTokenKind.Comment && MySqlTokenizer.IsExecutableMark(sql, t));
-        return ("", sql[query.Start..(last.Offset + last.Length)] + (mark.Text == "*/" ? " */" : ""));
+        // The closing mark goes with an opening one that is sent: one before query.Start belongs to an earlier statement.
+        var marks = query.Tokens.FindAll(t => t.Offset >= query.Start && t.Kind == MySqlTokenKind.Comment && MySqlTokenizer.IsExecutableMark(sql, t));
+        var next = marks.FindIndex(t => t.Offset > last.Offset);
+        var open = next > 0 && marks[next].Text == "*/" && marks[next - 1].Text != "*/";
+        return ("", sql[query.Start..(last.Offset + last.Length)] + (open ? " */" : ""));
     }
 
     public virtual string IsolationHint =>
