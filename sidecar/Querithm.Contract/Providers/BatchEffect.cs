@@ -101,6 +101,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false, bool beg
     /// <summary>
     /// The server may have read the last batch in another way, in which it did what <paramref name="other"/> says: a <see cref="Copy"/> from before
     /// the batch, taken on. Where the two do not come to the same, nothing is certain from here on, and what only the other one did is possible.
+    /// The tables that keep their rows stay this reading's: they are told as a fact.
     /// </summary>
     /// <param name="refused">Read so, the server refuses the batch at some point: that it did less by then than this reading says nothing.</param>
     public void Or(BatchEffect other, bool refused = false)
@@ -116,8 +117,6 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false, bool beg
         _pending = Possibly(_pending, other._pending);
         _applied = Possibly(_applied, other._applied);
         Partly = Possibly(Partly, other.Partly);
-        _here = [.. _here.Union(other._here)];
-        _kept = [.. _kept.Union(other._kept)];
         CommitsEarlierWork |= other.CommitsEarlierWork;
         AlsoCommitsEarlierWork |= other.AlsoCommitsEarlierWork;
         HeldWork |= other.HeldWork;
@@ -130,7 +129,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false, bool beg
         static bool Adds(BatchEffect one, BatchEffect to) =>
             one._wrote > to._wrote || one._applied > to._applied || one.Partly > to.Partly
             || (one.CommitsEarlierWork && !to.CommitsEarlierWork) || (one.AlsoCommitsEarlierWork && !to.AlsoCommitsEarlierWork)
-            || one._here.Except(to._here).Any() || one._kept.Except(to._kept).Any();
+            || (!one.Certain && to.Certain);
     }
 
     public void Statement(WriteEffect effect)

@@ -176,7 +176,10 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         public readonly HashSet<Row> Partly = [];
         /// <summary>The cut batch's own ROLLBACK ended them: what its text asks for, whether or not it ran.</summary>
         public readonly HashSet<Row> RolledBackByText = [];
-        /// <summary>Some outcome: a row of a transaction the cut batch was in stands; the batch ran to its end without one; none was open when it began; one was open.</summary>
+        /// <summary>
+        /// Some outcome: a row of a transaction the cut batch was in stands; the batch ran without one, to its end or to an error with nothing behind it that may
+        /// begin one; none was open when it began; one was open.
+        /// </summary>
         public bool TransactionKept, EndsWithoutAny, StartsWithoutAny, OneWasOpen;
         /// <summary>Some outcome: the cut batch committed what an earlier one wrote.</summary>
         public bool CommitsEarlier;
@@ -244,9 +247,11 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             _mayFail = batch.Fails && !cut;
             (_failIn, _failMode) = _mayFail ? (choices.Next(4), choices.Next(3)) : (-1, 0);
             if (cut) Cutting();
+            var refusedAt = batch.Nodes.Length;
             for (var pc = 0; pc < batch.Nodes.Length && !Dead; pc++)
             {
                 var flow = Step(batch.Nodes[pc]);
+                if (_failed && flow == Flow.Leave) refusedAt = pc;
                 if (flow is Flow.Leave or Flow.Throw) break;
                 if (flow != Flow.Goto) continue;
                 if (++_jumps > 2) Dead = true; // a longer run of the same
@@ -254,7 +259,9 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             }
             if (Dead) return;
             if (_mayFail && !_failed) Dead = true; // the run saw an error
-            else if (cut) seen.EndsWithoutAny |= !_hadAny;
+            // "Rolled back" is no wrong word for a BEGIN that the server never came to: nothing the sentence speaks of stands, and an "unless" for each it\'s in a
+            // row's data, which some sql_mode refuses, would be worse.
+            else if (cut) seen.EndsWithoutAny |= !_hadAny && !batch.Nodes.Skip(refusedAt).Any(n => MayOpen(family, n));
         }
 
         /// <summary>The connection goes here.</summary>
@@ -747,7 +754,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
 
     /// <summary>What the user was told against every outcome; null when it holds.</summary>
     /// <param name="run">The cut batch's number, repetitions counted; after the last answer, one that no batch has.</param>
-    static string? Wrong(Family family, string told, Seen seen, bool certain, How how, Batch[] batches, int cut, int run, TxState before, bool noEscapes)
+    static string? Wrong(Family family, string told, Seen seen, bool certain, How how, Batch[] batches, int cut, int run, TxState before)
     {
         bool Says(string any) => any.Any(told.Contains);
         if (told.Contains('?')) return "an unknown sentence";
@@ -772,10 +779,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         foreach (var row in seen.Stands.Where(w => w.Run < run && seen.Gone.Contains(w)))
             if (!Says("CAU")) return $"the earlier write {row.Id} stands or not, and nothing says so";
         if (told.Contains('R') && (seen.TransactionKept || seen.Lost.Overlaps(seen.Stands))) return "told as rolled back, and it may be committed";
-        // Where the server's sql_mode has it refuse the cut batch at its prose, the BEGIN behind that never ran. Nothing the sentence speaks of stands (the line above), and
-        // the text in the user's own sql_mode is plain: an "unless" for each it\'s in a row's data would be worse.
-        var refused = noEscapes && how != How.After && batches[cut].Nodes.Any(n => Any(n, c => c is Prose or Elsewhere { Refused: true }));
-        if (told.Contains('R') && seen.EndsWithoutAny && !refused) return "told as rolled back, and there may have been nothing open";
+        if (told.Contains('R') && seen.EndsWithoutAny) return "told as rolled back, and there may have been nothing open";
         if (told.Contains('A') && certain && seen.StartsWithoutAny) return "told that it commits the open transaction, and there may be none";
         if (told.Contains('U') && before == TxState.None && !batches.Take(cut + 1).SelectMany(b => b.Nodes).Any(n => MayOpen(family, n))) return "told of a transaction, and nothing can have opened one";
         return null;
@@ -861,7 +865,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                         foreach (var how in after ? new[] { How.After } : [How.Lost, How.Doubt, How.Ended])
                         {
                             var told = Told(effect, how);
-                            var wrong = Wrong(family, told, seen, effect.Certain, how, batches, cut, after ? run + 1 : run, before, noEscapes);
+                            var wrong = Wrong(family, told, seen, effect.Certain, how, batches, cut, after ? run + 1 : run, before);
                             if (settled && wrong == null && !noEscapes)
                             {
                                 var (commits, implied) = (batches[cut].Nodes.Any(HasCommit), batches[cut].Nodes.Any(c => Implies(family, c)));
