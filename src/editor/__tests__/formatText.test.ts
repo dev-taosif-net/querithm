@@ -300,8 +300,6 @@ alter table t add index if not exists i ${name} type minmax; alter table t add i
     });
 });
 
-// A line that is no SQL holds an apostrophe that begins no string. Read as one, it ended at the comment's own apostrophe, and the
-// rest of the comment came out as a statement of its own.
 describe("Format leaves every operator whole", () => {
   const inOneLine = (text: string) => text.replace(/\s+/g, " ");
   // What each engine has beside `= < > + -`; the lexer reads most of the longer ones as two.
@@ -367,6 +365,11 @@ describe("Format leaves every operator whole", () => {
     const r = await formatText("select a from t where b=? and c>=?+1 and ?<>d;", dialect);
     expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = ? AND c >= ? + 1 AND ? <> d;"]);
   });
+  it.each([["cockroachDb", "a between ?*2 and 3 and b=array[?*2] and ?||'x'=c"], ["clickHouse", "b mod ?=1 and c[?||'x']=? and [?*2, 1]=d"], ["mySql", "a between ?*2 and 3 and b mod ?=1 and ?->'$.x'=c"]] as const)("%s formats a sign behind a ? for a value: %s", async (dialect, sql) => {
+    const r = await formatText(`select a from t where ${sql};`, dialect);
+    expect([r.error, r.text.replace(/\s/g, "").toLowerCase()]).toEqual([undefined, `selectafromtwhere${sql.replace(/\s/g, "")};`]);
+    expect((await formatText(r.text, dialect)).text).toBe(r.text);
+  });
   it("clickHouse and cockroachDb keep their own ?", async () => {
     expect(inOneLine((await formatText("select a?-1:-2, (a>b)?c:d from t;", "clickHouse")).text)).toBe("SELECT a ? -1: -2, (a > b) ? c: d FROM t;");
     expect(inOneLine((await formatText("select a?'k', b?|c, b?&c, b@?'$.x' from t;", "cockroachDb")).text)).toBe("SELECT a ? 'k', b ?| c, b ?& c, b @? '$.x' FROM t;");
@@ -410,6 +413,8 @@ describe("Format leaves every operator whole", () => {
   });
 });
 
+// A line that is no SQL holds an apostrophe that begins no string. Read as one, it ended at the comment's own apostrophe, and the
+// rest of the comment came out as a statement of its own.
 describe("Format below a line that is no SQL", () => {
   const NOTE = "-- it's old; delete from b;";
   /** [engine, the lines before the comment as they must come out, the statement below it]. */

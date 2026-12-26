@@ -27,14 +27,13 @@ export const isSign = (t: Token | undefined): t is Token => t?.kind === "operato
 
 /** Whether two signs side by side say the same with a blank between them as without one. */
 export function standAlone(a: string, b: string, dialect: Dialect): boolean {
+  // A `?` for a value, or of `a ? b : c`: the operators with one are all on the list, and in a run on PostgreSQL.
+  if (!takesRuns(dialect) && (a === "?") !== (b === "?")) return true;
   // `::`, `:::` and `:=` are operators; nothing goes on a `:=`.
   return a.endsWith(":") ? b[0] !== ":" && b[0] !== "=" : a === ":=" || BEFORE_OPERAND.includes(b) || !!FIRST[dialect]?.includes(b);
 }
 
-/** Whether an operand, no operator, stands behind `before`: a `?` is a value there, else JSON's operator (CockroachDB) or `a ? b : c` (ClickHouse). */
-const beginsOperand = (before: Token | undefined) => !before || before.kind === "keyword" || (before.kind === "operator" ? isSign(before) : before.kind === "punct" && "(,".includes(before.value));
-
-/** `tokens` of `text` with each operator in one token, and DuckDB's `#1` too. The `*` of `t.*` is no operator, and a `?` for a value neither. */
+/** `tokens` of `text` with each operator in one token, and DuckDB's `#1` too. The `*` of `t.*` is no operator. */
 export function wholeOperators(text: string, tokens: readonly Token[], dialect: Dialect): Token[] {
   const out: Token[] = [], runs = takesRuns(dialect), longer = LONGER[dialect] ?? [];
   let before: Token | undefined;
@@ -55,9 +54,6 @@ export function wholeOperators(text: string, tokens: readonly Token[], dialect: 
     } else if (t.value === "*" && before?.value === "." && before.kind === "punct" && !(runs && next?.start === t.end && next.kind === "operator" && isSigns(next.value, dialect))) {
       // PostgreSQL has operators like `pg_catalog.*<>`, and reads `t.*=u.*` that way too.
       out.push((before = { ...t, kind: "punct" }));
-      i++;
-    } else if (t.value === "?" && (dialect === "mySql" || (!runs && beginsOperand(before)))) {
-      out.push((before = { ...t, kind: "param" }));
       i++;
     } else if (dialect === "duckDb" && t.value === "#" && next?.kind === "number" && next.start === t.end) i = join(i, next.end, "param");
     else if (runs && isSigns(t.value, dialect)) {
