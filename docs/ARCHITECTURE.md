@@ -1105,8 +1105,13 @@ Lost updates are caught with the engine's row version — PostgreSQL `xmin`, SQL
 displayed values still hold); without one, the original values of the changed columns are compared
 as typed parameters (float, LOB, xml/json and 7-digit time values are not compared, and the preview
 says so). A value the grid holds only shortened (text over 1,048,576 characters) is compared by its whole value: the grid
-reads it with `query.cell` before the check, at most `MAX_WHOLE_CHARS` (16 × 1,048,576 characters) per apply, and refuses
-the change with the way out when the value is no longer kept. So such a cell can be set to NULL, and its row deleted. `data.applyPatch` re-validates the table and columns against the sidecar's own metadata
+reads it with `query.cell` before the check, at most `MAX_VALUE_BYTES` (56 MB) of values per check or patch, and refuses
+the change with the way out when the value is no longer kept. So such a cell can be set to NULL, and its row deleted. A binary value of
+more than 64 bytes opens in the cell viewer, as hex and whole; one that the sidecar cut (over 64 KB) is not edited, filled or
+duplicated, and the cell, the toast and the viewer say why. Binary columns that the grid edits: SQL Server `binary` /
+`varbinary` / `image`, PostgreSQL `bytea`, CockroachDB `BYTES`, MySQL / MariaDB / TiDB `binary` / `varbinary` / the blob types,
+DuckDB `BLOB`, Oracle `RAW`; SQLite's `BLOB` columns and Oracle's `BLOB`, `LONG RAW` and `BFILE` are locked, and ClickHouse and
+Cassandra have no grid edit (`LongValueEdit.CheckBinaryAsync` writes one on each engine). `data.applyPatch` re-validates the table and columns against the sidecar's own metadata
 (the webview names no table), builds parameterized statements (deletes, updates, inserts), runs
 them as one execution through the same lifecycle as `query.execute` (queueing, pinned connection,
 history, notifications) in one transaction — or a savepoint inside an open one — reading SQL
@@ -1190,6 +1195,14 @@ none): the Export menu then adds `Selected N columns: …` entries below the ful
 that starts with `=`, `+`, `-` or `@`, the column names included, also in a chart's CSV; a number stays a number, and with it off the file is
 byte for byte what it always was. Copies and edits of a result write the dialect of the engine its run went to
 (`ExecutionView.engine`), also after the tab has moved to another connection.
+**Long binary values.** The grid draws the first 64 bytes of a `varbinary` / `bytea` / `blob` value (`shownText`; the whole text
+of a 64 KB value takes about 1.2 ms to build, too long for a drawn frame), and a notebook's saved output and its HTML / Markdown
+export hold the same. Copy and Ctrl+C, the exports, the viewer, compare, fill, Duplicate and the values a grid edit sends take the
+whole value (`text`). The quick filter and the sort read only the start (OPEN-ITEMS). (SQLite's blobs come as hex text and are drawn like text.)
+One copy takes at most 64 million characters of binary and of staged values (`MAX_COPY_CHARS`, 32 MB of bytes); more is refused with a
+toast, for Ctrl+C and Ctrl+X in a listener that runs before Glide's own. A value that the sidecar cut is copied and exported as
+far as the grid has it, a binary one with `…` at its end; the copy and the saved file say how many such values they hold, and the
+file also how many were longer than an Excel cell's 32,767 characters.
 The columns go to the worker as grid column indices (`ExportRequest.columns`, in grid order) and are picked from the
 worker's own column list (`pickColumns`), not by dropping Arrow fields, so a picked column still reads its hidden sibling
 fields (`__truncated`, `__offset`, `__class`). The panel reads the selection from the grid's memory
