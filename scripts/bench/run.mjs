@@ -2614,7 +2614,7 @@ async function uiMetrics() {
     const r2 = (a) => Math.round(a * 100) / 100;
     record("37ledger", p95(led.passes), { passes: led.passes.length, worstMs: r2(Math.max(...led.passes)), rows: led.rows.join(" + ") });
     // Not revealed (End left the last chip out of view) fails the metric, whatever the time.
-    record("37ledgerend", led.endRevealed ? median(led.endMs) : NaN, { samples: led.endMs.map(r2), revealed: led.endRevealed });
+    record("37ledgerend", led.endRevealed ? median(led.endMs) : NaN, { samples: led.endMs.map(r2), stripMs: led.endStripMs.length ? r2(median(led.endStripMs)) : null, revealed: led.endRevealed });
     // No frame (no strip, or one that does not scroll) measured nothing: a fail, not a pass.
     record("37ledgerscroll", led.scrollFrames.length ? led.longScrollFrames : NaN, { frames: led.scrollFrames.length, worstMs: r2(led.worstScrollFrameMs) });
     // A ledger that never drew its 500 chips measured nothing: a fail.
