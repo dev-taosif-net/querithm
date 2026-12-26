@@ -1175,9 +1175,9 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
 
 /**
  * How long a run that reported its end may go without a frame before its stream is stopped. Every frame is written
- * before query.done is sent, but thousands of small ones can still be on their way for minutes (10,000 result sets took
- * 55 s more on a busy machine), so only silence counts: a stream without a frame for this long lost its end frame (a data
- * plane that reconnected, §5) and is stopped instead of polling for good. Result sets that never came are said.
+ * before query.done is sent, but thousands of small ones can still be on their way then (of 10,000 result sets 1,001 had
+ * not arrived 30 s later, on a busy machine), so only silence counts: a stream without a frame for this long lost its end
+ * frame (a data plane that reconnected, §5) and is stopped instead of polling for good. Result sets that never came are said.
  */
 export const STREAM_LINGER_MS = 30_000;
 
