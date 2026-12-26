@@ -132,10 +132,13 @@ function runMarkFill(cls: string, v: Record<string, string>, bg: Rgb): Rgb {
 
 describe("Run's mark is never stacked on the selection or the current line", () => {
   it("while it shows, both fills step aside in the editor it is in", () => {
-    const rule = css.slice(css.indexOf(".monaco-editor[data-q-run-preview] .selected-text"));
+    // Child by child from the editor's own element: an editor nested in it (a peek view, under .overlayWidgets) keeps its own.
+    const own = ".monaco-editor[data-q-run-preview] > .overflow-guard", text = `${own} > .editor-scrollable > .lines-content > .view-overlays`;
+    const rule = css.slice(css.indexOf(`${text} .selected-text`));
     const body = rule.slice(0, rule.indexOf("}"));
-    for (const sel of [".monaco-editor[data-q-run-preview] .selected-text", ".monaco-editor[data-q-run-preview] .view-overlays .current-line", ".monaco-editor[data-q-run-preview] .margin-view-overlays .current-line"])
+    for (const sel of [`${text} .selected-text`, `${text} .current-line`, `${own} > .margin > .margin-view-overlays .current-line`])
       expect(body).toContain(sel);
+    for (const line of css.split("\n")) if (line.includes("[data-q-run-preview]")) expect(line.startsWith(`${own} > `)).toBe(true);
     expect(body).toContain("background-color: transparent !important");
   });
 });

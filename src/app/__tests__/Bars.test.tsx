@@ -493,14 +493,24 @@ describe("TopBar: Run", () => {
     h.a.isRunStarting.mockReturnValue(true);
     try {
       render(<TopBar />);
-      run().focus();
-      fireEvent.pointerEnter(run());
+      for (const point of [() => run().focus(), () => fireEvent.pointerEnter(run())]) {
+        h.scope.clearRunScope.mockClear(); // the bar clears once as it mounts
+        point();
+        expect(h.scope.clearRunScope).toHaveBeenCalled();
+      }
       expect(h.scope.showRunScope).not.toHaveBeenCalled();
-      expect(h.scope.clearRunScope).toHaveBeenCalled();
       expect(h.a.isRunStarting).toHaveBeenCalledWith("t1");
     } finally {
       h.a.isRunStarting.mockReturnValue(false);
     }
+  });
+
+  it("another tab that comes to the front ends the mark: its editor can be in another group", () => {
+    render(<TopBar />);
+    fireEvent.pointerEnter(run());
+    h.scope.clearRunScope.mockClear();
+    act(() => useTabs.setState((s) => ({ tabs: { ...s.tabs, t9: { ...s.tabs.t1, id: "t9" } }, order: [...s.order, "t9"], activeId: "t9" })));
+    expect(h.scope.clearRunScope).toHaveBeenCalled();
   });
 
   it("a run that starts while the mark shows ends it", () => {

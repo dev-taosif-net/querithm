@@ -3201,8 +3201,9 @@ try {
     console.log(`[step] ${key}: Run's mark`);
     const run = 'button[aria-keyshortcuts][aria-label^="Run"]';
     const away = () => page.mouse.move(700, 860);
+    // The tab's own editor (in its editor column), never another one that shows the same text (a dialog, a peek view).
     const read = () => page.evaluate(() => {
-      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("run_mark_probe"));
+      const ed = [...document.querySelectorAll("[data-q-editor-column] .monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("run_mark_probe"));
       if (!ed) return null;
       const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; };
       const shown = (s) => [...ed.querySelectorAll(s)].filter((el) => el.getBoundingClientRect().width > 0);
@@ -3247,6 +3248,17 @@ try {
     const left = await read();
     if (!left) missing("after the pointer left Run");
     if (left?.flagged || left?.marks.length) errors.push(`${key}: Run's mark stayed after the pointer left Run: ${JSON.stringify(left)}`);
+    // A selection from line 2 to the end, over the blank line 3: the mark has a box there too, as the selection has.
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("End"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+    await page.hover(run);
+    await sleep(400);
+    const over = await read();
+    if (!over) missing("with a selection over a blank line");
+    else if (over.marks.length !== 3 || over.marks.some((b) => b.w < 2)) errors.push(`${key}: Run's mark over a selection of lines 2 to 4 has no box on the blank line 3: ${JSON.stringify(over.marks)}`);
+    await away();
+    await sleep(300);
     // Without a selection: the whole script, as its text on each line (the empty line 3 holds none), never a full band.
     await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
     await page.hover(run);

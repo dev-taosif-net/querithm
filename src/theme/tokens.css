@@ -1599,11 +1599,16 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
   top: 0;
   bottom: auto;
 }
-.monaco-editor[data-q-run-preview] .selected-text,
-.monaco-editor[data-q-run-preview] .view-overlays .current-line,
-.monaco-editor[data-q-run-preview] .margin-view-overlays .current-line {
+/* The editor's own overlays only: an editor inside it (a peek view) sits under .overlayWidgets and keeps its selection. */
+.monaco-editor[data-q-run-preview] > .overflow-guard > .editor-scrollable > .lines-content > .view-overlays .selected-text,
+.monaco-editor[data-q-run-preview] > .overflow-guard > .editor-scrollable > .lines-content > .view-overlays .current-line,
+.monaco-editor[data-q-run-preview] > .overflow-guard > .margin > .margin-view-overlays .current-line {
   background-color: transparent !important;
   border-color: transparent !important;
+}
+/* Beside Run's 3 px bar, not over it. */
+.monaco-editor[data-q-run-preview] > .overflow-guard > .margin > .margin-view-overlays .cldr.q-qd {
+  margin-left: 5px;
 }
 /* The selection bar (src/editor/selectionBar.ts, two-row top bar S2): Comment │ Run selection beside a mouse selection.
    26 px tall with 2 px of margin (BAR_ROOM_PX = 30). */

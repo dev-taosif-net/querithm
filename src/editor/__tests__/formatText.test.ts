@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { Dialect } from "../../ipc/contract";
 
 vi.mock("../monaco", () => ({ monaco: { languages: { CompletionItemKind: {} } } }));
 vi.mock("../editors", () => ({ tabIdOfModel: () => "t1", modelOwner: (k?: string) => k, onEditorCreated: () => {}, onModelContent: () => {} }));

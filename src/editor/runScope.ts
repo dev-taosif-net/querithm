@@ -65,7 +65,8 @@ let previewing: monaco.editor.ICodeEditor | undefined;
 /** Ends the mark when what it showed changes under it: the selection or cursor moves, the text or the model changes. */
 let watchers: { dispose(): void }[] = [];
 
-function mark(editor: monaco.editor.ICodeEditor, model: monaco.editor.ITextModel, start: number, end: number, prod: boolean) {
+/** `blankLines`: a box one character wide on each blank line too, as the selection the mark stands for has one. */
+function mark(editor: monaco.editor.ICodeEditor, model: monaco.editor.ITextModel, start: number, end: number, prod: boolean, blankLines = false) {
   const a = model.getPositionAt(start);
   const b = model.getPositionAt(end);
   const { className, linesDecorationsClassName } = scopeClasses(prod);
@@ -73,7 +74,7 @@ function mark(editor: monaco.editor.ICodeEditor, model: monaco.editor.ITextModel
   // of a line (Shift+Down, a click on line numbers) runs nothing of that line, so its bar stops at the line before.
   const barEnd = b.column === 1 && b.lineNumber > a.lineNumber ? b.lineNumber - 1 : b.lineNumber;
   shown = editor.createDecorationsCollection([
-    { range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), options: { className, isWholeLine: false } },
+    { range: new monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column), options: { className, isWholeLine: false, ...(blankLines && { showIfCollapsed: true }) } },
     { range: new monaco.Range(a.lineNumber, 1, barEnd, 1), options: { linesDecorationsClassName, isWholeLine: false } },
   ]);
   editor.getDomNode()?.setAttribute(PREVIEW_ATTR, "");
@@ -82,6 +83,7 @@ function mark(editor: monaco.editor.ICodeEditor, model: monaco.editor.ITextModel
     editor.onDidChangeCursorSelection(() => clearRunScope()),
     editor.onDidChangeModelContent(() => clearRunScope()),
     editor.onDidChangeModel(() => clearRunScope()),
+    editor.onDidDispose(() => clearRunScope()),
   ];
 }
 
@@ -103,7 +105,7 @@ export function showRunScope(tabId: string, mode: ScopeMode) {
   const r = runScopeRange(text, selection, pos ? model.getOffsetAt(pos) : 0, mode, dialectOf(profile?.engine), kind);
   if (!r) return;
   const m = markedRange(text, r, !!selection);
-  mark(editor, model, m.start, m.end, profile?.environment === "prod");
+  mark(editor, model, m.start, m.end, profile?.environment === "prod", !!sel && !!selection && sel.endLineNumber > sel.startLineNumber);
 }
 
 /** What "Toggle current statement" comments, in the same look (never the prod color: it changes text, runs nothing). */
@@ -112,7 +114,9 @@ export function showCommentScope(tabId: string) {
   const editor = focusedEditor() ?? editorForTab(tabId);
   const model = editor?.getModel() ?? getModel(tabId);
   if (!editor || !model || model.isDisposed?.()) return;
-  const pos = editor.getPosition();
+  // The selection's start, as the command takes it (computeCommentEdits): the cursor can be at its end, in another statement.
+  const sel = editor.getSelection();
+  const pos = sel ? { lineNumber: sel.startLineNumber, column: sel.startColumn } : editor.getPosition();
   if (!pos) return;
   const text = model.getValue();
   const scope = statementCommentScope(text, model.getOffsetAt(pos), dialectForLanguage(model.getLanguageId()));
