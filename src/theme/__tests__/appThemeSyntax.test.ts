@@ -117,6 +117,26 @@ describe.each(APP_THEMES.map((t) => [t.id, t] as const))("%s", (_, theme) => {
     }
     expect(failures).toEqual([]);
   });
+
+  // The debugger's and a trace's line: a decoration's fill, drawn over the current line's when the cursor is there.
+  it("the debug and trace lines: every palette reads on the fill, alone and over the current line; the edges reach 3:1", () => {
+    const failures: string[] = [];
+    for (const [cls, token] of [["q-debug-line", "--q-warn"], ["q-trace-line", "--q-accent"]] as const)
+      for (const [layer, under] of [["the editor", parseHex(v["--q-bg"])], ["the current line", parseHex(v["--q-panel"])]] as const) {
+        const fill = runMarkFill(cls, v, under);
+        for (const [id, p] of palettes)
+          for (const [role, hex] of Object.entries(roles(p))) {
+            if (!hex) continue;
+            const r = contrast(hex, fill);
+            if (r < 4.5) failures.push(`${id}.${role} ${hex} on ${cls} over ${layer}: ${r.toFixed(2)}`);
+          }
+        const edge = contrast(v[token], under);
+        if (edge < 3) failures.push(`${cls}'s edge ${v[token]} on ${layer}: ${edge.toFixed(2)}`);
+      }
+    expect(failures).toEqual([]);
+    for (const [cls, token] of [["q-debug-line", "--q-warn"], ["q-trace-line", "--q-accent"]])
+      expect(css).toMatch(new RegExp(`\\.${cls} \\{[^}]*box-shadow: inset 0 1px 0 var\\(${token}\\), inset 0 -1px 0 var\\(${token}\\);`));
+  });
 });
 
 /** A run-mark class's fill over the editor, read from tokens.css: `var(--q-x)` or `color-mix(… var(--q-x) N%, transparent)`. */

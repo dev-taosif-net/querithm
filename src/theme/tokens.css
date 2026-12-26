@@ -1518,15 +1518,16 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
   margin-left: 4px;
   margin-top: 5px;
 }
-/* Decoration fills stay at 12 %: every syntax palette keeps 4.5:1 on them over the editor and the current line (§13). */
+/* The line the debugger or a trace stands on. The fill is 5 %, the most that keeps every syntax palette's comments at
+   4.5:1 on every App Theme, over the editor and the current line (§13); too faint alone, so the full colour goes on the
+   line's top and bottom edge, where no text sits (3:1 or more, appThemeSyntax.test.ts). */
 .q-debug-line {
-  background: color-mix(in srgb, var(--q-warn) 12%, transparent);
+  background: color-mix(in srgb, var(--q-warn) 5%, transparent);
+  box-shadow: inset 0 1px 0 var(--q-warn), inset 0 -1px 0 var(--q-warn);
 }
 .q-trace-line {
-  background: color-mix(in srgb, var(--q-accent) 12%, transparent);
-}
-.q-error-line {
-  background: color-mix(in srgb, var(--q-err) 12%, transparent);
+  background: color-mix(in srgb, var(--q-accent) 5%, transparent);
+  box-shadow: inset 0 1px 0 var(--q-accent), inset 0 -1px 0 var(--q-accent);
 }
 /* What Run would execute, while the pointer or focus is on a Run control; the env color on a prod connection
    (src/editor/runScope.ts). One look in every case: the text itself, as a selection, with a 3 px bar in the gutter on
