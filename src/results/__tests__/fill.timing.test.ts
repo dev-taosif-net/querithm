@@ -13,8 +13,9 @@ import { editInfo, makeBatch } from "./fixtures";
 const ROWS = MAX_FILL_CELLS / 2 + 1;
 /**
  * What an order-of-magnitude regression is measured by: the same number of cells put into a Map as objects, timed beside each
- * fill, so a loaded machine slows both (a fixed 1,000 ms failed at 1,010 beside other builds, 2026-12-16). A fill takes 4.4
- * to 5.8 times that, so the limit is eight to ten of it; the best of the runs counts. The §14 target of 100 ms is asserted
+ * fill, so a loaded machine slows both (a fixed 1,000 ms failed at 1,010 beside other builds, 2026-12-16). A fill took 4.4
+ * to 5.8 times that when the limit was set, at eight to ten of it, and 2.4 to 3.9 times since each source is read once
+ * (2026-12-27, busy machine); the best of the runs counts. The §14 target of 100 ms is asserted
  * with QUERITHM_PERF_STRICT=1.
  */
 const LIMIT = 45;
