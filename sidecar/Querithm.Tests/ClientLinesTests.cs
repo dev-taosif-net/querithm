@@ -96,6 +96,15 @@ public sealed class ClientLinesTests
         Assert.Single(new MySqlLanguageService().Classify(text).Destructive);
     }
 
+    /// <summary>What a script is sent as: <c>\d</c> cuts it as DELIMITER does, and neither line goes to the server. Behind code it is no command of its own: the server refuses the text.</summary>
+    [Theory]
+    [InlineData("\\d //\nselect 1;select 2//\n\\d ;\nselect 3;", new[] { "select 1;select 2", "select 3" })]
+    [InlineData("delimiter //\nselect 1//\n\\d ;\nselect 2;select 3;", new[] { "select 1", "select 2", "select 3" })]
+    [InlineData("select 1; \\d $$\r\nselect 2;select 3$$", new[] { "select 1", "select 2;select 3" })]
+    [InlineData("select 1 \\d //\n;select 2;", new[] { "select 1 \\d //", "select 2" })]
+    public void Mysql_scripts_are_cut_by_the_short_form_of_delimiter_too(string text, string[] statements) =>
+        Assert.Equal(statements, MySqlSplitter.Split(text).Select(st => text[st.Start..st.End]));
+
     /// <summary>The guard reports a real DELETE below such a line, and none that stands in a comment there.</summary>
     [Theory]
     [MemberData(nameof(CaseNames))]

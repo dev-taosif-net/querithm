@@ -61,7 +61,8 @@ public static class MySqlTokenizer
     /// can stop at what it looks for (<see cref="MySqlSplitter"/> stops at each delimiter).
     /// </summary>
     /// <summary>What lexing carries from one statement to the next: the executable comments still open, and the client's line it is on.</summary>
-    public sealed class LexState(string delimiter = ";")
+    /// <param name="delimiter">As <see cref="ClientLines"/>'s: null where the caller cuts the statements.</param>
+    public sealed class LexState(string? delimiter = ";")
     {
         public int InExecutable;
         /// <summary>The mysql client's lines. A ';' in a body kept whole by a DELIMITER starts no statement of the script's.</summary>
@@ -188,7 +189,6 @@ public static class MySqlTokenizer
             {
                 // `prompt: BEGIN …` is a label, whatever stands before its ':' (a comment may).
                 lines.Pass(s, start, i, kind == MySqlTokenKind.Word && lines.IsWord(s, start, i) && !IsLabel(s, i, line, mode));
-                if (state != null) lines.Fresh &= s[start] != ';'; // the splitter says where its statements start
             }
             yield return new MySqlToken(kind, start, i - start, startLine, s.Substring(start, i - start));
         }
@@ -427,7 +427,7 @@ public static class MySqlSplitter
         var pos = 0;
         int line = 1, counted = 0;
         var statements = 0;
-        var lexState = new MySqlTokenizer.LexState();
+        var lexState = new MySqlTokenizer.LexState(null); // the statements' starts are said below
         while (pos < text.Length)
         {
             Tier2Cancellation.Check(statements++);
@@ -453,7 +453,8 @@ public static class MySqlSplitter
             // Lex from here and stop at the first top-level delimiter (or at a DELIMITER command line): re-tokenizing the rest
             // of the text for every statement made a 10,000-statement script quadratic (it never finished in 10 minutes).
             var taken = new List<MySqlToken>();
-            int? end = null, command = null;
+            int? end = null;
+            (int At, int Length)? command = null; // DELIMITER or its short form \d
             var startedCode = false;
             var inComment = lexState.InExecutable > 0;
             lexState.Lines.Fresh = true;
@@ -463,7 +464,8 @@ public static class MySqlSplitter
                 if (!t.IsTrivia && !startedCode)
                 {
                     startedCode = true;
-                    if (t.Is("DELIMITER") && LineStartsAt(text, abs.Offset)) { command = abs.Offset; break; }
+                    if (t.Is("DELIMITER") && LineStartsAt(text, abs.Offset)) { command = (abs.Offset, t.Length); break; }
+                    if (t is { Length: 1, Text: "\\" } && abs.Offset + 1 < text.Length && text[abs.Offset + 1] == 'd') { command = (abs.Offset, 2); break; }
                 }
                 // The delimiter may end a word ("END$$") or sit inside an operator run; never inside a string or identifier.
                 // It may also run on past the token: mysqldump's ";;" is two ';' tokens.
@@ -479,8 +481,8 @@ public static class MySqlSplitter
             if (command is { } c)
             {
                 // A client command: change the delimiter, never send it to the server.
-                var nl = text.IndexOf('\n', c);
-                var d = text[(c + "DELIMITER".Length)..(nl < 0 ? text.Length : nl)].Trim();
+                var nl = text.IndexOf('\n', c.At);
+                var d = text[(c.At + c.Length)..(nl < 0 ? text.Length : nl)].Trim();
                 if (d.Length > 0) delimiter = d;
                 pos = nl < 0 ? text.Length : nl + 1;
                 continue;

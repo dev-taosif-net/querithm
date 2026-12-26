@@ -16,6 +16,9 @@ public class MySqlClientDelimiterTests
     [Theory]
     [InlineData("DELIMITER $$\nSELECT 1; DROP TABLE t $$\nDELIMITER ;", "drop")]
     [InlineData("DELIMITER //\nSELECT 1; UPDATE t SET x = 1 //", "updateWithoutWhere")]
+    // Its short form.
+    [InlineData("\\d $$\nSELECT 1; DROP TABLE t $$\n\\d ;", "drop")]
+    [InlineData("  \\d//\nCREATE PROCEDURE p() SELECT 1; DELETE FROM t //", "deleteWithoutWhere")]
     // The WHERE of a later statement is not the DELETE's.
     [InlineData("DELIMITER $$\nDELETE FROM t; SELECT 1 FROM u WHERE a = 1 $$", "deleteWithoutWhere")]
     [InlineData("DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END; DROP TABLE t $$", "drop")]
@@ -38,6 +41,19 @@ public class MySqlClientDelimiterTests
         // Still one batch: the client statement is what is sent.
         Assert.Single(c.Batches);
     }
+
+    /// <summary>
+    /// Review 2026-12-26: which lines are the client's depends on the delimiter, and the splitter and the lexer each kept their own. With
+    /// two DELIMITER lines in a row they disagreed: <c>source</c> in the middle of a SELECT made its line the client's, the string
+    /// on it was cut at the line's end, and the DELETE behind it read as part of the next string.
+    /// </summary>
+    [Theory]
+    [InlineData("\nDELIMITER |\nDELIMITER ;\nselect a |\nsource, 'x\n', 1 from t; delete from t; select 'y';")]
+    [InlineData("\nDELIMITER $$\nDELIMITER ;\nselect a$$\nsource, 'x\n', 1 from t; delete from t; select 'y';")]
+    [InlineData("select 1;\n-- c\nDELIMITER |\nDELIMITER ;\nselect a |\ntee, 'x\n', 1 from t; delete from t; select 'y';")]
+    [InlineData("DELIMITER |\n\nDELIMITER ;\nselect a |\nsource, 'x\n', 1 from t; delete from t; select 'y';")]
+    public void A_line_is_the_clients_by_the_delimiter_in_force_only(string text) =>
+        Assert.Contains(L.Classify(text).Destructive, f => f.Rule == "deleteWithoutWhere");
 
     [Theory]
     [InlineData("DELIMITER $$\nCREATE PROCEDURE p() BEGIN DELETE FROM t; UPDATE t SET x = 1; DROP TABLE u; END $$\nDELIMITER ;")]

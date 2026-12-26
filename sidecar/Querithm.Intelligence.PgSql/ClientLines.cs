@@ -17,8 +17,10 @@ public enum ClientSyntax { None, Psql, MySql, Dot }
 /// The webview reads the lines the same way (<c>src/editor/completion/clientLines.ts</c>), held to it by one fixture both suites
 /// read. Tokens only: a tokenizer passes each one on and asks where the next may end.
 /// </summary>
-/// <param name="delimiter">What ends a statement where the text begins: <c>;</c>, unless it is a part of a script below mysql's <c>DELIMITER //</c>.</param>
-public sealed class ClientLines(ClientSyntax syntax, string delimiter = ";")
+/// <param name="delimiter">What ends a statement where the text begins: <c>;</c>, unless it is a part of a script below mysql's <c>DELIMITER //</c>.
+/// Null: the caller cuts the statements and sets <see cref="Fresh"/> at each one's start (<c>MySqlSplitter</c>). A second delimiter kept here
+/// could differ from the caller's, and a line inside a statement that the server runs would count as the client's.</param>
+public sealed class ClientLines(ClientSyntax syntax, string? delimiter = ";")
 {
     /// <summary>
     /// mysql's commands that take free text and are known without a <c>\</c>: the first word where a statement may start. Without HELP
@@ -29,7 +31,7 @@ public sealed class ClientLines(ClientSyntax syntax, string delimiter = ";")
     const string Delimiter = "DELIMITER";
 
     /// <summary>What ends a statement: <c>;</c>, or what mysql's last <c>DELIMITER</c> or <c>\d</c> line says.</summary>
-    string _delimiter = delimiter;
+    string? _delimiter = delimiter;
 
     /// <summary>The end of the client's line read last.</summary>
     int _end = -1;
@@ -37,7 +39,7 @@ public sealed class ClientLines(ClientSyntax syntax, string delimiter = ";")
     /// <summary>The line break found last, for the commands before it: a text on one line may hold thousands.</summary>
     int _break = -1;
 
-    /// <summary>A statement may start here. The caller sets it where it starts one itself (<c>MySqlSplitter</c>, whose delimiter is not always ';').</summary>
+    /// <summary>A statement may start here.</summary>
     public bool Fresh { get; set; } = true;
 
     /// <summary>The offset stands on a client's line.</summary>
@@ -94,15 +96,15 @@ public sealed class ClientLines(ClientSyntax syntax, string delimiter = ";")
             }
         }
         // `END$$` is one word with the delimiter `$$`, and mysqldump's `;;` is two tokens.
-        Fresh = _delimiter == ";" ? single && s[start] == ';'
-            : s[start] is not ('\'' or '"' or '`') && s.AsSpan(0, end).EndsWith(_delimiter, StringComparison.Ordinal);
+        Fresh = _delimiter is { } d && (d == ";" ? single && s[start] == ';'
+            : s[start] is not ('\'' or '"' or '`') && s.AsSpan(0, end).EndsWith(d, StringComparison.Ordinal));
     }
 
     /// <summary>The delimiter that the line read last sets, from <paramref name="from"/> on; none stands there: it stays.</summary>
     void ReadDelimiter(string s, int from)
     {
         var said = s.AsSpan(from, Math.Max(0, _end - from)).Trim();
-        if (said.Length > 0) _delimiter = said.ToString();
+        if (said.Length > 0 && _delimiter != null) _delimiter = said.ToString();
     }
 
     /// <summary>Whether the command that the <c>\</c> at <paramref name="at"/> starts takes the rest of the line.</summary>
