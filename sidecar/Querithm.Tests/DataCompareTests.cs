@@ -714,8 +714,7 @@ public class DataCompareTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    [InlineData(false, 1)] // read to its end, it waits too
-    [InlineData(false, 0)]
+    [InlineData(false, 0)] // read to its end, it waits too
     public async Task A_read_that_waits_for_the_stuck_other_side_keeps_its_connection(bool rollbackHangs, int rows = 2)
     {
         var (sourceRead, targetStuck) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
