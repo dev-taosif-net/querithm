@@ -36,12 +36,11 @@ internal static class OracleSignIn
         for (var i = 0; i + 2 < tokens.Count; i++)
         {
             if (!IsConnect(tokens[i]) || !StartsLine(tokens, i) || !IsBlank(tokens[i + 1]) || tokens[i + 2].Is("BY")) continue;
-            // The user is written without a blank up to its '/': conn WHERE a/b is none. At the top of the text it can only be a
-            // sign-in, and SQL*Plus takes scott / tiger.
-            var first = tokens.FindIndex(t => !t.IsTrivia) == i;
-            if (!first && tokens[i + 2] is { Kind: OracleTokenKind.Operator or OracleTokenKind.Punct } p && "*+-<>=|!^,.();".Contains(p.Text[0])) continue; // conn *b/c
+            if (tokens[i + 2] is { Kind: OracleTokenKind.Operator or OracleTokenKind.Punct } p && "*+-<>=|!^,.();".Contains(p.Text[0])) continue; // conn *b/c
+            // The user is one word up to its '/', or to a blank before that: scott / tiger is one, conn WHERE a/b is none.
             var slash = i + 2;
-            while (slash < tokens.Count && (!tokens[slash].IsTrivia || first && IsBlank(tokens[slash])) && !tokens[slash].IsP("/")) slash++;
+            while (slash < tokens.Count && !tokens[slash].IsTrivia && !tokens[slash].IsP("/")) slash++;
+            if (slash + 1 < tokens.Count && IsBlank(tokens[slash]) && tokens[slash + 1].IsP("/")) slash++;
             if (slash == i + 2 || slash == tokens.Count) continue;
             var start = tokens[slash].Offset + 1;
             // scott/*x: a comment to the lexer, a password to SQL*Plus.
