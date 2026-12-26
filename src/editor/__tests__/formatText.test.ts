@@ -176,7 +176,7 @@ create trigger ${name} after insert on ${name} for each row set @a = 1; drop tri
     const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name);
     expect(words(r.text)).toHaveLength(words(text).length - (name === "global" ? 1 : 0));
   });
-  it.each(["type", "source", "host", "first", "comment", "order", "index", "database", "query", "table", "setting"])("clickHouse writes the column %s alike in a check, an index and a key", async (name) => {
+  it.each(["type", "source", "host", "first", "comment", "order", "index", "database", "query", "table", "setting", "interval"])("clickHouse writes the column %s alike in a check, an index and a key", async (name) => {
     const text = `create table t (${name} Int8, b String materialized ${name}, constraint c check ${name} = 1, constraint d assume ${name} > 1, index i ${name} type minmax granularity 1, index j (${name}) type minmax, index k lower(${name}) type minmax, index l (a, ${name}) type minmax) engine = MergeTree partition by ${name} order by ${name}; alter table t add constraint c check ${name} = 1; alter table t add index i ${name} type minmax; alter table t update a = 1, ${name} = 2 where b = 1; optimize table t deduplicate by a, ${name}, b;`;
     const r = await formatText(text, "clickHouse");
     expect(r.error).toBeFalsy();
@@ -186,14 +186,23 @@ create trigger ${name} after insert on ${name} for each row set @a = 1; drop tri
     const columns = await formatText("create table t (index Tuple(type String, v Int8), constraint String, key UInt8) engine = Memory; alter table t modify column a remove comment; alter table t drop index i settings mutations_sync = 1; check table t;", "clickHouse");
     for (const s of ["index Tuple", "constraint String", "key UInt8", "REMOVE COMMENT", "SETTINGS", "CHECK TABLE t"]) expect(columns.text.replace(/\s+/g, " ")).toContain(s);
   });
-  it.each(["show", "remove", "modify", "drop", "check", "view", "host", "type", "comment"])("clickHouse writes the column %s alike before a clause and behind an index's name in quotes or behind IF NOT EXISTS", async (name) => {
+  it.each(["show", "remove", "modify", "drop", "check", "view", "host", "type", "comment", "interval"])("clickHouse writes the column %s alike before a clause and behind an index's name in quotes or behind IF NOT EXISTS", async (name) => {
     const text = `create table t (a Int8 alias ${name} comment 'y', b Int8 materialized ${name}, index \`m\` ${name} type minmax) engine = MergeTree partition by ${name} order by ${name} primary key ${name} sample by ${name} ttl d + interval 1 day settings x = 1;
 create table u (a Int8) engine = MergeTree order by ${name} comment 'z'; alter table t modify column ${name} comment 'x'; alter table t drop column ${name} settings x = 1;
 alter table t add index if not exists i ${name} type minmax; alter table t add index "i" ${name} type minmax; optimize table t deduplicate by a, ${name} settings x = 1; check table ${name} partition 1;`;
     const r = await formatText(text, "clickHouse");
     expect(r.error).toBeFalsy();
-    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, own = ({ drop: 1, modify: 1, check: 1, type: 3, comment: 3 } as Record<string, number>)[name] ?? 0; // where the word is the keyword
+    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, own = ({ drop: 1, modify: 1, check: 1, type: 3, comment: 3, interval: 1 } as Record<string, number>)[name] ?? 0; // where the word is the keyword
     expect(count(r.text)).toBe(count(text) - own);
+    for (const s of [`INDEX \`m\` ${name} TYPE minmax`, `ADD INDEX IF NOT EXISTS i ${name} TYPE minmax`, `ADD INDEX "i" ${name} TYPE minmax`]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+  it("clickHouse tells a column named interval from an interval", async () => {
+    const text = "create table t (interval String, a Int8, interval2 Int8) engine = MergeTree order by interval; create table u (a Int8, interval LowCardinality(String) comment 'x') engine = Memory; select interval, count() from t group by interval order by interval desc limit 1; select interval as day, interval \"b\" from t; alter table t modify column interval String, comment column interval 'x';";
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    expect(r.text).not.toContain("INTERVAL");
+    const kept = await formatText("select d + interval 1 day, d + interval n days, d + interval t.n hour, d + interval toUInt8(n + (1)) month, d + interval '1 day', d + interval (n) day, d + interval {n:UInt8} day from t;", "clickHouse");
+    expect(kept.text.split("INTERVAL")).toHaveLength(8);
   });
   it("clickHouse still writes the verbs of ALTER, of rights and of a view in capitals", async () => {
     const r = await formatText("alter table t (drop column a), (modify column b remove comment); alter table t drop column a, modify order by (a, b), reset setting y; grant show tables, create table on d.* to u; create materialized view v to t as select 1; exists temporary table t;", "clickHouse");

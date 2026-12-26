@@ -80,6 +80,19 @@ function namesPart(T: readonly Token[], i: number): boolean {
   }
   return false;
 }
+const UNITS = set("NANOSECOND MICROSECOND MILLISECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR");
+/** Whether a unit stands behind the value at `i + 1`: `interval n day`, `interval f(x) day`. Else a column is named `interval`: `interval String`, `interval desc`. */
+function unitBehind(T: readonly Token[], i: number): boolean {
+  // No such value is longer; brackets that nothing closes would be read to the end from each of them.
+  for (let k = i + 2, depth = 0; k < Math.min(T.length, i + 100); k++) {
+    const s = sign(T[k]);
+    if (s === "(") depth++;
+    else if (s === ")") depth--;
+    else if (depth === 0 && s !== "." && sign(T[k - 1]) !== ".") return isWord(T[k]) && (UNITS.has(T[k].upper) || (T[k].upper.endsWith("S") && UNITS.has(T[k].upper.slice(0, -1))));
+    if (depth < 0) return false;
+  }
+  return false;
+}
 const isNumber = (t: Token | undefined): boolean => t?.kind === "number" || t?.kind === "param" || sign(t) === "{";
 
 /** ClickHouse: the words of `T` that are names. */
@@ -128,7 +141,7 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       if (before === "FORMAT" || before === "ENGINE") return w === "VALUES";
       if (before === "EXPLAIN") return true;
       if (ALWAYS.has(w) || paired) return true;
-      if (begins) return (w === "INTERVAL" && !endsValue(next)) || (!query && !expression && ["(", ","].includes(sign(prev)) && namesPart(T, i));
+      if (begins) return (w === "INTERVAL" && before !== "COLUMN" && !endsValue(next) && (!(isWord(next) || next?.kind === "qident") || unitBehind(T, i))) || (!query && !expression && ["(", ","].includes(sign(prev)) && namesPart(T, i));
       if (before !== "" && !["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "FINAL", "FIRST", "LAST"].includes(before)) return BEHIND_VALUE.has(w);
       if (BEHIND_VALUE.has(w)) return true;
       switch (w) {
