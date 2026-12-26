@@ -1,30 +1,82 @@
+diff --git a/dist/cjs/data-editor/data-editor.js b/dist/cjs/data-editor/data-editor.js
+index 081f3b38d82107204ac3f3620d6724ffad01b43f..5d524ac87c4f6f62df22132a36cb964102799460 100644
+--- a/dist/cjs/data-editor/data-editor.js
++++ b/dist/cjs/data-editor/data-editor.js
+@@ -55,7 +55,8 @@ const color_parser_js_1 = require("../internal/data-grid/color-parser.js");
+ const math_js_1 = require("../common/math.js");
+ const event_args_js_1 = require("../internal/data-grid/event-args.js");
+ const data_editor_keybindings_js_1 = require("./data-editor-keybindings.js");
+-const DataGridOverlayEditor = React.lazy(async () => await import("../internal/data-grid-overlay-editor/data-grid-overlay-editor.js"));
++// Loaded with the grid, not on the first edit: until a lazy one came, letters opened the edit anew and Enter closed it empty.
++const DataGridOverlayEditor = __importDefault(require("../internal/data-grid-overlay-editor/data-grid-overlay-editor.js")).default;
+ // There must be a better way
+ let idCounter = 0;
+ function getSpanStops(cells) {
 diff --git a/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js b/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
-index 0e698e3de90fb95954d8c3018a00811a7d612893..0acf2ba77cb5f4b525a1116ee0e7bd09614e4b74 100644
+index 0e698e3de90fb95954d8c3018a00811a7d612893..779880395f13fb3a1b1176112ac9df270fcda19b 100644
 --- a/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
 +++ b/dist/cjs/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
-@@ -91,6 +91,10 @@ const DataGridOverlayEditor = p => {
+@@ -91,12 +91,16 @@ const DataGridOverlayEditor = p => {
              customMotion.current = [event.shiftKey ? -1 : 1, 0];
              save = true;
          }
+-        window.setTimeout(() => {
+-            if (!finished.current && customMotion.current !== undefined) {
+-                onFinishEditing(save ? tempValue : undefined, customMotion.current);
+-                finished.current = true;
+-            }
+-        }, 0);
 +        else {
-+            // Only a key that ends the edit arms the timer: a letter's, still waiting when Enter came, ended it with no value.
++            // Only these keys end the edit.
 +            return;
 +        }
-         window.setTimeout(() => {
-             if (!finished.current && customMotion.current !== undefined) {
-                 onFinishEditing(save ? tempValue : undefined, customMotion.current);
++        // At once, not from a 0 ms timer: the browser hands over waiting keys before waiting timers, so the next cell's first
++        // letters went to the cell being closed.
++        if (!finished.current) {
++            finished.current = true;
++            onFinishEditing(save ? tempValue : undefined, customMotion.current);
++        }
+     }, [onFinishEditing, tempValue]);
+     const targetValue = tempValue ?? content;
+     const [editorProvider, useLabel] = React.useMemo(() => {
+diff --git a/dist/esm/data-editor/data-editor.js b/dist/esm/data-editor/data-editor.js
+index ec05aa9866c70032fc5509ff557cb8c542e384ed..748729da57c6f8e62116c263325e26348f2e70e9 100644
+--- a/dist/esm/data-editor/data-editor.js
++++ b/dist/esm/data-editor/data-editor.js
+@@ -26,7 +26,8 @@ import { withAlpha } from "../internal/data-grid/color-parser.js";
+ import { combineRects, getClosestRect, pointInRect } from "../common/math.js";
+ import { groupHeaderKind, outOfBoundsKind, headerKind, mouseEventArgsAreEqual, } from "../internal/data-grid/event-args.js";
+ import { useKeybindingsWithDefaults } from "./data-editor-keybindings.js";
+-const DataGridOverlayEditor = React.lazy(async () => await import("../internal/data-grid-overlay-editor/data-grid-overlay-editor.js"));
++// Loaded with the grid, not on the first edit: until a lazy one came, letters opened the edit anew and Enter closed it empty.
++import DataGridOverlayEditor from "../internal/data-grid-overlay-editor/data-grid-overlay-editor.js";
+ // There must be a better way
+ let idCounter = 0;
+ function getSpanStops(cells) {
 diff --git a/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js b/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
-index 259b5fb8c7bf12a1a7e6d551429fce051fac2591..28123fdbfed05dc1ed0f1d6efeef2104705922d9 100644
+index 259b5fb8c7bf12a1a7e6d551429fce051fac2591..82d9aa33e56f7dece9428e5cf734078a9da2a0bf 100644
 --- a/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
 +++ b/dist/esm/internal/data-grid-overlay-editor/data-grid-overlay-editor.js
-@@ -63,6 +63,10 @@ const DataGridOverlayEditor = p => {
+@@ -63,12 +63,16 @@ const DataGridOverlayEditor = p => {
              customMotion.current = [event.shiftKey ? -1 : 1, 0];
              save = true;
          }
+-        window.setTimeout(() => {
+-            if (!finished.current && customMotion.current !== undefined) {
+-                onFinishEditing(save ? tempValue : undefined, customMotion.current);
+-                finished.current = true;
+-            }
+-        }, 0);
 +        else {
-+            // Only a key that ends the edit arms the timer: a letter's, still waiting when Enter came, ended it with no value.
++            // Only these keys end the edit.
 +            return;
 +        }
-         window.setTimeout(() => {
-             if (!finished.current && customMotion.current !== undefined) {
-                 onFinishEditing(save ? tempValue : undefined, customMotion.current);
++        // At once, not from a 0 ms timer: the browser hands over waiting keys before waiting timers, so the next cell's first
++        // letters went to the cell being closed.
++        if (!finished.current) {
++            finished.current = true;
++            onFinishEditing(save ? tempValue : undefined, customMotion.current);
++        }
+     }, [onFinishEditing, tempValue]);
+     const targetValue = tempValue ?? content;
+     const [editorProvider, useLabel] = React.useMemo(() => {

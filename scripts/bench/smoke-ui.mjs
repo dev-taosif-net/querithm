@@ -2182,6 +2182,15 @@ try {
       }
       await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === "Cancel")?.click());
       await sleep(200);
+      // Keys sent without waiting (2026-12-26): 5 Enter 6 Enter on rows 2 and 3. The 6 went to the cell being closed and was lost.
+      at = await cursorToColumn(page, nullGrid, "a");
+      if (at) errors.push(`grid fast edit: ${at}`);
+      else {
+        await page.keyboard.press("ArrowDown");
+        await Promise.all(["5", "Enter", "6", "Enter"].map((k) => page.keyboard.press(k)));
+        await page.waitForFunction(() => document.body.innerText.includes("3 changed"), { timeout: 5_000 }).catch(() => errors.push("grid fast edit: 5 Enter 6 Enter typed at once did not stage both rows"));
+      }
+      await shot("03a5-grid-fast-edit");
     }
     await page.evaluate(() => document.querySelector("[data-q-edit-cancel]")?.click());
     await sleep(200);
