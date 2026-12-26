@@ -669,6 +669,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
 
     /// <summary>The note a provider gives a materialized view dependent (ClickHouse's <c>ClickHouseMetadata.MaterializedViewNote</c>).</summary>
     const string MaterializedViewNote = "materialized view";
+    /// <summary>The notes of tables whose engine names one other table (<c>ClickHouseMetadata.DistributedNote</c>, <c>BufferNote</c>).</summary>
+    const string DistributedNote = "external table (Distributed)", BufferNote = "buffer table";
 
     /// <summary>
     /// ClickHouse (D5): the views and dictionaries that use the renamed table (see <see cref="RenameRules.MaterializedViewDependents"/>):
@@ -715,6 +717,20 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             throw new QuerithmException("refactorUnsupported",
                 $"The server lists {string.Join(", ", unseen)} as {(one ? "a materialized view that uses" : "materialized views that use")} {t.Schema}.{t.Name}, but Querithm's copy of {r.Database}'s objects does not hold {(one ? "it" : "them")} yet (created since the last refresh, or not visible to this user), so the script could not change {(one ? "it" : "them")}. Refresh the database in the explorer and preview the rename again.");
         }
+        // A Buffer table keeps inserted rows in memory and writes them later, under the names it was created with. The server's
+        // documentation: with the table gone the rows are dropped (an error in its log only), and a column that only one of the
+        // two has is left out. Nobody who inserts sees either, so it is refused as a materialized view elsewhere is.
+        // One the snapshot shows without the renamed column never writes it. (Another database's columns are not known here.)
+        bool Concerned(ObjectRef o) => t.Kind != RefactorKind.Column
+            || r.Snapshot.Objects.FirstOrDefault(s => s.Kind == ObjectKind.Table && r.Names.Equals(s.Schema, o.Schema) && r.Names.Equals(s.Name, o.Name)) is not { Columns: { Length: > 0 } own }
+            || own.Any(c => r.Names.Equals(c.Name, t.Column));
+        var buffers = users.Where(x => x.Note == BufferNote && Concerned(x.Object)).Select(x => $"{x.Object.Schema}.{x.Object.Name}").Distinct().ToList();
+        if (buffers.Count > 0)
+        {
+            var one = buffers.Count == 1;
+            throw new QuerithmException("refactorUnsupported",
+                $"{(one ? "The Buffer table" : "The Buffer tables")} {string.Join(", ", buffers)} {(one ? "writes the rows it holds" : "write the rows they hold")} into {t.Schema}.{t.Name} later and {(one ? "keeps" : "keep")} the old name: after the rename {(t.Kind == RefactorKind.Column ? $"{t.Column} would be left out of those rows" : "those rows would be lost")}, without an error for whoever inserts them. Rename by hand: write out what {(one ? "it holds (OPTIMIZE TABLE on it), drop it, rename, and create it again" : "they hold (OPTIMIZE TABLE on each), drop them, rename, and create them again")} for the new name.");
+        }
         // Lead review 2: dictionaries are checked, not only mentioned. A table (or view) a dictionary loads from cannot be
         // renamed (ClickHouse refuses, HAVE_DEPENDENT_OBJECTS); a column a dictionary reads fails its next load, and a dictionary
         // attribute cannot be renamed in place, so both are refused with what to do instead.
@@ -754,11 +770,15 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // What the definitions cannot show (review rounds 2–3): a view this user cannot see, or one whose text names the table
         // in a way the token reader does not follow (a table function, a string).
         list.Add($"Views in other databases are found from their definitions; one this user cannot see, or one that names {t.Schema}.{t.Name} in a way the reader does not follow, keeps the old name, so check them.");
-        // Tables whose engine names another table: Distributed, Merge, Buffer (ClickHouseMetadata notes them).
-        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note is "external table (Distributed)" or "external table (Merge)" or "buffer table"
+        foreach (var d in users.Where(x => x.Note == DistributedNote && Concerned(x.Object)))
+            list.Add(t.Kind == RefactorKind.Column
+                ? $"The Distributed table {d.Object.Schema}.{d.Object.Name} reads {t.Schema}.{t.Name} through columns of its own, which the script does not rename: queries that read {t.Column} there fail until it is renamed too, so change it."
+                : $"The Distributed table {d.Object.Schema}.{d.Object.Name} sends its queries and inserts to {t.Schema}.{t.Name}, and the script does not change it: they fail until it is created again with the new name, so change it.");
+        // A Merge table finds its tables by a pattern over their names (ClickHouseMetadata notes it).
+        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note == "external table (Merge)"
             && !(r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name))).ToList();
         if (engines.Count > 0)
-            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a table whose engine names another table (Distributed, Merge, Buffer) is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
+            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a Merge table reads every table whose name fits its pattern, which is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
         if (t.Kind != RefactorKind.Column) return list;
         var named = r.Found.Where(f => f.Object != null).Select(f => (f.Object!.Schema, f.Object.Name)).ToHashSet(new NamePairComparer(r.Names));
         foreach (var o in readers.Where(o => r.Names.Equals(o.Schema, t.Schema) && !named.Contains((o.Schema, o.Name))))
@@ -790,9 +810,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename an attribute of a dictionary: create the dictionary again with the new name (Script as → Create).");
         if (rules.KeyColumnsBlockRename && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.FirstOrDefault(o => o.Kind == ObjectKind.Table && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)) is { } keyed
-            && (keyed.Indexes ?? []).FirstOrDefault(i => i.NotAKey && i.Name is "PRIMARY KEY" or "ORDER BY" && i.Columns.Contains(t.Column, r.Names)) is { } key)
+            && (keyed.Indexes ?? []).FirstOrDefault(i => i.NotAKey && i.Name is "PRIMARY KEY" or "ORDER BY" or "PARTITION BY" && i.Columns.Contains(t.Column, r.Names)) is { } key)
             throw new QuerithmException("refactorUnsupported",
-                $"{t.Column} is in the {(key.Name == "ORDER BY" ? "sorting" : "primary")} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting or primary key (nor of its partition key, which the server refuses when the script runs, before it changes anything).");
+                $"{t.Column} is in the {key.Name switch { "ORDER BY" => "sorting", "PARTITION BY" => "partition", _ => "primary" }} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting, primary or partition key.");
         if (!rules.CaseOnlyRename && t.Kind == RefactorKind.Table && r.Names.Equals(oldName, newName))
             throw new QuerithmException("refactorConflict", $"{ProfileRules.EngineName(engine)} compares names without case, so it refuses a new name that differs only in case: rename to another name and back.");
         if (Conflict(r, t, oldName, newName, engine) is { } clash) throw new QuerithmException("refactorConflict", clash);

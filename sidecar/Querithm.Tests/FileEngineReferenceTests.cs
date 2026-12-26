@@ -60,6 +60,23 @@ public class FileEngineReferenceTests
         Assert.Equal([(At(Trigger, "WHERE id", 0, 6), RefConfidence.Exact)], Hits(Sqlite, Trigger, Column("customers", "id")));
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-09 (written down for ClickHouse, the same in DuckDB): a lambda's parameter hides a column of its name.</summary>
+    [Fact]
+    public void A_duckdb_lambdas_parameter_is_not_a_column_and_a_json_arrow_reads_one()
+    {
+        const string sql = "SELECT list_transform(l, id -> id + customer_id), list_filter(l, lambda id, i: id > i), coalesce(id -> '$.x', id ->> 'y'), [list_reduce(l, (id, y) -> id + y), id] FROM orders";
+        Assert.Equal([(At(sql, "id -> '"), RefConfidence.Exact), (At(sql, "id ->>"), RefConfidence.Exact), (At(sql, ", id]", 0, 2), RefConfidence.Exact)],
+            Hits(DuckDb, sql, Column("orders", "id")));
+        Assert.Equal([(At(sql, "customer_id"), RefConfidence.Exact)], Hits(DuckDb, sql, Column("orders", "customer_id")));
+        Assert.Null(DuckDb.TargetAt(sql, At(sql, "id + customer_id"), Ctx()));
+        // SQLite has no lambdas: its arrow always reads JSON.
+        const string json = "SELECT coalesce(id -> customer_id, id) FROM orders";
+        Assert.Equal(2, Hits(Sqlite, json, Column("orders", "id")).Count);
+        // Text still being typed.
+        foreach (var part in new[] { "SELECT f(-> id FROM orders", "SELECT list_transform(l, ) -> id", "SELECT list_filter(l, lambda", "SELECT list_filter(l, lambda id", "-> id" })
+            Assert.All(Hits(DuckDb, part, Column("orders", "id")), h => Assert.InRange(h.Offset, 0, part.Length));
+    }
+
     [Fact]
     public void A_sqlite_trigger_header_and_new_old_resolve_under_the_cursor()
     {

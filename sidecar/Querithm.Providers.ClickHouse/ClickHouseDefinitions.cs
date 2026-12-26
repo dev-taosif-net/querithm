@@ -6,8 +6,8 @@ namespace Querithm.Providers.ClickHouse;
 /// <summary>
 /// What a stored definition reads and writes (lead review of D5, View dependencies), on <see cref="ClickHouseTokenizer"/>
 /// tokens — never a text search: a view's and a materialized view's query (FROM / JOIN of a SELECT at any depth, not a table
-/// function, a CTE or <c>ARRAY JOIN</c>; <c>dictGet('db.dict', …)</c>), a materialized view's <c>TO</c> target, and a
-/// dictionary's ClickHouse source (<c>SOURCE(CLICKHOUSE(TABLE 'x' DB 'y'))</c>, or its <c>QUERY '…'</c>; a source on another
+/// function, a CTE or <c>ARRAY JOIN</c>; <c>dictGet('db.dict', …)</c>, <c>joinGet('db.t', …)</c>), a materialized view's
+/// <c>TO</c> target, the table a <c>Distributed</c> or <c>Buffer</c> table names in its engine, and a dictionary's ClickHouse source (<c>SOURCE(CLICKHOUSE(TABLE 'x' DB 'y'))</c>, or its <c>QUERY '…'</c>; a source on another
 /// host is another server's, so it is left out). A name without a database is in the definition's own database (the server
 /// stores view queries qualified; a dictionary source without DB reads its own database — measured on 26.8).
 /// </summary>
@@ -29,6 +29,11 @@ internal static class ClickHouseDefinitions
             Dictionary(code, ownDatabase, list);
             return Distinct(list);
         }
+        if (i < code.Count && code[i].Is("TABLE"))
+        {
+            Engine(code, i, ownDatabase, list);
+            return list;
+        }
         var materialized = i < code.Count && code[i].Is("MATERIALIZED");
         var asAt = -1;
         var depth = 0;
@@ -47,6 +52,45 @@ internal static class ClickHouseDefinitions
         }
         if (asAt > 0) Query(code, asAt, ownDatabase, list);
         return Distinct(list);
+    }
+
+    /// <summary>
+    /// <c>ENGINE = Distributed('cluster', 'db', 't' …)</c> and <c>ENGINE = Buffer('db', 't', …)</c>: the table behind it. The
+    /// arguments are strings or names; <c>currentDatabase()</c> and an empty database are the table's own.
+    /// </summary>
+    static void Engine(List<PgToken> code, int start, string ownDatabase, List<Reference> list)
+    {
+        var depth = 0;
+        for (var k = start; k + 3 < code.Count; k++)
+        {
+            if (code[k].Text == "(") depth++;
+            else if (code[k].Text == ")") depth = Math.Max(0, depth - 1);
+            if (depth > 0 || !code[k].Is("ENGINE")) continue;
+            var at = code[k + 1].Text == "=" ? k + 2 : k + 1;
+            var buffer = code[at].Text == "Buffer";
+            if (!buffer && code[at].Text != "Distributed" || at + 1 >= code.Count || code[at + 1].Text != "(") return;
+            var arguments = new List<string?>();
+            var from = at + 2;
+            depth = 1;
+            for (var j = from; j < code.Count && depth > 0; j++)
+            {
+                if (code[j].Text == "(") depth++;
+                else if (code[j].Text == ")") depth--;
+                if (depth > 1 || (depth == 1 && code[j].Text != ",")) continue;
+                arguments.Add((j - from) switch
+                {
+                    1 when code[from].Kind == PgTokenKind.String => Literal(code[from]),
+                    1 when IsName(code[from]) => ClickHouseTokenizer.Unquote(code[from]),
+                    3 when code[from].Is("currentDatabase") => ownDatabase,
+                    _ => null,
+                });
+                from = j + 1;
+            }
+            var first = buffer ? 0 : 1;
+            if (arguments.Count > first + 1 && arguments[first] is { } database && arguments[first + 1] is { Length: > 0 } table)
+                list.Add(new Reference(database.Length == 0 ? ownDatabase : database, table, buffer ? Role.Writes : Role.Reads));
+            return;
+        }
     }
 
     static List<Reference> Distinct(List<Reference> list) => list.Distinct().ToList();
@@ -86,7 +130,7 @@ internal static class ClickHouseDefinitions
                 }
                 continue;
             }
-            if (t.Kind == PgTokenKind.Word && t.Text.StartsWith("dict", StringComparison.OrdinalIgnoreCase) && k + 2 < code.Count && code[k + 1].Text == "("
+            if (t.Kind == PgTokenKind.Word && (t.Text.StartsWith("dict", StringComparison.OrdinalIgnoreCase) || t.Text is "joinGet" or "joinGetOrNull") && k + 2 < code.Count && code[k + 1].Text == "("
                 && code[k + 2].Kind == PgTokenKind.String && IsDictionaryFunction(t.Text))
             {
                 var full = Literal(code[k + 2]);
@@ -97,7 +141,7 @@ internal static class ClickHouseDefinitions
     }
 
     static bool IsDictionaryFunction(string name) =>
-        name.StartsWith("dictGet", StringComparison.OrdinalIgnoreCase) || name.Equals("dictHas", StringComparison.OrdinalIgnoreCase)
+        name is "joinGet" or "joinGetOrNull" || name.StartsWith("dictGet", StringComparison.OrdinalIgnoreCase) || name.Equals("dictHas", StringComparison.OrdinalIgnoreCase)
         || name.StartsWith("dictIsIn", StringComparison.OrdinalIgnoreCase) || name.StartsWith("dictGetHierarchy", StringComparison.OrdinalIgnoreCase)
         || name.StartsWith("dictGetChildren", StringComparison.OrdinalIgnoreCase) || name.StartsWith("dictGetDescendants", StringComparison.OrdinalIgnoreCase);
 

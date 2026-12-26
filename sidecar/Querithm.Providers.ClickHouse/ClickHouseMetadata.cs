@@ -14,7 +14,7 @@ namespace Querithm.Providers.ClickHouse;
 /// dictionary of the session's database with a marker the server computes — cityHash64 over the CREATE statement (columns,
 /// engine, keys, settings), the engine and the comment — because <c>metadata_modification_time</c> moves only on some changes.
 /// A database is the schema level, as in MySQL (<see cref="NamespaceModel.Databases"/>); ids are stable hashes of (database,
-/// kind, name); names keep their case (ClickHouse compares them case-sensitively). A MergeTree sorting / primary key is listed
+/// kind, name); names keep their case (ClickHouse compares them case-sensitively). A MergeTree sorting / primary / partition key is listed
 /// as a non-unique index (<see cref="IndexRow.NotAKey"/>): it does not make a row unique, so it never becomes a grid row key.
 /// </summary>
 public sealed class ClickHouseMetadata : IMetadataProvider
@@ -32,6 +32,9 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         "RabbitMQ", "NATS", "Iceberg", "IcebergS3", "IcebergAzure", "DeltaLake", "Hudi", "Hive", "SQLite", "ExternalDistributed", "MaterializedPostgreSQL",
         "Distributed", "Merge", "GCS", "OSS", "COSN", "TimeSeries", "YTsaurus", "ArrowFlight",
     };
+
+    /// <summary>The notes of the two engines that name one other table (<see cref="KindOf"/>); the rename check reads them.</summary>
+    internal const string DistributedNote = "external table (Distributed)", BufferNote = "buffer table";
 
     /// <summary>The note of a materialized view (the explorer shows it; the rename check reads it from <see cref="Dependency.Note"/>).</summary>
     public const string MaterializedViewNote = "materialized view";
@@ -100,12 +103,12 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         var wanted = objectIds.ToHashSet();
         var tables = await NamesAsync(connection, database, wanted, ct).ConfigureAwait(false);
         var columns = new List<ColumnRow>();
-        var sortingKeys = new Dictionary<long, (List<string> Sorting, List<string> Primary)>();
+        var sortingKeys = new Dictionary<long, (List<string> Sorting, List<string> Primary, List<string> Partition)>();
         if (tables.Length == 0) return new MetadataBundle(columns, [], [], [], Comments: []);
         // system.columns, system.data_skipping_indices and system.tables filter on database and table before they read: only
         // the wanted tables are read (9b.clickhouse in §14).
         await using (var cmd = Filtered(connection, """
-            SELECT table, position, name, type, default_kind, default_expression, comment, is_in_sorting_key, is_in_primary_key
+            SELECT table, position, name, type, default_kind, default_expression, comment, is_in_sorting_key, is_in_primary_key, is_in_partition_key
             FROM system.columns WHERE database = currentDatabase()@table ORDER BY table, position
             """, tables))
         {
@@ -123,9 +126,10 @@ public sealed class ClickHouseMetadata : IMetadataProvider
                     Nullable: IsNullable(type), Identity: false, Computed: defaultKind is "MATERIALIZED" or "ALIAS" or "EPHEMERAL",
                     Default: defaultKind == "DEFAULT" && defaultExpression.Length > 0 ? defaultExpression : null,
                     Comment: r.GetString(6) is { Length: > 0 } comment ? comment : null));
-                if (!sortingKeys.TryGetValue(id, out var keys)) sortingKeys[id] = keys = ([], []);
+                if (!sortingKeys.TryGetValue(id, out var keys)) sortingKeys[id] = keys = ([], [], []);
                 if (Convert.ToBoolean(r.GetValue(7), CultureInfo.InvariantCulture)) keys.Sorting.Add(name);
                 if (Convert.ToBoolean(r.GetValue(8), CultureInfo.InvariantCulture)) keys.Primary.Add(name);
+                if (Convert.ToBoolean(r.GetValue(9), CultureInfo.InvariantCulture)) keys.Partition.Add(name);
             }
         }
         var indexes = new List<IndexRow>();
@@ -134,6 +138,8 @@ public sealed class ClickHouseMetadata : IMetadataProvider
             // Not Unique, not Primary, NotAKey: a MergeTree key orders and indexes rows, it never makes one unique.
             if (keys.Primary.Count > 0) indexes.Add(new IndexRow(id, "PRIMARY KEY", Unique: false, Primary: false, keys.Primary.ToArray(), NotAKey: true));
             if (keys.Sorting.Count > 0 && !keys.Sorting.SequenceEqual(keys.Primary)) indexes.Add(new IndexRow(id, "ORDER BY", Unique: false, Primary: false, keys.Sorting.ToArray(), NotAKey: true));
+            // The columns the partition expression reads (toYYYYMM(d) names d): the server renames none of them.
+            if (keys.Partition.Count > 0) indexes.Add(new IndexRow(id, "PARTITION BY", Unique: false, Primary: false, keys.Partition.ToArray(), NotAKey: true));
         }
         await using (var cmd = Filtered(connection, "SELECT table, name, expr, type FROM system.data_skipping_indices WHERE database = currentDatabase()@table ORDER BY table, name", tables))
         {
@@ -270,7 +276,8 @@ public sealed class ClickHouseMetadata : IMetadataProvider
     /// What an object reads and what reads it. Two sources, merged: the catalog's own list (<c>system.tables.dependencies_*</c>:
     /// a source table lists the materialized views that read it — measured on the fixture), and the stored definitions of
     /// views, materialized views and dictionaries read on tokens (<see cref="ClickHouseDefinitions"/>): an ordinary view's
-    /// tables, a materialized view's TO target, a dictionary's ClickHouse source, a dictGet's dictionary (lead review of D5).
+    /// tables, a materialized view's TO target, a dictionary's ClickHouse source, a dictGet's dictionary (lead review of D5), and
+    /// the table a Distributed or Buffer table names in its engine.
     /// Definitions are fetched only when they can name the object (a server-side substring test), then decided on tokens.
     /// </summary>
     public Task<Dependency[]> GetDependenciesAsync(DbConnection connection, ObjectRef obj, CancellationToken ct) =>
@@ -314,7 +321,7 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         {
             cmd.CommandText = """
                 SELECT database, name, engine, create_table_query FROM system.tables
-                WHERE engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Dictionary')
+                WHERE engine IN ('View', 'MaterializedView', 'LiveView', 'WindowView', 'Dictionary', 'Distributed', 'Buffer')
                   AND ((database = {db:String} AND name = {name:String}) OR position(create_table_query, {name:String}) > 0)
                 ORDER BY (database = {db:String} AND name = {name:String}) DESC
                 LIMIT {cap:UInt32}

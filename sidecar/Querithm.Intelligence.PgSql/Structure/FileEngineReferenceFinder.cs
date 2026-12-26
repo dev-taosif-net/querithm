@@ -14,10 +14,11 @@ namespace Querithm.Intelligence.PgSql.Structure;
 /// <para>
 /// SQLite's triggers (<c>CREATE TRIGGER … ON t … BEGIN …; END</c>) reference their table, the UPDATE OF columns, and
 /// NEW.col / OLD.col of their table in WHEN and the body. A DuckDB macro's parameters are bare names in its body, so a
-/// column of the same name there is only "possible".
+/// column of the same name there is only "possible". A lambda's parameter (<c>list_transform(l, x -> x + 1)</c>) hides a
+/// column of its name in the lambda.
 /// </para>
 /// </summary>
-public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked) : IReferenceFinder
+public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked, LambdaSyntax lambdas = LambdaSyntax.None) : IReferenceFinder
 {
     readonly StringComparer N = rules.Names;
 
@@ -262,6 +263,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
             var parameters = Parameters(d, start, end);
             StatementScope? scope = null;
             StatementScope Scope() => scope ??= ScopeOf(d, start, end);
+            List<Lambda>? inside = null;
             var (objectWord, headerKind) = Header(d, start, end);
             for (var i = start; i < end; i++)
             {
@@ -312,6 +314,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
                         break;
                     case RefKind.Column:
                         if (!N.Equals(last, target.Column) || call || cast || Scope().IsSourceName(lastAt) || Scope().Declares(lastAt)) break;
+                        if ((inside ??= Lambdas(d, start, end)).Exists(l => l.From <= i && i < l.To && l.Names.Contains(d.Name(i)))) break;
                         if (chain.Count == 1)
                         {
                             if (i > start && d[i - 1].Is("AS")) break; // an output alias
@@ -404,6 +407,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1]) is var item && item?.Kind != ScopeItemKind.CteReference
                 ? new RefTarget(RefKind.Table, item is { } given ? Resolve(given.Schema, d.Name(at), ctx) : Schema(), d.Name(at)) : null;
         if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
+        if (Lambdas(d, start, end).Exists(l => l.From <= first && first < l.To && l.Names.Contains(d.Name(first)))) return null;
         if (call && pos == chain.Count - 1) return new RefTarget(RefKind.Function, Schema(), d.Name(at));
         if (pos == chain.Count - 1)
         {

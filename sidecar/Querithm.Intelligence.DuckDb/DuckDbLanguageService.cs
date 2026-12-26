@@ -427,7 +427,7 @@ public sealed class DuckDbLanguageService : IDialectService
     public static Querithm.Contract.Providers.IReferenceFinder References => LazyReferences.Value;
 
     static readonly Lazy<Querithm.Contract.Providers.IReferenceFinder> LazyReferences =
-        new(() => new Querithm.Intelligence.PgSql.Structure.FileEngineReferenceFinder(RulesFor("main"), static (_, _) => false));
+        new(() => new Querithm.Intelligence.PgSql.Structure.FileEngineReferenceFinder(RulesFor("main"), static (_, _) => false, Querithm.Intelligence.PgSql.Structure.LambdaSyntax.DuckDb));
 
     static readonly IReadOnlyList<SnapObject> CatalogRoutines = Querithm.Intelligence.Catalog.CatalogList.Routines("duckdb");
     static readonly IReadOnlyList<SnapObject> CatalogRelations = Querithm.Intelligence.Catalog.CatalogList.Relations("duckdb");
