@@ -347,7 +347,8 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
                         break;
                     case RefKind.Column:
                         if (!N.Equals(last, target.Column) || call || cast || Scope().IsSourceName(lastAt) || Scope().Declares(lastAt)) break;
-                        if ((inside ??= Lambdas(d, start, end)).Exists(l => l.From <= i && i < l.To && l.Names.Contains(d.Name(i)))) break;
+                        var hiding = (inside ??= Lambdas(d, start, end, ctx)).FindAll(l => l.From <= i && i < l.To && l.Names.Contains(d.Name(i)));
+                        if (hiding.Exists(l => l.Sure)) break;
                         if (chain.Count == 1)
                         {
                             if ((i > start && d[i - 1].Is("AS")) || IsArgumentName(d, i, end)) break; // an output alias, a named argument
@@ -358,6 +359,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
                             }
                             if (Scope().Unqualified(i, target.Column!, IsTarget, Has(target.Column!, ctx, Scope()), lonelyTarget: true) is not var (confidence, reason)) break;
                             if (overloads.Exists(o => o.From <= i && i < o.To && o.Names.Contains(last))) Hit(lastAt, RefConfidence.Possible, "macro: an unqualified name may also be one of its parameters");
+                            else if (hiding.Count > 0) Hit(lastAt, RefConfidence.Possible, "a macro's argument: the arrow may be a lambda's, and this its parameter");
                             else Hit(lastAt, confidence, reason);
                         }
                         else if (chain.Count == 2)
@@ -440,7 +442,7 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1]) is var item && item?.Kind != ScopeItemKind.CteReference
                 ? new RefTarget(RefKind.Table, item is { } given ? Resolve(given.Schema, d.Name(at), ctx) : Schema(), d.Name(at)) : null;
         if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
-        if (Lambdas(d, start, end).Exists(l => l.From <= first && first < l.To && l.Names.Contains(d.Name(first)))) return null;
+        if (Lambdas(d, start, end, ctx).Exists(l => l.Sure && l.From <= first && first < l.To && l.Names.Contains(d.Name(first)))) return null;
         if (call && pos == chain.Count - 1) return new RefTarget(RefKind.Function, Schema(), d.Name(at));
         if (pos == chain.Count - 1)
         {

@@ -1,3 +1,5 @@
+using Querithm.Contract.Providers;
+
 namespace Querithm.Intelligence.PgSql.Structure;
 
 /// <summary>How an engine writes a lambda, whose parameters are no columns.</summary>
@@ -13,14 +15,14 @@ public enum LambdaSyntax
 public sealed partial class FileEngineReferenceFinder
 {
     /// <summary>A lambda's parameters and the tokens [From, To) in which they hide a column of the same name.</summary>
-    /// <param name="Open">The bracket around it, -1 for none.</param>
-    readonly record struct Lambda(int From, int To, HashSet<string> Names, int Open);
+    /// <param name="Sure">False where the arrow may also read JSON.</param>
+    readonly record struct Lambda(int From, int To, HashSet<string> Names, bool Sure = true);
 
     static bool Opens(Doc d, int i) => d.P(i, "(") || d.P(i, "[") || d.P(i, "{");
     static bool Closes(Doc d, int i) => d.P(i, ")") || d.P(i, "]") || d.P(i, "}");
 
     /// <summary>The lambdas in [start, end), nested ones too.</summary>
-    List<Lambda> Lambdas(Doc d, int start, int end)
+    List<Lambda> Lambdas(Doc d, int start, int end, RefContext ctx)
     {
         var list = new List<Lambda>();
         if (lambdas == LambdaSyntax.None) return list;
@@ -36,15 +38,16 @@ public sealed partial class FileEngineReferenceFinder
                 var k = i + 1;
                 for (; k < end && (IsIdent(d[k]) || d.P(k, ",")); k++)
                     if (IsIdent(d[k])) own.Add(d.Name(k));
-                if (k < end && (d.P(k, ":") || d[k].Kind == PgTokenKind.Param)) list.Add(new Lambda(i, BodyEnd(d, k + 1, end), own, open.TryPeek(out var around) ? around : -1));
+                if (k < end && (d.P(k, ":") || d[k].Kind == PgTokenKind.Param)) list.Add(new Lambda(i, BodyEnd(d, k + 1, end), own));
                 continue;
             }
             if (d[i].Kind != PgTokenKind.Operator || !d[i].Text.StartsWith("->", StringComparison.Ordinal) || d[i].Text.StartsWith("->>", StringComparison.Ordinal) || i == start) continue;
-            var bracket = open.TryPeek(out var inner) ? inner : -1;
-            // DuckDB binds every other arrow to its JSON operator, whatever is right of it, and so a second one in a lambda's body. (One in a
-            // macro's argument that the macro hands to such a function reads as JSON here: the parameter is then renamed in its whole body.)
-            if (lambdas == LambdaSyntax.DuckDb && (bracket <= start || !StatementStructure.DuckDbLambdas.Contains(d[bracket - 1].Text)
-                || list.Exists(l => l.Open == bracket && l.From <= i && i < l.To))) continue;
+            var sure = true;
+            if (lambdas == LambdaSyntax.DuckDb)
+            {
+                if (TakesLambda(d, i, start, end, open, ctx) is not { } takes) continue; // reads JSON
+                sure = takes;
+            }
             var names = new HashSet<string>(N);
             var from = i - 1;
             if (IsIdent(d[from])) names.Add(d.Name(from));
@@ -55,9 +58,44 @@ public sealed partial class FileEngineReferenceFinder
                     else if (!d.P(from, ",")) break;
                 if (from < start || !d.P(from, "(")) continue;
             }
-            if (names.Count > 0) list.Add(new Lambda(from, BodyEnd(d, i + 1, end), names, bracket));
+            if (names.Count > 0) list.Add(new Lambda(from, BodyEnd(d, i + 1, end), names, sure));
         }
         return list;
+    }
+
+    /// <summary>
+    /// DuckDB: whether the arrow at <paramref name="at"/> is a lambda's. It is in an argument, after the list, of a function that takes one;
+    /// the catalog writes that argument in brackets, <c>list_transform(l, (x -> (x + 1)))</c>. In a macro's argument it may be one (false):
+    /// the macro may hand it to such a function. Null anywhere else: DuckDB binds every other arrow to its JSON operator.
+    /// </summary>
+    bool? TakesLambda(Doc d, int at, int start, int end, Stack<int> open, RefContext ctx)
+    {
+        var part = at; // the arrow, then the brackets that hold it as a whole argument
+        foreach (var b in open) // the innermost first
+        {
+            if (b <= start || !d.P(b, "(")) return null;
+            if (d.P(b - 1, "(") || d.P(b - 1, ","))
+            {
+                var close = CloseOf(d, b, end);
+                if (close + 1 < end && !d.P(close + 1, ")") && !d.P(close + 1, ",")) return null;
+                part = b;
+                continue;
+            }
+            var name = d.Name(b - 1);
+            if (StatementStructure.DuckDbLambdas.Contains(name)) return AfterComma(d, b, part) || d.P(b - 2, ".") ? true : null; // l.list_transform(x -> …) has its list in front
+            return ctx.SchemasOf(name).Count > 0 && !(at + 1 < end && d[at + 1].Kind is PgTokenKind.String or PgTokenKind.Number) ? false : null;
+        }
+        return null;
+    }
+
+    static bool AfterComma(Doc d, int open, int part)
+    {
+        var depth = 0;
+        for (var i = open + 1; i < part; i++)
+            if (Opens(d, i)) depth++;
+            else if (Closes(d, i)) depth--;
+            else if (depth == 0 && d.P(i, ",")) return true;
+        return false;
     }
 
     /// <summary>Where a lambda's body that starts at <paramref name="i"/> ends: the comma or bracket after it, its alias (WITH x -> x + 1 AS f), or the end.</summary>

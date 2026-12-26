@@ -296,6 +296,43 @@ public class FileEngineRefactorTests
         Assert.Equal(1, Long(batches[0]));
     }
 
+    /// <summary>
+    /// The catalog writes a lambda in brackets of its own. Its parameter was taken for the column there: renamed to the name of the
+    /// inner one, the view ran on and answered something else. An arrow that reads JSON names the column, whatever is right of it.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_a_column_rename_leaves_lambda_parameters_and_follows_json_arrows()
+    {
+        var (h, sid) = await DuckDbAsync("""
+            CREATE TABLE lam (x INTEGER, l INTEGER[], k VARCHAR);
+            INSERT INTO lam VALUES (7, [1, 2, 3], 'a');
+            CREATE VIEW v_nested AS SELECT CAST(list_transform(l, x -> list_transform(l, y -> x * 10 + y)) AS VARCHAR) AS r FROM lam;
+            CREATE VIEW v_two AS SELECT CAST(list_reduce(l, (x, y) -> x - y) AS VARCHAR) AS r FROM lam;
+            CREATE TABLE docs (doc JSON, k VARCHAR);
+            INSERT INTO docs VALUES ('{"a": 5}', 'a');
+            CREATE VIEW v_json AS SELECT CAST(doc -> k AS VARCHAR) AS r, coalesce(doc -> k, '0') AS c FROM docs;
+            """);
+        await using var _ = h;
+        async Task<string[]> Answers()
+        {
+            var (run, batches, _) = await h.RunAsync(sid, "SELECT r FROM v_nested UNION ALL SELECT r FROM v_two UNION ALL SELECT r FROM v_json");
+            Assert.True(run.Error == null, run.Error?.Message);
+            return [.. batches.SelectMany(b => Enumerable.Range(0, b.Length).Select(i => ((Apache.Arrow.StringArray)b.Column(0)).GetString(i)))];
+        }
+        var before = await Answers();
+        Assert.Equal(["[[11, 12, 13], [21, 22, 23], [31, 32, 33]]", "-4", "5"], before);
+        async Task<RenamePreviewResult> Rename(string table, string column, string to)
+        {
+            var preview = await h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = table, Column = column }, NewName = to });
+            var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+            Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+            Assert.Equal(before, await Answers());
+            return preview;
+        }
+        Assert.DoesNotContain((await Rename("lam", "x", "y")).Objects, o => o.Object.Name is "v_nested" or "v_two");
+        Assert.Contains((await Rename("docs", "doc", "body")).Objects, o => o.Object.Name == "v_json");
+    }
+
     [Fact]
     public async Task Duckdb_renames_a_view_and_recreates_the_view_that_reads_it()
     {

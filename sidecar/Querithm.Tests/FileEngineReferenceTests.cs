@@ -76,12 +76,29 @@ public class FileEngineReferenceTests
         foreach (var text in new[]
         {
             "SELECT (id -> k)::VARCHAR AS x FROM orders", "SELECT CAST(id -> k AS VARCHAR) FROM orders", "SELECT coalesce(id -> k, '') FROM orders", "SELECT (id -> $1) FROM orders",
-            "SELECT (coalesce(id, k) -> k) FROM orders", "SELECT id -> k FROM orders", "SELECT list_transform(l, x -> (id -> k)) FROM orders", "SELECT list_transform(l, x -> id -> k) FROM orders",
+            "SELECT (coalesce(id, k) -> k) FROM orders", "SELECT id -> k FROM orders", "SELECT list_transform(l, x -> (id -> k)) FROM orders", "SELECT list_transform(l, (x -> (id -> k))) FROM orders",
+            "SELECT list_transform(CAST((id -> k) AS VARCHAR[]), (x -> x)) FROM orders", "SELECT list_transform((id -> k), (x -> x)) FROM orders", "SELECT list_filter(l, ((id -> k) = x)) FROM orders",
         })
             Assert.Equal([(At(text, "id"), RefConfidence.Exact)], Hits(DuckDb, text, Column("orders", "id")));
+        // As the catalog writes a lambda: in brackets of its own. Taken for JSON, a rename wrote `y -> list_transform(l, y -> y * 10 + y)`.
+        foreach (var text in new[]
+        {
+            "SELECT list_transform(l, (id -> (id + 1))) FROM orders", "SELECT list_reduce(l, (main.\"row\"(id, y) -> (id + y))) FROM orders", "SELECT list_reduce(l, ((id, y) -> (id + y)), 0) FROM orders",
+            "SELECT list_transform(l, (id -> list_transform(l, (y -> ((id * 10) + y))))) FROM orders", "SELECT l.list_transform(id -> id + 1) FROM orders", "SELECT list_transform(l, ((id -> (id)))) FROM orders",
+        })
+            Assert.Empty(Hits(DuckDb, text, Column("orders", "id")));
         // Text still being typed.
         foreach (var part in new[] { "SELECT f(-> id FROM orders", "SELECT list_transform(l, ) -> id", "SELECT list_filter(l, lambda", "SELECT list_filter(l, lambda id", "-> id" })
             Assert.All(Hits(DuckDb, part, Column("orders", "id")), h => Assert.InRange(h.Offset, 0, part.Length));
+    }
+
+    /// <summary>A macro may hand its argument to a function that takes a lambda, or read JSON with it: nothing in the text says which.</summary>
+    [Fact]
+    public void An_arrow_in_a_macros_argument_is_only_possibly_a_columns()
+    {
+        const string sql = "SELECT m(l, (id -> (id + 1))), m(id -> '$.a'), id FROM orders";
+        var hits = Hits(DuckDb, sql, Column("orders", "id"));
+        Assert.Equal([RefConfidence.Possible, RefConfidence.Possible, RefConfidence.Exact, RefConfidence.Exact], hits.Select(h => h.Confidence));
     }
 
     /// <summary>Only the first overload's parameters were known: in a later one the parameter was taken for the column, and the macro then counted something else.</summary>
