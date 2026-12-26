@@ -363,9 +363,32 @@ describe("Format leaves every operator whole", () => {
     expect(r.error).toBeFalsy();
     for (const s of ["CREATE OPERATOR === (", "a operator(s.<<#>>) b", "DROP OPERATOR @#@ (int, int);"]) expect(inOneLine(r.text)).toContain(s);
   });
-  it.each(["mySql", "sqlite", "duckDb"] as const)("%s formats a script with ? for its values", async (dialect) => {
-    const r = await formatText("select a from t where b=? and c>=?-1 and ?<>d;", dialect);
-    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = ? AND c >= ? -1 AND ? <> d;"]);
+  it.each(["mySql", "sqlite", "duckDb", "cockroachDb", "clickHouse"] as const)("%s formats a script with ? for its values", async (dialect) => {
+    const r = await formatText("select a from t where b=? and c>=?+1 and ?<>d;", dialect);
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT a FROM t WHERE b = ? AND c >= ? + 1 AND ? <> d;"]);
+  });
+  it("clickHouse and cockroachDb keep their own ?", async () => {
+    expect(inOneLine((await formatText("select a?-1:-2, (a>b)?c:d from t;", "clickHouse")).text)).toBe("SELECT a ? -1: -2, (a > b) ? c: d FROM t;");
+    expect(inOneLine((await formatText("select a?'k', b?|c, b?&c, b@?'$.x' from t;", "cockroachDb")).text)).toBe("SELECT a ? 'k', b ?| c, b ?& c, b @? '$.x' FROM t;");
+  });
+  // psql's variables: `:'v'` is its value as a string, `:"v"` as a name.
+  it.each(["pg", "cockroachDb"] as const)("%s formats a script with psql's variables", async (dialect) => {
+    for (const v of [":'v'", ':"v"']) for (const op of ["=", "<>", ">=", "||"]) for (const [before, behind] of [["", ""], [" ", " "], [" ", ""], ["", " "]] as const) {
+      const text = `\\set v 1\nselect a from t where b${before}${op}${behind}${v}::text;`, r = await formatText(text, dialect);
+      expect([text, r.error, r.text.replace(/\s/g, "")]).toEqual([text, undefined, `\\setv1SELECTaFROMtWHEREb${op}${v}::text;`]);
+      expect(r.text).toContain(v);
+      expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    }
+  });
+  it.each([["pg", "f(a:=|/25, b:=!!q, c:=@-5)", "f (a := |/ 25, b := !! q, c := @- 5)"], ["duckDb", "f(a:=@ -5, b:=~c)", "f (a := @ -5, b := ~ c)"], ["duckDb", "a[ 1 : - : 2 ]", "a[1:-:2]"]] as const)("%s formats an operator beside a := or a : (%s)", async (dialect, sql, laid) => {
+    const r = await formatText(`select ${sql};`, dialect);
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, `SELECT ${laid};`]);
+  });
+  // Its scanner reads `.` and `*<>`, and `*=` in `t.*=u.*`, which it then refuses as a syntax error.
+  it.each([["pg", "drop operator s.*<> (record, record);"], ["pg", "create operator s.*= (leftarg = int, rightarg = int, function = f);"], ["pg", "select 1 from t, u where t.*=u.*;"], ["duckDb", "select 1 from t, u where t.*=u.*;"]] as const)("%s puts no blank into an operator behind a dot: %s", async (dialect, text) => {
+    const r = await formatText(text, dialect);
+    if (r.error) expect(r.text).toBe(text);
+    else expect(r.text).toMatch(/\*(<>|=)/);
   });
   it("oracle keeps substitution variables", async () => {
     const r = await formatText("select a from t where b=&v and c=&&w;", "oracle");
@@ -378,8 +401,12 @@ describe("Format leaves every operator whole", () => {
     expect((await formatText(r.text, dialect)).text).toBe(r.text);
   });
   it.each(["pg", "oracle"] as const)("%s formats a JSON object's names and values", async (dialect) => {
-    const r = await formatText("select json_object('a': b, 'c' : d) from t", dialect);
-    expect([r.error, inOneLine(r.text).replace("object (", "object(")]).toEqual([undefined, "SELECT json_object('a' : b, 'c' : d) FROM t"]);
+    const r = await formatText("select json_object('a': b, 'c' : d, 'e' : 'f', 'g' : \"H\") from t", dialect);
+    expect([r.error, inOneLine(r.text).replace("object (", "object(")]).toEqual([undefined, "SELECT json_object('a' : b, 'c' : d, 'e' : 'f', 'g' : \"H\") FROM t"]);
+  });
+  it("oracle formats a JSON object's values of every kind", async () => {
+    const r = await formatText("select json_object('a':'b', 'c' : (select 1 from dual), 'd' : 2, 'e' : :v) from t", "oracle");
+    expect([r.error, inOneLine(r.text)]).toEqual([undefined, "SELECT json_object ( 'a' : 'b', 'c' : ( SELECT 1 FROM dual ), 'd' : 2, 'e' : :v ) FROM t"]);
   });
 });
 
