@@ -1077,6 +1077,39 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       vi.advanceTimersByTime(1);
       expect(h.stopStream).toHaveBeenCalledWith("e8");
       expect(executionData.get("e8")!.streamEnded).toBe(true);
+      expect(useExecutions.getState().views.e8.messages).toEqual([]); // only the end was lost: nothing is missing
+      off();
+    } finally {
+      h.isStreaming.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it("frames that still arrive after query.done keep the stream open; only 30 s of silence end it, and sets that never came are said", () => {
+    vi.useFakeTimers();
+    try {
+      const off = A.installExecutionListeners();
+      const id = A.newQueryTab({ profileId: "ms1" });
+      view("e12", id, "streaming");
+      const data = new ExecutionData("e12");
+      executionData.set("e12", data);
+      h.isStreaming.mockReturnValue(true);
+      const arrive = (i: number) => { data.get(i).finish(false); data.notify(); };
+      arrive(0);
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e12", state: "done", resultSetCount: 1_005 }));
+      // More than a minute of result sets, one every 20 s: before, the stream was cut 30 s after the end and the rest was lost.
+      for (let i = 1; i <= 4; i++) {
+        vi.advanceTimersByTime(20_000);
+        arrive(i);
+      }
+      expect(h.stopStream).not.toHaveBeenCalled();
+      expect(data.streamEnded).toBe(false);
+      vi.advanceTimersByTime(2 * A.STREAM_LINGER_MS);
+      expect(h.stopStream).toHaveBeenCalledTimes(1);
+      expect(data.streamEnded).toBe(true);
+      const v = useExecutions.getState().views.e12;
+      expect(v.resultSetCount).toBe(5);
+      expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["error", "1,000 result sets of this run did not arrive. The run itself ended; run it again to see them."]]);
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);

@@ -1174,18 +1174,34 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
 }
 
 /**
- * How long a run's frames may still arrive after its query.done. Every frame is written before query.done is sent, so
- * what is left is at most what the shell buffers (8 batches) plus the socket; a stream still open after this lost its
- * end frame (a data plane that reconnected, §5) and is stopped instead of polling for good.
+ * How long a run that reported its end may go without a frame before its stream is stopped. Every frame is written
+ * before query.done is sent, but thousands of small ones can still be on their way for minutes (10,000 result sets took
+ * 55 s more on a busy machine), so only silence counts: a stream without a frame for this long lost its end frame (a data
+ * plane that reconnected, §5) and is stopped instead of polling for good. Result sets that never came are said.
  */
 export const STREAM_LINGER_MS = 30_000;
 
 function lingerStream(executionId: string) {
   if (!isStreaming(executionId)) return;
+  const seen = executionData.get(executionId)?.getVersion();
   setTimeout(() => {
     if (!isStreaming(executionId)) return;
+    const data = executionData.get(executionId);
+    if (data && data.getVersion() !== seen) return lingerStream(executionId); // still arriving
     stopStream(executionId);
-    executionData.get(executionId)?.finishStream();
+    if (data) {
+      const missing = (useExecutions.getState().views[executionId]?.resultSetCount ?? 0) - data.resultSets.length; // before the aborted ones go
+      data.finishStream();
+      useExecutions.getState().patch(executionId, (v) => ({
+        resultSetCount: data.resultSets.length,
+        ...(missing > 0 && {
+          messages: [...v.messages, {
+            executionId, severity: "error" as const, batchIndex: 0, ts: Date.now(),
+            message: `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} of this run did not arrive. The run itself ended; run it again to see them.`,
+          }],
+        }),
+      }));
+    }
     enforceResultBudget();
   }, STREAM_LINGER_MS);
 }
