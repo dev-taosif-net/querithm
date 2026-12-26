@@ -673,6 +673,51 @@ public class DataCompareTests
         Assert.Equal(ExecState.Cancelled, services.Executions.Find(start.ExecutionId)!.State);
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: the source's reader has given its row and waits for a target the server never stops. Closing the
+    /// target's connection ends both reads, so the source's stays open and goes back to the pool (it was closed as well);
+    /// where the source's own end then hangs on the server, the second look closes it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_read_that_waits_for_the_stuck_other_side_keeps_its_connection(bool rollbackHangs)
+    {
+        var (sourceRead, targetStuck) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        Fakes.FakeDbConnection? mine = null, stuck = null;
+        var (services, notifier, provider, start, sid) = await StartFakeCompare(async (cmd, source, _) =>
+        {
+            if (source)
+            {
+                mine = cmd.Fake;
+                sourceRead.TrySetResult();
+                return Table([["1", "v"], ["2", "v"]]);
+            }
+            stuck = cmd.Fake;
+            targetStuck.TrySetResult();
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10); // the token is ignored
+            throw new InvalidOperationException("The connection was closed.");
+        }, p => { if (rollbackHangs) p.Transactions = new Fakes.FakePgTransactions(); });
+        await using var _ = services;
+        await Task.WhenAll(sourceRead.Task, targetStuck.Task).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        await Task.Delay(100); // the merge has the source's first row
+        var inner = provider.Handler;
+        provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText != "ROLLBACK" || cmd.Fake != mine) return await inner(cmd, ct);
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10);
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        await Task.Delay(300); // past both looks
+        Assert.NotEqual(ConnectionState.Open, stuck!.State);
+        Assert.Equal(!rollbackHangs, mine!.State == ConnectionState.Open);
+        var pool = services.Sessions.PoolFor(services.Sessions.Get(sid));
+        Assert.Equal(rollbackHangs ? 0 : 1, pool.IdleCount);
+        Assert.Equal(pool.Total, pool.IdleCount); // no slot is held
+    }
+
     [Fact]
     public async Task Closing_the_compare_s_result_stream_never_waits_for_a_driver_cancel_that_blocks()
     {

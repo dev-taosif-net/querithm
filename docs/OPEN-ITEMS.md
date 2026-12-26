@@ -454,7 +454,6 @@ Left open by the change that makes the grid's SQL review the Production confirma
 
 ## SQLite compare (Phase D1)
 
-- **2026-12-09 · Compare (all engines) · minor review findings left.** (1) A real column named `<key>__class` collides with the diff's hidden class sibling (the query-result convention has the same edge). (2) SQLite adds columns in place only to tables without table constraints (rebuilt instead, by design). (3) `DataCompareService`: a source read waiting on a stuck target's read-ahead is closed by the escalation too (a reconnect, not a fault); the escalation's `Pool.DiscardAsync` runs fire-and-forget (it catches its own errors). Next: take them with the next compare change.
 
 - **2026-12-09 · PostgreSQL · a routine with a SQL-standard body (`BEGIN ATOMIC … END`, PostgreSQL 14+) cannot run from the editor or a schema-compare migration.** `PgSplitter` and Npgsql's own parser both split it at each ';'. Looked at again on 2026-12-15: Npgsql 10 has no per-command way to stop that (a `NpgsqlBatchCommand` is parsed too and throws on more than one statement; `EnableSqlRewriting` is process-wide and would break named parameters), and execution runs a provider-neutral `DbCommand` in Core. A naive splitter that keeps such bodies whole hid later statements from the destructive classifier. Next: a design for sending one statement unsplit (a data source of its own with rewriting off), with the body recognised fail-closed; keep `PgSqlTests.Begin_atomic_hides_no_statement_from_the_classifier` green.
 
