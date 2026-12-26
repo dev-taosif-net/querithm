@@ -42,6 +42,10 @@ describe.each(DIALECT_LIST)("%s: Enter in a block comment", (d) => {
 it.each([["oracle", "/*+| */"], ["mySql", "/*!50001| */"], ["mySql", "/*M! a|\n*/"], ["mySql", "/*T![x] a|\n*/"], ["pg", "/*+ SeqScan(a)|\n*/"]] as const)("%s: a comment that is code gets no ` * `: %j", (d, text) =>
   expect(enter(text, d)).toBeUndefined());
 
+// A `/*` on a line of the client's opens nothing below it (review 2026-12-26).
+it.each([["sqlite", ".print /* it"], ["duckDb", ".print /* it"], ["mySql", "\\! ls /*"], ["pg", "\\i dir/*"], ["cockroachDb", "\\echo /* x"], ["oracle", "prompt /* x"]] as const)("%s: a product below %j gets no ` * `", (d, line) =>
+  expect(enter(`${line}\nselect a\n * b| from t;`, d)).toBeUndefined());
+
 it.each(DIALECT_LIST)("%s: a comment in a comment ends where the engine ends it", (d) =>
   expect(enter("/* a /* b */\n * c|\n */", d)).toBe(nestsBlockComments(d) ? "/* a /* b */\n * c\n * |\n */" : undefined));
 
@@ -79,6 +83,13 @@ describe("the action on Enter", () => {
     expect(ed.triggered).toEqual(["keyboard:type"]);
     expect(ed.triggerArgs).toEqual([{ text: "\n" }]);
     expect(shown()).toBe("/*\n * a|\n */\nselect 2\n * b|;");
+  });
+
+  it("types a plain line break for two cursors in one empty comment, whose edits would overlap", () => {
+    const { ed, press, shown } = open("/*| | */");
+    press();
+    expect(ed.triggered).toEqual(["keyboard:type"]);
+    expect(shown()).toBe("/*| | */");
   });
 
   it("is bound only behind a line's leading * or /*, and never over an open suggest list", () => {

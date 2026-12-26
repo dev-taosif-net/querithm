@@ -16,7 +16,8 @@ export interface CommentLine { start: number; end: number; text: string; caret: 
 /** What Enter types over the selection `start` to `end` where a block comment decides it; undefined where it is a plain line break. */
 export function commentEnter(text: string, start: number, end: number, dialect: Dialect, eol = "\n"): CommentLine | undefined {
   const { comments } = getStream(text, dialect), c = comments[lastStartingBefore(comments, start)];
-  if (!c || c.line || c.data || isHintOrVersionedComment(text, c, dialect)) return undefined;
+  // One that was cut stands on a line of the client's (`.print /* it`) and ends with it.
+  if (!c || c.line || c.data || c.cut || isHintOrVersionedComment(text, c, dialect)) return undefined;
   const from = lineStart(text, start), first = skipBlanks(text, from), indent = text.slice(from, first);
   const above = c.start < from, closing = c.open ? Infinity : c.end - 2;
   const typed = (begin: string, rest = "", to = end): CommentLine => ({ start, end: to, text: eol + begin + rest, caret: eol.length + begin.length });
@@ -63,19 +64,27 @@ export function runCommentEnter(ed: monaco.editor.IStandaloneCodeEditor): void {
   const text = model.getValue(), dialect = dialectForLanguage(model.getLanguageId());
   const lines = (ed.getSelections() ?? []).map((s) => commentEnter(text, model.getOffsetAt({ lineNumber: s.startLineNumber, column: s.startColumn }),
     model.getOffsetAt({ lineNumber: s.endLineNumber, column: s.endColumn }), dialect, model.getEOL()));
-  if (!lines.length || !lines.every((l) => l !== undefined)) {
+  const inOrder = lines.every((l) => l !== undefined) ? [...lines].sort((a, b) => a.start - b.start) : [];
+  // Two cursors in one empty comment would both replace what stands before its end.
+  if (!inOrder.length || inOrder.some((l, i) => i > 0 && inOrder[i - 1].end > l.start)) {
     ed.trigger("keyboard", "type", { text: "\n" });
     return;
   }
   ed.pushUndoStop();
-  ed.executeEdits("querithm.commentEnter", lines.map((l) => {
+  ed.executeEdits("querithm.commentEnter", inOrder.map((l) => {
     const a = model.getPositionAt(l.start), b = model.getPositionAt(l.end);
     return { range: { startLineNumber: a.lineNumber, startColumn: a.column, endLineNumber: b.lineNumber, endColumn: b.column }, text: l.text };
   }));
   ed.pushUndoStop();
   // Each cursor moves by its own caret and by what the edits before it added.
+  const before = new Map<CommentLine, number>();
+  let added = 0;
+  for (const l of inOrder) {
+    before.set(l, added);
+    added += l.text.length - (l.end - l.start);
+  }
   const carets = lines.map((l) => {
-    const at = model.getPositionAt(lines.reduce((sum, o) => (o.start < l.start ? sum + o.text.length - (o.end - o.start) : sum), l.start + l.caret));
+    const at = model.getPositionAt(l!.start + l!.caret + before.get(l!)!);
     return { selectionStartLineNumber: at.lineNumber, selectionStartColumn: at.column, positionLineNumber: at.lineNumber, positionColumn: at.column };
   });
   ed.setSelections(carets);

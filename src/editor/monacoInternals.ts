@@ -241,6 +241,9 @@ interface WorkerDiffService {
   } | null>;
 }
 
+/** How long an answer is waited for: past it the worker is taken for gone (it gives up by itself at `maxMs`). */
+export const WORKER_ANSWER_MS = 5_000;
+
 /**
  * Two models' line diff, computed in Monaco's editor worker with the diff editor's own algorithm (`advanced`), so the
  * editor's bars and Compare with server (opened from a bar with whitespace shown) count changes alike. The worker keeps its copy of each model in step by their
@@ -248,9 +251,6 @@ interface WorkerDiffService {
  * (`invokeWithinContext`, not in the public typings), as suggestDetailsStorage reaches the storage. Undefined when
  * Monaco's internals are not what this build expects or the worker gave up (`quitEarly`, past `maxMs`): no bars then.
  */
-/** How long an answer is waited for: past it the worker is taken for gone (it gives up by itself at `maxMs`). */
-export const WORKER_ANSWER_MS = 5_000;
-
 export async function workerLineDiff(editor: monaco.editor.ICodeEditor, original: monaco.Uri, modified: monaco.Uri, maxMs = 1000): Promise<LineDiff[] | undefined> {
   let svc: Partial<WorkerDiffService> | undefined;
   try {
