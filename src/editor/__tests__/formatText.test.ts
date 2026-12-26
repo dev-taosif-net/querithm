@@ -175,6 +175,13 @@ describe("Format puts every name and literal back as it was written", () => {
       expect(r.text).toBe(`SELECT\n    ${value} x,\n    1\nFROM\n    dual;`);
     }
   });
+  it("oracle leaves WITH FUNCTION behind INSERT as written, and formats a query named function", async () => {
+    const unit = "insert /*+ with_plsql */ into t with function f return number is begin return 1; end; select f from dual\n/\n";
+    expect((await formatText(`${unit}select 1 from dual;`, "oracle")).text).toBe(`${unit}\nSELECT\n    1\nFROM\n    dual;`);
+    const r = await formatText("with function as (select 1 a from dual) select a from function; select 2 from dual;", "oracle");
+    expect(r.error).toBeFalsy();
+    expect(r.text.toUpperCase()).toMatch(/^WITH\s+FUNCTION\s+AS \(\s+SELECT\s+1 A\s+FROM\s+DUAL\s+\)\s+SELECT\s+A\s+FROM\s+FUNCTION;\s+SELECT\s+2\s+FROM\s+DUAL;$/);
+  });
   it("oracle formats a statement with a quoted bind", async () => {
     expect((await formatText('select a from t where b = :"Q x";', "oracle")).text).toBe('SELECT\n    a\nFROM\n    t\nWHERE\n    b = :"Q x";');
   });

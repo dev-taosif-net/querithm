@@ -40,7 +40,7 @@ XQUERY`.split(/\s+/).flatMap(everyLength));
 const SQL_SET_WORDS = new Set(["TRANSACTION", "ROLE", "CONSTRAINT", "CONSTRAINTS"]);
 const PLSQL_UNITS = new Set(["PROCEDURE", "FUNCTION", "PACKAGE", "TRIGGER", "LIBRARY", "JAVA"]);
 const CREATE_MODIFIERS = new Set(["EDITIONABLE", "NONEDITIONABLE", "EDITIONING", "FORCE", "NOFORCE", "SHARING", "AND", "RESOLVE", "COMPILE", "NO", "OR"]);
-/** As many of a statement's first tokens as isPlSql looks at, with room for a few more of the modifiers. */
+/** As many of a statement's first tokens as beginsPlSql looks at, with room for a few more of the modifiers. */
 const UNIT_HEAD = 24;
 
 const isWord = (t: Token | undefined, w?: string) => !!t && (t.kind === "keyword" || t.kind === "ident") && (w === undefined || t.upper === w);
@@ -102,12 +102,24 @@ export function sqlplusCommandEnd(text: string, start: number): number {
   }
 }
 
-/** The unit kind from its first words: anonymous blocks, stored PL/SQL, `TYPE BODY`, `WITH FUNCTION` (OracleSplitter.IsPlSql). */
-export function isPlSql(code: readonly Token[]): boolean {
+/** How far a statement's tokens have come to `WITH FUNCTION name`: 1 behind WITH, 2 behind FUNCTION, 3 behind the name and from there on. */
+type Declares = 0 | 1 | 2 | 3;
+/**
+ * `WITH FUNCTION | PROCEDURE f …` opens a query with PL/SQL in it, also behind the start of another statement (`INSERT INTO t WITH
+ * FUNCTION f …`). `WITH function AS (…)` and `WITH function (a) AS (…)` are queries with that name.
+ */
+const declares = (step: Declares, t: Token): Declares =>
+  step === 3 || (step === 2 && (t.kind === "qident" || (isWord(t) && t.upper !== "AS"))) ? 3
+    : isWord(t, "WITH") ? 1 : step === 1 && (isWord(t, "FUNCTION") || isWord(t, "PROCEDURE")) ? 2 : 0;
+
+/** Whether a statement is a PL/SQL unit: an anonymous block, stored PL/SQL, `TYPE BODY`, `WITH FUNCTION` (OracleSplitter.IsPlSql). */
+export const isPlSql = (code: readonly Token[]): boolean => beginsPlSql(code) || code.reduce(declares, 0) === 3;
+
+/** The unit kind from the first words alone. */
+function beginsPlSql(code: readonly Token[]): boolean {
   if (!code.length) return false;
   const first = code[0];
   if (isWord(first, "DECLARE") || isWord(first, "BEGIN") || (first.kind === "operator" && first.value === "<<")) return true;
-  if (isWord(first, "WITH")) return isWord(code[1], "FUNCTION") || isWord(code[1], "PROCEDURE");
   if (!isWord(first, "CREATE")) return false;
   let i = 1;
   if (isWord(code[i], "OR") && isWord(code[i + 1], "REPLACE")) i += 2;
@@ -147,12 +159,12 @@ function backslashEnd(text: string, at: number, syntax: ClientSyntax, nl: () => 
 }
 
 /** What `ClientLines` knows where `token` starts, outside every client's line: enough to read on from there. */
-export interface ClientState { token: Token; fresh: boolean; delimiter: string; head: readonly Token[]; plsql: boolean | null }
+export interface ClientState { token: Token; fresh: boolean; delimiter: string; head: readonly Token[]; declares: Declares; plsql: boolean | null }
 
 /** Whether everything behind the two reads the same, given the same tokens. Inside a PL/SQL unit its first words count no more. */
 export function sameState(a: ClientState, b: ClientState): boolean {
   if (a.fresh !== b.fresh || a.plsql !== b.plsql || a.delimiter !== b.delimiter) return false;
-  return a.plsql === true || (a.head.length === b.head.length && a.head.every((t, i) => t === b.head[i]));
+  return a.plsql === true || (a.declares === b.declares && a.head.length === b.head.length && a.head.every((t, i) => t === b.head[i]));
 }
 
 /** Tokens between two of `ClientLines.checks`. */
@@ -172,6 +184,7 @@ export class ClientLines {
   /** What ends a statement: `;`, or what mysql's last DELIMITER line says. */
   private delimiter = ";";
   private head: Token[] = [];
+  private declares: Declares = 0;
   private plsql: boolean | null = null;
   /** The line break found last, for the commands before it: a text on one line may hold thousands. */
   private nl = -1;
@@ -182,6 +195,7 @@ export class ClientLines {
     if (typeof from !== "boolean") {
       this.delimiter = from.delimiter;
       this.head = from.head.slice();
+      this.declares = from.declares;
       this.plsql = from.plsql;
     }
     this.checkAt = next + CHECK_EVERY;
@@ -189,7 +203,7 @@ export class ClientLines {
 
   /** The state where `token`, the next one to read, starts; undefined on a client's line. */
   stateAt(token: Token): ClientState | undefined {
-    return this.endAt(token.start) >= 0 ? undefined : { token, fresh: this.fresh, delimiter: this.delimiter, head: this.head.slice(), plsql: this.plsql };
+    return this.endAt(token.start) >= 0 ? undefined : { token, fresh: this.fresh, delimiter: this.delimiter, head: this.head.slice(), declares: this.declares, plsql: this.plsql };
   }
 
   /** Reads the tokens before index `n`. */
@@ -251,13 +265,15 @@ export class ClientLines {
       this.fresh = this.delimiter === ";" ? isPunct(t, ";") : !isQuoted(t) && this.text.endsWith(this.delimiter, t.end);
       return;
     }
-    if (t.kind === "operator" && t.value === "/" && startsLine(this.text, t.start) && endsLine(this.text, t.end)) {
+    if ((t.kind === "operator" && t.value === "/" && startsLine(this.text, t.start) && endsLine(this.text, t.end))
+      || (isPunct(t, ";") && !(this.plsql ??= this.declares === 3 || beginsPlSql(this.head)))) {
       this.head = [];
+      this.declares = 0;
       this.plsql = null;
-    } else if (isPunct(t, ";") && !(this.plsql ??= isPlSql(this.head))) {
-      this.head = [];
-      this.plsql = null;
-    } else if (this.head.length < UNIT_HEAD) this.head.push(t);
+      return;
+    }
+    this.declares = declares(this.declares, t);
+    if (this.head.length < UNIT_HEAD) this.head.push(t);
   }
 }
 
