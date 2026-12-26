@@ -1115,7 +1115,7 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       expect(v.resultSetCount).toBe(5);
       expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["warning", "1,000 result sets that this run began did not arrive."]]);
       expect(useUi.getState().toasts.filter((x) => x.text.includes("did not arrive")).map((x) => [x.kind, x.text]))
-        .toEqual([["warn", expect.stringMatching(/, run of .+: 1,000 result sets that this run began did not arrive\.$/)]]);
+        .toEqual([["warn", `Query${/\d+/.exec(tabOf(id).title)}, run of ${new Date(0).toLocaleTimeString(undefined, { hour12: false })}: 1,000 result sets that this run began did not arrive.`]]);
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);
