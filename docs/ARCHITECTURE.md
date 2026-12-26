@@ -2147,7 +2147,7 @@ SQLite and DuckDB (Phase 2 slice 1b, 2026-12-06) share one finder on the same sc
 with each engine's tokenizer and rules): every name compares case-insensitively, quoted or not; a SQLite trigger
 references its table, its `UPDATE OF` columns and `NEW.col` / `OLD.col`; a column named like a DuckDB macro
 parameter inside the macro (inside that overload of it) is `possible`, and DuckDB's `->` is a lambda only in a call of a function
-that takes one, JSON anywhere else. Their rename scripts come from `IRenameScripts` (§16): SQLite rewrites
+that takes one (the catalog writes it in brackets of its own), `possible` in a macro's argument, JSON anywhere else. Their rename scripts come from `IRenameScripts` (§16): SQLite rewrites
 its views and triggers on `ALTER TABLE … RENAME [COLUMN]` itself (they are reported as server-updated) and has no
 view rename; DuckDB leaves views and macros naming the old name broken, so both are created again with
 `CREATE OR REPLACE` in the order their own text gives. No catalog view gives a macro's parameter defaults: they are read
