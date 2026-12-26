@@ -336,6 +336,24 @@ public interface IDbProvider
     }
 
     /// <summary>
+    /// The server itself answered (a refused password, no such database), so its address was reached. Asked where an open through an
+    /// SSH tunnel failed, before Core looks whether the SSH server gets there (<see cref="TunnelTexts.NoAnswer"/>).
+    /// </summary>
+    bool ServerAnswered(Exception ex) => OutcomeKnown(ex);
+
+    /// <summary>
+    /// After an open the server refused for the database alone (there is none of that name, or this login may not enter it): a database
+    /// that every login may enter, to list the others from. Null after any other failure, and where a connection needs no database.
+    /// </summary>
+    string? ListingDatabaseAfter(Exception refused) => null;
+
+    /// <summary>
+    /// The connection runs through an SSH tunnel; <paramref name="tunnelAlive"/> says whether that is still up. For a provider whose text
+    /// about a lost connection names a cause: the tunnel's end is another one, which Core tells.
+    /// </summary>
+    void RunsThroughTunnel(DbConnection connection, Func<bool> tunnelAlive) { }
+
+    /// <summary>
     /// Creates and opens a physical connection. <paramref name="file"/> is the injected grant of a file profile (Phase
     /// D0c): the provider opens exactly that path in exactly that mode and never creates a file; Core checks the file's
     /// identity before and after. Server providers ignore it.
@@ -344,6 +362,28 @@ public interface IDbProvider
 
     Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct);
     string? CurrentDatabase(DbConnection connection);
+
+    /// <summary>
+    /// What a run of <paramref name="text"/> leaves on its connection for whoever uses it next: settings, temporary tables, locks, a
+    /// role (ARCHITECTURE §6 rule 8). Read from the engine's tokens or AST before the text is sent; what the text does not settle
+    /// counts as left. The database is not meant: Core follows that itself. Default: something, for an engine that does not say.
+    /// </summary>
+    SessionTrace LeavesOnSession(string text) => SessionTrace.Kept;
+
+    /// <summary>
+    /// Makes the connection as <see cref="OpenAsync"/> left it, but for its database: whatever earlier runs left on it is gone, and what the
+    /// provider sets on a new connection is set again. Never called while a transaction is open. False = this engine, server or
+    /// connection has no safe reset: the pool closes the connection instead. So it does after an exception or a cancel, with
+    /// which nobody knows how far the reset came.
+    /// </summary>
+    Task<bool> ResetAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(false);
+
+    /// <summary>
+    /// The database the server has the connection in, asked of the server where it does not report a USE
+    /// (<see cref="EngineTraits.DatabaseNotReported"/>), and what <see cref="CurrentDatabase"/> says from then on; null = in none.
+    /// </summary>
+    Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(CurrentDatabase(connection));
+
     string ServerVersion(DbConnection connection);
     Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct);
 
@@ -597,6 +637,17 @@ public sealed record TableMoves(IReadOnlyList<(string? Schema, string Name)> Nam
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>
 public enum ConnectionLifetime { Pooled, SessionOwned }
+
+/// <summary>What a run may leave on its connection (<see cref="IDbProvider.LeavesOnSession"/>).</summary>
+public enum SessionTrace
+{
+    /// <summary>Nothing: anybody may use the connection next.</summary>
+    None,
+    /// <summary>Nothing the text shows, but it does not rule it out (a trigger, a function in a view): reset before anybody else uses it.</summary>
+    Perhaps,
+    /// <summary>The text leaves something its tab may count on in its next run: as before, and the connection stays the tab's while the pool has room for another.</summary>
+    Kept,
+}
 
 /// <summary>Engine features that a provider may not implement (Phase D0a); see <see cref="IDbProvider.FeatureRefusal"/>.</summary>
 public enum Feature

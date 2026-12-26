@@ -44,6 +44,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <summary>The connection broke in the check after a schema change, which only says that the check failed: the next request tells the loss.</summary>
     bool _lossUntold;
 
+    /// <summary>Set where the connection runs through an SSH tunnel: whether that is still up.</summary>
+    internal Func<bool>? TunnelAlive { get; set; }
+
     internal CassandraSettings Settings => settings;
 
     /// <summary>What answered, and its version; read at open.</summary>
@@ -323,7 +326,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
             if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             if (_state is not (ConnectionState.Open or ConnectionState.Connecting) || _stream == null)
-                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
+                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold, TunnelClosed = TunnelAlive?.Invoke() == false };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
             most = _state == ConnectionState.Connecting ? CassandraLimits.MaxSignInFrameBytes : limitBytes;
@@ -379,7 +382,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             {
                 case CassandraProtocolException protocol: protocol.MayHaveRun = runs; throw;
                 case IOException or SocketException or ObjectDisposedException or AuthenticationException or OperationCanceledException:
-                    throw new CassandraConnectionLostException("The connection to the server was lost before it answered.", runs, ex);
+                    throw new CassandraConnectionLostException("The connection to the server was lost before it answered.", runs, ex) { TunnelClosed = TunnelAlive?.Invoke() == false };
                 default: throw;
             }
         }

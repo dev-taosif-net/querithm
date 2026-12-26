@@ -589,6 +589,11 @@ public sealed partial class SqlServerProvider : IDbProvider
     }
 
     public string? CurrentDatabase(DbConnection connection) => string.IsNullOrEmpty(connection.Database) ? null : connection.Database;
+    /// <summary>
+    /// No <see cref="IDbProvider.ResetAsync"/>: SqlClient resets only connections of its own pool, which is off, and the server takes
+    /// sp_reset_connection only from a driver ("Invalid object name" as SQL text, measured on 2022).
+    /// </summary>
+    public SessionTrace LeavesOnSession(string text) => TSqlSessionTrace.Read(text);
 
     public string ServerVersion(DbConnection connection) => $"SQL Server {connection.ServerVersion}";
 

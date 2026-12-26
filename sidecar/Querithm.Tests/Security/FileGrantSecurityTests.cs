@@ -298,6 +298,21 @@ public sealed class FileGrantSecurityTests : IDisposable
     }
 
     [Fact]
+    public async Task Revoking_says_when_querithms_own_read_is_what_holds_the_file()
+    {
+        var (host, p, sid) = await Revocable(NewFile());
+        await using var _ = host;
+        host.Rpc.OwnWorkLimit = TimeSpan.Zero;
+        var lease = host.Services.Sessions.Get(sid).ExecLock;
+        await lease.WaitAsync();
+        var ex = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.GrantRevoke(new GrantRevokeParams { ProfileId = p.Id }));
+        Assert.Equal("grantBusy", ex.Code);
+        Assert.StartsWith("Querithm is still reading from a tab on this file", ex.Message);
+        Assert.NotNull(host.Services.Sessions.FileGrantFor(p.Id));
+        lease.Release();
+    }
+
+    [Fact]
     public async Task Revoking_an_idle_file_closes_its_sessions_and_forgets_the_grant()
     {
         var (host, p, sid) = await Revocable(NewFile());

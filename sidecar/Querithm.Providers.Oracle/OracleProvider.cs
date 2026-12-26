@@ -317,6 +317,9 @@ public sealed class OracleProvider : IDbProvider
     /// <summary>A set operator (MINUS too), the same table twice, a database link, a synonym for a remote object.</summary>
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => OracleResultSources.EditRefusal(batchText, snapshot);
 
+    /// <summary>No <see cref="IDbProvider.ResetAsync"/>: ODP.NET offers none, and nothing Oracle runs as SQL undoes every ALTER SESSION.</summary>
+    public SessionTrace LeavesOnSession(string text) => OracleLanguageService.SessionTraceOf(text);
+
     public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {
         if (OracleConnectionStrings.Validate(profile) is { } why) throw new ArgumentException(why);

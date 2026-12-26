@@ -859,7 +859,7 @@ public sealed class ExecutionService : IAsyncDisposable
             _log.LogInformation("Execution {Id} started on session {Session} ({Batches} batch(es))", exec.IdText, session.Id, batches.Length);
 
             (conn, borrowed) = await _sessions.AcquireAsync(session, () =>
-                _notifier.Notify("query.queued", new QueryQueuedEvent { ExecutionId = exec.IdText, SessionId = session.Id }), ct).ConfigureAwait(false);
+                _notifier.Notify("query.queued", new QueryQueuedEvent { ExecutionId = exec.IdText, SessionId = session.Id }), ct, exec.Sql).ConfigureAwait(false);
             // After the connection: the first one learns the database (none configured) or the server's spelling of it, and
             // a refresh of the name before that missed it or kept a second snapshot under the other case (review 2026-11-26).
             startDatabase = session.Database;
@@ -903,6 +903,7 @@ public sealed class ExecutionService : IAsyncDisposable
             }));
 
             var (before, after) = session.Provider.SessionOptionsSql(exec.Options);
+            var asItWas = before == null ? default : conn.PutsOn(session.Id); // a run cut short may leave them on (§6 rule 8)
             if (before != null) await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
             // Phase D4: server output follows the session (the run option sets it), whichever connection this run borrowed.
             if (exec.Options.ServerOutput is { } so) session.ServerOutput = so;
@@ -1043,6 +1044,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     {
                         using var cleanup = Contract.Providers.Cleanup.Start();
                         await ExecuteNonQueryAsync(conn.Db, after, cleanup.Token).ConfigureAwait(false);
+                        conn.TookOff(asItWas);
                     }
                     catch (Exception ex) { conn.OpenAfter(ex); /* best effort; a connection it says is gone is not kept */ }
             }
@@ -1120,6 +1122,8 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (txWasOpen && (cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
+                    else if (txWasOpen && nothingOpen && session.LostToRead(classification.EndsTransaction || (classification.HasDdl && session.Provider.Transactions.Traits.DdlCommitsImplicitly)))
+                        Message(exec, LostToRead(exec), server: false);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-execution state check failed: {Message}", ex.Message); }
                 // From here on the connection is the pool's or the session's pin — unless the escalation closed it.
@@ -2229,12 +2233,19 @@ public sealed class ExecutionService : IAsyncDisposable
     static bool TransactionEndedUnder(bool wasOpen, bool stoppedEarly, Session session, PhysicalConnection conn) =>
         wasOpen && session.TxState == TxState.None && (stoppedEarly || !conn.IsOpen);
 
+    /// <summary>The run itself went well, but outside the transaction it was sent into (<see cref="Session.LostToRead"/>).</summary>
+    static ServerMessage LostToRead(Execution exec) => new()
+    {
+        ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
+        Message = "The transaction that was open on this tab has ended on the server: a read of Querithm's own on the tab's connection failed just before this run, and the server can roll the transaction back with it (a deadlock or a time limit does that). Unless this run ended it, the changes made before this run were rolled back, and what this run changed was saved on its own.",
+    };
+
     /// <summary>
     /// The run waited for the tab, and the open transaction it was sent into was lost meanwhile: on a fresh connection its
     /// statements would commit one by one.
     /// </summary>
     static QuerithmException TransactionLostWhileQueued() => new("txLost",
-        "The transaction that was open on this tab ended while this run waited (its connection was lost, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
+        "The transaction that was open on this tab ended while this run waited (its connection was lost, the server ended it, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
 
     /// <summary>
     /// The tool execution's lifecycle for an <paramref name="exec"/> already registered. <paramref name="endFrame"/>: the
@@ -2265,7 +2276,7 @@ public sealed class ExecutionService : IAsyncDisposable
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = 1, StartedAt = Time.NowMs() });
             _notifier.Notify("session.stateChanged", session.State());
-            (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
+            (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct, exec.Sql).ConfigureAwait(false);
             exec.Hold(conn);
             txWasOpen = session.TxState == TxState.Open;
             var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,
@@ -2308,6 +2319,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     toolStateRead = conn.IsOpen;
                     if (TransactionEndedUnder(txWasOpen, error != null, session, conn)) session.TransactionLost();
+                    else if (txWasOpen && session.LostToRead(endedByRun: false)) Message(exec, LostToRead(exec), server: false);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-write state check failed: {Message}", ex.Message); }
                 if (TunnelLost(session, conn.Db) is { } closed)

@@ -192,7 +192,7 @@ public sealed class PooledDatabaseTests
     [InlineData("clickhouse", 1)]
     [InlineData("cassandra", 1)]
     [InlineData("oracle", 1)]
-    [InlineData("tidb", 3)] // a USE may have moved it and nobody would say so: a used connection never counts as untouched
+    [InlineData("tidb", 1)] // a USE may have moved it and the driver would not hear of it: the server is asked where it stands
     public async Task A_connection_that_is_still_where_it_opened_is_used_again(string engine, int opened)
     {
         await using var rig = new Rig(engine);

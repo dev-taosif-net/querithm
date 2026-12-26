@@ -127,6 +127,32 @@ public class TestDatabaseListTests
         Assert.Contains("no permission to list databases", r.DatabasesNote);
     }
 
+    /// <summary>The list is for the user who does not know the name, and a login that may not enter the default database got the refusal alone.</summary>
+    [Theory]
+    [InlineData(true, null)]   // asked for, and the other database answers
+    [InlineData(false, null)]  // not asked for: no other connection is opened
+    [InlineData(true, "enter")] // the other database is closed too: the first refusal stands alone
+    [InlineData(true, "list")]  // it opens, and its list fails
+    public async Task A_database_the_login_may_not_enter_still_brings_the_list(bool asked, string? breaks)
+    {
+        var fake = new MetadataRefreshTests.FakeProvider(new MetadataRefreshTests.SlowMetadata())
+        {
+            ListingDatabase = "template1",
+            RefuseDatabase = db => db == "template1" && breaks != "enter" ? null : new InvalidOperationException($"permission denied for database {db}"),
+            Databases = _ => breaks == "list" ? throw new InvalidOperationException("no list") : Task.FromResult<DatabaseInfo[]>([new() { Name = "app", State = "ONLINE" }]),
+        };
+        await using var h = new TestHost(fake);
+        var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Unsaved() with { DatabaseDefault = "postgres" }, Secret = "x", ListDatabases = asked });
+        Assert.Equal((false, "permission denied for database postgres"), (r.Ok, r.Error));
+        Assert.Equal(asked ? ["postgres", "template1"] : ["postgres"], fake.OpenedOn);
+        if (asked && breaks == null)
+        {
+            Assert.Equal(["app"], r.Databases!.Select(d => d.Name));
+            Assert.Equal("The list of databases was read from template1: choose one this login may open.", r.DatabasesNote);
+        }
+        else Assert.Equal((null, null), (r.Databases, r.DatabasesNote));
+    }
+
     [Fact]
     public async Task A_failed_connection_lists_nothing()
     {

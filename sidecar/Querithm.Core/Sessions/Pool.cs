@@ -40,14 +40,54 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
     /// <summary>What a borrower without a session uses it for (metadata, data compare, trace control); display only.</summary>
     public string? Purpose { get; set; }
 
-    /// <summary>A run on it may have changed what table names mean there (<see cref="Contract.Providers.IDbProvider.ChangesNames"/>); it stays set, as the state does, until the connection is closed.</summary>
+    /// <summary>A run on it may have changed what table names mean there (<see cref="Contract.Providers.IDbProvider.ChangesNames"/>); it stays set, as the state does, until the connection is closed or reset.</summary>
     internal bool NamesChanged { get; set; }
 
-    /// <summary>A run on it may have turned on transactions that open by themselves (<see cref="Contract.Providers.TableMoves.Implicit"/>); it stays set, as the setting does, until the connection is closed.</summary>
+    /// <summary>A run on it may have turned on transactions that open by themselves (<see cref="Contract.Providers.TableMoves.Implicit"/>); it stays set, as the setting does, until the connection is closed or reset.</summary>
     internal bool OpensTransactions { get; set; }
 
-    /// <summary>A run on it may have told the server to pass over statements (<see cref="Contract.Providers.TableMoves.Skips"/>); it stays set until the connection is closed.</summary>
+    /// <summary>A run on it may have told the server to pass over statements (<see cref="Contract.Providers.TableMoves.Skips"/>); it stays set until the connection is closed or reset.</summary>
     internal bool SkipsStatements { get; set; }
+
+    /// <summary>
+    /// The tab whose runs may have left settings, temporary tables or locks on it (ARCHITECTURE §6 rule 8); null = it is as it was
+    /// opened. Only that tab gets it as it is: anybody else after a reset, or a new one in its place.
+    /// </summary>
+    internal string? StateOf { get; private set; }
+
+    /// <summary>What <see cref="StateOf"/>'s runs left: <see cref="SessionTrace.None"/> exactly while that is null.</summary>
+    internal SessionTrace Left { get; private set; }
+
+    /// <summary>A run of <paramref name="tab"/> is about to be sent that leaves <paramref name="trace"/>. Called by whoever holds the lease.</summary>
+    internal void WillLeave(string tab, SessionTrace trace)
+    {
+        if (trace == SessionTrace.None) return;
+        if (StateOf == tab && Left >= trace) return;
+        StateOf = tab;
+        Left = trace;
+    }
+
+    /// <summary>
+    /// Querithm sets options on it around a run of <paramref name="tab"/>: it counts as changed until they are off again and <see cref="TookOff"/>
+    /// gets what this returns. A run cut short in between leaves it so.
+    /// </summary>
+    internal (string? Tab, SessionTrace Left) PutsOn(string tab)
+    {
+        var was = (StateOf, Left);
+        WillLeave(tab, SessionTrace.Perhaps);
+        return was;
+    }
+
+    /// <summary>The options of <see cref="PutsOn"/> are off again: what earlier runs left still counts, as before.</summary>
+    internal void TookOff((string? Tab, SessionTrace Left) was) => (StateOf, Left) = was;
+
+    /// <summary>It is as it was opened again (<see cref="IDbProvider.ResetAsync"/>), so what earlier runs may have changed is no more.</summary>
+    internal void WasReset()
+    {
+        StateOf = null;
+        Left = SessionTrace.None;
+        NamesChanged = OpensTransactions = SkipsStatements = false;
+    }
 
     /// <summary>The database this connection was asked to open in; null = none was named, so the server chose (<see cref="OpenedIn"/>).</summary>
     internal string? OpenedFor { get; init; }
@@ -115,54 +155,50 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
     /// bounds only the wait for a full pool (then "poolBusy" and the waiter is removed); opening a connection keeps its own timeout.
     /// </summary>
     public Task<PhysicalConnection> BorrowAsync(string? db, Action? onQueued, CancellationToken ct, string? purpose = null, TimeSpan? maxQueueWait = null) =>
-        BorrowAsync(db, asOpened: false, onQueued, ct, purpose, maxQueueWait);
+        BorrowAsync(db, asOpened: false, tab: null, onQueued, ct, purpose, maxQueueWait);
 
     /// <summary>
     /// A tab's borrow. A tab that names no database (and whose pool and profile name none) runs where the server puts a new
     /// connection, so it only gets one that was opened with none and is still there (<see cref="AsOpened"/>): any other idle
     /// connection may stand in the database another tab switched it to, and an unqualified write would go there
     /// (docs/plans/cassandra.md D4). A helper that names none (the blocking check) does not care and uses
-    /// <see cref="BorrowAsync(string?, Action?, CancellationToken, string?, TimeSpan?)"/>.
+    /// <see cref="BorrowAsync(string?, Action?, CancellationToken, string?, TimeSpan?)"/>. <paramref name="tab"/>: the session that
+    /// may have the connection its own runs left something on (<see cref="PhysicalConnection.StateOf"/>); null for a helper's read.
     /// </summary>
-    internal Task<PhysicalConnection> BorrowForTabAsync(string? db, Action? onQueued, CancellationToken ct)
+    internal Task<PhysicalConnection> BorrowForTabAsync(string? db, Action? onQueued, CancellationToken ct, string? tab = null)
     {
         db ??= Database ?? Profile.DatabaseDefault;
-        return BorrowAsync(db, asOpened: db == null, onQueued, ct, null, null);
+        return BorrowAsync(db, asOpened: db == null, tab, onQueued, ct, null, null);
     }
 
     /// <summary>
     /// True for a connection a tab without a database may run on: opened with none, and still where it was right after that.
-    /// Where the server does not report a USE (TiDB) nobody can tell, so a used connection never is. Reads no more than the
-    /// driver's own memory, so it may run under the lock.
+    /// Where the server does not report a USE (TiDB) the driver cannot tell the second: the server is asked before the tab gets
+    /// it (<see cref="ProbeAsync"/>). Reads no more than the driver's own memory, so it may run under the lock.
     /// </summary>
     bool AsOpened(PhysicalConnection c) =>
-        c.OpenedFor == null && !Provider.Traits.DatabaseNotReported && string.Equals(Provider.CurrentDatabase(c.Db), c.OpenedIn, StringComparison.Ordinal);
+        c.OpenedFor == null && (Provider.Traits.DatabaseNotReported || StandsWhereOpened(c, Provider.CurrentDatabase(c.Db)));
+
+    static bool StandsWhereOpened(PhysicalConnection c, string? database) => string.Equals(database, c.OpenedIn, StringComparison.Ordinal);
 
     /// <summary>
     /// Takes the idle connection that suits the borrow best, and says whether it must be replaced first. Null with room in the
-    /// pool for one more, or with nothing idle. Runs under the lock.
+    /// pool for one more, or with nothing idle. Runs under the lock. In this order (§6 rule 8): the one that holds what this tab's
+    /// own runs left; one that is as it was opened; one a reset is likely to cost nobody anything; then a new one, so that an
+    /// open tab keeps its settings; and in a full pool the one unused longest.
     /// </summary>
-    PhysicalConnection? TakeIdle(string? db, bool asOpened, out bool replace)
+    PhysicalConnection? TakeIdle(string? db, bool asOpened, string? tab, out bool replace)
     {
         replace = false;
         if (_idle.Count == 0) return null;
-        int i;
-        if (asOpened)
+        var i = tab == null ? -1 : _idle.FindLastIndex(c => c.StateOf == tab && (!asOpened || AsOpened(c)));
+        if (i < 0) i = Suiting(db, asOpened, SessionTrace.None);
+        if (i < 0) i = Suiting(db, asOpened, SessionTrace.Perhaps);
+        if (i < 0)
         {
-            i = _idle.FindLastIndex(AsOpened);
-            if (i < 0)
-            {
-                if (_total < max) return null; // room for a new one: the others keep theirs
-                i = 0; // full: the one unused longest gives its slot
-                replace = true;
-            }
-        }
-        else
-        {
-            i = db == null ? -1 : _idle.FindIndex(c => string.Equals(Provider.CurrentDatabase(c.Db), db, StringComparison.Ordinal));
-            // One that has to be switched: rather not one a tab without a database could still use, which would then sign in again.
-            if (i < 0 && db != null) i = _idle.FindLastIndex(c => !AsOpened(c));
-            if (i < 0) i = _idle.Count - 1;
+            if (_total < max) return null; // room for a new one: the others keep theirs
+            i = 0;
+            replace = asOpened && !AsOpened(_idle[0]);
         }
         var conn = _idle[i];
         _idle.RemoveAt(i);
@@ -170,7 +206,17 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         return conn;
     }
 
-    async Task<PhysicalConnection> BorrowAsync(string? db, bool asOpened, Action? onQueued, CancellationToken ct, string? purpose, TimeSpan? maxQueueWait)
+    /// <summary>The idle connection, among those with <paramref name="left"/> on them, whose database suits the borrow best; -1 = none does.</summary>
+    int Suiting(string? db, bool asOpened, SessionTrace left)
+    {
+        if (asOpened) return _idle.FindLastIndex(c => c.Left == left && AsOpened(c));
+        var i = db == null ? -1 : _idle.FindIndex(c => c.Left == left && string.Equals(Provider.CurrentDatabase(c.Db), db, StringComparison.Ordinal));
+        // One that has to be switched: rather not one a tab without a database could still use, which would then sign in again.
+        if (i < 0 && db != null) i = _idle.FindLastIndex(c => c.Left == left && !AsOpened(c));
+        return i >= 0 ? i : _idle.FindLastIndex(c => c.Left == left);
+    }
+
+    async Task<PhysicalConnection> BorrowAsync(string? db, bool asOpened, string? tab, Action? onQueued, CancellationToken ct, string? purpose, TimeSpan? maxQueueWait)
     {
         while (true)
         {
@@ -182,7 +228,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
             lock (_gate)
             {
                 if (_closed) throw Closed();
-                conn = TakeIdle(db, asOpened, out replace);
+                conn = TakeIdle(db, asOpened, tab, out replace);
                 if (conn == null)
                 {
                     if (_total < max)
@@ -232,6 +278,14 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 }
             }
 
+            // What another tab's runs left goes before anybody else gets the connection; where it cannot be undone, the connection does.
+            var reset = false;
+            if (conn is { StateOf: { } left } && left != tab && !replace)
+            {
+                reset = await TryResetAsync(conn, ct).ConfigureAwait(false);
+                replace = !reset;
+            }
+
             if (replace)
             {
                 if (!conn!.MoveToDiscarded()) continue; // somebody else closed it, and its slot is free again
@@ -263,7 +317,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 Opened?.Invoke(conn);
             }
 
-            if (await ProbeAsync(conn!, db, create, ct).ConfigureAwait(false) is { } ready)
+            if (await ProbeAsync(conn!, db, asOpened, create, reset, ct).ConfigureAwait(false) is { } ready)
             {
                 ready.Purpose = purpose;
                 return ready;
@@ -271,16 +325,134 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         }
     }
 
+    /// <summary>A connection whose SSH tunnel closed is dead even if the driver has not noticed yet.</summary>
+    bool Alive(PhysicalConnection conn) => conn.IsOpen && transportAlive?.Invoke(conn.Db) != false;
+
+    /// <summary>
+    /// How long the server may take to answer a reset (<see cref="TryResetAsync"/>) or the question whether it is still there
+    /// (<see cref="ProbeAsync"/>) before the connection is closed instead. Settable for tests.
+    /// </summary>
+    internal TimeSpan AnswerLimit { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// When a connection of this pool was last found lost: what took it (the network, a restart) may have taken the others, so one that has
+    /// not been used since is asked before anybody gets it. Otherwise only one idle for 30 s is (§6 rule 6).
+    /// </summary>
+    long _lostAtMs = long.MinValue;
+
+    internal void Doubt() => Volatile.Write(ref _lostAtMs, Time.NowMs());
+
+    /// <summary>A connection of this pool was found lost, or closed under a run that did not stop, or its server did not answer in time.</summary>
+    internal event Action? Lost;
+
+    void FoundLost()
+    {
+        Doubt();
+        Lost?.Invoke();
+    }
+
+    /// <summary>Asks the server whether the connection still stands, for at most <see cref="AnswerLimit"/>, whatever the driver makes of its token.</summary>
+    async Task ValidateAsync(PhysicalConnection conn, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(AnswerLimit);
+        var asked = Provider.ValidateAsync(conn.Db, limit.Token);
+        try { await asked.WaitAsync(limit.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException)
+        {
+            _ = asked.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the limit
+            if (!ct.IsCancellationRequested)
+            {
+                FoundLost();
+                throw new TimeoutException($"no answer in {AnswerLimit.TotalSeconds:0} s");
+            }
+            // The borrower goes at once. While the question is still on the connection nobody else may have it: it is closed behind them.
+            if (!asked.IsCompleted) _ = DiscardAsync(conn);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // The simplest question there is was refused: SqlClient says why at once and closes the connection a moment later.
+            // Not where a Cancel stopped it, which SqlClient reports as an error too. A closed one is noticed where it is discarded.
+            if (conn.OpenAfter(ex) && !ct.IsCancellationRequested) FoundLost();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Undoes what earlier runs left on a connection only the caller sees (<see cref="IDbProvider.ResetAsync"/>). False = it still
+    /// holds that, or nobody knows: it must be closed. It never carries an open transaction here: such a connection is pinned to
+    /// its tab, or was closed when it came back (<see cref="ReturnAsync"/>).
+    /// </summary>
+    async Task<bool> TryResetAsync(PhysicalConnection conn, CancellationToken ct = default)
+    {
+        if (!Alive(conn))
+        {
+            FoundLost();
+            return false;
+        }
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(AnswerLimit);
+        // Awaited no longer than the limit, whatever the driver makes of the token.
+        Task<bool>? reset = null;
+        try
+        {
+            reset = Provider.ResetAsync(conn.Db, limit.Token);
+            var undone = await reset.WaitAsync(limit.Token).ConfigureAwait(false);
+            if (!conn.IsOpen) FoundLost();
+            else if (undone) conn.WasReset();
+            return undone && conn.IsOpen;
+        }
+        catch (Exception ex)
+        {
+            _ = reset?.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the limit
+            if (ct.IsCancellationRequested)
+            {
+                // The borrower goes at once; the connection, with nobody knowing how far the reset came, is closed behind it.
+                _ = DiscardAsync(conn);
+                throw;
+            }
+            log.LogInformation("Pool {Key}: a used connection could not be reset and is closed ({Message})", Key, ex.Message);
+            if (!conn.IsOpen || limit.IsCancellationRequested) FoundLost();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Resets, or closes, the idle connections that hold what a tab's runs surely left, where <paramref name="closed"/> says that the tab
+    /// is gone: a table it locked must not wait for the next borrower, who resets whatever else there is. Each is bounded by <see cref="AnswerLimit"/> and
+    /// <see cref="CloseLimit"/>; a borrower meanwhile finds the connection back in the pool, or its slot.
+    /// </summary>
+    internal async Task SettleAsync(Func<string, bool> closed)
+    {
+        List<PhysicalConnection> left;
+        lock (_gate)
+        {
+            left = _idle.FindAll(c => c is { Left: SessionTrace.Kept, StateOf: { } tab } && closed(tab));
+            foreach (var c in left)
+            {
+                _idle.Remove(c);
+                c.Move(ConnLifecycle.Idle, ConnLifecycle.Probing);
+            }
+        }
+        await Task.WhenAll(left.Select(async c =>
+        {
+            if (!await TryResetAsync(c).ConfigureAwait(false)) await DiscardAsync(c).ConfigureAwait(false);
+            else if (c.Move(ConnLifecycle.Probing, ConnLifecycle.Leased)) Return(c);
+        })).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// The Probing step: transport check, staleness validation (§6 rule 6) and database switch, on a connection no other
-    /// borrower can see. Returns it Leased, or null after discarding it (the caller loops for another).
+    /// borrower can see. Returns it Leased, or null after discarding it (the caller loops for another). <paramref name="reset"/>:
+    /// the server just answered a reset on it, which also read where it stands.
     /// </summary>
-    async Task<PhysicalConnection?> ProbeAsync(PhysicalConnection conn, string? db, bool fresh, CancellationToken ct)
+    async Task<PhysicalConnection?> ProbeAsync(PhysicalConnection conn, string? db, bool asOpened, bool fresh, bool reset, CancellationToken ct)
     {
-        // A connection whose SSH tunnel closed is dead even if the driver has not noticed yet.
-        if (!conn.IsOpen || transportAlive?.Invoke(conn.Db) == false)
+        // A Cancel does not wait for a close (<see cref="CloseLimit"/>): that goes on, and frees the slot when it ends.
+        if (!Alive(conn))
         {
-            await DiscardAsync(conn).ConfigureAwait(false);
+            await DiscardAsync(conn).WaitAsync(ct).ConfigureAwait(false);
             return null;
         }
         try
@@ -289,20 +461,27 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
             {
                 try
                 {
-                    if (Time.NowMs() - conn.LastUsedMs > 30_000) await Provider.ValidateAsync(conn.Db, ct).ConfigureAwait(false);
+                    if (!reset && (Time.NowMs() - conn.LastUsedMs > 30_000 || conn.LastUsedMs <= Volatile.Read(ref _lostAtMs))) await ValidateAsync(conn, ct).ConfigureAwait(false);
                     // The driver may have reconnected underneath (SqlClient resiliency): the identity is read again then.
                     if (onReuse != null) await onReuse(conn, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     log.LogInformation("Pool {Key}: stale connection dropped ({Message})", Key, ex.Message);
-                    await DiscardAsync(conn).ConfigureAwait(false);
+                    conn.OpenAfter(ex);
+                    await DiscardAsync(conn).WaitAsync(ct).ConfigureAwait(false);
                     return null;
                 }
             }
             // Where the server does not report a USE, the driver's word is worth nothing on a connection somebody had before: a tab ran in
-            // the database another one had switched to (TiDB, 2026-12-16).
-            if (db != null && !Provider.DatabaseScopedConnections && (!fresh && Provider.Traits.DatabaseNotReported ||
+            // the database another one had switched to (TiDB, 2026-12-16). So it is asked, or told, unless a reset just did.
+            var unsure = !fresh && !reset && Provider.Traits.DatabaseNotReported;
+            if (asOpened && !fresh && !StandsWhereOpened(conn, unsure ? await Provider.ReadDatabaseAsync(conn.Db, ct).ConfigureAwait(false) : Provider.CurrentDatabase(conn.Db)))
+            {
+                await DiscardAsync(conn).WaitAsync(ct).ConfigureAwait(false);
+                return null;
+            }
+            if (db != null && !Provider.DatabaseScopedConnections && (unsure ||
                 !string.Equals(Provider.CurrentDatabase(conn.Db), db, StringComparison.Ordinal)))
                 await Provider.ChangeDatabaseAsync(conn.Db, db, ct).ConfigureAwait(false);
         }
@@ -349,14 +528,19 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         lock (_gate)
         {
             if (conn.State != ConnLifecycle.Leased) return;
-            while (_waiters.First is { } node)
+            if (!_closed)
             {
-                _waiters.RemoveFirst();
-                if (node.Value.TrySetResult(new Grant(conn))) return; // stays Leased: the waiter owns it now
+                while (_waiters.First is { } node)
+                {
+                    _waiters.RemoveFirst();
+                    if (node.Value.TrySetResult(new Grant(conn))) return; // stays Leased: the waiter owns it now
+                }
+                conn.Move(ConnLifecycle.Leased, ConnLifecycle.Idle);
+                _idle.Add(conn);
+                return;
             }
-            conn.Move(ConnLifecycle.Leased, ConnLifecycle.Idle);
-            _idle.Add(conn);
         }
+        _ = DiscardAsync(conn); // CloseAllAsync came between: nobody looks at this pool's idle connections any more
     }
 
     /// <summary>
@@ -374,10 +558,13 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
             limit.CancelAfter(TimeSpan.FromSeconds(5));
             state = await Provider.Transactions.StateAsync(conn.Db, limit.Token).ConfigureAwait(false);
+            // The driver may have reconnected under the helper: until its new identity is known, nobody may kill anything (§6 rule 7).
+            if (state == TxState.None && onReuse != null) await onReuse(conn, limit.Token).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
-            log.LogInformation("Pool {Key}: transaction state unreadable on return, connection dropped ({Message})", Key, ex.Message);
+            log.LogInformation("Pool {Key}: transaction state or identity unreadable on return, connection dropped ({Message})", Key, ex.Message);
+            conn.OpenAfter(ex);
             state = TxState.Unknown;
         }
         if (state != TxState.None)
@@ -405,6 +592,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         if (!conn.MoveToDiscarded()) return;
         lock (_gate) _idle.Remove(conn);
         conn.LeasedBy = null;
+        if (!conn.IsOpen) FoundLost();
         await CloseAsync(conn).ConfigureAwait(false);
         ReleaseSlot();
     }

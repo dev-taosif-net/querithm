@@ -317,6 +317,9 @@ public sealed class CockroachDbProvider : IDbProvider
         });
     }
 
+    /// <summary><c>system</c>: every cluster has it, nobody can drop it, and any user may connect to it. There is no template1, and 26.2 refuses nobody for CONNECT.</summary>
+    public string? ListingDatabaseAfter(Exception refused) => _pg.ListingDatabaseAfter(refused) != null ? "system" : null;
+
     /// <summary>Every database the login may connect to; <c>system</c> and <c>postgres</c> are the cluster's own.</summary>
     public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct) =>
         await CockroachDbErrors.ReadAsync(async t =>
@@ -330,6 +333,10 @@ public sealed class CockroachDbProvider : IDbProvider
         }, ct).ConfigureAwait(false);
 
     public Task ValidateAsync(DbConnection connection, CancellationToken ct) => _pg.ValidateAsync(connection, ct);
+
+    public SessionTrace LeavesOnSession(string text) => PgSessionTrace.Read(text, cockroach: true);
+    /// <summary>DISCARD ALL, as on PostgreSQL (measured on 26.2: settings, role, temporary tables and prepared statements go).</summary>
+    public Task<bool> ResetAsync(DbConnection connection, CancellationToken ct) => _pg.ResetAsync(connection, ct);
 
     /// <summary>Npgsql's CancelRequest, out of band; CockroachDB serves it on the node the connection reached (§7 step 4).</summary>
     public void Cancel(DbCommand command) => command.Cancel();

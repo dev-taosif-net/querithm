@@ -106,6 +106,23 @@ public class SshIntegrationTests
         Assert.True((await h.Rpc.ProfileTest(new ProfileTestParams { Profile = p, Secret = TestHost.PgPassword })).Ok);
     }
 
+    /// <summary>Nothing listens on that port behind the real bastion, as when the database server is stopped.</summary>
+    [IntegrationTheory]
+    [InlineData(Engine.Mssql), InlineData(Engine.Pg), InlineData(Engine.MySql), InlineData(Engine.Oracle), InlineData(Engine.ClickHouse), InlineData(Engine.CockroachDb), InlineData(Engine.TiDb), InlineData(Engine.Cassandra)]
+    public async Task A_server_that_is_down_behind_the_bastion_is_named_the_same_on_every_engine(Engine engine)
+    {
+        await using var h = new TestHost(Querithm.Host.EngineSetup.Providers(Directory.CreateTempSubdirectory("qssh-down-").FullName));
+        var p = new Profile
+        {
+            Id = "", Name = "down", Engine = engine, Host = "postgres", Port = 1, Username = "u", TimeoutS = 5, Ssh = Bastion(), DatabaseDefault = engine == Engine.Oracle ? "FREEPDB1" : null,
+            Auth = engine == Engine.Mssql ? AuthKind.Sql : AuthKind.Password, TlsMode = engine == Engine.Mssql ? TlsMode.Mandatory : TlsMode.Disable, TrustCert = engine == Engine.Mssql,
+        };
+        var first = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = p, Secret = "x" });
+        await h.Rpc.SshTrustHostKey(first.UntrustedHostKey!);
+        var test = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = p, Secret = "x" });
+        Assert.Equal("The connection closed before postgres:1 answered. The SSH server may not reach that address: check the host and the port as the SSH server knows them, and that the server is running.", test.Error);
+    }
+
     [IntegrationTheory(LinuxOnly = true), MemberData(nameof(Engines))]
     public async Task The_forward_is_loopback_only_and_drops_other_programs(string engine)
     {

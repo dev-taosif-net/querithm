@@ -323,6 +323,89 @@ public class ConnectionLifecycleTests
         Assert.Equal(2, pool.IdleCount);
     }
 
+    /// <summary>
+    /// 2026-12-25: a network loss took every connection of the pool, the run that met it lost its own, and the next run was handed another dead
+    /// one, since only a connection idle for 30 s was asked first.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task After_one_connection_was_lost_the_others_are_asked_before_they_are_handed_out(bool othersLost)
+    {
+        var provider = new FakeDbProvider();
+        var pool = NewPool(provider, max: 4);
+        var lost = await pool.BorrowAsync(null, null, CancellationToken.None);
+        var idle = await pool.BorrowAsync(null, null, CancellationToken.None);
+        pool.Return(idle);
+        var asked = 0;
+        provider.OnValidate = (_, _) => { asked++; return othersLost ? Task.FromException(new InvalidOperationException("dead")) : Task.CompletedTask; };
+        pool.Return(await pool.BorrowAsync(null, null, CancellationToken.None));
+        Assert.Equal(0, asked); // just used, and nothing happened: not asked
+
+        lost.Db.Close();
+        await pool.ReturnAsync(lost);
+        var next = await pool.BorrowAsync(null, null, CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(1, asked);
+        Assert.Equal(othersLost, !ReferenceEquals(idle, next));
+        await Task.Delay(5); // past the millisecond of the loss
+        pool.Return(next);
+        pool.Return(await pool.BorrowAsync(null, null, CancellationToken.None));
+        Assert.Equal(1, asked); // it has been used since
+        await pool.CloseAllAsync();
+    }
+
+    /// <summary>PostgreSQL and CockroachDB have a pool per database: the loss in one says as much about the others of that profile.</summary>
+    [Fact]
+    public async Task A_loss_makes_the_profiles_other_pools_ask_too()
+    {
+        await using var rig = new Rig();
+        rig.Provider.DatabaseScopedConnections = true;
+        var one = rig.Sessions.PoolFor(rig.Profile, rig.Provider, "one");
+        var two = rig.Sessions.PoolFor(rig.Profile, rig.Provider, "two");
+        var lost = await one.BorrowAsync(null, null, CancellationToken.None);
+        two.Return(await two.BorrowAsync(null, null, CancellationToken.None));
+        var asked = 0;
+        rig.Provider.OnValidate = (_, _) => { asked++; return Task.CompletedTask; };
+        lost.Db.Close();
+        await one.ReturnAsync(lost);
+        two.Return(await two.BorrowAsync(null, null, CancellationToken.None));
+        Assert.Equal(1, asked);
+    }
+
+    /// <summary>A server that takes the question and never answers (a network that swallows packets), with a driver deaf to its token.</summary>
+    [Fact]
+    public async Task A_connection_whose_server_never_answers_the_question_is_replaced_after_the_limit()
+    {
+        var provider = new FakeDbProvider();
+        var pool = NewPool(provider, max: 1);
+        pool.AnswerLimit = TimeSpan.FromMilliseconds(50);
+        var old = await pool.BorrowAsync(null, null, CancellationToken.None);
+        pool.Return(old);
+        old.LastUsedMs -= 31_000;
+        provider.OnValidate = (_, _) => Task.Delay(Timeout.Infinite, CancellationToken.None);
+        var got = await pool.BorrowAsync(null, null, CancellationToken.None).WaitAsync(Wait);
+        Assert.NotSame(old, got);
+        Assert.Equal((1, 1), (pool.Total, ((FakeDbConnection)old.Db).DisposeCount));
+        pool.Return(got);
+        await pool.CloseAllAsync();
+    }
+
+    /// <summary>O2 for helpers: a driver that reconnected under a metadata read left a connection nobody knew, and every kill was refused until it was borrowed again.</summary>
+    [Fact]
+    public async Task A_driver_reconnect_under_a_helper_is_identified_when_the_connection_comes_back()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Activity = new FakeActivity();
+        var conn = await rig.Pool.BorrowAsync(null, null, CancellationToken.None, "metadata");
+        var db = (FakeDbConnection)conn.Db;
+        db.Reconnect();
+        Assert.True(rig.Sessions.Registry.HasReconnected());
+        await rig.Pool.ReturnAsync(conn);
+        Assert.False(rig.Sessions.Registry.HasReconnected());
+        Assert.Equal(db.Spid, rig.Sessions.Registry.KeyOf(db)!.Id);
+        Assert.Equal((1, 0), (rig.Pool.IdleCount, db.DisposeCount));
+    }
+
     [Fact]
     public async Task Returning_a_connection_twice_never_lets_two_borrowers_share_it()
     {

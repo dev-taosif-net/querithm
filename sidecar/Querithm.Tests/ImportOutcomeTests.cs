@@ -1,6 +1,7 @@
 using System.Data.Common;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
+using Querithm.Core.Sessions;
 using Querithm.Providers.Postgres;
 using Querithm.Providers.SqlServer;
 using Querithm.Tests.Fakes;
@@ -44,7 +45,7 @@ public sealed class ImportOutcomeTests : IDisposable
 
     async Task<ImportProgressEvent> ImportAsync(string engine, Func<FakeDbCommand, Exception?> onTx, ImportRunOptions? options = null, int rows = 3,
         Func<ITransactionControl, ITransactionControl>? transactions = null, Func<Exception, bool>? outcomeUnknown = null,
-        bool cancelsOnlyThroughProvider = false, int? commandTimeoutS = null, Func<Exception, bool>? connectionGone = null)
+        bool cancelsOnlyThroughProvider = false, int? commandTimeoutS = null, Func<Exception, bool>? connectionGone = null, Action<PhysicalConnection>? inTransaction = null, bool identity = false)
     {
         await using var h = new TestHostWithFake();
         (h.Provider.OutcomeUnknownImpl, h.Provider.ConnectionGoneImpl) = (outcomeUnknown, connectionGone);
@@ -61,9 +62,10 @@ public sealed class ImportOutcomeTests : IDisposable
         var p = await h.Rpc.ProfileSave(new Profile { Id = "", Name = "dev", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u", CommandTimeoutS = commandTimeoutS });
         var s = await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = "x", Database = "db" });
         h.Services.Metadata.Store.ApplyRefresh(p.Id, "db", true, [new ObjectStamp(1, schema, "items", ObjectKind.Table, 1, null)], [],
-            new MetadataBundle([new ColumnRow(1, 1, "id", engine == "pg" ? "integer" : "int", null, null, null, false, false, false, null),
+            new MetadataBundle([new ColumnRow(1, 1, "id", engine == "pg" ? "integer" : "int", null, null, null, false, identity, false, null),
                                 new ColumnRow(1, 2, "name", "varchar", 20, null, null, true, false, false, null)], [], [], []), "16");
         h.Services.Metadata.Cache.Invalidate(p.Id, "db");
+        if (inTransaction != null) await h.Rpc.TxBegin(new SessionRef { SessionId = s.SessionId });
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = s.SessionId, InspectionId = ins.InspectionId, FileToken = "tok", FilePath = file, Schema = schema, Table = "items", Options = options });
         Assert.NotNull(run.JobId);
         var deadline = DateTime.UtcNow.AddSeconds(15);
@@ -73,7 +75,24 @@ public sealed class ImportOutcomeTests : IDisposable
             Assert.True(DateTime.UtcNow < deadline, "the import did not finish");
             await Task.Delay(20);
         }
+        inTransaction?.Invoke(h.Services.Sessions.Get(s.SessionId).Pinned!);
         return done;
+    }
+
+    /// <summary>
+    /// An import that keeps the file's identity values inside the tab's own transaction turns IDENTITY_INSERT on around its rows. Cut short it
+    /// may leave that on, so the connection goes to nobody else after the commit; without identity values, or an identity column, nothing is set.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    public async Task An_import_that_keeps_identity_values_in_a_transaction_marks_the_connection(bool keep, bool identity, bool marks)
+    {
+        string? tab = null;
+        var done = await ImportAsync("mssql", _ => null, new ImportRunOptions { KeepIdentity = keep }, inTransaction: c => tab = c.StateOf, identity: identity);
+        Assert.Null(done.Error);
+        Assert.Equal(marks, tab != null);
     }
 
     [Theory, MemberData(nameof(Engines))]

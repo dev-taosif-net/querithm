@@ -110,11 +110,11 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         }
         catch (CassandraConnectionLostException ex) when (_started)
         {
-            throw new CassandraConnectionLostException("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", false, ex);
+            throw new CassandraConnectionLostException("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", false, ex) { TunnelClosed = ex.TunnelClosed };
         }
         catch (CassandraConnectionLostException ex) when (command.Batch && ex.MayHaveRun)
         {
-            throw new CassandraConnectionLostException($"{ex.Message} {CassandraErrors.PartOfBatch}", true, ex);
+            throw new CassandraConnectionLostException($"{ex.Message} {CassandraErrors.PartOfBatch}", true, ex) { TunnelClosed = ex.TunnelClosed };
         }
         // A reply came, so the statement ran, whatever the reply says. A later page belongs to a read.
         catch (CassandraProtocolException ex) { (ex.MayHaveRun, ex.Batch) = (!_started, command.Batch && !_started); throw; }

@@ -100,7 +100,9 @@ public sealed class FakeDbConnection : DbConnection
         ? throw new InvalidOperationException("Connection open, connector closed")
         : _state;
     public override void ChangeDatabase(string databaseName) { DatabaseName = databaseName; MovedTo = null; }
-    public override void Close() => Closed();
+    /// <summary>Runs first in Close: a driver whose close takes its time.</summary>
+    public Action? OnClose { get; set; }
+    public override void Close() { OnClose?.Invoke(); Closed(); }
     /// <summary>Says that it closed, as the drivers do: the session manager gives back what it held for the connection (§7 "A thread for Cancel").</summary>
     void Closed()
     {
@@ -399,6 +401,24 @@ public sealed class FakeDbProvider : IDbProvider
         return r;
     }
 
+    /// <summary>What a run's text leaves on its connection (§6 rule 8); nothing unless a test says so.</summary>
+    public Func<string, SessionTrace> Leaves { get; set; } = _ => SessionTrace.None;
+    public SessionTrace LeavesOnSession(string text) => Leaves(text);
+    /// <summary>This fake engine's reset; null = it has none (SQL Server, Oracle).</summary>
+    public Func<FakeDbConnection, CancellationToken, Task<bool>>? OnReset { get; set; }
+
+    public async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        FakeDbInvariants.CheckNoLock("reset");
+        if (OnReset is not { } reset) return false;
+        ((FakeDbConnection)connection).Log.Enqueue("RESET");
+        return await reset((FakeDbConnection)connection, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The server's word, which a USE the driver never heard of has moved.</summary>
+    public Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) =>
+        Task.FromResult(((FakeDbConnection)connection).RunsIn is { Length: > 0 } now ? now : null);
+
     public Exception? ChangeDatabaseError { get; set; }
 
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
@@ -466,14 +486,17 @@ public sealed class FakeDbProvider : IDbProvider
     {
         public void Dispose() => done();
     }
-    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => [new ProviderMessage(Severity.Error, ex.Message)];
+    /// <summary>Set by tests: the translation itself fails.</summary>
+    public Exception? TranslateFails { get; set; }
+    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => TranslateFails is { } fail ? throw fail : [new ProviderMessage(Severity.Error, ex.Message)];
 
     /// <summary>Which errors say the write's outcome is unknown (CockroachDB's 40003); null = the interface's default.</summary>
     public Func<Exception, bool>? ConnectionGoneImpl { get; set; }
     public bool ConnectionGone(Exception ex) => ConnectionGoneImpl?.Invoke(ex) ?? false;
     public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
     public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
-    public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);
+    public (string? Before, string? After) OptionsSql { get; set; }
+    public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => OptionsSql;
     public void AddParameter(DbCommand command, QueryParameter parameter)
     {
         var p = command.CreateParameter();
