@@ -40,7 +40,7 @@ public class TornCatalogReadTests
                 "indexes" when here && index => Rows(["late", "PRIMARY", 0, "id"]),
                 // One key into another database: counted like the rest, though the snapshot leaves it out.
                 "fks" when here && fk => Rows(["late", "fk_up", "up", "db", "late", "id"], ["late", "fk_out", "up", "elsewhere", "t", "id"]),
-                "last" when here => Rows(["late", "rel", comment, index ? 1L : 0L, fk ? 2L : 0L]),
+                "last" when here => Rows([["late", "rel", comment, null], .. index ? new object?[][] { ["late", "index", null, 1L] } : [], .. fk ? new object?[][] { ["late", "fk", null, 2L] } : []]),
                 _ => Rows(),
             });
         });
@@ -107,6 +107,36 @@ public class TornCatalogReadTests
             Assert.Empty(details.Columns); // what MetadataService reads again by itself
             Assert.Empty(details.Indexes);
         }
+    }
+
+    /// <summary>
+    /// MariaDB on Linux: T1 and t1 are two tables, and its catalog finds both for either name. Counted together they had two index
+    /// parts where the read had found one each, so both were read three times at every refresh, and never settled.
+    /// </summary>
+    [Fact]
+    public async Task MySql_two_tables_whose_names_differ_only_in_case_are_whole()
+    {
+        var reads = 0;
+        await using var c = new FakeDbConnection((cmd, _) =>
+        {
+            var sql = cmd.CommandText;
+            FakeResult Rows(params object?[][] rows) => new([FakeResult.Table(Cells[..(rows.Length > 0 ? rows[0].Length : 1)], rows)]);
+            if (sql == "SELECT DATABASE()") return Task.FromResult(FakeResult.Value("db"));
+            if (sql.Contains("information_schema.TABLES", StringComparison.Ordinal))
+                return Task.FromResult(sql.Contains("s.TABLE_NAME = t.TABLE_NAME", StringComparison.Ordinal) ? Rows(["T1", "rel", null, 2L, 0L], ["t1", "rel", null, 2L, 0L])
+                    : sql.Contains("GROUP BY CAST(TABLE_NAME AS BINARY)", StringComparison.Ordinal) ? Rows(["T1", "rel", null, null], ["t1", "rel", null, null], ["T1", "index", null, 1L], ["t1", "index", null, 1L])
+                    : Rows(["T1", "rel", null, null], ["t1", "rel", null, null], ["T1", "index", null, 2L]));
+            if (sql.Contains("information_schema.COLUMNS", StringComparison.Ordinal))
+            {
+                reads++;
+                return Task.FromResult(Rows(["T1", 1, "id", "int", null, 10, 0, "NO", "", null, "", ""], ["t1", 1, "id", "int", null, 10, 0, "NO", "", null, "", ""]));
+            }
+            return Task.FromResult(sql.Contains("information_schema.STATISTICS", StringComparison.Ordinal) ? Rows(["T1", "PRIMARY", 0, "id"], ["t1", "PRIMARY", 0, "id"]) : Rows());
+        });
+        var details = await new MySqlMetadata().GetDetailsAsync(c, [MySqlMetadata.IdOf("db", "rel", "T1"), MySqlMetadata.IdOf("db", "rel", "t1")], default);
+        Assert.Equal(2, details.Indexes.Count);
+        Assert.Empty(details.ReadAgain!);
+        Assert.Equal(1, reads);
     }
 
     /// <summary>One table whose marker never changes; its index is missing in the first <paramref name="torn"/> reads.</summary>

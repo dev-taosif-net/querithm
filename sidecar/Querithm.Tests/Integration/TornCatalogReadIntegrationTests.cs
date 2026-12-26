@@ -50,6 +50,14 @@ public class TornCatalogReadIntegrationTests
             if (engine != "mariadb") await Exec(admin, Func);
             if (engine != "tidb") await Exec(admin, "CREATE TABLE words (t TEXT, FULLTEXT KEY (t)) ENGINE = MyISAM");
 
+            // Two tables whose names differ only in case, where the server keeps them apart: each counted for itself.
+            await using (var cased = admin.CreateCommand())
+            {
+                cased.CommandText = "SELECT @@lower_case_table_names";
+                if (engine != "tidb" && Convert.ToInt32(await cased.ExecuteScalarAsync()) == 0)
+                    await Exec(admin, "CREATE TABLE Twin (id INT PRIMARY KEY)", "CREATE TABLE twin (id INT PRIMARY KEY, up INT, KEY (up), FOREIGN KEY (up) REFERENCES Twin (id))");
+            }
+
             // Nobody in between: everything fits together, also what a login may see a part of only (one column of a table).
             foreach (var (name, pass) in new[] { ("root", password), ("q_torn_u", secret) })
             {

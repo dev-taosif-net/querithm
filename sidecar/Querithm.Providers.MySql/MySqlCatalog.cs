@@ -128,12 +128,9 @@ public class MySqlMetadata : IMetadataProvider
     protected virtual IReadOnlyCollection<string>? NamesOf(string schema, IReadOnlyList<long> objectIds) => null;
 
     /// <summary>" AND TABLE_NAME IN (@n0, …)" with its parameters, or "" without names; values are parameters, never text.</summary>
-    static string NameFilter(DbCommand cmd, IReadOnlyCollection<string>? names) => NameFilters(cmd, names)("TABLE_NAME");
-
-    /// <summary>The same for several places of one statement, which share the parameters: a function from the column to its condition.</summary>
-    static Func<string, string> NameFilters(DbCommand cmd, IReadOnlyCollection<string>? names)
+    static string NameFilter(DbCommand cmd, IReadOnlyCollection<string>? names)
     {
-        if (names == null) return _ => "";
+        if (names == null) return "";
         var marks = new List<string>(names.Count);
         foreach (var n in names)
         {
@@ -143,19 +140,22 @@ public class MySqlMetadata : IMetadataProvider
             cmd.Parameters.Add(p);
             marks.Add(p.ParameterName);
         }
-        var list = string.Join(", ", marks);
-        return column => $" AND {column} IN ({list})";
+        return $" AND TABLE_NAME IN ({string.Join(", ", marks)})";
     }
 
     /// <summary>
-    /// What the last of the detail reads says of every relation: its description, and how many index parts and foreign key columns it has.
-    /// A table is named first and its parts counted after, so that one gone while its indexes were read is either not here or has more.
+    /// What the last of the detail reads says of every relation: its description ('rel'), and how many index parts ('index') and foreign
+    /// key columns ('fk') it has. The tables are named first and their parts counted after, so that one gone while its indexes were read is
+    /// either not here or has more. Each catalog table is read once: MariaDB fills one again for every run of a subquery that names it. The
+    /// counts go by the name's bytes: MariaDB's catalog compares names without case, also where T1 and t1 are two tables.
     /// </summary>
-    protected virtual string LastLookSql(Func<string, string> named) => $"""
-        SELECT t.TABLE_NAME, 'rel', CASE WHEN t.TABLE_TYPE <> 'VIEW' THEN t.TABLE_COMMENT END,
-               (SELECT COUNT(*) FROM information_schema.STATISTICS s WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME),
-               (SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE k WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME AND k.REFERENCED_TABLE_NAME IS NOT NULL)
-        FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE(){named("t.TABLE_NAME")}
+    static string LastLookSql(string named) => $"""
+        SELECT TABLE_NAME, 'rel', CASE WHEN TABLE_TYPE <> 'VIEW' THEN TABLE_COMMENT END, NULL FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE(){named}
+        UNION ALL
+        SELECT MIN(TABLE_NAME), 'index', NULL, COUNT(*) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE(){named} GROUP BY CAST(TABLE_NAME AS BINARY)
+        UNION ALL
+        SELECT MIN(TABLE_NAME), 'fk', NULL, COUNT(*) FROM information_schema.KEY_COLUMN_USAGE
+         WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL{named} GROUP BY CAST(TABLE_NAME AS BINARY)
         """;
 
     /// <summary>How often a table that was replaced between two of the reads is read again at once, before the next refresh has to.</summary>
@@ -284,24 +284,30 @@ public class MySqlMetadata : IMetadataProvider
         {
             var reads = new List<string>(2);
             // Last of all, and not before: what it says of a table's parts is compared with what the reads above found.
-            if (relations) reads.Add(LastLookSql(NameFilters(cmd, names)));
+            if (relations) reads.Add(LastLookSql(NameFilter(cmd, names)));
             if (modules) reads.Add("""
-                SELECT ROUTINE_NAME, CASE ROUTINE_TYPE WHEN 'PROCEDURE' THEN 'proc' ELSE 'func' END, ROUTINE_COMMENT, NULL, NULL FROM information_schema.ROUTINES
+                SELECT ROUTINE_NAME, CASE ROUTINE_TYPE WHEN 'PROCEDURE' THEN 'proc' ELSE 'func' END, ROUTINE_COMMENT, NULL FROM information_schema.ROUTINES
                  WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_COMMENT IS NOT NULL AND ROUTINE_COMMENT <> ''
                 """);
             cmd.CommandText = string.Join("\nUNION ALL\n", reads);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            var there = new HashSet<long>();
+            var counts = new Dictionary<(long, string), long>();
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
-                var id = IdOf(schema, r.GetString(1), r.GetString(0));
+                var kind = r.GetString(1);
+                var counted = kind is "index" or "fk";
+                var id = IdOf(schema, counted ? "rel" : kind, r.GetString(0));
                 if (!wanted.Contains(id)) continue;
+                if (counted) counts[(id, kind)] = Convert.ToInt64(r.GetValue(3), CultureInfo.InvariantCulture);
+                else if (kind == "rel") there.Add(id);
                 if (!r.IsDBNull(2) && r.GetString(2) is { Length: > 0 } comment) comments.Add(new ObjectNote(id, comment));
-                if (!r.IsDBNull(3) && parts.TryGetValue(id, out var found) && Count(r, 3) == found.Index && Count(r, 4) == found.Fk) parts.Remove(id);
             }
+            foreach (var id in there)
+                if (parts.TryGetValue(id, out var found) && counts.GetValueOrDefault((id, "index")) == found.Index && counts.GetValueOrDefault((id, "fk")) == found.Fk)
+                    parts.Remove(id);
         }
         return (new MetadataBundle(columns, parms, indexes, fks, Comments: comments), parts.ToDictionary(x => x.Key, x => x.Value.Name));
-
-        static long Count(DbDataReader r, int i) => r.IsDBNull(i) ? 0 : Convert.ToInt64(r.GetValue(i), CultureInfo.InvariantCulture);
     }
 
     static string ShowCreateKind(ObjectKind k) => k switch
