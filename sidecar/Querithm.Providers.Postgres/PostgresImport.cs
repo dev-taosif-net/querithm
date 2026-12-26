@@ -198,9 +198,11 @@ public sealed class PostgresBulkLoader : IBulkLoader
     /// outcome). <paramref name="abortAnswerLimit"/>: how an aborted COPY ends there — CockroachDB never answers a CopyFail
     /// mid-stream (measured v26.2.13: no answer in 15 s), so inside a transaction it is ended normally (CopyDone) for the
     /// caller to roll back, in batches mode with CopyFail. The writer's own timeout is set to this, so the driver breaks the
-    /// connector when no answer comes; the end is waited for at most twice this, then the connection is closed as a last resort
-    /// (bounded too: at most three times this in all; 18 ms measured on TLS). The server rolls back and the caller's undo
+    /// connector when no answer comes; the end is waited for at most twice this, then the driver's limit is cut to next to
+    /// nothing as a last resort (bounded too: at most three times this in all). The server rolls back and the caller's undo
     /// abandons the connection. A connector already broken (the timeout cannot be set) skips all this: its error goes up.
+    /// Without it (PostgreSQL) an aborted COPY always ends with CopyFail, waited for as long as <see cref="FailAnswerLimit"/>
+    /// says; only inside the user's own transaction, which a broken connection would take along, without a limit.
     /// </summary>
     internal PostgresBulkLoader(ITransactionControl transactions, TimeSpan? abortAnswerLimit = null)
     {
@@ -236,6 +238,9 @@ public sealed class PostgresBulkLoader : IBulkLoader
     /// </summary>
     static async Task CopyAsync(NpgsqlConnection conn, BulkTarget target, IBulkRows rows, int? commitEvery, BulkTransaction tx, TimeSpan? abortAnswerLimit, CancellationToken ct)
     {
+        var endNormally = abortAnswerLimit != null && commitEvery == null;
+        abortAnswerLimit ??= tx.Mode == BulkTxMode.Caller ? null : FailAnswerLimit;
+        var bytes = new byte[WriteSize];
         var copy = $"COPY {PostgresImport.Q(target.Schema)}.{PostgresImport.Q(target.Table)} ({string.Join(", ", target.Columns.Select(c => PostgresImport.Q(c.Name)))}) FROM STDIN (FORMAT csv)";
         var bytea = target.Columns.Select(c => PostgresDataEdit.BaseName(c.Type) == "bytea").ToArray();
         long sent = 0;
@@ -244,6 +249,9 @@ public sealed class PostgresBulkLoader : IBulkLoader
         {
             long inChunk = 0;
             var writer = (NpgsqlCopyTextWriter)await conn.BeginTextImportAsync(copy, ct).ConfigureAwait(false);
+            // The rows go to the stream under the text writer: .NET runs a derived StreamWriter's WriteAsync as a synchronous
+            // write on another thread, which no token ends (measured: a cancel left a write the server did not take running).
+            var stream = writer.BaseStream;
             var aborted = false;
             var endedByAbort = false;
             // A cancel reaches a row's write only WriteCancelDelay later: Npgsql breaks the connector when one lands while a
@@ -276,7 +284,7 @@ public sealed class PostgresBulkLoader : IBulkLoader
                     }
                     if (bad != null) { rows.Reject(bad); continue; }
                     line.Append('\n');
-                    await writer.WriteAsync(line.ToString().AsMemory(), writeCancel.Token).ConfigureAwait(false);
+                    await SendAsync(stream, line.ToString(), bytes, writeCancel.Token).ConfigureAwait(false);
                     sent++;
                     inChunk++;
                     if (sent % 10_000 == 0) rows.Loaded(sent, false);
@@ -297,18 +305,18 @@ public sealed class PostgresBulkLoader : IBulkLoader
                     endedByAbort = true; // the writer is not disposed again below: its end may still run on its own task
                     // The driver's own read / write timeout (set above) breaks the connector on this same flow when no answer
                     // comes (review round 3: closing it from another thread instead left two reads blocked forever on a
-                    // plain-TCP connection; with TLS the second read fails at once). The end is given twice the limit, so the
-                    // driver goes first; a concurrent close, bounded too, is only the last resort (at most three limits in all).
-                    // On a task of its own: the text writer's DisposeAsync finishes the COPY synchronously (StreamWriter calls the
-                    // stream's Dispose; review round 2), so the CopyDone goes through the raw stream's real async dispose.
-                    var end = commitEvery == null
-                        ? Task.Run(async () => { await writer.FlushAsync().ConfigureAwait(false); await writer.BaseStream.DisposeAsync().ConfigureAwait(false); })
-                        : writer.CancelAsync();
+                    // plain-TCP connection). The end is given twice the limit, so the driver goes first. It has not ended by
+                    // then when the server keeps sending messages (notices), each of which starts the driver's limit again: the
+                    // limit is then cut to 1 ms, so the read after the next message breaks the connector, again on its own flow.
+                    // Closing the connection there did not end it: the close cancels the COPY once more and waits for the same
+                    // answer (PostgresBulkLoaderTests).
+                    // The text writer's DisposeAsync finishes the COPY synchronously (StreamWriter calls the stream's Dispose;
+                    // review round 2), so the CopyDone goes through the raw stream's real async dispose, which flushes first.
+                    var end = endNormally ? stream.DisposeAsync().AsTask() : writer.CancelAsync();
                     if (await Task.WhenAny(end, Task.Delay(limit + limit)).ConfigureAwait(false) != end)
                     {
-                        var broken = Task.Run(async () => await conn.DisposeAsync().ConfigureAwait(false));
-                        _ = broken.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the bound
-                        await Task.WhenAny(broken, Task.Delay(limit)).ConfigureAwait(false); // breaking it measured 18 ms on TLS
+                        TrySetTimeout(writer, TimeSpan.FromMilliseconds(1));
+                        await Task.WhenAny(end, Task.Delay(limit)).ConfigureAwait(false);
                     }
                     if (end.IsCompleted) try { await end.ConfigureAwait(false); } catch { /* the COPY's own error, or its connection was broken */ }
                     else _ = end.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed later, never awaited past the bound
@@ -328,6 +336,31 @@ public sealed class PostgresBulkLoader : IBulkLoader
             rows.Loaded(sent, commitEvery != null);
         }
     }
+
+    /// <summary>
+    /// How long PostgreSQL has to answer the CopyFail of an aborted COPY (it does at once, unless the COPY waits for a lock)
+    /// before the connection is broken. Nothing is lost by it: the rows are rolled back either way.
+    /// </summary>
+    internal static readonly TimeSpan FailAnswerLimit = TimeSpan.FromSeconds(5);
+
+    /// <summary>Bytes handed to the stream at a time: they fit the driver's write buffer (8,192), so they are gathered there and its limits apply to every flush.</summary>
+    const int WriteSize = 8_000;
+
+    /// <summary>One row's text as UTF-8; text that is no valid Unicode throws, as the text writer did.</summary>
+    static async ValueTask SendAsync(Stream stream, string text, byte[] bytes, CancellationToken ct)
+    {
+        var encoder = Utf8.GetEncoder();
+        var at = 0;
+        bool all;
+        do
+        {
+            encoder.Convert(text.AsSpan(at), bytes, flush: true, out var chars, out var used, out all);
+            at += chars;
+            await stream.WriteAsync(bytes.AsMemory(0, used), ct).ConfigureAwait(false);
+        } while (!all);
+    }
+
+    static readonly UTF8Encoding Utf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     /// <summary>How long after a cancel a row's write that has not ended is cut short (which breaks the connection).</summary>
     internal static readonly TimeSpan WriteCancelDelay = TimeSpan.FromSeconds(2);
