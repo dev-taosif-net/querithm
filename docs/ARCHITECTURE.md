@@ -1201,9 +1201,9 @@ export hold the same. Copy and Ctrl+C, the exports, the viewer, compare, fill, D
 whole value (`text`). The quick filter and the sort read only the start (OPEN-ITEMS). (SQLite's blobs come as hex text and are drawn like text.)
 One copy takes at most 64 million characters of binary and of staged values (`MAX_COPY_CHARS`, 32 MB of bytes); more is refused with a
 toast, for Ctrl+C and Ctrl+X in a listener that runs before Glide's own. One Duplicate copies at most 1,000 rows and 48 MB
-(`MAX_DUPLICATE_BYTES`, counted as Apply counts a request). A value that the sidecar cut is copied and exported as
-far as the grid has it, a binary one with `…` at its end; the copy and the saved file say how many such values they hold, and the
-file also how many were longer than an Excel cell's 32,767 characters.
+(`MAX_DUPLICATE_BYTES`, counted as Apply counts a request; the first row is copied whatever its size). A value that the sidecar
+cut is copied and exported as far as the grid has it (in Excel at most a cell's 32,767 characters), a binary one with `…` at its
+end; the copy and the saved file say how many such values they hold, and an Excel file also how many whole ones it had to cut.
 The columns go to the worker as grid column indices (`ExportRequest.columns`, in grid order) and are picked from the
 worker's own column list (`pickColumns`), not by dropping Arrow fields, so a picked column still reads its hidden sibling
 fields (`__truncated`, `__offset`, `__class`). The panel reads the selection from the grid's memory

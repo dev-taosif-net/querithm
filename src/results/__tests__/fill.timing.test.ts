@@ -53,8 +53,11 @@ describe("fill handle: 100,000 cells (§14 #40fill)", () => {
       const staging = new GridStaging(editInfo(), rs, "mssql");
       const t0 = performance.now();
       const changes: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
+      const read = new Map<number, Cell>(); // each source once, as the grid's handler does
       for (const c of fillCells(source, dest)) {
-        const value = staging.copyable({ kind: "existing", row: c.from[1] }, rs.columns[c.from[0]].ordinal)!;
+        const k = c.from[1] * rs.columns.length + c.from[0];
+        if (!read.has(k)) read.set(k, staging.copyable({ kind: "existing", row: c.from[1] }, rs.columns[c.from[0]].ordinal)!);
+        const value = read.get(k)!;
         changes.push({ ref: { kind: "existing", row: c.y }, ordinal: rs.columns[c.x].ordinal, cell: value });
       }
       const t1 = performance.now();

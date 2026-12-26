@@ -28,6 +28,8 @@ export interface ExportRequest {
 export interface ExportNotes {
   /** The sidecar cut them: the grid has only their start. */
   shortened: number;
+  /** Of those, the ones that an Excel cell cannot hold either: the file has less of them than the grid. */
+  both: number;
   /** Longer than an Excel cell holds; not those counted above. */
   cut: number;
 }
@@ -105,7 +107,6 @@ export function* drain(batches: (ArrayBuffer | null)[]): Generator<ArrayBuffer> 
 
 async function xlsx({ batches, sheetName, columns }: ExportRequest, notes: ExportNotes): Promise<Uint8Array[]> {
   let writer: XlsxWriter | undefined;
-  let both = 0;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
     const cols = pickColumns(buildColumns(table.schema), columns);
@@ -115,20 +116,19 @@ async function xlsx({ batches, sheetName, columns }: ExportRequest, notes: Expor
       const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
       for (let i = 0; i < batch.numRows; i++) {
         const values = rowTexts(cols, vectors, i, notes);
-        both += shortenedLong(cols, vectors, i, values);
+        notes.both += shortenedLong(cols, vectors, i, values);
         // A number Excel cannot hold exactly (beyond 15 digits, NaN) stays text: the writer checks each one.
         writer.addRow(values, dynamic ? cols.map((c) => dynamicKind(c, vectors, i)) : undefined);
       }
     }
   }
-  notes.cut = (writer?.cutValues ?? 0) - both;
+  notes.cut = (writer?.cutValues ?? 0) - notes.both;
   return (writer ?? new XlsxWriter([], { sheetName })).finishParts();
 }
 
 /** Every result set in one workbook, a sheet each (more when a set passes Excel's row limit). */
 async function xlsxAll(all: NonNullable<ExportRequest["all"]>, notes: ExportNotes): Promise<Uint8Array[]> {
   const writer = new XlsxWriter([]);
-  let both = 0;
   for (const set of all) {
     let started = false;
     for (const buf of drain(set.batches)) {
@@ -141,14 +141,14 @@ async function xlsxAll(all: NonNullable<ExportRequest["all"]>, notes: ExportNote
         const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
         for (let i = 0; i < batch.numRows; i++) {
           const values = rowTexts(cols, vectors, i, notes);
-          both += shortenedLong(cols, vectors, i, values);
+          notes.both += shortenedLong(cols, vectors, i, values);
           writer.addRow(values, dynamic ? cols.map((c) => dynamicKind(c, vectors, i)) : undefined);
         }
       }
     }
     if (!started) writer.nextResult([], set.name);
   }
-  notes.cut = writer.cutValues - both;
+  notes.cut = writer.cutValues - notes.both;
   return writer.finishParts();
 }
 
@@ -169,7 +169,7 @@ export function zipEntryNames(names: readonly string[], ext: string): string[] {
  * whole file is never held; a workbook or a .zip is built (its entries are deflated whole), then handed out in parts,
  * never joined into one more buffer. `notes` is complete when the last part is out.
  */
-export async function* exportChunks(request: ExportRequest, notes: ExportNotes = { shortened: 0, cut: 0 }): AsyncGenerator<Uint8Array> {
+export async function* exportChunks(request: ExportRequest, notes: ExportNotes = { shortened: 0, both: 0, cut: 0 }): AsyncGenerator<Uint8Array> {
   const { format, batches, all } = request;
   if (all) {
     if (format === "xlsx") yield* await xlsxAll(all, notes);
@@ -187,12 +187,12 @@ export async function* exportChunks(request: ExportRequest, notes: ExportNotes =
  * never lets chunks pile up in memory.
  */
 let stream: AsyncGenerator<Uint8Array> | undefined;
-let notes: ExportNotes = { shortened: 0, cut: 0 };
+let notes: ExportNotes = { shortened: 0, both: 0, cut: 0 };
 self.onmessage = async (e: MessageEvent<ExportRequest | "next">) => {
   const post = (m: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
   try {
     if (e.data !== "next") {
-      notes = { shortened: 0, cut: 0 };
+      notes = { shortened: 0, both: 0, cut: 0 };
       stream = exportChunks(e.data, notes);
       return;
     }
@@ -225,7 +225,7 @@ export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayB
  * {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. `columns`:
  * {@link pickColumns}; `guard`: {@link guardFormula} on the header and on every cell that is no number (CSV and TSV).
  */
-export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[], guard = false, notes: ExportNotes = { shortened: 0, cut: 0 }): Generator<Uint8Array> {
+export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[], guard = false, notes: ExportNotes = { shortened: 0, both: 0, cut: 0 }): Generator<Uint8Array> {
   const encoder = new TextEncoder();
   let header = false;
   const sep = format === "tsv" ? "\t" : ",";

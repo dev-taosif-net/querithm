@@ -7,7 +7,7 @@ import { unzip } from "./zip";
 type Handler = (e: { data: unknown }) => Promise<void>;
 const posted: unknown[] = [];
 /** What the worker said with its last "done": the values it could not write whole. */
-let notes: { shortened?: number; cut?: number } = {};
+let notes: { shortened?: number; both?: number; cut?: number } = {};
 // As a real worker: the transfer list detaches what it names, so a buffer sent twice fails as it would in the webview.
 const fakeSelf: { onmessage?: Handler; postMessage: (m: unknown, transfer?: Transferable[]) => void } = {
   postMessage: (m, transfer = []) => void posted.push(structuredClone(m, { transfer })),
@@ -440,9 +440,9 @@ describe("export worker: long binary values", () => {
     // One that the sidecar cut is too long as well: said once.
     posted.length = 0;
     await run("xlsx", [ipc(flagged([big, big, LONG], [true, false, true]))]);
-    expect(notes).toMatchObject({ shortened: 2, cut: 1 });
+    expect(notes).toMatchObject({ shortened: 2, both: 1, cut: 1 });
     await drive({ format: "xlsx", batches: [], all: [{ name: "R1", batches: [ipc(flagged([big, big], [true, false]))] }] });
-    expect(notes).toMatchObject({ shortened: 1, cut: 1 });
+    expect(notes).toMatchObject({ shortened: 1, both: 1, cut: 1 });
     // The text formats have no such limit.
     posted.length = 0;
     expect(text(await run("csv", [ipc(flagged([big]))]))).toContain(`,0x${"AB".repeat(20_000)}\r\n`);

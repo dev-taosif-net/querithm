@@ -50,7 +50,7 @@ export function workerChunks(
 ) {
   let worker: Worker | undefined;
   let finished = false;
-  const notes: ExportNotes = { shortened: 0, cut: 0 };
+  const notes: ExportNotes = { shortened: 0, both: 0, cut: 0 };
   let settlePending: (() => void) | undefined;
   const close = () => {
     finished = true;
@@ -84,6 +84,7 @@ export function workerChunks(
         close();
         if (d.done) {
           notes.shortened = d.shortened ?? 0;
+          notes.both = d.both ?? 0;
           notes.cut = d.cut ?? 0;
           resolve(null);
         }
@@ -106,10 +107,11 @@ export function workerChunks(
 }
 
 /** What a saved file does not hold whole, as sentences for its toast; empty when it holds everything. */
-function notWhole({ shortened, cut }: ExportNotes): string {
+function notWhole({ shortened, both, cut }: ExportNotes): string {
   const values = (n: number) => (n === 1 ? "1 value is" : `${n.toLocaleString("en-US")} values are`);
+  const less = both ? ", and an Excel cell at most 32,767 characters of it (CSV, TSV and JSON have no such limit)" : "";
   return [
-    shortened ? `${values(shortened)} in the file only in part: a result holds only the start of a very long value. Open its cell to read all of it.` : "",
+    shortened ? `${values(shortened)} in the file only in part: a result holds only the start of a very long value${less}. Open its cell to read all of it.` : "",
     cut ? `${values(cut)} longer than the 32,767 characters an Excel cell holds and ${cut === 1 ? "was" : "were"} cut; CSV, TSV and JSON have no such limit.` : "",
   ].filter(Boolean).join(" ");
 }

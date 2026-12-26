@@ -3623,6 +3623,17 @@ describe("ResultGrid: long binary values", () => {
     expect(staging.problems()).toEqual([]);
   });
 
+  it("a fill reads a source once, whatever its type, not once for every cell it fills", () => {
+    const { staging } = setup();
+    const read = vi.spyOn(staging, "copyable");
+    for (const x of [0, 1]) {
+      read.mockClear();
+      act(() => P().onFillPattern({ patternSource: { x, y: 0, width: 1, height: 1 }, fillDestination: { x, y: 0, width: 1, height: 3 }, preventDefault: vi.fn() }));
+      expect(read, `column ${x}`).toHaveBeenCalledTimes(1);
+    }
+    read.mockRestore();
+  });
+
   it("a value the sidecar cut is not edited, filled or duplicated, and each says why", async () => {
     const { staging } = setup();
     expect(staging.lockReason(ex(3), 1)).toBe("The grid holds only the start of this binary value: change it with an UPDATE statement");

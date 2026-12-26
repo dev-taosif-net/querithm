@@ -24,7 +24,7 @@ const { saveChunks, saved, toast, flags, workers } = vi.hoisted(() => {
 });
 const cancelNext = vi.hoisted(() => ({ value: false }));
 /** What the worker's "done" says the file does not hold whole. */
-const lacking = vi.hoisted(() => ({ value: {} as { shortened?: number; cut?: number } }));
+const lacking = vi.hoisted(() => ({ value: {} as { shortened?: number; both?: number; cut?: number } }));
 vi.mock("../../app/saveBytes", () => ({ saveChunks }));
 vi.mock("../../store/ui", () => ({ toast }));
 vi.mock("../../ipc/transport", () => ({ get isTauri() { return flags.isTauri; } }));
@@ -126,6 +126,11 @@ describe("exportResultSet", () => {
     const both = `${part("1,200 values are")} 2 values are longer than the 32,767 characters an Excel cell holds and were cut; CSV, TSV and JSON have no such limit.`;
     await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
     expect(toast).toHaveBeenLastCalledWith("warn", `Exported 2 result sets (6 rows) to /tmp/out.csv. ${both}`);
+    // In Excel a shortened value can lose more: the way to all that the grid has is named.
+    lacking.value = { shortened: 1, both: 1, cut: 0 };
+    await exportResultSet(ordersSet(), "xlsx", "n");
+    expect(toast).toHaveBeenLastCalledWith("warn", "Exported 3 rows to /tmp/out.csv. 1 value is in the file only in part: a result holds only the start of a very long value, and an Excel cell at most 32,767 characters of it (CSV, TSV and JSON have no such limit). Open its cell to read all of it.");
+    lacking.value = { shortened: 1200, cut: 2 };
     flags.isTauri = false;
     toast.mockClear();
     await exportResultSet(ordersSet(), "xlsx", "n");
