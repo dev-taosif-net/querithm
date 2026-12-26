@@ -977,9 +977,11 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (TransactionEndedUnder(txWasOpen, cancelled || hadError, session, conn)) session.TransactionLost();
                     // SQL Server with XACT_ABORT ON rolls the transaction back on a cancel or an error (B0 row 3). Querithm
                     // never does, but the user is told that the transaction they had open is gone.
-                    if (txWasOpen && (session.SettleTransactionDoubt() || cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
+                    if (txWasOpen && (cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
+                    else if (txWasOpen && session.LostToRead(classification.EndsTransaction || (classification.HasDdl && session.Provider.Transactions.Traits.DdlCommitsImplicitly)))
+                        Message(exec, LostToRead(exec), server: false);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-execution state check failed: {Message}", ex.Message); }
                 // From here on the connection is the pool's or the session's pin — unless the escalation closed it.
@@ -1943,12 +1945,19 @@ public sealed class ExecutionService : IAsyncDisposable
     static bool TransactionEndedUnder(bool wasOpen, bool stoppedEarly, Session session, PhysicalConnection conn) =>
         wasOpen && session.TxState == TxState.None && (stoppedEarly || !conn.IsOpen);
 
+    /// <summary>The run itself went well, but outside the transaction it was sent into (<see cref="Session.LostToRead"/>).</summary>
+    static ServerMessage LostToRead(Execution exec) => new()
+    {
+        ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
+        Message = "The transaction that was open on this tab has ended on the server: a read of Querithm's own on the tab's connection failed just before this run, and the server can roll the transaction back with it (a deadlock or a time limit does that). Unless this run ended it, the changes made before this run were rolled back, and what this run changed was saved on its own.",
+    };
+
     /// <summary>
     /// The run waited for the tab, and the open transaction it was sent into was lost meanwhile: on a fresh connection its
     /// statements would commit one by one.
     /// </summary>
     static QuerithmException TransactionLostWhileQueued() => new("txLost",
-        "The transaction that was open on this tab ended while this run waited (its connection was lost, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
+        "The transaction that was open on this tab ended while this run waited (its connection was lost, the server ended it, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
 
     /// <summary>
     /// The tool execution's lifecycle for an <paramref name="exec"/> already registered. <paramref name="endFrame"/>: the
@@ -2019,6 +2028,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     toolStateRead = conn.IsOpen;
                     if (TransactionEndedUnder(txWasOpen, error != null, session, conn)) session.TransactionLost();
+                    else if (txWasOpen && session.LostToRead(endedByRun: false)) Message(exec, LostToRead(exec), server: false);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-write state check failed: {Message}", ex.Message); }
                 var aborted = exec.LetGo();

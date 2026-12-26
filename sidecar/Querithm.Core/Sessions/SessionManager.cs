@@ -1136,11 +1136,11 @@ public sealed class SessionManager : IAsyncDisposable
                 }
                 var pinned = s.Pinned;
                 var tx = s.Provider.Transactions;
-                if (commit && (s.CommitOutcomeUnknown || s.TxState == TxState.Unknown))
+                if (commit && (s.CommitOutcomeUnknown || s.TxState == TxState.Unknown || s.TransactionInDoubt))
                 {
                     // A COMMIT that finds no transaction still succeeds on PostgreSQL (a warning) and MySQL (silently), so
-                    // after a COMMIT that was stopped (or with the state unknown) the state is read first: "nothing was
-                    // open" is never reported as committed.
+                    // after a COMMIT that was stopped (or with the state unknown, or in doubt after a failed read) the state is
+                    // read first: "nothing was open" is never reported as committed.
                     using (var limit = Cleanup.Start())
                         try { await RefreshTxStateAsync(s, pinned, limit.Token).ConfigureAwait(false); }
                         catch (OperationCanceledException) { /* unreadable: the COMMIT goes ahead, as asked */ }
@@ -1306,13 +1306,13 @@ public sealed class SessionManager : IAsyncDisposable
             if (lockHeld || s.ExecLock.Wait(0))
                 try
                 {
-                    s.SettleTransactionDoubt(); // asked right here
                     if (s.Pinned != conn) throw; // a run that ended just now has settled it
                     try { await RefreshTxStateAsync(s, conn, limit.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
                     _notifier.Notify("session.stateChanged", s.State());
                     if (wasOpen && s.TxState == TxState.None)
                     {
+                        s.SettleTransactionDoubt(); // said right here
                         s.TransactionLost();
                         throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server{(cancelled ? " (a cancel rolls it back with XACT_ABORT ON)" : "")}: its changes were rolled back.{(cancelled ? "" : $" The server said: {LogScrubber.Scrub(ex.Message)}")}");
                     }
@@ -1372,7 +1372,6 @@ public sealed class SessionManager : IAsyncDisposable
         else if (state == TxState.None)
         {
             var ended = s.TxState != TxState.None;
-            if (ended && s.TransactionInDoubt) s.TransactionLost(); // not settled: the run that asked says it
             s.TxState = TxState.None;
             s.TxStartedAt = null;
             // A session-owned connection stays with its session after commit or rollback (Phase D0d).

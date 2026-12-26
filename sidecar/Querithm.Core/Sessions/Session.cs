@@ -137,16 +137,23 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     int _transactionInDoubt;
     /// <summary>
     /// A read of Querithm's own on the pinned connection ended in a way that may have ended the open transaction, and a run of the tab
-    /// may have the tab by then, so that the read cannot ask. That run asks when it ends, as every run does: a transaction that is gone
-    /// then counts as lost (<see cref="SessionManager.RefreshTxStateAsync"/>), and a query run says so.
+    /// may have the tab by then, so that the read cannot ask. The next run to end says what became of it (<see cref="LostToRead"/>), and a
+    /// COMMIT with the button asks the server first.
     /// </summary>
     internal void DoubtTransaction() => Volatile.Write(ref _transactionInDoubt, 1);
     internal bool TransactionInDoubt => Volatile.Read(ref _transactionInDoubt) == 1;
-    /// <summary>
-    /// Whether the transaction was in doubt; it no longer is. Settled by whoever says what became of it, by a transaction found open, and by
-    /// one that begins: the doubt was not about that one.
-    /// </summary>
+    /// <summary>A transaction was found open, or begins: the doubt is not, or no longer, about that one.</summary>
     internal bool SettleTransactionDoubt() => Interlocked.Exchange(ref _transactionInDoubt, 0) == 1;
+    /// <summary>
+    /// For a run that went well, after the state was read at its end: the transaction it was sent into is gone, and such a read may have
+    /// taken it. Counts as lost, so that the runs behind it are refused. Not where the run's own text ends a transaction.
+    /// </summary>
+    internal bool LostToRead(bool endedByRun)
+    {
+        if (TxState != TxState.None || !SettleTransactionDoubt() || endedByRun) return false;
+        TransactionLost();
+        return true;
+    }
 
     /// <summary>One execution at a time per session; later ones queue (§7).</summary>
     public SemaphoreSlim ExecLock { get; } = new(1, 1);

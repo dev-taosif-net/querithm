@@ -1324,10 +1324,80 @@ public class CancelRecoveryTests
         await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
         goOn.SetResult();
         Assert.Equal(ExecState.Done, (await rig.Done(first)).State);
-        Assert.Contains(rig.Messages(first), m => m.Severity == Severity.Warning && m.Message.Contains("has ended on the server"));
+        Assert.Contains(rig.Messages(first), m => m.Severity == Severity.Warning && m.Message.Contains("what this run changed was saved on its own"));
         var refused = await rig.Done(queued);
         Assert.Equal(ExecState.Failed, refused.State);
         Assert.Contains("ended while this run waited", refused.Error!.Message);
+    }
+
+    /// <summary>
+    /// The run beside the read ends the transaction itself, by its COMMIT or by DDL where that commits, and the read failed for a reason of
+    /// its own: nothing was lost, nothing is said, and the run queued behind it runs.
+    /// </summary>
+    [Theory]
+    [InlineData("COMMIT", false)]
+    [InlineData("CREATE TABLE t (id int)", true)]
+    public async Task A_run_that_ends_the_transaction_itself_beside_a_failed_read_tells_of_no_loss(string sql, bool ddlCommits)
+    {
+        await using var rig = new Rig();
+        if (ddlCommits) rig.Provider.Transactions = new DdlCommits();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn(sql, async (cmd, _) => { await goOn.Task; cmd.Fake.TxDepth = 0; return FakeResult.None; });
+        var ends = rig.Run(s, sql);
+        await rig.Entered.Task.WaitAsync(Wait);
+        var queued = rig.Run(s, "SELECT 1");
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        goOn.SetResult();
+        Assert.Equal((ExecState.Done, ExecState.Done), ((await rig.Done(ends)).State, (await rig.Done(queued)).State));
+        Assert.DoesNotContain(rig.Messages(ends), m => m.Severity == Severity.Warning);
+        Assert.Equal((TxState.None, 0), (s.TxState, s.LostTransactions));
+    }
+
+    sealed class DdlCommits : FakeTransactions
+    {
+        public override TransactionTraits Traits => base.Traits with { DdlCommitsImplicitly = true };
+    }
+
+    /// <summary>
+    /// The read's word is still there when the user presses Commit (something else than a run had the tab): the server is asked first, so a
+    /// COMMIT with nothing open, which MySQL answers with success, never reads as saved work. One that commits counts nothing as lost.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Commit_asks_first_when_a_failed_read_put_the_transaction_in_doubt(bool lost)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var commits = 0;
+        rig.Provider.Handler = (cmd, _) => { if (cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal)) commits++; return Task.FromResult(FakeResult.None); };
+        await s.ExecLock.WaitAsync(); // a change of the tab's database, say
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!,
+            () => lost ? LostTransaction(s.Pinned!) : Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        s.ExecLock.Release();
+        if (lost) Assert.Equal("txNone", (await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(s.Id, "commit", default))).Code);
+        else await rig.Sessions.TxAsync(s.Id, "commit", default);
+        Assert.Equal((lost ? 0 : 1, TxState.None, 0), (commits, s.TxState, s.LostTransactions));
+    }
+
+    /// <summary>A grid edit or an import has the tab when the read loses the transaction: it went well, but outside of it, and says so.</summary>
+    [Fact]
+    public async Task A_write_of_Querithms_own_tells_of_a_transaction_that_a_read_lost_beside_it()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (entered, goOn) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var write = rig.Executions.RunToolAsync(s, "grid save", async _ => { entered.SetResult(); await goOn.Task; return 1; }, r => ((long?)r, null));
+        await entered.Task.WaitAsync(Wait);
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
+        goOn.SetResult();
+        var (_, id) = await write.WaitAsync(Wait);
+        Assert.Contains(rig.Messages(id), m => m.Severity == Severity.Warning && m.Message.Contains("what this run changed was saved on its own"));
+        Assert.Equal((TxState.None, 1), (s.TxState, s.LostTransactions));
     }
 
     /// <summary>The word of such a read is about the transaction it ran in. One begun since, with BEGIN in a run or with the button, is not said to be lost when its own COMMIT ends it.</summary>
@@ -1339,7 +1409,7 @@ public class CancelRecoveryTests
         await using var rig = new Rig();
         var s = rig.Open();
         await rig.Sessions.TxAsync(s.Id, "begin", default);
-        await s.ExecLock.WaitAsync(); // a run that has read the state already and is about to end
+        await s.ExecLock.WaitAsync(); // something that has the tab, reads the state and leaves the read's word where it is
         await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
         await rig.Sessions.RefreshTxStateAsync(s, s.Pinned!, CancellationToken.None);
         s.ExecLock.Release();
