@@ -152,6 +152,33 @@ describe("Format puts every name and literal back as it was written", () => {
     for (const s of ["groups g", "JOIN handler ON", "UPDATE system", "help\nVALUES", "OFFSET"]) expect(r.text).toContain(s);
   });
 
+  // Review 2026-12-26: a name in capitals in one place and as written in another is worse than capitals in both.
+  it.each(["groups", "system", "handler", "help", "offset", "reset", "execute"])("mySql writes the table %s alike in every place", async (name) => {
+    const text = `create table if not exists ${name} (a int); create index i on ${name} (a); create table b (a int, foreign key (a) references ${name} (a)); create table c like ${name};
+insert into ${name} values (1); insert ignore ${name} (a) values (1); select * from b, ${name} where 1; select ${name}.a from b join ${name} using (a); update b, ${name} set b.a = 1; delete ${name} from ${name} join b on 1; delete b, ${name} from b join ${name};
+delete from b using b join ${name}; lock tables b read, ${name} write; rename table ${name} to d, d to ${name}; alter table b rename to ${name}; truncate ${name}; describe ${name}; drop index i on ${name}; drop table if exists b, ${name};
+create trigger g after insert on ${name} for each row set @a = 1; grant select on ${name} to u; create view ${name} as select 1;`;
+    const r = await formatText(text, "mySql");
+    expect(r.error).toBeFalsy();
+    const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w.toLowerCase() === name);
+    expect(words(r.text)).toEqual(words(text));
+  });
+  it("mySql still writes the words around a table's name in capitals", async () => {
+    const r = await formatText("insert into t values (1) on duplicate key update a = 1; show columns from t; create table a (b timestamp default 1 on update current_timestamp, foreign key (b) references c (d) on delete cascade) engine = innodb; select rank() over (order by a groups between 1 preceding and current row) from t; drop user if exists u;", "mySql");
+    for (const s of ["ON DUPLICATE KEY UPDATE", "SHOW COLUMNS", "ON UPDATE", "ON DELETE CASCADE", "GROUPS BETWEEN", "DROP USER"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+  it.each(["totals", "cube", "fill", "ties", "rollup", "recursive", "execute", "global", "full", "all"])("clickHouse writes the query %s alike where it is named and read", async (name) => {
+    const text = `with ${name} as (select 1 a) select * from ${name}; create view v as with ${name} as (select 1 a) select a from t join ${name} on 1; select a from t global any left join ${name} using (a); insert into ${name} values (1); grant select on data.* to ${name};`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name);
+    expect(words(r.text)).toHaveLength(words(text).length - (name === "global" ? 1 : 0));
+  });
+  it("clickHouse still writes WITH's own words in capitals", async () => {
+    const r = await formatText("select a, sum(b) from t group by a with totals; with recursive r as (select 1) select * from r; select a from t order by a with fill from 1 to 10; select a from t limit 1 with ties; insert into table function file('x', CSV) select 1; select 1 into outfile 'x';", "clickHouse");
+    for (const s of ["WITH TOTALS", "WITH RECURSIVE", "WITH FILL FROM 1 TO 10", "WITH TIES", "INSERT INTO TABLE FUNCTION", "INTO OUTFILE"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
+
   it.each(["pg", "cockroachDb", "duckDb"] as const)("%s keeps a string that goes on on the next line there", async (dialect) => {
     for (const value of ["'a'\n'b'", "'a'\n  'it''s'\n'c'", "'a' -- one\n'b'", "E'a\\'\n'\n'b'"]) {
       const text = `select ${value} as c, 'd' from t;`, r = await formatText(text, dialect);
@@ -165,9 +192,15 @@ describe("Format puts every name and literal back as it was written", () => {
     expect(r.error).toBeFalsy();
     for (const s of ["n'x  y'", "N'z'", "b'01'", "x'ff'", "U&'d\\0061t'"]) expect(r.text).toContain(s);
   });
-  it.each(["pg", "cockroachDb"] as const)("%s formats a script with a quoted name over two lines", async (dialect) => {
-    const r = await formatText("select 1;\nselect a from \"b\n  c\";", dialect);
-    expect(r).toEqual({ text: "SELECT\n    1;\n\nSELECT\n    a\nFROM\n    \"b\n  c\";" });
+  it.each(["pg", "cockroachDb", "duckDb", "sqlite", "oracle", "clickHouse", "mySql"] as const)("%s formats a script with a quoted name over two lines, wherever it stands", async (dialect) => {
+    const q = dialect === "mySql" ? "`" : '"', eol = dialect === "sqlite" ? "\r\n" : "\n", name = `${q}b${eol}  c${q}`;
+    const r = await formatText(`select 1;\nselect ${name}, a from ${name} where x = 'y';`, dialect);
+    expect(r).toEqual({ text: `SELECT\n    1;\n\nSELECT\n    ${name},\n    a\nFROM\n    ${name}\nWHERE\n    x = 'y';` });
+    expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    // The line of an error counts the name's own lines; a name without an end is still an error.
+    const bad = await formatText(`select ${name} from t;\nselect (1 from t;`, dialect);
+    expect(bad.error).toMatch(/line 3\b/);
+    expect((await formatText(`select a from t;\nselect ${q}b from t;`, dialect)).error).toBeTruthy();
   });
   it("oracle formats a statement with a q'[…]' over two lines", async () => {
     for (const value of ["q'[a\n  it's; b]'", "nq'!a\nb!'", "Q'{a\n/\n}'"]) {

@@ -1,7 +1,7 @@
 // Format with the bundled sql-formatter, offline (all engines but SQL Server, whose text the sidecar lays out, and CQL, cqlFormat.ts).
 // The library reads SQL with patterns of its own: it takes `q'[…]'` over two lines, `n'…'` and a quoted name's `\"` apart, puts PostgreSQL's
 // two strings on two lines on one, and writes ClickHouse's `name` as NAME. So the editor's lexer reads the script first, and the library
-// gets a stand-in of the same length for every string, quoted name and such a name (formatNames.ts). What it lays out is taken only when it
+// gets a stand-in for every string, quoted name and such a name (formatNames.ts). What it lays out is taken only when it
 // holds the tokens of the text, each in its place; then every text is put back as it was written. An error names the place in the script.
 import type { Dialect } from "../ipc/contract";
 import type { SqlLanguage } from "sql-formatter";
@@ -30,14 +30,14 @@ const inOneCase = (text: string) => text.toUpperCase();
 /** A comment's own lines are indented anew with it. */
 const inOneLine = (text: string) => text.split(/\s+/).join(" ").trim();
 
-/** The words the library writes in one case where they are no function's or type's name, per language. */
+/** The words the library writes in one case where they are no function's or type's name, per language. Of its phrases only `EXECUTE AS` begins as a query's name can. */
 const known = new Map<SqlLanguage, ReadonlySet<string>>();
 function keywordsOf(lib: Library, language: SqlLanguage): ReadonlySet<string> {
   let words = known.get(language);
   if (!words) {
     const { tokenizerOptions: o } = (lib as unknown as Record<string, import("sql-formatter").DialectOptions>)[language];
     const lists = [o.reservedKeywords, o.reservedClauses, o.reservedSelect, o.reservedSetOperations, o.reservedJoins, o.reservedKeywordPhrases ?? []];
-    known.set(language, (words = new Set([...lists.flat().filter((w) => !w.includes(" ")).map(inOneCase), "CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "XOR", "BETWEEN", "LIMIT"])));
+    known.set(language, (words = new Set([...lists.flat().filter((w) => !w.includes(" ")).map(inOneCase), ...(language === "clickhouse" ? ["EXECUTE"] : []), "CASE", "WHEN", "THEN", "ELSE", "END", "AND", "OR", "XOR", "BETWEEN", "LIMIT"])));
   }
   return words;
 }
@@ -85,8 +85,36 @@ function piecesOf(text: string, from: number, to: number, dialect: LocalDialect,
   }
 }
 
-/** The source from `from` to `to` laid out. */
-function layOut(text: string, from: number, to: number, dialect: LocalDialect, o: LayoutOptions, lib: Library): string {
+/**
+ * `text` with the line breaks in its quoted names as `_`, which leaves every offset. A name without its closing quote ends with its line for the
+ * editor's lexer, so that the one being typed takes no statement below it; to the servers it goes on.
+ */
+function namesOnOneLine(text: string, dialect: LocalDialect): string {
+  if (!getStream(text, dialect).code.some((t) => t.kind === "qident" && t.open)) return text;
+  let out = "", at = 0;
+  for (const t of tokenize(text, dialect, { longNames: true })) {
+    if (t.kind !== "qident" || t.open) continue;
+    out += text.slice(at, t.start) + text.slice(t.start, t.end).replaceAll("\r", "_").replaceAll("\n", "_");
+    at = t.end;
+  }
+  return out + text.slice(at);
+}
+
+/** `laid`, the layout of `flat`, with the names as `text` has them; undefined where they are not all there. */
+function ownNames(text: string, flat: string, laid: string, dialect: LocalDialect): string | undefined {
+  if (flat === text) return laid;
+  const isName = (t: Token) => t.kind === "qident", names = getStream(flat, dialect).code.filter(isName), now = tokenize(laid, dialect).filter(isName);
+  if (now.length !== names.length) return undefined;
+  let out = "", at = 0;
+  now.forEach((t, i) => {
+    out += laid.slice(at, t.start) + text.slice(names[i].start, names[i].end);
+    at = t.end;
+  });
+  return out + laid.slice(at);
+}
+
+/** The source from `from` to `to` laid out; `written`: the same with every name's line breaks, for the numbers of the lines. */
+function layOut(text: string, written: string, from: number, to: number, dialect: LocalDialect, o: LayoutOptions, lib: Library): string {
   const pieces = piecesOf(text, from, to, dialect, lib);
   let shown = "", at = from;
   const starts = pieces.map((p) => {
@@ -105,16 +133,16 @@ function layOut(text: string, from: number, to: number, dialect: LocalDialect, o
       let i = starts.length - 1;
       while (i >= 0 && starts[i] > offset) i--;
       return i < 0 ? from + offset : Math.min(to, offset < starts[i] + pieces[i].shown.length ? pieces[i].start + (pieces[i].shown === text.slice(pieces[i].start, pieces[i].end) ? offset - starts[i] : 0) : pieces[i].end + offset - starts[i] - pieces[i].shown.length);
-    }, text));
+    }, written));
   }
-  return putBack(text, laid, pieces, dialect);
+  return putBack(text, written, laid, pieces, dialect);
 }
 
 /** What the library laid out, with the texts that its stand-ins stand for. It must hold them all, in their order, and so the comments. */
-function putBack(text: string, laid: string, pieces: readonly Piece[], dialect: Dialect): string {
+function putBack(text: string, written: string, laid: string, pieces: readonly Piece[], dialect: Dialect): string {
   const comments = pieces.filter((p) => p.token.kind === "comment"), code = pieces.filter((p) => p.token.kind !== "comment");
   let out = "", at = 0, c = 0, m = 0, last: Piece | undefined;
-  const refuse = (p: Piece | undefined) => new Refused(stays(p && lineOf(text, p.start)));
+  const refuse = (p: Piece | undefined) => new Refused(stays(p && lineOf(written, p.start)));
   for (const t of tokenize(laid, dialect)) {
     const p = t.kind === "comment" ? comments[m++] : code[c++], now = laid.slice(t.start, t.end);
     if (!p) throw refuse(pieces.at(-1));
@@ -190,11 +218,12 @@ function betweenStatements(gap: string, first: boolean): string {
 export function formatLocally(text: string, dialect: LocalDialect, o: LayoutOptions, lib: Library): Formatted {
   const stray = strayQuote(text, dialect);
   if (stray) return { text, error: stray };
-  const one = (from: number, to: number) => layOut(text, from, to, dialect, o, lib);
   try {
-    const out = dialect === "oracle" ? formatOracle(text, one) : formatBetween(text, dialect, one);
+    const flat = namesOnOneLine(text, dialect), one = (from: number, to: number) => layOut(flat, text, from, to, dialect, o, lib);
+    const laid = dialect === "oracle" ? formatOracle(flat, one) : formatBetween(flat, dialect, one);
     // Each part was looked at alone. Together they must read the same too.
-    return sameLiterals(text, out, dialect) ? { text: out } : { text, error: stays() };
+    const out = sameLiterals(flat, laid, dialect) ? ownNames(text, flat, laid, dialect) : undefined;
+    return out === undefined ? { text, error: stays() } : { text: out };
   } catch (e) {
     return { text, error: e instanceof Error ? e.message : String(e) };
   }

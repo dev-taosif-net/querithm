@@ -27,11 +27,13 @@ const MAY_END = set("FIRST SYNC ASYNC FINAL POPULATE PERMANENTLY DEDUPLICATE TTL
 const JOINS = set("LEFT RIGHT FULL INNER OUTER CROSS ANY ALL ASOF SEMI ANTI GLOBAL PASTE ARRAY JOIN");
 /** Two words that are keywords wherever they stand together. */
 const PAIRS = set(`NULLS_FIRST NULLS_LAST UNBOUNDED_PRECEDING UNBOUNDED_FOLLOWING CURRENT_ROW ROWS_BETWEEN RANGE_BETWEEN GROUPS_BETWEEN ROWS_UNBOUNDED RANGE_UNBOUNDED ROWS_CURRENT
-  WITH_TOTALS WITH_ROLLUP WITH_CUBE WITH_FILL WITH_TIES WITH_RECURSIVE GROUPING_SETS RESPECT_NULLS IGNORE_NULLS UNION_ALL EXCEPT_ALL INTERSECT_ALL PARTITION_BY PRIMARY_KEY SAMPLE_BY
-  IF_NOT IF_EXISTS NOT_EXISTS IF_EMPTY OR_REPLACE ON_CLUSTER INTO_OUTFILE INTO_TABLE TABLE_FUNCTION IN_PARTITION KILL_QUERY KILL_MUTATION GRANT_OPTION QUERY_TREE
-  REFRESH_EVERY REFRESH_AFTER DEPENDS_ON`);
+  GROUPING_SETS RESPECT_NULLS IGNORE_NULLS UNION_ALL EXCEPT_ALL INTERSECT_ALL PARTITION_BY PRIMARY_KEY SAMPLE_BY
+  IF_NOT IF_EXISTS NOT_EXISTS IF_EMPTY OR_REPLACE ON_CLUSTER INTO_TABLE IN_PARTITION KILL_QUERY KILL_MUTATION GRANT_OPTION QUERY_TREE
+  REFRESH_EVERY REFRESH_AFTER`);
+/** Behind a value: `group by a with totals`. */
+const WITH_WORDS = set("TOTALS ROLLUP CUBE FILL TIES");
 /** `add column`, `create table`, … in a statement that is no query. */
-const VERBS = set("CREATE ALTER DROP ADD MODIFY RENAME CLEAR COMMENT MATERIALIZE ATTACH DETACH FREEZE UNFREEZE FETCH MOVE REPLACE TRUNCATE OPTIMIZE CHECK DESCRIBE DESC EXCHANGE UNDROP SHOW TO RESET REMOVE TEMPORARY MATERIALIZED LIVE WITH");
+const VERBS = set("CREATE ALTER DROP ADD MODIFY RENAME CLEAR COMMENT MATERIALIZE ATTACH DETACH FREEZE UNFREEZE FETCH MOVE REPLACE TRUNCATE OPTIMIZE CHECK DESCRIBE DESC EXCHANGE UNDROP SHOW RESET REMOVE TEMPORARY MATERIALIZED LIVE WITH");
 const OBJECTS = set(`TABLE TABLES COLUMN COLUMNS INDEX VIEW DATABASE DATABASES DICTIONARY DICTIONARIES PARTITION PART CONSTRAINT PROJECTION SETTING SETTINGS TTL QUERY COMMENT STATISTICS USER ROLE
   QUOTA POLICY PROFILE FUNCTION TEMPORARY MATERIALIZED LIVE WINDOW DISK VOLUME GRANTS PROCESSLIST CREATE GRANT NAMED ORDER`);
 
@@ -39,17 +41,25 @@ const isWord = (t: Token | undefined): boolean => !!t && (t.kind === "keyword" |
 const sign = (t: Token | undefined): string => (t && (t.kind === "punct" || t.kind === "operator") ? t.value : "");
 /** What stands behind a value: nothing, a sign that is no bracket's beginning, or a word that goes on with the query. */
 const endsValue = (next: Token | undefined): boolean => !next || (sign(next) !== "" && !["(", "[", "{"].includes(sign(next))) || (isWord(next) && ALWAYS.has(next.upper));
+/** `name as`, or `name (a, b) as`: a query's name behind WITH. */
+function isQueryName(T: readonly Token[], i: number): boolean {
+  let k = i + 1;
+  if (sign(T[k]) === "(") for (let depth = 0; k < T.length; k++) if (sign(T[k]) === "(") depth++; else if (sign(T[k]) === ")" && --depth === 0) { k++; break; }
+  return T[k]?.upper === "AS";
+}
 const isNumber = (t: Token | undefined): boolean => t?.kind === "number" || t?.kind === "param" || sign(t) === "{";
 
 /** ClickHouse: the words of `T` that are names. */
 function clickHouseNames(T: readonly Token[]): Set<Token> {
   const names = new Set<Token>();
   /** The statement is a query, or was one from a SELECT on. */
-  let query = false, verb = "";
+  let query = false, selected = false, verb = "";
   /** FROM or JOIN is the last clause's word at each depth, so FINAL may follow. */
   let from: boolean[] = [false];
   /** The word before is a keyword. */
   let keyword = "";
+  /** The last WITH begins a query. */
+  let opens = false;
   for (let i = 0; i < T.length; i++) {
     const t = T[i], prev = T[i - 1], next = T[i + 1], before = keyword, w = t.upper;
     keyword = "";
@@ -60,10 +70,15 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       continue;
     }
     const first = !prev || sign(prev) === ";";
-    const pair = (a: string, b: string) => PAIRS.has(`${a}_${b}`) || (JOINS.has(a) && JOINS.has(b) && (b === "JOIN" || JOINS.has(T[i + 2]?.upper ?? "") || a !== "ANY")) || (!query && VERBS.has(a) && OBJECTS.has(b));
-    const paired = (isWord(next) && pair(w, next.upper)) || (before !== "" && pair(before, w));
+    const pair = (a: string, b: string) => PAIRS.has(`${a}_${b}`) || (JOINS.has(a) && a !== "JOIN" && JOINS.has(b) && (b === "JOIN" || JOINS.has(T[i + 2]?.upper ?? "") || a !== "ANY")) || (!query && VERBS.has(a) && OBJECTS.has(b));
+    /** Behind these the word that follows tells: a table may be named `function`, and an INSERT's `outfile`. */
+    const goesWith = (): boolean => (before === "WITH" && (opens ? w === "RECURSIVE" && isWord(next) && !isQueryName(T, i) : WITH_WORDS.has(w) && !isQueryName(T, i)))
+      || (before === "TABLE" && w === "FUNCTION" && ["INSERT", "DESCRIBE", "DESC", "EXPLAIN"].includes(verb) && isWord(next) && sign(T[i + 2]) === "(")
+      || (before === "INTO" && w === "OUTFILE" && next?.kind === "string") || (!query && before === "TO" && (w === "TABLE" ? isWord(next) : (w === "DISK" || w === "VOLUME") && next?.kind === "string"));
+    const paired = !(before === "WITH" && isQueryName(T, i)) && ((isWord(next) && (pair(w, next.upper) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || goesWith())));
     // A value or a name begins here.
-    const begins = before !== "" ? BEFORE_VALUE.has(before) || (!query && BEFORE_NAME.has(before)) : !first && ["(", ",", "[", "{"].includes(sign(prev)) || prev?.kind === "operator" && !["]", "}"].includes(sign(prev));
+    const begins = before !== "" ? BEFORE_VALUE.has(before) || before === "TABLE" || (!query && BEFORE_NAME.has(before))
+      : !first && ["(", ",", "[", "{"].includes(sign(prev)) || prev?.kind === "operator" && !["]", "}"].includes(sign(prev)) && !(sign(prev) === "*" && sign(T[i - 2]) === ".");
     const isKeyword = (): boolean => {
       if (sign(prev) === "." || sign(next) === ".") return false;
       if (first) return true;
@@ -92,29 +107,73 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
     };
     if (!isKeyword()) { names.add(t); continue; }
     keyword = w;
+    if (w === "WITH") opens = first || before === "AS" || before === "EXPLAIN" || sign(prev) === "(" || (verb === "INSERT" && !selected);
+    selected = !first && (selected || w === "SELECT");
     if (first) query = ["SELECT", "WITH", "FROM", "INSERT", "EXPLAIN"].includes((verb = w));
-    else if (w === "SELECT") query ||= verb !== "GRANT" && verb !== "REVOKE";
+    else if (w === "SELECT" || (w === "WITH" && (before === "AS" || sign(prev) === "("))) query ||= verb !== "GRANT" && verb !== "REVOKE";
     if (w === "FROM" || w === "JOIN") from[from.length - 1] = true;
     else if (["SELECT", "WHERE", "PREWHERE", "GROUP", "ORDER", "HAVING", "QUALIFY", "LIMIT", "ON", "USING"].includes(w)) from[from.length - 1] = false;
   }
   return names;
 }
 
-/** Words that stand between such a word and the table's name. */
-const BEFORE_TABLE = set("FROM JOIN STRAIGHT_JOIN INTO UPDATE TABLE");
-const NO_TABLE = set("SELECT LATERAL IF IGNORE LOW_PRIORITY HIGH_PRIORITY DELAYED OUTFILE DUMPFILE JSON_TABLE DUAL TABLE VALUES SET PARTITION");
+/** MySQL: a table's or a database's name stands behind them. */
+const BEFORE_TABLE = set("FROM JOIN STRAIGHT_JOIN INTO UPDATE TABLE TABLES REFERENCES VIEW DATABASE SCHEMA");
+/** The same for a statement's first word. */
+const FIRST_BEFORE_TABLE = set("INSERT REPLACE DELETE TRUNCATE DESCRIBE DESC EXPLAIN HANDLER USE");
+/** Words that may stand between such a word and the name. */
+const BETWEEN_TABLE = set("LOW_PRIORITY HIGH_PRIORITY DELAYED QUICK IGNORE IF NOT EXISTS TABLE TABLES INTO FROM ONLY");
+/** The words behind such a word that are no table's name. */
+const NO_TABLE = set("SELECT LATERAL OUTFILE DUMPFILE JSON_TABLE DUAL VALUES VALUE SET PARTITION WITH DELETE UPDATE INSERT REPLACE EXTENDED PARTITIONS FORMAT ANALYZE LIKE WHERE FOR");
+/** A list of tables goes on behind a comma in these places. */
+const LISTS_TABLES = set("FROM JOIN STRAIGHT_JOIN UPDATE TABLES DELETE USING TO TABLE VIEW");
+/** Words that MySQL 8 reserves for its functions and frames; MariaDB and MySQL 5.7 take them for a name. */
+const NEWLY_RESERVED = set("GROUPS SYSTEM RANK EMPTY LEAD LAG CUBE GROUPING");
 
 /**
  * MySQL: a table's name and its alias compare exactly on a server with lower_case_table_names=0, Linux's default. Such a name may be one
- * of the words that MySQL 8 reserves, as MariaDB and MySQL 5.7 do not (`from groups`).
+ * of the words that MySQL 8 reserves, as MariaDB and MySQL 5.7 do not (`from groups`). It has to come out alike in every place of a script:
+ * `create table handler` and `on HANDLER (a)` are two tables there.
  */
 function mySqlNames(T: readonly Token[]): Set<Token> {
   const names = new Set<Token>(), reserved = reservedWords("mySql");
-  for (let i = 1; i < T.length; i++) {
-    const t = T[i], prev = T[i - 1], next = T[i + 1];
-    if (!isWord(t) || sign(prev) === ";") continue;
-    if (isWord(prev) && !names.has(prev) && BEFORE_TABLE.has(prev.upper)) { if (!NO_TABLE.has(t.upper)) names.add(t); }
-    else if (!reserved.has(t.upper) && sign(next) !== "(" && (sign(prev) === "," || sign(prev) === "(" || prev.upper === "AS" || !next || [",", ")", ";"].includes(sign(next)) || (isWord(next) && reserved.has(next.upper)))) names.add(t);
+  /** The statement's first word, and words that it has shown so far. */
+  let verb = "", seen = new Set<string>();
+  /** A table's name is next; the word at this depth takes a list of them. */
+  let expects = false, list: boolean[] = [false];
+  for (let i = 0; i < T.length; i++) {
+    const t = T[i], prev = T[i - 1], next = T[i + 1], s = sign(t), w = t.upper;
+    if (!isWord(t)) {
+      if (s === ";") { verb = ""; seen = new Set(); list = [false]; }
+      else if (s === "(") list.push(false);
+      else if (s === ")" && list.length > 1) list.pop();
+      else if (s === "=") list[list.length - 1] = false;
+      // `from (a, groups)`
+      expects = (s === "," && list[list.length - 1]) || (s === "(" && expects);
+      if (s === "(" && expects) list[list.length - 1] = true;
+      continue;
+    }
+    // Beside a `.` every word is a name to the formatter. `a.groups`: the table is the second one.
+    if (s === "" && sign(next) === "." && expects) { if (T[i + 2]) i += 2; expects = false; continue; }
+    const first = verb === "";
+    if (first) verb = w;
+    if (expects) {
+      if (BETWEEN_TABLE.has(w) && isWord(next) && !(w !== "IF" && w !== "NOT" && reserved.has(next.upper) && !BETWEEN_TABLE.has(next.upper) && !NEWLY_RESERVED.has(next.upper))) { seen.add(w); continue; }
+      expects = false;
+      if (!NO_TABLE.has(w) && !(reserved.has(w) && !NEWLY_RESERVED.has(w))) { names.add(t); continue; }
+    }
+    const plain = !seen.has("SELECT"), create = plain && (verb === "CREATE" || verb === "DROP" || verb === "ALTER");
+    expects = first ? FIRST_BEFORE_TABLE.has(w)
+      : BEFORE_TABLE.has(w) || (w === "ON" && ((create && (seen.has("INDEX") || seen.has("TRIGGER"))) || verb === "GRANT" || verb === "REVOKE"))
+      || (w === "USING" && verb === "DELETE" && isWord(next)) || (w === "LIKE" && create && verb === "CREATE" && seen.has("TABLE"))
+      || (w === "TO" && plain && (verb === "RENAME" || (verb === "ALTER" && prev?.upper === "RENAME")));
+    if (expects) list[list.length - 1] = first ? w === "DELETE" : LISTS_TABLES.has(w) && verb !== "ALTER" && !(verb === "CREATE" && w === "TABLE");
+    else if (reserved.has(w) && !NEWLY_RESERVED.has(w) && !["AS", "READ", "WRITE", "LEFT", "RIGHT", "INNER", "OUTER", "CROSS", "NATURAL"].includes(w)) list[list.length - 1] = false;
+    seen.add(w);
+    if (expects || first) continue;
+    // A name beside a comma or a bracket, behind AS, or before a word that goes on with the statement: a column, an alias.
+    const free = NEWLY_RESERVED.has(w) ? !(isWord(next) && ["BETWEEN", "UNBOUNDED", "CURRENT"].includes(next.upper)) && next?.kind !== "number" : !reserved.has(w);
+    if (free && sign(next) !== "(" && (sign(prev) === "," || sign(prev) === "(" || prev?.upper === "AS" || !next || [",", ")", ";"].includes(sign(next)) || (isWord(next) && reserved.has(next.upper)))) names.add(t);
   }
   return names;
 }

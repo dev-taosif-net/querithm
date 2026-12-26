@@ -2125,7 +2125,7 @@ webview, Oracle one statement at a time (§16) and Cassandra with a dialect of i
 command-line client's lines, a statement with rows below it (§9) and what stands between mysql's `DELIMITER //` and `DELIMITER ;`
 stay as written; the SQL between them is laid out
 (`src/editor/formatParts.ts`). sql-formatter reads names and literals with patterns of its own, so the lexer reads the script first
-and the library gets a stand-in of the same length for every string, quoted name and quoted bind, and for each name that is a word of
+and the library gets a stand-in for every string, quoted name and quoted bind, and for each name that is a word of
 the library's where letter case counts: every name on ClickHouse, a table's on MySQL (`src/editor/localFormat.ts`, `formatNames.ts`).
 What comes back must hold the script's tokens in the same order, but for a keyword's case and a comment's indentation; then each text
 is put back as it was written. When a token is gone or new, the script stays as it is and says so, with the line. PostgreSQL's,

@@ -227,13 +227,19 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
 
 /** MySQL under the server's ANSI_QUOTES sql_mode: `"…"` is a name, as in the other dialects (SchemaSnapshot.nameRules). */
 const LEXING_MYSQL_ANSI: LexRules = { ...LEXING.mySql, doubleQuoteStrings: false };
-const LEXING_CQL_LONG_NAMES: LexRules = { ...LEXING.cql, longNames: true };
+/** Each engine's rules with `longNames`, made on first use. */
+const LONG_NAMES = new Map<LexRules, LexRules>();
+function withLongNames(rules: LexRules): LexRules {
+  let own = LONG_NAMES.get(rules);
+  if (!own) LONG_NAMES.set(rules, (own = { ...rules, longNames: true }));
+  return own;
+}
 
 /** Per-call lexer options: the server's name rules where they change the tokens (MySQL ANSI_QUOTES). */
 export interface LexOptions {
   ansiQuotes?: boolean;
   /**
-   * CQL, tokenize only: a quoted name goes on over line ends, as the server reads it. Everywhere else one that is not
+   * tokenize only (CQL's statements, Format): a quoted name goes on over line ends, as the servers read it. Everywhere else one that is not
    * closed ends with its line, so the name being typed does not swallow the statements below it.
    */
   longNames?: boolean;
@@ -604,6 +610,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
       let val = "";
       let segStart = pos;
       let closed = false;
+      if (rules.longNames) begins(start);
       while (pos < n) {
         const d = text.charCodeAt(pos);
         if (d === close) {
@@ -620,7 +627,8 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
           segStart = pos;
           continue;
         }
-        if ((d === C_NL || d === C_CR) && !rules.longNames) break; // unterminated: stop at end of line
+        // Unterminated: stop at the end of the line, as every name does on a client's line.
+        if ((d === C_NL || d === C_CR) && (!rules.longNames || (pos >= to && !goesOn(start, pos)))) break;
         pos++;
       }
       if (!closed) val += text.slice(segStart, pos);
@@ -862,7 +870,7 @@ function isGoLine(text: string, start: number, end: number): boolean {
 export function tokenize(text: string, dialect: Dialect, opts?: LexOptions): Token[] {
   const out: Lexed = { code: [], comments: [], asked: [], checks: [], rows: [] }, { code, comments } = out;
   try {
-    lexFrom(text ?? "", 0, dialect, out, undefined, opts?.longNames && dialect === "cql" ? LEXING_CQL_LONG_NAMES : rulesOf(dialect, ansiOf(dialect, opts)));
+    lexFrom(text ?? "", 0, dialect, out, undefined, opts?.longNames ? withLongNames(rulesOf(dialect, ansiOf(dialect, opts))) : rulesOf(dialect, ansiOf(dialect, opts)));
   } catch {
     /* tolerant: return what we have */
   }
