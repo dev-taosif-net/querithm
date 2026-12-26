@@ -1218,7 +1218,8 @@ export function installProviders() {
     lastDiagnosed.delete(key);
     // M4: the token cache keeps the texts it lexed; drop those no open model still has (matched by length, cheap).
     const live = new Set<number>();
-    for (const m of monaco.editor.getModels()) if (!m.isDisposed()) live.add(m.getValueLength());
+    // Not the plain ones: the closed tab's quick-diff baseline can still be there, as long as its text, and is never lexed.
+    for (const m of monaco.editor.getModels()) if (!m.isDisposed() && m.getLanguageId() !== "plaintext") live.add(m.getValueLength());
     retainTokenStreams((n) => live.has(n));
     cancelTier2(key);
     rpc("lang.forget", { docId: key }).catch(() => {});

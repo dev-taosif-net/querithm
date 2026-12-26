@@ -106,7 +106,8 @@ async function boot() {
     initMonaco();
     installProviders();
     // A quick-diff bar clicked in a bound tab's gutter opens Compare with server at that change.
-    installQuickDiff((tabId, line) => void compareWithServer(tabId, { line }));
+    // The line is asked for once the server's text is there: an edit meanwhile can have moved the change.
+    installQuickDiff((tabId, line) => void compareWithServer(tabId, { get line() { return line(); } }));
   }
   let ping: Awaited<ReturnType<typeof rpc<"system.ping">>>;
   try {

@@ -248,6 +248,9 @@ interface WorkerDiffService {
  * (`invokeWithinContext`, not in the public typings), as suggestDetailsStorage reaches the storage. Undefined when
  * Monaco's internals are not what this build expects or the worker gave up (`quitEarly`, past `maxMs`): no bars then.
  */
+/** How long an answer is waited for: past it the worker is taken for gone (it gives up by itself at `maxMs`). */
+export const WORKER_ANSWER_MS = 5_000;
+
 export async function workerLineDiff(editor: monaco.editor.ICodeEditor, original: monaco.Uri, modified: monaco.Uri, maxMs = 1000): Promise<LineDiff[] | undefined> {
   let svc: Partial<WorkerDiffService> | undefined;
   try {
@@ -258,7 +261,10 @@ export async function workerLineDiff(editor: monaco.editor.ICodeEditor, original
     return undefined;
   }
   if (typeof svc?.computeDiff !== "function") return undefined;
-  const r = await svc.computeDiff(original, modified, { ignoreTrimWhitespace: false, maxComputationTimeMs: maxMs, computeMoves: false }, "advanced");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), WORKER_ANSWER_MS); });
+  const r = await Promise.race([svc.computeDiff(original, modified, { ignoreTrimWhitespace: false, maxComputationTimeMs: maxMs, computeMoves: false }, "advanced"), late])
+    .finally(() => clearTimeout(timer));
   if (!r || r.quitEarly) return undefined;
   return r.changes.map((c) => ({
     original: { start: c.original.startLineNumber, endExclusive: c.original.endLineNumberExclusive },

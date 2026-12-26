@@ -193,7 +193,7 @@ export function makeFakeMonaco() {
       getEditors: () => created,
       createDiffEditor: vi.fn((host: unknown, opts: Record<string, unknown>) => { const d = new FakeDiffEditor(host, opts); diffs.push(d); return d; }),
       getDiffEditors: () => diffs,
-      getModels: () => models,
+      getModels: vi.fn(() => models),
       setModelMarkers: vi.fn(),
       registerCommand: vi.fn((id: string, fn: (...a: any[]) => void) => { commands[id] = fn; }),
       addKeybindingRule: vi.fn(() => ({ dispose() {} })),

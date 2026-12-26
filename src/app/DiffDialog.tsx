@@ -262,7 +262,11 @@ export function DiffDialog({ d, close }: { d: Extract<Dialog, { kind: "diff" }>;
   useEffect(() => { if (tabGone) doneRef.current(false); }, [tabGone]);
   useEffect(() => editor.current?.updateOptions({ ignoreTrimWhitespace: ignoreWs }), [ignoreWs]);
   useEffect(() => editor.current?.updateOptions({ hideUnchangedRegions: { enabled: !fullText, ...FOLD } }), [fullText]);
-  useEffect(() => editor.current?.updateOptions({ renderSideBySide: layout === "sideBySide" }), [layout]);
+  useEffect(() => {
+    editor.current?.updateOptions({ renderSideBySide: layout === "sideBySide" });
+    // Inline shows the right side's cursor only: steps go on from there, not from a left one no longer seen.
+    lastSide.current = "modified";
+  }, [layout]);
 
   const step = (dir: 1 | -1) => {
     const ed = editor.current, list = changes.current;

@@ -10,6 +10,7 @@ import { declaredJoinsOf, useUserJoins } from "../../store/userJoins";
 import { useSnippets } from "../../snippets/snippetStore";
 import { buildSchemaIndex } from "../completion/schemaIndex";
 import { dialectOf, DIALECTS, DIALECT_LIST, ENGINE_LIST } from "../../engines";
+import { clearTokenCache, getStream, tokenCacheSize } from "../completion/lexer";
 import { scan } from "../completion/scanner";
 import { expressionStartsAt } from "../completion/expressionStart";
 import type { ListRow } from "../completion/list";
@@ -164,6 +165,16 @@ describe("document lifetime (M12)", () => {
     hooks.disposed.at(-1)!("nb:cell7");
     expect(rpc).toHaveBeenCalledWith("lang.forget", { docId: "tab42" });
     expect(rpc).toHaveBeenCalledWith("lang.forget", { docId: "nb:cell7" });
+  });
+  it("a closed tab's token stream goes with it, though its quick-diff baseline (plain text, as long as the tab's) is still there", () => {
+    rpc.mockResolvedValue(undefined);
+    clearTokenCache();
+    const text = "select 1 from closed_tab";
+    getStream(text, "tsql");
+    getStream("select 2", "tsql");
+    vi.mocked(fake.monaco.editor.getModels).mockReturnValueOnce([new FakeModel(text, "plaintext", { toString: () => "baseline" }), new FakeModel("select 2", "tsql", { toString: () => "open" })]);
+    hooks.disposed.at(-1)!("tab44");
+    expect(tokenCacheSize()).toBe(1);
   });
   it("a sidecar that is down does not make closing a tab fail", async () => {
     rpc.mockRejectedValue(new Error("sidecar unavailable"));

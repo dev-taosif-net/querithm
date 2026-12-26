@@ -978,6 +978,18 @@ describe("diff", () => {
     await userEvent.setup().click(screen.getByText("↓ Next"));
     expect(counter()).toBe("Change 1 of 3");
   });
+  it("after a switch to Inline, Next steps from the right side's cursor: the left one is not seen there", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    act(() => left.takesFocus());
+    leftLine = 12;
+    diffs.line = 1;
+    const user = userEvent.setup();
+    await user.click(screen.getByText("Inline"));
+    await user.click(screen.getByText("↓ Next"));
+    expect(counter()).toBe("Change 1 of 3");
+  });
   it("a cursor moved by the user, on either side, takes the counter's place away; a step puts it back", async () => {
     render(<Dialogs />);
     show(diff());

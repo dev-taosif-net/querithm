@@ -1899,7 +1899,9 @@ and a tab restored after a restart has none until its next Apply (§16 "Quick-di
 diff runs in Monaco's editor worker with the diff dialog's algorithm, 300 ms after the last edit; a
 keystroke only restarts that timer, and no React state changes. The bars are decorations of the editor
 that shows the tab, so the compare dialog (the same model) never draws them. A worker that gives up
-(over 1 s) leaves no bars rather than old ones. §14 #3qd, #3qdDiff.
+(over 1 s), or does not answer in 5 s, leaves no bars rather than old ones. A press on a bar never reaches Monaco
+(it would select the line); the change it opens is read from where the bar is now and followed through edits while
+the server is read. §14 #3qd, #3qdDiff.
 Script as CREATE/ALTER/DROP+CREATE/EXEC goes through `IObjectScripter` (SMO first, catalog
 fallback). Script as EXEC puts one parameter per line, with a comment giving its type and whether it is
 required: SQL Server reads defaults from the definition's ScriptDom AST (`sys.parameters.has_default_value`
