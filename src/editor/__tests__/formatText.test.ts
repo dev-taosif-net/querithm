@@ -196,13 +196,27 @@ alter table t add index if not exists i ${name} type minmax; alter table t add i
     expect(count(r.text)).toBe(count(text) - own);
     for (const s of [`INDEX \`m\` ${name} TYPE minmax`, `ADD INDEX IF NOT EXISTS i ${name} TYPE minmax`, `ADD INDEX "i" ${name} TYPE minmax`]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
   });
+  it("clickHouse keeps the case of a tuple whose element is read by its number", async () => {
+    const r = await formatText("select source.1, limit.2, interval.1, a.type.1 from t order by source.1 limit 5", "clickHouse");
+    expect(r.error).toBeFalsy();
+    for (const s of ["source.1", "limit.2", "interval.1", "a.type.1", "ORDER BY source.1 LIMIT 5"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
   it("clickHouse tells a column named interval from an interval", async () => {
-    const text = "create table t (interval String, a Int8, interval2 Int8) engine = MergeTree order by interval; create table u (a Int8, interval LowCardinality(String) comment 'x') engine = Memory; select interval, count() from t group by interval order by interval desc limit 1; select interval as day, interval \"b\" from t; alter table t modify column interval String, comment column interval 'x';";
+    const text = "create table t (interval String, a Int8, interval2 Int8) engine = MergeTree order by interval; create table u (a Int8, interval LowCardinality(String) comment 'x') engine = Memory; select interval, count() from t group by interval order by interval desc limit 1; select interval as day, interval \"b\" from t; alter table t modify column interval String, comment column interval 'x', comment column if exists interval 'x', rename column interval to day; create table interval (interval Array(Int8)) engine = MergeTree order by interval[1]; insert into interval (interval) values ([1]); create view interval (a Int8) as select 1 a;";
     const r = await formatText(text, "clickHouse");
     expect(r.error).toBeFalsy();
     expect(r.text).not.toContain("INTERVAL");
+    for (const s of ["GROUP BY interval ORDER BY interval DESC LIMIT 1", "ENGINE = MergeTree ORDER BY interval"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
     const kept = await formatText("select d + interval 1 day, d + interval n days, d + interval t.n hour, d + interval toUInt8(n + (1)) month, d + interval '1 day', d + interval (n) day, d + interval {n:UInt8} day from t;", "clickHouse");
     expect(kept.text.split("INTERVAL")).toHaveLength(8);
+  });
+  it.each(["ttl", "limit", "end", "first", "comment", "order"])("clickHouse keeps the case of the column %s in an interval's value", async (name) => {
+    const text = `create table t (d DateTime, ${name} UInt32) engine = MergeTree order by d ttl d + interval ${name} * 60 second; alter table t delete where d < now() - interval ${name} + 1 day; select d + interval ${name}::UInt32 minute, d - interval a[1] - ${name} hours, d + interval 5 * ${name} day from t;`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const count = (s: string, w: string) => s.split(/[^A-Za-z]+/).filter((x) => x === w).length;
+    expect(count(r.text, name)).toBe(count(text, name) - (name === "ttl" || name === "order" ? 1 : 0)); // where the word is the keyword
+    expect(count(r.text, "INTERVAL")).toBe(5);
   });
   it("clickHouse still writes the verbs of ALTER, of rights and of a view in capitals", async () => {
     const r = await formatText("alter table t (drop column a), (modify column b remove comment); alter table t drop column a, modify order by (a, b), reset setting y; grant show tables, create table on d.* to u; create materialized view v to t as select 1; exists temporary table t;", "clickHouse");

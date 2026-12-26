@@ -78,8 +78,8 @@ function piecesOf(text: string, from: number, to: number, dialect: LocalDialect,
         piece.end = next.end;
       }
     } else if (t.kind === "param" && source.includes('"')) piece.shown = `:${"_".repeat(source.length - 1)}`;
-    // Beside a `.` the library takes every word for a name.
-    else if (names.has(t) && words.has(t.upper) && text[t.end] !== "." && text[t.start - 1] !== ".") piece.shown = text[t.end] === "(" ? "count" : "z".repeat(source.length);
+    // Beside a `.` the library takes every word for a name, but not in `source.1`: a word and the number `.1`.
+    else if (names.has(t) && words.has(t.upper) && (text[t.end] !== "." || (code[c]?.kind === "number" && code[c].start === t.end)) && text[t.start - 1] !== ".") piece.shown = text[t.end] === "(" ? "count" : "z".repeat(source.length);
     else if (t.kind === "comment" && nests && source.includes("/*", 2)) piece.shown = `/*${"_".repeat(source.length - 4)}*/`;
     out.push(piece);
   }
