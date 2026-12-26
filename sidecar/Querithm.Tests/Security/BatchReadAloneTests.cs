@@ -70,9 +70,26 @@ public class BatchReadAloneTests
     [InlineData("/*T![x] EXPLAIN */ /*T! DROP TABLE t */", "drop", 1)]
     [InlineData("/*T![x] EXPLAIN */ /*T! SHUTDOWN */", "shutdown", 1)]
     [InlineData("SELECT 1 /*T![a$b,\u00e9] + ' */ ; DROP TABLE t; -- '", "drop", 1)]
+    // The text that a PREPARE literal holds is read for both kinds of server too, also where only its unescaped form names the feature.
+    [InlineData("PREPARE s FROM '/*T![x] EXPLAIN */ DROP TABLE t'; EXECUTE s", "drop", 1)]
+    [InlineData("PREPARE s FROM '/*T!\\[x] EXPLAIN */ DROP TABLE t'; EXECUTE s", "drop", 1)]
+    [InlineData("PREPARE s FROM '/\\*T![x] EXPLAIN */ DROP TABLE t'; EXECUTE s", "drop", 1)]
     [InlineData("DELIMITER prompt\nprompt SELECT 'x\n' ; SHUTDOWN; -- '", "shutdown", 3)]
     public void And_on_tidb(string text, string rule, int line) =>
         Assert.Equal(line, Assert.Single(TiDb.Classify(text).Destructive, f => f.Rule == rule).Line);
+
+    /// <summary>What a history entry keeps is masked in every reading, also of a text that no server runs.</summary>
+    [Theory]
+    [InlineData("/*T! don't run twice */ BACKUP DATABASE d TO 's3://b/k?access-key=AK&secret-access-key=made-up-key'")]
+    [InlineData("/*T! 'x */ SET GLOBAL tidb_cloud_storage_uri = 's3://b/k?access-key=AK&secret-access-key=made-up-key'")]
+    [InlineData("/*T![x] ' */ CREATE USER u IDENTIFIED /*T! BY 'made-up-key' */")]
+    [InlineData("/*T! don't */ CREATE USER u IDENTIFIED BY 'made-up-key'")]
+    public void A_secret_behind_a_tidb_comment_is_masked(string text)
+    {
+        var r = TiDb.RedactSecrets(text);
+        Assert.DoesNotContain("made-up-key", r.Text);
+        Assert.Contains(r.Secrets, s => s.Contains("made-up-key", StringComparison.Ordinal));
+    }
 
     /// <summary>With standard_conforming_strings off the first statement ends in a line comment.</summary>
     [Theory]

@@ -72,9 +72,11 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     /// <summary>
     /// The text reads the same in every reading: it holds no <c>\</c> and no <c>"</c>, the only characters ANSI_QUOTES and
-    /// NO_BACKSLASH_ESCAPES read differently, and no version-gated executable comment (a server may skip it).
+    /// NO_BACKSLASH_ESCAPES read differently, and no executable comment that a server may skip (a version-gated one, or
+    /// TiDB's that names a feature).
     /// </summary>
-    public static bool ReadsTheSameInEveryMode(string text) => text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text);
+    public static bool ReadsTheSameInEveryMode(string text) =>
+        text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text) && !MySqlTokenizer.NamesTiDbFeature(text);
 
     /// <summary>
     /// The readings that can differ from <paramref name="mode"/>'s on this text, <paramref name="mode"/> first: only a
@@ -97,6 +99,9 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
             if (!(m.AnsiQuotes == mode.AnsiQuotes && m.NoBackslashEscapes == mode.NoBackslashEscapes)
                 && (backslash || m.NoBackslashEscapes == mode.NoBackslashEscapes) && (doubleQuote || m.AnsiQuotes == mode.AnsiQuotes))
                 bases.Add(m with { TiDb = mode.TiDb, TiDbFeatures = mode.TiDbFeatures }); // Phase D7: a TiDB reading stays one in every sql_mode
+        // A TiDB that knows the features the text names, and one that knows none. Asked of each text that is read, so of the one a
+        // PREPARE literal holds too: '/*T!\[x] …' names a feature only once it is unescaped (review 2026-12-26).
+        if (mode.TiDb && mode.TiDbFeatures && MySqlTokenizer.NamesTiDbFeature(text)) bases.AddRange(bases.ConvertAll(m => m with { TiDbFeatures = false }));
         yield return mode;
         foreach (var m in bases)
         {
@@ -149,15 +154,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// a statement before the SET can shift every uniform reading's quotes so that none sees what follows. Such a SET (and
     /// a change of the client character set) is therefore a finding of its own, <c>readingChanged</c>.
     /// </summary>
-    public Classification Classify(string text) => Classify(text, sent: true);
-
-    /// <param name="sent">The batches of this reading are what the server gets. False where another service cuts the text and asks for the findings only.</param>
-    internal Classification Classify(string text, bool sent)
+    public Classification Classify(string text)
     {
         // One memo per top-level call (the reading is synchronous, so it stays on this thread).
         var outer = t_dynamicMemo == null;
         if (outer) t_dynamicMemo = [];
-        try { return ClassifyAll(text, _mode, 0, false, sent); }
+        try { return ClassifyAll(text, _mode, 0, false, sent: true); }
         finally { if (outer) t_dynamicMemo = null; }
     }
 
@@ -341,6 +343,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     static string OtherReading(MySqlLexMode mode) => (mode.AnsiQuotes, mode.NoBackslashEscapes) switch
     {
+        _ when mode.TiDb && !mode.TiDbFeatures => OtherReading(mode with { TiDbFeatures = true }) + " It reads this way on a TiDB without the features that the /*T![feature] … */ comments name: it skips them.",
         _ when mode.TiDb && mode == mode.TiDbGates => OtherReading(mode with { CodeUpTo = int.MaxValue }) + " It reads this way on TiDB, which runs every /*!NNNNN … */ comment and skips MariaDB's /*M! … */.",
         _ when !mode.AllCode => OtherReading(mode with { CodeUpTo = int.MaxValue, MariaDb = false })
             + (mode.CodeUpTo == 0

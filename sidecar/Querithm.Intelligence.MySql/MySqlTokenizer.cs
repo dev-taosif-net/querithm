@@ -310,6 +310,12 @@ public static class MySqlTokenizer
     public static bool IsExecutableMark(string s, MySqlToken t) =>
         t.Text == "*/" || (t.Text.StartsWith("/*", StringComparison.Ordinal) && Executable(s, t.Offset) != null);
 
+    /// <summary>
+    /// The text holds a <c>/*T![</c>: whether TiDB runs the comment depends on the features it knows. A character check, so a reading
+    /// is added at most needlessly. (A <c>/*T!</c> without a feature is code on every TiDB.)
+    /// </summary>
+    public static bool NamesTiDbFeature(string s) => s.Contains("/*T![", StringComparison.Ordinal);
+
     /// <summary>The text holds a version-gated executable comment (a character check, so a reading is added at most needlessly).</summary>
     public static bool HasGatedComment(string s)
     {

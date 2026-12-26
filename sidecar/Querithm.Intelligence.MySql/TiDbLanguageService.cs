@@ -24,41 +24,27 @@ public sealed class TiDbLanguageService : IDialectService
     /// <summary>TiDB's reading: its executable comments are code.</summary>
     public static readonly MySqlLexMode TiDbMode = new(TiDb: true);
 
-    /// <summary>A TiDB that knows none of the features the text names: their comments are comments, <c>/*T! … */</c> is code.</summary>
-    static readonly MySqlLexMode NoFeatures = TiDbMode with { TiDbFeatures = false };
-
     readonly MySqlLanguageService _tidb = new(TiDbMode);
-    readonly MySqlLanguageService _noFeatures = new(NoFeatures);
-    readonly MySqlLanguageService _plain = new(); // MySQL's own reading: secrets are masked in it too
+    // Secrets are masked as MySQL reads the text too, and as a TiDB without the features it names does.
+    readonly MySqlLanguageService _plain = new();
+    readonly MySqlLanguageService _noFeatures = new(TiDbMode with { TiDbFeatures = false });
 
     public Classification Classify(string text)
     {
         var primary = _tidb.Classify(text);
         var findings = primary.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(f => (f.Rule, f.Line, f.Statement)));
-        void Add(DestructiveFinding f, string suffix = "")
-        {
-            if (seen.Add((f.Rule, f.Line, f.Statement))) findings.Add(suffix.Length == 0 ? f : f with { Description = f.Description + suffix });
-        }
         var refusal = primary.Refusal;
-        bool ddl = primary.HasDdl, begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
+        var ddl = primary.HasDdl;
         var unseen = new HashSet<BatchInfo>();
         var client = new HashSet<BatchInfo>(); // those that already TiDB's own reading, the first, does not hold by themselves
         // The text, or a part of it that starts so many lines below its top.
         void Read(string part, int above)
         {
-            if (NamesFeature(part))
-            {
-                var other = _noFeatures.Classify(part, sent: false);
-                refusal ??= other.Refusal;
-                ddl |= other.HasDdl;
-                begins |= other.BeginsTransaction;
-                ends |= other.EndsTransaction;
-                foreach (var f in other.Destructive) Add(f with { Line = f.Line + above }, " (Read with TiDB's /*T![feature] … */ comments as comments: a server without the feature skips them.)");
-            }
             foreach (var mode in Readings(part))
             {
-                foreach (var f in TiDbFindings(part, mode)) Add(f with { Line = f.Line + above });
+                foreach (var f in TiDbFindings(part, mode))
+                    if (seen.Add((f.Rule, f.Line + above, f.Statement))) findings.Add(f with { Line = f.Line + above });
                 var seams = part.Length == text.Length ? new MySqlSplitter.Seams() : null;
                 if (TiDbDdl(part, mode, seams)) ddl = true;
                 refusal ??= UnsupportedObject(part, mode);
@@ -73,30 +59,17 @@ public sealed class TiDbLanguageService : IDialectService
         foreach (var b in primary.Batches.Where(unseen.Contains))
         {
             var part = text.Substring(b.StartOffset, b.Length);
-            if (client.Contains(b) || NamesFeature(part) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
+            if (client.Contains(b) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
         }
-        return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
+        return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl };
     }
 
     /// <summary>
-    /// Every reading the TiDB-only rules check: TiDB's (its comments as code) in each sql_mode reading MySQL's classifier
-    /// reads (ANSI_QUOTES, NO_BACKSLASH_ESCAPES, gated versions: <see cref="MySqlLanguageService.ModesToRead"/>), and the same
-    /// of a TiDB that knows no feature when the text names one. A statement only some reading sees still counts (review
-    /// 2026-12-08: <c>SELECT 'x'; FLASHBACK CLUSTER …; -- '</c> under NO_BACKSLASH_ESCAPES).
+    /// Every reading the TiDB-only rules check: those MySQL's classifier reads (ANSI_QUOTES, NO_BACKSLASH_ESCAPES, gated versions, a
+    /// TiDB that knows no feature: <see cref="MySqlLanguageService.ModesToRead"/>). A statement only some reading sees still counts
+    /// (review 2026-12-08: <c>SELECT 'x'; FLASHBACK CLUSTER …; -- '</c> under NO_BACKSLASH_ESCAPES).
     /// </summary>
-    internal static IEnumerable<MySqlLexMode> Readings(string text)
-    {
-        var seen = new HashSet<MySqlLexMode>();
-        foreach (var from in NamesFeature(text) ? [TiDbMode, NoFeatures] : new[] { TiDbMode })
-            foreach (var m in MySqlLanguageService.ModesToRead(text, from))
-                if (seen.Add(m)) yield return m;
-    }
-
-    /// <summary>
-    /// The text holds a <c>/*T![</c>. A character check: which of them open a comment depends on the server's sql_mode, and one in
-    /// a string adds a reading at most needlessly. (A <c>/*T!</c> without a feature is code on every TiDB.)
-    /// </summary>
-    static bool NamesFeature(string text) => text.Contains("/*T![", StringComparison.Ordinal);
+    internal static IEnumerable<MySqlLexMode> Readings(string text) => MySqlLanguageService.ModesToRead(text, TiDbMode);
 
     /// <summary>Whether a <c>/*T!</c> or <c>/*!</c> executable comment opens anywhere in the text, read on TiDB's tokens.</summary>
     public static bool HasExecutableComment(string text) =>
@@ -220,11 +193,12 @@ public sealed class TiDbLanguageService : IDialectService
 
     public Redaction RedactSecrets(string text)
     {
-        // MySQL's secret syntax in both readings (a secret inside a /*T! comment is code to TiDB), then storage URLs.
+        // MySQL's secret syntax in each reading (a secret inside a /*T! comment is code to TiDB), then storage URLs.
         var a = _tidb.RedactSecrets(text);
         var b = _plain.RedactSecrets(a.Text);
-        var c = RedactStorageUrls(b.Text);
-        return new Redaction(c.Text, [.. a.Secrets, .. b.Secrets, .. c.Secrets]);
+        var n = MySqlTokenizer.NamesTiDbFeature(text) ? _noFeatures.RedactSecrets(b.Text) : new Redaction(b.Text, []);
+        var c = RedactStorageUrls(n.Text);
+        return new Redaction(c.Text, [.. a.Secrets, .. b.Secrets, .. n.Secrets, .. c.Secrets]);
     }
 
     /// <summary>
@@ -240,7 +214,9 @@ public sealed class TiDbLanguageService : IDialectService
               || text.Contains("://", StringComparison.Ordinal)))
             return new Redaction(text, []); // exact shortcut: none of the verbs and no URL, nothing to mask
         var spans = new SortedDictionary<int, int>();
-        foreach (var mode in Readings(text))
+        // Also with every /*T! as a comment: an apostrophe in one shifts the quotes, and what the history keeps never ran.
+        var readings = text.Contains("/*T!", StringComparison.Ordinal) ? Readings(text).Concat(MySqlLanguageService.ModesToRead(text, MySqlLexMode.Default)) : Readings(text);
+        foreach (var mode in readings)
             foreach (var code in Statements(text, mode))
             {
                 var verb = code[0].Text.ToUpperInvariant();
