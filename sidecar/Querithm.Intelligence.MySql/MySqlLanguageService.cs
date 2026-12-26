@@ -396,12 +396,6 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                     break;
                 }
             var pieces = ServerStatements(code);
-            if ((sent || alone) && pieces.Count > 1 && !mode.TiDb && OpenAtCut(text, st.Tokens, pieces) is { } cut)
-                destructive.Add(new DestructiveFinding
-                {
-                    Rule = "unparsed", Statement = Shorten(text, st.Start, st.End), Line = lineAt(cut), Column = 1,
-                    Description = "A comment that servers run (/*! … */) is still open at a semicolon here. A server that reads on without the comment runs something else than the text says, so what follows could not be checked for destructive statements.",
-                });
             for (var p = 0; p < pieces.Count; p++)
                 Statement(pieces[p], p == 0 ? "" : HiddenStatement, inBlock: false);
         }
@@ -557,29 +551,6 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     /// <summary>At most 200 characters of the statement, copied without the rest (third round: a copy per nested statement was quadratic).</summary>
     static string Shorten(string text, int from, int to) => to - from > 200 ? text.Substring(from, 200) + "…" : text[from..to];
-
-    /// <summary>
-    /// The first statement of a batch that begins while an executable comment is open. The servers measured refuse the batch
-    /// there (MySQL 8.4 and 9.7, MariaDB 11.8); their lexers would read on without the comment, so an older one is not trusted.
-    /// TiDB keeps the comment open, as this reading does.
-    /// </summary>
-    static int? OpenAtCut(string text, List<MySqlToken> tokens, List<List<MySqlToken>> pieces)
-    {
-        var next = 1;
-        var open = false;
-        foreach (var t in tokens)
-        {
-            if (t.Offset == pieces[next][0].Offset)
-            {
-                if (open) return t.Offset;
-                if (++next == pieces.Count) return null;
-            }
-            // A comment that this reading skips is one token to its "*/"; a mark is a token of its own.
-            if (t.Kind != MySqlTokenKind.Comment || !MySqlTokenizer.IsExecutableMark(text, t)) continue;
-            open = !t.Text.EndsWith("*/", StringComparison.Ordinal);
-        }
-        return null;
-    }
 
     const string HiddenStatement = " The server runs it as a statement of its own: it ignores the client DELIMITER, and a semicolon outside a stored program's body ends a statement.";
 

@@ -96,8 +96,10 @@ public sealed class TiDbLanguageService : IDialectService
 
     /// <summary>Whether a <c>/*T!</c> or <c>/*!</c> executable comment opens anywhere in the text, read on TiDB's tokens.</summary>
     public static bool HasExecutableComment(string text) =>
-        text.Contains("/*", StringComparison.Ordinal)
-        && MySqlTokenizer.Tokenize(text, TiDbMode).Any(t => t.Kind == MySqlTokenKind.Comment && (t.Text.StartsWith("/*T!", StringComparison.Ordinal) || t.Text.StartsWith("/*!", StringComparison.Ordinal)));
+        text.Contains("/*", StringComparison.Ordinal) && HasExecutableComment(MySqlTokenizer.Tokenize(text, TiDbMode));
+
+    public static bool HasExecutableComment(List<MySqlToken> tokens) =>
+        tokens.Exists(t => t.Kind == MySqlTokenKind.Comment && (t.Text.StartsWith("/*T!", StringComparison.Ordinal) || t.Text.StartsWith("/*!", StringComparison.Ordinal)));
 
     /// <summary>
     /// Object kinds TiDB 8.5 does not have (its parser fails on them, or answers "Unsupported type"): refused before the text

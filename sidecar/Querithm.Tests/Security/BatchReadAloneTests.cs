@@ -89,18 +89,6 @@ public class BatchReadAloneTests
         Assert.False(c.EndsTransaction);
     }
 
-    /// <summary>Its lexer may forget the comment at the ';': the DROP is then no string, and what the batch does is not known.</summary>
-    [Theory]
-    [InlineData("DELIMITER $$\n/*!40101 SELECT 1;\nSELECT 2*/* ' */ 3; DROP TABLE t; -- ' $$", 3)]
-    [InlineData("SELECT 'x\\'; /*! SELECT 1; SELECT 2*/* \" */ 3; DROP TABLE t; -- \" '", 1)] // under NO_BACKSLASH_ESCAPES
-    public void A_semicolon_inside_an_open_comment_is_asked_about(string text, int line) =>
-        Assert.Contains(My.Classify(text).Destructive, f => f.Rule == "unparsed" && f.Line == line);
-
-    [Theory]
-    [InlineData("DELIMITER $$\n/*!40101 SELECT 1 */; SELECT /*!40101 2 */; SELECT 3 $$")]
-    [InlineData("DELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`b`*/ /*!50003 TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; DELETE FROM u; END */;;")]
-    public void But_not_one_behind_it_or_in_a_routine(string text) => Assert.Empty(My.Classify(text).Destructive);
-
     /// <summary>A plan sends each statement by itself too, behind an EXPLAIN.</summary>
     [Theory]
     [InlineData("DELIMITER \\!\nSELECT 1 \\! SELECT 'x\n' ; DROP TABLE t; -- '", MySqlPlans.DelimiterRefusal)]
@@ -112,6 +100,32 @@ public class BatchReadAloneTests
     {
         Assert.Equal(refusal, new MySqlPlans().Refusal(text, PlanMode.Estimated));
         Assert.Equal(refusal, new MySqlPlans().Refusal(text, PlanMode.Actual));
+        Assert.Equal(refusal, new TiDbPlans().Refusal(text, PlanMode.Estimated));
+    }
+
+    /// <summary>TiDB runs what is in its comment, so a text gets no plan when any reading of a statement as it is sent shows one.</summary>
+    [Theory]
+    [InlineData("DELIMITER \\!\nSELECT 1 \\! SELECT 'x\n' /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , 'y'")]
+    [InlineData("SELECT 'x\\' /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , 'y\\', 'z'")]
+    [InlineData("SELECT \"'\" /*T! ; UPDATE t SET a = 1 WHERE id = 1; SELECT 1 */ , '\"'")]
+    public void A_plan_on_tidb_sees_every_executable_comment(string text)
+    {
+        Assert.Equal(TiDbPlans.CommentRefusal, new TiDbPlans().Refusal(text, PlanMode.Estimated));
+        Assert.Equal(TiDbPlans.CommentRefusal, new TiDbPlans().Refusal(text, PlanMode.Actual));
+    }
+
+    /// <summary>A compared query runs inside "SELECT … FROM (…)": one statement to the server, not only to the script.</summary>
+    [Theory]
+    [InlineData("DELIMITER prompt\nprompt SELECT 'x\n' ) x; DROP TABLE t; -- '")]
+    [InlineData("DELIMITER $$\nSELECT 1) x; DROP TABLE t; -- $$")]
+    public void A_compared_query_is_one_statement_to_the_server(string text) =>
+        Assert.Equal("A compared query must be exactly one statement.", new MySqlDataCompare().QueryRefusal(text));
+
+    [Fact]
+    public void A_compared_query_may_end_with_semicolons()
+    {
+        Assert.Null(new MySqlDataCompare().QueryRefusal("DELIMITER $$\nSELECT 1; $$"));
+        Assert.Equal("The query is empty.", new MySqlDataCompare().QueryRefusal("DELIMITER $$\n; ; $$"));
     }
 
     /// <summary>What every server reads as plain queries asks nothing, and nothing is asked twice.</summary>
@@ -126,5 +140,7 @@ public class BatchReadAloneTests
         const string lines = "\\! echo don't\nsource it's.sql\nSELECT 1;\nDELIMITER $$\nDROP TABLE t$$\n";
         Assert.Single(My.Classify(lines).Destructive);
         Assert.Single(TiDb.Classify(lines).Destructive);
+        const string trigger = "DELIMITER ;;\n/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`b`*/ /*!50003 TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.end = 1; SET NEW.x = 1; END */;;";
+        Assert.Empty(My.Classify(trigger).Destructive);
     }
 }

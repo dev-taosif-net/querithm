@@ -439,7 +439,7 @@ public sealed class MySqlPlans : IPlanProvider
     /// The statements of the text, each read as the server gets it: by itself, where something of the client's (a DELIMITER that
     /// is also a command, a <c>\!</c> line) or a comment before it makes the whole text read otherwise (review 2026-12-26).
     /// </summary>
-    static List<(int Start, int End, List<MySqlToken> Tokens, List<MySqlToken> Code)> Statements(string sql, MySqlLexMode mode)
+    internal static List<(int Start, int End, List<MySqlToken> Tokens, List<MySqlToken> Code)> Statements(string sql, MySqlLexMode mode)
     {
         var seams = new MySqlSplitter.Seams();
         var result = new List<(int, int, List<MySqlToken>, List<MySqlToken>)>();

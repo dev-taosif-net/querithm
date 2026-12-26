@@ -554,11 +554,13 @@ public class MySqlDataCompare : IDataCompareDialect
 
     public string? QueryRefusal(string sql)
     {
-        var statements = MySqlSplitter.Split(sql).Select(st => st.Tokens.Where(t => !t.IsTrivia).ToList()).Where(c => c.Count > 0 && !(c.Count == 1 && c[0].Text == ";")).ToList();
+        // Each as the server reads it. Under a DELIMITER a statement of the script may hold a ';', which ends it on the server.
+        var statements = MySqlPlans.Statements(sql, MySqlLexMode.Default).Select(st => st.Code).Where(c => c.Exists(t => !t.IsP(";"))).ToList();
         if (statements.Count == 0) return "The query is empty.";
         if (statements.Count > 1) return "A compared query must be exactly one statement.";
         var code = statements[0];
-        while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
+        while (code[^1].IsP(";")) code.RemoveAt(code.Count - 1);
+        if (code.Exists(t => t.IsP(";"))) return "A compared query must be exactly one statement.";
         if (!(code[0].Is("SELECT") || code[0].Is("WITH") || code[0].Is("TABLE") || code[0].Is("VALUES") || code[0].Text == "("))
             return "A compared query must be a SELECT (or TABLE / VALUES).";
         var verb = MySqlLanguageService.Verb(code);

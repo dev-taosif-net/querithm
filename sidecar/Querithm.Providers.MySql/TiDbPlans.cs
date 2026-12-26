@@ -29,7 +29,11 @@ public sealed class TiDbPlans : IPlanProvider
 
     public string? Refusal(string sql, PlanMode mode)
     {
-        if (TiDbLanguageService.HasExecutableComment(sql)) return CommentRefusal;
+        // In every reading, of the whole text and of each statement as it is sent: another sql_mode, or a string that ends with a
+        // client's line only in the script, hides one (review 2026-12-26).
+        foreach (var reading in MySqlLanguageService.ModesToRead(sql, TiDbLanguageService.TiDbMode))
+            if (TiDbLanguageService.HasExecutableComment(MySqlTokenizer.Tokenize(sql, reading))
+                || MySqlPlans.Statements(sql, reading).Exists(st => TiDbLanguageService.HasExecutableComment(st.Tokens))) return CommentRefusal;
         var refusal = _mysql.Refusal(sql, mode);
         return refusal == MySqlPlans.WriteRefusal ? WriteRefusal : refusal;
     }

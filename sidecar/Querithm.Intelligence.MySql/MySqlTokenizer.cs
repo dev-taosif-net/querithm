@@ -479,10 +479,7 @@ public static class MySqlSplitter
                 if (!taken[i].IsTrivia) break;
             }
         }
-        /// <summary>
-        /// A DELIMITER line, a delimiter other than ";", or a token on one of the client's lines; also the start of a statement
-        /// inside an executable comment that an earlier one opened (a server may not know the comment there any more).
-        /// </summary>
+        /// <summary>A DELIMITER line, a delimiter other than ";", or a token on one of the client's lines.</summary>
         internal void Client(int offset) => _client.Add(offset);
         public bool Hold(int offset, int length)
         {
@@ -544,7 +541,7 @@ public static class MySqlSplitter
             {
                 var abs = t;
                 if (!startedCode && open.Count == 0) seams?.Start(t.Offset);
-                if (lexState.Lines.Holds(t.Offset) || (!startedCode && open.Count > 0)) seams?.Client(t.Offset);
+                if (lexState.Lines.Holds(t.Offset)) seams?.Client(t.Offset);
                 // Only the lexer knows whether "/*!" and "*/" are marks here.
                 if (lexState.InExecutable > open.Count)
                 {

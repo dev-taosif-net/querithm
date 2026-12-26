@@ -74,8 +74,8 @@ public sealed class MySqlDumpIntegrationTests
 
     /// <summary>
     /// Two rules the guard's reading rests on. MariaDB's comment is a plain one to MySQL and ends at the first "*/"; on MariaDB
-    /// it is code. And these servers take no statement whose executable comment is still open at its ';': nothing of the batch
-    /// runs (the guard asks all the same, for the versions that are not measured here).
+    /// it is code. And a server takes no statement whose executable comment is still open at its ';': nothing of the batch runs.
+    /// (Read on without the comment, the last part would be a DROP that no reading shows.)
     /// </summary>
     [IntegrationTheory]
     [InlineData("mysql", "1")]
