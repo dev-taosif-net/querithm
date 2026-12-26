@@ -437,7 +437,8 @@ such as MySQL SELECTs with a warning each, therefore send one batch per result s
 sets plus one). A run forwards at most 20,000 server
 messages (PRINT / RAISERROR, NOTICE, MySQL warnings, row-limit notes, a tool's lines); the rest are counted and one
 warning before `query.done` says how many were not shown. Querithm's own lines (a cancel that did not stop, a lost
-connection) are never capped. The webview appends a batch in place (O(batch), no copy of the log), keeps at most
+connection) are never capped, nor are the run's first error, a lost connection's, and what Cassandra said of the
+statement a run was cut in. The webview appends a batch in place (O(batch), no copy of the log), keeps at most
 21,200 lines per run (20,000 of the server, the rest for a Cassandra trace and Querithm's own),
 and sets the editor's error markers once per batch that holds an error. The host's notification
 queue holds at most 10,000 notifications waiting for stdout; past that (the shell stopped reading) message batches,

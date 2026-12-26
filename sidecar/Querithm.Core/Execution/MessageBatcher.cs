@@ -9,7 +9,8 @@ namespace Querithm.Core.Execution;
 /// run calls <see cref="Flush"/> before each of its other notifications (result set, plan, end), so the webview still sees
 /// messages and result sets in the order they happened. At most <see cref="MaxMessages"/> server messages are forwarded
 /// (the webview's own limit); the rest are counted and <see cref="Complete"/> reports them in one line. Querithm's own
-/// lines (cancel escalation, a lost connection) are never capped: a run has only a few.
+/// lines (cancel escalation, a lost connection) are never capped: a run has only a few. Nor are the run's first error, a lost
+/// connection's, and what the engine said of the statement a run was cut in (<see cref="AddDropped"/>).
 /// </summary>
 public sealed class MessageBatcher(INotifier notifier, string executionId) : IDisposable
 {

@@ -969,23 +969,31 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         Assert.Equal(flood ? [said, "5 more server messages were not shown: a run keeps the first 20,000."] : [said], warnings);
     }
 
-    /// <summary>What the engine said of one statement says nothing of the next.</summary>
-    [Fact]
-    public async Task What_the_engine_said_of_one_statement_does_not_count_for_the_next()
+    /// <summary>What the engine said of one statement says nothing of the next, and is one of many messages where the run went on after it or ended by itself.</summary>
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, false, false)]
+    public async Task What_the_engine_said_of_one_statement_does_not_count_for_the_next(bool flood, bool cancel, bool another)
     {
         await using var rig = new Rig(new TSqlLanguageService());
         var started = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         rig.Provider.Handler = async (cmd, _) =>
         {
-            if (cmd.CommandText.Trim() == Insert) rig.Executions.Cancel(await started.Task.WaitAsync(Wait, CancellationToken.None));
-            else if (cmd.CommandText.Contains("orders", StringComparison.Ordinal)) rig.Provider.Emit!(new ProviderMessage(Severity.Warning, "Not applied.", SaysOutcome: true));
+            var id = await started.Task.WaitAsync(Wait, CancellationToken.None);
+            if (cmd.CommandText.Trim() == Insert && cancel) rig.Executions.Cancel(id);
+            if (!cmd.CommandText.Contains("UPDATE orders", StringComparison.Ordinal)) return FakeResult.None;
+            for (var i = 0; flood && i < MessageBatcher.MaxMessages; i++) rig.Provider.Emit!(new ProviderMessage(Severity.Info, "n"));
+            rig.Provider.Emit!(new ProviderMessage(Severity.Warning, "Not applied.", SaysOutcome: true));
             return FakeResult.None;
         };
-        var id = rig.Start($"UPDATE orders SET total = 1\nGO\n{Insert}");
-        started.SetResult(id);
-        var (state, warnings) = await rig.End(id);
-        Assert.Equal(ExecState.Cancelled, state);
-        Assert.Equal(["Not applied.", ExecutionService.WriteAnsweredCancel], warnings);
+        var run = rig.Start("UPDATE orders SET total = 1" + (another ? $"\nGO\n{Insert}" : ""));
+        started.SetResult(run);
+        var (state, warnings) = await rig.End(run);
+        Assert.Equal(cancel ? ExecState.Cancelled : ExecState.Done, state);
+        string[] own = cancel ? [ExecutionService.WriteAnsweredCancel] : [];
+        Assert.Equal(flood ? [.. own, "1 more server messages were not shown: a run keeps the first 20,000."] : ["Not applied.", .. own], warnings);
     }
 
     /// <summary>A live trace keeps the tab on one connection with nothing open: its loss after the last answer took the temporary tables without a word.</summary>
