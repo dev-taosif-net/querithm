@@ -1412,7 +1412,7 @@ prefix, execTarget).
 
 **Lines and rows that are no SQL (both tiers, Format, the splitters and the write guard).** A script may hold lines that only a
 command-line client reads: SQL\*Plus `REM don't` or `PROMPT it's` (a trailing `-` adds the next line), psql `\echo it's`, mysql
-`\! echo it's`, `source it's.sql` or `DELIMITER //` (behind which `//` ends a statement, and a `;` ends none), `.print it's` in the
+`\! echo it's`, `source it's.sql`, `DELIMITER //` or `\d //` (behind which `//` ends a statement, and a `;` ends none), `.print it's` in the
 SQLite and DuckDB shells. An apostrophe there begins no string. A
 string or a comment that starts on such a line ends with it, and the line's words stay ordinary tokens
 (`src/editor/completion/clientLines.ts`; sidecar `ClientLines.cs`, Oracle in `OracleSplitter`, where a quoted name ends there too).

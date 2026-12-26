@@ -304,6 +304,9 @@ public sealed class PgCompletionRules
     /// <summary><see cref="Statements"/> of a part of a document that starts in a state of <see cref="StartState"/>; null where "" is the only one.</summary>
     public Func<string, List<PgToken>, string, List<List<PgToken>>>? StatementsFrom { get; init; }
 
+    /// <summary><see cref="Tokenize"/> of such a part, where its tokens depend on the state too (MySQL: which lines are the client's); null where they do not.</summary>
+    public Func<string, string, List<PgToken>>? TokenizeFrom { get; init; }
+
     /// <summary>
     /// Whether a document read in part — new text [from..to) read on its own, the old document's tokens kept before and after
     /// it (moved by the change) — sees the text as a whole read does, as far as a pass the dialect makes over the whole text

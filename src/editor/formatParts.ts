@@ -3,7 +3,7 @@
 // lines (clientLines.ts) and the rows below a statement as SQL, so they stay as written and only the SQL between them is laid
 // out. The boundaries are the tier-1 lexer's (§15 rule 6).
 import type { Dialect } from "../ipc/contract";
-import { ClientLines, lineEnd, rowsReader, type Span } from "./completion/clientLines";
+import { ClientLines, delimiterSetBy, lineEnd, rowsReader, type Span } from "./completion/clientLines";
 import { clientOf, firstStartingAtOrAfter, getStream, isSpace, rowsWordOf, tokenize, type Token } from "./completion/lexer";
 import { NEWLINE_VERBS, RESERVED_SOMEWHERE } from "./completion/keywords";
 import { oracleStatements } from "./completion/oracleStatements";
@@ -33,17 +33,16 @@ export function keptParts(text: string, dialect: Dialect): Span[] {
   return merged(parts);
 }
 
-/** What stands between mysql's `DELIMITER //` and `DELIMITER ;`, or the text's end, with the two lines. */
+/** What stands between mysql's `DELIMITER //` and `DELIMITER ;` (or `\d //` and `\d ;`), or the text's end, with the two lines. */
 export function delimitedParts(text: string, dialect: Dialect): Span[] {
   if (dialect !== "mySql") return [];
   const { code: T } = getStream(text, dialect), parts: Span[] = [];
   let open: Span | undefined;
   for (const line of clientLinesOf(text, dialect)) {
-    const first = T[firstStartingAtOrAfter(T, line.start)];
-    if (first.upper !== "DELIMITER") continue;
-    const own = text.slice(first.end, line.end).trim() !== ";";
+    const set = delimiterSetBy(text, line, T[firstStartingAtOrAfter(T, line.start)]);
+    if (!set) continue;
     if (open) open.end = line.end;
-    if (!own) open = undefined;
+    if (set === ";") open = undefined;
     else if (!open) parts.push((open = { start: line.start, end: line.end }));
   }
   if (open) open.end = text.length;

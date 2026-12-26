@@ -111,6 +111,8 @@ public sealed class ClientLinesTests
     [InlineData("pg", "\\echo it's\nALTER ROLE a PASSWORD 'geheim';")]
     [InlineData("cockroachDb", "\\echo it's\nALTER ROLE a WITH PASSWORD 'geheim';")]
     [InlineData("mySql", "\\! echo it's\nSELECT 1;\nALTER USER a IDENTIFIED BY 'geheim';")]
+    [InlineData("mySql", "delimiter //\nselect 1//\nsource it's.sql\n//\nALTER USER a IDENTIFIED BY 'geheim'//\ndelimiter ;")]
+    [InlineData("mySql", "\\d //\nselect 1//\nsource it's.sql\n//\nALTER USER a IDENTIFIED BY 'geheim'//\n\\d ;")]
     [InlineData("oracle", "REM it's\nALTER USER a IDENTIFIED BY \"geheim\";")]
     [InlineData("duckDb", ".print it's\nSELECT 1;\nCREATE SECRET s (TYPE s3, SECRET 'geheim');")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n;\nCREATE USER a IDENTIFIED BY 'geheim';")]

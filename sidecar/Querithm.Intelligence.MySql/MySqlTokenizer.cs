@@ -48,10 +48,11 @@ public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscap
 /// </summary>
 public static class MySqlTokenizer
 {
-    public static List<MySqlToken> Tokenize(string s, MySqlLexMode? mode = null)
+    /// <param name="delimiter">What ends a statement at the start of the text: ";", unless the text is a later part of a script.</param>
+    public static List<MySqlToken> Tokenize(string s, MySqlLexMode? mode = null, string delimiter = ";")
     {
         var list = new List<MySqlToken>(Math.Max(16, s.Length / 5));
-        list.AddRange(Lex(s, 0, 1, mode ?? MySqlLexMode.Default));
+        list.AddRange(Lex(s, 0, 1, mode ?? MySqlLexMode.Default, delimiter: delimiter));
         return list;
     }
 
@@ -60,20 +61,20 @@ public static class MySqlTokenizer
     /// can stop at what it looks for (<see cref="MySqlSplitter"/> stops at each delimiter).
     /// </summary>
     /// <summary>What lexing carries from one statement to the next: the executable comments still open, and the client's line it is on.</summary>
-    public sealed class LexState
+    public sealed class LexState(string delimiter = ";")
     {
         public int InExecutable;
         /// <summary>The mysql client's lines. A ';' in a body kept whole by a DELIMITER starts no statement of the script's.</summary>
-        internal readonly ClientLines Lines = new(ClientSyntax.MySql);
+        internal readonly ClientLines Lines = new(ClientSyntax.MySql, delimiter);
     }
 
     /// <param name="state">
     /// Shared by the statements of one split (fourth round, M13): <c>/*!50000 SELECT 1; DROP TABLE t; */</c> is still inside
     /// the executable comment after the ';', so its "*/" closes it instead of becoming a statement of its own.
     /// </param>
-    public static IEnumerable<MySqlToken> Lex(string s, int i, int line, MySqlLexMode mode, LexState? state = null)
+    public static IEnumerable<MySqlToken> Lex(string s, int i, int line, MySqlLexMode mode, LexState? state = null, string delimiter = ";")
     {
-        var st = state ?? new LexState(); // open executable comments: their "*/" closes the marker, not a comment
+        var st = state ?? new LexState(delimiter); // open executable comments: their "*/" closes the marker, not a comment
         var lines = st.Lines;
         var lexed = 0;
         while (i < s.Length)

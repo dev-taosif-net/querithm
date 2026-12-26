@@ -292,7 +292,7 @@ describe("lexer: token stream cache", () => {
   // a `$tag$`'s partner. The texts are full of such lines, and each edit adds or takes a piece of one.
   it.each([
     ["pg", "\\echo it's\nselect 'a\nb';\n", "copy t (a) from stdin;\n1\tit's\n\\.\nselect 1;\n", ["\\", "\\echo ", "\\\\", "\\;", "--", "\n-- ", "copy ", "copy t from stdin;\n", " stdin", "\\copy t from stdin\n", "\\g\n", "\n\\.\n", "\\.", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
-    ["mySql", "\\! echo it's\nselect 'a\nb' \\G\n", "system echo it's\nselect \\N, 'a\nb';\n", ["\\", "\ndelimiter //\n", "//", "\ndelimiter ;\n", "\\G", "\\N", "\\! ", "system ", "\nsource ", ":", ";", "'", "\"", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["mySql", "\\! echo it's\nselect 'a\nb' \\G\n", "system echo it's\nselect \\N, 'a\nb';\n", ["\\", "\n\\d //\n", "\n\\d ;\n", "\ndelimiter //\n", "//", "\ndelimiter ;\n", "\\G", "\\N", "\\! ", "system ", "\nsource ", ":", ";", "'", "\"", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["sqlite", ".print it's\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["duckDb", ".print it's $$\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["oracle", "REM it's\nselect 'a\nb' from dual;\nprompt it's -\n it's more\n", "begin\n  execute immediate 'a\nb';\n  exit when x = 'a\nb';\nend;\n/\nset x 'y\n", ["REM ", "\nREM ", "\nwith function f is begin x; end; ", "function ", " as (", "begin ", "create or replace procedure ", "\n/\n", "/", "-", " -\n", "--", ";", "'", "q'[", "/*", "*/", "set ", " role ", "@", "\n", "\r\n", " ", "x"]],

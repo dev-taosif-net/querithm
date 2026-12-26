@@ -19,7 +19,10 @@ export interface Rows extends Span { unclosed?: true }
 
 export type TokenAt = (index: number) => Token | undefined;
 
-/** mysql's commands that take free text and are known without a `\`: the first word where a statement may start. */
+/**
+ * mysql's commands that take free text and are known without a `\`: the first word where a statement may start. Without HELP and USE,
+ * which the server takes too: cut at the line's end, `help 'x⏎'; delete from t;` would hide a DELETE that runs.
+ */
 const MYSQL_WORDS = new Set(["SYSTEM", "SOURCE", "PROMPT", "PAGER", "TEE", "DELIMITER"]);
 
 /** `PRO[MPT]`: PRO, PROM, PROMP and PROMPT, as SQL*Plus takes them. */
@@ -158,6 +161,15 @@ function backslashEnd(text: string, at: number, syntax: ClientSyntax, nl: () => 
   return ";:\\".includes(c) || /\s/.test(c) || text[at - 1] === "\\" ? -1 : lineEnd(text, at, nl());
 }
 
+/** The delimiter that mysql's `DELIMITER` or `\d` line sets, from behind that word to the line's end; "" for none. */
+const delimiterOf = (text: string, from: number, end: number): string => text.slice(from, end).trim();
+
+/** The delimiter that the client's line `line` of a MySQL script sets, `first` its first token; undefined when it sets none. */
+export function delimiterSetBy(text: string, line: Span, first: Token): string | undefined {
+  const from = first.upper === "DELIMITER" ? first.end : first.value === "\\" && text[first.end] === "d" ? first.end + 1 : -1;
+  return from < 0 ? undefined : delimiterOf(text, from, line.end) || undefined;
+}
+
 /** What `ClientLines` knows where `token` starts, outside every client's line: enough to read on from there. */
 export interface ClientState { token: Token; fresh: boolean; delimiter: string; head: readonly Token[]; declares: Declares; plsql: boolean | null }
 
@@ -181,7 +193,7 @@ export class ClientLines {
   private checkAt: number;
   /** A statement may start here. SQL*Plus: `head` is empty instead. */
   private fresh: boolean;
-  /** What ends a statement: `;`, or what mysql's last DELIMITER line says. */
+  /** What ends a statement: `;`, or what mysql's last `DELIMITER` or `\d` line says. */
   private delimiter = ";";
   private head: Token[] = [];
   private declares: Declares = 0;
@@ -246,7 +258,7 @@ export class ClientLines {
         if (this.fresh && isWord(t) && MYSQL_WORDS.has(t.upper) && startsLine(text, t.start)) {
           const end = lineEnd(text, t.start), after = skipBlanks(text, t.end);
           if (t.upper === "DELIMITER") {
-            this.delimiter = text.slice(t.end, end).trim() || this.delimiter;
+            this.delimiter = delimiterOf(text, t.end, end) || this.delimiter;
             return end;
           }
           // `prompt: loop` is a label, and behind a comment a `:` may still come.
@@ -255,7 +267,10 @@ export class ClientLines {
     }
     if (!this.isBackslash(t)) return -1;
     const end = backslashEnd(text, t.start, syntax, () => (this.nl = this.nl < t.start ? lineBreak(text, t.start) : this.nl));
-    if (end === t.start + 2 && syntax === "mysql" && "Ggc".includes(text[t.end])) this.fresh = true;
+    if (syntax === "mysql" && end >= 0) {
+      if (end === t.start + 2 && "Ggc".includes(text[t.end])) this.fresh = true;
+      else if (text[t.end] === "d") this.delimiter = delimiterOf(text, t.end + 1, end) || this.delimiter;
+    }
     return end;
   }
 
