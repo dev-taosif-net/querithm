@@ -29,43 +29,68 @@ internal sealed class CqlOutline
     static readonly ConcurrentDictionary<string, CqlOutline> Cache = new(StringComparer.Ordinal);
 
     readonly string _text;
+    readonly bool _whole;
 
     /// <summary>Every one but the last has ended; the last is what follows them, and may be empty.</summary>
     public IReadOnlyList<Request> Requests { get; }
 
-    CqlOutline(string text, List<Request> requests) => (_text, Requests) = (text, requests);
+    /// <param name="whole">False when the time ran out: the last request is all that was not read, and says nothing.</param>
+    CqlOutline(string text, List<Request> requests, bool whole) => (_text, Requests, _whole) = (text, requests, whole);
 
-    public static CqlOutline Of(string docId, string text)
+    public static CqlOutline Of(string docId, string text, int piece = CqlScript.Piece)
     {
         Cache.TryGetValue(docId, out var known);
-        if (known != null && string.Equals(known._text, text, StringComparison.Ordinal)) return known;
-        var outline = new CqlOutline(text, known == null ? Whole(text) : Edited(known, text));
+        if (known is { _whole: true } && string.Equals(known._text, text, StringComparison.Ordinal)) return known;
+        var requests = new List<Request>();
+        if (known == null) ReadOn(docId, text, 0, requests, piece);
+        else Edited(docId, known, text, requests, piece);
+        var outline = new CqlOutline(text, requests, true);
         if (text.Length < CqlHead.Apart)
         {
             if (known != null) Forget(docId); // so short a text is read whole each time
             return outline;
         }
+        Keep(docId, outline);
+        return outline;
+    }
+
+    static void Keep(string docId, CqlOutline outline)
+    {
         if (Cache.Count > 64) Cache.Clear();
         Cache[docId] = outline;
         CacheBudget.Trim(Cache, docId, o => o._text.Length);
-        return outline;
     }
 
     public static void Forget(string docId) => Cache.TryRemove(docId, out _);
 
     internal static bool Holds(string docId) => Cache.ContainsKey(docId);
 
-    static List<Request> Whole(string text)
+    /// <summary>Adds the requests from <paramref name="from"/> to the end, piece by piece. When the time runs out, what was read is kept for the next request.</summary>
+    static void ReadOn(string docId, string text, int from, List<Request> into, int piece)
     {
-        var requests = new List<Request>();
-        Read(text, 0, text.Length, requests);
-        return requests;
+        try
+        {
+            var size = piece;
+            while (text.Length - from > size)
+            {
+                var n = into.Count;
+                if (!Read(text, from, from + size, into, piece: true)) size *= 2; // one request, longer than that
+                else size = piece;
+                for (; n < into.Count; n++) from += into[n].Length;
+            }
+            Read(text, from, text.Length, into);
+        }
+        catch (OperationCanceledException) when (into.Count > 0)
+        {
+            var read = into.Sum(r => r.Length);
+            Keep(docId, new CqlOutline(text, [.. into, new Request(text.Length - read, text.Length - read + 1, [], [], [])], false));
+            throw;
+        }
     }
 
-    static List<Request> Edited(CqlOutline known, string text)
+    static void Edited(string docId, CqlOutline known, string text, List<Request> requests, int piece)
     {
         var (old, before) = (known.Requests, known._text);
-        var requests = new List<Request>(old.Count + 1);
         // The requests that were closed before the edit: what is typed between a last word and its ';' belongs to that request.
         var same = before.AsSpan().CommonPrefixLength(text);
         var (at, k) = (0, 0);
@@ -90,12 +115,15 @@ internal sealed class CqlOutline
             if (Read(text, at, start + text.Length - before.Length, requests, close))
             {
                 requests.AddRange(old.Skip(k));
-                return requests;
+                if (known._whole) return;
+                var unread = requests[^1].Length;
+                requests.RemoveAt(requests.Count - 1);
+                ReadOn(docId, text, text.Length - unread, requests, piece);
+                return;
             }
             for (var n = 0; n < by && k < old.Count; n++) Skip();
         }
-        Read(text, at, text.Length, requests);
-        return requests;
+        ReadOn(docId, text, at, requests, piece);
     }
 
     static int SameEnd(string a, string b, int most)
@@ -116,12 +144,13 @@ internal sealed class CqlOutline
     /// How far behind <paramref name="to"/> what closed the request before it ended. When that was a ';', only blanks and
     /// comments stand before it, and it closes the last statement read here as well.
     /// </param>
-    static bool Read(string text, int from, int to, List<Request> into, int close = 0)
+    /// <param name="piece">The text goes on behind <paramref name="to"/>, which may be anywhere: only the requests that have ended before it are added, and false is returned when there is none.</param>
+    static bool Read(string text, int from, int to, List<Request> into, int close = 0, bool piece = false)
     {
         var more = close > 0;
         var errors = new List<CqlLexError>();
         var tokens = CqlTokenizer.Tokenize(text[from..to], errors);
-        var parts = CqlScript.Split(tokens);
+        var parts = piece ? CqlScript.Whole(tokens) : CqlScript.Split(tokens);
         if (more)
         {
             if (tokens.Count > 0 && (CqlTokenizer.IsUnclosed(tokens[^1]) || tokens[^1] is { Kind: PgTokenKind.Comment } t && t.Text[1] != '*')) return false;
@@ -156,6 +185,7 @@ internal sealed class CqlOutline
             }
             if (closedAt > 0 && from + part.End < text.Length && IsCut(text, from + part.End)) Finish(part.End, closedAt);
         }
+        if (piece) return start > 0;
         if (!more || start < to - from) Finish(to - from, to - from + Math.Max(close, 1));
         return true;
     }

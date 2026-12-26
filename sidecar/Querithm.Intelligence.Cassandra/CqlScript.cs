@@ -26,6 +26,24 @@ internal sealed record CqlPart(IReadOnlyList<PgToken> Code, int End, bool Batch,
 /// </summary>
 internal static class CqlScript
 {
+    /// <summary>
+    /// How much of a long script is read at a time. What each piece held is remembered, so a request that is out of time leaves
+    /// the next one less to read (10 MB took more than the 3 s it has, and started again each time).
+    /// </summary>
+    internal const int Piece = 256 * 1024;
+
+    /// <summary>
+    /// The requests at the start of a piece of a script that are the same whatever follows the piece: all but the last. Its end
+    /// may cut a token, which reads as other ones then, but no ';' stands in those.
+    /// </summary>
+    internal static List<CqlPart> Whole(List<PgToken> tokens)
+    {
+        if (tokens.Count > 0) tokens.RemoveAt(tokens.Count - 1);
+        var parts = Split(tokens);
+        if (parts.Count > 0) parts.RemoveAt(parts.Count - 1);
+        return parts;
+    }
+
     public static List<CqlPart> Split(IReadOnlyList<PgToken> tokens)
     {
         var parts = new List<CqlPart>();

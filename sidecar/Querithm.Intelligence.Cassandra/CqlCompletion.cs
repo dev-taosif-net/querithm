@@ -53,10 +53,10 @@ internal static class CqlCompletion
         /// Null where nothing can be offered: in a string, a comment, a number or a bind marker's name. With
         /// <paramref name="call"/> (signature help) only a string or a comment: <c>f(1|</c> is still inside the call.
         /// </summary>
-        public static Cursor? At(string docId, string text, int offset, bool call = false)
+        public static Cursor? At(string docId, string text, int offset, bool call = false, int piece = CqlScript.Piece)
         {
             offset = Math.Clamp(offset, 0, text.Length);
-            var above = new CqlHead(docId, text, offset);
+            var above = Above(docId, text, offset, piece);
             var head = CqlTokenizer.Tokenize(text[above.From.Offset..offset]);
             var quoted = false;
             var typing = default(PgToken);
@@ -70,14 +70,8 @@ internal static class CqlCompletion
             }
             var parts = CqlScript.Split(head);
             var current = parts.Count > 0 && !parts[^1].Closed ? parts[^1] : null;
-            var keyspace = above.From.Keyspace;
-            var ended = new List<CqlHead.Place>();
-            foreach (var part in parts)
-            {
-                if (part == current) break;
-                keyspace = Used(part, 0, keyspace);
-                ended.Add(new CqlHead.Place(above.From.Offset + part.End, above.From.Offset + part.ClosedAt, keyspace));
-            }
+            var ended = Ended(above.From, current == null ? parts : parts.SkipLast(1));
+            var keyspace = ended.Count > 0 ? ended[^1].Keyspace : above.From.Keyspace;
             above.Keep(ended);
             List<IReadOnlyList<PgToken>> open = current != null && CqlScript.LastStatement(current) is { Count: > 0 } last ? [.. CqlScript.AtLineStarts(last)] : [];
             if (current != null) keyspace = Used(current, current.Batch ? 0 : 1, keyspace);
@@ -90,6 +84,33 @@ internal static class CqlCompletion
                 if (CqlMarkers.Find(named) is { Count: > 0 } markers && markers[^1].Offset == typed[^1].Offset) return null;
             }
             return new Cursor(before, Rest(text, offset, quoted), keyspace, current is { Batch: true }, current is { Batch: true } && current.Code[^1].Is("BATCH"));
+        }
+
+        /// <summary>From where the text is read to the cursor. What stands above it is read piece by piece, and each piece remembered.</summary>
+        static CqlHead Above(string docId, string text, int offset, int piece)
+        {
+            var above = new CqlHead(docId, text, offset);
+            for (var size = piece; offset - above.From.Offset > size;)
+            {
+                above.Keep(Ended(above.From, CqlScript.Whole(CqlTokenizer.Tokenize(text.Substring(above.From.Offset, size)))));
+                var next = new CqlHead(docId, text, offset);
+                // One request longer than the piece, or the memory is gone.
+                if (next.From.Offset <= above.From.Offset) size *= 2;
+                else (above, size) = (next, piece);
+            }
+            return above;
+        }
+
+        static List<CqlHead.Place> Ended(CqlHead.Place from, IEnumerable<CqlPart> parts)
+        {
+            var keyspace = from.Keyspace;
+            var ended = new List<CqlHead.Place>();
+            foreach (var part in parts)
+            {
+                keyspace = Used(part, 0, keyspace);
+                ended.Add(new CqlHead.Place(from.Offset + part.End, from.Offset + part.ClosedAt, keyspace));
+            }
+            return ended;
         }
 
         /// <summary>
