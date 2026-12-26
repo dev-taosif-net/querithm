@@ -1178,7 +1178,8 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
  * before query.done is sent, but thousands of small ones can still be on their way then (of 10,000 result sets 1,001 had
  * not arrived 30 s later, on a busy machine), so only silence counts: a stream that brought no frame between two looks,
  * this long apart, lost its end frame (a data plane that reconnected, §5) and is stopped instead of polling for good. Sets
- * that never came are said, whatever the run's end: the sidecar counts every set that began, also one it could not send.
+ * that never came are said. In a run that failed or was cancelled a set can rightly have no rows and no end, so there
+ * only the ones of which nothing came count.
  */
 export const STREAM_LINGER_MS = 30_000;
 
@@ -1191,17 +1192,19 @@ function lingerStream(executionId: string) {
     if (data && data.getVersion() !== seen) return lingerStream(executionId); // still arriving
     stopStream(executionId);
     if (data) {
-      data.finishStream(); // drops the sets that never got a row or an end
       const view = useExecutions.getState().views[executionId];
-      const missing = (view?.resultSetCount ?? 0) - data.resultSets.length;
-      // A warning, not an error: it says nothing about the run, which did its work, so nobody is told to run it again.
+      const begun = data.resultSets.length;
+      data.finishStream(); // drops the sets that never got a row or an end
+      const missing = (view?.resultSetCount ?? 0) - (view?.state === "done" ? data.resultSets.length : begun);
+      // A warning: an error would turn a notebook cell that did its work to "Failed".
       const message = `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} that this run began did not arrive.`;
       useExecutions.getState().patch(executionId, (v) => ({
         resultSetCount: data.resultSets.length,
         ...(missing > 0 && { messages: [...v.messages, { executionId, severity: "warning" as const, message, batchIndex: 0, ts: Date.now() }] }),
       }));
       const t = view && tab(view.tabId);
-      if (missing > 0 && t) toast("warn", `${tabTitleText(t.title)}: ${message}`); // Messages alone would not be seen
+      // Messages alone would not be seen, and the tab may run something else by now.
+      if (missing > 0 && t) toast("warn", `${tabTitleText(t.title)}, run of ${new Date(view.startedAt).toLocaleTimeString(undefined, { hour12: false })}: ${message}`);
     }
     enforceResultBudget();
   }, STREAM_LINGER_MS);

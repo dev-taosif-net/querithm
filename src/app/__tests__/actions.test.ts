@@ -1114,7 +1114,8 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       const v = useExecutions.getState().views.e12;
       expect(v.resultSetCount).toBe(5);
       expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["warning", "1,000 result sets that this run began did not arrive."]]);
-      expect(toasts().filter((x) => x.includes("did not arrive"))).toEqual([expect.stringMatching(/: 1,000 result sets that this run began did not arrive\.$/)]);
+      expect(useUi.getState().toasts.filter((x) => x.text.includes("did not arrive")).map((x) => [x.kind, x.text]))
+        .toEqual([["warn", expect.stringMatching(/, run of .+: 1,000 result sets that this run began did not arrive\.$/)]]);
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);
@@ -1131,11 +1132,13 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       const data = new ExecutionData("e13");
       executionData.set("e13", data);
       data.get(0).finish(false);
+      data.get(1).setSchema({ fields: [] } as any); // failed or cancelled before its first row: all of it came
       h.isStreaming.mockReturnValue(true);
-      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e13", state, resultSetCount: 2 }));
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e13", state, resultSetCount: 3 }));
       vi.advanceTimersByTime(A.STREAM_LINGER_MS);
       expect(h.stopStream).toHaveBeenCalledWith("e13");
       expect(useExecutions.getState().views.e13).toMatchObject({ state, resultSetCount: 1, messages: [{ severity: "warning", message: "1 result set that this run began did not arrive." }] });
+      expect(toasts().filter((x) => x.includes("did not arrive"))).toHaveLength(1);
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);
