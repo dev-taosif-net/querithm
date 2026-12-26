@@ -65,7 +65,7 @@ Editor and results
 - **MySQL: scripts that change the delimiter with `\d //` now run**, as they do with `DELIMITER //`.
 - **Enter adds a `*` only inside a comment.** Before, it could also add one in a multiplication over two lines.
 - **The comment commands leave comments that the server runs alone** (hints and `/*! … */`).
-- **A click on a change bar opens Compare with server at that change.**
+- **After an edit, a click on a change bar opens Compare with server at the right change.** Before, it could open at one beside it.
 - **Selecting many lines no longer holds the window when you let go of the mouse.** In our test with 12,000 lines it took 338 to 577 milliseconds, now about 1.
 - **A run with thousands of results shows all of them.** Before, the last ones could be missing. If some never arrive, Querithm now says how many.
 - **The stacked view opens sooner with thousands of results.** In our test with 20,000 it took about 4 seconds, now less than half a second.
