@@ -53,7 +53,7 @@ public sealed class PostgresMetadata : IMetadataProvider
                    hashtextextended(concat_ws('|', {RelationMarker}, COALESCE(fs.srvname, '')), 0),
                    NULL::text, NULL::bigint,
                    CASE WHEN c.relkind = 'f' THEN CASE WHEN fs.srvname IS NOT NULL THEN 'foreign table · ' || fs.srvname ELSE 'foreign table' END
-                        WHEN {IsParent} THEN '{ParentNote}' END,
+                        WHEN c.relkind = 'm' THEN '{MaterializedViewNote}' WHEN {IsParent} THEN '{ParentNote}' END,
                    NULL::text[]
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             LEFT JOIN pg_foreign_table ft ON ft.ftrelid = c.oid AND c.relkind = 'f'
@@ -158,6 +158,8 @@ public sealed class PostgresMetadata : IMetadataProvider
         return target == null ? fdwName : $"{fdwName} · {target}";
     }
 
+    /// <summary>The note of a materialized view: every ALTER of it must say MATERIALIZED (<see cref="PostgresSchemaCompare.RenameObject(RefKind, string, string, string, string?)"/>).</summary>
+    internal const string MaterializedViewNote = "materialized view";
     /// <summary>
     /// The note of a plain table other tables inherit from: a SELECT of it shows their rows too, and no key is unique across
     /// them, so its rows are not edited (<see cref="PostgresProvider.Proven"/>). A partitioned table's key holds for every partition.

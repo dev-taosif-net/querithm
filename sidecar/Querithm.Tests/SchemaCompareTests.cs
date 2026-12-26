@@ -774,4 +774,17 @@ public class SchemaCompareTests
         const string def = "CREATE OR REPLACE VIEW public.v AS\n SELECT 1;";
         Assert.Equal(def, d.CreateModule(new ModelModule { Schema = "public", Name = "v", Kind = ModuleKind.View, Definition = def }, 16));
     }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-15: a rename of a materialized view was written as ALTER VIEW, which PostgreSQL refuses for one. Its
+    /// row in the snapshot now says that it is one, as on CockroachDB, Oracle and ClickHouse.
+    /// </summary>
+    [Fact]
+    public void Postgres_renames_a_materialized_view_with_its_own_statement()
+    {
+        IRenameScripts d = new PostgresSchemaCompare();
+        Assert.Equal("ALTER MATERIALIZED VIEW \"app\".\"mv\" RENAME TO \"mv2\";", d.RenameObject(RefKind.View, "app", "mv", "mv2", "materialized view"));
+        Assert.Equal("ALTER VIEW \"app\".\"v\" RENAME TO \"v2\";", d.RenameObject(RefKind.View, "app", "v", "v2", null));
+        Assert.Equal("ALTER TABLE \"app\".\"t\" RENAME TO \"t2\";", d.RenameObject(RefKind.Table, "app", "t", "t2", "materialized view"));
+    }
 }

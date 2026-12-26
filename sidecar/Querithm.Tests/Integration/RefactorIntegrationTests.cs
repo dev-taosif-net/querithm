@@ -220,6 +220,23 @@ public class RefactorIntegrationTests
         }
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-15: ALTER VIEW was written for a materialized view, which PostgreSQL refuses.</summary>
+    [IntegrationFact]
+    public async Task A_materialized_view_is_renamed_on_PostgreSQL()
+    {
+        var (h, _, sid) = await SetupAsync("pg", "DROP MATERIALIZED VIEW IF EXISTS q_rf_mv; DROP MATERIALIZED VIEW IF EXISTS q_rf_mv2; CREATE MATERIALIZED VIEW q_rf_mv AS SELECT id FROM q_rf;");
+        await using var _h = h;
+        var (refused, _, _) = await h.RunAsync(sid, "ALTER VIEW q_rf_mv RENAME TO q_rf_mv2;");
+        Assert.Contains("is not a view", refused.Error?.Message);
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Database = Db, Target = new RefactorTarget { Kind = RefactorKind.View, Schema = "public", Name = "q_rf_mv" }, NewName = "q_rf_mv2",
+        });
+        await Ok(h, sid, preview.Sql);
+        Assert.Equal(1, await Scalar(h, sid, "SELECT count(*)::int FROM q_rf_mv2"));
+        await Ok(h, sid, "DROP MATERIALIZED VIEW q_rf_mv2;");
+    }
+
     [IntegrationTheory, MemberData(nameof(Engines))]
     public async Task Dependent_modules_are_dropped_and_recreated_in_dependency_order(string engine)
     {

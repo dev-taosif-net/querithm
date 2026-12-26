@@ -764,6 +764,11 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     /// <summary>Views store parsed queries and follow table changes themselves.</summary>
     public string? RefreshModule(ModelModule m) => null;
 
+    /// <summary>PostgreSQL refuses ALTER VIEW for a materialized view (42809, "is not a view"): its row in the snapshot notes that it is one.</summary>
+    public string RenameObject(RefKind kind, string schema, string name, string newName, string? note) =>
+        kind == RefKind.View && note == PostgresMetadata.MaterializedViewNote
+            ? $"ALTER MATERIALIZED VIEW {N(schema, name)} RENAME TO {Q(newName)};" : RenameObject(kind, schema, name, newName);
+
     public string RenameObject(RefKind kind, string schema, string name, string newName)
     {
         var what = kind switch
