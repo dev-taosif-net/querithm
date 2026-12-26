@@ -1355,9 +1355,14 @@ function waitingFor(executionId: string): Waiting {
 }
 
 function receiveResultSet(executionId: string, resultIndex: number, edit: ResultEditInfo | null | undefined) {
-  const set = { resultIndex, edit, after: useExecutions.getState().views[executionId]?.messages.length ?? 0 };
+  const view = useExecutions.getState().views[executionId];
+  const set = { resultIndex, edit, after: view?.messages.length ?? 0 };
   if (resultIndex < SHOWN_ONE_BY_ONE && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [set], verdicts: new Map() });
-  else waitingFor(executionId).sets.push(set);
+  else {
+    waitingFor(executionId).sets.push(set);
+    // Its rows may be drawn before it is applied, and errors that come after it are in the run's list at once: in place, as they are.
+    if (view?.setAfter) view.setAfter[resultIndex] = set.after;
+  }
 }
 
 /**

@@ -85,6 +85,7 @@ import { useProfiles } from "../../store/profiles";
 import { useConnections } from "../../store/connections";
 import { useExecutions } from "../../store/executions";
 import { executionData, ExecutionData } from "../../results/model";
+import { ledgerItems } from "../../results/ledger";
 import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import { displayKeys } from "../shortcuts";
@@ -1378,10 +1379,13 @@ describe("execution notifications", () => {
       expect(h.markers).toHaveBeenCalledTimes(1);
       expect(h.markers.mock.calls[0][2]).toHaveLength(n);
       expect(view().messages).toHaveLength(n);
-      // Every set keeps its place among the errors.
+      // Every set keeps its place among the errors, also one that still waits.
+      const order = () => ledgerItems(view(), { resultSets: Array.from({ length: view().messages.length }, (_, index) => ({ index, rowCount: 1, complete: true })) } as never).slice(-4).map((i) => i.key);
+      expect(order()).toEqual([`s${n - 2}`, `e${n - 2}`, `s${n - 1}`, `e${n - 1}`]);
       expect([0, 99, 100, 101, n - 1].map((i) => view().setAfter![i])).toEqual([0, 99, 100, 101, n - 1]);
       // What still waits shows before the run's end.
       statement(n);
+      expect(order()).toEqual([`s${n - 1}`, `e${n - 1}`, `s${n}`, `e${n}`]);
       fire("query.done", { executionId: "e1", state: "failed", elapsedMs: 5, resultSetCount: n + 1 });
       expect(view()).toMatchObject({ state: "failed", resultSetCount: n + 1 });
       expect(view().messages.at(-1)!.message).toBe(`x${n}`);

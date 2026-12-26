@@ -420,15 +420,15 @@ export function StackedSets({ items, chartKeys, ...cb }: PaneCallbacks & { items
                     if (h === undefined) delete next[p.key];
                     else next[p.key] = h;
                     return next;
-            })}
-            setCollapsed={(c) => setCollapsed((s) => ({ ...s, [p.key]: c }))}
-            observe={observe}
-            chart={chartKeys.has(p.key)}
-            cb={cb}
-            stamp={`${p.rs.rowCount}|${p.rs.complete}|${p.rs.truncated}|${p.rs.interrupted}`}
-            rowSize={rowSize}
-          />
-        );
+                  })}
+                  setCollapsed={(c) => setCollapsed((s) => ({ ...s, [p.key]: c }))}
+                  observe={observe}
+                  chart={chartKeys.has(p.key)}
+                  cb={cb}
+                  stamp={`${p.rs.rowCount}|${p.rs.complete}|${p.rs.truncated}|${p.rs.interrupted}`}
+                  rowSize={rowSize}
+                />
+              );
             })}
           </div>
         );
