@@ -23,6 +23,10 @@ export interface Cell {
   readonly isDefault?: boolean;
 }
 
+const encoder = new TextEncoder();
+/** The bytes a text takes in a request. */
+export const utf8Length = (s: string) => encoder.encode(s).length;
+
 /**
  * The one way typed or pasted text becomes a staged cell: exactly `NULL` (what Copy writes and the chip shows) is SQL
  * NULL, and an empty value is NULL in a column whose type has no empty value (a number, a date…; see `emptyIsNull`);
@@ -607,7 +611,7 @@ export class GridStaging {
    * The whole values of cells the grid holds only shortened, by row and ordinal, for the lost-update check: the shortened
    * text is another value than the row's, so with it a row nobody touched reads as changed on the server.
    */
-  private whole = new Map<string, string>();
+  private whole = new Map<string, { value: string; bytes: number }>();
 
   /** The comparable columns whose original values go with this row: the changed ones, or all of a row to delete. */
   private compared(row: number): number[] {
@@ -641,10 +645,10 @@ export class GridStaging {
     for (const row of this.deleted) if (open(row)) for (const o of comparable) visit(row, o);
   }
 
-  /** The characters the next check sends beyond what the grid shows: the whole values held now, and binary cells as hex. */
-  get wholeChars(): number {
+  /** The bytes the next check sends beyond what the grid shows: the whole values held now, and binary cells as hex. */
+  get wholeBytes(): number {
     let n = 0;
-    for (const v of this.whole.values()) n += v.length;
+    for (const v of this.whole.values()) n += v.bytes;
     const binary = new Map<number, number>();
     if (this.src.binaryLengthPhysical)
       for (const c of this.edit.columns) {
@@ -660,15 +664,18 @@ export class GridStaging {
     return n;
   }
 
-  setWhole(row: number, ordinal: number, value: string) {
-    this.whole.set(`${row}:${ordinal}`, value);
+  /** Keeps a cell's whole value for the check; returns its bytes. */
+  setWhole(row: number, ordinal: number, value: string): number {
+    const bytes = utf8Length(value);
+    this.whole.set(`${row}:${ordinal}`, { value, bytes });
+    return bytes;
   }
 
   /** What the lost-update check compares the server's value with. */
   private checked(row: number, ordinal: number): GridValue {
     const ci = this.colIndex.get(ordinal);
     const shown = ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal);
-    const whole = shown ? this.whole.get(`${row}:${ordinal}`) ?? this.src.binaryPhysical?.(row, ci) : undefined;
+    const whole = shown ? this.whole.get(`${row}:${ordinal}`)?.value ?? this.src.binaryPhysical?.(row, ci) : undefined;
     return gridValue({ value: whole ?? this.original(row, ordinal) });
   }
 
@@ -690,6 +697,9 @@ export class GridStaging {
 
   buildPatch(sessionId: string, executionId: string, resultIndex: number, force = false): GridPatchParams {
     const name = (o: number) => this.column(o)!.column!;
+    // A version token says it all, and an overwrite asks nothing. Else what the check can compare, so a changed image in
+    // a column that it cannot is never sent back to the server.
+    const originals = (row: number) => (this.edit.tokenKind || force ? {} : Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])));
     const updates = [...this.edits]
       .filter(([row, m]) => !this.deleted.has(row) && m.size)
       .map(([row, m]) => ({
@@ -697,19 +707,17 @@ export class GridStaging {
         key: this.keyOf(row),
         token: this.edit.tokenKind ? this.tokens.get(row) ?? null : null,
         changes: Object.fromEntries([...m].map(([o, c]) => [name(o), gridValue(c)])),
-        // Only what the check can compare: a changed image in a column it cannot is never sent back to the server.
-        original: Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])),
+        original: originals(row),
       }));
     const inserts = this.inserted.map((r, i) => ({
       tempIndex: i,
       values: Object.fromEntries([...r.values].filter(([o]) => this.column(o)?.column && !this.column(o)!.generated).map(([o, c]) => [name(o), gridValue(c)])),
     }));
-    const comparable = this.edit.columns.filter((c) => c.column && c.comparable);
     const deletes = [...this.deleted].map((row) => ({
       rowIndex: row,
       key: this.keyOf(row),
       token: this.edit.tokenKind ? this.tokens.get(row) ?? null : null,
-      original: Object.fromEntries(comparable.map((c) => [c.column!, this.checked(row, c.ordinal)])),
+      original: originals(row),
     }));
     const patch: GridPatchParams = { sessionId, executionId, resultIndex, updates, inserts, deletes, confirmedProd: false, confirmedDestructive: false, forceOverwriteConflicts: force };
     this.sent.set(patch, this.carried());

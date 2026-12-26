@@ -1,6 +1,6 @@
 // Grid edit actions: token reads, preview, apply with the sidecar's guards, conflicts. Components call these;
 // they never call data.* directly, so the Prod/destructive confirmations and conflict handling live in one place.
-import type { Engine, GridApplyResult, GridConflictRow, GridPatchParams, ResultEditInfo } from "../ipc/contract";
+import type { Engine, GridApplyResult, GridConflictRow, GridPatchParams, GridValue, ResultEditInfo } from "../ipc/contract";
 import { knownEngine } from "../engines";
 import { rpc, RpcError } from "../ipc/client";
 import { useTabs } from "../store/tabs";
@@ -8,7 +8,7 @@ import { useProfiles } from "../store/profiles";
 import { ask, toast } from "../store/ui";
 import { useExecutions } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
-import { GridStaging, pendingIn, stagingKey, stagings } from "./staging";
+import { GridStaging, pendingIn, stagingKey, stagings, utf8Length } from "./staging";
 import { escapeForDisplay } from "../monitor/format";
 import { base64ToBytes, hexLiteral } from "./viewers/detect";
 
@@ -34,15 +34,27 @@ function sessionOf(executionId: string): string | undefined {
 }
 
 /**
- * The whole values one check may hold, in characters: they travel to the sidecar in one request, which it takes up to
- * 64 MB of (Infrastructure.cs). A character of text is three bytes there at most; only control characters are six.
+ * The bytes of values that one check or one patch may hold: it travels to the sidecar in one request, which it takes up
+ * to 64 MB of (Infrastructure.cs). The rest is room for the keys and what JSON escapes.
  */
-export const MAX_WHOLE_CHARS = 16 * 1024 * 1024;
+export const MAX_VALUE_BYTES = 56 * 1024 * 1024;
 
-/** Refuses a check with more whole values than one request may carry. */
-function refuseTooMany(chars: number) {
-  if (chars > MAX_WHOLE_CHARS)
-    throw new Error(`These rows hold more than ${(MAX_WHOLE_CHARS / 1024 / 1024).toFixed(0)} million characters of long values, too many to check against the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
+/** Refuses values that one request may not carry, before they are put together. */
+function refuseTooMany(bytes: number) {
+  if (bytes > MAX_VALUE_BYTES)
+    throw new Error(`These rows hold more than ${(MAX_VALUE_BYTES / 1024 / 1024).toFixed(0)} MB of values, too much to send to the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
+}
+
+/** The bytes of these rows' values, each with its name and its two flags. */
+function bytesOf(rows: readonly (Record<string, GridValue> | null | undefined)[]): number {
+  let n = 0;
+  for (const row of rows)
+    for (const name in row) {
+      const text = row[name].text;
+      n += name.length + 50;
+      if (text) n += text.length < 1_000 ? text.length : utf8Length(text); // short ones only add up over 100,000 cells: no copy of each
+    }
+  return n;
 }
 
 /**
@@ -52,15 +64,14 @@ function refuseTooMany(chars: number) {
 async function readWhole(executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
   // Again after a read: a cell edited meanwhile may need one too.
   for (let todo = staging.wholeToRead(); todo.length; todo = staging.wholeToRead()) {
-    let chars = staging.wholeChars; // counted on from here: it looks at every changed row
+    let bytes = staging.wholeBytes; // counted on from here: it looks at every changed row
     for (const { row, ordinal } of todo) {
       const name = escapeForDisplay(staging.column(ordinal)?.column ?? "");
       const full = await rpc("query.cell", { executionId, resultIndex, row, col: ordinal }).catch(() => null);
       if (!full || full.unavailable || full.value == null)
         throw new Error(`The full value of ${name} in row ${row + 1} is no longer available, so the change cannot be checked against the server. Undo it, or re-run the query and make it again.`);
-      const value = full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value;
-      staging.setWhole(row, ordinal, value);
-      refuseTooMany((chars += value.length));
+      bytes += staging.setWhole(row, ordinal, full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value);
+      refuseTooMany(bytes);
     }
   }
 }
@@ -80,7 +91,7 @@ export async function ensureTokens(executionId: string, staging: GridStaging): P
   if (!sessionId) return;
   // Also when every value is held already: an earlier try or the cell viewer read them.
   const toRead = staging.wholeToRead();
-  refuseTooMany(staging.wholeChars);
+  refuseTooMany(staging.wholeBytes);
   if (!toRead.length && !staging.needsTokens) return;
   if (resultIndex < 0) throw new Error(CLOSED);
   const p = readTokens(sessionId, executionId, staging, resultIndex).finally(() => pendingTokenReads.delete(staging));
@@ -92,6 +103,7 @@ async function readTokens(sessionId: string, executionId: string, staging: GridS
   await readWhole(executionId, staging, resultIndex);
   const need = staging.rowsNeedingTokens();
   if (!need.length) return;
+  refuseTooMany(bytesOf(need.map((n) => n.expect)));
   const r = await rpc("data.rowTokens", {
     sessionId, executionId, resultIndex, keys: need.map((n) => staging.keyOf(n.row)), expect: need.map((n) => n.expect),
   });
@@ -212,7 +224,14 @@ async function preparePatch(executionId: string, staging: GridStaging, force: bo
       if (!staging.hasChanges) return null;
     }
   }
-  return staging.buildPatch(sessionId, executionId, indexOf(executionId, staging), force);
+  const patch = staging.buildPatch(sessionId, executionId, indexOf(executionId, staging), force);
+  try {
+    refuseTooMany(bytesOf([...patch.updates.flatMap((u) => [u.changes, u.original]), ...patch.inserts.map((i) => i.values), ...patch.deletes.map((d) => d.original)]));
+  } catch (e) {
+    toast("error", (e as Error).message);
+    return null;
+  }
+  return patch;
 }
 
 /** The Apply in flight per staging (H6): a second Ctrl+S, a key repeat or the button joins it instead of writing again. */

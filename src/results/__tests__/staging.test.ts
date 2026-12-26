@@ -77,7 +77,7 @@ describe("GridStaging", () => {
 
   it("a changed column that the check cannot compare is not read, and not sent back with the change", () => {
     let read = 0;
-    const s = new GridStaging(edit(), { ...source(rows()), binaryPhysical: (_r, c) => (c === 3 ? (read++, "0xIMAGE") : undefined) });
+    const s = new GridStaging(edit({ tokenKind: null }), { ...source(rows()), binaryPhysical: (_r, c) => (c === 3 ? (read++, "0xIMAGE") : undefined) });
     s.setCell(ex(0), 3, { value: null });
     s.setCell(ex(0), 1, { value: "uno" });
     s.setCell(ex(1), 3, { value: null });
@@ -85,6 +85,16 @@ describe("GridStaging", () => {
     expect(p.updates.map((u) => Object.keys(u.changes))).toEqual([["notes", "name"], ["notes"]]);
     expect(p.updates.map((u) => u.original)).toEqual([{ name: { isNull: false, useDefault: false, text: "one" } }, {}]);
     expect(read).toBe(0);
+    // An overwrite, and rows with a version token, compare no values: none are sent.
+    s.toggleDelete([ex(2)]);
+    expect(Object.keys(s.buildPatch("s", "e", 0).deletes[0].original!)).toEqual(["id", "name", "qty", "total"]);
+    const forced = s.buildPatch("s", "e", 0, true);
+    expect([...forced.updates, ...forced.deletes].map((r) => r.original)).toEqual([{}, {}, {}]);
+    const t = new GridStaging(edit(), source(rows()));
+    t.setCell(ex(0), 1, { value: "uno" });
+    t.toggleDelete([ex(1)]);
+    const withTokens = t.buildPatch("s", "e", 0);
+    expect([withTokens.updates[0].original, withTokens.deletes[0].original]).toEqual([{}, {}]);
   });
 
   it("needsTokens says whether a changed row has no token yet", () => {
@@ -386,7 +396,7 @@ describe("GridStaging", () => {
     s.setCell(ins(0), 1, { value: "new" });
     s.setTokens([1, 2], ["0x02", "0x03"]);
     const p = s.buildPatch("sid", "eid", 0);
-    expect(p.updates).toEqual([{ rowIndex: 1, key: [gridValue({ value: "2" })], token: "0x02", changes: { qty: gridValue({ value: "7" }) }, original: { qty: gridValue({ value: null }) } }]);
+    expect(p.updates).toEqual([{ rowIndex: 1, key: [gridValue({ value: "2" })], token: "0x02", changes: { qty: gridValue({ value: "7" }) }, original: {} }]); // the token is the check
     expect(p.deletes[0]).toMatchObject({ rowIndex: 2, key: [gridValue({ value: "3" })], token: "0x03" });
     expect(p.inserts).toEqual([{ tempIndex: 0, values: { name: gridValue({ value: "new" }) } }]);
     expect(p.forceOverwriteConflicts).toBe(false);
