@@ -95,6 +95,33 @@ describe("a cell with several result sets", () => {
     expect(screen.getByTestId("grid").dataset.set).toBe("0");
   });
 
+  it("a chip already drawn follows its set: its count grows and it stops saying that it loads", () => {
+    vi.useFakeTimers();
+    try {
+      const growing = ordersSet(1);
+      Object.assign(growing, { complete: false });
+      const data = registerExecution("e1", ordersSet(0), growing);
+      render(<CellOutput tabId="nb" cell={cell()} engine="mssql" />);
+      const chip = () => screen.getAllByRole("tab")[1];
+      expect(chip().getAttribute("aria-label")).toBe("Result set 2, 3 rows, still loading");
+      Object.assign(growing, { rowCount: 7, complete: true });
+      act(() => { data.notify(); vi.advanceTimersByTime(250); });
+      expect(chip().getAttribute("aria-label")).toBe("Result set 2, 7 rows");
+      expect(chip().textContent).toContain("7 rows");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("the wheel over the strip scrolls the notebook, not the strip", () => {
+    registerExecution("e1", ordersSet(0), ordersSet(1));
+    const { container } = render(<CellOutput tabId="nb" cell={cell()} engine="mssql" />);
+    const strip = container.querySelector<HTMLElement>(".q-ledger-scroller")!;
+    Object.defineProperties(strip, { scrollWidth: { value: 900 }, clientWidth: { value: 300 } });
+    expect(fireEvent.wheel(strip, { deltaY: 100 })).toBe(true); // not taken
+    expect(strip.scrollLeft).toBe(0);
+  });
+
   it("thousands of sets: a part of the chips is drawn, and a run that brings them draws the cell a few times a second", () => {
     vi.useFakeTimers();
     try {

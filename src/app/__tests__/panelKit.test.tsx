@@ -237,6 +237,17 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
     expect(lay.scroller().scrollLeft).toBe(700);
   });
 
+  it("a strip the tools left no room for a moment still brings the selected chip back into view", () => {
+    render(<Ledger items={many(10)} start="s2" />);
+    expect(lay.inView()).toContain("s2");
+    for (const width of [0, 150]) {
+      lay.setView(width);
+      lay.resized(lay.scroller());
+      lay.flush();
+    }
+    expect(lay.inView()).toContain("s2");
+  });
+
   it("a chip wider than the strip is shown from its start", () => {
     lay.widths.set("s5", 400);
     render(<Ledger items={many(10)} start="s0" />);

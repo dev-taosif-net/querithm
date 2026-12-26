@@ -117,6 +117,8 @@ export interface LedgerStripInput {
   errors: readonly number[];
   /** Index of the compared chip, -1 if none. */
   compared: number;
+  /** The vertical wheel scrolls the strip sideways. */
+  wheel: boolean;
   /** The first chip drawn: 0 unless the ledger draws only a part of its chips (`panelKit.tsx` CHIPS_ALL). */
   from?: number;
   /** Takes the index of the first chip in view after each measure, and of a chip just revealed. */
@@ -199,7 +201,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
         if (inView) inView.current = from + lead;
       }
       const sel = latest.current.selectedIndex - from;
-      keep.current = sel >= range.first && sel <= range.last;
+      if (view > 0) keep.current = sel >= range.first && sel <= range.last; // no room at all says nothing about the scroll
       // A fade only over a chip the edge cuts, never over one entirely in view (as the tab strip, D14).
       const f = frame.current;
       if (f) {
@@ -251,7 +253,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     // The vertical wheel scrolls the strip sideways, and is taken from the page only while the strip can still move.
     const onWheel = (e: WheelEvent) => {
       // Ctrl+wheel (and a touchpad pinch) is zoom, not a scroll.
-      if (e.ctrlKey || e.deltaX !== 0 || e.deltaY === 0) return;
+      if (!latest.current.wheel || e.ctrlKey || e.deltaX !== 0 || e.deltaY === 0) return;
       const max = s.scrollWidth - s.clientWidth;
       if (max <= 0) return;
       const step = e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? s.clientWidth : 1);

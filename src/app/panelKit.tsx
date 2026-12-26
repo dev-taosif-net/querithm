@@ -362,7 +362,7 @@ export const CHIPS_DRAWN = 200;
  * into one chip that opens the same list, with the first error chip pinned beside it. While `locked` (staged edits) the
  * chips say why and do nothing. A ledger of more than CHIPS_ALL chips draws only a part. Callers key it by run (`key={executionId}`): a new run gets a new strip, at its start.
  */
-export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked, listFooter }: {
+export function Chips({ label, chips, selected, compared, onSelect, menuFor, locked, listFooter, pageScrolls }: {
   label: string;
   chips: ChipModel[];
   selected?: string;
@@ -373,6 +373,8 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   locked?: string;
   /** Entries after every chip in the list, past a separator (Results: "Show all, stacked"). */
   listFooter?: MenuEntry[];
+  /** The strip stands in a page that scrolls (a notebook): the wheel stays the page's. */
+  pageScrolls?: boolean;
 }) {
   const width = usePanelWidth();
   const [menu, setMenu] = useState<{ key: string; at?: { x: number; y: number } } | null>(null);
@@ -419,6 +421,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     selectedIndex: curIndex,
     errors,
     compared: comparedIndex,
+    wheel: !pageScrolls,
     from,
     inView,
     onEdge: (i) => {

@@ -21,11 +21,14 @@ const SAVED_ROWS_SHOWN = 200;
 
 const NUMBER = new Intl.NumberFormat(); // toLocaleString() builds one per call
 const rowsText = (n: number) => `${NUMBER.format(n)} row${n === 1 ? "" : "s"}`;
-/** A set of the cell's run as a chip of the results panel's strip; its text is written when the chip is drawn or listed. */
-const chipOf = (s: ArrowResultSet): ChipModel => ({
-  key: `s${s.index}`, n: String(s.index + 1), icon: "results",
-  get text() { return `${rowsText(s.rowCount)}${s.interrupted ? " · stopped" : s.truncated ? " · limit" : s.complete ? "" : "…"}`; },
-  get aria() { return `Result set ${s.index + 1}, ${rowsText(s.rowCount)}${s.truncated ? ", row limit reached" : s.complete ? "" : ", still loading"}`; },
+/**
+ * A set of the cell's run as a chip of the results panel's strip. Its text is written when the chip is drawn or listed,
+ * from the numbers it had when this chip was made: a drawn chip and the next one for its set are compared by their texts.
+ */
+const chipOf = ({ index, rowCount, interrupted, truncated, complete }: ArrowResultSet): ChipModel => ({
+  key: `s${index}`, n: String(index + 1), icon: "results",
+  get text() { return `${rowsText(rowCount)}${interrupted ? " · stopped" : truncated ? " · limit" : complete ? "" : "…"}`; },
+  get aria() { return `Result set ${index + 1}, ${rowsText(rowCount)}${truncated ? ", row limit reached" : complete ? "" : ", still loading"}`; },
 });
 
 /** How far outside the notebook's scroll view a cell's grid or chart stays mounted (H2: only cells near the view hold one). */
@@ -110,7 +113,7 @@ function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: stri
       {sets.length > 1 && (
         // A row of its own: the strip scrolls sideways in it, and thousands of chips are drawn in part (panelKit).
         <div className="mt-1 flex items-center min-w-0">
-          <Chips key={executionId} label="Result sets" chips={sets.map(chipOf)} selected={rs && `s${rs.index}`} onSelect={(key) => setSelected(sets.findIndex((s) => `s${s.index}` === key))} />
+          <Chips key={executionId} label="Result sets" pageScrolls chips={sets.map(chipOf)} selected={rs && `s${rs.index}`} onSelect={(key) => setSelected(sets.findIndex((s) => `s${s.index}` === key))} />
         </div>
       )}
       {(errors.length > 0 || view.error) && (
