@@ -93,6 +93,61 @@ public sealed class OutcomeUnknownIntegrationTests(ITestOutputHelper output)
     }
 
     /// <summary>
+    /// Open items of 2026-12-23, on real servers. MySQL, MariaDB: a transaction with a row in a MyISAM table, cut in its SELECT: the server rolled back
+    /// the other row and kept this one, and the user is told which table. SQL Server: a session that is killed in a batch of writes that
+    /// each commit by themselves: the first one stands, and the user is told that part of the batch may.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("mssql")]
+    public async Task What_a_lost_session_leaves_behind_is_told(string engine)
+    {
+        var (provider, direct, secret) = Server(engine);
+        var database = $"q_left_{engine}";
+        await using var admin = await provider.OpenAsync(direct, secret, direct.DatabaseDefault, null, CancellationToken.None);
+        async Task<object?> Ask(string sql)
+        {
+            await using var cmd = admin.CreateCommand();
+            cmd.CommandText = sql;
+            return await cmd.ExecuteScalarAsync();
+        }
+        var mssql = engine == "mssql";
+        await Ask($"DROP DATABASE IF EXISTS {database}");
+        await Ask($"CREATE DATABASE {database}");
+        var dbo = mssql ? $"{database}.dbo" : database;
+        try
+        {
+            await Ask($"CREATE TABLE {dbo}.q_log (id int){(mssql ? "" : " ENGINE=MyISAM")}");
+            await Ask($"CREATE TABLE {dbo}.q_row (id int)");
+            await using var relay = new OracleRecoveryTests.Relay(direct.Port!.Value);
+            await using var h = new TestHost(provider);
+            var p = await h.Rpc.ProfileSave(direct with { DatabaseDefault = database, Host = "127.0.0.1", Port = relay.Port });
+            var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = secret, Database = database })).SessionId;
+            await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = database, SessionId = sid, Full = true });
+            await h.Services.Metadata.WaitAsync(p.Id, database, sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(30)));
+            var sql = mssql ? "INSERT INTO q_log VALUES (1); WAITFOR DELAY '00:00:20'; INSERT INTO q_row VALUES (1)" : "BEGIN;\nINSERT INTO q_log VALUES (1);\nINSERT INTO q_row VALUES (1);\nSELECT SLEEP(20) AS n";
+            var id = (await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = sql })).ExecutionId!;
+            await Task.Delay(2000); // in the wait
+            if (mssql) await Ask($"DECLARE @k nvarchar(50) = (SELECT TOP 1 'KILL ' + CONVERT(varchar(10), session_id) FROM sys.dm_exec_requests WHERE wait_type = 'WAITFOR' AND database_id = DB_ID('{database}')); EXEC (@k)");
+            else relay.DropAll();
+            var done = await h.Notifier.WaitDone(id, 60_000);
+            string[] warnings = [.. h.Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id && m.Severity == Severity.Warning).Select(m => m.Message)];
+            output.WriteLine($"{engine}: {done.State}: {done.Error?.Message}\n  {string.Join("\n  ", warnings)}");
+            Assert.Equal(ExecState.Failed, done.State);
+            Assert.Contains(mssql ? ExecutionService.BatchEndedPartway : ExecutionService.NotRolledBack(["q_log (MyISAM)"]), warnings);
+            // The server ends the session a moment later.
+            for (var i = 0; i < 50 && !mssql && Convert.ToInt32(await Ask($"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB = '{database}'"), System.Globalization.CultureInfo.InvariantCulture) > 0; i++) await Task.Delay(500);
+            Assert.Equal((1, 0), (Convert.ToInt32(await Ask($"SELECT COUNT(*) FROM {dbo}.q_log"), System.Globalization.CultureInfo.InvariantCulture), Convert.ToInt32(await Ask($"SELECT COUNT(*) FROM {dbo}.q_row"), System.Globalization.CultureInfo.InvariantCulture)));
+        }
+        finally
+        {
+            if (mssql) await Ask($"ALTER DATABASE {database} SET SINGLE_USER WITH ROLLBACK IMMEDIATE");
+            await Ask($"DROP DATABASE IF EXISTS {database}");
+        }
+    }
+
+    /// <summary>
     /// What the dialect readers take for a commit is one on the server: a row inserted in an open transaction, then the
     /// statement, then a look from another connection. A reader that misses one tells the user of a rollback that did not
     /// happen. The list holds what the servers' documentation names, and near misses; what stands before <c>=></c> runs before the row.

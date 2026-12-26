@@ -111,7 +111,7 @@ public class SqlServerIntegrationTests
         Assert.Equal("tempdb", r.Database);
         Assert.True(r.ElapsedMs < 200, $"changeDatabase took {r.ElapsedMs} ms");
         var (done, _, _) = await h.RunAsync(sid, "USE msdb;");
-        Assert.Equal("msdb", done.Database);
+        Assert.Equal(("tempdb", "msdb"), (done.StartDatabase, done.Database));
         Assert.Equal("msdb", (await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid })).Database);
     }
 

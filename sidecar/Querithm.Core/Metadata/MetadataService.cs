@@ -848,16 +848,17 @@ public sealed class MetadataService
             if (conn != null) await conn.Pool.ReturnAsync(conn).ConfigureAwait(false);
             _log.LogWarning("Metadata refresh failed for {Profile}/{Db}: {Message}", p.ProfileId, p.Database, Logging.LogScrubber.Scrub(ex.Message));
             if (session is { Closed: true }) { Interrupted(p, mainStore, mainDb, inMemory); return; }
+            // As a run words it (DriverText). Scrubbed before it is stored (audit S3): the row outlives the log line and is sent with every snapshot.
+            var why = Logging.LogScrubber.Scrub(DriverText.Of(provider, ex));
             lock (_publish)
             {
                 // The old connection's failure is not the re-pointed profile's.
                 if (!inMemory && GenerationOf(p.ProfileId) != generation) { Superseded(p); return; }
-                // Scrubbed before it is stored (audit S3): the row outlives the log line and is sent with every snapshot.
-                mainStore.SetStatus(p.ProfileId, mainDb, SnapshotStatus.Error, Logging.LogScrubber.Scrub(ex.Message));
+                mainStore.SetStatus(p.ProfileId, mainDb, SnapshotStatus.Error, why);
             }
             _notifier.Notify("meta.updated", new MetaUpdatedEvent
             {
-                ProfileId = p.ProfileId, Database = p.Database, Status = SnapshotStatus.Error, Error = Logging.LogScrubber.Scrub(ex.Message), ElapsedMs = sw.Elapsed.TotalMilliseconds,
+                ProfileId = p.ProfileId, Database = p.Database, Status = SnapshotStatus.Error, Error = why, ElapsedMs = sw.Elapsed.TotalMilliseconds,
                 SessionId = inMemory ? session!.Id : null,
             });
         }

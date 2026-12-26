@@ -251,7 +251,7 @@ public sealed class OracleRecoveryTests
 
         var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = "BEGIN DBMS_SESSION.SLEEP(25); END;" });
         var id = r.ExecutionId!;
-        await Task.Delay(1500); // sleeping on the server
+        await Task.Delay(8000); // sleeping on the server, and the metadata refresh of the open has given its connection back
         relay.Freeze();
         await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = id });
 

@@ -67,6 +67,26 @@ public class GridApplyRecoveryTests
         Assert.Equal(1, Assert.Single(rig.Provider.Opened).DisposeCount);
     }
 
+    /// <summary>The row token read has the tab already: a transaction that ended with it is asked for and said, not left to a run that is not there.</summary>
+    [Fact]
+    public async Task A_row_token_read_that_lost_the_transaction_says_so()
+    {
+        await using var rig = new Rig("mssql");
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            if (!cmd.CommandText.StartsWith("SELECT v.qi", StringComparison.Ordinal)) return handle(cmd, ct);
+            cmd.Fake.TxDepth = 0; // a deadlock's victim
+            return Task.FromException<FakeResult>(new FakeDbException("deadlocked"));
+        };
+        var (edit, _) = rig.Inserts(s, 0);
+        var e = await Assert.ThrowsAsync<QuerithmException>(() => rig.Editor.ReadRowTokensAsync(s, edit, new RowTokensParams { SessionId = s.Id, ExecutionId = "x", Keys = [[new GridValue { Text = "1" }]] }, default));
+        Assert.Equal("txLost", e.Code);
+        Assert.Equal((TxState.None, null, 1), (s.TxState, s.Pinned, s.ExecLock.CurrentCount));
+    }
+
     sealed class Rig : IAsyncDisposable
     {
         public FakeDbProvider Provider { get; } = new();
@@ -600,11 +620,14 @@ public class GridApplyRecoveryTests
         Assert.Equal(inTransaction ? TxState.Open : TxState.None, s.TxState);
         rig.Provider.StillTable = (table, id) => { asked.Add((table, id, rig.Writes)); return still; };
 
-        // Ids made of names (SQLite, DuckDB, the MySQL family): not asked.
+        // Ids made of names (SQLite, DuckDB, the MySQL family): the provider has what tells the tables apart there.
         asked.Clear();
         rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = true };
+        Assert.Equal("schemaChanged", (await Assert.ThrowsAsync<QuerithmException>(async () => await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait))).Code);
+        Assert.Equal(writes, rig.Writes);
+        still = true;
         Assert.True((await (await rig.ApplyAsync(s, edit, patch)).Run.WaitAsync(Wait)).Result.Ok);
-        Assert.Empty(asked);
+        Assert.Equal(2, asked.Count);
     }
 
     /// <summary>

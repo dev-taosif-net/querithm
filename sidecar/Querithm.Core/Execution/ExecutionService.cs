@@ -99,14 +99,16 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     /// Result sets whose read-only verdict out-of-date metadata may explain (<see cref="ResultEditInfo.Rechecking"/>): decided
     /// again once the run has ended and the metadata was read again. Written by the run only.
     /// </summary>
-    internal List<(int ResultIndex, ResultTrace Trace)>? Rechecks;
+    internal Dictionary<int, ResultTrace>? Rechecks;
     /// <summary>
     /// The database whose cached metadata an editable result set showed to be out of date in part (a column the cache does
     /// not list yet, locked as if computed): read again after the run, so the next run of the query has it right.
     /// </summary>
     internal string? StaleDatabase;
     /// <summary>What each batch of the run so far may have done to the names of tables (<see cref="Contract.Providers.IDbProvider.MovesTables"/>), those that did something.</summary>
-    internal readonly List<Contract.Providers.TableMoves> Moves = [];
+    internal readonly RunMoves Moves = new();
+    /// <summary>The results with an edit verdict, by their table's name.</summary>
+    internal readonly EditableResults Editable = new();
     /// <summary>
     /// Guards <see cref="Moves"/> and the edit verdicts once the run has ended: a verdict decided again and one taken back by the end of the
     /// transaction reach the window in the order they were recorded. Nothing waits for a server under it.
@@ -114,12 +116,26 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
     internal readonly Lock EditGate = new();
     /// <summary>The run may have a transaction open: one was before it, or its text may have begun one, and no ROLLBACK that surely ran came after that.</summary>
     internal bool MayBeInTransaction;
-    /// <summary>The text of the run has a COMMIT, since such a ROLLBACK.</summary>
+    /// <summary>The text of the run has a COMMIT, since such a ROLLBACK or the server's last word on the transaction.</summary>
     internal bool Commits;
+    /// <summary>A batch since then may have begun or ended a transaction in a way its text does not show.</summary>
+    internal bool TransactionUnsure;
     /// <summary>A run of the user's statements, which says itself what the end of the transaction does to its results.</summary>
     internal bool SettlesMoves;
     /// <summary>Errors the server reported as messages so far: SQL Server runs on after one, with one result set less.</summary>
     internal int ServerErrors;
+    /// <summary>The server has begun to answer the batch that was sent: an error that is not its own came while its rows were read.</summary>
+    internal bool Answering;
+    /// <summary>The rows of a result set are being read.</summary>
+    internal bool InRows;
+    /// <summary>What <see cref="MovedNames"/> had noted before the batch was sent.</summary>
+    internal long MovedSeen;
+    /// <summary>When the batch was sent: by <see cref="Stopwatch"/> and by <see cref="Time.NowMs"/>.</summary>
+    internal (long At, long Ms) SentAt;
+    /// <summary>When the first result of the batch came: the server may have read all the others at any time since.</summary>
+    internal (long At, long Ms) FirstAt;
+    /// <summary>The database a name with none before it is in, as the batch was sent; asked where <see cref="MovedNames"/> needs it.</summary>
+    internal string? BatchDatabase;
     /// <summary>
     /// What the server said before the run of the table names in it, the database it was asked in, and why no result of the run
     /// (from here on) is tied to a table, where that is not known. All null: no name is in doubt.
@@ -186,7 +202,20 @@ public sealed class Execution(Ulid id, Session? session, string sql, ExecuteOpti
 /// A result set's columns, their table origins and the edit decision made when it started streaming — replaced by the
 /// decision made again on newer metadata when the first one was <see cref="ResultEditInfo.Rechecking"/>.
 /// </summary>
-public sealed record RecordedResult(ResultColumn[] Columns, Contract.Providers.ColumnOrigin?[]? Origins, string? ProfileId, string? Database, ResultEditInfo? Edit);
+public sealed record RecordedResult(ResultColumn[] Columns, Contract.Providers.ColumnOrigin?[]? Origins, string? ProfileId, string? Database, ResultEditInfo? Edit)
+{
+    /// <summary>When its rows began to come, or its batch was sent (<see cref="Contract.Providers.EngineTraits.ReadsHoldNoTable"/>), by <see cref="Stopwatch"/>, and what <see cref="MovedNames"/> had noted before its batch was sent.</summary>
+    internal long ReadAt { get; init; }
+    /// <summary>The same by the clock on the wall (<see cref="Time.NowMs"/>): on Linux and macOS a <see cref="Stopwatch"/> stands still while the computer sleeps.</summary>
+    internal long ReadAtMs { get; init; }
+    internal (long At, long Ms) FirstAt { get; init; }
+    internal long Seen { get; init; }
+    /// <summary>The verdict is of metadata read after the rows.</summary>
+    internal bool Late { get; init; }
+    /// <summary><see cref="Contract.Providers.TracedOrigins.Bare"/> and <see cref="Contract.Providers.IDbProvider.TableMark"/>.</summary>
+    internal IReadOnlyDictionary<long, (string? Schema, string Name)>? Bare { get; init; }
+    internal string? Mark { get; init; }
+}
 
 /// <summary>
 /// How one result set's shape refusal and column origins are read from a snapshot: when it starts streaming, and once
@@ -196,8 +225,9 @@ public sealed record RecordedResult(ResultColumn[] Columns, Contract.Providers.C
 /// <param name="scopeOf">Reads the connection's scope (<see cref="Contract.Providers.IDbProvider.OriginScope(System.Data.Common.DbConnection, IReadOnlyList{DbColumn}, string, string?, string?)"/>), once, while the reader is open.</param>
 /// <param name="inDoubt">Why the names of the run are not known to be the metadata's: an editable result is refused with it.</param>
 /// <param name="moves">What the run's batches do to the names of tables, which later ones still add to.</param>
+/// <param name="markOf">Reads <see cref="Contract.Providers.IDbProvider.TableMark"/>, once, while the reader is open, where the rows may be a table's.</param>
 internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, string text, int inBatch, Func<IReadOnlyList<DbColumn>, string?> scopeOf, string? database, string? inDoubt,
-    List<Contract.Providers.TableMoves> moves, ILogger log)
+    RunMoves moves, Func<IReadOnlyList<DbColumn>, string?> markOf, ILogger log)
 {
     int _from = moves.Count;
     Contract.Providers.TableMoves _inBatch = Contract.Providers.TableMoves.None;
@@ -208,22 +238,15 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
     /// <summary>
     /// The table that metadata read after the run has under <paramref name="edit"/>'s name may not be the one the rows were read
     /// from: a later statement of the run took or gave that name, or one the query uses (a synonym's, or a bare one that is found in
-    /// another schema now). The query's text is searched for the name as such: a name in a string costs an edit, never a row.
+    /// another schema now).
     /// </summary>
     /// <returns>What moved it, or null.</returns>
-    public Contract.Providers.TableMoves? MayBeAnother(ResultEditInfo edit) => moves.Skip(_from).Append(_inBatch).FirstOrDefault(m => m.Any || m.Names.Any(n =>
-        string.Equals(n.Name, edit.Table, StringComparison.OrdinalIgnoreCase) || n.Name.AsSpan().ContainsAny("\"`[]") || Holds(text, n.Name)));
-
-    static bool Holds(string text, string name)
-    {
-        static bool Part(char c) => char.IsLetterOrDigit(c) || c is '_' or '$' or '#';
-        for (var at = 0; name.Length > 0 && (at = text.IndexOf(name, at, StringComparison.OrdinalIgnoreCase)) >= 0; at++)
-            if ((at == 0 || !Part(text[at - 1])) && (at + name.Length == text.Length || !Part(text[at + name.Length]))) return true;
-        return false;
-    }
+    public Contract.Providers.TableMoves? MayBeAnother(ResultEditInfo edit) => moves.First(_from, _inBatch, edit.Table ?? "", text);
 
     IReadOnlyList<DbColumn>? _columns;
     string? _scope;
+    /// <summary>What tells its tables from others of their names.</summary>
+    public string? Mark { get; private set; }
     string? _blocked;
 
     /// <summary>The result set is not known to be the statement's whose table the trace names: refused from now on, whatever newer metadata says.</summary>
@@ -246,7 +269,8 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
 
     public Contract.Providers.ColumnOrigin?[]? ReadOrigins(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot)
     {
-        if (_columns == null)
+        var first = _columns == null;
+        if (first)
         {
             // Also for a refused shape: newer metadata may read it otherwise, when the connection is gone.
             try { _scope = scopeOf(columns); }
@@ -256,6 +280,9 @@ internal sealed class ResultTrace(Contract.Providers.IDbProvider provider, strin
         if (Refusal != null) return null;
         try { Origins = provider.ResultOrigins(columns, text, inBatch, snapshot, _scope); }
         catch (Exception ex) { log.LogDebug("Result origins skipped: {Message}", ex.Message); Origins = Contract.Providers.TracedOrigins.None; }
+        if (first && (Origins.Stale || Origins.Columns?.Any(c => c != null) == true))
+            try { Mark = markOf(columns); }
+            catch (Exception ex) { log.LogDebug("Table mark skipped: {Error}", ex.GetType().Name); }
         // Last: a result that is not edited anyway keeps its own reason.
         if (inDoubt != null && Origins.Columns?.Any(c => c != null) == true) (Refusal, Origins) = (inDoubt, Contract.Providers.TracedOrigins.None);
         return Origins.Columns;
@@ -433,10 +460,14 @@ public sealed class ExecutionService : IAsyncDisposable
         _watchdog = new Timer(_ => Watchdog(), null, TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(1));
         // A closing tab's runs are cancelled before its connection closes: the close waits for them to let go of it.
         _sessions.SessionClosing += OnSessionClosing;
+        _sessions.SessionClosed += OnSessionClosed;
         _sessions.TransactionEnded += OnTransactionEnded;
     }
 
     void OnSessionClosing(Session s) => CloseForSession(s.Id);
+
+    /// <summary>Only now: a COMMIT that was on its way may still have been answered.</summary>
+    void OnSessionClosed(Session s) => _movedNames.Outside(s.Id);
 
     public QueryExecuteResult Execute(QueryExecuteParams p)
     {
@@ -631,10 +662,32 @@ public sealed class ExecutionService : IAsyncDisposable
     /// <summary>The same for a statement whose text does not show whether it writes (EXEC, CALL, DO, a block).</summary>
     public const string MayWriteOutcomeUnknown = "If this statement writes, its changes may or may not have been applied. Check before running it again.";
 
+    /// <summary>§7: the server answered the statement and never said that the cancel stopped it: "Cancelled" alone would read as "nothing was done".</summary>
+    public const string WriteAnsweredCancel = "The cancel may have come after this statement was done, so its changes may have been made. Check before running it again.";
+
+    /// <summary>The same for a statement whose text does not show whether it writes.</summary>
+    public const string MayWriteAnsweredCancel = "The cancel may have come after this statement was done: if it writes, its changes may have been made. Check before running it again.";
+
+    /// <summary>§7: the server ended the session in one statement of a batch, and its error says nothing of those before it.</summary>
+    public const string BatchEndedPartway =
+        "The server ended this batch part-way: what it had committed by then stays (outside a transaction, each statement that had finished). Check before running it again.";
+
+    /// <summary>§7: rows no rollback takes back (MySQL's MyISAM, MEMORY and other tables without transactions).</summary>
+    public static string NotRolledBack(IEnumerable<string> tables) =>
+        $"What this run wrote to {string.Join(", ", tables)} was not rolled back: a table with that storage engine has no transactions. Check it before running this again.";
+
+    /// <summary>§7: nothing was open and no statement failed, but the tab's own connection is gone, and what it held with it.</summary>
+    public const string KeptConnectionLost =
+        "This tab's connection was lost after the last statement had ended. Temporary tables and settings made on it are gone; the next run opens a new one.";
+
     /// <summary>§7: the connection went because its SSH tunnel did. Exact text (tests, docs).</summary>
     public const string TunnelClosed = "The SSH tunnel closed. The next run opens it again.";
     /// <summary>The same where the next run is refused: the profile was edited (which closes its tunnels) or its credentials are gone.</summary>
     public const string TunnelClosedReconnect = "The SSH tunnel closed. Reconnect the tab to open it again.";
+
+    /// <summary>What to say of the SSH tunnel under a connection: null while it is up, or there is none.</summary>
+    internal string? TunnelLost(Session session, DbConnection db) =>
+        _sessions.TransportAlive(db) ? null : _sessions.MayReconnect(session) ? TunnelClosed : TunnelClosedReconnect;
 
     /// <summary>Added when the statement would also have committed the transaction that was open (DDL on MySQL and Oracle).</summary>
     public const string AlsoCommitsOutcomeUnknown =
@@ -652,6 +705,7 @@ public sealed class ExecutionService : IAsyncDisposable
         ErrorInfo? firstError = null;
         Exception? told = null; // the failure whose messages the run has already sent
         var batchIndex = 0;
+        var unasked = new List<string>(); // batches after which nothing was asked, for the statement that read their row count
         var batches = classification.Batches;
         var lineOffset = (exec.Options.LineOffset ?? 1) - 1;
         var maxRows = exec.Options.MaxRows ?? DefaultMaxRows;
@@ -670,14 +724,79 @@ public sealed class ExecutionService : IAsyncDisposable
         var progress = new RunProgress();
         // The connection's loss was told of, and what it means for the tab's own transaction (null: nothing to say).
         var lossTold = false;
+        // The engine itself told what became of the statement that ran last; and that message, where it came after all that a run shows of a flood.
+        var outcomeSaid = false;
+        ServerMessage? outcomeUntold = null;
         var tunnelTold = false;
-        string? transactionGone = null;
+        string? transactionGone = null, rowsKept = null;
+        var beginsItself = false; // autocommit may be off since an earlier run on the connection
+        RunCatalog? catalog = null;
+        CutRun.Reading? reading = null;
+
+        // What the run's text says of what it did up to there; read on from the last time it was asked.
+        Contract.Providers.BatchEffect ReadRun(RunCut at)
+        {
+            try { return (reading ??= new CutRun.Reading(session.Provider.Language, exec.Sql, txBefore, beginsItself, (catalog ??= NamesOf(conn)).Names)).Up(at); }
+            catch (Exception readEx)
+            {
+                _log.LogWarning("Execution {Id}: reading what the run may have written failed: {Error}", exec.IdText, readEx.GetType().Name); // its text may quote the statement
+                reading = null;
+                return CutRun.Unreadable();
+            }
+        }
+
+        // A run that waits was sent into the transaction this run's text leaves open, if it does.
+        bool LeavesOpen(bool beginsItself)
+        {
+            var whole = new Contract.Providers.BatchEffect(inTransaction: false, beginsItself: beginsItself);
+            try { session.Provider.Language.ReadEffect(exec.Sql, whole); }
+            catch (Exception readEx)
+            {
+                _log.LogWarning("Execution {Id}: reading whether the run leaves a transaction open failed: {Error}", exec.IdText, readEx.GetType().Name);
+                return true;
+            }
+            return whole.EndsInTransaction;
+        }
+
+        RunCatalog NamesOf(PhysicalConnection? c)
+        {
+            string? now = null;
+            try { now = c == null ? null : session.Provider.CurrentDatabase(c.Db); } catch { /* a dead connection may not say */ }
+            return new RunCatalog(d => SafeSnapshot(session, d), startDatabase, now ?? session.Database ?? session.Profile.DatabaseDefault);
+        }
+
+        // One batch on its own, whatever transaction it was in; null when it cannot be read.
+        Contract.Providers.BatchEffect? ReadBatch(string text)
+        {
+            var effect = new Contract.Providers.BatchEffect(inTransaction: true, orNot: true) { Catalog = (catalog ??= NamesOf(conn)).Names };
+            try { session.Provider.Language.ReadEffect(text, effect); }
+            catch (Exception readEx)
+            {
+                _log.LogWarning("Execution {Id}: reading what a batch may have written failed: {Error}", exec.IdText, readEx.GetType().Name);
+                return null;
+            }
+            return effect;
+        }
+
+        void Tell(string text) =>
+            Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, BatchIndex = Math.Clamp(batchIndex, 0, Math.Max(0, batches.Length - 1)), Ts = Time.NowMs() }, server: false);
+
+        // Cancelled, and the statement had its answer: it may be done.
+        void TellAnswered(string text)
+        {
+            if (outcomeSaid) return;
+            var wrote = ReadBatch(text)?.Wrote;
+            if (wrote == Contract.Providers.WriteEffect.Write) Tell(WriteAnsweredCancel);
+            else if (wrote == Contract.Providers.WriteEffect.Possible && !exec.InRows) Tell(MayWriteAnsweredCancel); // a query stopped among its rows is not done
+        }
 
         // After the error itself is reported: what of the run may stand although it failed, or its connection went (§7).
         void TellOutcome(Exception? ex, bool closed = false)
         {
             if (conn == null) return;
             if (ex != null) conn.OpenAfter(ex); // a dead connection is lost now, not when its state says so
+            if (outcomeUntold is { } untold) BatcherOf(exec).AddDropped(untold);
+            outcomeUntold = null;
             if (lossTold) return;
             var at = progress.Cut();
             var cut = at.Batch;
@@ -685,23 +804,26 @@ public sealed class ExecutionService : IAsyncDisposable
             lossTold = lost;
             if (lost && session.InMemory) return; // the database is gone with its connection, and the run says so
             // Asked apart from `lost`: an HTTP connection (ClickHouse) stays open when its socket goes.
-            if (!tunnelTold && !_sessions.TransportAlive(conn.Db))
+            if (!tunnelTold && TunnelLost(session, conn.Db) is { } closed_)
             {
                 tunnelTold = true;
-                Tell(_sessions.MayReconnect(session) ? TunnelClosed : TunnelClosedReconnect);
+                Tell(closed_);
             }
-            // The rows a write returned could not be sent to the window: that says nothing about the write (and its error
-            // asks for the query to be run again).
-            var undelivered = cut != null && ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException;
+            // The rows a write returned could not be sent to the window, or the driver could not read them: that says nothing
+            // about the write (and the error asks for the query to be run again).
+            var undelivered = cut != null && (ex is DataPlaneUnavailableException or DataPlaneBrokenException or FrameTooLargeException
+                || (exec.Answering && !lost && ex is not (null or DbException or OperationCanceledException or QuerithmException) && !session.Provider.OutcomeKnown(ex)));
             var unknown = cut != null && (undelivered || (ex != null && session.Provider.OutcomeUnknown(ex)) || (lost && (ex == null || !session.Provider.OutcomeKnown(ex))));
-            if (!unknown && !lost) return;
-            Contract.Providers.BatchEffect effect;
-            try { effect = CutRun.Read(session.Provider.Language, exec.Sql, at, txBefore); }
-            catch (Exception readEx)
+            if (!unknown && !lost)
             {
-                _log.LogWarning("Execution {Id}: reading what the run may have written failed: {Error}", exec.IdText, readEx.GetType().Name); // its text may quote the statement
-                effect = CutRun.Unreadable();
+                if (cut == null || !ct.IsCancellationRequested) return;
+                var stopped = exec.Sql.Substring(cut.StartOffset, cut.Length);
+                if (exec.Answering && !SaidByServer(ex)) TellAnswered(stopped); // the driver gave up by itself, with the answer there
+                // The server stopped the statement and took its rows back, except where its table has no transactions.
+                else if ((catalog ??= NamesOf(conn)).AnyKeepsRows && ReadBatch(stopped) is { KeptRowsHere: { Count: > 0 } kept }) Tell(NotRolledBack(kept));
+                return;
             }
+            var effect = ReadRun(at);
             var commits = effect.CommitsEarlierWork || effect.AlsoCommitsEarlierWork;
             if (undelivered && !lost)
             {
@@ -713,11 +835,11 @@ public sealed class ExecutionService : IAsyncDisposable
             if (unknown && commits) session.CommitOutcomeUnknown = true; // as after the Commit button: a second COMMIT never reads as this one
             (var said, transactionGone) = CutRun.Tell(effect, unknown, lost);
             foreach (var text in said) Tell(text);
+            if (lost && effect.KeptRows.Count > 0) rowsKept = NotRolledBack(effect.KeptRows);
             // A transaction this run began is not the tab's pinned one yet: its end is told here, the other's below.
-            if (transactionGone != null && session.Pinned != conn) Tell(transactionGone);
-
-            void Tell(string text) =>
-                Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, BatchIndex = Math.Clamp(batchIndex, 0, Math.Max(0, batches.Length - 1)), Ts = Time.NowMs() }, server: false);
+            if (session.Pinned == conn) return;
+            if (transactionGone != null) Tell(transactionGone);
+            if (rowsKept != null) Tell(rowsKept);
         }
 
         try
@@ -737,28 +859,33 @@ public sealed class ExecutionService : IAsyncDisposable
             _log.LogInformation("Execution {Id} started on session {Session} ({Batches} batch(es))", exec.IdText, session.Id, batches.Length);
 
             (conn, borrowed) = await _sessions.AcquireAsync(session, () =>
-                _notifier.Notify("query.queued", new QueryQueuedEvent { ExecutionId = exec.IdText, SessionId = session.Id }), ct).ConfigureAwait(false);
+                _notifier.Notify("query.queued", new QueryQueuedEvent { ExecutionId = exec.IdText, SessionId = session.Id }), ct, exec.Sql).ConfigureAwait(false);
             // After the connection: the first one learns the database (none configured) or the server's spelling of it, and
             // a refresh of the name before that missed it or kept a second snapshot under the other case (review 2026-11-26).
             startDatabase = session.Database;
             exec.Hold(conn);
             txBefore = session.TxState;
             txWasOpen = session.TxState == TxState.Open;
+            beginsItself = conn.OpensTransactions;
             // P2: only a session known to hold no transaction (Unknown may be one: a cancelled commit, a failed state read)
             // and no pinned connection.
             stopSafe = session.TxState == TxState.None && session.Pinned == null;
             if (session.TxState == TxState.None) session.MovedInTransaction = [];
             exec.MayBeInTransaction = session.TxState != TxState.None || conn.OpensTransactions;
+            if (session.TxState == TxState.None) _movedNames.SeenBy(session.Id, inTransaction: false, began: null); // with autocommit off its first statement begins one
             exec.SettlesMoves = true;
             session.Spid = await session.Provider.GetSpidAsync(conn.Db, ct).ConfigureAwait(false);
 
             await AskNamesAsync(exec, session, conn, batches, ct).ConfigureAwait(false);
+            if (batches.Length > 0 && session.Provider.ReadsEarlierRun(exec.Sql.Substring(batches[0].StartOffset, batches[0].Length)) is { } earlier)
+                Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, BatchIndex = 0, Ts = Time.NowMs(), Message = EarlierRunText(earlier) }, server: false);
 
             using var messages = new Listening(() => session.Provider.SubscribeMessages(conn.Db, m =>
             {
                 var b = batches.Length > 0 ? batches[Math.Min(batchIndex, batches.Length - 1)] : null;
                 int? editorLine = m.Line is > 0 && b != null ? b.StartLine + m.Line.Value - 1 + lineOffset : null;
                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, b, m.Line, m.Column) : null;
+                var first = m.Severity == Severity.Error && firstError == null;
                 if (m.Severity == Severity.Error)
                 {
                     hadError = true;
@@ -766,14 +893,17 @@ public sealed class ExecutionService : IAsyncDisposable
                     firstError ??= new ErrorInfo { Message = m.Message, Number = m.Number, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn, Procedure = m.Procedure, BatchIndex = batchIndex };
                 }
                 if (StatisticsParser.Parse(m.Message, batchIndex) is { } stat) statistics.Add(stat);
-                Message(exec, new ServerMessage
+                var message = new ServerMessage
                 {
                     ExecutionId = exec.IdText, Severity = m.Severity, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn,
                     Procedure = m.Procedure, Number = m.Number, State = m.State, Class = m.Class, BatchIndex = batchIndex, Ts = Time.NowMs(),
-                });
+                };
+                var taken = Message(exec, message, server: !first); // the run's first error is told also after a flood of the server's messages
+                if (m.SaysOutcome) (outcomeSaid, outcomeUntold) = (true, taken ? null : message);
             }));
 
             var (before, after) = session.Provider.SessionOptionsSql(exec.Options);
+            var asItWas = before == null ? default : conn.PutsOn(session.Id); // a run cut short may leave them on (§6 rule 8)
             if (before != null) await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
             // Phase D4: server output follows the session (the run option sets it), whichever connection this run borrowed.
             if (exec.Options.ServerOutput is { } so) session.ServerOutput = so;
@@ -806,6 +936,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     for (var rep = 0; rep < reps; rep++)
                     {
                         ct.ThrowIfCancellationRequested();
+                        if (exec.TransactionUnsure) await AskTransactionAsync(exec, session, conn, text, messages, inherited: txWasOpen, ct).ConfigureAwait(false);
                         // Reading the warnings is a statement too, and the driver does it by itself while somebody listens: not
                         // before a statement that reads this one's row count (MySQL's ROW_COUNT() was -1 there). The warnings of
                         // this one are lost then.
@@ -814,6 +945,7 @@ public sealed class ExecutionService : IAsyncDisposable
                         try
                         {
                             if (counted) messages.Stop();
+                            (outcomeSaid, outcomeUntold) = (false, null);
                             progress.Sent(batch);
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit,
                                 session.Provider.Traits.AnswerSettlesStatement ? () => progress.Answered(batch, failed: false) : null, ct).ConfigureAwait(false);
@@ -821,10 +953,12 @@ public sealed class ExecutionService : IAsyncDisposable
                             truncatedAny |= trunc;
                             if (rows >= 0) affected = (affected ?? 0) + rows;
                             // A cancel requested before the driver came back stopped the statement even when the driver
-                            // returns normally (MySQL's KILL QUERY makes SELECT SLEEP(n) return 1): Cancelled, not Done.
+                            // returns normally (MySQL's KILL QUERY makes SELECT SLEEP(n) return 1): Cancelled, not Done. The
+                            // same looks like this when the answer was faster than the cancel, so a write is named.
+                            if (ct.IsCancellationRequested) TellAnswered(text);
                             ct.ThrowIfCancellationRequested();
                             if (batchIndex == batches.Length - 1 && rep == reps - 1) workDone = true;
-                            if (counted) continue;
+                            if (counted) { unasked.Add(text); continue; }
                             foreach (var m in await AfterBatchAsync(session, conn.Db, text, returnedRows, ct).ConfigureAwait(false))
                             {
                                 // P2: the server's own record of the stop the row limit asked for (MariaDB lists 1317 "Query
@@ -832,6 +966,7 @@ public sealed class ExecutionService : IAsyncDisposable
                                 if (stoppedAtLimit && m.Severity == Severity.Error && !m.FailsRun) continue;
                                 int? editorLine = m.Line is > 0 ? batch.StartLine + m.Line.Value - 1 + lineOffset : null;
                                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, batch, m.Line, m.Column) : null;
+                                var first = m.Severity == Severity.Error && m.FailsRun && firstError == null;
                                 if (m.Severity == Severity.Error && m.FailsRun) // the batch's own failure only (D4 S13: not a stale SHOW WARNINGS row)
                                 {
                                     hadError = true;
@@ -841,8 +976,9 @@ public sealed class ExecutionService : IAsyncDisposable
                                 {
                                     ExecutionId = exec.IdText, Severity = m.Severity, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn, Procedure = m.Procedure,
                                     Number = m.Number, BatchIndex = batchIndex, Ts = Time.NowMs(),
-                                });
+                                }, server: !first);
                             }
+                            await AskAfterAsync(session, conn.Db, unasked, ct).ConfigureAwait(false);
                             progress.Answered(batch, hadError); // with the errors just read
                         }
                         // No data plane reader, or a frame it broke off: every later batch would fail the same way (or run
@@ -857,12 +993,13 @@ public sealed class ExecutionService : IAsyncDisposable
                             {
                                 int? editorLine = m.Line is > 0 ? batch.StartLine + m.Line.Value - 1 + lineOffset : null;
                                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, batch, m.Line, m.Column) : null;
+                                var first = firstError == null;
                                 firstError ??= new ErrorInfo { Message = m.Message, Number = m.Number, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn, Procedure = m.Procedure, BatchIndex = batchIndex };
                                 Message(exec, new ServerMessage
                                 {
                                     ExecutionId = exec.IdText, Severity = Severity.Error, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn,
                                     Procedure = m.Procedure, Number = m.Number, State = m.State, Class = m.Class, BatchIndex = batchIndex, Ts = Time.NowMs(),
-                                }, server: !lost); // a lost connection is told also after a flood of the server's messages
+                                }, server: !lost && !first); // a lost connection, and the run's first error, are told also after a flood of the server's messages
                                 if (lost) told = ex;
                             }
                             TellOutcome(ex);
@@ -907,6 +1044,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     {
                         using var cleanup = Contract.Providers.Cleanup.Start();
                         await ExecuteNonQueryAsync(conn.Db, after, cleanup.Token).ConfigureAwait(false);
+                        conn.TookOff(asItWas);
                     }
                     catch (Exception ex) { conn.OpenAfter(ex); /* best effort; a connection it says is gone is not kept */ }
             }
@@ -944,6 +1082,7 @@ public sealed class ExecutionService : IAsyncDisposable
             sw.Stop();
             var stateRead = false;
             var nothingOpen = false; // the server said so: the connection may be closed from then on (its pool retired), and nothing goes with it
+            var lostToRead = false; // a read of Querithm's own ended the transaction this run was sent into: it was rolled back, by nothing in the text
             var lost = false;
             exec.State = cancelled ? ExecState.Cancelled : hadError ? ExecState.Failed : ExecState.Done;
             if (conn != null)
@@ -957,6 +1096,9 @@ public sealed class ExecutionService : IAsyncDisposable
                     // never meets these reads.
                     using var cleanup = Contract.Providers.Cleanup.Start();
                     await exec.StopsSettledAsync(StopSettleLimit).ConfigureAwait(false);
+                    if (conn.IsOpen)
+                        try { await AskAfterAsync(session, conn.Db, unasked, cleanup.Token).ConfigureAwait(false); }
+                        catch (Exception ex) { conn.OpenAfter(ex); _log.LogWarning("Asking after the run's last statements failed: {Message}", ex.Message); }
                     session.Database = session.Provider.CurrentDatabase(conn.Db) ?? session.Database;
                     // The driver may have reconnected during the run (connection resiliency): record the new identity now,
                     // so the monitor never shows this tab's connection as a foreign session (O2) — and the tab's SPID, read
@@ -972,12 +1114,20 @@ public sealed class ExecutionService : IAsyncDisposable
                     // returned to the pool for the next borrower.
                     if (conn.IsOpen) nothingOpen = await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false) && session.TxState == TxState.None;
                     stateRead = conn.IsOpen;
+                    // A transaction the text did not begin: the server has autocommit off by itself. The next run on the connection knows.
+                    if (session.TxState == TxState.Open && txBefore == TxState.None && !classification.BeginsTransaction && !conn.OpensTransactions)
+                        conn.OpensTransactions = ReadRun(progress.Cut()) is { Certain: true, MayBeOpen: false };
                     if (TransactionEndedUnder(txWasOpen, cancelled || hadError, session, conn)) session.TransactionLost();
                     // SQL Server with XACT_ABORT ON rolls the transaction back on a cancel or an error (B0 row 3). Querithm
                     // never does, but the user is told that the transaction they had open is gone.
                     if (txWasOpen && (cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
+                    else if (txWasOpen && nothingOpen && session.LostToRead(classification.EndsTransaction || (classification.HasDdl && session.Provider.Transactions.Traits.DdlCommitsImplicitly)))
+                    {
+                        lostToRead = true;
+                        Message(exec, LostToRead(exec), server: false);
+                    }
                 }
                 catch (Exception ex) { _log.LogWarning("Post-execution state check failed: {Message}", ex.Message); }
                 // From here on the connection is the pool's or the session's pin — unless the escalation closed it.
@@ -986,18 +1136,24 @@ public sealed class ExecutionService : IAsyncDisposable
                 var gone = aborted || !conn.IsOpen; // once, for both: what is told of a loss is told with the pin's end
                 lost = gone && !nothingOpen;
                 if (lost) TellOutcome(null, closed: true); // lost after the last answer, or while the state was read
+                // A transaction the run began itself and lost by stopping early, or stopped before it began: a run that waits was sent into that one.
+                if (!txWasOpen && (cancelled || hadError || lost) && session.TxState == TxState.None && !(lost && session.InMemory)
+                    && (classification.BeginsTransaction || beginsItself || conn.OpensTransactions) && LeavesOpen(beginsItself || conn.OpensTransactions)) session.TransactionLost();
                 if (gone && session.Pinned == conn)
                 {
                     // Lost the pinned connection: its transaction is gone (and an in-memory database with it); tell the user.
+                    var traced = session.TracePinned;
                     var said = await _sessions.ConnectionLostAsync(session, conn).ConfigureAwait(false);
-                    if ((session.InMemory ? said : transactionGone) is { } text)
-                        Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, Ts = Time.NowMs() }, server: false);
+                    // Kept for a live trace, with nothing open: the run ended as it should, and only this says what is gone.
+                    var quiet = lost && traced && !session.InMemory && !hadError && !cancelled && transactionGone == null;
+                    foreach (var text in new[] { session.InMemory ? said : quiet ? KeptConnectionLost : transactionGone, session.InMemory ? null : rowsKept })
+                        if (text != null) Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, Ts = Time.NowMs() }, server: false);
                 }
                 else if (aborted) await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
                 // Not pinned after a successful state read = no transaction: straight back to the pool; otherwise the pool
                 // reads the state itself before reusing the connection (Phase D0b).
                 else if (session.Pinned != conn) await _sessions.ReleaseAsync(session, conn, borrowed, stateRead ? TxState.None : null).ConfigureAwait(false);
-                SettleMoves(exec, session, clean: !cancelled && !hadError && !lost);
+                SettleMoves(exec, session, clean: !cancelled && !hadError && !lost && !lostToRead);
             }
             await WriteFrameSafe(FrameKind.EndOfExecution, exec, 0, ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
 
@@ -1013,7 +1169,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 ServerElapsedMs = stats.ServerElapsedMs, ServerCpuMs = stats.ServerCpuMs,
                 Error = cancelled ? null : firstError, Truncated = truncatedAny, ResultSetCount = exec.NextResultIndex,
                 Statistics = stats.Kept, StatisticsOmitted = stats.Omitted, StatisticsTotals = stats.Totals,
-                Database = session.Database, HadDdl = classification.HasDdl,
+                StartDatabase = startDatabase, Database = session.Database, HadDdl = classification.HasDdl,
             });
             _notifier.Notify("session.stateChanged", session.State());
             var endDatabase = session.Database; // before the lock goes: the next queued run may USE another database
@@ -1039,8 +1195,8 @@ public sealed class ExecutionService : IAsyncDisposable
             if (classification.HasDdl && lockTaken && conn != null) DdlExecuted?.Invoke(session, startDatabase, endDatabase);
             if (exec.Rechecks is { Count: > 0 } || exec.StaleDatabase != null)
             {
-                var pending = exec.Rechecks ?? [];
-                var database = pending.Count > 0 ? pending[0].Trace.Database! : exec.StaleDatabase!;
+                (int ResultIndex, ResultTrace Trace)[] pending = exec.Rechecks == null ? [] : [.. exec.Rechecks.OrderBy(r => r.Key).Select(r => (r.Key, r.Value))];
+                var database = pending.Length > 0 ? pending[0].Trace.Database! : exec.StaleDatabase!;
                 _ = Task.Run(() => RecheckAsync(exec, session, pending, database, ended));
             }
             exec.ReleaseRunState();
@@ -1084,6 +1240,11 @@ public sealed class ExecutionService : IAsyncDisposable
             foreach (var prm in ps) session.Provider.AddParameter(cmd, prm);
         session.Provider.PrepareCommand(cmd, exec.Options, maxRows);
         exec.CurrentCommand = cmd;
+        exec.Answering = exec.InRows = false;
+        exec.MovedSeen = session.Provider.Traits.TransactionsKeepOldTables ? _movedNames.SeenBy(session.Id, exec.MayBeInTransaction, session.TxStartedAt) : _movedNames.Now;
+        exec.SentAt = (Stopwatch.GetTimestamp(), Time.NowMs());
+        exec.FirstAt = default;
+        if (session.Provider.Traits is { ObjectIdsAreNames: true, RunsInThisProcess: false }) exec.BatchDatabase = session.Provider.CurrentDatabase(db) ?? session.Database;
         var truncatedAny = false;
         var dataResult = 0;
         SchemaSnapshot? snapshot = null;
@@ -1118,6 +1279,7 @@ public sealed class ExecutionService : IAsyncDisposable
             if (late != null) ct.ThrowIfCancellationRequested();
             await using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, driverCt).ConfigureAwait(false);
             answered?.Invoke();
+            exec.Answering = true;
             exec.State = ExecState.Streaming;
             do
             {
@@ -1159,7 +1321,8 @@ public sealed class ExecutionService : IAsyncDisposable
                 var inBatch = dataResult++;
                 var snap = snapshot;
                 // A statement shape whose origins cannot name the row shown (self-join, UNION): no origins, and the reason.
-                var trace = new ResultTrace(session.Provider, text, inBatch, columns => session.Provider.OriginScope(db, columns, text, exec.Names, before), database, exec.NamesRefusal, exec.Moves, _log);
+                var trace = new ResultTrace(session.Provider, text, inBatch, columns => session.Provider.OriginScope(db, columns, text, exec.Names, before), database, exec.NamesRefusal, exec.Moves,
+                    columns => session.Provider.TableMark(db, columns), _log);
                 read.Add((resultIndex, inBatch));
                 trace.ReadShape(snap);
                 var match = SetsOf(session, text, inBatch, snap);
@@ -1204,9 +1367,8 @@ public sealed class ExecutionService : IAsyncDisposable
 
     /// <summary>
     /// The batch has run: what it did to the names of tables. A result read before that is not edited under such a name. Where the
-    /// metadata's ids are made of names, Apply would write to whatever table has the name now, so an editable verdict is taken back
-    /// (<c>query.resultEdit</c>); elsewhere Apply asks the server for the table's id (<see cref="Contract.Providers.IDbProvider.IsStillTableAsync"/>),
-    /// and only a verdict still to be decided (<see cref="RecheckAsync"/>) has to know. A ROLLBACK is another matter on every engine: a
+    /// metadata's ids are made of names, an editable verdict is taken back (<c>query.resultEdit</c>); elsewhere Apply asks the server
+    /// whether the name is still the same table (<see cref="Contract.Providers.IDbProvider.AnotherTableAsync"/>), and only a verdict still to be decided (<see cref="RecheckAsync"/>) has to know. A ROLLBACK is another matter on every engine: a
     /// verdict may name the table by metadata older than the transaction, which is right again after it, and wrong for rows read inside.
     /// </summary>
     /// <param name="read">The batch's own result sets, each with its position in the batch.</param>
@@ -1225,25 +1387,37 @@ public sealed class ExecutionService : IAsyncDisposable
         // Nothing was open before it: every statement so far was saved by itself.
         if (all.Begins && !exec.MayBeInTransaction) session.MovedInTransaction = [];
         exec.MayBeInTransaction |= all.Begins;
-        exec.Commits |= all.Commits;
+        exec.Commits = all.Commits || exec.Commits && !all.Begins; // the COMMIT of an earlier transaction keeps nothing of this one
+        if (byName)
+        {
+            NoteMoved(exec, session, all);
+            if (all.Settled && ended && !failed) // a COMMIT, and the run goes on
+            {
+                _movedNames.Ended(session.Id);
+                if (!all.Begins) _movedNames.SeenBy(session.Id, inTransaction: false, began: null);
+                exec.MayBeInTransaction &= all.Begins || !session.Provider.Traits.RunsInThisProcess;
+            }
+        }
         if (exec.Connection is { } conn)
         {
-            conn.OpensTransactions |= all.Implicit;
             conn.SkipsStatements |= all.Skips;
+            conn.OpensTransactions = (conn.OpensTransactions || all.Implicit) && !(all.Explicit && ended && !failed && !conn.SkipsStatements);
         }
         // The error may have ended the transaction, and where the run goes on after it, the next batch may open another one: the state
         // at the end of the run then says nothing of the first.
         var broken = failed && exec.MayBeInTransaction && !session.Provider.StopOnBatchError;
+        exec.TransactionUnsure |= all.Any || broken || all.Undone && all.Since == null;
         if (broken) all = all with { Undone = true };
         var back = Union(all.Undone ? session.MovedInTransaction : [], all.Undone);
         if (all.Moves || all.Undone)
         {
             var every = Union([all, back], all.Undone);
-            var pending = exec.Rechecks is { Count: > 0 } rechecks ? rechecks.ToDictionary(r => r.ResultIndex, r => r.Trace) : null;
+            var pending = exec.Rechecks is { Count: > 0 } rechecks ? rechecks : null;
             if (pending != null) exec.Moves.Add(every);
             var own = read.Select(r => r.ResultIndex).ToHashSet();
-            foreach (var (index, _) in exec.Results)
-                if (!own.Contains(index)) TakeBack(exec, index, byName ? every : back);
+            var taken = byName ? every : back;
+            foreach (var index in exec.Editable.Of(taken))
+                if (!own.Contains(index)) TakeBack(exec, index, taken);
             if (back.Moves) GiveBack(session, back, except: exec);
             // Of its own results only those that are still to be decided, or that a ROLLBACK after them may change.
             foreach (var (index, inBatch) in read)
@@ -1283,6 +1457,7 @@ public sealed class ExecutionService : IAsyncDisposable
     /// <param name="clean">It ended without an error, on a connection that is still there.</param>
     void SettleMoves(Execution exec, Session session, bool clean)
     {
+        if (session.TxState == TxState.None) _movedNames.Outside(session.Id);
         if (session.TxState != TxState.None || session.MovedInTransaction.Count == 0) return;
         var moved = Union(session.MovedInTransaction, undone: true);
         session.MovedInTransaction = [];
@@ -1295,6 +1470,7 @@ public sealed class ExecutionService : IAsyncDisposable
     /// </summary>
     void OnTransactionEnded(Session session)
     {
+        if (session.TxState == TxState.None) _movedNames.Outside(session.Id); // committed or not: the names are to be read again
         if (session.MovedInTransaction.Count == 0 || session.ActiveExecutionId is { } id && _executions.TryGetValue(id, out var running) && running.SettlesMoves) return;
         var moved = Union(session.MovedInTransaction, undone: true);
         session.MovedInTransaction = [];
@@ -1310,7 +1486,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 lock (exec.EditGate)
                 {
                     exec.Moves.Add(moved); // for the verdicts still to be decided again
-                    foreach (var (index, _) in exec.Results) TakeBack(exec, index, moved);
+                    foreach (var index in exec.Editable.Of(moved)) TakeBack(exec, index, moved);
                 }
     }
 
@@ -1321,7 +1497,51 @@ public sealed class ExecutionService : IAsyncDisposable
         if (!moves.Any && !moves.Names.Any(n => string.Equals(n.Name, edit.Table, StringComparison.OrdinalIgnoreCase) && (n.Schema == null || string.Equals(n.Schema, edit.Schema, StringComparison.OrdinalIgnoreCase)))) return;
         var final = new ResultEditInfo { Editable = false, Reason = "Read-only: " + Moved(edit, moves) };
         exec.Results.TryUpdate(index, rec with { Edit = final, Origins = null }, rec);
+        exec.Editable.Remove(edit.Table!, index);
         _notifier.Notify("query.resultEdit", new QueryResultEditEvent { ExecutionId = exec.IdText, ResultIndex = index, Edit = final });
+    }
+
+    readonly MovedNames _movedNames = new();
+
+    /// <summary>Where the session's tables are: the file, or the server as the profile spells it, and the database; an in-memory database is the tab's own.</summary>
+    string? PlaceOf(Session session, string? database) => ProfileRules.LocationOf(session.Profile) switch
+    {
+        LocationKind.Memory => session.Id,
+        LocationKind.File => _sessions.FileGrantFor(session.Profile.Id)?.Identity,
+        _ => $"{session.Profile.Host}:{session.Profile.Port ?? session.Provider.Traits.DefaultPort}/{database}".ToUpperInvariant(),
+    };
+
+    /// <summary>For the other tabs: which names the batch moved. On a server (the MySQL family) the schema that stands before a name is its database.</summary>
+    void NoteMoved(Execution exec, Session session, Contract.Providers.TableMoves moves)
+    {
+        if (moves.Own) return;
+        var open = exec.MayBeInTransaction && !session.Provider.Transactions.Traits.DdlCommitsImplicitly;
+        if (session.Provider.Traits.RunsInThisProcess)
+        {
+            if (PlaceOf(session, null) is { } file) _movedNames.Add(file, session.Id, moves, open);
+            return;
+        }
+        foreach (var of in moves.Names.GroupBy(n => n.Schema ?? exec.BatchDatabase))
+            if (PlaceOf(session, of.Key) is { } place) _movedNames.Add(place, session.Id, new Contract.Providers.TableMoves([.. of]), open);
+    }
+
+    /// <summary>
+    /// What Apply asks the server about the table of <paramref name="rec"/>'s rows. Throws where another tab moved its name since they were
+    /// read: with ids made of names the server may have nothing to tell the tables apart by (DuckDB never has).
+    /// </summary>
+    internal Contract.Providers.RowsTable RowsTableOf(Session session, RecordedResult rec, ResultEditInfo edit)
+    {
+        var byName = session.Provider.Traits.ObjectIdsAreNames;
+        var rows = new Contract.Providers.RowsTable(edit.Schema!, edit.Table!, edit.ObjectId!.Value)
+        {
+            Bare = rec.Bare?.TryGetValue(edit.ObjectId.Value, out var bare) == true ? bare : null, Mark = rec.Mark,
+            ReadAgo = rec.Late || byName ? TimeSpan.FromMilliseconds(Math.Max(Stopwatch.GetElapsedTime(rec.ReadAt).TotalMilliseconds, Time.NowMs() - rec.ReadAtMs)) : null,
+        };
+        if (!byName || PlaceOf(session, session.Provider.Traits.RunsInThisProcess ? null : edit.Schema) is not { } place) return rows;
+        if (_movedNames.ByAnother(place, edit.Table!, session.Id, rec.Seen, any: session.Provider.Traits.OneAccessModePerFile))
+            throw new QuerithmException("schemaChanged", $"Another tab may have renamed or replaced {edit.Schema}.{edit.Table} since these rows were read, so nothing was written. "
+                + (session.TxState != TxState.None && session.Provider.Traits.TransactionsKeepOldTables ? "Commit or roll back, then run the query again." : "Run the query again."));
+        return rows with { StructureChanged = _movedNames.StructureChanged(place, rec.Seen) };
     }
 
     static string Moved(ResultEditInfo edit, Contract.Providers.TableMoves by) => by.Undone
@@ -1339,7 +1559,26 @@ public sealed class ExecutionService : IAsyncDisposable
         return await driver.Run(session.Provider.AfterBatchMessagesAsync(db, text, returnedRows, driver.Token)).ConfigureAwait(false);
     }
 
-    const string NamesMovedOn = "an earlier statement of this run may have changed which table its name means — run the SELECT again on its own to edit its rows";
+    /// <summary>The questions that <see cref="IDbProvider.ReadsRowCount"/> put off; none is left in <paramref name="unasked"/>.</summary>
+    async Task AskAfterAsync(Session session, DbConnection db, List<string> unasked, CancellationToken ct)
+    {
+        if (unasked.Count == 0) return;
+        string[] texts = [.. unasked];
+        unasked.Clear();
+        await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
+        await driver.Run(Asked()).ConfigureAwait(false);
+
+        async Task<bool> Asked()
+        {
+            await session.Provider.AfterUnaskedAsync(db, texts, driver.Token).ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    internal static string EarlierRunText(string what) =>
+        $"{what} says nothing about your previous run here: Querithm asks the server a question of its own after every run. Run it together with the statement it is about.";
+
+    const string NamesMovedOn = "an earlier statement of this run may have changed which table its name means, or to which time its rows belong — run the SELECT again on its own to edit its rows";
 
     /// <summary>
     /// The one question Querithm asks beside the user's statements: which tables the names of the run mean, where an earlier run
@@ -1373,6 +1612,7 @@ public sealed class ExecutionService : IAsyncDisposable
             {
                 Contract.Providers.IDbProvider.NamesUnknown => "the server did not say which tables the names of this run mean now, and an earlier statement may have changed that",
                 Contract.Providers.IDbProvider.NamesNotAsked => "this tab has run statements that can change which table a name means, and asking the server would open a transaction here (autocommit is off, or IMPLICIT_TRANSACTIONS is on) — change that, then run the SELECT again to edit its rows",
+                Contract.Providers.IDbProvider.NamesPast => "this tab is set to show the data of an earlier time, so these rows may not be the table's rows of now — turn that setting off, then run the SELECT again to edit its rows",
                 Contract.Providers.IDbProvider.NamesTooMany => "an earlier statement of this tab may have changed which tables its names mean, and this run names more tables than Querithm asks the server about — run the SELECT on its own to edit its rows",
                 _ => null,
             };
@@ -1385,6 +1625,43 @@ public sealed class ExecutionService : IAsyncDisposable
             exec.NamesRefusal = "the server could not say which tables the names of this run mean now (see Messages) — run the SELECT again to edit its rows";
             Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(), Message = $"Before this run Querithm asked the server which tables its names mean, and the server answered: {why}" }, server: false);
         }
+    }
+
+    /// <summary>
+    /// A procedure of an earlier batch may have begun a transaction or ended one, or a ROLLBACK may have run or not: the server says whether one is
+    /// open now, where a verdict depends on it: rows of the run or the tab are edited by the names of now, or <paramref name="text"/>, which is sent
+    /// next, may return such rows. Where the engine's procedures do that (<see cref="Contract.Providers.EngineTraits.RoutinesMoveTransactions"/>) the
+    /// question reads no table; still a batch that reads the row count or the error of the one before it is not asked in front of.
+    /// </summary>
+    /// <param name="inherited">The run began inside a transaction, so rows of earlier runs were read in it.</param>
+    async Task AskTransactionAsync(Execution exec, Session session, PhysicalConnection conn, string text, Listening messages, bool inherited, CancellationToken ct)
+    {
+        if (!session.Provider.Traits.RoutinesMoveTransactions || conn.SkipsStatements || session.Provider.ReadsEarlierRun(text) != null) return;
+        if (!exec.Editable.Any && exec.Rechecks is not { Count: > 0 } && !(inherited && session.MovedInTransaction.Count > 0)
+            && SetsOf(session, text, 0, SafeSnapshot(session, session.Database ?? session.Profile.DatabaseDefault)) is { Known: 0 }) return;
+        TxState state;
+        messages.Stop(); // SET STATISTICS TIME says how long this took as well
+        try { state = await session.Provider.Transactions.StateAsync(conn.Db, ct).ConfigureAwait(false); }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _log.LogDebug("Execution {Id}: the transaction between two batches was not read: {Error}", exec.IdText, ex.GetType().Name);
+            return; // a lost connection is the next batch's to tell
+        }
+        finally { messages.Start(); }
+        if (state == TxState.Unknown) return;
+        exec.TransactionUnsure = false;
+        var committed = exec.Commits;
+        exec.Commits = false; // a COMMIT so far ended another one, or only counted down
+        if (state == TxState.Open)
+        {
+            exec.MayBeInTransaction = true;
+            return;
+        }
+        var undone = exec.MayBeInTransaction && !committed;
+        exec.MayBeInTransaction = conn.OpensTransactions;
+        var moved = Union(session.MovedInTransaction, undone: true);
+        session.MovedInTransaction = [];
+        if (undone && moved.Moves) GiveBack(session, moved);
     }
 
     /// <param name="snapshot">The metadata the names are read against, or null: they are in doubt already.</param>
@@ -1425,12 +1702,20 @@ public sealed class ExecutionService : IAsyncDisposable
                 trace.Block("the batch did not return one result set for each of its statements (a trigger returned rows, or a statement failed or was stopped) — run the SELECT on its own to edit its rows");
                 final = new ResultEditInfo { Editable = false, Reason = "Read-only: " + trace.Refusal };
             }
-            var again = exec.Rechecks?.Exists(r => r.ResultIndex == index) == true;
-            if (again && !asExpected) exec.Rechecks!.RemoveAll(r => r.ResultIndex == index);
-            else if (again) continue; // RecheckAsync says the last word
+            if (!asExpected) exec.Rechecks?.Remove(index);
+            else if (exec.Rechecks?.ContainsKey(index) == true) continue; // RecheckAsync says the last word
+            exec.Editable.Add(final, index);
             exec.Results.TryUpdate(index, rec with { Edit = final, Origins = asExpected ? rec.Origins : null }, rec);
             _notifier.Notify("query.resultEdit", new QueryResultEditEvent { ExecutionId = exec.IdText, ResultIndex = index, Edit = final });
         }
+    }
+
+    /// <summary>The error, or one inside it, came from the database's driver, as the server's word on a cancelled statement does.</summary>
+    static bool SaidByServer(Exception? ex)
+    {
+        for (; ex != null; ex = ex.InnerException)
+            if (ex is DbException) return true;
+        return false;
     }
 
     /// <summary>What the row limit did to a statement it cut short (P2).</summary>
@@ -1558,9 +1843,9 @@ public sealed class ExecutionService : IAsyncDisposable
     /// <summary>
     /// After the run: reads the database's metadata again (bounded by <see cref="RecheckLimit"/>) and decides each pending
     /// result set once more. Every one of them gets a <c>query.resultEdit</c>, whatever happens — the webview shows
-    /// "checking" until it arrives — and none is left <see cref="ResultEditInfo.Rechecking"/>.
+    /// "checking" until it arrives — and none is left <see cref="ResultEditInfo.Rechecking"/>. A run closed meanwhile is told nothing.
     /// </summary>
-    async Task RecheckAsync(Execution exec, Session session, List<(int ResultIndex, ResultTrace Trace)> pending, string database, long ended)
+    async Task RecheckAsync(Execution exec, Session session, IReadOnlyList<(int ResultIndex, ResultTrace Trace)> pending, string database, long ended)
     {
         string? failed = null;
         try
@@ -1577,6 +1862,7 @@ public sealed class ExecutionService : IAsyncDisposable
         }
         foreach (var (index, trace) in pending)
         {
+            if (!_executions.ContainsKey(exec.IdText)) return; // its tab was closed, or ran again: the window would keep verdicts nobody reads
             if (!exec.Results.TryGetValue(index, out var rec) || rec.Edit is not { } first) continue; // the result set was dropped meanwhile
             var final = first with { Rechecking = false };
             // The Rollback button may end the run's transaction meanwhile.
@@ -1600,7 +1886,10 @@ public sealed class ExecutionService : IAsyncDisposable
                         if (failed == null) Settle(SettleKey(session, trace.Database!, again.Reason));
                         final = final with { Reason = failed == null ? again.Reason + CheckedFresh : $"{again.Reason} — reading the metadata again failed: {failed}" };
                     }
-                    exec.Results.TryUpdate(index, rec with { Origins = trace.Origins.Columns, ProfileId = snapshot?.ProfileId, Database = snapshot?.Database, Edit = final }, rec);
+                    exec.Editable.Add(final, index);
+                    // While the window took no rows the server may have read this result long before it was reached here. A run that makes tables may have made this one in between.
+                    var (at, ms) = exec.Moves.Count == 0 ? rec.FirstAt : (rec.ReadAt, rec.ReadAtMs);
+                    exec.Results.TryUpdate(index, rec with { Origins = trace.Origins.Columns, ProfileId = snapshot?.ProfileId, Database = snapshot?.Database, Edit = final, Late = true, ReadAt = at, ReadAtMs = ms, Bare = trace.Origins.Bare }, rec);
                 }
             }
             catch (Exception ex) { _log.LogWarning("Execution {Id}: deciding result set {Index} again failed: {Message}", exec.IdText, index, Logging.LogScrubber.Scrub(ex.Message)); }
@@ -1619,6 +1908,8 @@ public sealed class ExecutionService : IAsyncDisposable
     {
         // The driver's reads take driverToken where the run has one (see RunBatchAsync); frames always take the run's own.
         var driverCt = driverToken ?? ct;
+        var (readAt, readAtMs) = provider.Traits.ReadsHoldNoTable && exec.SentAt.At != 0 ? exec.SentAt : (Stopwatch.GetTimestamp(), Time.NowMs());
+        if (exec.FirstAt.At == 0) exec.FirstAt = (readAt, readAtMs);
         var enc = new ResultSetEncoder(reader, provider, exec.Cells, resultIndex, trace != null ? cols => trace.ReadOrigins(cols, snapshot) : null, snapshot, driverCt);
         var ri = checked((ushort)resultIndex); // below MaxResultSets (L13), never wrapped
         ResultEditInfo? edit = null;
@@ -1632,7 +1923,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 var settled = trace.Database != null && _settled.TryGetValue(SettleKey(session, trace.Database, edit.Reason), out var at) && Time.NowMs() - at < RecheckSettle.TotalMilliseconds;
                 if (edit.Editable || RefreshMetadata == null || trace.Database == null) edit = edit with { Rechecking = false };
                 else if (settled) edit = edit with { Rechecking = false, Reason = edit.Reason + CheckedFresh };
-                else (exec.Rechecks ??= []).Add((resultIndex, trace));
+                else (exec.Rechecks ??= [])[resultIndex] = trace;
             }
             else if (edit is { Editable: true } && trace.Origins.Stale && RefreshMetadata != null && trace.Database != null)
             {
@@ -1653,10 +1944,12 @@ public sealed class ExecutionService : IAsyncDisposable
             counted!.Add((resultIndex, trace!, edit));
             edit = new ResultEditInfo { Editable = false, Rechecking = true, Reason = "Read-only: checked when the batch has ended" };
         }
-        exec.Results[resultIndex] = new RecordedResult(enc.Columns, enc.Origins, snapshot?.ProfileId, snapshot?.Database, edit);
+        exec.Editable.Add(edit, resultIndex);
+        exec.Results[resultIndex] = new RecordedResult(enc.Columns, enc.Origins, snapshot?.ProfileId, snapshot?.Database, edit) { ReadAt = readAt, ReadAtMs = readAtMs, FirstAt = exec.FirstAt, Seen = exec.MovedSeen, Bare = trace?.Origins.Bare, Mark = trace?.Mark };
         await WriteFrame(FrameKind.Schema, exec, ri, enc.ToIpc(null), ct).ConfigureAwait(false);
         FlushMessages(exec);
         _notifier.Notify("query.resultSet", new QueryResultSetEvent { ExecutionId = exec.IdText, ResultIndex = resultIndex, Schema = enc.Columns, BatchIndex = batchIndex, Edit = edit });
+        exec.InRows = true;
         long row = 0, sent = 0; // rows begun, rows taken for a frame
         var (truncated, large) = (false, false);
         try
@@ -1686,6 +1979,7 @@ public sealed class ExecutionService : IAsyncDisposable
             // Row limit hit (§7): reading stops here; RunBatchAsync stops the statement or lets the driver read on, and says
             // which (RowLimitMessage).
             await WriteFrame(FrameKind.EndOfResultSet, exec, ri, new[] { truncated ? (byte)1 : (byte)0 }, ct).ConfigureAwait(false);
+            exec.InRows = false;
             return truncated;
         }
         catch
@@ -1694,7 +1988,7 @@ public sealed class ExecutionService : IAsyncDisposable
             // a row that broke off half-way (columns of unequal length), or a frame that did not go out, nothing more is sent.
             if (enc.PendingRows > 0 && sent + enc.PendingRows == row && !ct.IsCancellationRequested) await SendPending(exec, enc, ri, ct).ConfigureAwait(false);
             exec.Results.TryRemove(resultIndex, out _);
-            exec.Rechecks?.RemoveAll(r => r.ResultIndex == resultIndex);
+            exec.Rechecks?.Remove(resultIndex);
             throw;
         }
     }
@@ -1734,7 +2028,8 @@ public sealed class ExecutionService : IAsyncDisposable
     /// M13: every message of a run goes through its batcher. <paramref name="server"/>: a line that scales with the work
     /// (the server's messages, row-limit notes, a tool's lines) counts toward the run's cap; Querithm's own few never do.
     /// </summary>
-    void Message(Execution exec, ServerMessage message, bool server = true) => BatcherOf(exec).Add(message, server);
+    /// <returns>False: it is past the server messages a run shows.</returns>
+    bool Message(Execution exec, ServerMessage message, bool server = true) => BatcherOf(exec).Add(message, server);
 
     MessageBatcher BatcherOf(Execution exec) =>
         LazyInitializer.EnsureInitialized(ref exec.Batcher, () => new MessageBatcher(_notifier, exec.IdText));
@@ -1921,12 +2216,13 @@ public sealed class ExecutionService : IAsyncDisposable
     /// Runs a Querithm-generated write (grid patch, import, sync) as one execution on the session: the same queueing,
     /// pinned-connection reuse, transaction-state refresh, notifications and history as query.execute.
     /// The caller checks <see cref="ToolGuard"/> first. <paramref name="outcome"/> turns the body's result into the
-    /// execution's affected rows and error.
+    /// execution's affected rows and error. <paramref name="lostBefore"/>: <see cref="Session.LostTransactions"/> when the user
+    /// asked for it, where the write was prepared for a while before this call.
     /// </summary>
     public async Task<(T Result, string ExecutionId)> RunToolAsync<T>(Session session, string historySql, Func<ToolContext, Task<T>> body,
-        Func<T, (long? Affected, string? Error)> outcome, Action<string>? started = null)
+        Func<T, (long? Affected, string? Error)> outcome, Action<string>? started = null, int? lostBefore = null)
     {
-        var exec = new Execution(Ulid.New(), session, historySql, new ExecuteOptions());
+        var exec = new Execution(Ulid.New(), session, historySql, new ExecuteOptions()) { LostTransactionsBefore = lostBefore ?? session.LostTransactions };
         _executions[exec.IdText] = exec;
         started?.Invoke(exec.IdText);
         return (await RunToolCoreAsync(exec, session, body, outcome).ConfigureAwait(false), exec.IdText);
@@ -1941,12 +2237,19 @@ public sealed class ExecutionService : IAsyncDisposable
     static bool TransactionEndedUnder(bool wasOpen, bool stoppedEarly, Session session, PhysicalConnection conn) =>
         wasOpen && session.TxState == TxState.None && (stoppedEarly || !conn.IsOpen);
 
+    /// <summary>The run itself went well, but outside the transaction it was sent into (<see cref="Session.LostToRead"/>).</summary>
+    static ServerMessage LostToRead(Execution exec) => new()
+    {
+        ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
+        Message = "The transaction that was open on this tab has ended on the server: a read of Querithm's own on the tab's connection failed just before this run, and the server can roll the transaction back with it (a deadlock or a time limit does that). Unless this run ended it, the changes made before this run were rolled back, and what this run changed was saved on its own.",
+    };
+
     /// <summary>
     /// The run waited for the tab, and the open transaction it was sent into was lost meanwhile: on a fresh connection its
     /// statements would commit one by one.
     /// </summary>
     static QuerithmException TransactionLostWhileQueued() => new("txLost",
-        "The transaction that was open on this tab ended while this run waited (its connection was lost, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
+        "The transaction that was open on this tab ended while this run waited (its connection was lost, the server ended it, or the run before this one stopped early and left no transaction open), so nothing was run: its statements would have been saved on their own, outside that transaction. Run it again if that is what you want.");
 
     /// <summary>
     /// The tool execution's lifecycle for an <paramref name="exec"/> already registered. <paramref name="endFrame"/>: the
@@ -1977,7 +2280,7 @@ public sealed class ExecutionService : IAsyncDisposable
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = 1, StartedAt = Time.NowMs() });
             _notifier.Notify("session.stateChanged", session.State());
-            (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
+            (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct, exec.Sql).ConfigureAwait(false);
             exec.Hold(conn);
             txWasOpen = session.TxState == TxState.Open;
             var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,
@@ -1992,6 +2295,9 @@ public sealed class ExecutionService : IAsyncDisposable
             exec.State = ct.IsCancellationRequested ? ExecState.Cancelled : ExecState.Failed;
             error = session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
             conn?.OpenAfter(ex);
+            // Whoever asked reads this error, not the Messages pane.
+            if (ex is not (QuerithmException or OperationCanceledException) && conn != null && TunnelLost(session, conn.Db) is { } why)
+                throw new QuerithmException("tunnelClosed", $"{error} {why}");
             throw;
         }
         finally
@@ -2017,8 +2323,11 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     toolStateRead = conn.IsOpen;
                     if (TransactionEndedUnder(txWasOpen, error != null, session, conn)) session.TransactionLost();
+                    else if (txWasOpen && session.LostToRead(endedByRun: false)) Message(exec, LostToRead(exec), server: false);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-write state check failed: {Message}", ex.Message); }
+                if (TunnelLost(session, conn.Db) is { } closed)
+                    Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = closed, Ts = Time.NowMs() }, server: false);
                 var aborted = exec.LetGo();
                 if (aborted) await exec.WaitAbortCloseAsync().ConfigureAwait(false);
                 if ((aborted || !conn.IsOpen) && session.Pinned == conn)
@@ -2153,6 +2462,7 @@ public sealed class ExecutionService : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _sessions.SessionClosing -= OnSessionClosing;
+        _sessions.SessionClosed -= OnSessionClosed;
         _sessions.TransactionEnded -= OnTransactionEnded;
         _stopping.Cancel(); // a metadata read a recheck waits on
         await _watchdog.DisposeAsync().ConfigureAwait(false);

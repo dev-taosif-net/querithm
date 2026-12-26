@@ -12,6 +12,14 @@ public enum WriteEffect
 }
 
 /// <summary>
+/// What the cached catalog knows of a run's names that its text does not show (§7). Both are asked with the schema (or
+/// database) as written, null where it is not; a name the cache does not have is "no".
+/// </summary>
+/// <param name="IsFunction">A function of the user's: a query that calls it may write.</param>
+/// <param name="KeepsRows">The storage engine of a table whose rows no rollback takes back (MySQL's MyISAM, MEMORY, …), with the table's name; null for any other.</param>
+public sealed record CatalogNames(Func<string?, string, bool> IsFunction, Func<string?, string, string?> KeepsRows);
+
+/// <summary>
 /// What a batch may have left on the server when its answer never came (§7). The dialect reports the run's statements in
 /// order (<see cref="IDialectService.ReadEffect"/>), and the burden of proof is on the text. While it settles which
 /// transaction is open (plain statements, BEGIN, COMMIT, ROLLBACK, the commits a statement implies), the reading is
@@ -23,8 +31,12 @@ public enum WriteEffect
 /// </summary>
 /// <param name="inTransaction">Whether a transaction was open before the run (what it did is not known here).</param>
 /// <param name="orNot">The server could not say whether one was.</param>
-public sealed class BatchEffect(bool inTransaction, bool orNot = false)
+/// <param name="beginsItself">A setting of an earlier run may have turned autocommit off, though no transaction is open.</param>
+public sealed class BatchEffect(bool inTransaction, bool orNot = false, bool beginsItself = false)
 {
+    /// <summary>What the cached catalog knows; null: nothing (the text alone is read).</summary>
+    public CatalogNames? Catalog { get; init; }
+
     /// <summary>Certain: a transaction is open. Not: one may have been, at some point.</summary>
     bool _open = inTransaction || orNot;
     /// <summary>It may hold work of an earlier batch, or from before the run.</summary>
@@ -32,9 +44,11 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     /// <summary>The open one is still the one from before the run.</summary>
     bool _fromBefore = inTransaction || orNot;
     /// <summary>Autocommit may be off since before the run: any statement outside a transaction may begin one.</summary>
-    bool _mayBeginItself;
+    bool _mayBeginItself = beginsItself;
     /// <summary>What this batch wrote: all of it, in the open transaction, and what stands without one or by a COMMIT.</summary>
     WriteEffect _wrote, _pending, _applied;
+    /// <summary>Tables without transactions this batch wrote to, and those written to in a transaction that is, or may be, open. Never changed in place (<see cref="Copy"/>).</summary>
+    string[] _here = [], _kept = [];
 
     /// <summary>A transaction was open, or may have been, when the run began.</summary>
     public bool BeganInTransaction { get; } = inTransaction || orNot;
@@ -60,9 +74,34 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     /// <summary>Work from before the batch is, or may be, in a transaction no COMMIT of the text is known to have ended.</summary>
     public bool HoldsEarlierWork => _open && _earlier;
 
+    /// <summary>A transaction is open at this point of the text, or may be.</summary>
+    public bool MayBeOpen => _open;
+
+    /// <summary>
+    /// By its words alone the text ends in a transaction: no COMMIT and no ROLLBACK stands behind the last statement that begins one, or may:
+    /// a script with a ROLLBACK in its CATCH leaves nothing open for the next one. Whether each of them ran is <see cref="MayBeOpen"/>'s to say.
+    /// </summary>
+    public bool EndsInTransaction { get; private set; }
+
+    /// <summary>What the current batch's own statements did, wherever it went.</summary>
+    public WriteEffect Wrote => _wrote;
+
+    /// <summary>What may stand although the server ended the batch in one of its statements: an earlier one of the batch had finished outside a transaction.</summary>
+    public WriteEffect Partly { get; private set; }
+
+    /// <summary>Tables whose rows stay although the transaction they were written in is rolled back, each with its storage engine.</summary>
+    public IReadOnlyList<string> KeptRows => _kept;
+
+    /// <summary>The same of the current batch's own statements, in a transaction or not: a stopped statement keeps the rows it had written.</summary>
+    public IReadOnlyList<string> KeptRowsHere => _here;
+
+    /// <summary>The same reading, to go on with on its own.</summary>
+    public BatchEffect Copy() => (BatchEffect)MemberwiseClone();
+
     public void Statement(WriteEffect effect)
     {
         if (!_open && _mayBeginItself) NotCertain(mayBegin: true);
+        EndsInTransaction |= _mayBeginItself;
         _wrote = Max(_wrote, effect);
         if (!_open)
         {
@@ -73,11 +112,27 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
         HeldWork |= effect != WriteEffect.None;
     }
 
+    /// <summary>
+    /// The batch goes on: another statement of it begins, or the last one again (a loop), or is itself many (a procedure). What was done
+    /// outside a transaction by now stands, whatever ends the batch. Called by a dialect whose batches hold several statements.
+    /// </summary>
+    public void GoesOn() => Partly = Max(Partly, Lasting);
+
+    /// <summary>The last statement reported writes rows into this table.</summary>
+    public void WritesTo(string? schema, string table)
+    {
+        if (Catalog?.KeepsRows(schema, table) is not { } named) return;
+        if (!_here.Contains(named)) _here = [.. _here, named];
+        if (_open && !_kept.Contains(named)) _kept = [.. _kept, named];
+    }
+
     /// <summary>Code whose text does not show what it does, on a server where it may also begin or end the caller's transaction.</summary>
     /// <param name="effect">More than <see cref="WriteEffect.Possible"/> where the statement itself writes (INSERT … EXEC).</param>
     public void Call(WriteEffect effect = WriteEffect.Possible)
     {
         Statement(effect);
+        // It may be many statements, each saved by itself.
+        if (!_open || !Certain) GoesOn();
         NotCertain(mayBegin: true);
     }
 
@@ -87,6 +142,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     {
         Certain = false;
         _open |= mayBegin;
+        EndsInTransaction |= mayBegin;
     }
 
     /// <summary>A statement that ends the open transaction on some servers, settings or names only.</summary>
@@ -96,13 +152,13 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     }
 
     /// <summary>For a dialect whose sessions can turn autocommit off: a transaction open before the run may come from that.</summary>
-    public void AutocommitMayBeOff() => _mayBeginItself = BeganInTransaction;
+    public void AutocommitMayBeOff() => _mayBeginItself |= BeganInTransaction;
 
     /// <param name="counts">T-SQL: BEGIN TRANSACTION in an open transaction only counts up; elsewhere it changes nothing.</param>
     public void Begin(bool counts = false)
     {
         if (counts && (_open || _mayBeginItself)) NotCertain();
-        _open = true;
+        _open = EndsInTransaction = true;
     }
 
     /// <param name="chain">COMMIT AND CHAIN, or an engine that begins the next transaction itself.</param>
@@ -125,6 +181,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
 
     public void Rollback(bool chain = false)
     {
+        EndsInTransaction = chain;
         if (chain && !_open) NotCertain(mayBegin: true); // an error on PostgreSQL; MySQL begins one
         if (Certain) End(chain);
     }
@@ -133,7 +190,8 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     public void NextBatch()
     {
         _earlier |= (Certain ? _pending : _wrote) != WriteEffect.None;
-        _wrote = _pending = _applied = WriteEffect.None;
+        _wrote = _pending = _applied = Partly = WriteEffect.None;
+        _here = [];
         CommitsEarlierWork = AlsoCommitsEarlierWork = KeptWork = false;
         HeldWork = HoldsEarlierWork;
     }
@@ -141,6 +199,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
     /// <summary>Commits what is open; whether that may hold work from before the batch.</summary>
     bool Keep(bool chain)
     {
+        EndsInTransaction = chain;
         if (chain && !_open) NotCertain(mayBegin: true);
         var earlier = HoldsEarlierWork;
         if (!Certain || !_open) return earlier;
@@ -155,6 +214,7 @@ public sealed class BatchEffect(bool inTransaction, bool orNot = false)
         _open = chain;
         _earlier = _fromBefore = false;
         _pending = WriteEffect.None;
+        _kept = [];
     }
 
     static WriteEffect Max(WriteEffect a, WriteEffect b) => a > b ? a : b;

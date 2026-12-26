@@ -36,7 +36,7 @@ public static class TestDatabaseList
             // Where closing aborts the command (SQL Server, whose driver waits for the server to acknowledge a cancel for
             // good), a read still running a grace after the limit has the test's own connection closed under it, so the
             // test always answers (§7 step 4). The connection is the test's alone and is disposed right after.
-            using var stuck = CloseIfStuck(provider, connection, limit.Token, grace ?? StopGrace);
+            await using var stuck = StuckReadClose.Arm(provider, connection, grace ?? StopGrace, limit.Token);
             all = await provider.ListDatabasesAsync(connection, limit.Token).ConfigureAwait(false);
         }
         // Any failure once the limit or the test's deadline fired is that timeout (SqlClient reports its cancel as a
@@ -52,28 +52,6 @@ public static class TestDatabaseList
             return new(null, why.Length == 0 ? "The databases could not be listed. Type the database name instead." : $"The databases could not be listed: {why}");
         }
         return Shape(all);
-    }
-
-    static IDisposable? CloseIfStuck(IDbProvider provider, DbConnection connection, CancellationToken token, TimeSpan grace)
-    {
-        if (!provider.CloseAbortsCommand) return null;
-        var finished = new CancellationTokenSource();
-        var registration = token.Register(() => _ = Task.Delay(grace, finished.Token).ContinueWith(t =>
-        {
-            if (t.IsCanceled) return;
-            try { connection.Close(); } catch { /* the read fails either way */ }
-        }, TaskScheduler.Default));
-        return new Stopper(registration, finished);
-    }
-
-    sealed class Stopper(CancellationTokenRegistration registration, CancellationTokenSource finished) : IDisposable
-    {
-        public void Dispose()
-        {
-            registration.Dispose();
-            finished.Cancel();
-            finished.Dispose();
-        }
     }
 
     /// <summary>

@@ -763,13 +763,15 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
         }
       }
       const notes = r.notes.length ? ` — ${r.notes.join(" ")}` : "";
+      const items = Array.isArray(r.databases) ? r.databases.filter((x) => typeof x?.name === "string" && x.name.length > 0) : null;
       if (r.ok) {
-        const items = Array.isArray(r.databases) ? r.databases.filter((x) => typeof x?.name === "string" && x.name.length > 0) : null;
         const listed = listDatabases && (items || r.databasesNote) ? { items: items ?? [], note: r.databasesNote ?? null } : undefined;
         const found = items?.length ? ` · ${items.length} ${engineTraits(d.p.engine).databaseNoun}${items.length === 1 ? "" : "s"}` : "";
         return { ok: true, text: `Connected: ${shownVersion(r.serverVersion)} (${Math.round(r.elapsedMs)} ms)${d.p.ssh ? " through the SSH tunnel" : ""}${found}${notes}`, key, listed };
       }
-      return { ok: false, text: r.error || "Failed", key, cert: r.untrustedCertificate ?? undefined };
+      // Refused for the database alone (PostgreSQL, CockroachDB): the server still listed the others, so the user can choose one.
+      const listed = listDatabases && items?.length ? { items, note: r.databasesNote ?? null } : undefined;
+      return { ok: false, text: [r.error || "Failed", listed?.note].filter(Boolean).join(" — "), key, cert: r.untrustedCertificate ?? undefined, listed };
     }
     return { ok: false, text: "Failed", key };
   };
@@ -813,7 +815,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
         setCertOffer({ cert: res.cert, key: res.key, fromSaveConnect: false });
       }
       setTest({ ok: res.ok, text: res.text, key: res.key });
-      if (!res.ok) setDbChoices(null); // a list read with settings that no longer connect is not offered again
+      if (!res.ok && !res.listed) setDbChoices(null); // a list read with settings that no longer connect is not offered again
       else if (res.listed) {
         const key = endpointKey(d.p);
         setDbChoices({ ...res.listed, key });

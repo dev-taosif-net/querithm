@@ -59,6 +59,52 @@ public sealed class TestDatabaseListIntegrationTests
         Assert.Contains(r.Databases!, d => d is { Name: "master", IsSystem: true });
     }
 
+    /// <summary>A login limited to one database: the field's default is closed to it (PostgreSQL) or not there, and the list still comes, with the database it may open.</summary>
+    [IntegrationTheory]
+    [InlineData("pg", "closed")]
+    [InlineData("pg17", "closed")]
+    [InlineData("pg17", "missing")]
+    [InlineData("crdb", "missing")]
+    public async Task A_login_that_may_not_open_the_named_database_still_gets_the_list(string engine, string named)
+    {
+        var (provider, profile, secret) = await ServerAsync(engine);
+        const string login = "q_one_db", its = "q_one_db_its", closed = "q_one_db_closed";
+        var pg = engine != "crdb";
+        await using var admin = await provider.OpenAsync(profile, secret, profile.DatabaseDefault, null, CancellationToken.None);
+        async Task Run(params string[] statements)
+        {
+            foreach (var sql in statements)
+            {
+                await using var cmd = admin.CreateCommand();
+                cmd.CommandText = sql;
+                await cmd.ExecuteNonQueryAsync();
+            }
+        }
+        string[] drop = [$"DROP DATABASE IF EXISTS {its}{(pg ? " WITH (FORCE)" : " CASCADE")}", $"DROP DATABASE IF EXISTS {closed}{(pg ? " WITH (FORCE)" : " CASCADE")}", $"DROP {(pg ? "ROLE" : "USER")} IF EXISTS {login}"];
+        await Run(drop);
+        try
+        {
+            await Run($"CREATE DATABASE {its}", $"CREATE DATABASE {closed}", $"CREATE {(pg ? "ROLE" : "USER")} {login} {(pg ? "LOGIN " : "WITH ")}PASSWORD '{secret}'");
+            if (pg) await Run($"REVOKE CONNECT ON DATABASE {closed} FROM PUBLIC");
+            await using var h = new TestHost(provider);
+            var database = named == "closed" ? closed : "q_one_db_nowhere";
+            var limited = profile with { Username = login, DatabaseDefault = database };
+            var r = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = limited, Secret = secret, ListDatabases = true });
+            Assert.False(r.Ok);
+            Assert.Contains(named == "closed" ? $"permission denied for database \"{closed}\"" : $"database \"{database}\" does not exist", r.Error);
+            Assert.Contains(its, r.Databases!.Select(d => d.Name));
+            Assert.Equal($"The list of databases was read from {(pg ? "template1" : "system")}: choose one this login may open.", r.DatabasesNote);
+            // Without the list only the refusal comes, and a wrong password is answered as before.
+            var plain = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = limited, Secret = secret });
+            Assert.Equal((r.Error, null), (plain.Error, plain.Databases));
+            var wrong = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = limited, Secret = "not-it", ListDatabases = true });
+            Assert.Equal((false, null, null), (wrong.Ok, wrong.Databases, wrong.DatabasesNote));
+            // The one it may open.
+            Assert.True((await h.Rpc.ProfileTest(new ProfileTestParams { Profile = limited with { DatabaseDefault = its }, Secret = secret, ListDatabases = true })).Ok);
+        }
+        finally { await Run(drop); }
+    }
+
     [IntegrationFact]
     public async Task Oracle_connects_and_says_why_it_lists_no_databases()
     {

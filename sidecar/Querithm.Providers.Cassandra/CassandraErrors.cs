@@ -43,6 +43,9 @@ internal sealed class CassandraConnectionLostException(string message, bool mayH
     /// Querithm closed the connection itself (a Cancel, the command's timeout, a reply it cannot read, an error in the protocol itself).
     /// </summary>
     public bool LossWasTold { get; init; }
+
+    /// <summary>It went with its SSH tunnel, which Core tells: the node has nothing to do with it.</summary>
+    public bool TunnelClosed { get; init; }
 }
 
 /// <summary>
@@ -241,8 +244,8 @@ internal static class CassandraErrors
         // The outermost of this client's errors speaks: where it wraps the server's, its text was written for the user.
         var own = Find<CassandraException>(ex);
         if (own is CassandraServerException server) return [Translate(server)];
-        // Last, after what the loss means for the rows or the batch; Core's line about an SSH tunnel follows it.
-        var more = own is CassandraConnectionLostException { LossWasTold: false } ? " " + OnlyThisNode : "";
+        // Last, after what the loss means for the rows or the batch.
+        var more = own is CassandraConnectionLostException { LossWasTold: false, TunnelClosed: false } ? " " + OnlyThisNode : "";
         return [new(Severity.Error, (own ?? ex).Message + more)];
     }
 

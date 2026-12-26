@@ -23,6 +23,14 @@ public static class SqliteResultShape
     static readonly HashSet<string> Harmless = new("PRAGMA ATTACH DETACH VACUUM REINDEX".Split(' '), StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Which table names the statement may give to another table (<see cref="IDbProvider.MovesTables"/>).</summary>
-    public static TableMoves MovesTables(string statement) =>
-        TableMovesReader.Read(statement, t => SqliteTokenizer.Tokenize(t).Where(x => !x.IsTrivia).Select(SqliteCompletion.ToPg).ToList(), Harmless, undoes: true);
+    public static TableMoves MovesTables(string statement)
+    {
+        static List<PgToken> Code(string t) => SqliteTokenizer.Tokenize(t).Where(x => !x.IsTrivia).Select(SqliteCompletion.ToPg).ToList();
+        var moves = TableMovesReader.Read(statement, Code, Harmless, undoes: true);
+        if (moves.Names.Count > 0 && moves.Names.All(n => "temp".Equals(n.Schema, StringComparison.OrdinalIgnoreCase))) moves = moves with { Own = true };
+        return moves.Any || NameChanges.FirstWord(statement, Code) is { } first && Restructures.Contains(first) && !moves.Own ? moves with { Structure = true } : moves;
+    }
+
+    /// <summary>What counts the schema's version up (measured on 3.49): ANALYZE by making its table, VACUUM always.</summary>
+    static readonly HashSet<string> Restructures = new("CREATE ALTER DROP ANALYZE VACUUM".Split(' '), StringComparer.OrdinalIgnoreCase);
 }

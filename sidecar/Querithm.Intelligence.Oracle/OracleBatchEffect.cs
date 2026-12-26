@@ -62,6 +62,7 @@ static class OracleBatchEffect
         if (!held)
         {
             effect.Statement(WriteEffect.Possible);
+            effect.GoesOn(); // it may commit, and go on
             return;
         }
         effect.Call();

@@ -2,6 +2,7 @@ using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Execution;
+using Querithm.Core.Metadata;
 using Querithm.Core.Sessions;
 using Querithm.Core.Store;
 using Querithm.Providers.DuckDb;
@@ -133,6 +134,7 @@ public class EditRecheckTests
         public SessionManager Sessions { get; }
         public ExecutionService Executions { get; }
         public string SessionId { get; }
+        public ProfileStore Profiles { get; }
         /// <summary>Calls of the metadata read; what it does is <see cref="OnRefresh"/> (default: the table appears).</summary>
         public string Engine { get; }
         public int Refreshes;
@@ -152,7 +154,7 @@ public class EditRecheckTests
             };
             OnRefresh = _ => { Schema.Current = Snap(Other, TableT(engine)); return Task.FromResult<string?>(null); };
             var store = LocalStore.InMemory();
-            var profiles = new ProfileStore(store);
+            var profiles = Profiles = new ProfileStore(store);
             var profile = profiles.Save(new Profile { Id = "", Name = "fake", Engine = Contract.Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u", DatabaseDefault = "db" });
             Sessions = new SessionManager(profiles, new ProviderRegistry([Provider]), Notifier, Log.Null);
             Sessions.RememberSecret(profile.Id, "x");
@@ -164,9 +166,9 @@ public class EditRecheckTests
             SessionId = Sessions.Open(new SessionOpenParams { ProfileId = profile.Id, Secret = "x" }).SessionId;
         }
 
-        public async Task<string> RunAsync(string sql = "SELECT id, v FROM app.t")
+        public async Task<string> RunAsync(string sql = "SELECT id, v FROM app.t", string? session = null)
         {
-            var id = Executions.Execute(new QueryExecuteParams { SessionId = SessionId, Sql = sql }).ExecutionId!;
+            var id = Executions.Execute(new QueryExecuteParams { SessionId = session ?? SessionId, Sql = sql, Options = new ExecuteOptions { ConfirmedDestructive = true } }).ExecutionId!;
             Assert.Null((await Notifier.WaitDone(id)).Error);
             return id;
         }
@@ -547,6 +549,81 @@ public class EditRecheckTests
 
     const string Select = "SELECT id, v FROM app.t";
 
+    /// <summary>
+    /// Open item of 2026-12-25: a procedure begins or ends the transaction, which only the server knows. <paramref name="says"/> is what it answers, O(pen)
+    /// or N(one): between two batches, and last at the run's end.
+    /// </summary>
+    [Theory]
+    // The transaction is over before the rows are read.
+    [InlineData(true, "NN", "BEGIN TRAN; EXEC p; IF @@TRANCOUNT > 0 ROLLBACK", Select)]
+    [InlineData(true, "NN", "BEGIN TRY BEGIN TRAN; EXEC p; ROLLBACK END TRY BEGIN CATCH ROLLBACK END CATCH", Select)]
+    [InlineData(true, "NN", "BEGIN TRAN; EXEC p; COMMIT", Select, "BEGIN TRAN; PRINT 1; ROLLBACK")]
+    [InlineData(true, "NN", "EXEC p", Select, "EXEC q")]
+    [InlineData(true, "OO", "EXEC p", Select)]
+    // They are read inside one that a procedure began, and it is over afterwards.
+    [InlineData(false, "ON", "EXEC p", Select, "EXEC q")]
+    [InlineData(false, "ONO", "EXEC p", Select, "EXEC q", "BEGIN TRAN")]
+    [InlineData(false, "ON", "BEGIN TRAN; COMMIT", "BEGIN TRAN; EXEC p", Select, "EXEC q")]
+    [InlineData(false, "ON", "BEGIN TRAN; BEGIN TRAN; EXEC p; COMMIT", Select, "EXEC q")]
+    // The COMMIT is an earlier transaction's (review of 2026-12-26).
+    [InlineData(false, "N", "BEGIN TRAN; COMMIT", "BEGIN TRAN; DROP TABLE app.x; CREATE TABLE app.t (id INT)", Select, "EXEC q")]
+    [InlineData(false, "N", "BEGIN TRAN; COMMIT; BEGIN TRAN; CREATE TABLE app.t (id INT)", Select, "EXEC q")]
+    [InlineData(false, "OO", "EXEC p", Select, "ROLLBACK", "BEGIN TRAN")]
+    // Saved by the script itself: Apply asks the server about the table.
+    [InlineData(true, "ON", "EXEC p", Select, "COMMIT")]
+    // The server says nothing: as without the question.
+    [InlineData(false, "?N", "BEGIN TRAN; EXEC p; IF @@TRANCOUNT > 0 ROLLBACK", Select)]
+    public async Task Sql_server_says_what_a_procedure_did_to_the_transaction(bool editable, string says, params string[] batches)
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SayingState(says);
+        rig.Provider.Transactions = tx;
+        AsksForTheTransaction(rig);
+        var id = await rig.RunAsync(string.Join("\nGO\n", batches));
+        Assert.True(editable == rig.Recorded(id).Editable, $"{rig.Recorded(id).Reason}, asked {tx.Asked}");
+        Assert.Equal(says.Length, tx.Asked);
+    }
+
+    /// <summary>A round trip only where a verdict depends on the answer; one more is the run's last, for the tab's state.</summary>
+    [Theory]
+    [InlineData(1, "EXEC p", "EXEC q", "UPDATE app.t SET v = 1", "PRINT 'x'")] // no rows to edit
+    [InlineData(1, Select, "UPDATE app.t SET v = 1", Select)] // nothing that is not in the text
+    [InlineData(1, "BEGIN TRAN; ALTER TABLE app.t ADD w INT; COMMIT", Select, Select)]
+    [InlineData(1, "EXEC p")]
+    [InlineData(2, "EXEC p", "EXEC q", "EXEC r", Select, Select, Select)] // once for all of them
+    [InlineData(3, "EXEC p", Select, "EXEC q", "PRINT 'x'")] // the rows of the second are at stake
+    [InlineData(1, "EXEC p", "SELECT id, v, @@ROWCOUNT FROM app.t")] // which would be the question's
+    public async Task Sql_server_is_asked_for_the_transaction_only_where_a_verdict_depends_on_it(int asked, params string[] batches)
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SayingState("N");
+        rig.Provider.Transactions = tx;
+        AsksForTheTransaction(rig);
+        await rig.RunAsync(string.Join("\nGO\n", batches));
+        Assert.Equal(asked, tx.Asked);
+        tx.Asked = 0;
+        rig.Provider.Traits = rig.Provider.Traits with { RoutinesMoveTransactions = false };
+        await rig.RunAsync(string.Join("\nGO\n", batches));
+        Assert.Equal(1, tx.Asked);
+    }
+
+    /// <summary>The fake's statements as SQL Server's reader counts them; the fake returns fewer sets than that.</summary>
+    static void AsksForTheTransaction(Rig rig)
+    {
+        var reader = new Querithm.Providers.SqlServer.SqlServerProvider();
+        rig.Provider.Earlier = reader.ReadsEarlierRun;
+        rig.Provider.Sets = (sql, inBatch) => reader.ResultSetsOf(sql, inBatch, rig.Schema.Current) is { } sets ? sets with { Count = null, Firm = true } : null;
+        rig.Provider.Traits = rig.Provider.Traits with { RoutinesMoveTransactions = true };
+    }
+
+    /// <summary>Answers with one letter after the other, and then with the last: O(pen), N(one), anything else for no answer.</summary>
+    sealed class SayingState(string says) : FakeTransactions
+    {
+        public int Asked { get; set; }
+        public override Task<TxState> StateAsync(System.Data.Common.DbConnection connection, CancellationToken ct) =>
+            Task.FromResult(says[Math.Min(Asked++, says.Length - 1)] switch { 'O' => TxState.Open, 'N' => TxState.None, _ => TxState.Unknown });
+    }
+
     static Rig SqlServerReader()
     {
         var rig = new Rig("mssql", rows: [[1, 10]]);
@@ -583,6 +660,55 @@ public class EditRecheckTests
         tx.Says = null;
         await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
         Assert.False(rig.Recorded(still).Editable);
+    }
+
+    /// <summary>
+    /// A read of Querithm's own ended the transaction beside a run of the tab (a deadlock's victim): that run went well, and has no error or
+    /// ROLLBACK to tell of it. The name is the old table's again all the same. A COMMIT that the doubt did not touch keeps the names it saved.
+    /// </summary>
+    [Theory]
+    [InlineData("UPDATE app.u SET v = 1", false)]
+    [InlineData("COMMIT", true)]
+    public async Task Sql_server_a_transaction_lost_to_a_read_gives_its_names_back(string next, bool editable)
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SaidState { Says = TxState.Open };
+        rig.Provider.Transactions = tx;
+        await rig.RunAsync("BEGIN TRAN; DROP TABLE app.t; CREATE TABLE app.t (id INT PRIMARY KEY, v INT)");
+        var inside = await rig.RunAsync(Select);
+        Assert.True(rig.Recorded(inside).Editable, rig.Recorded(inside).Reason);
+        rig.Sessions.Get(rig.SessionId).DoubtTransaction();
+        tx.Says = TxState.None;
+        await rig.RunAsync(next);
+        Assert.Equal(editable, rig.Recorded(inside).Editable);
+    }
+
+    /// <summary>
+    /// While the server passes over statements, the tab keeps its connection: a transaction may be open on it. A read of Querithm's own gets no
+    /// answer there either: an object that exists read as missing, and one in another database was refused for a transaction nobody had begun.
+    /// </summary>
+    [Fact]
+    public async Task Sql_server_a_read_of_querithms_own_goes_past_a_connection_that_skips_statements()
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SaidState { Says = TxState.Unknown };
+        rig.Provider.Transactions = tx;
+        var store = new MetadataStore(LocalStore.InMemory());
+        var objects = new ObjectService(rig.Sessions, new MetadataService(rig.Sessions, store, new SchemaCache(store), rig.Notifier, Log.Null));
+        var s = rig.Sessions.Get(rig.SessionId);
+
+        await rig.RunAsync("SET SHOWPLAN_XML ON");
+        var kept = s.Pinned!;
+        Assert.Equal((true, TxState.Unknown), (kept.SkipsStatements, s.TxState));
+        await using (var lease = await rig.Sessions.LeaseAsync(s, default)) Assert.NotSame(kept, lease.Conn);
+        Assert.NotSame(kept.Db, await objects.OnConnectionAsync(s.Id, null, c => Task.FromResult(c), default));
+        Assert.NotSame(kept.Db, await objects.OnConnectionAsync(s.Id, "other", c => Task.FromResult(c), default));
+        Assert.Same(kept, s.Pinned);
+        // The tab's own runs stay on it, and once the server answers again, so do the reads: only there is what the transaction made.
+        tx.Says = TxState.Open;
+        await rig.RunAsync("SET SHOWPLAN_XML OFF");
+        await using (var lease = await rig.Sessions.LeaseAsync(s, default)) Assert.Same(kept, lease.Conn);
+        Assert.Equal("txOpen", (await Assert.ThrowsAsync<QuerithmException>(() => objects.OnConnectionAsync(s.Id, "other", c => Task.FromResult(c), default))).Code);
     }
 
     /// <summary>Where DDL ends the transaction by itself (Oracle, the MySQL family), a rollback gives no name back.</summary>
@@ -779,6 +905,255 @@ public class EditRecheckTests
         var done = order.FindIndex(p => p is QueryDoneEvent d && d.ExecutionId == id);
         var edit = order.FindIndex(p => p is QueryResultEditEvent e && e.ExecutionId == id);
         Assert.True(done >= 0 && edit > done, $"query.done at {done}, query.resultEdit at {edit}");
+    }
+
+    /// <summary>Another tab of the profile, on an engine whose ids are made of names, whose reader says what the runs move.</summary>
+    static (Rig Rig, string Other) TwoTabs(string engine, int? port = null)
+    {
+        var rig = Known((_, _) => null);
+        IDbProvider reader = engine == "mysql" ? new Querithm.Providers.MySql.MySqlProvider() : new Querithm.Providers.DuckDb.DuckDbProvider();
+        rig.Provider.Moved = (sql, after) => reader.MovesTables(sql, after, null);
+        rig.Provider.Traits = rig.Provider.Traits with { ObjectIdsAreNames = true, Locations = engine == "duckdb" ? [LocationKind.File] : [LocationKind.Server], OneAccessModePerFile = engine == "duckdb", DefaultPort = 3306 };
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            if (cmd.CommandText.Trim() is ['U', 'S', 'E', ' ', .. var name]) ((FakeDbConnection)cmd.Connection!).DatabaseName = name;
+            return handle(cmd, ct);
+        };
+        var profile = rig.Sessions.Get(rig.SessionId).Profile;
+        if (port != null) profile = rig.Profiles.Save(profile with { Id = "", Port = port });
+        rig.Sessions.RememberSecret(profile.Id, "x");
+        return (rig, rig.Sessions.Open(new SessionOpenParams { ProfileId = profile.Id, Secret = "x" }).SessionId);
+    }
+
+    static RowsTable Asked(Rig rig, string execution, Func<RecordedResult, RecordedResult>? change = null)
+    {
+        var recorded = rig.Executions.Recorded(rig.SessionId, execution, 0)!;
+        Assert.True(recorded.Edit!.Editable, recorded.Edit.Reason);
+        return rig.Executions.RowsTableOf(rig.Sessions.Get(rig.SessionId), change?.Invoke(recorded) ?? recorded, recorded.Edit);
+    }
+
+    /// <summary>
+    /// Review of 2026-12-26: a name with no database is in the one the connection was in as its batch was sent, not in the one the run began in; and a
+    /// profile that names the engine's own port is on the same server as one that names none.
+    /// </summary>
+    [Theory]
+    [InlineData("USE app\nGO\nRENAME TABLE t TO t_old, t_new TO t", true)]
+    [InlineData("USE app; RENAME TABLE t TO t_old, t_new TO t", true)] // one batch, under a DELIMITER
+    [InlineData("RENAME TABLE app.t TO app.t_old, app.t_new TO app.t", true)]
+    [InlineData("USE app\nGO\nUSE elsewhere\nGO\nRENAME TABLE t TO t_old, t_new TO t", false)]
+    [InlineData("RENAME TABLE t TO t_old, t_new TO t\nGO\nUSE app", false)]
+    public async Task Another_tabs_rename_is_known_in_the_database_it_was_made_in(string script, bool moved)
+    {
+        foreach (var port in new int?[] { null, 3306 })
+        {
+            var (rig, other) = TwoTabs("mysql", port);
+            await using var _ = rig;
+            var id = await rig.RunAsync();
+            Asked(rig, id);
+            await rig.RunAsync(script, other);
+            var refused = Record.Exception(() => Asked(rig, id));
+            Assert.Equal(moved, refused is Querithm.Core.QuerithmException { Code: "schemaChanged" });
+            Asked(rig, await rig.RunAsync()); // read after it
+        }
+    }
+
+    /// <summary>
+    /// Review of 2026-12-26: DuckDB has nothing to ask, and a COMMIT in the middle of the other tab's run counted only when that run ended.
+    /// What it changed outside a transaction did count once more then, against rows that were read after the change.
+    /// </summary>
+    [Theory]
+    [InlineData("BEGIN TRANSACTION\nGO\nCREATE TABLE app.t (id INT)", "COMMIT\nGO\nSELECT 'LONG'", true)]
+    [InlineData("SELECT 1", "CREATE OR REPLACE TABLE app.t AS SELECT 1 AS id\nGO\nSELECT 'READ'\nGO\nSELECT 'LONG'", false)]
+    [InlineData("SELECT 1", "BEGIN TRANSACTION\nGO\nCOMMIT\nGO\nCREATE OR REPLACE TABLE app.t AS SELECT 1 AS id\nGO\nSELECT 'READ'\nGO\nSELECT 'LONG'", false)]
+    public async Task Another_tabs_commit_counts_while_its_run_goes_on(string before, string script, bool moved)
+    {
+        var (rig, other) = TwoTabs("duckdb");
+        await using var _ = rig;
+        var (at, go) = (new Dictionary<string, TaskCompletionSource>(), new Dictionary<string, TaskCompletionSource>());
+        foreach (var word in new[] { "READ", "LONG" }) (at[word], go[word]) = (new(TaskCreationOptions.RunContinuationsAsynchronously), new(TaskCreationOptions.RunContinuationsAsynchronously));
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            foreach (var word in at.Keys)
+                if (cmd.CommandText.Contains($"'{word}'", StringComparison.Ordinal))
+                {
+                    at[word].TrySetResult();
+                    await go[word].Task.WaitAsync(ct);
+                }
+            return await handle(cmd, ct);
+        };
+        var wait = TestTime.Of(TimeSpan.FromSeconds(10));
+        await rig.RunAsync(before, other);
+        var id = moved ? await rig.RunAsync() : "";
+        var running = rig.RunAsync(script, other);
+        if (!moved)
+        {
+            await at["READ"].Task.WaitAsync(wait);
+            id = await rig.RunAsync();
+        }
+        go["READ"].SetResult();
+        await at["LONG"].Task.WaitAsync(wait);
+        void Check() => Assert.Equal(moved, Record.Exception(() => Asked(rig, id)) is Querithm.Core.QuerithmException { Code: "schemaChanged" });
+        Check();
+        go["LONG"].SetResult();
+        await running;
+        Check();
+    }
+
+    /// <summary>Second review of 2026-12-26: a tab that is closed while its COMMIT is on the way has a transaction until the COMMIT is answered.</summary>
+    [Fact]
+    public async Task What_a_closing_tab_commits_counts_when_the_tab_is_closed()
+    {
+        var (rig, other) = TwoTabs("duckdb");
+        await using var _ = rig;
+        var (at, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText.Trim() == "COMMIT")
+            {
+                at.TrySetResult();
+                await go.Task; // the server has it: no Cancel takes it back
+            }
+            return await handle(cmd, ct);
+        };
+        var wait = TestTime.Of(TimeSpan.FromSeconds(10));
+        await rig.RunAsync("BEGIN TRANSACTION\nGO\nCREATE TABLE app.t (id INT)", other);
+        var committing = rig.RunAsync("COMMIT", other);
+        await at.Task.WaitAsync(wait);
+        var closing = rig.Sessions.CloseAsync(new SessionCloseParams { SessionId = other, Force = true });
+        var id = await rig.RunAsync();
+        Asked(rig, id);
+        go.SetResult();
+        await closing.WaitAsync(wait);
+        await committing.WaitAsync(wait);
+        Assert.Equal("schemaChanged", Assert.Throws<Querithm.Core.QuerithmException>(() => Asked(rig, id)).Code);
+    }
+
+    /// <summary>Second review of 2026-12-26: on Oracle and TiDB a long query keeps nobody from replacing its table before its first row comes.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Rows_that_hold_no_table_are_as_old_as_their_statement(bool holdsNone)
+    {
+        var (rig, _) = TwoTabs("mysql");
+        await using var __ = rig;
+        rig.Provider.Traits = rig.Provider.Traits with { ReadsHoldNoTable = holdsNone };
+        var (handle, sent, came) = (rig.Provider.Handler, 0L, 0L);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (!cmd.CommandText.Contains("FROM app.t")) return await handle(cmd, ct);
+            sent = System.Diagnostics.Stopwatch.GetTimestamp();
+            await Task.Delay(100, ct);
+            var result = await handle(cmd, ct);
+            came = System.Diagnostics.Stopwatch.GetTimestamp();
+            return result;
+        };
+        var id = await rig.RunAsync();
+        Asked(rig, id);
+        var readAt = rig.Executions.Recorded(rig.SessionId, id, 0)!.ReadAt;
+        Assert.True(sent > 0 && (holdsNone ? readAt <= sent : readAt >= came), $"{readAt} of {sent} to {came}");
+        Assert.True(new Querithm.Providers.MySql.TiDbProvider().Traits.ReadsHoldNoTable);
+        Assert.False(new Querithm.Providers.MySql.MySqlProvider().Traits.ReadsHoldNoTable);
+    }
+
+    /// <summary>
+    /// Third review of 2026-12-26: without its metadata lock TiDB shows an open transaction the table from before another tab's rename (measured on
+    /// 8.5.8). With autocommit off every statement is in one, and what is read after a COMMIT is the new table's.
+    /// </summary>
+    [Theory]
+    [InlineData("BEGIN\nGO\nSELECT 1", "COMMIT", true)]
+    [InlineData("BEGIN\nGO\nSELECT 1", "COMMIT", false)]
+    [InlineData("SET autocommit = 0\nGO\nSELECT 1", "COMMIT", true)]
+    [InlineData("SET autocommit = 0\nGO\nSELECT 1", "COMMIT", false)]
+    [InlineData("SELECT 1", "", true)] // no transaction: the rows are the new table's
+    public async Task Rows_of_an_older_transaction_are_not_edited_as_the_table_another_tab_made_since(string before, string commit, bool keeps)
+    {
+        var (rig, other) = TwoTabs("mysql");
+        await using var _ = rig;
+        rig.Provider.Traits = rig.Provider.Traits with { TransactionsKeepOldTables = keeps };
+        var (handle, off) = (rig.Provider.Handler, false);
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            if (cmd.CommandText.Contains("autocommit = 0")) off = true;
+            if (cmd.CommandText.Trim() == "BEGIN" || off && (cmd.CommandText == "SELECT 1" || cmd.CommandText.Contains("FROM app.t"))) cmd.Fake.TxDepth = 1; // not the question for the state
+            if (cmd.CommandText.Trim() == "COMMIT") cmd.Fake.TxDepth = 0;
+            return handle(cmd, ct);
+        };
+        await rig.RunAsync(before);
+        await rig.RunAsync("RENAME TABLE app.t TO app.t_old, app.t_new TO app.t", other);
+        var id = await rig.RunAsync();
+        var open = commit.Length > 0;
+        Assert.Equal(open ? TxState.Open : TxState.None, rig.Sessions.Get(rig.SessionId).TxState);
+        for (var i = 0; i < 2; i++)
+        {
+            var refused = Record.Exception(() => Asked(rig, id));
+            Assert.Equal(open && keeps, refused is Querithm.Core.QuerithmException { Code: "schemaChanged" });
+            if (refused != null) Assert.EndsWith(i == 0 ? "Commit or roll back, then run the query again." : "Run the query again.", refused.Message);
+            if (open && i == 0) await rig.RunAsync(commit);
+        }
+        Asked(rig, await rig.RunAsync());
+        Asked(rig, await rig.RunAsync($"COMMIT\nGO\nSELECT id, v FROM app.t"));
+        Assert.All(new IDbProvider[] { new Querithm.Providers.MySql.TiDbProvider(), new Querithm.Providers.Sqlite.SqliteProvider(), new Querithm.Providers.DuckDb.DuckDbProvider() }, p => Assert.True(p.Traits.TransactionsKeepOldTables));
+        Assert.False(new Querithm.Providers.MySql.MySqlProvider().Traits.TransactionsKeepOldTables); // measured: it reads the new table, and so does MariaDB
+    }
+
+    /// <summary>
+    /// Third review of 2026-12-26: while the window takes no rows of a batch's first result, the server has long read a small one behind it. What
+    /// was replaced since the first one came counts for a verdict decided after the run, unless the run made tables itself.
+    /// </summary>
+    [Theory]
+    [InlineData("SELECT id, v FROM app.t; SELECT id, v FROM app.t", true)]
+    [InlineData("SELECT id, v FROM app.t; CREATE TABLE x (id INT); SELECT id, v FROM app.t", false)]
+    public async Task A_later_result_of_a_batch_is_as_old_as_its_first(string batch, bool first)
+    {
+        await using var rig = new Rig("mssql");
+        var reader = new Querithm.Providers.SqlServer.SqlServerProvider();
+        rig.Provider.Moved = (sql, after) => reader.MovesTables(sql, after, null);
+        var table = FakeResult.Table([("id", typeof(int)), ("v", typeof(int))], [1, 10]);
+        rig.Provider.Handler = (_, _) => Task.FromResult(new FakeResult([table, table]));
+        var id = await rig.RunAsync(batch);
+        for (var i = 0; i < 2; i++) Assert.True((await rig.FinalAsync(id, i)).Editable);
+        var (one, two) = (rig.Executions.Recorded(rig.SessionId, id, 0)!, rig.Executions.Recorded(rig.SessionId, id, 1)!);
+        Assert.True(one.Late && two.Late);
+        Assert.Equal(first, one.ReadAt == two.ReadAt);
+        Assert.True(two.ReadAt >= one.ReadAt && two.ReadAtMs >= one.ReadAtMs);
+    }
+
+    /// <summary>A stopwatch stands still while a computer with Linux or macOS sleeps, and the table is as old as the server's clock says.</summary>
+    [Fact]
+    public async Task How_long_ago_the_rows_were_read_counts_the_time_the_computer_slept()
+    {
+        var (rig, _) = TwoTabs("mysql");
+        await using var __ = rig;
+        var id = await rig.RunAsync();
+        Assert.InRange(Asked(rig, id).ReadAgo!.Value, TimeSpan.Zero, TimeSpan.FromMinutes(5));
+        Assert.InRange(Asked(rig, id, r => r with { ReadAtMs = r.ReadAtMs - 3_600_000 }).ReadAgo!.Value, TimeSpan.FromHours(1), TimeSpan.FromHours(2));
+        Assert.InRange(Asked(rig, id, r => r with { ReadAtMs = r.ReadAtMs + 3_600_000 }).ReadAgo!.Value, TimeSpan.Zero, TimeSpan.FromMinutes(5)); // the clock was set back
+    }
+
+    /// <summary>The window would keep the verdict of a run it closed (its tab was closed, or ran again) until fifty others came.</summary>
+    [Theory, MemberData(nameof(AllEngines))]
+    public async Task A_run_closed_while_the_metadata_is_read_again_is_told_no_verdict(string engine)
+    {
+        await using var rig = new Rig(engine);
+        var (reading, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var read = rig.OnRefresh;
+        rig.OnRefresh = async ct =>
+        {
+            var second = !reading.TrySetResult();
+            await go.Task;
+            if (second) await Task.Delay(100, ct); // its verdict comes after the other's would have
+            return await read(ct);
+        };
+        var closed = await rig.RunAsync();
+        await reading.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var open = await rig.RunAsync("SELECT id, v FROM app.t WHERE 1 = 1");
+        rig.Executions.Close(closed);
+        go.SetResult();
+        Assert.True((await rig.FinalAsync(open)).Editable);
+        Assert.DoesNotContain(rig.Notifier.Of<QueryResultEditEvent>(), e => e.ExecutionId == closed);
     }
 
     [Theory, MemberData(nameof(AllEngines))]
@@ -1042,5 +1417,38 @@ public class EditRecheckTests
         var run = rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "boom\nGO\nSELECT ROW_COUNT()" }).ExecutionId!;
         await rig.Notifier.WaitDone(run);
         Assert.Equal([("boom", false), ("SELECT ROW_COUNT()", true)], heard.Where(h => h.Sql is "boom" or "SELECT ROW_COUNT()"));
+    }
+
+    /// <summary>What would have been asked after such a statement is asked after the one that read its count, or at the run's end.</summary>
+    [Fact]
+    public async Task What_was_not_asked_after_a_statement_is_asked_once_its_row_count_was_read()
+    {
+        await using var rig = Known((_, _) => null);
+        var sent = new List<string>();
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            sent.Add($"{cmd.CommandText.Trim()} after {rig.Provider.Unasked.Count}");
+            return cmd.CommandText.Contains("boom", StringComparison.Ordinal) ? throw new InvalidOperationException("boom") : handle(cmd, ct);
+        };
+        await rig.RunAsync("USE a\nGO\nSELECT ROW_COUNT()\nGO\nSELECT 3\nGO\nSELECT 4");
+        Assert.Equal(["USE a"], rig.Provider.Unasked);
+        Assert.Contains("SELECT ROW_COUNT() after 0", sent);
+        Assert.Contains("SELECT 3 after 1", sent);
+        // The statement that reads the count fails: asked before the tab's state is read.
+        await rig.Notifier.WaitDone(rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "USE b\nGO\nboom ROW_COUNT()" }).ExecutionId!);
+        Assert.Equal(["USE a", "USE b"], rig.Provider.Unasked);
+    }
+
+    [Fact]
+    public async Task A_run_that_opens_by_reading_the_count_of_the_run_before_says_that_it_cannot()
+    {
+        await using var rig = Known((_, _) => null);
+        rig.Provider.Earlier = sql => sql.Contains("@@ROWCOUNT", StringComparison.Ordinal) ? "@@ROWCOUNT" : null;
+        var id = await rig.RunAsync("IF @@ROWCOUNT = 0 INSERT INTO app.t VALUES (1)");
+        var said = Assert.Single(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Message == ExecutionService.EarlierRunText("@@ROWCOUNT"));
+        Assert.Equal((Severity.Warning, 0), (said.Severity, said.BatchIndex));
+        id = await rig.RunAsync("UPDATE app.t SET v = 1\nGO\nIF @@ROWCOUNT = 0 INSERT INTO app.t VALUES (1)");
+        Assert.DoesNotContain(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Message.Contains("previous run", StringComparison.Ordinal));
     }
 }

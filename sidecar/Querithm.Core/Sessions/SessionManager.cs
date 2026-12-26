@@ -431,16 +431,33 @@ public sealed class SessionManager : IAsyncDisposable
         if (tunnel == null)
         {
             if (Tunnels == null) throw new QuerithmException("sshUnavailable", "SSH tunnels are not available in this build.");
-            tunnel = await Tunnels.EnsureAsync(profile, sshSecret, host, port, ct).ConfigureAwait(false);
+            // The sweep may close an unused one between the two: the next one asked for is new.
+            do tunnel = await Tunnels.EnsureAsync(profile, sshSecret, host, port, ct).ConfigureAwait(false);
+            while (!tunnel.TryUse());
         }
-        var (routed, _) = provider.RouteThrough(profile, tunnel.Local.Address.ToString(), tunnel.Local.Port);
-        using (tunnel.Expect(provider.TunnelConnectsPerOpen(routed)))
+        else tunnel.TryUse();
+        System.Data.Common.DbConnection? conn = null;
+        try
         {
-            var conn = await OpenProviderWithTlsGuardAsync(profile, routed, provider, secret, database, ct).ConfigureAwait(false);
+            var (routed, _) = provider.RouteThrough(profile, tunnel.Local.Address.ToString(), tunnel.Local.Port);
+            using (tunnel.Expect(provider.TunnelConnectsPerOpen(routed)))
+                conn = await OpenProviderWithTlsGuardAsync(profile, routed, provider, secret, database, ct).ConfigureAwait(false);
             _viaTunnel.AddOrUpdate(conn, tunnel);
+            provider.RunsThroughTunnel(conn, () => tunnel.Alive);
             return conn;
         }
+        catch (Exception ex) when (conn == null && ex is not (QuerithmException or OperationCanceledException) && !ct.IsCancellationRequested && !provider.ServerAnswered(ex))
+        {
+            // Each driver words it as a server that hung up. The SSH server is asked, so that the user looks in the right place.
+            if (!tunnel.Alive || await tunnel.ReachesTargetAsync(TunnelProbeLimit, ct).ConfigureAwait(false)) throw;
+            _log.LogInformation("Profile {Profile}: the SSH server did not reach the target ({Message})", profile.Id, LogScrubber.Scrub(ex.Message));
+            throw new QuerithmException("sshNoAnswer", TunnelTexts.NoAnswer(host.Contains(':') ? $"[{host}]:{port}" : $"{host}:{port}"));
+        }
+        finally { tunnel.Used(conn); }
     }
+
+    /// <summary>How long a failed open waits to learn whether the SSH server reaches the target. Settable for tests.</summary>
+    internal TimeSpan TunnelProbeLimit { get; set; } = TimeSpan.FromSeconds(2);
 
     static async Task<System.Data.Common.DbConnection> OpenProviderWithTlsGuardAsync(Profile originalProfile, Profile targetProfile,
         IDbProvider provider, string? secret, string? database, CancellationToken ct)
@@ -669,6 +686,8 @@ public sealed class SessionManager : IAsyncDisposable
                     (db, ct) => OpenRememberedAsync(current, provider, db, ct), MaxPerProfile, _log, TransportAlive,
                     ReidentifyAsync);
                 created.Opened += Registry.Attach;
+                // The profile's other pools (PostgreSQL has one per database) reach the same server.
+                created.Lost += () => { foreach (var other in _pools.Values) if (other != created && other.Profile.Id == current.Id) other.Doubt(); };
                 return created;
             });
             if (CredentialEpoch(profile.Id) == epoch && SameConnectionSettings(pool.Profile, Current(profile))) return pool;
@@ -730,12 +749,12 @@ public sealed class SessionManager : IAsyncDisposable
             }
             var pinnedNeedsLock = s.Provider.Traits.CancelsOnlyThroughProvider;
             if (!lockHeld && (s.SessionOwned || (pinnedNeedsLock && s.Pinned != null))) await LockAsync().ConfigureAwait(false);
-            var (conn, borrowed) = await AcquireAsync(s, null, linked.Token).ConfigureAwait(false);
+            var (conn, borrowed) = await AcquireAsync(s, null, linked.Token, helper: true).ConfigureAwait(false);
             if (pinnedNeedsLock && !borrowed && !locked && !lockHeld)
             {
                 // A BEGIN pinned the connection in between: wait for the tab, then take what it has by then.
                 await LockAsync().ConfigureAwait(false);
-                (conn, borrowed) = await AcquireAsync(s, null, linked.Token).ConfigureAwait(false);
+                (conn, borrowed) = await AcquireAsync(s, null, linked.Token, helper: true).ConfigureAwait(false);
             }
             return new SessionLease(this, s, conn, borrowed, locked, linked);
         }
@@ -788,17 +807,22 @@ public sealed class SessionManager : IAsyncDisposable
         return TransactionGone;
     }
 
-    /// <summary>A connection for one execution: the pinned one, or a borrowed one set to the session database.</summary>
-    public async Task<(PhysicalConnection Conn, bool Borrowed)> AcquireAsync(Session s, Action? onQueued, CancellationToken ct)
+    /// <summary>
+    /// A connection for one execution: the pinned one, or a borrowed one set to the session database. <paramref name="text"/> is
+    /// what the caller will run on it for the user: what it leaves there stays with this tab (§6 rule 8). <paramref name="helper"/>:
+    /// a read of Querithm's own, which gets no connection with the settings of a run on it, this tab's included.
+    /// </summary>
+    public async Task<(PhysicalConnection Conn, bool Borrowed)> AcquireAsync(Session s, Action? onQueued, CancellationToken ct, string? text = null, bool helper = false)
     {
-        if (s.Pinned != null)
+        if ((helper ? s.PinnedForReads : s.Pinned) is { } pinned)
         {
             // A file database's tab keeps its connection for its whole life (Phase D0d), so an edit that re-points the
             // profile (another file, the in-memory database, another engine) never reached it: it went on reading and
             // writing the old file. Like a server tab (below) it is refused once no transaction holds the connection.
             if (s.SessionOwned && s.TxState == TxState.None && Stored(s.Profile.Id) is { } edited && !SameConnectionSettings(s.Profile, edited))
                 throw ProfileChanged();
-            return (s.Pinned, false);
+            WillRun(s, pinned, text);
+            return (pinned, false);
         }
         if (s.SessionOwned)
         {
@@ -816,16 +840,47 @@ public sealed class SessionManager : IAsyncDisposable
             }
             return (owned, false);
         }
-        // PT10-1: a tab opened before its profile's connection settings were edited gets no new connection: neither to the
-        // old server (with the current secret) nor silently to the new one (its transaction and state belong to the old).
-        // Its pinned connection (an open transaction) stays usable above, so the user can still commit or roll back.
+        CheckMayConnect(s);
+        var conn = await PoolFor(s).BorrowForTabAsync(s.Database, onQueued, ct, helper ? null : s.Id).ConfigureAwait(false);
+        conn.LeasedBy = s.Id;
+        MarkConnected(s, conn);
+        WillRun(s, conn, text);
+        return (conn, true);
+    }
+
+    /// <summary>
+    /// PT10-1: a tab opened before its profile's connection settings were edited gets no new connection: neither to the old server
+    /// (with the current secret) nor silently to the new one (its transaction and state belong to the old). Its pinned
+    /// connection (an open transaction) stays usable, so the user can still commit or roll back.
+    /// </summary>
+    void CheckMayConnect(Session s)
+    {
         if (Stored(s.Profile.Id) is { } stored && !SameConnectionSettings(s.Profile, stored)) throw ProfileChanged();
         if (!HasCredentials(s.Profile.Id) && NeedsSecret(s.Profile))
             throw new QuerithmException("needsSecret", "The connection's credentials are not loaded. Reconnect the profile.");
-        var conn = await PoolFor(s).BorrowForTabAsync(s.Database, onQueued, ct).ConfigureAwait(false);
-        conn.LeasedBy = s.Id;
-        MarkConnected(s, conn);
-        return (conn, true);
+    }
+
+    /// <summary>A connection of its own, outside the pool, for a read of the session's server; the caller closes it.</summary>
+    internal Task<System.Data.Common.DbConnection> OpenForReadAsync(Session s, string? database, CancellationToken ct)
+    {
+        CheckMayConnect(s);
+        return OpenDedicatedAsync(s.Profile, s.Provider, database, ct);
+    }
+
+    /// <summary>A longer text is not read for what it leaves: it counts as leaving something (§14 "Session reset").</summary>
+    internal const int MaxTraceText = 1 << 16;
+
+    /// <summary>
+    /// Notes on the connection what <paramref name="text"/> may leave there, before it is sent: a run that fails or is cancelled may
+    /// have come that far. A session-owned connection is its tab's alone, for life.
+    /// </summary>
+    static void WillRun(Session s, PhysicalConnection conn, string? text)
+    {
+        if (text == null || s.SessionOwned || (conn.StateOf == s.Id && conn.Left == SessionTrace.Kept)) return;
+        SessionTrace trace;
+        try { trace = text.Length > MaxTraceText ? SessionTrace.Kept : s.Provider.LeavesOnSession(text); }
+        catch (Exception) { trace = SessionTrace.Kept; } // a text its reader cannot take
+        conn.WillLeave(s.Id, trace);
     }
 
     static bool NeedsSecret(Profile p) => ProfileRules.NeedsSecret(p);
@@ -987,6 +1042,7 @@ public sealed class SessionManager : IAsyncDisposable
                 else TransactionEnded?.Invoke(s);
             }
             SessionClosed?.Invoke(s);
+            _ = Task.Run(() => SettleAsync(s.Profile.Id));
         }
         // The shell owns temporary retention; the sidecar needs credentials only while sessions exist.
         if (ForgetsCredentials(s)) ForgetProfile(s.Profile.Id);
@@ -1062,6 +1118,7 @@ public sealed class SessionManager : IAsyncDisposable
                 s.TxState = TxState.Open;
                 s.TxStartedAt = Time.NowMs();
                 s.CommitOutcomeUnknown = false;
+                s.SettleTransactionDoubt();
             }
             else
             {
@@ -1079,11 +1136,11 @@ public sealed class SessionManager : IAsyncDisposable
                 }
                 var pinned = s.Pinned;
                 var tx = s.Provider.Transactions;
-                if (commit && (s.CommitOutcomeUnknown || s.TxState == TxState.Unknown))
+                if (commit && (s.CommitOutcomeUnknown || s.TxState == TxState.Unknown || s.TransactionInDoubt))
                 {
                     // A COMMIT that finds no transaction still succeeds on PostgreSQL (a warning) and MySQL (silently), so
-                    // after a COMMIT that was stopped (or with the state unknown) the state is read first: "nothing was
-                    // open" is never reported as committed.
+                    // after a COMMIT that was stopped (or with the state unknown, or in doubt after a failed read) the state is
+                    // read first: "nothing was open" is never reported as committed.
                     using (var limit = Cleanup.Start())
                         try { await RefreshTxStateAsync(s, pinned, limit.Token).ConfigureAwait(false); }
                         catch (OperationCanceledException) { /* unreadable: the COMMIT goes ahead, as asked */ }
@@ -1188,12 +1245,15 @@ public sealed class SessionManager : IAsyncDisposable
     /// cancelled statement aborts the transaction (PostgreSQL 25P02: <see cref="TransactionTraits.FailedStatementAbortsTransaction"/>
     /// with savepoints) it runs inside SAVEPOINT … RELEASE and is rolled back to on any failure, so the deadline never
     /// leaves the user's transaction unusable; the savepoint commands have the cleanup bound, never the deadline. After a
-    /// read that failed inside the savepoint, or was cancelled on any engine (SQL Server with XACT_ABORT ON rolls the
-    /// transaction back on a cancel), the state is read again and the tab told; a transaction that ended is said in the
-    /// error. A savepoint that cannot be set (the connection is busy, the transaction already failed) leaves the read as
-    /// it was: unguarded, and no state read on a connection Querithm may not hold.
+    /// read that failed, or was cancelled, on any engine (SQL Server with XACT_ABORT ON rolls the transaction back on a
+    /// cancel, and a read chosen as the victim of a deadlock ended it too), the state is read again and the tab told; a
+    /// transaction that ended is said in the error. A savepoint that cannot be set (the connection is busy, the transaction
+    /// already failed) leaves the read as it was: unguarded, and no state read on a connection Querithm may not hold.
+    /// Where no transaction is left, that state read gives the connection back to the pool, so it is made only with the tab in hand
+    /// (<see cref="Session.ExecLock"/>; <paramref name="lockHeld"/> = the caller has it): a run of the tab that has the connection meanwhile
+    /// reads the state itself when it ends, and says what became of the transaction (<see cref="Session.DoubtTransaction"/>).
     /// </summary>
-    public async Task<T> PinnedReadAsync<T>(Session s, PhysicalConnection conn, Func<Task<T>> work, CancellationToken ct)
+    public async Task<T> PinnedReadAsync<T>(Session s, PhysicalConnection conn, Func<Task<T>> work, CancellationToken ct, bool lockHeld = false)
     {
         if (conn != s.Pinned || s.TxState == TxState.None) return await work().ConfigureAwait(false);
         var tx = s.Provider.Transactions;
@@ -1213,11 +1273,17 @@ public sealed class SessionManager : IAsyncDisposable
         try { result = await work().ConfigureAwait(false); }
         catch (Exception ex)
         {
-            // The tab is closing and takes the connection, and what is open on it, with it: nothing to undo or read.
-            if (s.Closed) throw;
+            // The tab is closing and takes the connection, and what is open on it, with it; or a run of the tab ended the
+            // transaction and gave the connection back: nothing to undo or read.
+            if (s.Closed || s.Pinned != conn) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
             var open = conn.OpenAfter(ex);
-            if (open && !guarded && !cancelled) throw;
+            // The server or the driver may have ended the transaction with the read: a deadlock's victim, or SqlClient's own
+            // time limit under XACT_ABORT ON. Any other error left it alone, and may mean that the connection is not
+            // Querithm's to ask right now. Npgsql gives that one ("a command is already in progress") as a database error too:
+            // there, where a savepoint would have guarded the read, only the server's own answer counts.
+            var ended = s.Provider.OutcomeKnown(ex) || (ex is System.Data.Common.DbException && !tx.Traits.FailedStatementAbortsTransaction);
+            if (open && !guarded && !cancelled && !ended) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
             if (open && guarded)
@@ -1235,14 +1301,23 @@ public sealed class SessionManager : IAsyncDisposable
                 _notifier.Notify("session.stateChanged", s.State());
                 throw new QuerithmException("txLost", $"{what}, and its connection broke: the transaction that was open on this tab is gone (the server rolled it back).");
             }
-            try { await RefreshTxStateAsync(s, conn, limit.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
-            _notifier.Notify("session.stateChanged", s.State());
-            if (wasOpen && s.TxState == TxState.None)
-            {
-                s.TransactionLost();
-                throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server (a cancel rolls it back with XACT_ABORT ON): its changes were rolled back.");
-            }
+            // Said before the tab is tried for: whoever has it instead finds the word when it ends.
+            if (wasOpen && !guarded) s.DoubtTransaction();
+            if (lockHeld || s.ExecLock.Wait(0))
+                try
+                {
+                    if (s.Pinned != conn) throw; // a run that ended just now has settled it
+                    try { await RefreshTxStateAsync(s, conn, limit.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
+                    _notifier.Notify("session.stateChanged", s.State());
+                    if (wasOpen && s.TxState == TxState.None)
+                    {
+                        s.SettleTransactionDoubt(); // said right here
+                        s.TransactionLost();
+                        throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server{(cancelled ? " (a cancel rolls it back with XACT_ABORT ON)" : "")}: its changes were rolled back.{(cancelled ? "" : $" The server said: {LogScrubber.Scrub(ex.Message)}")}");
+                    }
+                }
+                finally { if (!lockHeld) s.ExecLock.Release(); }
             if (!undone)
                 throw new QuerithmException("txAborted", $"{what}, and Querithm could not undo it inside your transaction: the transaction may now refuse every statement until it is rolled back.");
             throw;
@@ -1292,6 +1367,7 @@ public sealed class SessionManager : IAsyncDisposable
                 s.CommitOutcomeUnknown = false;
             }
             s.TxState = TxState.Open;
+            s.SettleTransactionDoubt();
         }
         else if (state == TxState.None)
         {
@@ -1366,8 +1442,20 @@ public sealed class SessionManager : IAsyncDisposable
         foreach (var key in _prodConfirmed.Keys.Where(k => k.StartsWith(profileId + '\u001f', StringComparison.Ordinal)).ToList()) _prodConfirmed.TryRemove(key, out _);
     }
 
+    /// <summary>
+    /// What closed tabs left on idle connections goes now (<see cref="Pool.SettleAsync"/>). Not waited for: it is bounded, and nobody
+    /// gets such a connection as it is. A run that ends after its tab closed is settled by the sweep, or by the next borrower.
+    /// </summary>
+    async Task SettleAsync(string? profileId = null)
+    {
+        foreach (var pool in _pools.Values.Where(p => profileId == null || p.Profile.Id == profileId))
+            try { await pool.SettleAsync(tab => !_sessions.ContainsKey(tab)).ConfigureAwait(false); }
+            catch (Exception ex) { _log.LogDebug("Pool {Key}: resetting the connections of closed tabs failed: {Message}", pool.Key, ex.Message); }
+    }
+
     async Task SweepAsync()
     {
+        await SettleAsync().ConfigureAwait(false);
         foreach (var (key, pool) in _pools)
         {
             try { await pool.SweepAsync(5 * 60_000).ConfigureAwait(false); }
@@ -1377,6 +1465,8 @@ public sealed class SessionManager : IAsyncDisposable
             if (!IsSessionPoolKey(key) && pool.TryRetireIfEmpty()) _pools.TryRemove(new KeyValuePair<string, Pool>(key, pool));
         }
         Registry.Prune();
+        // An open tab keeps its tunnel, so that its next run does not wait for another SSH sign-in.
+        Tunnels?.CloseUnused(profileId => _sessions.Values.Any(s => s.Profile.Id == profileId));
     }
 
     public async ValueTask DisposeAsync()

@@ -212,15 +212,19 @@ public sealed class SqlServerBulkLoader : IBulkLoader
                 // SqlBulkCopy cannot join a transaction begun with T-SQL (the user's open transaction): multi-row INSERTs can.
                 // They need IDENTITY_INSERT for the identity values KeepIdentity brings (bulk copy has its own option).
                 var identity = IdentityInsert(target, o);
-                if (identity is var (on, _)) await RunAsync(conn, on, ct).ConfigureAwait(false);
+                var loaded = false;
                 try
                 {
+                    if (identity is var (on, _)) await RunAsync(conn, on, ct).ConfigureAwait(false);
                     await new BatchInsertLoader(new SqlServerDataEdit(), new SqlServerTransactions()).LoadAsync(conn, target, rows, o, tx, commandTimeoutS, ct).ConfigureAwait(false);
+                    loaded = true;
                 }
                 finally
                 {
+                    // Never in the place of the load's own error: on a lost connection SqlClient refuses this one with an InvalidOperationException.
                     if (identity is var (_, off))
-                        try { using var cleanup = Cleanup.Start(); await RunAsync(conn, off, cleanup.Token).ConfigureAwait(false); } catch (SqlException) { /* the session state is re-read afterwards */ }
+                        try { using var cleanup = Cleanup.Start(); await RunAsync(conn, off, cleanup.Token).ConfigureAwait(false); }
+                        catch (Exception ex) when (ex is SqlException || !loaded) { /* the session state is re-read afterwards */ }
                 }
                 return;
             }

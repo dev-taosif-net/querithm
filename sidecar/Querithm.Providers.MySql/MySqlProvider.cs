@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using MySqlConnector;
@@ -316,6 +317,7 @@ public class MySqlProvider : IDbProvider
     /// <summary>A text with several statements (under a DELIMITER) gives no result that is edited.</summary>
     public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : MySqlResultShape.MovesTables(batchText);
     public bool ReadsRowCount(string batchText) => MySqlResultShape.ReadsRowCount(batchText);
+    public string? ReadsEarlierRun(string batchText) => MySqlResultShape.ReadsEarlierRun(batchText);
 
     /// <summary>Tables of one run the server is asked about, a round trip each; nothing is edited in a run with more on such a connection.</summary>
     const int MaxAsked = 16;
@@ -335,12 +337,13 @@ public class MySqlProvider : IDbProvider
         }
         if (tables.Count == 0) return null;
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT DATABASE(), @@autocommit";
+        cmd.CommandText = "SELECT DATABASE(), @@autocommit" + (ReadsPast(connection) is { } past ? $", {past}" : "");
         string database;
         await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
             if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown;
             if (Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture) == 0) return IDbProvider.NamesNotAsked; // SHOW CREATE TABLE would open a transaction
+            if (r.FieldCount > 2 && !r.IsDBNull(2) && Convert.ToInt32(r.GetValue(2), CultureInfo.InvariantCulture) != 0) return IDbProvider.NamesPast;
             database = r.IsDBNull(0) ? "" : r.GetString(0);
         }
         var found = new List<string> { database };
@@ -348,6 +351,13 @@ public class MySqlProvider : IDbProvider
             if (await KindAsync(cmd, schema, name, ct).ConfigureAwait(false) is { } kind) found.Add($"{kind}{schema ?? database}.{name}");
         return string.Join('\0', found);
     }
+
+    /// <summary>An expression that is not 0 where the session is set to read the rows of an earlier time; null where the server has no such setting.</summary>
+    protected virtual string? ReadsPast(DbConnection connection) => IsMariaDb(connection) && HasSystemVersioning(connection.ServerVersion) ? "@@system_versioning_asof <> 'DEFAULT'" : null;
+
+    /// <summary>MariaDB has the setting since 10.3.4; asked for before that, the whole question would fail.</summary>
+    internal static bool HasSystemVersioning(string serverVersion) =>
+        !Version.TryParse(CleanVersion(serverVersion, mariaDb: true).Split('-', '+', '~', '_')[0], out var version) || version >= new Version(10, 3, 4);
 
     /// <summary><see cref="Temporary"/> or <see cref="View"/>; null for a saved table and a name that is none.</summary>
     static async Task<string?> KindAsync(DbCommand cmd, string? schema, string name, CancellationToken ct)
@@ -363,21 +373,41 @@ public class MySqlProvider : IDbProvider
         catch (MySqlException e) when (e.ErrorCode is MySqlErrorCode.NoSuchTable or MySqlErrorCode.UnknownDatabase) { return null; /* the statement will say it itself */ }
     }
 
-    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct)
+    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct, bool view = false)
     {
         if (inTransaction)
             return $"this tab has run statements that can put a TEMPORARY table in the place of {schema}.{table}, and Querithm does not ask the server inside your transaction. Commit or roll back, and apply again";
         await using var cmd = connection.CreateCommand();
         return await KindAsync(cmd, schema, table, ct).ConfigureAwait(false) switch
         {
-            Temporary => $"a TEMPORARY table hides {schema}.{table} on this connection, so the change would go into it. Drop the temporary table, or reconnect, and apply again",
-            View => $"{schema}.{table} is a view now: run the query again",
+            Temporary => $"a TEMPORARY table hides {schema}.{table} on this connection. Drop the temporary table, or reconnect, and try again",
+            View when !view => $"{schema}.{table} is a view now: run the query again",
             _ => null,
         };
     }
 
+    /// <summary>
+    /// Ids are made of names here, so the table's age is asked: one that is younger than the rows is another one, or was altered. In whole
+    /// seconds: a table made in the second the rows were read in passes, and on MySQL and TiDB so does an older one that was given the name since
+    /// (a RENAME leaves its CREATE_TIME; what another tab renames is known, <c>MovedNames</c>). A partitioned table may have no time (MariaDB).
+    /// </summary>
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
+    {
+        command.CommandText = "SELECT TABLE_NAME, TABLE_TYPE, TIMESTAMPDIFF(MICROSECOND, CREATE_TIME, SYSDATE(6)) FROM information_schema.TABLES WHERE TABLE_SCHEMA = @s AND TABLE_NAME = @t";
+        command.Parameters.Add(new MySqlParameter("@s", rows.Schema));
+        command.Parameters.Add(new MySqlParameter("@t", rows.Table));
+        string? type = null;
+        long? age = null;
+        await using (var r = await command.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+                if (type == null || r.GetString(0) == rows.Table) (type, age) = (r.GetString(1), r.IsDBNull(2) ? null : Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture));
+        if (type == null) return rows.Replaced;
+        if (type.Contains("VIEW", StringComparison.OrdinalIgnoreCase)) return rows.IsView;
+        return rows.ReadAgo is { } ago && age / 1000 < (long)ago.TotalMilliseconds ? rows.Newer : null;
+    }
+
     /// <summary>What the server said of the names, else the database the driver knows the connection is in.</summary>
-    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names ?? connection.Database;
+    public virtual string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names ?? connection.Database;
 
     /// <summary>The origins the server names.</summary>
     TracedOrigins Named(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot)
@@ -444,10 +474,16 @@ public class MySqlProvider : IDbProvider
             await c.OpenAsync(ct).ConfigureAwait(false);
             // The handshake's version names the product, so this costs no round trip.
             if (RefuseServer(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
-            // The catalog markers hash GROUP_CONCAT output: the default 1 KB limit would truncate it silently.
-            await using var cmd = c.CreateCommand();
-            cmd.CommandText = "SET SESSION group_concat_max_len = 16777216";
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            try
+            {
+                var role = await SetUpAsync(c, afterReset: false, HasRoles(c), ct).ConfigureAwait(false);
+                Roles.AddOrUpdate(c, new System.Runtime.CompilerServices.StrongBox<string?>(role.Role));
+            }
+            catch (MySqlException e) when (HasRoles(c) && e.Number > 0 && c.State == System.Data.ConnectionState.Open)
+            {
+                // A server that calls itself MySQL 8 and has no CURRENT_ROLE(). Without a role to compare, its connections are never reset.
+                await SetUpAsync(c, afterReset: false, withRole: false, ct).ConfigureAwait(false);
+            }
             return c;
         }
         catch (Exception ex)
@@ -456,6 +492,54 @@ public class MySqlProvider : IDbProvider
             if (refused is { } reason && !ct.IsCancellationRequested) throw Refused(reason, ex);
             throw;
         }
+    }
+
+    /// <summary>
+    /// What every connection of ours has set, in one round trip, when it opens and after a reset: the catalog markers hash GROUP_CONCAT
+    /// output, which the default 1 KB limit would truncate silently. With it the role that is active, where the server has
+    /// roles, and after a reset the character set the driver asks for when it signs in (a reset gives the server's own) and
+    /// the server's <c>init_connect</c>, which runs at sign-in and not after a reset.
+    /// </summary>
+    static async Task<(string? Role, string? InitConnect)> SetUpAsync(MySqlConnection c, bool afterReset, bool withRole, CancellationToken ct)
+    {
+        await using var cmd = c.CreateCommand();
+        var role = withRole ? "CURRENT_ROLE()" : "NULL";
+        cmd.CommandText = (afterReset ? "SET NAMES utf8mb4; " : "") + "SET SESSION group_concat_max_len = 16777216; SELECT " + role + (afterReset ? ", @@GLOBAL.init_connect" : ", NULL");
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await r.ReadAsync(ct).ConfigureAwait(false) ? (r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)) : (null, null);
+    }
+
+    /// <summary>CURRENT_ROLE() exists: MySQL 8, MariaDB 10 (TiDB's reset puts the role back itself).</summary>
+    static bool HasRoles(MySqlConnection c) =>
+        !TiDbProvider.IsTiDb(c) && int.TryParse(CleanVersion(c.ServerVersion, IsMariaDb(c)).Split('.')[0], NumberStyles.None, CultureInfo.InvariantCulture, out var major) && major >= (IsMariaDb(c) ? 10 : 8);
+
+    /// <summary>The role each connection had when it opened.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, System.Runtime.CompilerServices.StrongBox<string?>> Roles = new();
+
+    /// <summary>
+    /// The connections with a statement the driver prepared. The driver remembers it by its text for as long as the connection lives, and is
+    /// not told that a reset dropped it on the server: the next import of the same shape would execute it (error 1243).
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, object> Prepared = new();
+
+    internal static void WillPrepare(DbConnection c) => Prepared.AddOrUpdate(c, c.GetType());
+
+    public virtual SessionTrace LeavesOnSession(string text) => MySqlSessionTrace.Read(text);
+
+    /// <summary>
+    /// COM_RESET_CONNECTION (MySQL 5.7.3, MariaDB 10.2.4; an older server answers with an error): session variables, user variables,
+    /// temporary tables, prepared statements, LOCK TABLES and GET_LOCK go; the database stays. It keeps the active role
+    /// (measured on MySQL 8.4 and MariaDB 11.8), and SET ROLE DEFAULT is no way back where every granted role is active at
+    /// sign-in, so a connection whose role is another one than when it opened cannot be reset. Nor can one on a server
+    /// with an <c>init_connect</c>, or one the driver prepared a statement on (<see cref="Prepared"/>).
+    /// </summary>
+    public virtual async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        var c = (MySqlConnection)connection;
+        if (!Roles.TryGetValue(c, out var opened) || Prepared.TryGetValue(c, out _)) return false;
+        await c.ResetConnectionAsync(ct).ConfigureAwait(false);
+        var now = await SetUpAsync(c, afterReset: true, HasRoles(c), ct).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(now.InitConnect) && string.Equals(opened.Value, now.Role, StringComparison.Ordinal);
     }
 
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => ((MySqlConnection)connection).ChangeDatabaseAsync(database, ct);
@@ -472,6 +556,20 @@ public class MySqlProvider : IDbProvider
 
     static List<(int Number, string Message)> RaisedOn(DbConnection c) => Raised.GetValue(c, _ => []);
 
+    /// <summary>The list of the statement before, as last told, and that statement (MariaDB, <see cref="KeptWarnings"/>).</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, StrongBox<(string Batch, (int Number, string Message)[] List)>> Told = new();
+
+    static void Tell(DbConnection c, string batch, (int, string)[] list) => Told.GetValue(c, _ => new()).Value = (batch, list);
+
+    /// <summary>
+    /// MariaDB keeps the list of warnings over a statement that names no table and warns of nothing (measured on 11.8; MySQL 8.4
+    /// clears it), so SHOW WARNINGS after it answers with what was told already. Another text that raised exactly the same
+    /// warnings cannot be told from that and is taken for it.
+    /// </summary>
+    static bool KeptWarnings(DbConnection c, string batch, (int, string)[] list) =>
+        IsMariaDb(c) && Told.TryGetValue(c, out var told) && told.Value.List is { Length: > 0 } before && told.Value.Batch != batch && before.AsSpan().SequenceEqual(list)
+        && MySqlResultShape.Tables(batch) is { Count: 0 };
+
     /// <summary>
     /// The warnings of the batch that just ran: SHOW WARNINGS after each successful statement that returned rows (a diagnostic
     /// statement: it reads, and does not clear, the list), minus those the driver raised itself (<see cref="Raised"/>). After any
@@ -480,17 +578,26 @@ public class MySqlProvider : IDbProvider
     /// </summary>
     public Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
     {
-        if (returnedRows) return AfterBatchMessagesAsync(connection, ct);
+        if (returnedRows) return WarningsAsync(connection, batchText, ct);
         var raised = RaisedOn(connection);
-        lock (raised) raised.Clear();
+        lock (raised)
+        {
+            // One that warned of nothing and names no table (SET @a = 1) leaves the list as it was told.
+            var kept = raised.Count == 0 && IsMariaDb(connection) && Told.TryGetValue(connection, out var told) && told.Value.List is { Length: > 0 } && MySqlResultShape.Tables(batchText) is not { Count: > 0 };
+            if (!kept) Tell(connection, batchText, [.. raised.Take(ShownWarnings)]);
+            raised.Clear();
+        }
         return Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
     }
 
-    public virtual Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
-        WarningsAsync(connection, "SHOW WARNINGS LIMIT 50", ct);
+    public Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) => WarningsAsync(connection, null, ct);
 
-    /// <summary>The rows of <paramref name="showWarnings"/> (at most 50 kept), minus those the driver raised itself.</summary>
-    protected async Task<IReadOnlyList<ProviderMessage>> WarningsAsync(DbConnection connection, string showWarnings, CancellationToken ct)
+    const int ShownWarnings = 50;
+
+    protected virtual string ShowWarningsSql => $"SHOW WARNINGS LIMIT {ShownWarnings}";
+
+    /// <summary>The server's list (at most <see cref="ShownWarnings"/> kept), minus what the driver raised itself and what was told for the statement before.</summary>
+    async Task<IReadOnlyList<ProviderMessage>> WarningsAsync(DbConnection connection, string? batchText, CancellationToken ct)
     {
         var raised = RaisedOn(connection);
         List<(int Number, string Message)> already;
@@ -500,19 +607,25 @@ public class MySqlProvider : IDbProvider
             raised.Clear();
         }
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = showWarnings;
+        cmd.CommandText = ShowWarningsSql;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var list = new List<ProviderMessage>();
-        while (list.Count < 50 && await r.ReadAsync(ct).ConfigureAwait(false))
+        var all = new List<(int, string)>();
+        while (list.Count < ShownWarnings && await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var level = r.GetString(0);
             var number = Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture);
             var message = r.GetString(2);
+            all.Add((number, message));
             var at = already.IndexOf((number, message));
             if (at >= 0) { already.RemoveAt(at); continue; } // sent once already, through InfoMessage
             list.Add(new ProviderMessage(level.Equals("Error", StringComparison.OrdinalIgnoreCase) ? Severity.Error : level.Equals("Note", StringComparison.OrdinalIgnoreCase) ? Severity.Info : Severity.Warning,
                 message, Number: number));
         }
+        if (batchText == null) return list;
+        (int, string)[] listed = [.. all];
+        if (KeptWarnings(connection, batchText, listed)) return []; // and told stays: the next statement may keep them too
+        Tell(connection, batchText, listed);
         return list;
     }
 
@@ -522,6 +635,7 @@ public class MySqlProvider : IDbProvider
         var c = (MySqlConnection)connection;
         var raised = RaisedOn(connection);
         lock (raised) raised.Clear();
+        Told.Remove(connection); // also after a statement whose warnings were not read: what the next one keeps of them is news
         void Handler(object? sender, MySqlInfoMessageEventArgs e)
         {
             foreach (var err in e.Errors)

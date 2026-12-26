@@ -369,11 +369,11 @@ public sealed class PostgresProvider : IDbProvider
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => PgResultShape.Read(batchText).Refusal;
 
     /// <summary>By the name as the server reads it now: the catalog's rows are the ones of a REPEATABLE READ transaction's beginning.</summary>
-    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
     {
         command.CommandText = "SELECT to_regclass(@name)::oid::bigint";
-        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(schema) + "." + DataEdit.Quote(table) });
-        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == objectId;
+        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(rows.Schema) + "." + DataEdit.Quote(rows.Table) });
+        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == rows.ObjectId ? null : rows.Replaced;
     }
 
     /// <summary>OIDs below this belong to the system catalogs (PostgreSQL's FirstNormalObjectId): no snapshot lists them.</summary>
@@ -547,6 +547,21 @@ public sealed class PostgresProvider : IDbProvider
         throw new NotSupportedException("PostgreSQL connections are bound to one database; Core opens a pool per database.");
 
     public string? CurrentDatabase(DbConnection connection) => connection.Database;
+
+    public SessionTrace LeavesOnSession(string text) => PgSessionTrace.Read(text, cockroach: false);
+
+    /// <summary>
+    /// DISCARD ALL: settings go back to what they were at sign-in (the login's own and the connection string's included), role and
+    /// session authorization too; temporary tables, prepared statements, cursors, LISTEN and session advisory locks go. The
+    /// provider sets nothing of its own on a connection.
+    /// </summary>
+    public async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "DISCARD ALL";
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return true;
+    }
 
     public string ServerVersion(DbConnection connection) => $"PostgreSQL {((NpgsqlConnection)connection).PostgreSqlVersion}";
 
@@ -726,6 +741,9 @@ public sealed class PostgresProvider : IDbProvider
             Product = Product(c),
         }).ConfigureAwait(false);
     }
+
+    /// <summary>template1: every server has it, and everybody may connect to it unless its owner took that away. 3D000 no such database, 42501 no CONNECT.</summary>
+    public string? ListingDatabaseAfter(Exception refused) => refused is PostgresException { SqlState: "3D000" or "42501" } ? "template1" : null;
 
     public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct)
     {

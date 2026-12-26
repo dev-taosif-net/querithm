@@ -28,19 +28,19 @@ public static class BatchMoves
         "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "END", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE", "COMMIT", "ROLLBACK", "RAISERROR", "USE");
 
     /// <summary>
-    /// The words of the lexer's list that a statement may begin with. Any other first word is the name of a procedure or of its schema, also
-    /// one that is in the list for what it means elsewhere (SOURCE, TYPE, FIRST).
+    /// The words a statement may begin with. Any other first word is the name of a procedure or of its schema, also one that is a keyword
+    /// for what it means elsewhere (SOURCE, TYPE, FIRST). None of these ever is, reserved or not (measured: the server refuses <c>receive 1</c> and <c>move.p 1</c>).
     /// </summary>
-    static readonly FrozenSet<string> Openers = FrozenSet.Create(
+    static readonly FrozenSet<string>.AlternateLookup<ReadOnlySpan<char>> Openers = FrozenSet.Create(StringComparer.OrdinalIgnoreCase,
         "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "DECLARE", "SET", "EXEC", "EXECUTE", "IF", "WHILE", "BEGIN", "END", "RETURN", "PRINT", "CREATE", "ALTER", "DROP", "TRUNCATE",
         "OPEN", "FETCH", "CLOSE", "DEALLOCATE", "THROW", "RAISERROR", "USE", "BREAK", "CONTINUE", "GOTO", "WAITFOR", "GRANT", "REVOKE", "DENY", "COMMIT", "ROLLBACK", "SAVE", "DBCC", "BACKUP",
-        "RESTORE", "CHECKPOINT", "KILL", "BULK", "REVERT", "ENABLE", "DISABLE", "ADD");
+        "RESTORE", "CHECKPOINT", "KILL", "BULK", "REVERT", "ENABLE", "DISABLE", "ADD", "RECEIVE", "SEND", "GET", "MOVE", "RECONFIGURE").GetAlternateLookup<ReadOnlySpan<char>>();
 
     /// <summary>A longer batch is not read (a script of INSERTs, mostly): it may do anything its words say.</summary>
     const int MaxText = 500_000;
 
     /// <summary>Ended: a ROLLBACK of all that is open, which no branch, jump or savepoint makes uncertain.</summary>
-    enum What { Name, Any, Goto, Rollback, Ended, Commit, Begin, Implicit, Skips }
+    enum What { Name, Any, Goto, Rollback, Ended, Begin, Commit, Implicit, Explicit, Skips }
     readonly record struct Move(int At, What What, string? Schema = null, string Name = "");
 
     /// <summary>The moves of one batch in its order: read once, however many results ask for what stands behind them. The text itself is not kept.</summary>
@@ -52,7 +52,7 @@ public static class BatchMoves
     {
         if (_last is not { } last || !last.Batch.TryGetTarget(out var read) || !ReferenceEquals(read, batch)) _last = last = new Reading(new(batch), MovesOf(batch));
         List<(string? Schema, string Name)> before = [], names = [];
-        bool anyBefore = false, any = false, undone = false, begins = false, commits = false, opens = false, skips = false;
+        bool anyBefore = false, any = false, undone = false, begins = false, commits = false, opens = false, closes = false, skips = false;
         var ended = -1;
         foreach (var m in last.Moves)
         {
@@ -66,14 +66,16 @@ public static class BatchMoves
                 case What.Rollback: undone |= late; break;
                 case What.Ended: (undone, ended) = (undone || late, m.At); break;
                 case What.Commit: commits |= late; break;
-                case What.Implicit: (begins, opens) = (begins || late, opens || late); break;
+                case What.Implicit: (begins, opens, closes) = (begins || late, opens || late, closes && !late); break;
+                case What.Explicit: closes |= late; break;
                 case What.Skips: skips |= late; break;
-                default: begins |= late; break;
+                default: (begins, commits) = (begins || late, commits && !late); break;
             }
         }
-        if (!any && names.Count == 0 && !undone && !begins && !commits && !skips) return TableMoves.None;
+        if (!any && names.Count == 0 && !undone && !begins && !commits && !closes && !skips) return TableMoves.None;
         return new TableMoves(names, any, undone, Begins: begins, Commits: commits, Implicit: opens, Skips: skips)
         {
+            Explicit = closes,
             Before = undone && (anyBefore || before.Count > 0) ? new TableMoves(before, anyBefore) : null,
             Since = after < 0 && ended >= 0 && !skips ? Read(batch, ended + 1) : null,
         };
@@ -83,15 +85,48 @@ public static class BatchMoves
     /// <param name="first">The batch's first token, where the answer is not for want of one (a batch too long to be read).</param>
     internal static bool Calls(string batch, out Tok first)
     {
-        static Tok FirstOf(string text) => SqlLexer.Lex(text).Tokens.Find(t => t.Kind != TK.Punct || text[t.Start] != ';');
-        first = FirstOf(batch.Length > 4_096 ? batch[..4_096] : batch);
+        static (Tok First, Tok Next) FirstOf(string text)
+        {
+            var tokens = SqlLexer.Lex(text).Tokens;
+            var i = tokens.FindIndex(t => t.Kind != TK.Punct || text[t.Start] != ';');
+            return i < 0 ? default : (tokens[i], i + 1 < tokens.Count ? tokens[i + 1] : default);
+        }
+        (first, var next) = FirstOf(batch.Length > 4_096 ? batch[..4_096] : batch);
         if (batch.Length > 4_096 && (first.Length == 0 || first.End == 4_096)) // behind a long comment, or cut
         {
             if (batch.Length > MaxText) return true;
-            first = FirstOf(batch);
+            (first, next) = FirstOf(batch);
         }
-        return first.Length > 0 && (first.Kind == TK.Quoted || first.Kind == TK.Word && (first.Kw == null || !Openers.Contains(first.Kw))
+        if (next.IsPunct(batch, ':')) return false; // a label, behind which no name alone is a call (measured)
+        return first.Length > 0 && (first.Kind == TK.Quoted || first.Kind == TK.Word && !Openers.Contains(batch.AsSpan(first.Start, first.Length))
             || first.Kind == TK.Punct && batch[first.Start] == '.'); // ..p 1: the current database and the default schema
+    }
+
+    /// <summary>
+    /// Whether an INTO makes a table: a SELECT's does. The table of an INSERT, a MERGE or an OUTPUT clause is there already. Each pair of
+    /// parentheses is asked for itself, since a subquery's SELECT has no INTO: <c>SET a = (SELECT 1) OUTPUT inserted.id INTO log</c>.
+    /// </summary>
+    internal struct IntoReader(string batch, List<Tok> tokens)
+    {
+        readonly Stack<bool> _around = new();
+        public bool MakesATable { get; private set; }
+
+        /// <summary>Told every token in order.</summary>
+        public void Read(int i)
+        {
+            var t = tokens[i];
+            if (t.IsPunct(batch, '('))
+            {
+                _around.Push(MakesATable);
+                MakesATable = false;
+            }
+            else if (t.IsPunct(batch, ')')) MakesATable = _around.TryPop(out var before) && before;
+            else if (t.Kw == "SELECT") MakesATable = true;
+            // Not the join hint or the function {fn INSERT(…)}.
+            else if (t.Kw is "INSERT" or "UPDATE" or "DELETE" or "MERGE") MakesATable &= Is(i + 1, "JOIN") || Is(i - 1, "FN") && i > 1 && batch[tokens[i - 2].Start] == '{';
+        }
+
+        readonly bool Is(int i, string word) => i >= 0 && i < tokens.Count && tokens[i].Kind == TK.Word && batch.AsSpan(tokens[i].Start, tokens[i].Length).Equals(word, StringComparison.OrdinalIgnoreCase);
     }
 
     static List<Move> MovesOf(string batch)
@@ -105,31 +140,32 @@ public static class BatchMoves
         bool Is(int i, string word) => i >= 0 && i < tokens.Count && tokens[i].Kind == TK.Word && batch.AsSpan(tokens[i].Start, tokens[i].Length).Equals(word, StringComparison.OrdinalIgnoreCase);
         bool Dot(int i) => i < tokens.Count && tokens[i].Kind == TK.Punct && batch[tokens[i].Start] == '.';
         bool Routine(int i) => Is(i, "PROCEDURE") || Is(i, "PROC") || Is(i, "FUNCTION") || Is(i, "TRIGGER");
-        // SET a, b ON, or not to be told. OFF changes nothing that the connection was told before: a branch may hold it.
+        // SET a, b ON, or not to be told. OFF of what makes the server pass over statements changes nothing the connection was told before: it may be passed over.
         bool On(int i)
         {
             var on = i + 1;
             while (on - i < 32 && on < tokens.Count && batch[tokens[on].Start] != ';' && !Is(on, "ON") && !Is(on, "OFF")) on++;
             return !Is(on, "OFF");
         }
-        // Which statement an INTO belongs to, and whether a statement so far may have kept a later one from running.
-        bool selects = false, branches = false;
+        var into = new IntoReader(batch, tokens);
+        var branches = false; // a statement so far may have kept a later one from running
         for (var i = 0; i < tokens.Count; i++)
         {
+            into.Read(i);
             if (tokens[i].Kind == TK.Quoted && !Closed(tokens[i])) return Unread();
             if (tokens[i].Kind != TK.Word) continue;
             var at = tokens[i].Start;
             switch (tokens[i].Kw)
             {
                 case null:
-                    if ((Is(i, "IMPLICIT_TRANSACTIONS") || Is(i, "ANSI_DEFAULTS")) && On(i)) moves.Add(new(at, What.Implicit));
+                    if (Is(i, "IMPLICIT_TRANSACTIONS") || Is(i, "ANSI_DEFAULTS"))
+                    {
+                        if (On(i)) moves.Add(new(at, What.Implicit));
+                        else if (!branches) moves.Add(new(at, What.Explicit));
+                    }
                     // PARSEONLY acts while the batch is parsed, on what stands before it too (TSqlBatchEffect).
                     else if ((Is(i, "NOEXEC") || Is(i, "PARSEONLY") || Is(i, "FMTONLY") || Is(i, "SHOWPLAN_ALL") || Is(i, "SHOWPLAN_TEXT") || Is(i, "SHOWPLAN_XML")) && On(i)) moves.Add(new(at, What.Skips));
                     break;
-                case "SELECT": selects = true; break;
-                // Not the join hint or the function {fn INSERT(…)}.
-                case "INSERT" or "UPDATE" or "DELETE" or "MERGE": selects &= Is(i + 1, "JOIN") || Is(i - 1, "FN") && i > 1 && batch[tokens[i - 2].Start] == '{'; break;
-                case "OUTPUT": selects &= !((Is(i + 1, "INSERTED") || Is(i + 1, "DELETED")) && Dot(i + 2) || Is(i + 1, "$ACTION")); break; // not a column of that name
                 case "WHILE" or "TRY" or "RETURN": branches = true; break;
                 case "IF": branches |= !(Is(i + 1, "EXISTS") && i + 2 < tokens.Count && batch[tokens[i + 2].Start] != '('); break; // DROP … IF EXISTS name
                 case "GOTO": moves.Add(new(at, What.Goto)); branches = true; break;
@@ -143,7 +179,7 @@ public static class BatchMoves
                     if (at == first.Start && Routine(i + 1)) return moves; // nor does a body that is altered
                     if (Is(i + 1, "SCHEMA")) moves.Add(new(at, What.Any)); // … TRANSFER [OBJECT::]name
                     break;
-                case "INTO": if (selects) Name(i + 1, at); break;
+                case "INTO": if (into.MakesATable) Name(i + 1, at); break;
                 case "DROP" when Is(i + 1, "TABLE") || Is(i + 1, "VIEW") || Is(i + 1, "SYNONYM"):
                     var name = Is(i + 2, "IF") ? i + 4 : i + 2;
                     while (Name(name, at) is { } next && next < tokens.Count && batch[tokens[next].Start] == ',') name = next + 1;
@@ -174,11 +210,17 @@ public static class BatchMoves
                 var word = start;
                 while (word > 0 && SqlLexer.IsWordChar(batch[word - 1])) word--;
                 if (word < start && batch[word] == '$') word++;
-                if (word < start && (!char.IsDigit(batch[word]) || word + SqlLexer.Lex(batch[word..at]).Tokens[^1].Start != start)) continue;
+                // An exponent may stand behind the number's point: 1.e5DROP, 1.eCOMMIT. (a1.eCOMMIT is a column.)
+                if (word < start && batch[word] is 'e' or 'E' && word > 1 && batch[word - 1] == '.' && char.IsDigit(batch[word - 2]))
+                {
+                    while (word > 0 && (char.IsDigit(batch[word - 1]) || batch[word - 1] == '.')) word--;
+                    if (word > 0 && SqlLexer.IsWordChar(batch[word - 1]) && (batch[word - 1] != '$' || word > 1 && SqlLexer.IsWordChar(batch[word - 2]))) continue;
+                }
+                if (word < start && (!(char.IsDigit(batch[word]) || batch[word] == '.') || word + SqlLexer.Lex(batch[word..at]).Tokens[^1].Start != start)) continue;
                 if (Told.TryGetValue(batch.AsSpan(start, at - start), out var what)) said.Add(what);
             }
             if (!batch.Contains("BEGIN", StringComparison.OrdinalIgnoreCase)) said.Remove(What.Begin);
-            List<Move> all = [.. said.Select(what => new Move(int.MaxValue, what))];
+            List<Move> all = [.. said.Order().Select(what => new Move(int.MaxValue, what))]; // a COMMIT counts for the last
             if (said.Contains(What.Any)) all.Add(new(0, What.Any));
             return all;
         }

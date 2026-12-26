@@ -44,9 +44,10 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     {
         Name = "DuckDB", DefaultDatabase = null, DefaultSchema = "main", DefaultPort = null, DefaultAuth = AuthKind.None,
         AuthKinds = [AuthKind.None], Locations = [LocationKind.File, LocationKind.Memory],
-        // DuckDB keeps the case of names but compares them case-insensitively, quoted or not.
-        NameMatch = StringComparer.OrdinalIgnoreCase,
+        // DuckDB keeps the case of names but compares them case-insensitively, quoted or not (A to Z only).
+        NameMatch = AsciiNames.Comparer,
         ObjectIdsAreNames = true,
+        TransactionsKeepOldTables = true,
         OneAccessModePerFile = true, // DuckDbInstances: one instance, one mode per file
     };
 
@@ -91,8 +92,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         // What ReadNamesAsync said stands after the session's own state.
         var moved = scope?.IndexOf(Moved) is >= 0 and var at ? scope[(at + 1)..] : "";
         // A view the metadata has as one is read as such.
-        if (moved.Length > 0 && moved.Split('\0').FirstOrDefault(v => !snapshot.Objects.Any(o => o.Kind == ObjectKind.View && o.Name.Equals(v, StringComparison.OrdinalIgnoreCase)
-            )) is { } view)
+        if (moved.Length > 0 && moved.Split('\0').FirstOrDefault(v => !snapshot.Objects.Any(o => o.Kind == ObjectKind.View && Traits.NameMatch.Equals(o.Name, v))) is { } view)
             return new TracedOrigins(null, $"{view} is a view now", Stale: true);
         var session = DuckDbResultSources.Session.Parse(scope?.Split(Moved)[0]);
         var traced = DuckDbResultSources.Trace(batchText, snapshot, Traits.DefaultSchema!, columns.Select(c => c.ColumnName).ToList(), session);
@@ -109,7 +109,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         var moves = DuckDbResultSources.MovesTables(batchText);
         // file.t is a table of the file's main: a word before the dot that is no schema the metadata has says nothing of the schema.
         return moves.Names.All(n => n.Schema == null) ? moves
-            : moves with { Names = [.. moves.Names.Select(n => snapshot?.Objects.Any(o => o.Schema.Equals(n.Schema, StringComparison.OrdinalIgnoreCase)) == true ? n : (null, n.Name))] };
+            : moves with { Names = [.. moves.Names.Select(n => snapshot?.Objects.Any(o => Traits.NameMatch.Equals(o.Schema, n.Schema)) == true ? n : (null, n.Name))] };
     }
 
     /// <summary>The table names of the statement that a view has now: an earlier statement may have renamed the table and given its name away, which the metadata does not know yet.</summary>
@@ -119,7 +119,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         foreach (var text in batches)
         {
             if (DuckDbResultSources.AllTables(text) is not { } named) return IDbProvider.NamesUnknown;
-            tables = [.. tables.Union(named, StringComparer.OrdinalIgnoreCase)];
+            tables = [.. tables.Union(named, AsciiNames.Comparer)];
             if (tables.Count > MaxAsked) return IDbProvider.NamesTooMany;
         }
         if (tables.Count == 0) return null;
@@ -128,7 +128,8 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         for (var i = 0; i < tables.Count; i++) cmd.Parameters.Add(new DuckDBParameter($"n{i}", tables[i]));
         var views = new List<string>();
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-        while (await r.ReadAsync(ct).ConfigureAwait(false)) views.Add(r.GetString(0));
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
+            if (tables.Contains(r.GetString(0), AsciiNames.Comparer)) views.Add(r.GetString(0)); // lower() folds every letter
         return views.Count == 0 ? null : string.Join('\0', views);
     }
 
@@ -149,9 +150,11 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     {
         // A statement that names no table has not looked at the file: asking would take the snapshot of a transaction the user had
         // only begun, and it would not see what is committed until its first own read.
-        if (DuckDbResultSources.AllTables(batchText) is not { Count: > 0 }) return null;
+        if (DuckDbResultSources.NamedTables(batchText) is not { Count: > 0 } all) return null;
         var tables = DuckDbResultSources.BareTables(batchText);
         if (tables.Count > MaxProbes) return null;
+        var asked = new Dictionary<string, bool>(AsciiNames.Comparer);
+        if (before == null && OnlyTemporary(connection, all, asked)) return new DuckDbResultSources.Session("", Main, true, tables.ToHashSet(AsciiNames.Comparer), null).Write() + (names == null ? "" : Moved + names);
         // Before anything else is asked: the counter must have moved by these questions and the statement alone.
         string? since = null;
         Dictionary<string, string>? reached = null;
@@ -177,22 +180,32 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
             InMain.Remove(connection);
             // One transaction all along, or nobody else's: what the names reach now is what they reached when the statement looked them up.
             if (reached != null && schema == since && (now == began || now == began + steps))
-                own = reached.Where(r => DuckDbResultSources.IsTable(r.Value, database, schema, r.Key)).Select(r => r.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                own = reached.Where(r => DuckDbResultSources.IsTable(r.Value, database, schema, r.Key)).Select(r => r.Key).ToHashSet(AsciiNames.Comparer);
         }
-        var hidden = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var name in tables)
-        {
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = $"SELECT * FROM temp.main.{DuckDbTokenizer.Quote(name)} LIMIT 0";
-            try
-            {
-                using var r = cmd.ExecuteReader();
-                hidden.Add(name);
-            }
-            // No such temporary table. (The driver gives a prepare error no type; any other failure leaves the scope unread, which refuses.)
-            catch (DuckDBException e) when (e.Message.StartsWith("Catalog Error", StringComparison.Ordinal)) { }
-        }
+        var hidden = tables.Where(name => IsTemporary(connection, name, asked)).ToHashSet(AsciiNames.Comparer);
         return new DuckDbResultSources.Session(database, schema, !path.Contains(','), hidden, own).Write() + (names == null ? "" : Moved + names);
+    }
+
+    /// <summary>
+    /// The statement names nothing but temporary tables, so it has not looked at the file: in a transaction that has read nothing of the file
+    /// yet, asking for the current schema or for a table that is not there would fix what the transaction sees of it. Asking for a temporary table
+    /// that is there does not (measured on 1.5.6). It ends at the first name that is none.
+    /// </summary>
+    static bool OnlyTemporary(DbConnection connection, IReadOnlyList<(string? Schema, string Name)> named, Dictionary<string, bool> asked) =>
+        named.Count is > 0 and <= MaxProbes && named.All(t => DuckDbResultSources.MayBeTemporary(t.Schema)) && named.All(t => IsTemporary(connection, t.Name, asked));
+
+    static bool IsTemporary(DbConnection connection, string name, Dictionary<string, bool> asked)
+    {
+        if (asked.TryGetValue(name, out var known)) return known;
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = $"SELECT * FROM temp.main.{DuckDbTokenizer.Quote(name)} LIMIT 0";
+        try
+        {
+            using var r = cmd.ExecuteReader();
+            return asked[name] = true;
+        }
+        // No such temporary table. (The driver gives a prepare error no type; any other failure leaves the scope unread, which refuses.)
+        catch (DuckDBException e) when (e.Message.StartsWith("Catalog Error", StringComparison.Ordinal)) { return asked[name] = false; }
     }
 
     const string Main = "main";
@@ -222,6 +235,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
             return null;
         }
         if (InMain.TryGetValue(connection, out _) || !DuckDbResultSources.IsQuery(batchText) || DuckDbResultSources.Unqualified(batchText).Count is 0 or > MaxProbes) return null;
+        if (DuckDbResultSources.NamedTables(batchText) is { } all && OnlyTemporary(connection, all, new(AsciiNames.Comparer))) return null;
         using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT current_schema(), txid_current()";
         using var r = cmd.ExecuteReader();
@@ -242,7 +256,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
     static Dictionary<string, string>? Reached(DbConnection connection, IReadOnlyCollection<string> names, out long steps)
     {
         steps = 2 * OneStatement;
-        var reached = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var reached = new Dictionary<string, string>(AsciiNames.Comparer);
         foreach (var name in names)
         {
             var tables = new List<string>();

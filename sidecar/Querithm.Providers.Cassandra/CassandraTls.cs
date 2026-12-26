@@ -36,12 +36,8 @@ internal static class CassandraTls
         }
     }
 
-    /// <summary>
-    /// An SSH forward accepts every connection and then closes it when the SSH server cannot reach the address, so a node that is
-    /// down looks like one that hangs up. That says nothing about encryption, and no other mode is suggested for it.
-    /// </summary>
-    internal static string NoAnswerThroughTunnel(CassandraEndpoint endpoint) =>
-        $"The connection closed before {endpoint} answered. The SSH server may not reach that address: check the host and the port as the SSH server knows them, and that the server is running.";
+    /// <summary>A node behind an SSH tunnel hung up. That says nothing about encryption, and no other mode is suggested for it.</summary>
+    internal static string NoAnswerThroughTunnel(CassandraEndpoint endpoint) => Contract.Providers.TunnelTexts.NoAnswer(endpoint.ToString());
 
     /// <summary>What the handshake is told; <paramref name="refused"/> hears why the certificate failed the profile's rule.</summary>
     internal static SslClientAuthenticationOptions Options(CassandraEndpoint endpoint, Action<TlsCertReason> refused) => new()

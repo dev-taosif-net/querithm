@@ -165,6 +165,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         public int Outcomes;
         /// <summary>Stand in some outcome; do not although they ran; went with the connection.</summary>
         public readonly HashSet<Row> Stands = [], Gone = [], Lost = [];
+        /// <summary>The cut batch's own rows that stand although one of its later statements is running.</summary>
+        public readonly HashSet<Row> Partly = [];
         /// <summary>The cut batch's own ROLLBACK ended them: what its text asks for, whether or not it ran.</summary>
         public readonly HashSet<Row> RolledBackByText = [];
         /// <summary>Some outcome: a row of a transaction the cut batch was in stands; the batch ran to its end without one; none was open when it began; one was open.</summary>
@@ -350,9 +352,16 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             if (family == Family.Oracle && !_auto) Open(1);
         }
 
+        /// <summary>The batch goes on: what it has saved by now stands, whatever ends it.</summary>
+        void Partly()
+        {
+            if (_cutting) seen.Partly.UnionWith(_stands.Where(r => r.Run == _run));
+        }
+
         /// <returns>False: the server refuses it.</returns>
         bool Leaf(Node node)
         {
+            Partly();
             if (_released && node is not (Commit or Rollback)) return false;
             switch (node)
             {
@@ -461,6 +470,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                             case 'c': Leaf(new Commit()); break;
                             case 'r': Leaf(new Rollback()); break;
                         }
+                        if (family is Family.TSql or Family.MySql or Family.Oracle) Partly(); // it may have more to do (a prepared statement is one)
                     }
                     if (family == Family.Oracle && _auto) End(_stands); // the driver commits the statement
                     return true;
@@ -703,6 +713,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             ExecutionService.WriteOutcomeUnknown => "W",
             ExecutionService.MayWriteOutcomeUnknown => "M",
             ExecutionService.AlsoCommitsOutcomeUnknown => "A",
+            ExecutionService.BatchEndedPartway => "P",
             SessionManager.TransactionGone => "R",
             SessionManager.TransactionGoneUnlessCommitted => "U",
             _ => t.Contains(CommitUnknown) ? "C" : "?",
@@ -715,7 +726,10 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     {
         bool Says(string any) => any.Any(told.Contains);
         if (told.Contains('?')) return "an unknown sentence";
-        // Of a batch the server ended itself, its own error speaks (docs/OPEN-ITEMS.md: not of what stands before it in a T-SQL batch).
+        // Of a batch the server ended itself, its own error speaks; of what stands before it in the batch, a sentence.
+        // "Unless this run committed it" says as much of what a COMMIT, or a procedure's, kept of the transaction (the exact check knows them apart).
+        if (how == How.Ended && !Says("P") && !Says("U") && seen.Partly.FirstOrDefault() is { Id: not 0 } stands) return $"the server ended the batch after its write {stands.Id}, which may stand and is not told";
+        if (how != How.Ended && Says("P")) return "told that the server ended the batch, and it did not";
         if (how is How.Lost or How.Doubt)
             foreach (var row in seen.Stands.Where(w => w.Run == run))
                 if (!Says(row.Hidden ? "WM" : "W")) return $"the cut batch's own write {row.Id} may stand and is not told";
@@ -823,6 +837,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                                 {
                                     How.After => seen.Lost.Count > 0 ? "R" : "",
                                     How.Lost when !(commits && implied) => Exact(seen, run, implied: !commits),
+                                    // The text has the CATCH behind the TRY, whether it ran or not.
+                                    How.Ended when !batches[cut].Nodes.Any(c => c is Call or Try) => (seen.Partly.Count > 0 ? "P" : "") + told.Replace("P", ""),
                                     _ => told,
                                 };
                                 if (!effect.Certain) wrong = "the text settles it, and the reading is not certain";
@@ -850,6 +866,105 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     [InlineData(Family.TiDb)]
     [InlineData(Family.DuckDb)]
     public void Whatever_the_script_does_the_user_is_told_what_may_stand_and_never_of_a_rollback_that_may_not_be_one(Family family) => Check(family, settled: false);
+
+    /// <summary>
+    /// A run asked about after each of its batches (rows too large for the window, one batch after the other) reads its text once: it
+    /// says each time what a reading from the start says, or something more careful.
+    /// </summary>
+    [Theory]
+    [InlineData(Family.TSql)]
+    [InlineData(Family.MySql)]
+    [InlineData(Family.Postgres)]
+    [InlineData(Family.Cockroach)]
+    [InlineData(Family.Oracle)]
+    [InlineData(Family.Sqlite)]
+    [InlineData(Family.TiDb)]
+    [InlineData(Family.DuckDb)]
+    public void A_reading_kept_between_two_batches_says_what_a_new_one_says(Family family)
+    {
+        var random = new Random(7 + (int)family);
+        var maker = new Maker(family, random);
+        var counted = new Counted(Language(family));
+        int asked = 0, same = 0;
+        for (var n = 0; n < 200; n++)
+        {
+            var before = new[] { TxState.None, TxState.Open, TxState.Unknown }[n % 3];
+            var batches = maker.Any(before);
+            var sql = Sql(family, batches);
+            var infos = counted.Language.Classify(sql).Batches;
+            var progress = new RunProgress();
+            var kept = new CutRun.Reading(counted.Language, sql, before);
+            foreach (var info in infos)
+            {
+                progress.Sent(info);
+                if (random.Next(3) == 0)
+                {
+                    progress.Answered(info, failed: false);
+                    continue;
+                }
+                var at = progress.Cut();
+                var (one, other) = (kept.Up(at), CutRun.Read(counted.Language, sql, at, before));
+                foreach (var how in new[] { How.Lost, How.Doubt, How.Ended })
+                {
+                    asked++;
+                    var (told, anew) = (Told(one, how), Told(other, how));
+                    if (told == anew) same++;
+                    Assert.True(!told.Contains('R') || anew.Contains('R'), $"{family}, {how}, '{told}', not '{anew}':\n{sql}");
+                    foreach (var c in anew.Where(c => c != 'R')) Assert.True(told.Contains(c) || c == 'M' && told.Contains('W'), $"{family}, {how}, '{told}', not '{anew}':\n{sql}");
+                }
+            }
+        }
+        output.WriteLine($"{family}: {same} of {asked} the same");
+        Assert.True(same * 20 >= asked * 19, $"{same} of {asked}");
+    }
+
+    /// <summary>A thousand batches that each could not be shown: the text is read a few times over, not once for each.</summary>
+    [Theory]
+    [InlineData(Family.TSql)]
+    [InlineData(Family.MySql)]
+    [InlineData(Family.Postgres)]
+    [InlineData(Family.Oracle)]
+    public void The_work_of_a_run_asked_about_after_each_batch_grows_with_its_text(Family family)
+    {
+        var batches = Enumerable.Range(1, 1_000).Select(i => new Batch([new Write(i)])).ToArray();
+        var sql = Sql(family, batches);
+        var counted = new Counted(Language(family));
+        var infos = counted.Language.Classify(sql).Batches;
+        Assert.Equal(1_000, infos.Length);
+        var progress = new RunProgress();
+        var kept = new CutRun.Reading((IDialectService)(object)counted.Proxy(), sql, TxState.None);
+        foreach (var info in infos)
+        {
+            progress.Sent(info);
+            Assert.Equal(WriteEffect.Write, kept.Up(progress.Cut()).Lasting);
+        }
+        Assert.InRange(counted.Read, sql.Length, 3 * sql.Length);
+    }
+
+    /// <summary>Counts the characters a dialect is given to read.</summary>
+    sealed class Counted(IDialectService language)
+    {
+        public IDialectService Language { get; } = language;
+        public long Read;
+
+        public object Proxy()
+        {
+            var proxy = System.Reflection.DispatchProxy.Create<IDialectService, Through>();
+            ((Through)(object)proxy).To = this;
+            return proxy;
+        }
+
+        public class Through : System.Reflection.DispatchProxy
+        {
+            internal object? To;
+            protected override object? Invoke(System.Reflection.MethodInfo? method, object?[]? args)
+            {
+                var to = (Counted)To!;
+                if (method!.Name == nameof(IDialectService.ReadEffect)) to.Read += ((string)args![0]!).Length;
+                return method.Invoke(to.Language, args);
+            }
+        }
+    }
 
     [Theory]
     [InlineData(Family.TSql)]

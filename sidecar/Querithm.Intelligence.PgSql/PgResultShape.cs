@@ -24,7 +24,11 @@ public static class PgResultShape
         statement.Length > ResultProof.MaxText ? null : ResultProof.Tables(Code(statement), PgCompletionRules.Cockroach);
 
     /// <summary>See <see cref="NameChanges"/>.</summary>
-    public static bool ChangesNames(string statement) => NameChanges.May(statement, PgTokenizer.Tokenize);
+    public static bool ChangesNames(string statement) => NameChanges.May(statement, PgTokenizer.Tokenize) || Past.Any(p => statement.Contains(p, StringComparison.OrdinalIgnoreCase))
+        && NameChanges.FirstWord(statement, PgTokenizer.Tokenize) is null or "SET" or "BEGIN" or "START";
+
+    /// <summary>CockroachDB: with these a transaction, or the whole session, shows the rows of an earlier time.</summary>
+    static readonly string[] Past = ["SYSTEM", "follower_reads"];
 
     static List<PgToken> Code(string statement) => PgTokenizer.Tokenize(statement).Where(t => !t.IsTrivia).ToList();
 }

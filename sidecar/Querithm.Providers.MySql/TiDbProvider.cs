@@ -47,6 +47,8 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
     /// <summary>TiDB has no mysql.servers (FEDERATED does not exist).</summary>
     public override ILinkedServerProvider? LinkedServers => null;
 
+    protected override string? ReadsPast(DbConnection connection) => "@@tidb_snapshot <> '' OR @@tidb_read_staleness NOT IN ('', '0') OR @@tidb_enable_external_ts_read";
+
     public override EngineTraits Traits { get; } = new()
     {
         Name = "TiDB", DefaultDatabase = null, DefaultSchema = null, DefaultPort = 4000, DefaultAuth = AuthKind.Password,
@@ -60,6 +62,8 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
         CancelsOnlyThroughProvider = true,
         DatabaseNotReported = true,
         ObjectIdsAreNames = true,
+        ReadsHoldNoTable = true,
+        TransactionsKeepOldTables = true,
     };
 
 
@@ -138,11 +142,12 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
             // The profile's command timeout, in TiDB's own terms: max_execution_time stops a read-only statement past it
             // with 3024 and leaves the connection as it was. Writes are not bounded by it (TiDB applies it to reads only).
             // One round trip with the connection's own id (see ConnectionIdOf).
+            var timeLimit = profile.CommandTimeoutS is > 0 and var seconds
+                ? $"SET SESSION max_execution_time = {Math.Min((long)seconds * 1000, int.MaxValue).ToString(CultureInfo.InvariantCulture)}; " : "";
             await using var cmd = c.CreateCommand();
-            cmd.CommandText = (profile.CommandTimeoutS is > 0 and var seconds
-                ? $"SET SESSION max_execution_time = {Math.Min((long)seconds * 1000, int.MaxValue).ToString(CultureInfo.InvariantCulture)}; " : "")
-                + "SELECT CONNECTION_ID()";
+            cmd.CommandText = timeLimit + "SELECT CONNECTION_ID()";
             var id = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            TimeLimits.AddOrUpdate(c, timeLimit);
             Ids.AddOrUpdate(c, new System.Runtime.CompilerServices.StrongBox<ulong>(Convert.ToUInt64(id, CultureInfo.InvariantCulture)));
             return c;
         }
@@ -154,8 +159,7 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
     }
 
     /// <summary>TiDB knows no <c>SHOW WARNINGS LIMIT</c>: the first 50 rows are kept.</summary>
-    public override Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
-        WarningsAsync(connection, "SHOW WARNINGS", ct);
+    protected override string ShowWarningsSql => "SHOW WARNINGS";
 
     /// <summary>
     /// As on MySQL, and after a USE (<see cref="MySqlResultShape.MaySwitchDatabase"/>) the database the connection is in now: TiDB 8.5
@@ -165,17 +169,56 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
     async Task<IReadOnlyList<ProviderMessage>> IDbProvider.AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
     {
         var messages = await AfterBatchMessagesAsync(connection, batchText, returnedRows, ct).ConfigureAwait(false);
-        if (!MySqlResultShape.MaySwitchDatabase(batchText)) return messages;
-        await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT DATABASE()";
-        if (await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string { Length: > 0 } now) Databases.AddOrUpdate(connection, now);
+        if (MySqlResultShape.MaySwitchDatabase(batchText)) await FollowUseAsync(connection, ct).ConfigureAwait(false);
         return messages;
     }
 
-    /// <summary>The database of each connection a USE switched, until Querithm switches it.</summary>
+    /// <summary>The same for a USE whose row count the next statement read: asked after that one.</summary>
+    Task IDbProvider.AfterUnaskedAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct) =>
+        batches.Any(MySqlResultShape.MaySwitchDatabase) ? FollowUseAsync(connection, ct) : Task.CompletedTask;
+
+    static async Task FollowUseAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT DATABASE()";
+        if (await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string { Length: > 0 } now) Databases.AddOrUpdate(connection, now);
+    }
+
+    /// <summary>The database of each connection a USE switched, or that the server was asked for ("" = in none), until Querithm switches it.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, string> Databases = new();
 
-    string? IDbProvider.CurrentDatabase(DbConnection connection) => Databases.TryGetValue(connection, out var now) ? now : CurrentDatabase(connection);
+    string? IDbProvider.CurrentDatabase(DbConnection connection) => Databases.TryGetValue(connection, out var now) ? (now.Length > 0 ? now : null) : CurrentDatabase(connection);
+
+    /// <summary>The server's word before the driver's: a reset may leave the connection in another database than the driver says.</summary>
+    public override string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) =>
+        names ?? (Databases.TryGetValue(connection, out var now) ? now : connection.Database);
+
+    public Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) => ReadDatabaseAsync(connection, "", ct);
+
+    static async Task<string?> ReadDatabaseAsync(DbConnection connection, string first, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = first + "SELECT DATABASE()";
+        var now = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? "";
+        Databases.AddOrUpdate(connection, now);
+        return now.Length > 0 ? now : null;
+    }
+
+    /// <summary>What sets the profile's command timeout on each connection ("" = it has none).</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, string> TimeLimits = new();
+
+    public override SessionTrace LeavesOnSession(string text) => MySqlSessionTrace.Read(text, TiDbLanguageService.TiDbMode);
+
+    /// <summary>
+    /// As on MySQL, but that TiDB's reset puts the role back, and the database the connection signed in to (both measured on 8.5): it
+    /// is read in the same round trip that sets the profile's command timeout again.
+    /// </summary>
+    public override async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        if (!TimeLimits.TryGetValue(connection, out var timeLimit) || !await base.ResetAsync(connection, ct).ConfigureAwait(false)) return false;
+        await ReadDatabaseAsync(connection, timeLimit, ct).ConfigureAwait(false);
+        return true;
+    }
 
     async Task IDbProvider.ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
     {

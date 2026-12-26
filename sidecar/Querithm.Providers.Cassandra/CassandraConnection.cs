@@ -44,6 +44,9 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
     /// <summary>The connection broke in the check after a schema change, which only says that the check failed: the next request tells the loss.</summary>
     bool _lossUntold;
 
+    /// <summary>Set where the connection runs through an SSH tunnel: whether that is still up.</summary>
+    internal Func<bool>? TunnelAlive { get; set; }
+
     internal CassandraSettings Settings => settings;
 
     /// <summary>What answered, and its version; read at open.</summary>
@@ -95,10 +98,11 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         }
     }
 
-    internal void Warn(string text)
+    /// <param name="outcome">The text says what became of the statement, or that nobody knows (<see cref="ProviderMessage.SaysOutcome"/>).</param>
+    internal void Warn(string text, bool outcome = false)
     {
         foreach (var listener in _listeners.Values)
-            try { listener(new ProviderMessage(Severity.Warning, text)); } catch { /* a listener's own failure is not the statement's */ }
+            try { listener(new ProviderMessage(Severity.Warning, text, SaysOutcome: outcome)); } catch { /* a listener's own failure is not the statement's */ }
     }
 
     // ---------------------------------------------------------------- open
@@ -322,7 +326,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             // Asked first: a Cancel may have closed the connection just as the reply before this request came.
             if (command is { StopRequested: true }) throw Stopped(false, null, ct);
             if (_state is not (ConnectionState.Open or ConnectionState.Connecting) || _stream == null)
-                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold };
+                throw new CassandraConnectionLostException("The connection to the server is closed.", mayHaveRun: false) { LossWasTold = !_lossUntold, TunnelClosed = TunnelAlive?.Invoke() == false };
             if (_flight != null) throw new InvalidOperationException("The connection is already running a statement.");
             stream = _stream;
             most = _state == ConnectionState.Connecting ? CassandraLimits.MaxSignInFrameBytes : limitBytes;
@@ -377,7 +381,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             {
                 case CassandraProtocolException protocol: protocol.MayHaveRun = runs; throw;
                 case IOException or SocketException or ObjectDisposedException or AuthenticationException or OperationCanceledException:
-                    throw new CassandraConnectionLostException("The connection to the server was lost before it answered.", runs, ex);
+                    throw new CassandraConnectionLostException("The connection to the server was lost before it answered.", runs, ex) { TunnelClosed = TunnelAlive?.Invoke() == false };
                 default: throw;
             }
         }
@@ -480,8 +484,8 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         {
             while (!await SchemaAgreesAsync(limit.Token).ConfigureAwait(false))
             {
-                if (waited.Elapsed + AgreementPause > AgreementLimit) { Warn(CassandraErrors.NotAgreed); return; }
-                if (command.StopRequested) { Warn(CassandraErrors.AgreementUnknown); return; }
+                if (waited.Elapsed + AgreementPause > AgreementLimit) { Warn(CassandraErrors.NotAgreed, outcome: true); return; }
+                if (command.StopRequested) { Warn(CassandraErrors.AgreementUnknown, outcome: true); return; }
                 await Task.Delay(AgreementPause, limit.Token).ConfigureAwait(false);
             }
         }
@@ -490,7 +494,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
             if (ex is CassandraProtocolException) Break(); // rows that make no sense: as after any other reply of that kind
             // The server went away, or did not answer within the limit here; a Cancel, a refusal or a reply without sense is no loss.
             _lossUntold = ex is not (CassandraProtocolException or CassandraServerException) && State != ConnectionState.Open && !ct.IsCancellationRequested && !command.StopRequested;
-            Warn(CassandraErrors.AgreementUnknown);
+            Warn(CassandraErrors.AgreementUnknown, outcome: true);
         }
     }
 

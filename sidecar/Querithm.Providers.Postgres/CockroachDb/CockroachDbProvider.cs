@@ -198,11 +198,11 @@ public sealed class CockroachDbProvider : IDbProvider
         PostgresProvider.Proven(PgResultShape.ReadCockroach(batchText, snapshot), columns, snapshot, oid => oid is >= FirstUserId and < FirstVirtualId, Reach(columns, scope));
 
     /// <summary>By the name as the server reads it now: the catalog's rows are the ones of a REPEATABLE READ transaction's beginning.</summary>
-    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
     {
         command.CommandText = "SELECT to_regclass(@name)::oid::bigint";
-        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(schema) + "." + DataEdit.Quote(table) });
-        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == objectId;
+        ((NpgsqlCommand)command).Parameters.Add(new NpgsqlParameter("name", NpgsqlTypes.NpgsqlDbType.Text) { Value = DataEdit.Quote(rows.Schema) + "." + DataEdit.Quote(rows.Table) });
+        return await command.ExecuteScalarAsync(ct).ConfigureAwait(false) is long id && id == rows.ObjectId ? null : rows.Replaced;
     }
 
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) => PgResultShape.ChangesNames(batchText);
@@ -223,11 +223,12 @@ public sealed class CockroachDbProvider : IDbProvider
         }
         if (tables.Count == 0) return null;
         await using var cmd = ((NpgsqlConnection)connection).CreateCommand();
-        cmd.CommandText = $"SELECT {string.Join(", ", tables.Select((_, i) => $"COALESCE(to_regclass(${i + 1})::oid::int8, 0)"))}";
+        cmd.CommandText = $"SELECT {string.Join(", ", tables.Select((_, i) => $"COALESCE(to_regclass(${i + 1})::oid::int8, 0)"))}, current_setting('default_transaction_use_follower_reads') = 'on'";
         static string Quoted(string n) => "\"" + n.Replace("\"", "\"\"") + "\"";
         foreach (var (schema, name) in tables) cmd.Parameters.Add(new NpgsqlParameter { Value = (schema == null ? "" : Quoted(schema) + ".") + Quoted(name) });
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown;
+        if (r.GetBoolean(tables.Count)) return IDbProvider.NamesPast;
         return string.Join('\0', tables.Select((t, i) => $"{r.GetInt64(i)}:{t.Schema}.{t.Name}"));
     }
 
@@ -316,6 +317,9 @@ public sealed class CockroachDbProvider : IDbProvider
         });
     }
 
+    /// <summary><c>system</c>: every cluster has it, nobody can drop it, and any user may connect to it. There is no template1, and 26.2 refuses nobody for CONNECT.</summary>
+    public string? ListingDatabaseAfter(Exception refused) => _pg.ListingDatabaseAfter(refused) != null ? "system" : null;
+
     /// <summary>Every database the login may connect to; <c>system</c> and <c>postgres</c> are the cluster's own.</summary>
     public async Task<DatabaseInfo[]> ListDatabasesAsync(DbConnection connection, CancellationToken ct) =>
         await CockroachDbErrors.ReadAsync(async t =>
@@ -329,6 +333,10 @@ public sealed class CockroachDbProvider : IDbProvider
         }, ct).ConfigureAwait(false);
 
     public Task ValidateAsync(DbConnection connection, CancellationToken ct) => _pg.ValidateAsync(connection, ct);
+
+    public SessionTrace LeavesOnSession(string text) => PgSessionTrace.Read(text, cockroach: true);
+    /// <summary>DISCARD ALL, as on PostgreSQL (measured on 26.2: settings, role, temporary tables and prepared statements go).</summary>
+    public Task<bool> ResetAsync(DbConnection connection, CancellationToken ct) => _pg.ResetAsync(connection, ct);
 
     /// <summary>Npgsql's CancelRequest, out of band; CockroachDB serves it on the node the connection reached (§7 step 4).</summary>
     public void Cancel(DbCommand command) => command.Cancel();

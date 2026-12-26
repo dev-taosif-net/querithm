@@ -100,7 +100,9 @@ public sealed class FakeDbConnection : DbConnection
         ? throw new InvalidOperationException("Connection open, connector closed")
         : _state;
     public override void ChangeDatabase(string databaseName) { DatabaseName = databaseName; MovedTo = null; }
-    public override void Close() => Closed();
+    /// <summary>Runs first in Close: a driver whose close takes its time.</summary>
+    public Action? OnClose { get; set; }
+    public override void Close() { OnClose?.Invoke(); Closed(); }
     /// <summary>Says that it closed, as the drivers do: the session manager gives back what it held for the connection (§7 "A thread for Cancel").</summary>
     void Closed()
     {
@@ -334,11 +336,27 @@ public sealed class FakeDbProvider : IDbProvider
     public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names, string? before) => before ?? names;
     /// <summary>Why a grid write would reach another table (the table, whether a transaction is open).</summary>
     public Func<string, bool, string?>? Hidden { get; set; }
-    public Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct) => Task.FromResult(Hidden?.Invoke(table, inTransaction));
+    public Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct, bool view = false) => Task.FromResult(Hidden?.Invoke(table, inTransaction));
     /// <summary>What the server says of a table's id when a grid write asks (the table, the metadata's id).</summary>
     public Func<string, long, bool>? StillTable { get; set; }
-    public Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct) => Task.FromResult(StillTable?.Invoke(table, objectId) ?? true);
+    /// <summary>What Apply asked about the last table.</summary>
+    public RowsTable? AskedAbout { get; private set; }
+    public Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
+    {
+        AskedAbout = rows;
+        return Task.FromResult(StillTable?.Invoke(rows.Table, rows.ObjectId) ?? true ? null : rows.Replaced);
+    }
     public bool ReadsRowCount(string batchText) => batchText.Contains("ROW_COUNT()", StringComparison.Ordinal);
+    /// <summary>The batches whose questions were put off, as they were asked for at last.</summary>
+    public ConcurrentQueue<string> Unasked { get; } = new();
+    public Task AfterUnaskedAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
+    {
+        Unasked.Enqueue(string.Join('|', batches.Select(b => b.Trim())));
+        return Task.CompletedTask;
+    }
+    /// <summary>What a run's first batch reads of the run before it.</summary>
+    public Func<string, string?>? Earlier { get; set; }
+    public string? ReadsEarlierRun(string batchText) => Earlier?.Invoke(batchText);
     public Func<string, Task<string?>>? Names { get; set; }
     /// <summary>The token a names question got.</summary>
     public Func<CancellationToken, Task>? Asking { get; set; }
@@ -382,6 +400,24 @@ public sealed class FakeDbProvider : IDbProvider
         }
         return r;
     }
+
+    /// <summary>What a run's text leaves on its connection (§6 rule 8); nothing unless a test says so.</summary>
+    public Func<string, SessionTrace> Leaves { get; set; } = _ => SessionTrace.None;
+    public SessionTrace LeavesOnSession(string text) => Leaves(text);
+    /// <summary>This fake engine's reset; null = it has none (SQL Server, Oracle).</summary>
+    public Func<FakeDbConnection, CancellationToken, Task<bool>>? OnReset { get; set; }
+
+    public async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        FakeDbInvariants.CheckNoLock("reset");
+        if (OnReset is not { } reset) return false;
+        ((FakeDbConnection)connection).Log.Enqueue("RESET");
+        return await reset((FakeDbConnection)connection, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The server's word, which a USE the driver never heard of has moved.</summary>
+    public Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) =>
+        Task.FromResult(((FakeDbConnection)connection).RunsIn is { Length: > 0 } now ? now : null);
 
     public Exception? ChangeDatabaseError { get; set; }
 
@@ -450,14 +486,17 @@ public sealed class FakeDbProvider : IDbProvider
     {
         public void Dispose() => done();
     }
-    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => [new ProviderMessage(Severity.Error, ex.Message)];
+    /// <summary>Set by tests: the translation itself fails.</summary>
+    public Exception? TranslateFails { get; set; }
+    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => TranslateFails is { } fail ? throw fail : [new ProviderMessage(Severity.Error, ex.Message)];
 
     /// <summary>Which errors say the write's outcome is unknown (CockroachDB's 40003); null = the interface's default.</summary>
     public Func<Exception, bool>? ConnectionGoneImpl { get; set; }
     public bool ConnectionGone(Exception ex) => ConnectionGoneImpl?.Invoke(ex) ?? false;
     public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
     public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
-    public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);
+    public (string? Before, string? After) OptionsSql { get; set; }
+    public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => OptionsSql;
     public void AddParameter(DbCommand command, QueryParameter parameter)
     {
         var p = command.CreateParameter();

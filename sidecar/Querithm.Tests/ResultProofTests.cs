@@ -337,7 +337,11 @@ public sealed class ResultProofTests
         // What the server said right before the run: EMP is the current schema's own table, or it is not.
         var notOwn = $"{OracleResultSources.OwnMark}";
         var own = $"{notOwn}\0{OracleResultSources.OwnMark}EMP";
-        Assert.DoesNotContain(notOwn, new[] { IDbProvider.NamesUnknown, IDbProvider.NamesNotAsked, IDbProvider.NamesTooMany });
+        // Every answer that is none, whatever it is called: a new one had this mark, and Oracle's rows were "of an earlier time" (2026-12-26).
+        var none = typeof(IDbProvider).GetFields().Where(f => f.IsLiteral && f.Name.StartsWith("Names", StringComparison.Ordinal)).Select(f => (string)f.GetRawConstantValue()!).ToList();
+        Assert.Contains(IDbProvider.NamesPast, none);
+        Assert.Equal(none.Count, none.Distinct().Count());
+        Assert.DoesNotContain(notOwn, none);
         DbColumn[] columns = [new NamedColumn("ID"), new NamedColumn("NAME")];
         TracedOrigins Origins(SchemaSnapshot snapshot, string? names, string sql = "SELECT id, name FROM emp") => driver.ResultOrigins(columns, sql, 0, snapshot, names == null ? "ME" : "ME\0" + names);
         long? Reached(TracedOrigins o) => o.Columns?[0]?.ObjectId;
@@ -357,12 +361,13 @@ public sealed class ResultProofTests
     [Fact]
     public void A_statement_that_may_change_what_names_mean_is_known_by_what_it_is_not()
     {
-        foreach (var harmless in new[] { "SELECT 1", "  -- x\n/* y */ (SELECT 1)", "INSERT INTO t VALUES (1)", "with x as (select 1) select * from x", "COMMIT", "UPDATE t SET a = 1", "SHOW TABLES", "SELECT * FROM page_views", "INSERT INTO renames SELECT * FROM reviews" })
+        foreach (var harmless in new[] { "SELECT 1", "BEGIN", "START TRANSACTION", "SELECT system_time, tidb_snapshot FROM t", "  -- x\n/* y */ (SELECT 1)", "INSERT INTO t VALUES (1)", "with x as (select 1) select * from x", "COMMIT", "UPDATE t SET a = 1", "SHOW TABLES", "SELECT * FROM page_views", "INSERT INTO renames SELECT * FROM reviews" })
         {
             Assert.False(Drivers["mysql"].ChangesNames(harmless, null), harmless);
             Assert.False(Drivers["cockroachdb"].ChangesNames(harmless, null), harmless);
         }
-        foreach (var may in new[] { "SET search_path = a, b", "CALL p()", "EXECUTE s", "DROP VIEW v", "SELECT set_config('search_path', 'a', false)", "RESET ALL", "-- " + new string('x', 5_000) + "\nSET search_path = a" })
+        foreach (var may in new[] { "SET search_path = a, b", "CALL p()", "EXECUTE s", "DROP VIEW v", "SELECT set_config('search_path', 'a', false)", "RESET ALL", "-- " + new string('x', 5_000) + "\nSET search_path = a",
+            "SET TRANSACTION AS OF SYSTEM TIME '-1h'", "BEGIN AS OF SYSTEM TIME '-1h'", "start transaction as of system /* */ time '-1h'", "SET default_transaction_use_follower_reads = on" })
             Assert.True(Drivers["cockroachdb"].ChangesNames(may, null), may);
         // The MySQL family: a temporary table, a name given away, or text that is run from elsewhere. The driver itself follows USE.
         // MariaDB runs a statement inside SET STATEMENT … FOR and a block without a procedure (fourth review).
@@ -370,9 +375,25 @@ public sealed class ResultProofTests
         {
             "CREATE TEMPORARY TABLE t (a int)", "call p()", "EXECUTE s", "EXECUTE IMMEDIATE @s", "/*!50000 CREATE TEMPORARY */ TABLE t (a int)", "/*! USE other */ SELECT 1", "ALTER TABLE t RENAME TO u", "CREATE VIEW v AS SELECT 1",
             "SET STATEMENT max_statement_time=5 FOR CALL mk()", "set /* x */ statement a=1 for select 1", "BEGIN NOT ATOMIC CALL mk(); END", "IF 1 THEN CALL mk(); END IF", "DO f()", "WHILE 0 DO CALL mk(); END WHILE",
+            "SET tidb_snapshot = '2026-01-01'", "SET @@session.TIDB_READ_STALENESS = '-5'", "SET autocommit = 1, system_versioning_asof = '2026-01-01'",
+            "START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 1 HOUR", "SET TRANSACTION READ ONLY AS /* x */ OF TIMESTAMP '2026-01-01'", "SELECT 1; START TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01'",
         })
             Assert.True(Drivers["mysql"].ChangesNames(may, null), may);
-        foreach (var known in new[] { "USE other", "SET sql_mode = 'ANSI_QUOTES'", "SET statement_x = 1", "CREATE TABLE t (a int)", "BEGIN", "begin work", "BEGIN;", "LOCK TABLES t READ", "-- only a comment" })
+        foreach (var known in new[] { "USE other", "SET sql_mode = 'ANSI_QUOTES'", "SET statement_x = 1", "CREATE TABLE t (a int)", "BEGIN", "begin work", "BEGIN;", "LOCK TABLES t READ", "-- only a comment", "START TRANSACTION READ ONLY", "SET TRANSACTION READ ONLY", "SET @note = 'as of now'" })
+            Assert.False(Drivers["mysql"].ChangesNames(known, null), known);
+        // Under a DELIMITER the batch has several statements; under NO_BACKSLASH_ESCAPES the string ends at its first quote.
+        foreach (var may in new[]
+        {
+            "INSERT INTO t VALUES (1); CREATE TEMPORARY TABLE emp (id int)", "INSERT INTO t VALUES (1); RENAME TABLE emp TO e2; CREATE VIEW emp AS SELECT * FROM e2", "SELECT 1; CALL p()", "COMMIT; EXECUTE s;", "SELECT ';'; DO f()",
+            "UPDATE t SET a = 'C:\\'; CREATE TEMPORARY TABLE emp (id int); -- '", "UPDATE t SET a = 'C:\\'; CALL mk(1); -- '", "UPDATE t SET a = 'C:\\'; CALL mk; -- '", "UPDATE t SET a = 'C:\\'; BEGIN NOT ATOMIC CALL mk(); END; -- '",
+            "UPDATE t SET a = \"C:\\\"; DROP TEMPORARY TABLE emp; -- \"", "UPDATE t SET a = 'C:\\'; ALTER TABLE emp RENAME TO e2; -- '",
+        })
+            Assert.True(Drivers["mysql"].ChangesNames(may, null), may);
+        foreach (var known in new[]
+        {
+            "INSERT INTO t VALUES (1); SELECT * FROM t;", "INSERT INTO t VALUES ('a; call me')", "UPDATE t SET note = 'don\\'t drop; ask first'", "UPDATE t SET note = 'don\\'t; call me later'", "UPDATE t SET note = 'don\\'t; if you do, set it'",
+            "CREATE PROCEDURE p() BEGIN INSERT INTO t VALUES (1); SELECT * FROM t; END", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW BEGIN SET NEW.a = 1; SET NEW.b = 2; END",
+        })
             Assert.False(Drivers["mysql"].ChangesNames(known, null), known);
         // CockroachDB names the table itself, and a view stands before one only by a path, a name given away or the view itself.
         foreach (var known in new[] { "SET application_name = 'x'", "SET TIME ZONE 'UTC'", "CREATE TABLE t (a int)", "CREATE TEMP TABLE t (a int)", "CREATE UNIQUE INDEX i ON t (a)", "ALTER TABLE t ADD COLUMN b int" })
@@ -426,6 +447,56 @@ public sealed class ResultProofTests
         Assert.Equal(reads, Drivers["tidb"].ReadsRowCount(sql));
         foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.False(Drivers[engine].ReadsRowCount(sql));
     }
+
+    [Theory]
+    [InlineData("5.5.5-10.2.44-MariaDB-log", false)]
+    [InlineData("10.3.3-MariaDB", false)]
+    [InlineData("10.3.4-MariaDB", true)]
+    [InlineData("5.5.5-10.11.6-MariaDB-0+deb12u1", true)]
+    [InlineData("11.8.2-MariaDB-ubu2404", true)]
+    [InlineData("next-MariaDB", true)]
+    public void MariaDB_is_asked_for_the_time_it_reads_only_where_it_has_the_setting(string version, bool asked) =>
+        Assert.Equal(asked, Querithm.Providers.MySql.MySqlProvider.HasSystemVersioning(version));
+
+    [Theory]
+    [InlineData("SELECT ROW_COUNT()", "ROW_COUNT()")]
+    [InlineData("/* x */ INSERT INTO lg SELECT found_rows ()", "FOUND_ROWS()")]
+    [InlineData("IF ROW_COUNT() = 0 THEN INSERT INTO t VALUES (1); END IF", "ROW_COUNT()")]
+    [InlineData("show warnings limit 5", "SHOW WARNINGS")]
+    [InlineData("SHOW COUNT(*) ERRORS", "SHOW ERRORS")]
+    [InlineData("GET CURRENT DIAGNOSTICS @n = NUMBER", "GET DIAGNOSTICS")]
+    [InlineData("SHOW ERRORS", "SHOW ERRORS")]
+    [InlineData("SHOW TABLES LIKE 'warnings'", null)]
+    [InlineData("SHOW COLUMNS FROM errors", null)]
+    [InlineData("SHOW CREATE TABLE warnings", null)]
+    [InlineData("SHOW INDEX FROM shop.errors", null)]
+    [InlineData("SELECT 'ROW_COUNT()', row_count FROM t -- ROW_COUNT()", null)]
+    [InlineData("SELECT 1; SELECT ROW_COUNT()", null)]
+    [InlineData("CREATE PROCEDURE p() SELECT ROW_COUNT()", null)]
+    [InlineData("SELECT * FROM warnings", null)]
+    [InlineData("", null)]
+    public void What_a_run_reads_of_the_run_before_it_is_known_on_the_MySQL_family(string sql, string? reads)
+    {
+        Assert.Equal(reads, Drivers["mysql"].ReadsEarlierRun(sql));
+        Assert.Equal(reads, Drivers["tidb"].ReadsEarlierRun(sql));
+        foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.Null(Drivers[engine].ReadsEarlierRun(sql));
+    }
+
+    [Theory]
+    [InlineData("IF @@ROWCOUNT = 0 INSERT INTO t VALUES (1)", "@@ROWCOUNT")]
+    [InlineData("DECLARE @n int;\nSELECT @n = @@rowcount", "@@ROWCOUNT")]
+    [InlineData("DECLARE @n bigint = ROWCOUNT_BIG()", "ROWCOUNT_BIG()")]
+    [InlineData("BEGIN TRY IF @@ERROR <> 0 ROLLBACK END TRY BEGIN CATCH THROW END CATCH", "@@ERROR")]
+    [InlineData("WHILE @@ROWCOUNT > 0 DELETE TOP (10) FROM t", "@@ROWCOUNT")]
+    [InlineData("UPDATE t SET a = 1; IF @@ROWCOUNT = 0 INSERT INTO t VALUES (1)", null)]
+    [InlineData("IF EXISTS (SELECT 1 FROM t) SELECT @@ROWCOUNT", null)]
+    [InlineData("CREATE PROCEDURE p AS SELECT @@ROWCOUNT", null)]
+    [InlineData("CREATE TRIGGER g ON t AFTER INSERT AS IF @@ROWCOUNT = 0 RETURN", null)]
+    [InlineData("SELECT '@@ROWCOUNT', [@@ERROR] FROM t", null)]
+    [InlineData("SELECT @@ROWCOUNT FROM WHERE", null)] // does not parse: the server says so
+    [InlineData("SELECT 1", null)]
+    public void What_a_run_reads_of_the_run_before_it_is_known_on_SQL_Server(string sql, string? reads) =>
+        Assert.Equal(reads, Querithm.Intelligence.TSql.StatementBefore.Read(sql));
 
     /// <summary>CockroachDB reads shop.orders as shop.public.orders where the database has no schema shop (fourth review: refused as "a view").</summary>
     [Fact]

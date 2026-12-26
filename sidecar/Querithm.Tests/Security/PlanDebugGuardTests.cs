@@ -106,6 +106,8 @@ public class PlanDebugGuardTests
     [InlineData("SET STATISTICS XML ON\nGO\nSELECT 1")]
     [InlineData("SET STATISTICS PROFILE ON; SELECT 1")]
     [InlineData("SET SHOWPLAN_XML OFF\nGO\nDELETE FROM t WHERE")] // unparsable, with a SET in it
+    [InlineData("SET PARSEONLY ON")] // applied while it is only planned: the OFF after it would be parsed, not run
+    [InlineData("IF 1 = 0 BEGIN SET NOCOUNT, PARSEONLY ON END\nGO\nSELECT 1")]
     public async Task SqlServer_plan_input_that_switches_the_plan_options_is_refused(string sql)
     {
         await using var h = Host(Engine.Mssql);
@@ -126,6 +128,20 @@ public class PlanDebugGuardTests
         var ex = await Assert.ThrowsAsync<QuerithmException>(() =>
             h.Rpc.PlanGet(new PlanParams { SessionId = sid, Sql = "SELECT 1", Mode = PlanMode.Actual, ConfirmedRun = true }));
         Assert.Contains("Include actual plan", ex.Message);
+    }
+
+    /// <summary>A deployment script turns NOEXEC on after an error: planned like any statement, it changes nothing on the connection.</summary>
+    [Theory]
+    [InlineData("IF @@ERROR <> 0 SET NOEXEC ON")]
+    [InlineData("SET FMTONLY ON")]
+    [InlineData("SET PARSEONLY OFF")]
+    public async Task SqlServer_plans_a_text_whose_settings_leave_nothing_behind(string sql)
+    {
+        await using var h = Host(Engine.Mssql);
+        var (_, sid) = await Open(h, Engine.Mssql, EnvironmentKind.Dev);
+        var run = await h.Rpc.PlanAsync(h.Notifier, new PlanParams { SessionId = sid, Sql = sql, Mode = PlanMode.Estimated });
+        Assert.Equal(ExecState.Done, run.Done.State);
+        Assert.Equal(["SET SHOWPLAN_XML ON", sql, "SET SHOWPLAN_XML OFF"], Commands(h).Where(c => c.Contains("SET", StringComparison.Ordinal)));
     }
 
     [Fact]

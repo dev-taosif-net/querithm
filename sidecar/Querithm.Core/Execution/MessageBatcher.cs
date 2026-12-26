@@ -9,7 +9,8 @@ namespace Querithm.Core.Execution;
 /// run calls <see cref="Flush"/> before each of its other notifications (result set, plan, end), so the webview still sees
 /// messages and result sets in the order they happened. At most <see cref="MaxMessages"/> server messages are forwarded
 /// (the webview's own limit); the rest are counted and <see cref="Complete"/> reports them in one line. Querithm's own
-/// lines (cancel escalation, a lost connection) are never capped: a run has only a few.
+/// lines (cancel escalation, a lost connection) are never capped: a run has only a few. Nor are the run's first error, a lost
+/// connection's, and what the engine said of the statement a run was cut in (<see cref="AddDropped"/>).
 /// </summary>
 public sealed class MessageBatcher(INotifier notifier, string executionId) : IDisposable
 {
@@ -30,7 +31,8 @@ public sealed class MessageBatcher(INotifier notifier, string executionId) : IDi
     public long Dropped { get { lock (_gate) return _dropped; } }
 
     /// <param name="server">A message from the server (capped); false for Querithm's own lines.</param>
-    public void Add(ServerMessage message, bool server = true)
+    /// <returns>False when the message was counted only.</returns>
+    public bool Add(ServerMessage message, bool server = true)
     {
         lock (_gate)
         {
@@ -39,7 +41,7 @@ public sealed class MessageBatcher(INotifier notifier, string executionId) : IDi
                 if (_forwarded >= MaxMessages)
                 {
                     _dropped++;
-                    return;
+                    return false;
                 }
                 _forwarded++;
             }
@@ -48,12 +50,23 @@ public sealed class MessageBatcher(INotifier notifier, string executionId) : IDi
             if (_completed || _pending.Count >= MaxBatch || (!_armed && waited >= (long)Interval.TotalMilliseconds))
             {
                 FlushLocked();
-                return;
+                return true;
             }
-            if (_armed) return;
+            if (_armed) return true;
             _armed = true;
             _timer ??= new Timer(_ => OnTimer());
             _timer.Change(Math.Max(1, (long)Interval.TotalMilliseconds - waited), Timeout.Infinite);
+            return true;
+        }
+    }
+
+    /// <summary>Forwards a message that <see cref="Add"/> only counted: how the run ended made it one the user needs.</summary>
+    public void AddDropped(ServerMessage message)
+    {
+        lock (_gate)
+        {
+            _dropped--;
+            Add(message, server: false);
         }
     }
 

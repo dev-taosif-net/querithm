@@ -125,6 +125,23 @@ public sealed class PooledDatabaseTests
         }
     }
 
+    /// <summary>"Fetch all rows" runs the text again only where it ran: a run that switched says where it began, and not only where it ended (open item of 2026-12-22).</summary>
+    [Theory]
+    [InlineData("sqlserver")]
+    [InlineData("mysql")]
+    [InlineData("oracle")]
+    public async Task A_run_says_which_database_it_began_in_even_where_the_tab_picked_none(string engine)
+    {
+        await using var rig = new Rig(engine);
+        var tab = rig.Open();
+        await rig.Switch(tab, "other");
+        var done = Assert.Single(rig.Notifier.Of<QueryDoneEvent>());
+        Assert.Equal((rig.Provider.OpensIn is { Length: > 0 } login ? login : null, "other"), (done.StartDatabase, done.Database)); // MySQL's login has none
+        await rig.Run(tab, "DELETE FROM customers WHERE id = 1");
+        done = rig.Notifier.Of<QueryDoneEvent>().Last();
+        Assert.Equal(("other", "other"), (done.StartDatabase, done.Database));
+    }
+
     [Theory]
     [InlineData("sqlserver")]
     [InlineData("mysql")]
@@ -175,7 +192,7 @@ public sealed class PooledDatabaseTests
     [InlineData("clickhouse", 1)]
     [InlineData("cassandra", 1)]
     [InlineData("oracle", 1)]
-    [InlineData("tidb", 3)] // a USE may have moved it and nobody would say so: a used connection never counts as untouched
+    [InlineData("tidb", 1)] // a USE may have moved it and the driver would not hear of it: the server is asked where it stands
     public async Task A_connection_that_is_still_where_it_opened_is_used_again(string engine, int opened)
     {
         await using var rig = new Rig(engine);
@@ -406,6 +423,22 @@ public sealed class PooledDatabaseTests
         Assert.Same(untouched, await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None));
         rig.Pool.Return(c);
         rig.Pool.Return(untouched);
+    }
+
+    /// <summary>
+    /// A reset puts a TiDB connection back into a database its driver does not name: a result read there is of that database's tables, not of the
+    /// one an earlier tab had switched to. What the server said of the statement's own names comes first, and Querithm's own switch ends it.
+    /// </summary>
+    [Fact]
+    public async Task Tidb_names_the_database_of_a_result_by_the_servers_word()
+    {
+        IDbProvider tidb = new TiDbProvider();
+        await using var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.Value("login"))) { DatabaseName = Shop };
+        Assert.Equal(Shop, tidb.OriginScope(c, [], "SELECT 1", null));
+        Assert.Equal("login", await tidb.ReadDatabaseAsync(c, CancellationToken.None));
+        Assert.Equal(("login", "login", "said"), (tidb.CurrentDatabase(c), tidb.OriginScope(c, [], "SELECT 1", null), tidb.OriginScope(c, [], "SELECT 1", "said")));
+        IDbProvider mysql = new MySqlProvider();
+        Assert.Equal(Shop, mysql.OriginScope(c, [], "SELECT 1", null));
     }
 
     /// <summary>Many tabs at once, some with a database and some without, on a small pool: every write lands where its tab stands and the pool keeps its limit.</summary>

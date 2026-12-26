@@ -515,6 +515,88 @@ public class CancelRecoveryTests
         Assert.Equal(2, rig.Provider.Opened.Count);
     }
 
+    /// <summary>§6 rule 8: the connection another tab left something on is reset before this run gets it. A server that never answers that must not hold Cancel.</summary>
+    [Fact]
+    public async Task Cancel_ends_a_run_whose_connection_is_still_being_reset_and_the_tab_runs_on()
+    {
+        await using var rig = new Rig();
+        rig.Sessions.MaxPerProfile = 1;
+        rig.StuckOn("nothing", (_, _) => Task.FromResult(FakeResult.None));
+        rig.Provider.Leaves = text => text.StartsWith("SET", StringComparison.Ordinal) ? SessionTrace.Kept : SessionTrace.None;
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(rig.Open(), "SET LANGUAGE French"))).State);
+
+        var resetting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnReset = async (_, _) => { resetting.TrySetResult(); await Task.Delay(Timeout.Infinite, CancellationToken.None); return true; }; // deaf to its token
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT 1 AS a");
+        await resetting.Task.WaitAsync(Wait);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        rig.Executions.Cancel(run);
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(run)).State);
+        Assert.True(clock.Elapsed < TestTime.Of(TimeSpan.FromSeconds(2)), $"the cancel took {clock.ElapsedMilliseconds} ms"); // well inside the reset's own 5 s
+        await rig.Until(() => s.ExecLock.CurrentCount == 1);
+
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "SELECT 1 AS a"))).State);
+        Assert.Equal([1, 0], rig.Provider.Opened.Select(c => c.DisposeCount));
+    }
+
+    // ------------------------------------------------------------------ closing a connection under a read that does not stop (StuckReadClose)
+
+    /// <summary>The read ends just as the close under it begins: its owner disposed the connection while another thread still closed it.</summary>
+    [Fact]
+    public async Task A_read_that_ends_as_its_connection_is_being_closed_waits_for_that_close()
+    {
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new ManualResetEventSlim();
+        var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)) { OnClose = () => { closing.TrySetResult(); gate.Wait(Wait); } };
+        using var cts = new CancellationTokenSource();
+        var stuck = StuckReadClose.Arm(new FakeDbProvider(), c, TimeSpan.Zero, cts.Token)!;
+        cts.Cancel();
+        await closing.Task.WaitAsync(Wait);
+        var ended = stuck.DisposeAsync().AsTask();
+        await Task.Delay(50);
+        Assert.False(ended.IsCompleted);
+        gate.Set();
+        await ended.WaitAsync(Wait);
+        Assert.Equal(ConnectionState.Closed, c.State);
+    }
+
+    [Fact]
+    public async Task A_close_that_never_ends_holds_the_reads_owner_only_for_the_limit()
+    {
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new ManualResetEventSlim();
+        var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)) { OnClose = () => { closing.TrySetResult(); gate.Wait(); } };
+        using var cts = new CancellationTokenSource();
+        var stuck = StuckReadClose.Arm(new FakeDbProvider(), c, TimeSpan.Zero, cts.Token, closeLimit: TimeSpan.FromMilliseconds(50))!;
+        cts.Cancel();
+        await closing.Task.WaitAsync(Wait);
+        await stuck.DisposeAsync().AsTask().WaitAsync(Wait);
+        gate.Set();
+    }
+
+    /// <summary>Whoever comes first, the read's end or the grace's: afterwards nobody closes the connection any more.</summary>
+    [Fact]
+    public async Task Once_a_read_has_ended_nobody_closes_its_connection()
+    {
+        var closedByStuck = 0;
+        for (var i = 0; i < 300; i++)
+        {
+            var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)) { OnClose = () => { Interlocked.Increment(ref closedByStuck); Thread.SpinWait(200); } };
+            using var cts = new CancellationTokenSource();
+            var stuck = StuckReadClose.Arm(new FakeDbProvider(), c, TimeSpan.Zero, cts.Token)!;
+            var cancel = Task.Run(cts.Cancel);
+            if (i % 3 == 0) await cancel;
+            if (i % 3 == 1) await Task.Yield();
+            await stuck.DisposeAsync().AsTask().WaitAsync(Wait);
+            var (state, closes) = (c.State, Volatile.Read(ref closedByStuck));
+            await cancel;
+            Thread.SpinWait(2_000);
+            Assert.Equal((state, closes), (c.State, Volatile.Read(ref closedByStuck)));
+        }
+        Assert.Null(StuckReadClose.Arm(new FakeDbProvider { CloseAbortsCommand = false }, new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)), TimeSpan.Zero, new CancellationTokenSource().Token));
+    }
+
     // ------------------------------------------------------------------ cancel racing completion (M10)
 
     [Fact]
@@ -1120,6 +1202,282 @@ public class CancelRecoveryTests
         Assert.Equal(1, s.ExecLock.CurrentCount);
     }
 
+    sealed class ReadError(string? state) : System.Data.Common.DbException("the read failed")
+    {
+        public override string? SqlState => state;
+    }
+
+    /// <summary>
+    /// A read on the tab's connection that failed without a cancel. The server may have ended the transaction with it (a deadlock's victim), or
+    /// the driver (SqlClient's time limit, whose stop rolls back under XACT_ABORT ON): it is asked. "A command is already in progress" means
+    /// that the tab's query has the connection, and nothing is asked on it; Npgsql gives that as a database error, the other drivers do not.
+    /// </summary>
+    [Theory]
+    [InlineData(false, "the server's error", true)]
+    [InlineData(false, "the driver's time limit", true)]
+    [InlineData(false, "busy", false)]
+    [InlineData(true, "the server's error", true)]
+    [InlineData(true, "busy", false)]
+    public async Task A_read_that_failed_asks_for_the_transaction_unless_the_connection_is_busy(bool pg, string how, bool asks)
+    {
+        await using var rig = new Rig();
+        if (pg) rig.Provider.Transactions = new FakePgTransactions();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var stateReads = 0;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText.StartsWith("SAVEPOINT", StringComparison.Ordinal)) return Task.FromException<FakeResult>(new ReadError(null)); // so nothing guards the read
+            if (cmd.CommandText is "SELECT @@TRANCOUNT" or "SELECT pg_current_xact_id_if_assigned()") stateReads++;
+            return Task.FromResult(FakeResult.None);
+        };
+        Exception error = how == "busy" && !pg ? new InvalidOperationException("already in use") : new ReadError(how == "the server's error" ? "40P01" : null);
+        Task<int> Read()
+        {
+            if (asks) ((FakeDbConnection)s.Pinned!.Db).TxDepth = 0; // rolled back
+            return Task.FromException<int>(error);
+        }
+        var why = await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, Read, CancellationToken.None));
+        Assert.Equal(asks, stateReads > 0);
+        Assert.Equal(asks ? TxState.None : TxState.Open, s.TxState);
+        if (asks) Assert.Contains("the transaction that was open on this tab has ended", Assert.IsType<QuerithmException>(why).Message);
+        else Assert.Same(error, why);
+    }
+
+    /// <summary>
+    /// The state read after a failed read gives the connection back to the pool where no transaction is left. While a run of the tab has the
+    /// connection that would hand it to a second borrower: the run reads the state itself when it ends.
+    /// </summary>
+    [Fact]
+    public async Task A_read_that_failed_beside_the_tabs_run_leaves_the_connection_to_the_run()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        var stateReads = 0;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT") stateReads++;
+            return Task.FromResult(FakeResult.None);
+        };
+        var error = new ReadError("40001");
+        Task<int> Read()
+        {
+            ((FakeDbConnection)conn.Db).TxDepth = 0; // the run's COMMIT, between two of its batches
+            return Task.FromException<int>(error);
+        }
+        await s.ExecLock.WaitAsync(); // the run
+        try
+        {
+            Assert.Same(error, await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, conn, Read, CancellationToken.None)));
+            Assert.Equal((0, conn, ConnLifecycle.Leased), (stateReads, s.Pinned, conn.State));
+            // The run ended meanwhile and gave the connection back: nothing is asked on what may be somebody else's.
+            Assert.Same(error, await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, conn, () => { s.Pinned = null; return Read(); }, CancellationToken.None)));
+            Assert.Equal(0, stateReads);
+        }
+        finally { s.ExecLock.Release(); }
+        // Nor with the tab free again: the connection is not the tab's any more.
+        s.Pinned = conn;
+        Assert.Same(error, await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, conn, () => { s.Pinned = null; return Read(); }, CancellationToken.None)));
+        Assert.Equal((0, 1), (stateReads, s.ExecLock.CurrentCount));
+    }
+
+    /// <summary>With the tab in hand the transaction is asked for, whether the read took the tab itself or its caller has it (a lease, the grid's row tokens).</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_read_that_failed_with_the_tab_in_hand_asks_and_leaves_the_lock_as_it_was(bool lockHeld)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        if (lockHeld) await s.ExecLock.WaitAsync();
+        var why = await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.PinnedReadAsync(s, conn, () => LostTransaction(conn), CancellationToken.None, lockHeld));
+        Assert.Equal("txLost", why.Code);
+        Assert.Equal((null, ConnLifecycle.Idle, lockHeld ? 0 : 1), (s.Pinned, conn.State, s.ExecLock.CurrentCount));
+    }
+
+    /// <summary>What the server answers a read that it chose as a deadlock's victim: the transaction went with it.</summary>
+    static Task<int> LostTransaction(PhysicalConnection conn)
+    {
+        ((FakeDbConnection)conn.Db).TxDepth = 0;
+        return Task.FromException<int>(new ReadError("40001"));
+    }
+
+    /// <summary>
+    /// A read ended the tab's transaction and a run of the tab took the tab before the read could ask: the run's own statement was saved on
+    /// its own. It succeeded, so nothing but the read's word tells it that the work before it is gone, and the run queued behind it too.
+    /// </summary>
+    [Fact]
+    public async Task A_transaction_that_a_read_lost_beside_a_run_is_told_by_that_run()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn("UPDATE a", async (_, _) => { await goOn.Task; return FakeResult.None; });
+        var first = rig.Run(s, "UPDATE a SET v = 1");
+        await rig.Entered.Task.WaitAsync(Wait);
+        var queued = rig.Run(s, "UPDATE b SET v = 1");
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
+        goOn.SetResult();
+        Assert.Equal(ExecState.Done, (await rig.Done(first)).State);
+        Assert.Contains(rig.Messages(first), m => m.Severity == Severity.Warning && m.Message.Contains("what this run changed was saved on its own"));
+        var refused = await rig.Done(queued);
+        Assert.Equal(ExecState.Failed, refused.State);
+        Assert.Contains("ended while this run waited", refused.Error!.Message);
+    }
+
+    /// <summary>
+    /// The run beside the read ends the transaction itself, by its COMMIT or by DDL where that commits, and the read failed for a reason of
+    /// its own: nothing was lost, nothing is said, and the run queued behind it runs.
+    /// </summary>
+    [Theory]
+    [InlineData("COMMIT", false)]
+    [InlineData("CREATE TABLE t (id int)", true)]
+    public async Task A_run_that_ends_the_transaction_itself_beside_a_failed_read_tells_of_no_loss(string sql, bool ddlCommits)
+    {
+        await using var rig = new Rig();
+        if (ddlCommits) rig.Provider.Transactions = new CommittingDdl();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn(sql, async (cmd, _) => { await goOn.Task; cmd.Fake.TxDepth = 0; return FakeResult.None; });
+        var ends = rig.Run(s, sql);
+        await rig.Entered.Task.WaitAsync(Wait);
+        var queued = rig.Run(s, "SELECT 1");
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        goOn.SetResult();
+        Assert.Equal((ExecState.Done, ExecState.Done), ((await rig.Done(ends)).State, (await rig.Done(queued)).State));
+        Assert.DoesNotContain(rig.Messages(ends), m => m.Severity == Severity.Warning);
+        Assert.Equal((TxState.None, 0), (s.TxState, s.LostTransactions));
+    }
+
+    /// <summary>
+    /// The connection breaks while the state is read at the end of a run beside such a read: the run's changes went with the transaction, so
+    /// they are not said to be saved. The loss of the connection is.
+    /// </summary>
+    [Fact]
+    public async Task A_run_whose_connection_breaks_at_its_end_is_not_told_that_its_changes_were_saved()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn("UPDATE a", async (_, _) => { await goOn.Task; return FakeResult.None; });
+        var update = rig.Run(s, "UPDATE a SET v = 1");
+        await rig.Entered.Task.WaitAsync(Wait);
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            if (cmd.CommandText != "SELECT @@TRANCOUNT") return handle(cmd, ct);
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new InvalidOperationException("the connection is broken"));
+        };
+        goOn.SetResult();
+        await rig.Done(update);
+        Assert.DoesNotContain(rig.Messages(update), m => m.Message.Contains("saved on its own"));
+        Assert.Contains(rig.Messages(update), m => m.Severity != Severity.Info && m.Message.Contains("connection"));
+        Assert.Equal((TxState.None, null), (s.TxState, s.Pinned));
+    }
+
+    /// <summary>
+    /// The read's word is still there when the user presses Commit (something else than a run had the tab): the server is asked first, so a
+    /// COMMIT with nothing open, which MySQL answers with success, never reads as saved work. One that commits counts nothing as lost.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Commit_asks_first_when_a_failed_read_put_the_transaction_in_doubt(bool lost)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var commits = 0;
+        rig.Provider.Handler = (cmd, _) => { if (cmd.CommandText.StartsWith("COMMIT", StringComparison.Ordinal)) commits++; return Task.FromResult(FakeResult.None); };
+        await s.ExecLock.WaitAsync(); // a change of the tab's database, say
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!,
+            () => lost ? LostTransaction(s.Pinned!) : Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        s.ExecLock.Release();
+        if (lost) Assert.Equal("txNone", (await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.TxAsync(s.Id, "commit", default))).Code);
+        else await rig.Sessions.TxAsync(s.Id, "commit", default);
+        Assert.Equal((lost ? 0 : 1, TxState.None, 0), (commits, s.TxState, s.LostTransactions));
+    }
+
+    /// <summary>A grid edit or an import has the tab when the read loses the transaction: it went well, but outside of it, and says so.</summary>
+    [Fact]
+    public async Task A_write_of_Querithms_own_tells_of_a_transaction_that_a_read_lost_beside_it()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (entered, goOn) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var write = rig.Executions.RunToolAsync(s, "grid save", async _ => { entered.SetResult(); await goOn.Task; return 1; }, r => ((long?)r, null));
+        await entered.Task.WaitAsync(Wait);
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
+        goOn.SetResult();
+        var (_, id) = await write.WaitAsync(Wait);
+        Assert.Contains(rig.Messages(id), m => m.Severity == Severity.Warning && m.Message.Contains("what this run changed was saved on its own"));
+        Assert.Equal((TxState.None, 1), (s.TxState, s.LostTransactions));
+    }
+
+    /// <summary>A procedure that ends the transaction: the text does not show it, so only the read's word decides what is said.</summary>
+    static void EndsInAProcedure(Rig rig) => rig.Provider.Handler = (cmd, _) =>
+    {
+        if (cmd.CommandText.Contains("EXEC finish")) cmd.Fake.TxDepth = 0;
+        return Task.FromResult(FakeResult.None);
+    };
+
+    /// <summary>The word of such a read is about the transaction it ran in. One begun since, with BEGIN in a run or with the button, is not said to be lost when it ends.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_reads_word_about_one_transaction_is_not_told_of_the_next(bool button)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        await s.ExecLock.WaitAsync(); // something that has the tab, reads the state and leaves the read's word where it is
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
+        await rig.Sessions.RefreshTxStateAsync(s, s.Pinned!, CancellationToken.None);
+        s.ExecLock.Release();
+        var lost = s.LostTransactions;
+        if (button) await rig.Sessions.TxAsync(s.Id, "begin", default);
+        else await rig.Done(rig.Run(s, "BEGIN TRAN"));
+        Assert.Equal(TxState.Open, s.TxState);
+        EndsInAProcedure(rig);
+        var ends = rig.Run(s, "EXEC finish");
+        Assert.Equal(ExecState.Done, (await rig.Done(ends)).State);
+        Assert.Equal(TxState.None, s.TxState);
+        Assert.DoesNotContain(rig.Messages(ends), m => m.Severity == Severity.Warning);
+        Assert.Equal(lost, s.LostTransactions);
+    }
+
+    /// <summary>A read that failed for a reason that left the transaction alone (a lock not given in time): the run that has the tab finds it open, and nobody is told of a loss, then or when it ends.</summary>
+    [Fact]
+    public async Task A_transaction_that_outlived_a_failed_read_beside_a_run_is_not_told_as_lost()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn("UPDATE a", async (_, _) => { await goOn.Task; return FakeResult.None; });
+        var update = rig.Run(s, "UPDATE a SET v = 1");
+        await rig.Entered.Task.WaitAsync(Wait);
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        goOn.SetResult();
+        await rig.Done(update);
+        Assert.Equal(TxState.Open, s.TxState);
+        EndsInAProcedure(rig);
+        var ends = rig.Run(s, "EXEC finish");
+        Assert.Equal(ExecState.Done, (await rig.Done(ends)).State);
+        Assert.DoesNotContain(rig.Messages(update).Concat(rig.Messages(ends)), m => m.Severity == Severity.Warning);
+        Assert.Equal(0, s.LostTransactions);
+    }
+
     /// <summary>
     /// A tab closed while a background read (a definition, row counts) holds it: the close stops the read instead of waiting
     /// for its deadline, and closes the connection after it, not under it. TiDB's pinned read and a file database's read.
@@ -1205,6 +1563,53 @@ public class CancelRecoveryTests
         Assert.Equal((0, TxState.None, ConnectionState.Open), (ran, s.TxState, Assert.Single(rig.Provider.Opened).State));
         Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State);
         Assert.Equal(1, ran);
+    }
+
+    /// <summary>No transaction was open when the failed run began: it opened the one the waiting run was sent into itself.</summary>
+    [Theory]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0\nGO\nDEADLOCK", false, true)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; DEADLOCK", false, true)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0\nGO\nDEADLOCK", true, true)] // the connection goes with it
+    [InlineData("DEADLOCK", false, false)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT\nGO\nSELECT 'DEADLOCK'", false, false)] // it ended its own: the next one never was in it
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT; SELECT 'DEADLOCK'", false, false)]
+    [InlineData("BEGIN TRY BEGIN TRAN; UPDATE t SET v = 0; COMMIT; SELECT 'DEADLOCK' END TRY BEGIN CATCH ROLLBACK; THROW END CATCH", false, false)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT; BEGIN TRAN; SELECT 'DEADLOCK'", false, true)]
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0\nGO\nDEADLOCK", false, true)] // no BEGIN: the UPDATE began it
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0\nGO\nDEADLOCK", true, true)]
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; SET IMPLICIT_TRANSACTIONS OFF; UPDATE t SET v = 0\nGO\nDEADLOCK", false, false)]
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0; COMMIT\nGO\nUPDATE t SET v = 2\nGO\nDEADLOCK", false, true)] // after the COMMIT the next UPDATE began one
+    [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0", true, true)] // stopped before the BEGIN
+    [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0", false, false)] // the run went on, and the next one is in its transaction
+    [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0; COMMIT", true, false)]
+    public async Task A_run_that_waited_behind_one_that_lost_a_transaction_of_its_own_is_not_run_on_its_own(string sql, bool connectionGoes, bool refused)
+    {
+        await using var rig = new Rig();
+        var reader = new Querithm.Providers.SqlServer.SqlServerProvider();
+        rig.Provider.Moved = (text, after) => reader.MovesTables(text, after, null);
+        var s = rig.Open();
+        var (started, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var ran = 0;
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "UPDATE t SET v = 1") Interlocked.Increment(ref ran);
+            if (!cmd.CommandText.Contains("DEADLOCK")) return FakeResult.None;
+            started.TrySetResult();
+            await go.Task;
+            cmd.Fake.TxDepth = 0;
+            if (connectionGoes) cmd.Fake.Break();
+            throw new InvalidOperationException("deadlock victim");
+        };
+        var first = rig.Run(s, sql);
+        await started.Task.WaitAsync(Wait);
+        var waiting = rig.Run(s, "UPDATE t SET v = 1");
+        await rig.Until(() => rig.Notifier.Of<QueryQueuedEvent>().Any(q => q.ExecutionId == waiting));
+        go.SetResult();
+        Assert.Equal(ExecState.Failed, (await rig.Done(first)).State);
+        var done = await rig.Done(waiting);
+        Assert.Equal((refused ? ExecState.Failed : ExecState.Done, refused ? 0 : 1), (done.State, ran));
+        if (refused) Assert.Contains("nothing was run", done.Error!.Message);
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State); // asked for after it ended
     }
 
     [Fact]

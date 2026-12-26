@@ -98,6 +98,8 @@ public sealed class CassandraProvider : IDbProvider
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => connection.ChangeDatabaseAsync(database, ct);
     /// <summary>What the server last confirmed, also after the connection closed (D5): the tab's next connection opens there.</summary>
     public string? CurrentDatabase(DbConnection connection) => string.IsNullOrEmpty(connection.Database) ? null : connection.Database;
+    /// <summary>Nothing but the keyspace, which Core follows as the database: consistency, paging and tracing go with each request.</summary>
+    public SessionTrace LeavesOnSession(string text) => SessionTrace.None;
     public Task ValidateAsync(DbConnection connection, CancellationToken ct) => ((CassandraConnection)connection).ValidateAsync(ct);
     /// <summary>The server names no session that a statement could be found by.</summary>
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(null);
@@ -173,6 +175,9 @@ public sealed class CassandraProvider : IDbProvider
     public bool IsCancelError(Exception error) => CassandraErrors.IsCancel(error);
     public bool OutcomeUnknown(Exception ex) => CassandraErrors.OutcomeUnknown(ex);
     public bool OutcomeKnown(Exception ex) => CassandraErrors.OutcomeKnown(ex);
+    /// <summary>Its client sees whether a byte came back, and says the same itself (<see cref="CassandraTls.NoAnswerThroughTunnel"/>).</summary>
+    public bool ServerAnswered(Exception ex) => true;
+    public void RunsThroughTunnel(DbConnection connection, Func<bool> tunnelAlive) => ((CassandraConnection)connection).TunnelAlive = tunnelAlive;
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => CassandraErrors.Translate(ex);
     public TlsCertError? ClassifyTlsCertificateError(Exception ex, Profile profile) => CassandraErrors.CertificateError(ex, profile, Engine.Cassandra);
 

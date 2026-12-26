@@ -30,6 +30,8 @@ public static class ResultSources
     {
         /// <summary>A table is named without its schema: the user's default schema decides which one it is.</summary>
         public bool Bare { get; init; }
+        /// <summary>The tables it names so, as the metadata has them.</summary>
+        public IReadOnlyDictionary<long, (string? Schema, string Name)>? BareTables { get; init; }
         /// <summary>
         /// No earlier statement of the batch can have returned rows of its own (a trigger's SELECT), and each earlier set has columns
         /// the result can be compared with, so the set is this statement's.
@@ -90,7 +92,7 @@ public static class ResultSources
     /// <summary>How the batch's result sets match its statements: see <see cref="BatchResults"/>. Null when it is not read.</summary>
     public static BatchResults? Results(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
         Sets(batchText, snapshot) is not { } batch ? null
-            : new BatchResults(batch.Open == null && !batch.MayEnd ? batch.Sets.Count : null, resultInBatch < 0 || resultInBatch >= batch.Sets.Count || batch.Sets[resultInBatch].Firm);
+            : new BatchResults(batch.Open == null && !batch.MayEnd ? batch.Sets.Count : null, resultInBatch < 0 || resultInBatch >= batch.Sets.Count || batch.Sets[resultInBatch].Firm) { Known = batch.Sets.Count };
 
     /// <summary>The statement of data result set <paramref name="resultInBatch"/> names a table without its schema (or is not read).</summary>
     public static bool ReadsBareTable(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
@@ -103,6 +105,13 @@ public static class ResultSources
     /// </summary>
     public static string? NamesAfterACreate(string batchText, SchemaSnapshot snapshot, int resultInBatch, bool inDoubt) =>
         Sets(batchText, snapshot) is { } batch && resultInBatch >= 0 && resultInBatch < batch.Sets.Count && (inDoubt || !DefaultIsDbo(snapshot)) ? batch.Sets[resultInBatch].Made : null;
+
+    /// <summary>
+    /// The tables that data result set <paramref name="resultInBatch"/>'s statement names without a schema, where the user's default schema is not
+    /// dbo or not known (<see cref="TracedOrigins.Bare"/>): one made there by another session, or by a procedure, is read in their place.
+    /// </summary>
+    public static IReadOnlyDictionary<long, (string? Schema, string Name)>? TakenFirst(string batchText, SchemaSnapshot snapshot, int resultInBatch) =>
+        !DefaultIsDbo(snapshot) && Sets(batchText, snapshot) is { } batch && resultInBatch >= 0 && resultInBatch < batch.Sets.Count ? batch.Sets[resultInBatch].BareTables : null;
 
     static readonly SchemaSnapshot Nothing = new() { ProfileId = "", Database = "", Fks = [], Objects = [] };
 
@@ -165,10 +174,12 @@ public static class ResultSources
         var tokens = SqlLexer.Lex(batchText).Tokens;
         ReadOnlySpan<char> Text(int i) => batchText.AsSpan(tokens[i].Start, tokens[i].Length);
         bool Is(int i, string word) => Text(i).Equals(word, StringComparison.OrdinalIgnoreCase);
+        var into = new BatchMoves.IntoReader(batchText, tokens);
         for (var i = 0; i < tokens.Count; i++)
         {
+            into.Read(i);
             if (makes && (Is(i, "EXEC") || Is(i, "EXECUTE"))) return true;
-            if (makes && i + 1 < tokens.Count && (Is(i, "TABLE") && i > 0 && Is(i - 1, "CREATE") || Is(i, "INTO") && i > 0 && !Is(i - 1, "INSERT") && !Is(i - 1, "MERGE"))
+            if (makes && i + 1 < tokens.Count && (Is(i, "TABLE") && i > 0 && Is(i - 1, "CREATE") || tokens[i].Kw == "INTO" && into.MakesATable)
                 && !Text(i + 1).TrimStart('[').TrimStart('"').StartsWith("#") && !Text(i + 1).StartsWith("@")) return true;
             if (Is(i, "SETUSER") || Is(i, "DEFAULT_SCHEMA") || Is(i, "VIEW") || Is(i, "SYNONYM") || Is(i, "TRANSFER")) return true;
             if (Text(i).Contains("sp_setapprole", StringComparison.OrdinalIgnoreCase) || Text(i).Contains("sp_rename", StringComparison.OrdinalIgnoreCase)) return true;
@@ -435,8 +446,9 @@ public static class ResultSources
         public bool AnotherTime;
         /// <summary>Why a table of another database or a linked server is not this snapshot's.</summary>
         public string? Elsewhere;
-        /// <summary>A table is named without its schema.</summary>
+        /// <summary>A table is named without its schema; the ones the snapshot has.</summary>
         public bool Bare;
+        public Dictionary<long, (string? Schema, string Name)>? BareTables;
         /// <summary>A table named in FROM that the snapshot does not hold at all: created since it was read, or mistyped.</summary>
         public string? Missing;
     }
@@ -444,7 +456,7 @@ public static class ResultSources
     static Set Project(QuerySpecification qs, HashSet<string> ctes, SchemaIndex index, string? database)
     {
         var notes = new Notes();
-        return Project(qs, ctes, index, database, notes) with { Bare = notes.Bare };
+        return Project(qs, ctes, index, database, notes) with { Bare = notes.Bare, BareTables = notes.BareTables };
     }
 
     static Set Project(QuerySpecification qs, HashSet<string> ctes, SchemaIndex index, string? database, Notes notes)
@@ -611,6 +623,7 @@ public static class ResultSources
                 }
                 notes.Bare |= schema == null;
                 var obj = Find(index, schema, name, out var several);
+                if (schema == null && obj != null) (notes.BareTables ??= [])[obj.Id] = (null, name);
                 if (several) notes.Ambiguous ??= name;
                 // Not a table or view of the snapshot, nor anything else it knows by that name (a synonym, a function), nor
                 // a system view: the table may have been created after the snapshot was read.

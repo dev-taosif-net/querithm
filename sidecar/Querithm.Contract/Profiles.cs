@@ -223,6 +223,8 @@ public sealed record ProfileTestResult
     /// With <see cref="ProfileTestParams.ListDatabases"/> on a test that connected: the databases this login may open, the
     /// user's first and the server's own after (at most <c>TestDatabaseList.MaxListed</c>, each name one profile.save
     /// accepts). Null when not asked for, or when the list could not be read (<see cref="DatabasesNote"/> says why).
+    /// Also on a test that failed for the profile's database alone, where the engine has another one to read the list from
+    /// (PostgreSQL, CockroachDB): the note says so.
     /// </summary>
     public DatabaseInfo[]? Databases { get; init; }
     /// <summary>Why <see cref="Databases"/> is missing or shortened (the engine has one database per connection, no permission, a timeout).</summary>

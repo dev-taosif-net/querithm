@@ -105,10 +105,16 @@ public class ProviderConnectionBuildTests
         Assert.Equal((null, null), new PostgresProvider().SessionOptionsSql(new ExecuteOptions { StatisticsIo = true, StatisticsTime = true }));
     }
 
+    const string AnsweredCommit = "COMMIT TRANSACTION; SELECT 1";
+
     static async Task<List<string>> Statements(ITransactionControl tx)
     {
         var seen = new List<string>();
-        var c = new Fakes.FakeDbConnection((cmd, _) => { seen.Add(cmd.CommandText); return Task.FromResult(Fakes.FakeResult.None); });
+        var c = new Fakes.FakeDbConnection((cmd, _) =>
+        {
+            seen.Add(cmd.CommandText);
+            return Task.FromResult(cmd.CommandText == AnsweredCommit ? Fakes.FakeResult.Value(1) : Fakes.FakeResult.None);
+        });
         await tx.BeginAsync(c, default);
         await tx.SavepointAsync(c, "q_sp", default);
         await tx.RollbackToSavepointAsync(c, "q_sp", default);
@@ -124,7 +130,7 @@ public class ProviderConnectionBuildTests
     {
         // Phase D0b: one provider-owned API. A commit fails when the server already ended the transaction (never reported
         // as committed); a rollback is a no-op when nothing is open.
-        Assert.Equal(["BEGIN TRANSACTION", "SAVE TRANSACTION q_sp", "ROLLBACK TRANSACTION q_sp", "COMMIT TRANSACTION", "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", "<no read only>"],
+        Assert.Equal(["BEGIN TRANSACTION", "SAVE TRANSACTION q_sp", "ROLLBACK TRANSACTION q_sp", AnsweredCommit, "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION", "<no read only>"],
             await Statements(new SqlServerProvider().Transactions));
         Assert.Equal(["BEGIN", "SAVEPOINT q_sp", "ROLLBACK TO SAVEPOINT q_sp", "RELEASE SAVEPOINT q_sp", "COMMIT", "ROLLBACK", "BEGIN TRANSACTION READ ONLY", "<read only>"],
             await Statements(new PostgresProvider().Transactions));

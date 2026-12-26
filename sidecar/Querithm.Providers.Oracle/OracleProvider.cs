@@ -80,6 +80,7 @@ public sealed class OracleProvider : IDbProvider
         AuthKinds = [AuthKind.Password], Locations = [LocationKind.Server],
         // Unquoted names fold to upper case and the dictionary holds the folded names: matching is exact (D0e).
         NameMatch = StringComparer.Ordinal,
+        ReadsHoldNoTable = true,
     };
 
     /// <summary>
@@ -235,15 +236,29 @@ public sealed class OracleProvider : IDbProvider
     public bool ChangesNames(string batchText, SchemaSnapshot? snapshot) =>
         Querithm.Intelligence.PgSql.Structure.NameChanges.MoveNames(batchText, OracleResultSources.Code) || OracleResultSources.MovesPublicSynonym(batchText, snapshot);
 
-    public async Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct)
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
     {
         var cmd = (OracleCommand)command;
         cmd.BindByName = true;
-        cmd.CommandText = "SELECT COUNT(*) FROM all_objects WHERE owner = :s AND object_name = :t AND object_id = :i AND object_type = 'TABLE'";
-        cmd.Parameters.Add(new OracleParameter("s", schema));
-        cmd.Parameters.Add(new OracleParameter("t", table));
-        cmd.Parameters.Add(new OracleParameter("i", OracleDbType.Int64) { Value = objectId });
-        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is decimal and not 0;
+        // A new table and a renamed one both have a new LAST_DDL_TIME, in whole seconds: one made in the second the rows were read in may pass.
+        cmd.CommandText = $"""
+            SELECT (SELECT COUNT(*) FROM all_objects WHERE owner = :s AND object_name = :t AND object_id = :i AND object_type = 'TABLE'),
+                   {(rows.Bare == null ? "0" : "(SELECT COUNT(*) FROM all_objects WHERE owner = :bs AND object_name = :bt AND object_type IN ('TABLE', 'VIEW', 'SYNONYM'))")},
+                   {(rows.ReadAgo == null ? "0" : "(SELECT ROUND((SYSDATE - last_ddl_time) * 86400000) + MOD(EXTRACT(SECOND FROM SYSTIMESTAMP), 1) * 1000 FROM all_objects WHERE owner = :s AND object_name = :t AND object_id = :i AND object_type = 'TABLE')")}
+            FROM dual
+            """;
+        cmd.Parameters.Add(new OracleParameter("s", rows.Schema));
+        cmd.Parameters.Add(new OracleParameter("t", rows.Table));
+        cmd.Parameters.Add(new OracleParameter("i", OracleDbType.Int64) { Value = rows.ObjectId });
+        if (rows.Bare is { } bare)
+        {
+            cmd.Parameters.Add(new OracleParameter("bs", bare.Schema));
+            cmd.Parameters.Add(new OracleParameter("bt", bare.Name));
+        }
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        if (!await r.ReadAsync(ct).ConfigureAwait(false) || r.GetDecimal(0) == 0) return rows.Replaced;
+        if (r.GetDecimal(1) != 0) return rows.Taken($"{rows.Bare!.Value.Schema}.{rows.Bare.Value.Name}");
+        return rows.ReadAgo is { } ago && r.GetDecimal(2) < (decimal)ago.TotalMilliseconds ? rows.Newer : null;
     }
 
     public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : OracleResultSources.MovesTables(batchText);
@@ -301,6 +316,9 @@ public sealed class OracleProvider : IDbProvider
 
     /// <summary>A set operator (MINUS too), the same table twice, a database link, a synonym for a remote object.</summary>
     public string? ResultEditRefusal(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => OracleResultSources.EditRefusal(batchText, snapshot);
+
+    /// <summary>No <see cref="IDbProvider.ResetAsync"/>: ODP.NET offers none, and nothing Oracle runs as SQL undoes every ALTER SESSION.</summary>
+    public SessionTrace LeavesOnSession(string text) => OracleLanguageService.SessionTraceOf(text);
 
     public async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {

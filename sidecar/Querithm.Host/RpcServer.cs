@@ -159,25 +159,41 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     /// <summary>After the deadline, how long the call may take to stop before the RPC answers anyway (its connection is closed or broken by then).</summary>
     static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(10);
 
-    Task<T> Interactive<T>(string what, Func<CancellationToken, Task<T>> work) => Bounded(what, InteractiveDeadline, work);
+    /// <param name="on">The session the call works on: its engine words a driver's error (<see cref="Worded{T}"/>).</param>
+    Task<T> Interactive<T>(string what, Func<CancellationToken, Task<T>> work, string? on = null) => Worded(on, () => Bounded(what, InteractiveDeadline, work));
     Task Interactive(string what, Func<CancellationToken, Task> work) => Bounded(what, InteractiveDeadline, async ct => { await work(ct).ConfigureAwait(false); return true; });
+
+    /// <summary>
+    /// A driver's error of a call on the session <paramref name="on"/> reaches the user in the words a run shows for it
+    /// (<see cref="Core.Sessions.DriverText"/>), as does what Test connection reports.
+    /// </summary>
+    async Task<T> Worded<T>(string? on, Func<Task<T>> call)
+    {
+        var provider = on == null ? null : s.Sessions.All.FirstOrDefault(x => x.Id == on)?.Provider; // before the call: the tab may close under it
+        try { return await call().ConfigureAwait(false); }
+        catch (Exception ex) when (provider != null)
+        {
+            Core.Sessions.DriverText.Keep(provider, ex);
+            throw;
+        }
+    }
 
     /// <summary>
     /// An interactive call (the <see cref="InteractiveDeadline"/>) that <c>meta.cancel</c> with
     /// <paramref name="cancelId"/> also stops (the status bar's Cancel): the RPC then answers <c>cancelled</c> at most
     /// <see cref="StopGrace"/> later. A null id: the deadline alone.
     /// </summary>
-    async Task<T> Interactive<T>(string what, string? cancelId, Func<CancellationToken, Task<T>> work)
+    async Task<T> Interactive<T>(string what, string? cancelId, Func<CancellationToken, Task<T>> work, string? on = null)
     {
         using var call = s.Calls.Begin(cancelId);
-        return await Bounded(what, InteractiveDeadline, work, call).ConfigureAwait(false);
+        return await Worded(on, () => Bounded(what, InteractiveDeadline, work, call)).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Runs <paramref name="work"/> with a token that fires at <paramref name="deadline"/> (or when <paramref name="call"/>
     /// is cancelled). The driver then cancels its command (Npgsql and MySqlConnector break the connection after their
     /// cancellation timeout; on SQL Server the metadata path closes a connection whose cancel is not acknowledged,
-    /// ObjectService, which does not end SMO's synchronous reads: SqlServerScripter cancels those); the RPC answers with <c>timeout</c> (or <c>cancelled</c>) at most <see cref="StopGrace"/> later even
+    /// ObjectService; SMO's synchronous reads run on a connection of their own); the RPC answers with <c>timeout</c> (or <c>cancelled</c>) at most <see cref="StopGrace"/> later even
     /// if the call has not stopped.
     /// </summary>
     static async Task<T> Bounded<T>(string what, TimeSpan deadline, Func<CancellationToken, Task<T>> work, CallCancellation.Call? call = null)
@@ -221,7 +237,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     internal static Core.QuerithmException Cancelled(string what) => new("cancelled", $"{what} was cancelled.");
 
     internal static Core.QuerithmException TimedOut(string what, TimeSpan deadline) => new("timeout",
-        $"{what} did not finish within {Describe(deadline)}: the server did not answer (a lock held by another session, a server that stopped responding, or this tab's connection busy with a long query). Try again, or check the server.");
+        $"{what} did not finish within {Describe(deadline)}: the server did not answer (a lock held by another session or by this tab's own transaction, a server that stopped responding, or this tab's connection busy with a long query). Try again, or check the server.");
 
     static string Describe(TimeSpan t) => t.TotalMinutes >= 1 && t.Seconds == 0 ? $"{t.TotalMinutes:0} min" : $"{t.TotalSeconds:0} s";
 
@@ -370,8 +386,9 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public async Task ProfileDelete(ProfileRef p)
     {
         if (string.IsNullOrEmpty(p?.ProfileId)) throw QuerithmException.Invalid("profile.delete needs a profileId.");
-        await CloseProfileSessionsAsync(p.ProfileId, () => new QuerithmException("profileBusy",
-            "A tab on this connection has an open transaction or a running query. Commit or roll back (or cancel the query) first, then delete the profile."));
+        await CloseProfileSessionsAsync(p.ProfileId, "profileBusy",
+            "A tab on this connection has an open transaction or a running query. Commit or roll back (or cancel the query) first, then delete the profile.",
+            "Querithm is still reading from a tab on this connection (a metadata refresh or a data compare). Wait until that is done, or close the tab, then delete the profile.");
         await s.Monitors.StopForProfileAsync(p.ProfileId);
         s.Sessions.ForgetProfile(p.ProfileId);
         s.Sessions.ForgetProdConfirms(p.ProfileId);
@@ -415,7 +432,21 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
             if (Core.Sessions.ProfileRules.LocationOf(profile) == LocationKind.File && (p.FileGrant is not { } g || g.GrantId != profile.File?.GrantId))
                 return new ProfileTestResult { Ok = false, Error = "Pick the database file first (no access to it was granted).", ElapsedMs = sw.Elapsed.TotalMilliseconds };
             if (p.FileGrant != null) Core.Logging.LogScrubber.RegisterPath(p.FileGrant.Path);
-            await using var conn = await s.Sessions.OpenConnectionAsync(profile, provider, p.Secret, p.SshSecret, profile.DatabaseDefault, cts.Token, tunnel, file: p.FileGrant);
+            Task<System.Data.Common.DbConnection> Open(string? database) => s.Sessions.OpenConnectionAsync(profile, provider, p.Secret, p.SshSecret, database, cts.Token, tunnel, file: p.FileGrant);
+            System.Data.Common.DbConnection opened;
+            try { opened = await Open(profile.DatabaseDefault); }
+            catch (Exception ex) when (p.ListDatabases && provider.ListingDatabaseAfter(ex) is { } other)
+            {
+                // The list is for the user who does not know the name: it comes with the refusal, read from a database this login may enter.
+                var elsewhere = await ListFromAsync(provider, () => Open(other), cts.Token);
+                return new ProfileTestResult
+                {
+                    Ok = false, Error = Core.Logging.LogScrubber.Scrub(Core.Sessions.DriverText.Of(provider, ex)), ElapsedMs = sw.Elapsed.TotalMilliseconds, Notes = notes.ToArray(),
+                    Databases = elsewhere?.Databases,
+                    DatabasesNote = elsewhere?.Databases == null ? null : string.Join(" ", new[] { $"The list of databases was read from {other}: choose one this login may open.", elsewhere.Note }.OfType<string>()),
+                };
+            }
+            await using var conn = opened;
             var version = provider.ServerVersion(conn);
             var elapsed = sw.Elapsed.TotalMilliseconds;
             // The editor's Database list: read after the connect was timed, and never a reason for the test to fail.
@@ -435,10 +466,21 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
         }
         catch (Exception ex)
         {
-            var msg = ex is Core.QuerithmException ? ex.Message : provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+            var msg = Core.Sessions.DriverText.Of(provider, ex);
             return new ProfileTestResult { Ok = false, Error = QuerithmJsonRpc.Describe(ex, Core.Logging.LogScrubber.Scrub(msg)), ElapsedMs = sw.Elapsed.TotalMilliseconds, Notes = notes.ToArray() };
         }
         finally { tunnel?.Dispose(); }
+    }
+
+    /// <summary>The list through another database, or null: whatever goes wrong here, the test's own error is what the user needs.</summary>
+    static async Task<Core.Sessions.TestDatabaseList.Result?> ListFromAsync(Contract.Providers.IDbProvider provider, Func<Task<System.Data.Common.DbConnection>> open, CancellationToken ct)
+    {
+        try
+        {
+            await using var conn = await open();
+            return await Core.Sessions.TestDatabaseList.ReadAsync(provider, conn, ct);
+        }
+        catch (Exception) { return null; }
     }
 
     internal const string EndpointChangedMessage = "The connection settings changed: type the password again to test them.";
@@ -632,30 +674,44 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public async Task<GrantRevokeResult> GrantRevoke(GrantRevokeParams p)
     {
         if (string.IsNullOrEmpty(p?.ProfileId)) throw QuerithmException.Invalid("grant.revoke needs a profileId.");
-        var closed = await CloseProfileSessionsAsync(p.ProfileId, () => new QuerithmException("grantBusy",
-            "A tab on this file has an open transaction or a running query. Commit or roll back (or cancel the query) and close the tab first."));
+        var closed = await CloseProfileSessionsAsync(p.ProfileId, "grantBusy",
+            "A tab on this file has an open transaction or a running query. Commit or roll back (or cancel the query) and close the tab first.",
+            "Querithm is still reading from a tab on this file (a metadata refresh or a data compare). Wait until that is done, or close the tab, then try again.");
         s.Sessions.ForgetFileGrant(p.ProfileId);
         s.Objects.InvalidateCapabilities();
         return new GrantRevokeResult { ClosedSessions = closed };
     }
 
     /// <summary>
-    /// Closes every session of the profile, or none: refused with <paramref name="busy"/> while any has an open or unknown
-    /// transaction or a running query (the tab-close Commit / Roll back / Cancel prompt handles those first, §6 rule 5).
+    /// Closes every session of the profile, or none: refused with <paramref name="code"/> and <paramref name="users"/> while any
+    /// has an open or unknown transaction or a running query (the tab-close Commit / Roll back / Cancel prompt handles those
+    /// first, §6 rule 5), and with <paramref name="own"/> while Querithm's own work on one does not end.
     /// Each session's execution lock is taken before anything closes, so no query starts in between.
     /// </summary>
-    async Task<int> CloseProfileSessionsAsync(string profileId, Func<QuerithmException> busy)
+    async Task<int> CloseProfileSessionsAsync(string profileId, string code, string users, string own)
     {
         var locked = new List<Core.Sessions.Session>();
         var waited = System.Diagnostics.Stopwatch.StartNew();
+        // Looked up again after each wait: a tab opened meanwhile uses the profile too.
+        IEnumerable<Core.Sessions.Session> Open() => s.Sessions.All.Where(t => t.Profile.Id == profileId && !t.Closed);
+        bool InUse() => Open().Any(t => t.ActiveExecutionId != null || t.TxState != TxState.None);
         try
         {
-            // Looked up again after each wait: a tab opened meanwhile uses the profile too.
-            while (s.Sessions.All.FirstOrDefault(t => t.Profile.Id == profileId && !t.Closed && !locked.Contains(t)) is { } x)
+            // Every tab is asked before any is waited for: a query in the last one is said now, not after the first one's catalog read.
+            while (InUse())
             {
-                if (!await TakeIdleAsync(x, waited)) throw busy();
+                if (waited.Elapsed >= BusyGrace) throw new QuerithmException(code, users);
+                await Task.Delay(20);
+            }
+            while (Open().FirstOrDefault(t => !locked.Contains(t)) is { } x)
+            {
+                while (!await x.ExecLock.WaitAsync(BusyGrace))
+                {
+                    if (InUse()) throw new QuerithmException(code, users);
+                    if (waited.Elapsed >= OwnWorkLimit) throw new QuerithmException(code, own);
+                }
                 locked.Add(x);
-                if (x.ActiveExecutionId != null || x.TxState != TxState.None) throw busy();
+                if (x.ActiveExecutionId != null || x.TxState != TxState.None) throw new QuerithmException(code, users);
             }
             foreach (var x in locked)
             {
@@ -671,24 +727,14 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
         return locked.Count;
     }
 
+    /// <summary>What a run that just reported done may need to let go of its tab; a query or a transaction still there then is refused.</summary>
     static readonly TimeSpan BusyGrace = TimeSpan.FromMilliseconds(500);
 
-    /// <summary>How long closing a profile's tabs waits in all for Querithm's own work on them. Settable for tests.</summary>
-    internal TimeSpan OwnWorkLimit { get; set; } = TimeSpan.FromSeconds(10);
-
     /// <summary>
-    /// The tab's execution lock, or false for a running query or an open transaction: neither is waited for longer than a run that
-    /// just reported done needs to let go. Querithm's own read of the catalog holds the lock too, on a tab with one connection
-    /// (SQLite, DuckDB): the user sees nothing running then, so that one is waited for.
+    /// How long closing a profile's tabs waits in all for Querithm's own work on them: its read of the catalog holds the lock of
+    /// a tab with one connection (SQLite, DuckDB), and the user sees nothing running then. Settable for tests.
     /// </summary>
-    async Task<bool> TakeIdleAsync(Core.Sessions.Session x, System.Diagnostics.Stopwatch waited)
-    {
-        while (true)
-        {
-            if (await x.ExecLock.WaitAsync(BusyGrace)) return true;
-            if (x.ActiveExecutionId != null || x.TxState != TxState.None || waited.Elapsed >= OwnWorkLimit) return false;
-        }
-    }
+    internal TimeSpan OwnWorkLimit { get; set; } = TimeSpan.FromSeconds(10);
 
     public async Task SessionClose(SessionCloseParams p)
     {
@@ -697,9 +743,9 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
         s.Executions.CloseForSession(p.SessionId);
     }
 
-    public Task<ChangeDatabaseResult> SessionChangeDatabase(ChangeDatabaseParams p) => Interactive("Switching the database", ct => s.Sessions.ChangeDatabaseAsync(p, ct));
-    public Task<SessionState> SessionStateGet(SessionRef p) => Interactive("Reading the session state", ct => s.Sessions.StateAsync(p.SessionId, ct));
-    public Task<Capabilities> SessionCapabilities(SessionRef p) => Interactive("Reading what the server supports", ct => s.Objects.CapabilitiesAsync(p, ct));
+    public Task<ChangeDatabaseResult> SessionChangeDatabase(ChangeDatabaseParams p) => Interactive("Switching the database", ct => s.Sessions.ChangeDatabaseAsync(p, ct), p?.SessionId);
+    public Task<SessionState> SessionStateGet(SessionRef p) => Interactive("Reading the session state", ct => s.Sessions.StateAsync(p.SessionId, ct), p?.SessionId);
+    public Task<Capabilities> SessionCapabilities(SessionRef p) => Interactive("Reading what the server supports", ct => s.Objects.CapabilitiesAsync(p, ct), p?.SessionId);
 
     // ---- queries ----
     public Task<QueryExecuteResult> QueryExecute(QueryExecuteParams p) => Task.FromResult(s.Executions.Execute(p));
@@ -713,7 +759,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     }
 
     // ---- grid editing ----
-    public Task<RowTokensResult> DataRowTokens(RowTokensParams p) => Interactive("Reading the edited rows' versions", ct => s.DataEditor.RowTokensAsync(p, ct));
+    public Task<RowTokensResult> DataRowTokens(RowTokensParams p) => Interactive("Reading the edited rows' versions", ct => s.DataEditor.RowTokensAsync(p, ct), p?.SessionId);
     public Task<GridPreviewResult> DataPreviewPatch(GridPatchParams p) => Task.Run(() => s.DataEditor.Preview(p));
     public Task<GridApplyResult> DataApplyPatch(GridPatchParams p) => s.DataEditor.ApplyAsync(p);
 
@@ -724,45 +770,45 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<ImportCancelResult> ImportCancel(ImportJobRef p) => Task.FromResult(s.Imports.Cancel(p));
 
     // ---- schema compare ----
-    public Task<SchemaCompareResult> SchemaCompareRun(SchemaCompareParams p) => Bounded("The schema compare", LongDeadline, ct => s.SchemaCompare.RunAsync(p, ct));
+    public Task<SchemaCompareResult> SchemaCompareRun(SchemaCompareParams p) => Worded(p?.Source?.SessionId ?? p?.Target?.SessionId, () => Bounded("The schema compare", LongDeadline, ct => s.SchemaCompare.RunAsync(p!, ct)));
     public Task<CompareObjectSql> SchemaCompareObjectSql(CompareObjectParams p) => Task.Run(() => s.SchemaCompare.ObjectSql(p));
     public Task<SchemaMigrationResult> SchemaCompareMigrationSql(SchemaMigrationParams p) => Task.Run(() => s.SchemaCompare.MigrationSql(p));
-    public Task<SchemaModelFile> SchemaCompareExportModel(SchemaExportParams p) => Bounded("Exporting the schema model", LongDeadline, ct => s.SchemaCompare.ExportAsync(p, ct));
+    public Task<SchemaModelFile> SchemaCompareExportModel(SchemaExportParams p) => Worded(p?.SessionId, () => Bounded("Exporting the schema model", LongDeadline, ct => s.SchemaCompare.ExportAsync(p!, ct)));
 
     // ---- data compare ----
-    public Task<DataCompareStart> DataCompareStart(DataCompareParams p) => Interactive("Starting the data compare", ct => s.DataCompare.StartAsync(p, ct));
+    public Task<DataCompareStart> DataCompareStart(DataCompareParams p) => Interactive("Starting the data compare", ct => s.DataCompare.StartAsync(p, ct), p?.Source?.SessionId);
     public Task<CancelResult> DataCompareCancel(DataCompareRef p) => Task.FromResult(s.DataCompare.Cancel(p));
     public Task<DataSyncSqlResult> DataCompareSyncSql(DataSyncSqlParams p) => Task.Run(() => s.DataCompare.SyncSql(p));
 
     // ---- find usages / rename ----
     public Task<SymbolAtResult> RefactorSymbolAt(SymbolAtParams p) => Task.Run(() => s.Refactor.SymbolAt(p));
-    public Task<FindUsagesResult> RefactorFindUsages(FindUsagesParams p) => Bounded("Find usages", LongDeadline, ct => s.Refactor.FindUsagesAsync(p, ct));
-    public Task<RenamePreviewResult> RefactorPreviewRename(RenameParams p) => Bounded("The rename preview", LongDeadline, ct => s.Refactor.PreviewRenameAsync(p, ct));
+    public Task<FindUsagesResult> RefactorFindUsages(FindUsagesParams p) => Worded(p?.SessionId, () => Bounded("Find usages", LongDeadline, ct => s.Refactor.FindUsagesAsync(p!, ct)));
+    public Task<RenamePreviewResult> RefactorPreviewRename(RenameParams p) => Worded(p?.SessionId, () => Bounded("The rename preview", LongDeadline, ct => s.Refactor.PreviewRenameAsync(p!, ct)));
 
-    public Task<SessionState> TxBegin(SessionRef p) => Interactive("BEGIN", ct => s.Sessions.TxAsync(p.SessionId, "begin", ct));
+    public Task<SessionState> TxBegin(SessionRef p) => Interactive("BEGIN", ct => s.Sessions.TxAsync(p.SessionId, "begin", ct), p?.SessionId);
     // No deadline: a COMMIT cut short by one has an unknown outcome (SessionManager.TxEndLimit and the session's close bound them).
-    public Task<SessionState> TxCommit(SessionRef p) => s.Sessions.TxAsync(p.SessionId, "commit", OwnBound);
-    public Task<SessionState> TxRollback(SessionRef p) => s.Sessions.TxAsync(p.SessionId, "rollback", OwnBound);
+    public Task<SessionState> TxCommit(SessionRef p) => Worded(p?.SessionId, () => s.Sessions.TxAsync(p!.SessionId, "commit", OwnBound));
+    public Task<SessionState> TxRollback(SessionRef p) => Worded(p?.SessionId, () => s.Sessions.TxAsync(p!.SessionId, "rollback", OwnBound));
 
     // ---- metadata ----
-    public Task<DatabaseInfo[]> MetaDatabases(SessionRef p) => Interactive("Listing the databases", ct => s.Objects.DatabasesAsync(p, ct));
+    public Task<DatabaseInfo[]> MetaDatabases(SessionRef p) => Interactive("Listing the databases", ct => s.Objects.DatabasesAsync(p, ct), p?.SessionId);
     public Task<SchemaSnapshot> MetaSnapshot(SnapshotParams p) => Task.Run(() => s.Metadata.Snapshot(p));
     public Task<SnapObject[]> MetaObjects(ObjectsParams p) => Task.Run(() => s.Metadata.Objects(p));
     public Task<ColumnMatch[]> MetaColumns(ColumnsParams p) => Task.Run(() => s.Metadata.Columns(p));
     public Task<SnapFk[]> MetaForeignKeys(ForeignKeysParams p) => Task.Run(() => s.Metadata.ForeignKeys(p));
     public Task<JobRef> MetaRefresh(RefreshParams p) => Task.FromResult(s.Metadata.Refresh(p));
     public Task<ObjectDetails> MetaObjectDetails(ObjectDetailsParams p) => Task.Run(() => s.Metadata.Details(p));
-    public Task<DefinitionResult> MetaDefinition(DefinitionParams p) => Interactive("Reading the definition", p?.CancelId, ct => s.Objects.EditableDefinitionAsync(p!, ct));
-    public Task<Dependency[]> MetaDependencies(DefinitionParams p) => Interactive("Reading the dependencies", p?.CancelId, ct => s.Refactor.DependenciesAsync(p!, ct));
+    public Task<DefinitionResult> MetaDefinition(DefinitionParams p) => Interactive("Reading the definition", p?.CancelId, ct => s.Objects.EditableDefinitionAsync(p!, ct), p?.SessionId);
+    public Task<Dependency[]> MetaDependencies(DefinitionParams p) => Interactive("Reading the dependencies", p?.CancelId, ct => s.Refactor.DependenciesAsync(p!, ct), p?.SessionId);
     public Task<ObjectRef[]> MetaSearch(SearchParams p) => Task.Run(() => s.Metadata.Search(p));
-    public Task<SqlText> MetaScript(ScriptParams p) => Interactive("Scripting the object", p?.CancelId, ct => s.Objects.ScriptAsync(p!, ct));
-    public Task<RowCount[]> MetaRowCounts(RowCountsParams p) => Interactive("Loading row counts", p?.CancelId, ct => s.Objects.RowCountsAsync(p!, ct));
+    public Task<SqlText> MetaScript(ScriptParams p) => Interactive("Scripting the object", p?.CancelId, ct => s.Objects.ScriptAsync(p!, ct), p?.SessionId);
+    public Task<RowCount[]> MetaRowCounts(RowCountsParams p) => Interactive("Loading row counts", p?.CancelId, ct => s.Objects.RowCountsAsync(p!, ct), p?.SessionId);
     public Task<CancelResult> MetaCancel(CallCancelParams p) =>
         Task.FromResult(new CancelResult { Cancelled = s.Calls.Cancel(p?.CancelId ?? throw QuerithmException.Invalid("meta.cancel needs a cancelId.")) });
-    public Task<LinkedServersResult> MetaLinkedServers(SessionRef p) => Interactive("Listing linked servers", ct => s.Objects.LinkedServersAsync(Required(p, "meta.linkedServers"), ct));
-    public Task<LinkedCatalogInfo[]> MetaLinkedCatalogs(LinkedServerRef p) => Bounded("Listing linked server catalogs", LinkedServerDeadline, ct => s.Objects.LinkedCatalogsAsync(Required(p, "meta.linkedCatalogs"), ct));
-    public Task<LinkedTablesResult> MetaLinkedTables(LinkedTablesParams p) => Bounded("Listing linked server tables", LinkedServerDeadline, ct => s.Objects.LinkedTablesAsync(Required(p, "meta.linkedTables"), ct));
-    public Task<LinkedTestResult> MetaTestLinkedServer(LinkedServerRef p) => Bounded("Testing the linked server", LinkedServerDeadline, ct => s.Objects.TestLinkedServerAsync(Required(p, "meta.testLinkedServer"), ct));
+    public Task<LinkedServersResult> MetaLinkedServers(SessionRef p) => Interactive("Listing linked servers", ct => s.Objects.LinkedServersAsync(Required(p, "meta.linkedServers"), ct), p?.SessionId);
+    public Task<LinkedCatalogInfo[]> MetaLinkedCatalogs(LinkedServerRef p) => Worded(p?.SessionId, () => Bounded("Listing linked server catalogs", LinkedServerDeadline, ct => s.Objects.LinkedCatalogsAsync(Required(p, "meta.linkedCatalogs"), ct)));
+    public Task<LinkedTablesResult> MetaLinkedTables(LinkedTablesParams p) => Worded(p?.SessionId, () => Bounded("Listing linked server tables", LinkedServerDeadline, ct => s.Objects.LinkedTablesAsync(Required(p, "meta.linkedTables"), ct)));
+    public Task<LinkedTestResult> MetaTestLinkedServer(LinkedServerRef p) => Worded(p?.SessionId, () => Bounded("Testing the linked server", LinkedServerDeadline, ct => s.Objects.TestLinkedServerAsync(Required(p, "meta.testLinkedServer"), ct)));
 
     // ---- language ----
     public Task<CompletionItem[]> LangComplete(CompleteParams p) => s.Language.CompleteAsync(Required(p, "lang.complete"));
@@ -807,9 +853,9 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     public Task<QueryExecuteResult> PlanGet(PlanParams p) => Task.FromResult(s.Executions.Plan(p));
     // CPU-bound (up to 10 MB of text): off the RPC dispatcher thread.
     public Task<PlanParseResult> PlanParse(PlanParseParams p) => Task.Run(() => Core.Metadata.PlanParsing.Parse(s.Sessions.Providers, p));
-    public Task<TraceRef> TraceStart(TraceStartParams p) => Interactive("Starting the trace", ct => s.Trace.StartAsync(p, ct));
+    public Task<TraceRef> TraceStart(TraceStartParams p) => Interactive("Starting the trace", ct => s.Trace.StartAsync(p, ct), p?.SessionId);
     public Task TraceStop(TraceRef p) => s.Trace.StopAsync(p);
-    public Task<DebugAttachResult> DebugAttach(DebugAttachParams p) => Interactive("Starting the debugger (the call did not reach the function)", ct => s.Debug.AttachAsync(p, ct));
+    public Task<DebugAttachResult> DebugAttach(DebugAttachParams p) => Interactive("Starting the debugger (the call did not reach the function)", ct => s.Debug.AttachAsync(p, ct), p?.SessionId);
     public Task DebugSetBreakpoint(DebugBreakpointParams p) => Interactive("Setting the breakpoint", ct => s.Debug.SetBreakpointAsync(p, ct));
     public Task DebugDropBreakpoint(DebugBreakpointParams p) => Interactive("Removing the breakpoint", ct => s.Debug.DropBreakpointAsync(p, ct));
     public Task DebugStep(DebugStepParams p) => s.Debug.StepAsync(p, OwnBound);

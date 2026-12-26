@@ -96,7 +96,7 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
         catch (CassandraStoppedException ex) when (ex.MayHaveRun)
         {
             // A later page belongs to a read, whatever the caller said.
-            connection.Warn(_started || command.Writes == false ? CassandraErrors.Stopped : command.Writes == true ? CassandraErrors.StoppedWrite : CassandraErrors.StoppedMayWrite);
+            connection.Warn(_started || command.Writes == false ? CassandraErrors.Stopped : command.Writes == true ? CassandraErrors.StoppedWrite : CassandraErrors.StoppedMayWrite, outcome: true);
             throw;
         }
         catch (CassandraServerException ex)
@@ -105,16 +105,16 @@ internal sealed class CassandraPages(CassandraCommand command, CqlStatement stat
             ex.MayWrite = !_started && command.Writes != false;
             ex.Aggregates = command.AggregatePage > 0;
             // A Cancel at the same moment: the run then says "cancelled" and nothing of its error, so what the server said of the write is said here.
-            if (ex.MayWrite && ex.Code != CqlError.Unprepared && (command.StopRequested || ct.IsCancellationRequested)) connection.Warn(CassandraErrors.Translate(ex)[0].Message);
+            if (ex.MayWrite && ex.Code != CqlError.Unprepared && (command.StopRequested || ct.IsCancellationRequested)) connection.Warn(CassandraErrors.Translate(ex)[0].Message, outcome: true);
             throw;
         }
         catch (CassandraConnectionLostException ex) when (_started)
         {
-            throw new CassandraConnectionLostException("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", false, ex);
+            throw new CassandraConnectionLostException("The connection to the server was lost while the rows were being read. The rows shown are the ones that came before; the rest was not read.", false, ex) { TunnelClosed = ex.TunnelClosed };
         }
         catch (CassandraConnectionLostException ex) when (command.Batch && ex.MayHaveRun)
         {
-            throw new CassandraConnectionLostException($"{ex.Message} {CassandraErrors.PartOfBatch}", true, ex);
+            throw new CassandraConnectionLostException($"{ex.Message} {CassandraErrors.PartOfBatch}", true, ex) { TunnelClosed = ex.TunnelClosed };
         }
         // A reply came, so the statement ran, whatever the reply says. A later page belongs to a read.
         catch (CassandraProtocolException ex) { (ex.MayHaveRun, ex.Batch) = (!_started, command.Batch && !_started); throw; }
@@ -193,7 +193,7 @@ internal sealed class CassandraDataReader : DbDataReader
         // The row holds the current values only when there is one: a missing row answers with [applied] alone.
         if (!r.Bytes(out var applied)) return;
         _applied = applied is [1];
-        if (applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied);
+        if (applied is [0]) _command.Owner.Warn(_columns.Length > 1 ? CassandraErrors.NotAppliedShowsRow : CassandraErrors.NotApplied, outcome: true);
     }
 
     /// <summary>The characters of the texts read so far.</summary>
@@ -302,8 +302,8 @@ internal sealed class CassandraDataReader : DbDataReader
         // when the row could not be sent to the window, and that error asks for the statement to be run again.
         if (!_closed && _applied)
         {
-            if (_run.IsCancellationRequested || _command.StopRequested) _command.Owner.Warn(CassandraErrors.AppliedAnyway);
-            else if (!_taken) _command.Owner.Warn(CassandraErrors.AppliedNotShown);
+            if (_run.IsCancellationRequested || _command.StopRequested) _command.Owner.Warn(CassandraErrors.AppliedAnyway, outcome: true);
+            else if (!_taken) _command.Owner.Warn(CassandraErrors.AppliedNotShown, outcome: true);
         }
         _closed = true;
         Release();

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Sockets;
 using Microsoft.Extensions.Logging;
@@ -29,6 +30,77 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         readonly List<Ticket> _tickets = [];
         public long Refused;
         public volatile bool Dead;
+
+        readonly List<WeakReference<DbConnection>> _users = [];
+        int _opening;
+        bool _retired;
+
+        /// <summary>A connection is about to be opened through it, so it is not closed as unused. False = it just was: ask for another.</summary>
+        internal bool TryUse()
+        {
+            lock (_users)
+            {
+                if (_retired) return false;
+                _opening++;
+                return true;
+            }
+        }
+
+        /// <summary>The end of what <see cref="TryUse"/> began: the connection that runs through it, or null when the open failed.</summary>
+        internal void Used(DbConnection? opened)
+        {
+            ForgetClosed();
+            lock (_users)
+            {
+                _opening--;
+                if (opened != null) _users.Add(new(opened));
+            }
+        }
+
+        /// <summary>Takes it out of use when no connection runs or opens through it; its owner then disposes it.</summary>
+        internal bool TryRetire()
+        {
+            ForgetClosed();
+            lock (_users)
+            {
+                if (_opening > 0 || _users.Count > 0) return false;
+                return _retired = Dead = true;
+            }
+        }
+
+        /// <summary>The drivers are asked outside the lock; a connection that closed never opens again.</summary>
+        void ForgetClosed()
+        {
+            WeakReference<DbConnection>[] all;
+            lock (_users) all = [.. _users];
+            var gone = all.Where(static u => !u.TryGetTarget(out var c) || Closed(c)).ToHashSet();
+            if (gone.Count > 0) lock (_users) _users.RemoveAll(gone.Contains);
+        }
+
+        static bool Closed(DbConnection c)
+        {
+            try { return c.State is System.Data.ConnectionState.Closed or System.Data.ConnectionState.Broken; }
+            catch (InvalidOperationException) { return false; } // between two states (Npgsql): the next look tells
+        }
+
+        /// <summary>
+        /// Whether the SSH server gets to the target: the forward accepts every connection and closes it at once when it does not,
+        /// without a word (SSH.NET). True also when nothing was found out within <paramref name="limit"/>.
+        /// </summary>
+        internal async Task<bool> ReachesTargetAsync(TimeSpan limit, CancellationToken ct)
+        {
+            using var window = Expect();
+            using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            bound.CancelAfter(limit);
+            try
+            {
+                using var probe = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+                await probe.ConnectAsync(Local, bound.Token).ConfigureAwait(false);
+                return await probe.ReceiveAsync(new byte[1], SocketFlags.None, bound.Token).ConfigureAwait(false) > 0 || !Alive;
+            }
+            catch (OperationCanceledException) { return true; } // still open: somebody is there, and waits for the client to speak
+            catch (SocketException) { return !Alive; }
+        }
 
         public IPEndPoint Local => new(IPAddress.Loopback, (int)Forward.BoundPort);
         public bool Alive => !Dead && (Up?.Invoke() ?? (Client.IsConnected && Forward.IsStarted));
@@ -82,7 +154,8 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
     }
 
     readonly ConcurrentDictionary<string, Tunnel> _tunnels = new();
-    readonly SemaphoreSlim _gate = new(1, 1);
+    /// <summary>One for each tunnel, so an SSH server that does not answer holds up nobody else's. They stay: a few bytes for each address used.</summary>
+    readonly ConcurrentDictionary<string, SemaphoreSlim> _gates = new();
 
     /// <summary>Test seam: who owns a connection's client end. A test answers null, "the OS cannot tell", as on macOS.</summary>
     internal Func<IPEndPoint, IPEndPoint, bool?> IsOwn { get; set; } = PeerOwnership.IsOwnConnection;
@@ -119,7 +192,8 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
     {
         var key = KeyOf(p, targetHost, targetPort);
         if (_tunnels.TryGetValue(key, out var t) && t.Alive) return t;
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        var gate = _gates.GetOrAdd(key, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (_tunnels.TryGetValue(key, out t) && t.Alive) return t;
@@ -132,7 +206,7 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
             _tunnels[key] = t;
             return t;
         }
-        finally { _gate.Release(); }
+        finally { gate.Release(); }
     }
 
     /// <summary>A tunnel of its own (profile tests): not shared, closed by the caller.</summary>
@@ -365,6 +439,18 @@ public sealed class SshTunnelManager(KnownHosts known, ILogger log) : IAsyncDisp
         {
             _tunnels.TryRemove(key, out _);
             t.Dispose();
+        }
+    }
+
+    /// <summary>Closes the tunnels no connection runs or opens through, but for those of the profiles <paramref name="keep"/> names (a tab is open).</summary>
+    internal void CloseUnused(Func<string, bool> keep)
+    {
+        foreach (var (key, t) in _tunnels)
+        {
+            if (keep(t.ProfileId) || !t.TryRetire()) continue;
+            _tunnels.TryRemove(new KeyValuePair<string, Tunnel>(key, t));
+            t.Dispose();
+            log.LogInformation("SSH tunnel for {Profile} closed: nothing uses it any more", t.ProfileId);
         }
     }
 

@@ -138,6 +138,40 @@ public class ProfileDeleteTests
         Assert.DoesNotContain(host.Services.Sessions.All, x => x.Profile.Id == p.Id);
     }
 
+    /// <summary>The tabs were taken in turn, so a query in the second one was reported only after the first one's catalog read (up to 10 s).</summary>
+    [Theory]
+    [MemberData(nameof(TestEngines.All), MemberType = typeof(TestEngines))]
+    public async Task A_query_or_a_transaction_in_another_tab_refuses_the_delete_without_waiting_for_querithms_own_read(Engine engine)
+    {
+        var (host, p) = await Rig(engine);
+        await using var _ = host;
+        host.Rpc.OwnWorkLimit = TimeSpan.FromHours(1);
+        await Open(host, p);
+        await Open(host, p);
+        var tabs = host.Services.Sessions.All.Where(x => x.Profile.Id == p.Id).ToArray(); // in the order the delete takes them
+        var (reading, later) = (tabs[0], tabs[1].Id);
+        await reading.ExecLock.WaitAsync(); // the catalog read
+        await host.Rpc.TxBegin(new SessionRef { SessionId = later });
+        Task Delete() => host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id }).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var ex = await Assert.ThrowsAsync<QuerithmException>(Delete);
+        Assert.StartsWith("A tab on this connection has an open transaction or a running query", ex.Message);
+        await host.Rpc.TxRollback(new SessionRef { SessionId = later });
+
+        var gate = new TaskCompletionSource();
+        host.Provider.Handler = async (cmd, ct) => { if (cmd.CommandText.Contains("slow", StringComparison.Ordinal)) await gate.Task.WaitAsync(ct); return FakeResult.None; };
+        // It starts while the delete already waits for the first tab.
+        var deleting = Delete();
+        await Task.Delay(TimeSpan.FromMilliseconds(100));
+        Assert.False(deleting.IsCompleted);
+        var exec = await host.Rpc.QueryExecute(new QueryExecuteParams { SessionId = later, Sql = "SELECT 'slow'" });
+        ex = await Assert.ThrowsAsync<QuerithmException>(() => deleting);
+        Assert.StartsWith("A tab on this connection has an open transaction or a running query", ex.Message);
+        gate.SetResult();
+        await host.Notifier.WaitDone(exec.ExecutionId!);
+        reading.ExecLock.Release();
+        Assert.NotNull(host.Services.Profiles.Get(p.Id));
+    }
+
     /// <summary>Work of Querithm's own that does not end within the limit: refused, and nothing changed.</summary>
     [Fact]
     public async Task Deleting_does_not_wait_for_querithms_own_work_without_end()
@@ -150,6 +184,8 @@ public class ProfileDeleteTests
         await session.ExecLock.WaitAsync();
         var ex = await Assert.ThrowsAsync<QuerithmException>(() => host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id }));
         Assert.Equal("profileBusy", ex.Code);
+        // Nothing of the user's runs, so it is not called a running query.
+        Assert.StartsWith("Querithm is still reading from a tab on this connection", ex.Message);
         Assert.NotNull(host.Services.Profiles.Get(p.Id));
         session.ExecLock.Release();
         await host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id });

@@ -260,6 +260,8 @@ public sealed class ClickHouseProvider : IDbProvider
     }
 
     public string? CurrentDatabase(DbConnection connection) => string.IsNullOrEmpty(connection.Database) ? null : connection.Database;
+    /// <summary>Nothing: each statement is a request of its own, without a session id (<c>UseSession</c> is off), so a SET ends with it.</summary>
+    public SessionTrace LeavesOnSession(string text) => SessionTrace.None;
     public string ServerVersion(DbConnection connection) => "ClickHouse " + ((connection as ClickHouseHttpConnection)?.Version ?? "");
     /// <summary>HTTP has no session id: each statement is identified by its query id instead.</summary>
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(null);
@@ -313,6 +315,8 @@ public sealed class ClickHouseProvider : IDbProvider
     }
 
     public bool OutcomeKnown(Exception ex) => !OutcomeUnknown(ex) && (Find<ClickHouseServerException>(ex) != null || NeverSent(ex));
+
+    public bool ServerAnswered(Exception ex) => Find<ClickHouseServerException>(ex) != null;
 
     static bool NeverSent(Exception ex) =>
         Find<ClickHouseConnectException>(ex) != null || FindTls(ex) != null

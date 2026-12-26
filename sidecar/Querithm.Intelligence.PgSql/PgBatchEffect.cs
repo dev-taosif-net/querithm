@@ -1,4 +1,5 @@
 using Querithm.Contract.Providers;
+using Querithm.Intelligence.PgSql.Completion;
 
 namespace Querithm.Intelligence.PgSql;
 
@@ -64,20 +65,35 @@ static class PgBatchEffect
             effect.Begin(); // the server still waits for the COMMIT, which has nothing left to keep
         }
         else if (cockroach && Is(words, 0, "RELEASE")) effect.MayEnd(); // of any name it commits with force_savepoint_restart on
-        else effect.Statement(Of(words, cockroach, 0));
+        else effect.Statement(Of(words, cockroach, effect.Catalog, 0));
     }
 
-    static WriteEffect Of(List<PgToken> words, bool cockroach, int depth)
+    /// <summary>
+    /// A function of the user's that the statement calls: <c>f(…)</c> or <c>s.f(…)</c>. Its volatility is not in the cache: one
+    /// declared STABLE or IMMUTABLE writes nothing, and what is told of it ("if this statement writes") holds for it too.
+    /// </summary>
+    static bool CallsFunction(List<PgToken> words, CatalogNames? catalog)
+    {
+        static bool Named(PgToken t) => t.Kind is PgTokenKind.Word or PgTokenKind.QuotedIdent;
+        static string Name(PgToken t) => t.Kind == PgTokenKind.QuotedIdent ? PgIdent.UnquoteDoubleQuoted(t.Text) : t.Text.ToLowerInvariant();
+        if (catalog == null) return false;
+        for (var i = 1; i < words.Count; i++)
+            if (words[i] is { Kind: PgTokenKind.Punct, Text: "(" } && Named(words[i - 1])
+                && catalog.IsFunction(i >= 3 && words[i - 2].Text == "." && Named(words[i - 3]) ? Name(words[i - 3]) : null, Name(words[i - 1]))) return true;
+        return false;
+    }
+
+    static WriteEffect Of(List<PgToken> words, bool cockroach, CatalogNames? catalog, int depth)
     {
         var from = 0;
         while (from < words.Count && words[from] is { Kind: PgTokenKind.Punct, Text: "(" }) from++; // a parenthesized query
         if (from > 0) words = words.GetRange(from, words.Count - from);
         if (words.Count == 0) return WriteEffect.None;
         if (words[0].Is("EXPLAIN") && depth < MaxNesting)
-            return PgLanguageService.Scan.ExplainTarget(words) is { Count: > 0 } target ? Of(target, cockroach, depth + 1) : WriteEffect.None;
+            return PgLanguageService.Scan.ExplainTarget(words) is { Count: > 0 } target ? Of(target, cockroach, catalog, depth + 1) : WriteEffect.None;
         if (cockroach && depth < MaxNesting)
             foreach (var (open, close) in CockroachDbLanguageService.StatementSources(words))
-                if (Of(words.GetRange(open + 1, close - open - 1), cockroach, depth + 1) == WriteEffect.Write) return WriteEffect.Write;
+                if (Of(words.GetRange(open + 1, close - open - 1), cockroach, catalog, depth + 1) == WriteEffect.Write) return WriteEffect.Write;
         var with = words[0].Is("WITH");
         var at = with ? Main(words) : 0;
         if (with)
@@ -87,11 +103,12 @@ static class PgBatchEffect
         if (at < 0) return WriteEffect.Possible;
         var verb = words[at];
         if (verb.Kind != PgTokenKind.Word) return WriteEffect.Possible;
-        if (verb.Is("SELECT")) return IntoTable(words, at) ? WriteEffect.Write : WriteEffect.None;
+        if (verb.Is("SELECT")) return IntoTable(words, at) ? WriteEffect.Write : CallsFunction(words, catalog) ? WriteEffect.Possible : WriteEffect.None;
+        if (verb.Is("VALUES")) return CallsFunction(words, catalog) ? WriteEffect.Possible : WriteEffect.None;
         if (verb.Is("CREATE") && Temporary(words, at + 1)) return WriteEffect.None;
         if (verb.Is("COPY"))
         {
-            if (words.Count > at + 2 && words[at + 1].Text == "(" && depth < MaxNesting) return Of(words.GetRange(at + 2, words.Count - at - 2), cockroach, depth + 1); // COPY (DELETE … RETURNING …) TO
+            if (words.Count > at + 2 && words[at + 1].Text == "(" && depth < MaxNesting) return Of(words.GetRange(at + 2, words.Count - at - 2), cockroach, catalog, depth + 1); // COPY (DELETE … RETURNING …) TO
             return TopLevel(words, at, "FROM") >= 0 ? WriteEffect.Write : WriteEffect.None;
         }
         if (cockroach && verb.Is("SET") && Is(words, at + 1, "CLUSTER")) return WriteEffect.Write;

@@ -26,10 +26,12 @@ public sealed class JoinedResultFileEngineTests
         """;
 
     sealed class Tab(IAsyncDisposable host, Func<string, Task<(QueryDoneEvent Done, string Id)>> run, CapturingNotifier notifier,
-        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, Func<Task> readMetadata, string sid, Func<DbConnection> connect, Func<SessionRef, Task<SessionState>> rollback) : IAsyncDisposable
+        Func<GridPatchParams, Task<GridApplyResult>> apply, Func<string, object?> scalar, Func<Task> readMetadata, string sid, Func<DbConnection> connect, Func<SessionRef, Task<SessionState>> rollback, Func<SessionRef, Task<SessionState>> begin) : IAsyncDisposable
     {
         /// <summary>The Rollback button.</summary>
         public Task Rollback() => rollback(new SessionRef { SessionId = sid });
+        /// <summary>The Begin button.</summary>
+        public Task Begin() => begin(new SessionRef { SessionId = sid });
 
         /// <summary>Reads the metadata again and waits for it: a read that began before is not taken for it.</summary>
         public Task ReadMetadata() => readMetadata();
@@ -71,6 +73,9 @@ public sealed class JoinedResultFileEngineTests
             }
         }
 
+        /// <summary>Opens another tab on the file; what it returns runs a script there.</summary>
+        public required Func<Task<Func<string, Task>>> OpenAnother { get; init; }
+
         /// <summary>The run whose rows came last, which may still go on.</summary>
         public string Showing => notifier.Of<QueryResultSetEvent>().Last().ExecutionId;
 
@@ -109,7 +114,14 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, ReadMetadata, sid, () => new SqliteConnection($"Data Source={path};Pooling=False"), h.Rpc.TxRollback);
+                }, ReadMetadata, sid, () => new SqliteConnection($"Data Source={path};Pooling=False"), h.Rpc.TxRollback, h.Rpc.TxBegin)
+            {
+                OpenAnother = async () =>
+                {
+                    var other = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = SqliteHost.Grant(path, FileAccessMode.ReadWrite) })).SessionId;
+                    return async sql => Assert.Null((await h.RunAsync(other, sql)).Done.Error);
+                },
+            };
         }
         else
         {
@@ -131,7 +143,14 @@ public sealed class JoinedResultFileEngineTests
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
                     return cmd.ExecuteScalar();
-                }, ReadMetadata, sid, () => new DuckDBConnection($"Data Source={path}"), h.Rpc.TxRollback);
+                }, ReadMetadata, sid, () => new DuckDBConnection($"Data Source={path}"), h.Rpc.TxRollback, h.Rpc.TxBegin)
+            {
+                OpenAnother = async () =>
+                {
+                    var other = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, FileGrant = DuckDbHost.Grant(path, FileAccessMode.ReadWrite) })).SessionId;
+                    return async sql => Assert.Null((await h.RunAsync(other, sql)).Done.Error);
+                },
+            };
         }
     }
 
@@ -443,6 +462,210 @@ public sealed class JoinedResultFileEngineTests
             Assert.True((await same.Verdicts($"SELECT id, name FROM emp; {later}")).Last.Editable, later);
     }
 
+    const string StaffColumns = "(id INTEGER PRIMARY KEY, name VARCHAR(20) NOT NULL)";
+
+    /// <summary>A copy of emp's names under the name staff, and the same with another row's data: what the edited row shows is in both.</summary>
+    const string MakeStaff = $"CREATE TABLE staff {StaffColumns}; INSERT INTO staff SELECT id, name FROM emp";
+
+    /// <summary>
+    /// Ids are made of names here, and the check of the original values finds nothing wrong in a copy: another tab that puts a copy in the
+    /// place of the table was written to by a grid from before it (open item of 2026-12-25).
+    /// </summary>
+    [Theory]
+    [InlineData("sqlite", "DROP TABLE staff; " + MakeStaff)]
+    [InlineData("duckdb", "DROP TABLE staff; " + MakeStaff)]
+    [InlineData("sqlite", "ALTER TABLE staff RENAME TO staff_old; " + MakeStaff)]
+    [InlineData("duckdb", "ALTER TABLE staff RENAME TO staff_old; " + MakeStaff)]
+    [InlineData("sqlite", "BEGIN; DROP TABLE staff; " + MakeStaff + "; COMMIT")]
+    [InlineData("duckdb", "BEGIN; DROP TABLE staff; " + MakeStaff + "; COMMIT")]
+    [InlineData("duckdb", "CREATE OR REPLACE TABLE staff AS SELECT id, name FROM emp")]
+    public async Task A_table_that_another_tab_replaced_after_the_run_is_not_edited_for_the_rows_of_the_first(string engine, string replace)
+    {
+        await using var tab = await Open(engine);
+        await tab.Do(MakeStaff);
+        await tab.ReadMetadata();
+        var other = await tab.OpenAnother();
+        var (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        await other(replace);
+        var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"));
+        Assert.Equal("schemaChanged", refused.Code);
+        Assert.Equal("Another tab may have renamed or replaced main.staff since these rows were read, so nothing was written. Run the query again.", refused.Message);
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+        (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        Assert.True((await tab.Update(id, 0, "1", "name", "boss", "x")).Ok);
+        Assert.Equal("x", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+    }
+
+    /// <summary>
+    /// The other tab's transaction is open while the rows are read, so they are of the table from before it, which goes with its COMMIT. That
+    /// the other tab moved the name was noted before the rows came.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_rows_read_while_another_tab_replaces_the_table_in_a_transaction_are_not_edited_after_its_commit()
+    {
+        await using var tab = await Open("duckdb");
+        await tab.Do(MakeStaff);
+        await tab.ReadMetadata();
+        var other = await tab.OpenAnother();
+        await other("BEGIN; DROP TABLE staff; " + MakeStaff);
+        var (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        await other("COMMIT");
+        Assert.Contains("Another tab may have renamed or replaced", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"))).Message);
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+    }
+
+    /// <summary>
+    /// Second review of 2026-12-26: in a transaction DuckDB shows the tables as they were when it first read the file, so rows that come after another
+    /// tab's rename are still of the table from before it. A transaction that begins after the rename shows the new one.
+    /// </summary>
+    [Theory]
+    [InlineData("BEGIN; SELECT count(*) FROM emp", false)]
+    [InlineData("BEGIN", false)] // nothing says when a statement of Querithm's own read the file first
+    [InlineData(null, true)]
+    public async Task Duckdb_rows_of_an_older_transaction_are_not_edited_as_the_table_another_tab_made_since(string? begin, bool after)
+    {
+        const string Replace = "ALTER TABLE staff RENAME TO staff_old; CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO staff SELECT id, name FROM staff_old";
+        await using var tab = await Open("duckdb");
+        await tab.Do(MakeStaff);
+        await tab.ReadMetadata();
+        var other = await tab.OpenAnother();
+        if (after) await other(Replace);
+        if (begin == null) await tab.Begin();
+        else await tab.Do(begin);
+        if (!after) await other(Replace);
+        var (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        await tab.Do("COMMIT"); // inside a transaction no grid change is applied on DuckDB
+        if (after)
+        {
+            Assert.True((await tab.Update(id, 0, "1", "name", "boss", "x")).Ok);
+            return;
+        }
+        Assert.Contains("Another tab may have renamed or replaced", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"))).Message);
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+        (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        Assert.True((await tab.Update(id, 0, "1", "name", "boss", "x")).Ok);
+        Assert.Equal("x", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+    }
+
+    /// <summary>
+    /// Third review of 2026-12-26: a transaction on a SQLite file in WAL mode shows the tables as they were at its first read too. The new table has the
+    /// same text and may be on the page the old one left free, so all that tells them apart is what the other tab was seen to do.
+    /// </summary>
+    [Fact]
+    public async Task Sqlite_rows_of_an_older_wal_transaction_are_not_edited_as_the_table_another_tab_made_since()
+    {
+        await using var tab = await Open("sqlite");
+        tab.Execute("PRAGMA journal_mode = WAL");
+        await tab.Do(MakeStaff);
+        await tab.ReadMetadata();
+        long Page() => Convert.ToInt64(tab.Scalar("SELECT rootpage FROM sqlite_schema WHERE name = 'staff'"));
+        var page = Page();
+        var other = await tab.OpenAnother();
+        await tab.Do("BEGIN; SELECT count(*) FROM emp");
+        await other($"DROP TABLE staff; CREATE TABLE staff {StaffColumns}; INSERT INTO staff VALUES (1, 'boss')");
+        Assert.Equal(page, Page());
+        var (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        await tab.Do("COMMIT");
+        await other("CREATE INDEX by_mgr ON emp (mgr)"); // from here on the file's structure has another version anyway
+        Assert.Contains("Another tab may have renamed or replaced", (await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"))).Message);
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+        (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True((await tab.Update(id, 0, "1", "name", "boss", "x")).Ok);
+    }
+
+    /// <summary>What other tabs do to the database without moving the table's name, and what they did before the rows were read, takes no edit.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task What_another_tab_does_to_other_tables_takes_no_edit(string engine)
+    {
+        await using var tab = await Open(engine);
+        var other = await tab.OpenAnother();
+        await other("CREATE TABLE before_it (id INTEGER); DROP TABLE before_it");
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        var name = "boss";
+        foreach (var script in new[] { "CREATE TABLE another (id INTEGER PRIMARY KEY)", "DROP TABLE another", "CREATE INDEX by_title ON dept (title)", "CREATE VIEW titles AS SELECT title FROM dept", "ANALYZE", "UPDATE emp SET mgr = 1 WHERE id = 3", "CREATE TEMP TABLE emp (id INTEGER)" })
+        {
+            await other(script);
+            // And the tab itself, between the run and the Apply.
+            await tab.Do($"CREATE TABLE mine{name} (id INTEGER)");
+            var r = await tab.Update(id, 0, "1", "name", name, name += "x");
+            Assert.True(r.Ok, $"{script}: {r.Error}");
+        }
+        Assert.Equal($"1:{name},2:ann,3:bob", tab.Employees());
+    }
+
+    /// <summary>Second review of 2026-12-26: the mark is read with a time limit, and a lock may keep it from being read.</summary>
+    [Fact]
+    public async Task Sqlite_rows_whose_table_could_not_be_marked_are_not_edited()
+    {
+        await using var c = new SqliteConnection("Data Source=:memory:");
+        c.Open();
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "CREATE TABLE t (id INTEGER PRIMARY KEY, \"a\u0001b\" TEXT)";
+        cmd.ExecuteNonQuery();
+        var provider = new Querithm.Providers.Sqlite.SqliteProvider();
+        cmd.CommandText = "SELECT * FROM t";
+        string? mark;
+        await using (var r = cmd.ExecuteReader()) mark = provider.TableMark(c, r.GetColumnSchema());
+        var rows = new RowsTable("main", "t", 1) { ReadAgo = TimeSpan.Zero, Mark = mark };
+        Assert.Null(await provider.AnotherTableAsync(cmd, rows, CancellationToken.None));
+        Assert.Contains("could not be read", await provider.AnotherTableAsync(cmd, rows with { Mark = null }, CancellationToken.None));
+        Assert.Contains("could not be read", await provider.AnotherTableAsync(cmd, rows with { Table = "other" }, CancellationToken.None));
+        Assert.Null(await provider.AnotherTableAsync(cmd, new RowsTable("main", "t", 1), CancellationToken.None)); // no result to ask about
+    }
+
+    /// <summary>
+    /// Another program's change is not known to Querithm; SQLite's file says so: the table's text, the page it begins on, and the version
+    /// that every DDL counts up (a table dropped and made again just so may begin where the first did).
+    /// </summary>
+    [Theory]
+    [InlineData("DROP TABLE staff; " + MakeStaff, "may have been replaced")]
+    [InlineData("DROP TABLE staff; " + MakeStaff + "; CREATE TABLE more (id INTEGER)", "may have been replaced")]
+    [InlineData("ALTER TABLE staff RENAME TO staff_old; " + MakeStaff, "may have been replaced")]
+    [InlineData("ALTER TABLE staff ADD COLUMN note TEXT", "The table main.staff was made, replaced or altered after these rows were read")]
+    [InlineData("DROP TABLE staff", "The table main.staff was replaced or renamed since its metadata was read")]
+    [InlineData("DROP TABLE staff; CREATE VIEW staff AS SELECT id, name FROM emp", "The table main.staff was replaced or renamed since its metadata was read")]
+    [InlineData("UPDATE staff SET name = 'other' WHERE id = 2", null)]
+    public async Task Sqlite_a_table_that_another_program_replaced_after_the_run_is_not_edited_for_the_rows_of_the_first(string change, string? why)
+    {
+        await using var tab = await Open("sqlite");
+        await tab.Do(MakeStaff);
+        await tab.ReadMetadata();
+        var (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        tab.Execute([.. change.Split("; ")]);
+        if (why == null)
+        {
+            Assert.True((await tab.Update(id, 0, "1", "name", "boss", "x")).Ok);
+            return;
+        }
+        var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"));
+        Assert.Contains(why, refused.Message);
+        Assert.Contains("nothing was written", refused.Message);
+        if (tab.Scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'staff'") is 1L) Assert.Equal("boss", tab.Scalar("SELECT name FROM staff WHERE id = 1"));
+    }
+
+    /// <summary>In a transaction the tab itself opened: the question fails nothing of it, and what the tab wrote stays.</summary>
+    [Fact]
+    public async Task Sqlite_the_question_before_a_grid_write_leaves_the_users_transaction_open()
+    {
+        await using var tab = await Open("sqlite");
+        await tab.Do("BEGIN; UPDATE emp SET mgr = 1 WHERE id = 3");
+        var (id, edit) = await tab.Run("SELECT id, name FROM emp ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        Assert.True((await tab.Update(id, 0, "1", "name", "boss", "x")).Ok);
+        Assert.Equal("1:boss,2:ann,3:bob", tab.Employees()); // not committed yet
+        await tab.Do("COMMIT");
+        Assert.Equal("1:x,2:ann,3:bob", tab.Employees());
+        Assert.Equal(1L, tab.Scalar("SELECT mgr FROM emp WHERE id = 3"));
+    }
+
     /// <summary>
     /// The changes are applied while the run goes on: Apply waits for the tab, and what the run did meanwhile counts. The verdict it was sent
     /// with was still an editable one.
@@ -684,6 +907,26 @@ public sealed class JoinedResultFileEngineTests
         }
     }
 
+    /// <summary>Both engines fold A to Z only, so "émp" and "ÉMP" are two tables. Taken for one name (open item of 2026-12-25), neither could be edited, and a temporary one hid the other.</summary>
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public async Task Names_that_differ_in_the_case_of_a_letter_beyond_a_to_z_are_two_tables(string engine)
+    {
+        await using var tab = await Open(engine);
+        foreach (var name in new[] { "émp", "ÉMP" }) await tab.Do($"CREATE TABLE \"{name}\" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO \"{name}\" VALUES (1, 'first')");
+        await tab.Do("CREATE TABLE \"été\" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO \"été\" VALUES (1, 'first')");
+        await tab.Do("CREATE TEMP TABLE \"ÉTÉ\" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL)");
+        await tab.ReadMetadata();
+        foreach (var (written, to) in new[] { ("émP", "small"), ("ÉMp", "big"), ("éTé", "summer") })
+        {
+            var (id, edit) = await tab.Run($"SELECT id, name FROM \"{written}\"");
+            Assert.True(edit.Editable, $"{written}: {edit.Reason}");
+            Assert.True((await tab.Update(id, 0, "1", "name", "first", to)).Ok);
+        }
+        Assert.Equal(("small", "big", "summer"), (tab.Scalar("SELECT name FROM \"émp\""), tab.Scalar("SELECT name FROM \"ÉMP\""), tab.Scalar("SELECT name FROM \"été\"")));
+    }
+
     /// <summary>
     /// The one exception to "nothing is asked inside the user's transaction" (ARCHITECTURE §7): DuckDB and SQLite run in our process, and what
     /// hides a table there is read from the connection as a result starts. The same script with and without that read: what
@@ -746,6 +989,36 @@ public sealed class JoinedResultFileEngineTests
                     foreach (var c in new[] { mine, other }) Run(c, "USE s2");
                 }
                 foreach (var sql in new[] { "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", "CREATE TABLE u (id INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)" }.Concat(duck ? [] : new[] { "PRAGMA journal_mode = WAL" })) Run(mine, sql);
+                // Nor for one that has read only temporary tables: DuckDB alone would show it what is committed until it reads the file.
+                if (duck)
+                {
+                    Run(mine, "CREATE TEMP TABLE tmp AS SELECT 7 AS id");
+                    var n = 100;
+                    foreach (var only in new[] { "SELECT id FROM tmp", "SELECT x.id FROM main.tmp x JOIN temp.tmp y ON x.id = y.id", "SELECT id FROM temp.main.tmp", "SELECT id FROM TMP WHERE id IN (SELECT id FROM tmp)" })
+                    {
+                        Run(mine, "BEGIN");
+                        Run(mine, only);
+                        Run(other, $"INSERT INTO t VALUES ({n}, {n++})");
+                        Run(mine, "SELECT count(*) FROM t");
+                        Run(mine, "ROLLBACK");
+                    }
+                    // DuckDB looks into the file itself for main.tmp.
+                    Assert.Equal(["7", "2", "7", "2", "7", "4", "7", "5"], log.TakeLast(8));
+                }
+                // After USE s2 it is asked what a name reaches: one that reaches nothing any more is an error of ours, and the transaction goes on.
+                if (inSchema)
+                {
+                    foreach (var sql in new[] { "BEGIN", "CREATE TABLE gone (id INTEGER)", "CREATE VIEW over_gone AS SELECT * FROM gone", "DROP TABLE gone" }) Run(mine, sql);
+                    if (reads)
+                        foreach (var sql in new[] { "SELECT id FROM over_gone", "SELECT id FROM gone" })
+                        {
+                            var before = provider.ScopeBefore(mine, sql);
+                            Assert.NotNull(before);
+                            try { provider.OriginScope(mine, [], sql, null, before); } catch (DbException) { /* refused */ }
+                        }
+                    foreach (var sql in new[] { "INSERT INTO t VALUES (200, 200)", "COMMIT", "SELECT id FROM t WHERE id = 200" }) Run(mine, sql);
+                    Assert.Equal("200", log[^1]);
+                }
                 // A transaction only begun has no snapshot yet: the read must not take one for it.
                 Run(mine, "BEGIN");
                 Run(mine, "SELECT 1 AS one");

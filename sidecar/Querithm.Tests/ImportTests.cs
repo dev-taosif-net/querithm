@@ -387,6 +387,15 @@ public sealed class ImportTests : IDisposable
         Assert.Equal(["order_id", "Name", null], map.Select(m => m.TargetColumn));
     }
 
+    /// <summary>PostgreSQL has "name" and "Name" side by side: each file column goes to its own.</summary>
+    [Fact]
+    public void A_column_of_exactly_the_name_comes_before_one_in_another_case()
+    {
+        var target = new[] { T("text") with { Name = "name" }, T("text") with { Name = "Name" } };
+        var map = ImportService.AutoMap([P(ImportKind.Text) with { Name = "Name" }, P(ImportKind.Text) with { Name = "name" }, P(ImportKind.Text) with { Name = "NAME" }], target, null);
+        Assert.Equal(["Name", "name", "name"], map.Select(m => m.TargetColumn));
+    }
+
     // ------------------------------------------------------------------------------------------ security
 
     [Fact]

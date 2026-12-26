@@ -200,6 +200,59 @@ public sealed class OracleEditImportTests
         }
     }
 
+    /// <summary>
+    /// As above, but nothing in the run's text makes a table: a procedure does, or another session. The verdict names the synonym's table, by the
+    /// metadata, so the server is asked before the write.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_table_a_procedure_or_another_session_made_under_a_public_synonyms_name_is_never_edited_as_the_synonyms_table(bool procedure)
+    {
+        const string synonym = "Q_PUB_LATE", source = "Q_PUB_LATE_SOURCE", make = "Q_PUB_MAKE";
+        await using var admin = new OracleConnection(new OracleConnectionStringBuilder(OracleIntegrationTests.ConnectionString(App)) { UserID = "system", Password = FixtureSecrets.Password("oracle-admin"), Pooling = false }.ConnectionString);
+        await admin.OpenAsync(Timeout());
+        async Task AdminAsync(string sql)
+        {
+            await using var cmd = admin.CreateCommand();
+            cmd.CommandText = sql;
+            await cmd.ExecuteNonQueryAsync(Timeout());
+        }
+        string[] own = [$"CREATE TABLE {synonym} (id NUMBER(10) PRIMARY KEY, name VARCHAR2(20))", $"INSERT INTO {synonym} VALUES (1, 'n')"];
+        await ExecAsync(Drop(synonym), Drop(source), $"CREATE TABLE {source} (id NUMBER(10) PRIMARY KEY, name VARCHAR2(20))", $"INSERT INTO {source} VALUES (1, 'n')",
+            $"CREATE OR REPLACE PROCEDURE {make} AUTHID CURRENT_USER AS BEGIN {string.Concat(own.Select(s => $"EXECUTE IMMEDIATE '{s.Replace("'", "''")}'; "))}COMMIT; END;");
+        await AdminAsync($"CREATE OR REPLACE PUBLIC SYNONYM {synonym} FOR {Schema}.{source}");
+        try
+        {
+            await using var o = await OpenAsync();
+            GridPatchParams To(string run, string value) => new()
+            {
+                SessionId = o.Sid, ExecutionId = run,
+                Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "1" }], Changes = new() { ["NAME"] = new GridValue { Text = value } }, Original = new() { ["NAME"] = new GridValue { Text = "n" } } }]
+            };
+            const string select = $"SELECT id, name FROM {synonym}";
+            var (through, before, _) = await SelectAsync(o, select);
+            Assert.Equal((true, source), (through.Editable, through.Table));
+            if (!procedure) await ExecAsync([.. own]);
+            var (edit, id, _) = await SelectAsync(o, procedure ? $"CALL {make}();\n{select};" : select);
+            Assert.Equal((true, source), (edit.Editable, edit.Table));
+            foreach (var run in new[] { id, before })
+            {
+                var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => o.H.Rpc.DataApplyPatch(To(run, "x")));
+                Assert.Contains($"{Schema}.{synonym} was made since the metadata was read, and these rows may be its and not {Schema}.{source}'s", refused.Message);
+            }
+            // Gone again: the name is the synonym's.
+            await ExecAsync(Drop(synonym));
+            Assert.True((await o.H.Rpc.DataApplyPatch(To(before, "done"))).Ok);
+            Assert.Equal("done", await ScalarAsync($"SELECT name FROM {source} WHERE id = 1"));
+        }
+        finally
+        {
+            await AdminAsync($"DROP PUBLIC SYNONYM {synonym}");
+            await ExecAsync(Drop(synonym), Drop(source), $"DROP PROCEDURE {make}");
+        }
+    }
+
     [IntegrationFact]
     public async Task Dual_and_the_dictionary_say_why_and_are_never_rechecked()
     {

@@ -457,6 +457,9 @@ public sealed class OracleLanguageService : IDialectService
 
     public void ReadEffect(string batchText, BatchEffect effect) => OracleBatchEffect.Read(batchText, DdlVerbs, effect);
 
+    /// <summary>See <see cref="OracleSessionTrace"/>.</summary>
+    public static SessionTrace SessionTraceOf(string text) => OracleSessionTrace.Read(text, DdlVerbs);
+
     /// <summary>M12: the shared engine's document and scan caches (PostgreSQL's <see cref="DocumentCaches"/> holds both).</summary>
     public void Forget(string docId)
     {

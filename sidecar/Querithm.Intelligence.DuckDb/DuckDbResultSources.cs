@@ -49,7 +49,7 @@ public static class DuckDbResultSources
     /// name, else the search path's first that has it (<c>USE s</c>: s, then main); <c>schema.t</c> is in the current database,
     /// which <c>USE m</c> makes an attached one.
     /// </summary>
-    /// <param name="Database">current_database().</param>
+    /// <param name="Database">current_database(); empty where the statement names temporary tables only, and nothing else was asked.</param>
     /// <param name="Schema">current_schema().</param>
     /// <param name="OneSchema">The search path names one schema at most.</param>
     /// <param name="Hidden">The statement's table names, bare or written <c>main.t</c>, that a temporary table or view has: DuckDB looks in temp.main for both (measured).</param>
@@ -65,7 +65,7 @@ public static class DuckDbResultSources
         {
             if (text?.Split('\0') is not [var database, var schema, var one, var count, .. var names]) return null;
             var own = count.Length == 0 ? 0 : int.Parse(count, CultureInfo.InvariantCulture);
-            return new Session(database, schema, one == "1", names[own..].ToHashSet(StringComparer.OrdinalIgnoreCase), count.Length == 0 ? null : names[..own].ToHashSet(StringComparer.OrdinalIgnoreCase));
+            return new Session(database, schema, one == "1", names[own..].ToHashSet(AsciiNames.Comparer), count.Length == 0 ? null : names[..own].ToHashSet(AsciiNames.Comparer));
         }
 
         static readonly IReadOnlySet<string> NoNames = new HashSet<string>();
@@ -86,24 +86,33 @@ public static class DuckDbResultSources
 
     /// <summary>The names <see cref="BareTables"/> gives without the ones written with main: where they are looked up is the session's to say.</summary>
     public static IReadOnlyCollection<string> Unqualified(string statement) =>
-        [.. Read(statement).Structure.Levels[0].Operands.SelectMany(o => o.Items).Where(i => i is { Kind: ScopeItemKind.Table, Chain.Count: 1 }).Select(i => i.Name!).Distinct(StringComparer.OrdinalIgnoreCase)];
+        [.. Read(statement).Structure.Levels[0].Operands.SelectMany(o => o.Items).Where(i => i is { Kind: ScopeItemKind.Table, Chain.Count: 1 }).Select(i => i.Name!).Distinct(AsciiNames.Comparer)];
 
     /// <summary><c>database.schema.table</c> as an EXPLAIN writes it (quoted where it must be) is that one; false for anything else.</summary>
     public static bool IsTable(string written, string database, string schema, string table)
     {
-        var names = StringComparer.OrdinalIgnoreCase;
+        var names = AsciiNames.Comparer;
         return Code(written) is [var d, { Text: "." }, var s, { Text: "." }, var t]
             && names.Equals(DuckDbTokenizer.Unquote(d), database) && names.Equals(DuckDbTokenizer.Unquote(s), schema) && names.Equals(DuckDbTokenizer.Unquote(t), table);
     }
 
     /// <summary>Every table name of the statement, without its schema; null when it is not read.</summary>
-    public static IReadOnlyList<string>? AllTables(string statement) =>
-        statement.Length > ResultProof.MaxText ? null : ResultProof.Tables(Code(statement), DuckDbLanguageService.RulesFor("main"))?.Select(t => t.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    public static IReadOnlyList<string>? AllTables(string statement) => NamedTables(statement)?.Select(t => t.Name).Distinct(AsciiNames.Comparer).ToList();
+
+    /// <summary><see cref="AllTables"/> with the word before each name (a schema's, or <c>temp</c>), as the statement writes it.</summary>
+    public static IReadOnlyList<(string? Schema, string Name)>? NamedTables(string statement) =>
+        statement.Length > ResultProof.MaxText ? null : ResultProof.Tables(Code(statement), DuckDbLanguageService.RulesFor("main"));
+
+    /// <summary>
+    /// A name of <see cref="NamedTables"/> is a temporary table's as soon as there is one of that name: DuckDB looks in temp.main for a bare name and for
+    /// <c>main.t</c> first, and refuses <c>temp.t</c> where the file has a schema temp (measured).
+    /// </summary>
+    public static bool MayBeTemporary(string? schema) => schema == null || AsciiNames.Comparer.Equals(schema, "main") || AsciiNames.Comparer.Equals(schema, "temp");
 
     /// <summary>The names of the tables a result's columns may come from, bare or in schema main: what a temporary table may hide.</summary>
     public static IReadOnlyCollection<string> BareTables(string statement)
     {
-        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var names = new HashSet<string>(AsciiNames.Comparer);
         foreach (var operand in Read(statement).Structure.Levels[0].Operands)
             foreach (var item in operand.Items)
                 if (item is { Kind: ScopeItemKind.Table, Chain.Count: 1 } || item is { Kind: ScopeItemKind.Table, Chain.Count: 2 } && names.Comparer.Equals(item.Schema, "main")) names.Add(item.Name!);
@@ -112,9 +121,9 @@ public static class DuckDbResultSources
 
     static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, Session session)
     {
-        var names = StringComparer.OrdinalIgnoreCase;
+        var names = AsciiNames.Comparer;
         // database.schema.table says it all; anything shorter is read in the session's current database.
-        if (item.Chain.Count < 3 && !names.Equals(session.Database, snapshot.Database))
+        if (item.Chain.Count < 3 && session.Database.Length > 0 && !names.Equals(session.Database, snapshot.Database))
             return new TraceSource(null, Why: $"the session uses database {session.Database} (USE), not this tab's — write {snapshot.Database}.schema.{item.Name} to edit it");
         if (item.Chain.Count < 3 && (item.Chain.Count == 1 || names.Equals(item.Schema, "main")) && session.Hidden.Contains(item.Name!))
         {
@@ -145,7 +154,7 @@ public static class DuckDbResultSources
     /// <param name="exact">The default schema is where a bare name is looked up: known, not assumed.</param>
     static TraceSource Source(SchemaSnapshot snapshot, ScopeItem item, string defaultSchema, bool exact = false)
     {
-        var names = StringComparer.OrdinalIgnoreCase;
+        var names = AsciiNames.Comparer;
         if (item.Chain.Count > 3 || (item.Chain.Count == 3 && !names.Equals(item.Catalog, snapshot.Database))) return new TraceSource(null, Why: NotRead);
         var (schema, table) = (item.Schema ?? defaultSchema, item.Name!);
         var named = snapshot.Objects.Where(o => names.Equals(o.Name, table) && names.Equals(o.Schema, schema)).ToList();
@@ -186,7 +195,7 @@ public static class DuckDbResultSources
             if (!Name(c) || code[i + 2].Text != "." || !Name(s) || code[i + 4].Text != "." || !Name(t)) continue;
             if (i + 6 < code.Count && code[i + 6].Text == ".") continue; // a fourth part: not catalog.schema.table
             var catalog = DuckDbTokenizer.Unquote(c);
-            if (string.Equals(catalog, snapshot.Database, StringComparison.OrdinalIgnoreCase)) continue;
+            if (AsciiNames.Comparer.Equals(catalog, snapshot.Database)) continue;
             return $"{catalog}.{DuckDbTokenizer.Unquote(s)}.{DuckDbTokenizer.Unquote(t)} is in database {catalog}, not this tab's database ({snapshot.Database})";
         }
         return null;

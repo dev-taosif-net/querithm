@@ -1453,6 +1453,7 @@ export interface QueryDoneEvent {
   statistics?: StatementStats[] | null;
   statisticsOmitted: number;
   statisticsTotals?: StatisticsTotals | null;
+  startDatabase?: string | null;
   database?: string | null;
   hadDdl: boolean;
 }

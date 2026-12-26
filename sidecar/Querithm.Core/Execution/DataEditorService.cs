@@ -34,8 +34,9 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             // Phase D0d: an object of the session's own view (in-memory database, temporary table) keeps its details there.
             if (snapshot.SessionId is { } sid)
             {
-                var own = SchemaCache.SessionDatabase(snapshot.Database, sid);
-                if (cache.Ephemeral.GetMarkers(snapshot.ProfileId, own).ContainsKey(objectId)) return cache.Ephemeral.Details(snapshot.ProfileId, own, objectId).Indexes;
+                // From the view in memory: the store's list of all its objects, read for each result, made a run of 2,000 results wait 30 s for its verdicts.
+                if (cache.SessionView(snapshot.ProfileId, snapshot.Database, sid).Objects.Any(o => o.Id == objectId))
+                    return cache.Ephemeral.Details(snapshot.ProfileId, SchemaCache.SessionDatabase(snapshot.Database, sid), objectId).Indexes;
             }
             return store.Details(snapshot.ProfileId, snapshot.Database, objectId).Indexes;
         }
@@ -46,7 +47,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         }
     }
 
-    sealed record Target(Session Session, ResultEditInfo Edit);
+    sealed record Target(Session Session, ResultEditInfo Edit, RecordedResult Rows);
 
     /// <summary>
     /// The recorded result, re-checked against the current metadata: a DDL change or a database switch since the
@@ -66,7 +67,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         if (!current.Editable) throw QuerithmException.Invalid(current.Reason ?? "This result set is read-only.");
         if (current.ObjectId != recorded.ObjectId || !current.KeyColumns.SequenceEqual(recorded.KeyColumns, StringComparer.Ordinal))
             throw new QuerithmException("schemaChanged", $"The table {recorded.Schema}.{recorded.Table} changed since the query ran. Re-run the query.");
-        return new Target(session, current);
+        return new Target(session, current, rec);
     }
 
     static string TableName(IDataEditDialect d, Session s, ResultEditInfo e) => d.TableName(s.Database, e.Schema!, e.Table!);
@@ -75,7 +76,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
 
     public async Task<RowTokensResult> RowTokensAsync(RowTokensParams p, CancellationToken ct)
     {
-        var (session, edit) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
+        var (session, edit, _) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
         return await ReadRowTokensAsync(session, edit, p, ct).ConfigureAwait(false);
     }
 
@@ -115,7 +116,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                             await ReadTokensAsync(d, conn.Db, session, edit, keyCols, expect.Select(n => byName[n]).ToArray(), p, chunk, tokens, driver.Token).ConfigureAwait(false);
                     }
                     return true;
-                }), ct).ConfigureAwait(false);
+                }), ct, lockHeld: true).ConfigureAwait(false);
             }
             finally { await sessions.ReleaseAsync(session, conn, borrowed).ConfigureAwait(false); }
         }
@@ -123,30 +124,32 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
         return new RowTokensResult { Tokens = tokens };
     }
 
-    /// <summary>The write would reach the table it names (the grid's Apply, an import): a pooled connection keeps the temporary tables an earlier run made on it.</summary>
-    internal static async Task EnsureTheTableAsync(Session session, PhysicalConnection conn, string schema, string table, string said, bool inTransaction, CancellationToken ct)
+    /// <summary>The write would reach the table it names (the grid's Apply, an import; a data compare's read likewise): a pooled connection keeps the temporary tables an earlier run made on it.</summary>
+    internal static async Task EnsureTheTableAsync(Session session, PhysicalConnection conn, string schema, string table, string said, bool inTransaction, CancellationToken ct, bool view = false)
     {
-        if ((conn.NamesChanged || session.NamesChanged) && await session.Provider.HiddenTableAsync(conn.Db, schema, table, inTransaction, ct).ConfigureAwait(false) is { } hidden)
+        if ((conn.NamesChanged || session.NamesChanged) && await session.Provider.HiddenTableAsync(conn.Db, schema, table, inTransaction, ct, view).ConfigureAwait(false) is { } hidden)
             throw new QuerithmException("tableHidden", $"{said}: {hidden}.");
     }
 
     /// <summary>
     /// The verdict names the table by the metadata, which may be older than a DROP, a RENAME or the end of a transaction. The statements
-    /// name it to the server, so the server says whether that is still the table with the metadata's id. Where ids are made of names there is
-    /// nothing to compare: a run that moves names takes its verdicts back (<see cref="ExecutionService"/>).
+    /// name it to the server, so the server says whether that is still the table the rows are of (§7): by the metadata's id, or by what the
+    /// engine has where ids are made of names. There a run that moves names takes its own verdicts back too (<see cref="ExecutionService"/>).
     /// </summary>
-    static async Task EnsureItsIdAsync(ToolContext ctx, ResultEditInfo edit, CancellationToken ct)
+    /// <param name="recorded">The result the patch is for; null where there is none to ask about.</param>
+    async Task EnsureItsTableAsync(ToolContext ctx, ResultEditInfo edit, RecordedResult? recorded, CancellationToken ct)
     {
         var provider = ctx.Session.Provider;
-        if (provider.Traits.ObjectIdsAreNames || edit.ObjectId is not { } id) return;
+        if (edit.ObjectId is not { } id) return;
+        var rows = recorded == null ? new RowsTable(edit.Schema!, edit.Table!, id) : executions.RowsTableOf(ctx.Session, recorded, edit);
         await using var cmd = ctx.Connection.Db.CreateCommand();
         cmd.CommandTimeout = provider.Traits.FixedCommandTimeoutS ?? ctx.Session.Profile.CommandTimeoutS ?? 0;
         ctx.Execution.CurrentCommand = cmd;
         try
         {
             ctx.Ct.ThrowIfCancellationRequested();
-            if (!await provider.IsStillTableAsync(cmd, edit.Schema!, edit.Table!, id, ct).ConfigureAwait(false))
-                throw new QuerithmException("schemaChanged", $"The table {edit.Schema}.{edit.Table} was replaced or renamed since its metadata was read, so nothing was written. "
+            if (await provider.AnotherTableAsync(cmd, rows, ct).ConfigureAwait(false) is { } why)
+                throw new QuerithmException("schemaChanged", $"{why}, so nothing was written. "
                     + (ctx.Session.TxState == TxState.None ? "Refresh the schema, and run the query again." : "Commit or roll back your transaction, and run the query again."));
         }
         finally { ctx.Execution.CurrentCommand = null; }
@@ -203,7 +206,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
 
     public GridPreviewResult Preview(GridPatchParams p)
     {
-        var (session, edit) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
+        var (session, edit, _) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
         var d = session.Provider.DataEdit;
         var statements = PatchBuilder.Build(d, edit, p, p.ForceOverwriteConflicts, session.Database);
         var notes = Notes(edit, p);
@@ -244,7 +247,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
 
     public async Task<GridApplyResult> ApplyAsync(GridPatchParams p)
     {
-        var (session, edit) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
+        var (session, edit, _) = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
         var d = session.Provider.DataEdit;
         var statements = PatchBuilder.Build(d, edit, p, p.ForceOverwriteConflicts, session.Database);
         if (statements.Count == 0) return new GridApplyResult { Ok = true };
@@ -261,8 +264,8 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             ctx =>
             {
                 // The run it waited for may have taken the verdict back, or left the tab in another database.
-                Resolve(p.SessionId, p.ExecutionId, p.ResultIndex);
-                return RunPatchAsync(ctx, d, edit, p, statements);
+                var rows = Resolve(p.SessionId, p.ExecutionId, p.ResultIndex).Rows;
+                return RunPatchAsync(ctx, d, edit, p, statements, rows);
             },
             r => (r.Ok ? r.AppliedUpdates + r.AppliedInserts + r.AppliedDeletes : 0, r.Ok ? null : r.Error ?? "Changes were rolled back: some rows changed on the server.")).ConfigureAwait(false);
         return result with { ExecutionId = executionId };
@@ -274,7 +277,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
     /// before the exception or the result goes back, and when the undo cannot run the connection is closed (the server
     /// rolls back). Only a COMMIT cut short leaves the outcome unknown, and then the webview is told not to retry blindly.
     /// </summary>
-    internal async Task<GridApplyResult> RunPatchAsync(ToolContext ctx, IDataEditDialect d, ResultEditInfo edit, GridPatchParams p, List<PatchStatement> statements)
+    internal async Task<GridApplyResult> RunPatchAsync(ToolContext ctx, IDataEditDialect d, ResultEditInfo edit, GridPatchParams p, List<PatchStatement> statements, RecordedResult? rows = null)
     {
         var session = ctx.Session;
         var db = ctx.Connection.Db;
@@ -350,7 +353,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                 try
                 {
                     // A server that fails this question (a retry error, a lock timeout) fails the statement it is asked for.
-                    if (s == statements[0]) await EnsureItsIdAsync(ctx, edit, ct).ConfigureAwait(false);
+                    if (s == statements[0]) await EnsureItsTableAsync(ctx, edit, rows, ct).ConfigureAwait(false);
                     // Cancel interrupts the statement as it does a query's (SQLite and DuckDB stop in process).
                     ctx.Execution.CurrentCommand = cmd;
                     // After the stop is armed: a cancel before it is seen here, one after it stops the statement.

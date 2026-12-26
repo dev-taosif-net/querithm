@@ -41,6 +41,14 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     public long? TxStartedAt { get; set; }
     /// <summary>Held while a transaction is open or a Trace is running. Never shared.</summary>
     public PhysicalConnection? Pinned { get; set; }
+
+    /// <summary>
+    /// The pinned connection for a read of Querithm's own; null where there is none, or where a setting of the tab makes the server pass over
+    /// statements there (SQL Server: SET NOEXEC, SHOWPLAN_XML …). The question about the transaction got no answer on that one
+    /// (<see cref="TxState.Unknown"/>), and a read would get none either: an object that exists would read as missing. A connection of the pool has the answer,
+    /// or waits for the lock of a transaction that is open here after all, until the read's deadline. A session-owned connection is the only one there is.
+    /// </summary>
+    internal PhysicalConnection? PinnedForReads => !SessionOwned && Pinned is { SkipsStatements: true } && TxState == TxState.Unknown ? null : Pinned;
     public bool TracePinned { get; set; }
     public bool Connected { get; set; }
     public string? ServerVersion { get; set; }
@@ -133,6 +141,27 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     /// </summary>
     internal int LostTransactions => Volatile.Read(ref _lostTransactions);
     internal void TransactionLost() => Interlocked.Increment(ref _lostTransactions);
+
+    int _transactionInDoubt;
+    /// <summary>
+    /// A read of Querithm's own on the pinned connection ended in a way that may have ended the open transaction, and a run of the tab
+    /// may have the tab by then, so that the read cannot ask. The next run to end says what became of it (<see cref="LostToRead"/>), and a
+    /// COMMIT with the button asks the server first.
+    /// </summary>
+    internal void DoubtTransaction() => Volatile.Write(ref _transactionInDoubt, 1);
+    internal bool TransactionInDoubt => Volatile.Read(ref _transactionInDoubt) == 1;
+    /// <summary>A transaction was found open, or begins: the doubt is not, or no longer, about that one.</summary>
+    internal bool SettleTransactionDoubt() => Interlocked.Exchange(ref _transactionInDoubt, 0) == 1;
+    /// <summary>
+    /// For a run that went well, after the state was read at its end: the transaction it was sent into is gone, and such a read may have
+    /// taken it. Counts as lost, so that the runs behind it are refused. Not where the run's own text ends a transaction.
+    /// </summary>
+    internal bool LostToRead(bool endedByRun)
+    {
+        if (TxState != TxState.None || !SettleTransactionDoubt() || endedByRun) return false;
+        TransactionLost();
+        return true;
+    }
 
     /// <summary>One execution at a time per session; later ones queue (§7).</summary>
     public SemaphoreSlim ExecLock { get; } = new(1, 1);
