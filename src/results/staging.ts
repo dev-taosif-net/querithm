@@ -17,8 +17,8 @@ export interface StagingSource {
 
 /** A staged value: text (the grid's invariant form), SQL NULL (value null), or the server default (inserts only). */
 export interface Cell {
-  value: string | null;
-  isDefault?: boolean;
+  readonly value: string | null;
+  readonly isDefault?: boolean;
 }
 
 /**
@@ -105,6 +105,14 @@ export class GridStaging {
   errors = new Map<string, string>();
   /** Why Apply is refused: a commit of these changes was cut short, so they may be written already (re-run the query). */
   outcomeUnknown?: string;
+  /**
+   * What the columns have had to show since editing began, by ordinal: the longest text and whether a NULL. The grid's
+   * widths follow it and only grow, so an undo takes nothing back. Kept as values come: reading a paste of 50,000 rows
+   * again on each later change was its largest cost there.
+   */
+  readonly shown = { chars: new Map<number, number>(), nulls: new Set<number>() };
+  /** Columns that show NULL in a new row without a value (no default, not generated) and have not done so yet. */
+  private unset: number[];
   version = 0;
   private undoStack: StateSnapshot[] = [];
   /** `snapshotChars` of every step in undoStack. */
@@ -124,6 +132,21 @@ export class GridStaging {
   ) {
     for (const c of edit.columns) this.byOrdinal.set(c.ordinal, c);
     src.columns.forEach((c, i) => this.colIndex.set(c.ordinal, i));
+    this.unset = src.columns.map((c) => c.ordinal).filter((o) => !this.byOrdinal.get(o)?.hasDefault && !this.byOrdinal.get(o)?.generated);
+  }
+
+  /** A column shows this value now (DEFAULT shows "(default)", which needs no room of its own). */
+  private show(ordinal: number, value: string | null, isDefault = false) {
+    if (value == null) {
+      if (!isDefault) this.shown.nulls.add(ordinal);
+    } else if (value.length > (this.shown.chars.get(ordinal) ?? 0)) this.shown.chars.set(ordinal, value.length);
+  }
+
+  /** The columns a new row has no value for show NULL. */
+  private showUnset(r: InsertedRow) {
+    if (!this.unset.some((o) => !r.values.has(o))) return;
+    for (const o of this.unset) if (!r.values.has(o)) this.shown.nulls.add(o);
+    this.unset = this.unset.filter((o) => r.values.has(o));
   }
 
   subscribe = (cb: () => void) => {
@@ -143,6 +166,7 @@ export class GridStaging {
   }
 
   private changed() {
+    if (this.batching) return; // `batch` tells once, at its end: a paste of 50,000 rows told 50,001 times
     this.version++;
     this.listeners.forEach((l) => l());
   }
@@ -251,12 +275,24 @@ export class GridStaging {
 
   // ------------------------------------------------------------------------------------------ editing
 
+  /** A copy of the state that shares its cells: a cell is replaced (`put`), never changed. */
   private snapshot(): StateSnapshot {
     return {
-      edits: [...this.edits].map(([r, m]) => [r, [...m].map(([o, c]) => [o, { ...c }])]),
-      inserted: this.inserted.map((r) => ({ id: r.id, values: [...r.values].map(([o, c]) => [o, { ...c }]) })),
+      edits: [...this.edits].map(([r, m]) => [r, [...m]]),
+      inserted: this.inserted.map((r) => ({ id: r.id, values: [...r.values] })),
       deleted: [...this.deleted],
     };
+  }
+
+  /** The staged state is the one `s` holds. */
+  private isAt(s: StateSnapshot): boolean {
+    if (s.edits.length !== this.edits.size || s.inserted.length !== this.inserted.length || s.deleted.length !== this.deleted.size) return false;
+    const same = (list: [number, Cell][], now: Map<number, Cell> | undefined) =>
+      now?.size === list.length && list.every(([o, c]) => {
+        const n = now.get(o);
+        return !!n && n.value === c.value && !n.isDefault === !c.isDefault;
+      });
+    return s.edits.every(([r, list]) => same(list, this.edits.get(r))) && s.inserted.every((r, i) => r.id === this.inserted[i].id && same(r.values, this.inserted[i].values)) && s.deleted.every((r) => this.deleted.has(r));
   }
 
   private restore(s: StateSnapshot) {
@@ -282,7 +318,7 @@ export class GridStaging {
       this.batching = false;
     }
     // Nothing changed: no undo step, and redo survives.
-    if (JSON.stringify(before) !== JSON.stringify(this.snapshot())) {
+    if (!this.isAt(before)) {
       while (this.undoStack.length > undoLen) this.undoChars -= snapshotChars(this.undoStack.pop()!);
       this.pushUndo(before);
       this.redoStack = [];
@@ -312,6 +348,20 @@ export class GridStaging {
     return { steps: this.undoStack.length, chars: this.undoChars };
   }
 
+  /**
+   * The changes that set these cells to NULL. Cells that already are NULL are left out (a second Delete, a held key): no
+   * empty undo step, and redo is kept. A locked cell stays in, so the caller still says why it was not changed. A value
+   * shown shortened can be NULL too: the check reads the whole one before the change is written (gridEdit readWhole).
+   */
+  toNull(cells: readonly { ref: RowRef; ordinal: number }[]): { ref: RowRef; ordinal: number; cell: Cell }[] {
+    const out: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
+    for (const { ref, ordinal } of cells) {
+      const now = this.cell(ref, ordinal);
+      if (now.value != null || now.isDefault || now.unknown || this.lockReason(ref, ordinal, true) != null) out.push({ ref, ordinal, cell: { value: null } });
+    }
+    return out;
+  }
+
   /** Stages one or more cell values as one undo step. Cells that cannot be edited are skipped; returns how many were staged. */
   setCells(changes: { ref: RowRef; ordinal: number; cell: Cell }[], fullValue = false): number {
     const ok = changes.filter((c) => this.lockReason(c.ref, c.ordinal, fullValue) == null);
@@ -329,6 +379,7 @@ export class GridStaging {
   private put(ref: RowRef, ordinal: number, cell: Cell) {
     const col = this.column(ordinal)!;
     const next: Cell = cell.isDefault ? { value: null, isDefault: true } : { value: cell.value };
+    this.show(ordinal, next.value, next.isDefault);
     if (ref.kind === "inserted") {
       this.insertedRow(ref.index)?.values.set(ordinal, next);
     } else {
@@ -346,19 +397,16 @@ export class GridStaging {
   }
 
   private validateCell(ref: RowRef, ordinal: number, col: EditColumn, c: Cell | undefined) {
-    const key = errKey(ref, ordinal);
-    this.errors.delete(key);
-    if (!c) return;
-    if (c.isDefault) {
-      if (ref.kind === "existing") this.errors.set(key, "DEFAULT is only allowed on new rows");
-      return;
-    }
-    if (c.value == null) {
-      if (!col.nullable) this.errors.set(key, `${col.column} does not allow NULL`);
-      return;
-    }
-    const err = validateCellInput(col.type ?? "", c.value, this.engine);
-    if (err) this.errors.set(key, err);
+    const err = c ? this.cellError(ref, col, c) : null;
+    // The key is a text of its own per cell: built only where there is an error to set or to clear.
+    if (err) this.errors.set(errKey(ref, ordinal), err);
+    else if (this.errors.size) this.errors.delete(errKey(ref, ordinal));
+  }
+
+  private cellError(ref: RowRef, col: EditColumn, c: Cell): string | null {
+    if (c.isDefault) return ref.kind === "existing" ? "DEFAULT is only allowed on new rows" : null;
+    if (c.value == null) return col.nullable ? null : `${col.column} does not allow NULL`;
+    return validateCellInput(col.type ?? "", c.value, this.engine);
   }
 
   private revalidate() {
@@ -378,6 +426,7 @@ export class GridStaging {
     this.inserted.push(row);
     const index = this.inserted.length - 1;
     if (values) for (const [o, c] of values) if (this.lockReason({ kind: "inserted", index }, o) == null) this.put({ kind: "inserted", index }, o, c);
+    this.showUnset(row);
     this.changed();
     return index;
   }
@@ -448,6 +497,7 @@ export class GridStaging {
         if (!r) continue;
         if (!ordinals) r.values.clear();
         else for (const o of ordinals) r.values.delete(o);
+        this.showUnset(r);
         continue;
       }
       if (!ordinals) {
@@ -684,6 +734,7 @@ export class GridStaging {
           unknown.delete(o);
         }
       });
+      for (const [o, v] of values) this.show(o, v); // the server's own key among them
       this.committed.push({ values, unknown });
       const at = this.inserted.findIndex((x) => x.id === r.id);
       if (at < 0) return; // removed from the grid meanwhile: it was written all the same, and shows as an existing row

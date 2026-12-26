@@ -769,48 +769,24 @@ export function runNumberScans(rs: ArrowResultSet, memory: GridViewMemory, now: 
  * A staged or new value wider than its number column (an edit, a paste): the column grows once to hold it, by the same
  * rule as a batch. A NULL staged in any column (a number or a text one), or shown on a new row whose column got no
  * value and has no default ("+ Row", a paste that fills only some columns), makes room for the chip once. Growth only:
- * an undo never narrows a column. Runs when the staged values change, never while scrolling; returns whether a width
- * changed.
+ * an undo never narrows a column. Runs when the staged values change, never while scrolling, and reads what the staging
+ * kept of them (`shown`), not the cells; returns whether a width changed.
  */
 function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: GridStaging): boolean {
   const a = memory.auto;
   if (!a) return false;
-  const byOrdinal = new Map<number, number>();
-  rs.columns.forEach((c, i) => byOrdinal.set(c.ordinal, i));
-  if (!byOrdinal.size) return false;
-  const widest = new Map<number, number>();
-  /** Columns that get their first NULL from a staged value (DEFAULT shows "(default)", not the chip). */
-  const firstNulls = new Set<number>();
-  const take = (ordinal: number, value: string | null, isDefault = false) => {
-    const i = byOrdinal.get(ordinal);
-    if (i === undefined) return;
-    if (value == null) {
-      if (!isDefault && !a.nulls[String(i)]) firstNulls.add(i);
-      return;
-    }
-    // Only a number column grows for a wider value; a text column keeps its sampled width (the user can widen it).
-    if (a.num[String(i)] && value.length > (widest.get(i) ?? 0)) widest.set(i, value.length);
-  };
-  for (const cells of staging.edits.values()) for (const [o, c] of cells) take(o, c.value, c.isDefault);
-  for (const r of staging.inserted) for (const [o, c] of r.values) take(o, c.value, c.isDefault);
-  for (const cells of staging.applied.values()) for (const [o, v] of cells) take(o, v);
-  for (const r of staging.committed) for (const [o, v] of r.values) take(o, v);
-  // A new row's column without a value shows NULL unless it has a default or is generated (staging.cell): only the
-  // columns with no NULL so far are checked, each once it is found.
-  if (staging.inserted.length) {
-    const open = rs.columns.filter((c, i) => !a.nulls[String(i)] && !firstNulls.has(i) && !staging.column(c.ordinal)?.hasDefault && !staging.column(c.ordinal)?.generated);
-    for (const c of open) if (staging.inserted.some((r) => !r.values.has(c.ordinal))) firstNulls.add(byOrdinal.get(c.ordinal)!);
-  }
   let grew = false;
-  for (const i of new Set([...widest.keys(), ...firstNulls])) {
+  rs.columns.forEach((c, i) => {
     const id = String(i);
-    const chars = widest.get(i) ?? 0;
-    if (chars <= a.chars[id] && !firstNulls.has(i)) continue;
-    if (firstNulls.has(i)) a.nulls[id] = true;
+    const firstNull = !a.nulls[id] && staging.shown.nulls.has(c.ordinal);
+    // Only a number column grows for a wider value; a text column keeps its sampled width (the user can widen it).
+    const chars = a.num[id] ? staging.shown.chars.get(c.ordinal) ?? 0 : 0;
+    if (chars <= a.chars[id] && !firstNull) return;
+    if (firstNull) a.nulls[id] = true;
     a.chars[id] = Math.max(a.chars[id], chars);
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], a.chars[id], a.num[id], a.m, a.nulls[id]));
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(c, a.chars[id], a.num[id], a.m, a.nulls[id]));
     grew = true;
-  }
+  });
   if (grew) a.stamp++;
   return grew;
 }
@@ -945,6 +921,8 @@ export function ResultGrid({
   const stagingVersion = useSyncExternalStore(staging?.subscribe ?? noSubscribe, staging?.getVersion ?? zero);
   const memory = useMemo(() => gridView(rs, viewKey), [rs, viewKey]);
   const [widths, setWidths] = useState(memory.widths);
+  /** A column's edge is being dragged. */
+  const resizing = useRef(false);
   const [selection, setSelection] = useState(memory.selection);
   // The grid font (only mounted grids subscribe): a new value arrives once its font has loaded (src/app/fontEffects.ts).
   const gf = useGridFont();
@@ -1450,23 +1428,14 @@ export function ResultGrid({
         if (from === "menu") toast("info", "Select the cells to set to NULL first.");
         return;
       }
-      // The fill handle's cell limit, shared so Ctrl+A then Delete cannot stage a million cells. §14 40fill measures
-      // the fill handle only; this path's time at the limit is not measured (OPEN-ITEMS 2026-12-22).
+      // The fill handle's cell limit, shared so Ctrl+A then Delete cannot stage a million cells (§14 40fill times both).
       if (count > MAX_FILL_CELLS) {
         toast("warn", `Up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells can be set to NULL at once. Select fewer cells, or use an UPDATE statement.`);
         return;
       }
-      // Cells that already are NULL are left out (a second Delete, a held key): no empty undo step, and redo is kept.
-      // A locked cell stays in, so the toast still says why it was not changed. A value shown shortened can be NULL too:
-      // the check reads the whole one before the change is written (gridEdit readWhole).
-      const changes = selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal, cell: { value: null } as Cell }))
-        .filter(({ ref, ordinal }) => {
-          const now = staging.cell(ref, ordinal);
-          return now.value != null || !!now.isDefault || !!now.unknown || staging.lockReason(ref, ordinal, true) != null;
-        });
-      stage(changes, true);
+      stage(staging.toNull(selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal }))), true);
     },
-    [staging, rs, selection, selectedCells, refAt, stage],
+    [staging, rs, selection, selectedCells, refAt, stage, totalRows],
   );
 
   const onKeyDown = useCallback(
@@ -1981,7 +1950,15 @@ export function ResultGrid({
       getCellContent={getCellContent}
       getCellsForSelection={true}
       // Keyed by the column's id (its model index), never its view position, so hiding or moving columns keeps widths.
-      onColumnResize={(col, w, i) => setWidths((s) => ({ ...s, [col.id ?? String(i)]: w }))}
+      onColumnResizeStart={() => void (resizing.current = true)}
+      onColumnResizeEnd={() => void (resizing.current = false)}
+      onColumnResize={(col, w, i) => {
+        const id = col.id ?? String(i);
+        // Outside a drag it is Glide's double click on a resize edge, which fits the column to its values up to
+        // `maxColumnWidth`: one wide column raises that for all, so the column's own limit is applied here.
+        const width = resizing.current ? w : Math.min(w, Math.max(MAX_DRAG_WIDTH, memory.auto?.px[id] ?? fallbackWidth(rs.columns[Number(id)], gf.metrics)));
+        setWidths((s) => ({ ...s, [id]: width }));
+      }}
       // Columns are fitted down to 48 px (28 in Compact): Glide's default 50 would snap one to 50 on the first resize move.
       minColumnWidth={minWidth(gf.metrics)}
       // Glide's default 500 would snap a wider fitted column (a 64-character name at a large font, a wide number) to

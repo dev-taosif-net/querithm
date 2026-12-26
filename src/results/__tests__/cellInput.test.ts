@@ -6,6 +6,11 @@ const ok = (type: string, text: string, engine: Engine = "mssql") => expect(vali
 const bad = (type: string, text: string, engine: Engine = "mssql") => expect(validateCellInput(type, text, engine)).not.toBeNull();
 
 describe("parseType", () => {
+  it("reads a type once; thousands of different ones are not kept", () => {
+    expect(parseType("decimal(9, 4)")).toBe(parseType("decimal(9, 4)"));
+    for (let i = 0; i < 2_500; i++) expect(parseType(`varchar(${i})`).args).toEqual([i]);
+    expect(parseType("decimal(9, 4)")).toEqual({ name: "decimal", args: [9, 4], array: false });
+  });
   it("splits names, arguments and arrays", () => {
     expect(parseType("nvarchar(50)")).toEqual({ name: "nvarchar", args: [50], array: false });
     expect(parseType("decimal(18, 2)")).toEqual({ name: "decimal", args: [18, 2], array: false });

@@ -234,6 +234,36 @@ describe("GridStaging", () => {
     expect(s.canRedo).toBe(true);
   });
 
+  it("batch: subscribers hear of it once, whatever it holds; a change of only one part of the state is a change", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    let told = 0;
+    s.subscribe(() => void told++);
+    s.batch(() => {
+      for (let i = 0; i < 1000; i++) s.addRow(new Map([[1, { value: `r${i}` }]]));
+    });
+    expect(told).toBe(1);
+    expect(s.inserted).toHaveLength(1000);
+    // Nothing changed: nobody hears of it.
+    s.batch(() => s.setCell(ins(0), 1, { value: "r0" }));
+    expect(told).toBe(1);
+    // The same number of cells, rows and deletions with another value, another kind of value, another row.
+    const undone = (f: () => void) => {
+      const steps = s.undoDepth.steps;
+      s.batch(f);
+      expect(s.undoDepth.steps).toBe(steps + 1);
+      s.undo();
+    };
+    undone(() => s.setCell(ins(999), 1, { value: "other" }));
+    undone(() => s.setCell(ins(0), 1, { value: null }));
+    s.setCell(ins(0), 1, { value: null });
+    undone(() => s.setCell(ins(0), 1, { value: null, isDefault: true }));
+    s.setCell(ex(0), 1, { value: "uno" });
+    undone(() => { s.revert([ex(0)]); s.setCell(ex(1), 1, { value: "uno" }); });
+    s.toggleDelete([ex(0)]);
+    undone(() => { s.toggleDelete([ex(0)]); s.toggleDelete([ex(1)]); });
+    undone(() => { s.toggleDelete([ins(999)]); s.addRow(new Map([[1, { value: "r999" }]])); });
+  });
+
   it("busy notifies subscribers once per change", () => {
     const s = new GridStaging(edit(), source(rows()));
     const seen: number[] = [];

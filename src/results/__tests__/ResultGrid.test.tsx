@@ -325,6 +325,35 @@ describe("fit-to-data widths", () => {
     expect(P().maxColumnWidth).toBe(500);
   });
 
+  it("a double click on a resize edge fits a column up to 500 px, or its own fitted width; only a drag goes further (regression: one wide column raised it for all)", () => {
+    setGridFont(metricsAt(16));
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([textCol("n".repeat(64), ["a"]), textCol("notes", ["x".repeat(400)])]));
+    rs.finish(false);
+    render(<ResultGrid rs={rs} executionId="auto-w" />);
+    const wide = widthOf(0) as number;
+    expect(wide).toBeGreaterThan(500);
+    // Glide's double click: the value's width up to maxColumnWidth, sent after the press has ended (data-editor normalSizeColumn).
+    const press = (i: number, end: () => void) => act(() => {
+      P().onColumnResizeStart({ id: String(i) }, widthOf(i), i, widthOf(i));
+      end();
+    });
+    const doubleClick = (i: number, fit: number) => {
+      for (let n = 0; n < 2; n++) press(i, () => P().onColumnResizeEnd({ id: String(i) }, P().minColumnWidth, i, P().minColumnWidth));
+      act(() => P().onColumnResize({ id: String(i) }, Math.min(fit, P().maxColumnWidth), i, 0));
+    };
+    doubleClick(1, 3000);
+    expect(widthOf(1)).toBe(500);
+    doubleClick(1, 320);
+    expect(widthOf(1)).toBe(320);
+    // The wide one keeps the width its whole name needs.
+    doubleClick(0, 3000);
+    expect(widthOf(0)).toBe(wide);
+    // A drag has the cap of the widest column, and is not cut to 500.
+    press(1, () => P().onColumnResize({ id: "1" }, wide - 5, 1, 0));
+    expect(widthOf(1)).toBe(wide - 5);
+  });
+
   it("uses a type-based width until rows arrive (and for a set without rows)", () => {
     const rs = new ArrowResultSet(0);
     rs.append(makeBatch([textCol("customer_name", []), intCol("n", [])]));

@@ -1,5 +1,6 @@
 // §14 #40fill: the fill handle's largest fill (MAX_FILL_CELLS) stages synchronously on the UI thread: the source values
-// (`copyable`), then one `setCells` with its lock checks, validation and undo snapshot. This times that work in Node.
+// (`copyable`), then one `setCells` with its lock checks, validation and undo snapshot. This times that work in Node. So do
+// Delete / Ctrl+0 over as many cells (the same limit) and a paste that adds 50,000 rows.
 // QUERITHM_TIMING_OUT=<file> writes the numbers there (Vitest swallows console output here).
 import { appendFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -73,5 +74,41 @@ describe("fill handle: 100,000 cells (§14 #40fill)", () => {
     expect(Math.min(...whole) / Math.min(...beside)).toBeLessThan(LIMIT);
     if (process.env.QUERITHM_PERF_STRICT === "1") expect(median(whole)).toBeLessThan(100);
     // Seven fills of 100,000 cells and a 50,000-row set: past the default 5 s when the suite runs in parallel.
+  }, 30_000);
+
+  /** Times `run` seven times after making its staging, the first two for the JIT; at most LIMIT times the plain work beside it. */
+  function timed(name: string, run: (staging: GridStaging) => void) {
+    const rs = bigSet();
+    const took: number[] = [];
+    const beside: number[] = [];
+    for (let i = 0; i < 7; i++) {
+      const staging = new GridStaging(editInfo(), rs, "mssql");
+      const t0 = performance.now();
+      run(staging);
+      if (i < 2) continue;
+      took.push(performance.now() - t0);
+      beside.push(plain());
+    }
+    const out = process.env.QUERITHM_TIMING_OUT;
+    if (out) appendFileSync(out, `${name}: median ${median(took).toFixed(1)} ms (min ${Math.min(...took).toFixed(1)}, max ${Math.max(...took).toFixed(1)}); plain min ${Math.min(...beside).toFixed(1)}\n`);
+    expect(Math.min(...took) / Math.min(...beside)).toBeLessThan(LIMIT);
+    if (process.env.QUERITHM_PERF_STRICT === "1") expect(median(took)).toBeLessThan(100);
+  }
+
+  it("Delete / Ctrl+0 over MAX_FILL_CELLS cells costs no more than the fill (§14 #40fill)", () => {
+    timed(`set ${MAX_FILL_CELLS} cells to NULL`, (staging) => {
+      const cells: { ref: RowRef; ordinal: number }[] = [];
+      for (let row = 0; row < MAX_FILL_CELLS / 2; row++) for (const ordinal of [1, 2]) cells.push({ ref: { kind: "existing", row }, ordinal });
+      const changes = staging.toNull(cells);
+      expect(staging.setCells(changes, true)).toBe(MAX_FILL_CELLS);
+    });
+  }, 30_000);
+
+  it("a paste that adds 50,000 rows stages them as one step (§14 #40fill)", () => {
+    const fresh = Array.from({ length: 50_000 }, (_, i) => new Map<number, Cell>([[1, { value: `p${i}` }], [2, { value: String(i) }]]));
+    timed("paste of 50000 new rows, 2 columns", (staging) => {
+      staging.batch(() => { for (const cells of fresh) staging.addRow(cells); });
+      expect(staging.inserted).toHaveLength(50_000);
+    });
   }, 30_000);
 });
