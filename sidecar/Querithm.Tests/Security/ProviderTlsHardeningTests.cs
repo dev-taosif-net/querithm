@@ -207,6 +207,28 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         if (refused != null) Assert.Contains("its TLS certificate could not be verified", Assert.Single(provider.TranslateException(ex)).Message);
     }
 
+    /// <summary>
+    /// The driver looks at the CA file where the system does not trust the certificate, and where the system does it asks under
+    /// Verify full whether the certificate was revoked. Querithm's check keeps to both. (No CA answers for a test's
+    /// certificate, so "was it revoked" is refused here.)
+    /// </summary>
+    [Theory]
+    [InlineData(TlsMode.Default, "file", SslPolicyErrors.RemoteCertificateChainErrors, true)]
+    [InlineData(TlsMode.Default, "other", SslPolicyErrors.RemoteCertificateChainErrors, false)]
+    [InlineData(TlsMode.Default, "file", SslPolicyErrors.None, false)]
+    [InlineData(TlsMode.VerifyCa, "file", SslPolicyErrors.None, true)]
+    [InlineData(TlsMode.VerifyCa, "other", SslPolicyErrors.None, true)]
+    public void A_ca_file_takes_nothing_from_the_systems_check(TlsMode mode, string caFile, SslPolicyErrors system, bool accepted)
+    {
+        var (ca, caPath) = Certificates.Ca(_dir);
+        using var _ = ca;
+        var (other, otherPath) = Certificates.Ca(_dir);
+        using var __ = other;
+        using var leaf = Certificates.Issued(ca, "localhost");
+        foreach (var (engine, provider) in new[] { (Engine.MySql, new MySqlProvider()), (Engine.TiDb, new TiDbProvider()) })
+            Assert.Equal(accepted, provider.CertificateCheck(P(engine, mode, "localhost", caFile == "file" ? caPath : otherPath), _ => { })!(this, leaf, null, system));
+    }
+
     /// <summary>What the connection dialog says under Require (<c>engineNotes.ts</c>): the server may ask for the password itself, and gets it.</summary>
     [Theory]
     [InlineData(Engine.MySql)]

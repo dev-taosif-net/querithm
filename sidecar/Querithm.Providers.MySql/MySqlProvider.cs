@@ -135,12 +135,13 @@ public class MySqlProvider : IDbProvider
         if (realHost == null && string.IsNullOrEmpty(p.CaPath) && ServerMayProveItsCertificate) return null;
         var rule = mode == MySqlSslMode.VerifyFull ? CertificateRule.ChainAndName : CertificateRule.Chain;
         var roots = ServerCertificate.Roots(p.CaPath);
-        // The driver asks for revocation under Verify full with the system's CAs, and in Required mode it does not.
-        var revocation = realHost == null && roots == null && rule == CertificateRule.ChainAndName;
         return (_, certificate, chain, errors) =>
         {
-            var problem = ServerCertificate.Problem(certificate, chain, errors, rule, realHost, roots);
-            if (problem == null && revocation && !IsNotRevoked(certificate!, chain, null)) problem = TlsCertReason.Other;
+            // The driver's rule: the CA file is for a certificate that the system does not trust, and one that it trusts must not
+            // be revoked under Verify full (which its Required mode does not ask). Through a tunnel only the CA file counts.
+            var bySystem = realHost == null && (errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0;
+            var problem = ServerCertificate.Problem(certificate, chain, errors, rule, realHost, bySystem ? null : roots);
+            if (problem == null && bySystem && rule == CertificateRule.ChainAndName && !IsNotRevoked(certificate!, chain, null)) problem = TlsCertReason.Other;
             if (problem is { } reason) refused(reason);
             return problem == null;
         };
