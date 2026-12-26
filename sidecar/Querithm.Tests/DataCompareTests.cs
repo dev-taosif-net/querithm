@@ -183,6 +183,10 @@ public class DataCompareTests
     {
         long K(string t) => (long)KeyComparers.Normalize(ValueKind.DateTimeOffset, t, false, "ts", julian: true);
         Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-04 21:00:00 +00:00"));
+        // The same of a value that is no key.
+        bool Same(bool julian) => KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "1582-10-15 02:00:00 +05:00", "1582-10-04 21:00:00 +00:00", O, julian);
+        Assert.True(Same(julian: true));
+        Assert.False(Same(julian: false));
         Assert.Equal(K("1582-10-04 23:00:00 -05:00"), K("1582-10-15 04:00:00 +00:00"));
         Assert.Equal(K("1582-10-15 02:00:00+05:00"), K("1582-10-04 21:00:00Z")); // no space before the offset
         // Away from the switch, and on either side of it, nothing changes.
@@ -544,14 +548,14 @@ public class DataCompareTests
     /// side's ORDER BY read (the source's text names [s]).
     /// </summary>
     static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, Fakes.FakeDbProvider Provider, DataCompareStart Start, string Sid)> StartFakeCompare(
-        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read, Action<Fakes.FakeDbProvider>? setup = null)
+        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read, Action<Fakes.FakeDbProvider>? setup = null, Microsoft.Extensions.Logging.ILoggerFactory? logs = null)
     {
         var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit(), CloseAbortsCommand = true };
         provider.Handler = (cmd, ct) => cmd.CommandText.Contains("ORDER BY") ? read(cmd, cmd.CommandText.Contains("[s]"), ct) : Task.FromResult(Fakes.FakeResult.None);
         setup?.Invoke(provider);
         var notifier = new CapturingNotifier();
         var services = Querithm.Host.Services.Create(Querithm.Core.Store.LocalStore.InMemory(), new StalledBatches(), notifier,
-            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
+            logs ?? Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
         services.DataCompare.StopGrace = TimeSpan.FromMilliseconds(100);
         var profile = services.Profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
         services.Metadata.Store.ApplyRefresh(profile.Id, "db", true,
@@ -728,8 +732,9 @@ public class DataCompareTests
             throw new InvalidOperationException("The connection was closed.");
         }, p => { if (rollbackHangs) p.Transactions = new Fakes.FakePgTransactions(); });
         await using var _ = services;
+        services.DataCompare.StopGrace = TimeSpan.FromMilliseconds(TestTime.Ms(600)); // the healthy side has to be done between the two looks
         await Task.WhenAll(sourceRead.Task, targetStuck.Task).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
-        await Task.Delay(100); // the merge has the source's first row
+        await Task.Delay(TestTime.Ms(300)); // the merge has the source's first row
         var inner = provider.Handler;
         provider.Handler = async (cmd, ct) =>
         {
@@ -739,12 +744,48 @@ public class DataCompareTests
         };
         services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
         Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
-        await Task.Delay(300); // past both looks
+        await Task.Delay(services.DataCompare.StopGrace * 2.5); // past both looks
         Assert.NotEqual(ConnectionState.Open, stuck!.State);
         Assert.Equal(!rollbackHangs, mine!.State == ConnectionState.Open);
         var pool = services.Sessions.PoolFor(services.Sessions.Get(sid));
         Assert.Equal(rollbackHangs ? 0 : 1, pool.IdleCount);
         Assert.Equal(pool.Total, pool.IdleCount); // no slot is held
+    }
+
+    /// <summary>A side whose own read the cancel ended, and whose rollback then hangs, waits for nobody: the first look closes it.</summary>
+    [Fact]
+    public async Task A_read_the_cancel_ended_whose_rollback_hangs_is_closed_at_the_first_look()
+    {
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Fakes.FakeDbConnection? mine = null;
+        var logs = new CapturingLoggerFactory();
+        var (services, notifier, provider, start, _) = await StartFakeCompare((cmd, source, _) =>
+        {
+            if (!source) return Task.FromResult(Table([["1", "v"]]));
+            mine = cmd.Fake;
+            return Task.FromResult(Table([["1", "v"]]) with
+            {
+                WrapReader = (_, inner) => new Fakes.HookedReader(inner, _ => Task.FromResult(false), async (_, ct) =>
+                {
+                    reading.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return false;
+                }),
+            });
+        }, p => p.Transactions = new Fakes.FakePgTransactions(), logs);
+        await using var _ = services;
+        services.DataCompare.StopGrace = TimeSpan.FromSeconds(1);
+        await reading.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var inner = provider.Handler;
+        provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText != "ROLLBACK" || cmd.Fake != mine) return await inner(cmd, ct);
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10);
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        Assert.Contains("did not stop within 1 s of the cancel", Assert.Single(logs.Logger.Lines, l => l.Contains("did not stop within", StringComparison.Ordinal)));
     }
 
     [Fact]

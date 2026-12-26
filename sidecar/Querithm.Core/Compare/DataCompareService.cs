@@ -773,23 +773,16 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     static async IAsyncEnumerable<string?[]> Rows(DbDataReader r, bool inProcess, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, ReadEntry? entry = null)
     {
         var n = r.FieldCount;
-        try
+        while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
-            while (await r.ReadAsync(ct).ConfigureAwait(false))
-            {
-                var row = new string?[n];
-                if (inProcess)
-                    for (var i = 0; i < n; i++) row[i] = r.IsDBNull(i) ? null : r.GetString(i);
-                else
-                    for (var i = 0; i < n; i++) row[i] = await r.IsDBNullAsync(i, ct).ConfigureAwait(false) ? null : r.GetString(i);
-                if (entry != null) entry.Waiting = true;
-                yield return row;
-                if (entry != null) entry.Waiting = false;
-            }
-        }
-        finally
-        {
-            if (entry != null) entry.Waiting = true; // read to its end, or stopped: what is left is the other side's end
+            var row = new string?[n];
+            if (inProcess)
+                for (var i = 0; i < n; i++) row[i] = r.IsDBNull(i) ? null : r.GetString(i);
+            else
+                for (var i = 0; i < n; i++) row[i] = await r.IsDBNullAsync(i, ct).ConfigureAwait(false) ? null : r.GetString(i);
+            if (entry != null) entry.Waiting = true;
+            yield return row;
+            if (entry != null) entry.Waiting = false; // not in a finally: after a failed read, what is left is this side's own end
         }
     }
 

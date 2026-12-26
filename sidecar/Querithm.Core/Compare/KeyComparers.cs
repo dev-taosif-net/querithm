@@ -503,7 +503,8 @@ public static class KeyComparers
     }
 
     /// <summary>Non-key values: equal after normalising the type's text form (scale, case of hex, padding, tolerance).</summary>
-    public static bool ValuesEqual(ValueKind ks, ValueKind kt, string? a, string? b, DataCompareOptions o)
+    /// <param name="julian">Both sides count days as Oracle does (<see cref="Shift"/>).</param>
+    public static bool ValuesEqual(ValueKind ks, ValueKind kt, string? a, string? b, DataCompareOptions o, bool julian = false)
     {
         if (a == null || b == null) return a == null && b == null;
         // A dynamic (SQLite) value carries its class tag: its text equals a typed value's only once decoded.
@@ -528,7 +529,7 @@ public static class KeyComparers
             return Guid.TryParse(a, out var p) && Guid.TryParse(b, out var q) ? p == q : string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         if (ks == ValueKind.Binary || kt == ValueKind.Binary) return Hex(a) == Hex(b);
         if (ks == ValueKind.DateTimeOffset || kt == ValueKind.DateTimeOffset)
-            return TryInstantTicks(a, out var p, out _) && TryInstantTicks(b, out var q, out _) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
+            return TryInstantTicks(a, out var p, out _, julian) && TryInstantTicks(b, out var q, out _, julian) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (fs == "datetime" && ft == "datetime")
             return TryTicks(a, out var p) && TryTicks(b, out var q) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (ks == ValueKind.Time && kt == ValueKind.Time)

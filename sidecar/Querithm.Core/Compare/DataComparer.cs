@@ -116,7 +116,7 @@ public static class DataComparer
                     if (a == "" || (a == "t" && plan.SourceKinds[i] == ValueKind.Dynamic)) a = null;
                     if (b == "" || (b == "t" && plan.TargetKinds[i] == ValueKind.Dynamic)) b = null;
                 }
-                if (KeyComparers.ValuesEqual(plan.SourceKinds[i], plan.TargetKinds[i], a, b, plan.Options)) continue;
+                if (KeyComparers.ValuesEqual(plan.SourceKinds[i], plan.TargetKinds[i], a, b, plan.Options, plan.JulianBefore1582)) continue;
                 mask ??= new byte[maskBytes];
                 mask[i >> 3] |= (byte)(1 << (i & 7));
             }
