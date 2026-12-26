@@ -23,9 +23,17 @@ export interface Cell {
   readonly isDefault?: boolean;
 }
 
-const encoder = new TextEncoder();
-/** The bytes a text takes in a request. */
-export const utf8Length = (s: string) => encoder.encode(s).length;
+/** The bytes a text takes in a request: UTF-8, with what JSON escapes. */
+export function jsonBytes(s: string): number {
+  let n = s.length;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0x80) n += c < 0x800 || (c >= 0xd800 && c < 0xe000) ? 1 : 2; // a surrogate pair is four bytes: two each
+    else if (c < 0x20) n += c === 10 || c === 13 || c === 9 || c === 8 || c === 12 ? 1 : 5;
+    else if (c === 0x22 || c === 0x5c) n++;
+  }
+  return n;
+}
 
 /**
  * The one way typed or pasted text becomes a staged cell: exactly `NULL` (what Copy writes and the chip shows) is SQL
@@ -666,7 +674,7 @@ export class GridStaging {
 
   /** Keeps a cell's whole value for the check; returns its bytes. */
   setWhole(row: number, ordinal: number, value: string): number {
-    const bytes = utf8Length(value);
+    const bytes = jsonBytes(value);
     this.whole.set(`${row}:${ordinal}`, { value, bytes });
     return bytes;
   }
@@ -697,9 +705,9 @@ export class GridStaging {
 
   buildPatch(sessionId: string, executionId: string, resultIndex: number, force = false): GridPatchParams {
     const name = (o: number) => this.column(o)!.column!;
-    // A version token says it all, and an overwrite asks nothing. Else what the check can compare, so a changed image in
-    // a column that it cannot is never sent back to the server.
-    const originals = (row: number) => (this.edit.tokenKind || force ? {} : Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])));
+    // What the check can compare: a changed image in a column that it cannot is never sent back to the server. They go
+    // with a version token too: a table can lose its token column after the query, and then they are the only check.
+    const originals = (row: number) => (force ? {} : Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])));
     const updates = [...this.edits]
       .filter(([row, m]) => !this.deleted.has(row) && m.size)
       .map(([row, m]) => ({

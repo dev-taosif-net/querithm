@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ResultEditInfo } from "../../ipc/contract";
-import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, pendingIn, stagingKey, stagings, typedCell, type StagingSource } from "../staging";
+import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, jsonBytes, pendingIn, stagingKey, stagings, typedCell, type StagingSource } from "../staging";
 
 // orders(id PK identity, name NOT NULL, qty NULL, notes NULL truncatable, total computed); a fake Arrow source.
 function source(rows: (string | null)[][], truncated: Set<string> = new Set()): StagingSource {
@@ -85,16 +85,23 @@ describe("GridStaging", () => {
     expect(p.updates.map((u) => Object.keys(u.changes))).toEqual([["notes", "name"], ["notes"]]);
     expect(p.updates.map((u) => u.original)).toEqual([{ name: { isNull: false, useDefault: false, text: "one" } }, {}]);
     expect(read).toBe(0);
-    // An overwrite, and rows with a version token, compare no values: none are sent.
+    // An overwrite compares no values: none are sent.
     s.toggleDelete([ex(2)]);
     expect(Object.keys(s.buildPatch("s", "e", 0).deletes[0].original!)).toEqual(["id", "name", "qty", "total"]);
     const forced = s.buildPatch("s", "e", 0, true);
     expect([...forced.updates, ...forced.deletes].map((r) => r.original)).toEqual([{}, {}, {}]);
+    // With a version token they go too: the table may have lost the token's column since the query, and a deletion
+    // without either would have no check at all.
     const t = new GridStaging(edit(), source(rows()));
     t.setCell(ex(0), 1, { value: "uno" });
     t.toggleDelete([ex(1)]);
     const withTokens = t.buildPatch("s", "e", 0);
-    expect([withTokens.updates[0].original, withTokens.deletes[0].original]).toEqual([{}, {}]);
+    expect([withTokens.updates[0].original, withTokens.deletes[0].original!].map((o) => Object.keys(o))).toEqual([["name"], ["id", "name", "qty", "total"]]);
+  });
+
+  it("jsonBytes counts a text as the request carries it", () => {
+    for (const s of ["", "plain", "\u00e9\u20ac\u09ac\u09be\u0982\u09b2\u09be", "\ud83d\ude00!", 'a"b\\c', "line\r\n\ttab\b\f", "\u0000\u0001\u001f\u007f"])
+      expect(jsonBytes(s), JSON.stringify(s)).toBe(new TextEncoder().encode(JSON.stringify(s)).length - 2);
   });
 
   it("needsTokens says whether a changed row has no token yet", () => {
@@ -396,7 +403,7 @@ describe("GridStaging", () => {
     s.setCell(ins(0), 1, { value: "new" });
     s.setTokens([1, 2], ["0x02", "0x03"]);
     const p = s.buildPatch("sid", "eid", 0);
-    expect(p.updates).toEqual([{ rowIndex: 1, key: [gridValue({ value: "2" })], token: "0x02", changes: { qty: gridValue({ value: "7" }) }, original: {} }]); // the token is the check
+    expect(p.updates).toEqual([{ rowIndex: 1, key: [gridValue({ value: "2" })], token: "0x02", changes: { qty: gridValue({ value: "7" }) }, original: { qty: gridValue({ value: null }) } }]);
     expect(p.deletes[0]).toMatchObject({ rowIndex: 2, key: [gridValue({ value: "3" })], token: "0x03" });
     expect(p.inserts).toEqual([{ tempIndex: 0, values: { name: gridValue({ value: "new" }) } }]);
     expect(p.forceOverwriteConflicts).toBe(false);

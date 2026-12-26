@@ -225,6 +225,13 @@ describe("a value the grid holds only shortened", () => {
     text.mockRestore();
     staging.undo();
     staging.edit.columns[1].type = "nvarchar(max)";
+    // What JSON escapes counts as well: a quote is two bytes there.
+    staging.setCell(ex(0), 1, { value: '"'.repeat(MAX_VALUE_BYTES / 2) });
+    answer(null);
+    await expect(applyChanges("tab1", EX, staging)).resolves.toBe(false);
+    expect(toast).toHaveBeenLastCalledWith("error", expect.stringMatching(/more than 56 MB/));
+    toast.mockClear();
+    staging.undo();
     staging.setCell(ex(0), 1, { value: "x".repeat(MAX_VALUE_BYTES) });
     answer(null);
     await expect(applyChanges("tab1", EX, staging)).resolves.toBe(false);

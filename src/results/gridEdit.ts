@@ -8,7 +8,7 @@ import { useProfiles } from "../store/profiles";
 import { ask, toast } from "../store/ui";
 import { useExecutions } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
-import { GridStaging, pendingIn, stagingKey, stagings, utf8Length } from "./staging";
+import { GridStaging, pendingIn, stagingKey, stagings, jsonBytes } from "./staging";
 import { escapeForDisplay } from "../monitor/format";
 import { base64ToBytes, hexLiteral } from "./viewers/detect";
 
@@ -35,25 +35,23 @@ function sessionOf(executionId: string): string | undefined {
 
 /**
  * The bytes of values that one check or one patch may hold: it travels to the sidecar in one request, which it takes up
- * to 64 MB of (Infrastructure.cs). The rest is room for the keys and what JSON escapes.
+ * to 64 MB of (Infrastructure.cs). The rest is room for what `bytesOf` only estimates.
  */
 export const MAX_VALUE_BYTES = 56 * 1024 * 1024;
 
-/** Refuses values that one request may not carry, before they are put together. */
+/** Refuses values that one request may not carry, and says what to do instead. */
 function refuseTooMany(bytes: number) {
   if (bytes > MAX_VALUE_BYTES)
     throw new Error(`These rows hold more than ${(MAX_VALUE_BYTES / 1024 / 1024).toFixed(0)} MB of values, too much to send to the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
 }
 
-/** The bytes of these rows' values, each with its name and its two flags. */
+/** The bytes of these rows in a request: every value with its name and its two flags; a row's key and token are estimated. */
 function bytesOf(rows: readonly (Record<string, GridValue> | null | undefined)[]): number {
   let n = 0;
-  for (const row of rows)
-    for (const name in row) {
-      const text = row[name].text;
-      n += name.length + 50;
-      if (text) n += text.length < 1_000 ? text.length : utf8Length(text); // short ones only add up over 100,000 cells: no copy of each
-    }
+  for (const row of rows) {
+    n += 150;
+    for (const name in row) n += name.length + 50 + jsonBytes(row[name].text ?? "");
+  }
   return n;
 }
 
