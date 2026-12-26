@@ -158,6 +158,8 @@ interface LexRules {
   longNames?: true;
   /** The command-line client whose own lines a script may hold (clientLines.ts). */
   client?: ClientSyntax;
+  /** A `\` escapes the next character of a quoted name. */
+  backslashNames?: true;
   /** The word that rows may follow: `FORMAT x` (ClickHouse), `FROM STDIN;` (PostgreSQL). */
   rowsWord?: "FORMAT" | "STDIN";
 }
@@ -210,7 +212,7 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     tsql: false, ops: OPS_C, prefixes: "", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: false,
     brackets: false, backticks: true, dollar: "heredocs", at: null, colonParams: false, questionParams: false, hashComments: true,
     dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
-    hashNeedsSpaceOrBang: true, rowsWord: "FORMAT",
+    hashNeedsSpaceOrBang: true, backslashNames: true, rowsWord: "FORMAT",
   },
   // CQL (Phase D8), as the sidecar's CqlTokenizer reads it: '' strings without escapes, $$ … $$ strings, "" names, comments
   // that do not nest, -- and // comments, ? and :name markers. A ':' inside { } may be a map's separator instead, which only
@@ -372,6 +374,9 @@ interface SyncState {
   keep: number;
   checks: ClientState[];
 }
+
+/** ClickHouse: what the letter behind a `\` stands for, as in its strings; any other character for itself (ClickHouseTokenizer.Unescape). */
+const NAME_ESCAPES: Record<string, string | undefined> = { n: "\n", t: "\t", r: "\r", 0: "\0", b: "\b", f: "\f", a: "\x07", v: "\v", e: "\x1b" };
 
 /** What a client's line holding `pos` makes of a token that starts there and runs over the line's end. */
 interface ClientLimit {
@@ -608,6 +613,13 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
           closed = true;
           break;
         }
+        if (d === 92 && rules.backslashNames && pos + 1 < n && text.charCodeAt(pos + 1) !== C_NL) {
+          const e = text[pos + 1];
+          val += text.slice(segStart, pos) + (NAME_ESCAPES[e] ?? e);
+          pos += 2;
+          segStart = pos;
+          continue;
+        }
         if ((d === C_NL || d === C_CR) && !rules.longNames) break; // unterminated: stop at end of line
         pos++;
       }
@@ -615,6 +627,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
       const tok: Token = { kind: "qident", start, end: pos, upper: val.toUpperCase(), value: val };
       if (!closed) tok.open = true;
       code.push(tok);
+      if (reading && rowsWord === "FORMAT") findRows(); // `FORMAT "CSV"`
       continue;
     }
     // SQLite: $name parameters

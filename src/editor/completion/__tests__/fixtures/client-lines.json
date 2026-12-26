@@ -491,6 +491,35 @@
     "destructive": 0
   },
   {
+    "name": "ClickHouse: a format's name in quotes",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format \"TSV\"\n1\tdon't run\n;\n-- it's old; delete from b;\ninsert into t format `CSV`\n1,\"a;\nit's\"\n;\ndrop table c;\ninsert into t format \"Values\" ('a\nb');",
+    "literals": [
+      "\"TSV\"",
+      "1\tdon't run",
+      "-- it's old; delete from b;",
+      "`CSV`",
+      "1,\"a;\nit's\"",
+      "\"Values\"",
+      "'a\nb'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "ClickHouse: EXPLAIN INSERT has no rows, the server reads SQL there",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "explain insert into t format TSV\n1\t'a\nb'\n;\nselect 'x';",
+    "literals": [
+      "'a\nb'",
+      "'x'"
+    ],
+    "destructive": 0
+  },
+  {
     "name": "ClickHouse: FORMAT without rows",
     "engines": [
       "clickHouse"

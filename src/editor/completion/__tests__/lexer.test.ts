@@ -32,6 +32,11 @@ describe("lexer: comments", () => {
 });
 
 describe("lexer: #", () => {
+  it("a \\ escapes a quote in a quoted name on ClickHouse only", () => {
+    const names = (d: Dialect) => tokenize("select \"a\\\"b\", `c\\\\`, \"d\\te\" from t", d).filter((t) => t.kind === "qident").map((t) => t.value);
+    expect(names("clickHouse")).toEqual(['a"b', "c\\", "d\te"]);
+    expect(names("pg")[0]).toBe("a\\");
+  });
   it("ClickHouse: a comment only before a space or a !, as the server reads it", () => {
     expect(kt("select 1 # it's\n#! it's\n#x 'a'", "clickHouse")).toEqual(["keyword:select", "number:1", "comment:# it's", "comment:#! it's", "operator:#", "ident:x", "string:'a'"]);
     for (const t of ["#", "#\n", "#\t'a'", "##"]) expect(tokenize(t, "clickHouse").some((x) => x.kind === "comment"), JSON.stringify(t)).toBe(false);
@@ -296,7 +301,7 @@ describe("lexer: token stream cache", () => {
     ["sqlite", ".print it's\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["duckDb", ".print it's $$\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["oracle", "REM it's\nselect 'a\nb' from dual;\nprompt it's -\n it's more\n", "begin\n  execute immediate 'a\nb';\n  exit when x = 'a\nb';\nend;\n/\nset x 'y\n", ["REM ", "\nREM ", "\nwith function f is begin x; end; ", "function ", " as (", "begin ", "create or replace procedure ", "\n/\n", "/", "-", " -\n", "--", ";", "'", "q'[", "/*", "*/", "set ", " role ", "@", "\n", "\r\n", " ", "x"]],
-    ["clickHouse", "insert into t format TSV\n1\tit's; a\n2\n;\nselect $$it's$$;\ninsert into t select * from input('a String') format CSV\nit's\n;\n", "insert into t (a) format JSONEachRow {\"a\": \"it's; b\"}; select 1 format CSV;\n", [" format ", "format", "insert into t ", "TSV", "CSV\n", "CSV 1,\"a;\nb\";", "JSONEachRow ", ";", ";\n", "\n;", "-- x", "$$", "$", "$a$", "a", "'", "\"", "\\", "/*", "*/", "\n", "\r\n", " ", "(", ")", "select "]],
+    ["clickHouse", "insert into t format TSV\n1\tit's; a\n2\n;\nselect $$it's$$;\ninsert into t select * from input('a String') format CSV\nit's\n;\n", "insert into t (a) format JSONEachRow {\"a\": \"it's; b\"}; select 1 format CSV;\n", ["\\", "`", " format ", " format \"CSV\"\n", "format", "insert into t ", "TSV", "CSV\n", "CSV 1,\"a;\nb\";", "JSONEachRow ", ";", ";\n", "\n;", "-- x", "$$", "$", "$a$", "a", "'", "\"", "\\", "/*", "*/", "\n", "\r\n", " ", "(", ")", "select "]],
   ] as const)("incremental re-lex of client lines and rows matches a fresh tokenization (random edits): %s", (d, a, b, pieces) => {
     let seed = 11;
     const rnd = (n: number) => {

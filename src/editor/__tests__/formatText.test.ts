@@ -182,6 +182,13 @@ describe("Format puts every name and literal back as it was written", () => {
     expect(r.error).toBeFalsy();
     expect(r.text.toUpperCase()).toMatch(/^WITH\s+FUNCTION\s+AS \(\s+SELECT\s+1 A\s+FROM\s+DUAL\s+\)\s+SELECT\s+A\s+FROM\s+FUNCTION;\s+SELECT\s+2\s+FROM\s+DUAL;$/);
   });
+  it("clickHouse formats a name with an escaped quote", async () => {
+    expect((await formatText('select "a\\"b" from t;', "clickHouse")).text).toBe('SELECT\n    "a\\"b"\nFROM\n    t;');
+  });
+  it("mySql leaves what stands between \\d // and \\d ; as written", async () => {
+    const part = "\\d //\nselect 1//\ncreate procedure p() begin select 2; end//\n\\d ;";
+    expect((await formatText(`select 1,2;\n${part}\nselect 3,4;`, "mySql")).text).toBe(`SELECT\n    1,\n    2;\n${part}\nSELECT\n    3,\n    4;`);
+  });
   it("oracle formats a statement with a quoted bind", async () => {
     expect((await formatText('select a from t where b = :"Q x";', "oracle")).text).toBe('SELECT\n    a\nFROM\n    t\nWHERE\n    b = :"Q x";');
   });

@@ -384,9 +384,10 @@ class InsertRows implements RowsReader {
       } else if (place === "start") {
         this.place = isWord(t, "INSERT") ? "insert" : "other";
         this.head = t.start;
-      } else if (place === "name" && (isWord(t) || !this.select)) {
+      } else if (place === "name" && (isWord(t) || t.kind === "qident" || !this.select)) {
         this.place = "other";
-        if (isWord(t) && t.upper !== "VALUES" && !STATEMENT_WORDS.has(t.upper)) {
+        // The server takes `FORMAT "CSV"` too.
+        if ((isWord(t) && !STATEMENT_WORDS.has(t.upper) || t.kind === "qident" && !t.open) && t.upper !== "VALUES") {
           if (this.nl < t.end) this.nl = lineBreak(this.text, t.end);
           rows = formatRows(this.text, t, this.nl);
         }

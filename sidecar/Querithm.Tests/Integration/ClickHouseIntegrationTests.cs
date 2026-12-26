@@ -423,6 +423,29 @@ public sealed class ClickHouseIntegrationTests
         await Assert.ThrowsAnyAsync<Exception>(() => h.Rpc.SessionChangeDatabase(new ChangeDatabaseParams { SessionId = sid, Database = "no_such_db" }));
     }
 
+    /// <summary>
+    /// What the lexers take for the rows of an INSERT (ARCHITECTURE §9) is data to the server: behind a SELECT that reads them through
+    /// <c>input('…')</c>, and behind a format whose name is quoted. The statement below the rows runs on its own.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("INSERT INTO {0} SELECT concat(a, '!') FROM input('a String') WHERE a != 'none' FORMAT CSV\n\"it's; a\"\nthe users' table\n;", "it's; a!|the users' table!|x")]
+    [InlineData("INSERT INTO {0} FORMAT \"CSV\"\n\"it's; a\"\n;", "it's; a|x")]
+    [InlineData("INSERT INTO {0} FORMAT `TSV`\nit's\n;", "it's|x")]
+    public async Task Rows_behind_input_and_behind_a_quoted_format_are_data(string insert, string expected)
+    {
+        var table = "rows_" + Guid.NewGuid().ToString("N");
+        await TestClickHouse.ExecAsync($"CREATE TABLE {table} (a String) ENGINE = MergeTree ORDER BY a");
+        try
+        {
+            await using var h = new TestClickHouse.Host();
+            var sid = await h.OpenAsync(TestClickHouse.Http());
+            var run = await h.RunAsync(sid, string.Format(System.Globalization.CultureInfo.InvariantCulture, insert, table) + $"\n-- it's old; DROP TABLE {table};\nINSERT INTO {table} VALUES ('x');");
+            Assert.True(run.Done.State == ExecState.Done, run.Why);
+            Assert.Equal(expected, await TestClickHouse.ScalarAsync($"SELECT arrayStringConcat(arraySort(groupArray(a)), '|') FROM {table}"));
+        }
+        finally { await TestClickHouse.ExecAsync($"DROP TABLE {table}"); }
+    }
+
     [IntegrationFact]
     public async Task The_read_only_user_reads_and_is_refused_writes_with_the_servers_reason()
     {

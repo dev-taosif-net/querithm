@@ -116,6 +116,7 @@ public sealed class ClientLinesTests
     [InlineData("oracle", "REM it's\nALTER USER a IDENTIFIED BY \"geheim\";")]
     [InlineData("duckDb", ".print it's\nSELECT 1;\nCREATE SECRET s (TYPE s3, SECRET 'geheim');")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n;\nCREATE USER a IDENTIFIED BY 'geheim';")]
+    [InlineData("clickHouse", "INSERT INTO t FORMAT \"TSV\"\n1\tit's\n;\nCREATE USER a IDENTIFIED BY 'geheim';")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\ta\n\nCREATE USER a IDENTIFIED BY 'geheim';")] // no ';' behind the rows: the server reads it as one of them
     [InlineData("clickHouse", "INSERT INTO t FORMAT CSV\n1,\"a\nCREATE USER a IDENTIFIED BY 'geheim';")]
     [InlineData("clickHouse", "INSERT INTO t FORMAT TSV\n1\tit's\n\nCREATE USER a\nIDENTIFIED BY 'geheim';")]

@@ -1419,7 +1419,7 @@ string or a comment that starts on such a line ends with it, and the line's word
 Read on to the next apostrophe, the string ended in a comment below, whose words then were code, or it held a real `DELETE`, which
 the guard did not see. Nothing that runs is hidden this way: Oracle's client lines are never sent, and the other servers refuse the
 statement with such a line in it, which stops the run. The rows behind ClickHouse's `INSERT … FORMAT name` are one string token, to
-the first `;` that ends its line or starts it (rows on FORMAT's own line: to the first `;`); in CSV and JSON a `;` in `"…"` is a
+the first `;` that ends its line or starts it (rows on FORMAT's own line: to the first `;`; the name may stand in quotes); in CSV and JSON a `;` in `"…"` is a
 value's. To the server everything behind the name is data. `FORMAT Values` is SQL's literals and is read as before; an INSERT from a
 SELECT has such rows only when it reads them through `input('…')`. Secrets are
 masked inside the rows too: a statement below them without the `;` between is a part of them. The rows below PostgreSQL's
