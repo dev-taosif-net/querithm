@@ -314,9 +314,14 @@ export class GridStaging {
     let out: T;
     try {
       out = f();
-    } finally {
+    } catch (e) {
+      // All or nothing: what was staged before the error is taken back.
       this.batching = false;
+      this.restore(before);
+      this.changed();
+      throw e;
     }
+    this.batching = false;
     // Nothing changed: no undo step, and redo survives.
     if (!this.isAt(before)) {
       while (this.undoStack.length > undoLen) this.undoChars -= snapshotChars(this.undoStack.pop()!);

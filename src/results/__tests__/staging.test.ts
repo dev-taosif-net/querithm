@@ -246,6 +246,15 @@ describe("GridStaging", () => {
     // Nothing changed: nobody hears of it.
     s.batch(() => s.setCell(ins(0), 1, { value: "r0" }));
     expect(told).toBe(1);
+    // One that fails leaves the state as it was, and the next change is told as ever.
+    const steps = s.undoDepth.steps;
+    expect(() => s.batch(() => { s.setCell(ins(0), 1, { value: "half" }); throw new Error("stop"); })).toThrow("stop");
+    expect(s.cell(ins(0), 1).value).toBe("r0");
+    expect(s.undoDepth.steps).toBe(steps);
+    expect(told).toBe(2);
+    s.setCell(ins(0), 1, { value: "next" });
+    expect(told).toBe(3);
+    s.undo();
     // The same number of cells, rows and deletions with another value, another kind of value, another row.
     const undone = (f: () => void) => {
       const steps = s.undoDepth.steps;
