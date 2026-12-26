@@ -283,6 +283,13 @@ public static class MySqlTokenizer
     /// </summary>
     static bool IsGated(string s, int i) => Executable(s, i) is { } e && (e.Maria || e.Version != null);
 
+    /// <summary>
+    /// Whether the executable comment at <paramref name="i"/> is code on some servers of the reading's kind only. TiDB runs
+    /// <c>/*!NNNNN</c> whatever the version, reads <c>/*M!</c> as a comment, and skips <c>/*T![feature]</c> without the feature.
+    /// </summary>
+    internal static bool RunsOnSomeOnly(string s, int i, bool tidb) =>
+        Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version != null));
+
     /// <summary>The text holds a version-gated executable comment (a character check, so a reading is added at most needlessly).</summary>
     public static bool HasGatedComment(string s)
     {
@@ -410,9 +417,18 @@ public static class MySqlTokenizer
 /// </summary>
 public static class MySqlSplitter
 {
-    /// <summary>One statement: its tokens, and where its text starts and ends (the delimiter excluded).</summary>
+    /// <summary>
+    /// One statement: its tokens, and where the text that is sent for it starts and ends (the delimiter excluded). That text
+    /// keeps the marks of the executable comments around its first and its last code token: without them
+    /// <c>/*!99999 DROP TABLE t */</c> would run on the servers that skip it, and mysqldump's lines would lose half a mark.
+    /// </summary>
     public sealed record Statement(List<MySqlToken> Tokens, int Start, int End)
     {
+        /// <summary>
+        /// Some of its code stands in a comment that only some servers run and that begins or ends outside this statement:
+        /// sent on its own, that code would run on every server.
+        /// </summary>
+        public bool CutsGate { get; init; }
         /// <summary>What ends it: ";" or what the last DELIMITER line before it chose.</summary>
         public string Delimiter { get; init; } = ";";
         /// <summary>It starts inside an executable comment that an earlier statement opened.</summary>
@@ -427,6 +443,8 @@ public static class MySqlSplitter
         int line = 1, counted = 0;
         var statements = 0;
         var lexState = new MySqlTokenizer.LexState();
+        var reading = mode ?? MySqlLexMode.Default;
+        var open = new List<(int Mark, bool SomeOnly)>(); // the executable comments the lexer stands in, outermost first
         while (pos < text.Length)
         {
             Tier2Cancellation.Check(statements++);
@@ -455,10 +473,18 @@ public static class MySqlSplitter
             int? end = null, command = null;
             var startedCode = false;
             var inComment = lexState.InExecutable > 0;
+            List<(int Mark, int Close, int End, bool SomeOnly)>? closed = null; // the ones this statement ends
             lexState.Lines.Fresh = true;
-            foreach (var t in MySqlTokenizer.Lex(text, pos, line, mode ?? MySqlLexMode.Default, lexState))
+            foreach (var t in MySqlTokenizer.Lex(text, pos, line, reading, lexState))
             {
                 var abs = t;
+                // Only the lexer knows whether "/*!" and "*/" are marks here.
+                if (lexState.InExecutable > open.Count) open.Add((t.Offset, MySqlTokenizer.RunsOnSomeOnly(text, t.Offset, reading.TiDb)));
+                else if (lexState.InExecutable < open.Count)
+                {
+                    (closed ??= []).Add((open[^1].Mark, t.Offset, t.Offset + t.Length, open[^1].SomeOnly));
+                    open.RemoveAt(open.Count - 1);
+                }
                 if (!t.IsTrivia && !startedCode)
                 {
                     startedCode = true;
@@ -486,7 +512,18 @@ public static class MySqlSplitter
             }
             if (!startedCode) break; // only trivia left
             var code = taken.Where(t => !t.IsTrivia).ToList();
-            if (code.Count > 0) result.Add(new Statement(taken, code[0].Offset, code[^1].Offset + code[^1].Length) { Delimiter = delimiter, InComment = inComment });
+            if (code.Count > 0)
+            {
+                int first = code[0].Offset, last = code[^1].Offset, from = first, to = last + code[^1].Length;
+                var cuts = open.Exists(m => m.SomeOnly && m.Mark < last);
+                foreach (var m in closed ?? [])
+                {
+                    if (m.Mark < pos) { cuts |= m.SomeOnly && m.Close > first; continue; } // an earlier statement opened it
+                    if (m.Mark < first && m.Close > first) from = Math.Min(from, m.Mark);
+                    if (m.Mark < last && m.Close > last) to = Math.Max(to, m.End);
+                }
+                result.Add(new Statement(taken, from, to) { Delimiter = delimiter, InComment = inComment, CutsGate = cuts });
+            }
             pos = end is { } e ? e + delimiter.Length : text.Length;
         }
         return result;

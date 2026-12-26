@@ -1,0 +1,74 @@
+using Querithm.Contract;
+using Querithm.Tests.Security;
+
+namespace Querithm.Tests.Integration;
+
+/// <summary>
+/// What real servers do with the executable comments a batch now carries (QUERITHM_IT=1): a dump file runs as the mysql
+/// client would run it, and what a server skips does not run there.
+/// </summary>
+public sealed class MySqlDumpIntegrationTests
+{
+    static readonly ExecuteOptions Confirmed = new() { ConfirmedProd = true, ConfirmedDestructive = true };
+
+    static async Task<QueryDoneEvent> Execute(MySqlIntegrationTests.Host h, string sid, string sql)
+    {
+        var r = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = sql, Options = Confirmed });
+        Assert.Null(r.Blocked);
+        return await h.Notifier.WaitDone(r.ExecutionId!);
+    }
+
+    static async Task<string?> Value(MySqlIntegrationTests.Host h, string sid, string sql)
+    {
+        var done = await Execute(h, sid, sql);
+        Assert.Equal(ExecState.Done, done.State);
+        return MySqlIntegrationTests.Text(h.Frames.For(done.ExecutionId).Where(f => f.Kind == 0x02).Select(f => TestHost.ReadBatch(f.Payload)).Single(), "x");
+    }
+
+    [IntegrationTheory]
+    [InlineData("mysql", "mysql84.sql")]
+    [InlineData("mysql97", "mysql84.sql")]
+    [InlineData("mariadb", "mariadb118.sql")]
+    public async Task A_dump_with_a_view_a_trigger_and_a_procedure_runs(string product, string file)
+    {
+        await MySqlIntegrationTests.EnsureDatabaseAsync(product);
+        await using var h = new MySqlIntegrationTests.Host();
+        var p = await h.Rpc.ProfileSave(MySqlIntegrationTests.ProfileFor(product) with { Environment = EnvironmentKind.Prod });
+        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.MySqlPassword })).SessionId;
+        var db = MySqlIntegrationTests.Db(product) + "_dump";
+        Assert.Equal(ExecState.Done, (await Execute(h, sid, $"DROP DATABASE IF EXISTS {db}; CREATE DATABASE {db}; USE {db};")).State);
+
+        var dump = MySqlVersionedCommentTests.Dump(file);
+        var asked = await h.Rpc.QueryExecute(new QueryExecuteParams { SessionId = sid, Sql = dump, Options = new ExecuteOptions { ConfirmedProd = true } });
+        Assert.Equal(GuardReason.Destructive, asked.Blocked?.Reason);
+        var done = await Execute(h, sid, dump);
+        Assert.True(done.State == ExecState.Done, done.Error?.Message ?? done.State.ToString());
+
+        Assert.Equal("it's /* no */ comment", await Value(h, sid, "SELECT name AS x FROM dear"));
+        Assert.Equal(ExecState.Done, (await Execute(h, sid, "CALL add_item(7)")).State);
+        Assert.Equal("added proc", await Value(h, sid, "SELECT note AS x FROM log")); // the trigger, set off by the procedure
+        Assert.Equal("DEFINER", await Value(h, sid, $"SELECT security_type AS x FROM information_schema.views WHERE table_schema = '{db}'"));
+        await Execute(h, sid, $"USE {MySqlIntegrationTests.Db(product)}; DROP DATABASE {db};");
+    }
+
+    /// <summary>The marks decide on the server: MySQL skips /*!99999 and /*M!, MariaDB runs /*M! and skips /*!50700 to /*!99999.</summary>
+    [IntegrationTheory]
+    [InlineData("mysql", "/*!99999 {0} */;", false)]
+    [InlineData("mysql", "/*M! {0} */;", false)]
+    [InlineData("mysql", "/*!80000 {0} */;", true)]
+    [InlineData("mysql97", "/*!99999 {0} */;", false)]
+    [InlineData("mysql97", "/*!90000 {0} */;", true)]
+    [InlineData("mariadb", "/*!99999 {0} */;", false)]
+    [InlineData("mariadb", "/*!80000 {0} */;", false)]
+    [InlineData("mariadb", "/*M! {0} */;", true)]
+    [InlineData("mariadb", "/*M!100616 {0} */;", true)]
+    public async Task What_a_server_skips_does_not_run_there(string product, string comment, bool runs)
+    {
+        var (h, _, sid) = await MySqlIntegrationTests.OpenAsync(product);
+        await using var _ = h;
+        Assert.Equal(ExecState.Done, (await Execute(h, sid, "DROP TABLE IF EXISTS zz_gate; CREATE TABLE zz_gate (id INT);")).State);
+        var done = await Execute(h, sid, string.Format(comment, "DROP TABLE zz_gate"));
+        Assert.True(done.State == ExecState.Done, done.Error?.Message ?? done.State.ToString());
+        Assert.Equal(runs ? "0" : "1", await Value(h, sid, "SELECT COUNT(*) AS x FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'zz_gate'"));
+    }
+}

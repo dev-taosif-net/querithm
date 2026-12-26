@@ -201,7 +201,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // A SET of sql_mode matters only where \ or " is (a gated comment alone adds readings, not this finding: every
         // mysqldump file sets SQL_MODE inside /*!40101 … */).
         var modeMatters = flagReadingChanges || SqlModeMatters(text);
-        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth);
+        // The batches are the primary reading's, and only the text of the call itself is sent in batches.
+        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent: depth == 0);
         if (!mayMisread) return primary;
         var findings = primary.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(Key));
@@ -341,8 +342,14 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         _ => " The text reads this way with the server's default sql_mode (no ANSI_QUOTES or NO_BACKSLASH_ESCAPES).",
     };
 
+    const string CutGateRefusal =
+        "A comment that only some server versions run (/*!NNNNN … */, /*M! … */, /*T![…] … */) holds the end of a statement here, or is never closed. "
+        + "Querithm sends each statement on its own, so a server that skips the comment would run what is in it. "
+        + "Give each statement its own comment and put the semicolon after it: /*!80000 DROP TABLE a */;";
+
     /// <param name="flagReadingChanges">Report <c>readingChanged</c>: only when the text has characters the readings differ on.</param>
-    static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth)
+    /// <param name="sent">The batches of this reading are what the server gets.</param>
+    static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth, bool sent = false)
     {
         var nesting = 0; // SET STATEMENT … FOR / ANALYZE / EXPLAIN ANALYZE inside each other
         var destructive = new List<DestructiveFinding>();
@@ -354,6 +361,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         {
             var code = st.Tokens.Where(t => !t.IsTrivia).ToList();
             if (code.Count == 0) continue;
+            if (sent && st.CutsGate) refusal ??= CutGateRefusal;
             // Token lines count from where each statement was tokenized: lines are taken from offsets in the whole text.
             var startLine = lineAt(st.Start);
             batches.Add(new BatchInfo
