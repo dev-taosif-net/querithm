@@ -252,6 +252,9 @@ public interface ISchemaCompareDialect : IRenameScripts
     /// <summary>How the engine compares unquoted names (SQL Server: case-insensitive; PostgreSQL: exact).</summary>
     StringComparer Names { get; }
 
+    /// <summary>How the engine compares column names, where that is not as it compares the others (MySQL: never by case).</summary>
+    StringComparer ColumnNames => Names;
+
     /// <summary>
     /// Phase D2: a database is one schema (MySQL / MariaDB), so two models of different databases compare object by object
     /// across their single schemas without the user naming them. False elsewhere: a model there holds many schemas.

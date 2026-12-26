@@ -145,6 +145,70 @@ public class CompareLeftOutTableTests
         Assert.DoesNotContain(all.Warnings, w => w.Contains("left as it is", StringComparison.Ordinal));
     }
 
+    /// <summary>The same view when only the table is chosen: another table's rebuild drops it, and it came back in the source's form.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the rebuilt table has a column of that name too: the view may mean that one
+    public void Sqlite_brings_a_view_that_was_not_chosen_back_as_it_was_where_the_source_s_reads_a_column_a_table_does_not_get(bool elsewhere)
+    {
+        const string e = "sqlite";
+        ModelTable A(bool unique) => Table(e, "a", [Col("id", "INTEGER"), .. elsewhere ? [Col("z", "TEXT")] : Array.Empty<ModelColumn>()]) with
+        {
+            Definition = $"CREATE TABLE a (id INTEGER{(unique ? " UNIQUE" : "")}{(elsewhere ? ", z TEXT" : "")})", Uniques = unique ? [new ModelKey { Name = "u", Columns = ["id"] }] : [],
+        };
+        var r = Migrate(e, ([A(unique: true), Table(e, "t", Col("id", "INTEGER"), Col("z", "TEXT")) with { Definition = "CREATE TABLE t (id INTEGER, z TEXT)" }], [View(e, "v", "SELECT z FROM a JOIN t", "a", "t")]),
+            ([A(unique: false), Table(e, "t", Col("id", "INTEGER"), Col("x", "TEXT"))], [View(e, "v", "SELECT x FROM a JOIN t", "a", "t")]), ["a", "t"], dataLoss: false);
+        Assert.Contains("DROP VIEW", r.Sql);
+        Assert.Contains(elsewhere ? "SELECT z FROM a JOIN t" : "SELECT x FROM a JOIN t", r.Sql);
+        Assert.Equal(elsewhere, r.Warnings.Any(w => w.StartsWith("main.v fails if its z is the one of main.t", StringComparison.Ordinal)));
+    }
+
+    /// <summary>A key keeps the name of its referenced column as it was typed: `REFERENCES p (ID)` is a key to `id`, and was dropped for good.</summary>
+    [Theory]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("mssql")]
+    public void A_key_that_spells_its_column_in_another_case_comes_back(string engine)
+    {
+        ModelTable P(string column, params string[] more) => Table(engine, "p", Col(column), Col("n")) with { Uniques = [new ModelKey { Name = "u", Columns = [column, .. more] }] };
+        var c = Table(engine, "c", Col("a")) with { Fks = [Fk(engine, "fk_p", "a", "p", "ID")] };
+        // The unique key on p changes, so c's key goes and comes back; then with p.id renamed as well.
+        var r = Migrate(engine, ([P("id", "n"), c], []), ([P("id"), c], []), ["p"]);
+        Assert.Equal(2, Statements(r, "fk_p").Length);
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("fk_p", StringComparison.Ordinal));
+        var renamed = Migrate(engine, ([P("no", "n"), c], []), ([P("id"), c], []), ["p"], [("p", "id", "no")]);
+        Assert.Contains(Dialects[engine].D.AddFk(c, Fk(engine, "fk_p", "a", "p", "no")).Trim(), Statements(renamed, "fk_p").Last());
+        // A new key of that spelling.
+        var added = Migrate(engine, ([P("id"), c], []), ([P("id"), c with { Fks = [] }], []), ["c"]);
+        Assert.Single(Statements(added, "fk_p"));
+        Assert.DoesNotContain(added.Warnings, w => w.Contains("fk_p", StringComparison.Ordinal));
+    }
+
+    /// <summary>One column on MySQL and TiDB: `id` was dropped with its values, and `ID` added empty.</summary>
+    [Theory]
+    [InlineData("mysql")]
+    [InlineData("tidb")]
+    [InlineData("pg")]
+    public void A_column_whose_name_differs_only_in_case_is_the_same_one_where_the_server_says_so(string engine)
+    {
+        ModelTable T(string id, string type) => Table(engine, "t", Col(id, type), Col("k") with { Computed = "id + 1", Persisted = true, Uses = [id] }) with { Uniques = [new ModelKey { Name = "u", Columns = [id] }] };
+        var changed = Migrate(engine, ([T("ID", "bigint")], []), ([T("id", "int")], []), ["t"]);
+        Assert.Equal(engine == "pg", changed.Sql.Contains("DROP COLUMN \"id\"", StringComparison.Ordinal));
+        if (engine == "pg") return;
+        Assert.DoesNotContain("COLUMN `id`", changed.Sql, StringComparison.Ordinal);
+        Assert.Contains("MODIFY COLUMN `ID` bigint", changed.Sql, StringComparison.Ordinal);
+        Assert.Empty(Statements(Migrate(engine, ([T("ID", "int")], []), ([T("id", "int")], []), ["t"]), "`t`"));
+    }
+
+    /// <summary>dbo.Orders and dbo.orders on a case-sensitive SQL Server database: no script could be made for any object there.</summary>
+    [Fact]
+    public void Two_tables_whose_names_differ_only_in_case_do_not_stop_a_script()
+    {
+        ModelTable[] both = [Table("mssql", "Orders", Col("id")), Table("mssql", "orders", Col("no"))];
+        var r = Migrate("mssql", ([.. both, Table("mssql", "t", Col("id"), Col("z"))], []), ([.. both, Table("mssql", "t", Col("id"))], []), ["t"]);
+        Assert.NotEmpty(Statements(r, "[z]"));
+    }
+
     /// <summary>The key of a table that is not chosen, to a column that goes: it was dropped, and the ADD of it failed.</summary>
     [Theory]
     [MemberData(nameof(WithForeignKeySteps))]

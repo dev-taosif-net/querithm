@@ -54,6 +54,8 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
 
     /// <summary>Exact names: table names are case-sensitive where the server keeps them so (lower_case_table_names = 0).</summary>
     public StringComparer Names => StringComparer.Ordinal;
+    /// <summary>Without case on every server; a foreign key keeps its referenced column as it was typed (TiDB; MySQL when the child came first).</summary>
+    public StringComparer ColumnNames => StringComparer.OrdinalIgnoreCase;
     public bool TransactionalDdl => false;
     public bool DatabaseIsSchema => true;
     public bool AlterTypeNeedsDependentsDropped => false; // MODIFY rebuilds the indexes on the column itself
