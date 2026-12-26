@@ -30,7 +30,8 @@ public sealed class MessageBatcher(INotifier notifier, string executionId) : IDi
     public long Dropped { get { lock (_gate) return _dropped; } }
 
     /// <param name="server">A message from the server (capped); false for Querithm's own lines.</param>
-    public void Add(ServerMessage message, bool server = true)
+    /// <returns>False when the message was counted only.</returns>
+    public bool Add(ServerMessage message, bool server = true)
     {
         lock (_gate)
         {
@@ -39,7 +40,7 @@ public sealed class MessageBatcher(INotifier notifier, string executionId) : IDi
                 if (_forwarded >= MaxMessages)
                 {
                     _dropped++;
-                    return;
+                    return false;
                 }
                 _forwarded++;
             }
@@ -48,12 +49,23 @@ public sealed class MessageBatcher(INotifier notifier, string executionId) : IDi
             if (_completed || _pending.Count >= MaxBatch || (!_armed && waited >= (long)Interval.TotalMilliseconds))
             {
                 FlushLocked();
-                return;
+                return true;
             }
-            if (_armed) return;
+            if (_armed) return true;
             _armed = true;
             _timer ??= new Timer(_ => OnTimer());
             _timer.Change(Math.Max(1, (long)Interval.TotalMilliseconds - waited), Timeout.Infinite);
+            return true;
+        }
+    }
+
+    /// <summary>Forwards a message that <see cref="Add"/> only counted: how the run ended made it one the user needs.</summary>
+    public void AddDropped(ServerMessage message)
+    {
+        lock (_gate)
+        {
+            _dropped--;
+            Add(message, server: false);
         }
     }
 

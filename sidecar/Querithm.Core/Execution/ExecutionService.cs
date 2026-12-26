@@ -724,7 +724,9 @@ public sealed class ExecutionService : IAsyncDisposable
         var progress = new RunProgress();
         // The connection's loss was told of, and what it means for the tab's own transaction (null: nothing to say).
         var lossTold = false;
-        var outcomeSaid = false; // the engine itself told what became of the statement that ran last
+        // The engine itself told what became of the statement that ran last; and that message, where it came after all that a run shows of a flood.
+        var outcomeSaid = false;
+        ServerMessage? outcomeUntold = null;
         var tunnelTold = false;
         string? transactionGone = null, rowsKept = null;
         var beginsItself = false; // autocommit may be off since an earlier run on the connection
@@ -793,6 +795,8 @@ public sealed class ExecutionService : IAsyncDisposable
         {
             if (conn == null) return;
             if (ex != null) conn.OpenAfter(ex); // a dead connection is lost now, not when its state says so
+            if (outcomeUntold is { } untold) BatcherOf(exec).AddDropped(untold);
+            outcomeUntold = null;
             if (lossTold) return;
             var at = progress.Cut();
             var cut = at.Batch;
@@ -882,7 +886,6 @@ public sealed class ExecutionService : IAsyncDisposable
                 int? editorLine = m.Line is > 0 && b != null ? b.StartLine + m.Line.Value - 1 + lineOffset : null;
                 var editorColumn = editorLine != null ? EditorColumn(exec.Sql, b, m.Line, m.Column) : null;
                 var first = m.Severity == Severity.Error && firstError == null;
-                outcomeSaid |= m.SaysOutcome;
                 if (m.Severity == Severity.Error)
                 {
                     hadError = true;
@@ -890,11 +893,13 @@ public sealed class ExecutionService : IAsyncDisposable
                     firstError ??= new ErrorInfo { Message = m.Message, Number = m.Number, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn, Procedure = m.Procedure, BatchIndex = batchIndex };
                 }
                 if (StatisticsParser.Parse(m.Message, batchIndex) is { } stat) statistics.Add(stat);
-                Message(exec, new ServerMessage
+                var message = new ServerMessage
                 {
                     ExecutionId = exec.IdText, Severity = m.Severity, Message = m.Message, Line = m.Line, EditorLine = editorLine, EditorColumn = editorColumn,
                     Procedure = m.Procedure, Number = m.Number, State = m.State, Class = m.Class, BatchIndex = batchIndex, Ts = Time.NowMs(),
-                }, server: !first); // the run's first error is told also after a flood of the server's messages
+                };
+                var taken = Message(exec, message, server: !first); // the run's first error is told also after a flood of the server's messages
+                if (m.SaysOutcome) (outcomeSaid, outcomeUntold) = (true, taken ? null : message);
             }));
 
             var (before, after) = session.Provider.SessionOptionsSql(exec.Options);
@@ -939,7 +944,7 @@ public sealed class ExecutionService : IAsyncDisposable
                         try
                         {
                             if (counted) messages.Stop();
-                            outcomeSaid = false;
+                            (outcomeSaid, outcomeUntold) = (false, null);
                             progress.Sent(batch);
                             var (rows, trunc, stoppedAtLimit, returnedRows) = await RunBatchAsync(exec, session, conn.Db, text, batchIndex, maxRows, mayStopAtLimit,
                                 session.Provider.Traits.AnswerSettlesStatement ? () => progress.Answered(batch, failed: false) : null, ct).ConfigureAwait(false);
@@ -2015,7 +2020,8 @@ public sealed class ExecutionService : IAsyncDisposable
     /// M13: every message of a run goes through its batcher. <paramref name="server"/>: a line that scales with the work
     /// (the server's messages, row-limit notes, a tool's lines) counts toward the run's cap; Querithm's own few never do.
     /// </summary>
-    void Message(Execution exec, ServerMessage message, bool server = true) => BatcherOf(exec).Add(message, server);
+    /// <returns>False: it is past the server messages a run shows.</returns>
+    bool Message(Execution exec, ServerMessage message, bool server = true) => BatcherOf(exec).Add(message, server);
 
     MessageBatcher BatcherOf(Execution exec) =>
         LazyInitializer.EnsureInitialized(ref exec.Batcher, () => new MessageBatcher(_notifier, exec.IdText));

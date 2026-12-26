@@ -652,8 +652,8 @@ public enum StorageClass : byte { Null = 0, Integer = 1, Real = 2, Text = 3, Blo
 /// error, such as a cancelled query's 1317, after a statement that does not clear the diagnostics area — D4 S13).
 /// </param>
 /// <param name="SaysOutcome">
-/// It says what became of the statement (Cassandra: "applied", "not applied", "done"), so a run that was cancelled at the same
-/// moment adds no guess of its own.
+/// It says what became of the statement, as far as that can be known (Cassandra: "applied", "not applied", "done", "may still be
+/// applied"), so a run that was cancelled at the same moment adds no guess of its own. Such a run shows it also after a flood.
 /// </param>
 public sealed record ProviderMessage(
     Severity Severity,

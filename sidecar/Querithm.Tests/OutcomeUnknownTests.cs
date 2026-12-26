@@ -938,6 +938,56 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         Assert.Equal(TxState.Open, rig.Session.TxState);
     }
 
+    /// <summary>
+    /// An engine that says itself what became of a statement (<see cref="ProviderMessage.SaysOutcome"/>, Cassandra) gets no guess beside it. What it
+    /// said is told although the run is past the server messages it keeps, whether the statement was answered or cut.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task What_the_engine_said_of_a_cancelled_write_is_told_once_and_after_a_flood_too(bool answered, bool flood)
+    {
+        const string said = "The write may still be applied.";
+        await using var rig = new Rig(new TSqlLanguageService());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText.Trim() != Insert) return FakeResult.None;
+            for (var i = 0; flood && i < MessageBatcher.MaxMessages + 5; i++) rig.Provider.Emit!(new ProviderMessage(Severity.Info, "n"));
+            entered.TrySetResult();
+            try { await Task.Delay(Wait, ct); } catch (OperationCanceledException) when (answered) { }
+            finally { rig.Provider.Emit!(new ProviderMessage(Severity.Warning, said, SaysOutcome: true)); }
+            return FakeResult.None;
+        };
+        var id = rig.Start(Insert);
+        await entered.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(id);
+        var (state, warnings) = await rig.End(id);
+        Assert.Equal(ExecState.Cancelled, state);
+        Assert.Equal(flood ? [said, "5 more server messages were not shown: a run keeps the first 20,000."] : [said], warnings);
+    }
+
+    /// <summary>What the engine said of one statement says nothing of the next.</summary>
+    [Fact]
+    public async Task What_the_engine_said_of_one_statement_does_not_count_for_the_next()
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        var started = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText.Trim() == Insert) rig.Executions.Cancel(await started.Task.WaitAsync(Wait, CancellationToken.None));
+            else if (cmd.CommandText.Contains("orders", StringComparison.Ordinal)) rig.Provider.Emit!(new ProviderMessage(Severity.Warning, "Not applied.", SaysOutcome: true));
+            return FakeResult.None;
+        };
+        var id = rig.Start($"UPDATE orders SET total = 1\nGO\n{Insert}");
+        started.SetResult(id);
+        var (state, warnings) = await rig.End(id);
+        Assert.Equal(ExecState.Cancelled, state);
+        Assert.Equal(["Not applied.", ExecutionService.WriteAnsweredCancel], warnings);
+    }
+
     /// <summary>A live trace keeps the tab on one connection with nothing open: its loss after the last answer took the temporary tables without a word.</summary>
     [Theory]
     [InlineData("", ExecState.Done)]

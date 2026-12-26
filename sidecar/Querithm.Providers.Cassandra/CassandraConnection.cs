@@ -95,7 +95,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         }
     }
 
-    /// <param name="outcome">The text says what became of the statement (<see cref="ProviderMessage.SaysOutcome"/>).</param>
+    /// <param name="outcome">The text says what became of the statement, or that nobody knows (<see cref="ProviderMessage.SaysOutcome"/>).</param>
     internal void Warn(string text, bool outcome = false)
     {
         foreach (var listener in _listeners.Values)
