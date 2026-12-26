@@ -62,6 +62,7 @@ public sealed class SqlServerScripter : IObjectScripter
                 return await ExecScriptAsync(c, o, name, ct).ConfigureAwait(false);
         }
 
+        if (o.Kind == ObjectKind.Table && kind == ScriptKind.Alter) throw new InvalidOperationException("Tables cannot be scripted as ALTER; use DROP and CREATE.");
         string create;
         if (o.Kind == ObjectKind.Table)
             create = await ScriptTableWithSmo(c, o, ct).ConfigureAwait(false);
@@ -72,7 +73,6 @@ public sealed class SqlServerScripter : IObjectScripter
         return kind switch
         {
             ScriptKind.Create => create + "\nGO\n",
-            ScriptKind.Alter when o.Kind == ObjectKind.Table => throw new InvalidOperationException("Tables cannot be scripted as ALTER; use DROP and CREATE."),
             ScriptKind.Alter => meta.ToEditableScript(create, new Capabilities
             {
                 CreateOrAlter = false, CompletionTier = "", Trace = new(), Debugger = new(), EstimatedPlan = new(), ActualPlan = new(),
