@@ -62,7 +62,11 @@ public sealed class TiDbLanguageService : IDialectService
         }
         Read(text, 0);
         // As MySQL's classifier does: a batch that some reading of the whole text runs over is read as it is sent too.
-        foreach (var b in primary.Batches.Where(unseen.Contains)) Read(text.Substring(b.StartOffset, b.Length), b.StartLine - 1);
+        foreach (var b in primary.Batches.Where(unseen.Contains))
+        {
+            var part = text.Substring(b.StartOffset, b.Length);
+            if (HasTiDbComment(part) || !MySqlLanguageService.ReadsTheSameInEveryMode(part)) Read(part, b.StartLine - 1); // else the first reading above is the only one
+        }
         return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }
 
