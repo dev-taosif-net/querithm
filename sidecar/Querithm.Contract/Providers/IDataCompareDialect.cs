@@ -183,6 +183,12 @@ public interface IDataCompareDialect
     bool EmptyTextIsNull => false;
 
     /// <summary>
+    /// The engine counts days before 1582-10-15 in the Julian calendar, so 1582-10-15 follows 1582-10-04 (Oracle): it orders a
+    /// key with an offset within hours of the switch by that count. The others have the days between (proleptic Gregorian).
+    /// </summary>
+    bool JulianBefore1582 => false;
+
+    /// <summary>
     /// Phase D4 S11: why values of this type are not compared at all (they are read in part, or as text that says nothing
     /// of the value: Oracle LOBs, XMLTYPE, objects), or null. Such a column is left out with the reason, and is never a key.
     /// </summary>

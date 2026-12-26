@@ -504,7 +504,9 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         notes.Add(src.Compare.IsolationHint);
 
         var plan = new ComparePlan(keyPairs.Select(x => x.Source).ToArray(), sk, tk, valuePairs.Select(x => x.Source).ToArray(), sv, tv,
-            src.Compare.PadsTrailingSpaces || tgt.Compare.PadsTrailingSpaces, options, src.Compare.EmptyTextIsNull || tgt.Compare.EmptyTextIsNull);
+            src.Compare.PadsTrailingSpaces || tgt.Compare.PadsTrailingSpaces, options, src.Compare.EmptyTextIsNull || tgt.Compare.EmptyTextIsNull,
+            // Only where both servers count days so: against another engine a key near the switch has no order both give.
+            src.Compare.JulianBefore1582 && tgt.Compare.JulianBefore1582);
         if (plan.EmptyIsNull) notes.Add("An empty string and NULL count as one value: Oracle stores '' as NULL.");
         var exec = executions.OpenStream("-- data compare");
         var state = new State(Ulid.New().ToString(), src, tgt, keyPairs, valuePairs, plan, exec);

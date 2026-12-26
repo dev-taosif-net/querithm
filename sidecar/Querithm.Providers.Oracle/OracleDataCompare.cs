@@ -38,6 +38,8 @@ public sealed class OracleDataCompare : IDataCompareDialect
         };
     }
 
+    public bool JulianBefore1582 => true;
+
     public string OrderExpression(string columnExpr, ValueKind kind) => kind switch
     {
         ValueKind.Text or ValueKind.PaddedText => $"NLSSORT({columnExpr}, 'NLS_SORT=BINARY')",

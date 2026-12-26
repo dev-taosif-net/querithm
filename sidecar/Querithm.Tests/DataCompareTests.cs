@@ -152,8 +152,7 @@ public class DataCompareTests
         Assert.Equal(19_800, KeyComparers.OffsetSeconds("+0530"));
         Assert.Equal(-3_208, KeyComparers.OffsetSeconds("-00:53:28"));
         // Across the 1582 switch an offset is plain label arithmetic, as SQL Server and PostgreSQL order their proleptic
-        // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Oracle, whose day after 1582-10-04 is
-        // 1582-10-15, orders such a key differently; that compare stops as out of order: OPEN-ITEMS.)
+        // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Between two Oracle sides: the next test.)
         Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-14 21:00:00 +00:00"));
         Assert.True(K("1582-10-15 02:00:00 +05:00") > K("1582-10-10 00:00:00 +00:00"));
         // An "end of time" 9999-12-31 23:59:59.999999999 rounds to the last tick there is, not to a year 10000 nobody can read.
@@ -173,6 +172,36 @@ public class DataCompareTests
         Assert.Equal("compareKey", region.Code);
         Assert.Contains("its time zone is a region (EUROPE/PARIS)", region.Message);
         Assert.Contains("SYS_EXTRACT_UTC", region.Message);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: Oracle's day after 1582-10-04 is 1582-10-15, so its server puts 1582-10-15 02:00 +05:00 (1582-10-04
+    /// 21:00 UTC) before 1582-10-04 22:00 UTC. The merge did not, and the compare stopped as out of order.
+    /// </summary>
+    [Fact]
+    public async Task Offset_keys_around_the_1582_switch_line_up_between_two_Oracle_sides()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.DateTimeOffset, t, false, "ts", julian: true);
+        Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-04 21:00:00 +00:00"));
+        Assert.Equal(K("1582-10-04 23:00:00 -05:00"), K("1582-10-15 04:00:00 +00:00"));
+        Assert.Equal(K("1582-10-15 02:00:00+05:00"), K("1582-10-04 21:00:00Z")); // no space before the offset
+        // Away from the switch, and on either side of it, nothing changes.
+        foreach (var t in new[] { "1582-10-15 05:00:00 +05:00", "1582-10-04 18:59:59 -05:00", "1500-02-29 10:00:00 +02:00", "2026-10-21 12:00:00 +02:00", "-0100-03-04 05:06:07 +05:00" })
+            Assert.Equal((long)KeyComparers.Normalize(ValueKind.DateTimeOffset, t, false, "ts"), K(t));
+
+        Assert.True(new Querithm.Providers.Oracle.OracleDataCompare().JulianBefore1582);
+        Assert.False(((IDataCompareDialect)new SqlServerDataCompare()).JulianBefore1582);
+        Assert.False(((IDataCompareDialect)new PostgresDataCompare()).JulianBefore1582);
+
+        // In the order Oracle returns them.
+        string?[][] rows = [["1582-10-04 20:00:00 +00:00", "a"], ["1582-10-15 02:00:00 +05:00", "b"], ["1582-10-04 22:00:00 +00:00", "c"], ["1582-10-04 23:00:00 -05:00", "d"], ["1582-10-15 05:00:00 +00:00", "e"]];
+        ComparePlan Of(bool julian) => new(["t"], [ValueKind.DateTimeOffset], [ValueKind.DateTimeOffset], ["v"], [ValueKind.Text], [ValueKind.Text], false, O, JulianBefore1582: julian);
+        var counts = new CompareCounts();
+        await DataComparer.MergeAsync(Rows(rows).GetAsyncEnumerator(), Rows(rows).GetAsyncEnumerator(), Of(true), counts, _ => ValueTask.CompletedTask, CancellationToken.None);
+        Assert.Equal((5L, 0L, 0L, 0L), (counts.Identical, counts.Different, counts.SourceOnly, counts.TargetOnly));
+        var mixed = await Assert.ThrowsAsync<QuerithmException>(() => DataComparer.MergeAsync(Rows(rows).GetAsyncEnumerator(), Rows(rows).GetAsyncEnumerator(), Of(false),
+            new CompareCounts(), _ => ValueTask.CompletedTask, CancellationToken.None));
+        Assert.Equal("compareOrder", mixed.Code); // against another engine: stopped, never paired wrongly
     }
 
     /// <summary>

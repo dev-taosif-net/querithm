@@ -343,7 +343,7 @@ public sealed class OracleCompareTests
     [IntegrationFact]
     public async Task Offset_keys_before_year_1_and_Julian_leap_days_line_up_and_a_region_key_is_refused_with_the_reason()
     {
-        string[] tables = ["q_fu_tz_src", "q_fu_tz_tgt", "q_fu_rg_src", "q_fu_rg_tgt"];
+        string[] tables = ["q_fu_tz_src", "q_fu_tz_tgt", "q_fu_rg_src", "q_fu_rg_tgt", "q_fu_sw_src", "q_fu_sw_tgt"];
         await using (var c = await OpenAsync())
         {
             foreach (var t in tables) await DropAsync(c, "TABLE", t);
@@ -356,6 +356,13 @@ public sealed class OracleCompareTests
                 INSERT INTO q_fu_tz_tgt VALUES (TO_TIMESTAMP_TZ('-0100-03-04 05:06:07.25 +05:00', 'SYYYY-MM-DD HH24:MI:SS.FF TZH:TZM'), TO_DATE('1500-02-29', 'SYYYY-MM-DD'), 2);
                 INSERT INTO q_fu_tz_tgt VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), TO_DATE('1582-10-04', 'SYYYY-MM-DD'), 1);
                 INSERT INTO q_fu_tz_tgt VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), TO_DATE('1582-10-15', 'SYYYY-MM-DD'), 1);
+                CREATE TABLE q_fu_sw_src (t TIMESTAMP WITH TIME ZONE, v NUMBER);
+                INSERT INTO q_fu_sw_src VALUES (TO_TIMESTAMP_TZ('1582-10-04 20:00:00 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), 1);
+                INSERT INTO q_fu_sw_src VALUES (TO_TIMESTAMP_TZ('1582-10-15 02:00:00 +05:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), 2);
+                INSERT INTO q_fu_sw_src VALUES (TO_TIMESTAMP_TZ('1582-10-04 22:00:00 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), 3);
+                INSERT INTO q_fu_sw_src VALUES (TO_TIMESTAMP_TZ('1582-10-04 23:00:00 -05:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), 4);
+                INSERT INTO q_fu_sw_src VALUES (TO_TIMESTAMP_TZ('1582-10-15 05:00:00 +00:00', 'SYYYY-MM-DD HH24:MI:SS TZH:TZM'), 5);
+                CREATE TABLE q_fu_sw_tgt AS SELECT * FROM q_fu_sw_src;
                 CREATE TABLE q_fu_rg_src (t TIMESTAMP WITH TIME ZONE, v NUMBER);
                 CREATE TABLE q_fu_rg_tgt (t TIMESTAMP WITH TIME ZONE, v NUMBER);
                 INSERT INTO q_fu_rg_src VALUES (TO_TIMESTAMP_TZ('2026-01-02 03:04:05 Europe/Paris', 'SYYYY-MM-DD HH24:MI:SS TZR'), 1);
@@ -377,6 +384,11 @@ public sealed class OracleCompareTests
             var again = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_tz_src"), Target = Table(h, "q_fu_tz_tgt"), Key = ["T", "D"] })).CompareId);
             Assert.Null(again.Error);
             Assert.Equal((0, 3), (again.Different + again.SourceOnly + again.TargetOnly, again.Identical));
+
+            // Hours around the switch of 1582: the server orders them by UTC, with 1582-10-15 the day after 1582-10-04.
+            var around = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_sw_src"), Target = Table(h, "q_fu_sw_tgt"), Key = ["T"] })).CompareId);
+            Assert.Null(around.Error);
+            Assert.Equal((0, 5), (around.Different + around.SourceOnly + around.TargetOnly, around.Identical));
 
             var region = await WaitAsync(h, (await h.Rpc.DataCompareStart(new DataCompareParams { Source = Table(h, "q_fu_rg_src"), Target = Table(h, "q_fu_rg_tgt"), Key = ["T"] })).CompareId);
             Assert.Contains("its time zone is a region (EUROPE/PARIS)", region.Error, StringComparison.OrdinalIgnoreCase);
