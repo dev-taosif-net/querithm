@@ -190,24 +190,76 @@ public class CompareLeftOutTableTests
         var all = Migrate(e, ([A("id", unique: true), T("z")], Views("z")), ([A("id", unique: false), T("x")], Views("x")), ["a", "t"]);
         Assert.Contains("SELECT z FROM v", all.Sql);
         Assert.DoesNotContain("SELECT x", all.Sql);
-        // a.was becomes a.now, t stays: neither form can work, and the script says so.
+        // a.was becomes a.now, t stays: neither form can work, the source's is written as for any other, and the script says so.
         var renamed = Migrate(e, ([A("now", unique: false), T("z")], [View(e, "v", "SELECT now, z FROM a JOIN t", "a", "t")]), ([A("was", unique: false), T("x")], [View(e, "v", "SELECT was, x FROM a JOIN t", "a", "t")]),
             ["a"], [("a", "was", "now")]);
-        Assert.Contains("SELECT was, x FROM a JOIN t", renamed.Sql);
-        Assert.Contains("main.v fails after this script: it reads main.a.was, which is not there then.", renamed.Warnings);
+        Assert.Contains("SELECT now, z FROM a JOIN t", renamed.Sql);
+        Assert.Contains("main.v fails after this script: it reads main.t.z, which is not there then.", renamed.Warnings);
     }
 
-    /// <summary>A view that was not chosen on one that was: its own form may need the old one.</summary>
+    /// <summary>
+    /// Whether a view nobody chose may go back to its own form is judged with what reads it. In each case here the source's forms work
+    /// after the script, though one column of them may be the one of a table that does not get it: they stay, and that is said.
+    /// </summary>
+    [Theory]
+    [InlineData("a chosen view reads it")]
+    [InlineData("a view that cannot go back reads it")]
+    [InlineData("its own form reads a view that is dropped")]
+    [InlineData("the column is only the name it gives its own")]
+    public void Sqlite_keeps_the_source_s_form_of_a_view_where_its_own_would_fail_or_break_another(string why)
+    {
+        const string e = "sqlite";
+        // t gets a column in the source and is not chosen; a changes, so what reads it is dropped and comes back.
+        ModelTable A(params string[] columns) => Table(e, "a", [.. columns.Select(c => Col(c, "INTEGER"))]) with { Definition = $"CREATE TABLE a ({string.Join(", ", columns.Select(c => c + " INTEGER"))})" };
+        ModelTable T(params string[] columns) => Table(e, "t", [.. columns.Select(c => Col(c, "INTEGER"))]) with { Definition = $"CREATE TABLE t ({string.Join(", ", columns.Select(c => c + " INTEGER"))})" };
+        ModelModule V(string name, string body, params string[] reads) => View(e, name, body, reads);
+        var (source, target, chosen) = why switch
+        {
+            "a chosen view reads it" => ((A("id", "z"), new[] { V("v", "SELECT a.id, a.z FROM a JOIN t", "a", "t"), V("w", "SELECT z FROM v", "v") }),
+                (A("id", "gone"), new[] { V("v", "SELECT a.id FROM a JOIN t", "a", "t"), V("w", "SELECT id FROM v", "v") }), new[] { "a", "w" }),
+            "a view that cannot go back reads it" => ((A("id", "z"), [V("v", "SELECT a.id, a.z FROM a JOIN t", "a", "t"), V("w", "SELECT v.z, a.id FROM v JOIN a", "v", "a")]),
+                (A("id", "gone"), [V("v", "SELECT a.id FROM a JOIN t", "a", "t"), V("w", "SELECT v.id, a.gone FROM v JOIN a", "v", "a")]), ["a"]),
+            "its own form reads a view that is dropped" => ((A("id", "z"), [V("w", "SELECT a.z FROM a JOIN t", "a", "t")]),
+                (A("id", "gone"), [V("v", "SELECT id FROM t", "t"), V("w", "SELECT v.id FROM a JOIN t JOIN v", "a", "t", "v")]), ["a", "v"]),
+            _ => (((ModelTable, ModelModule[]), (ModelTable, ModelModule[]), string[]))((A("id", "now"), [V("v", "SELECT a.now AS z FROM a JOIN t", "a", "t")]), (A("id", "was"), [V("v", "SELECT a.was AS z FROM a JOIN t", "a", "t")]), ["a"]),
+        };
+        var r = Migrate(e, ([source.Item1, T("id", "z")], source.Item2), ([target.Item1, T("id")], target.Item2), chosen);
+        foreach (var m in source.Item2) Assert.Contains(m.Definition!.Replace("CREATE VIEW", "", StringComparison.Ordinal), r.Sql);
+        foreach (var m in target.Item2) Assert.DoesNotContain(m.Definition!.Replace("CREATE VIEW", "", StringComparison.Ordinal), r.Sql);
+        var said = r.Warnings.Where(w => w[..7] is "main.v " or "main.w " && w.Contains("fails", StringComparison.Ordinal)).ToArray();
+        if (why.StartsWith("the column is only", StringComparison.Ordinal)) Assert.Empty(said);
+        else Assert.Equal($"main.{(why.StartsWith("its own", StringComparison.Ordinal) ? "w" : "v")} fails if its z is the one of main.t, which does not have it after this script.", Assert.Single(said));
+    }
+
+    /// <summary>Where a form that comes back needs what is not there, or what it reads in another form, the script says so.</summary>
     [Fact]
-    public void Sqlite_says_where_a_view_that_comes_back_as_it_was_reads_one_the_script_changes()
+    public void Sqlite_says_what_a_view_that_comes_back_misses()
     {
         const string e = "sqlite";
         ModelTable A(bool unique) => Table(e, "a", Col("id", "INTEGER")) with { Definition = $"CREATE TABLE a (id INTEGER{(unique ? " UNIQUE" : "")})", Uniques = unique ? [new ModelKey { Name = "u", Columns = ["id"] }] : [] };
         ModelTable T(string column) => Table(e, "t", Col(column, "TEXT")) with { Definition = $"CREATE TABLE t ({column} TEXT)" };
-        ModelModule[] Views(string column, string name) => [View(e, "v", $"SELECT id AS {name} FROM a", "a"), View(e, "w", $"SELECT {name}, {column} FROM v JOIN t", "v", "t")];
-        var r = Migrate(e, ([A(true), T("z")], Views("z", "m")), ([A(false), T("x")], Views("x", "n")), ["a", "v"], dataLoss: false);
-        Assert.Contains("SELECT n, x FROM v JOIN t", r.Sql);
-        Assert.Contains("main.w comes back as it was, and fails if it needs the old form of main.v, which this script changes.", r.Warnings);
+        // w reads v, which nobody chose and the target does not have.
+        var absent = Migrate(e, ([A(true)], [View(e, "v", "SELECT id FROM a", "a"), View(e, "w", "SELECT v.id FROM v JOIN a", "v", "a")]), ([A(false), T("x")], [View(e, "w", "SELECT a.id, x FROM a JOIN t", "a", "t")]), ["a", "t"]);
+        Assert.Contains("main.w fails after this script: it reads main.v, which is not there then.", absent.Warnings);
+        // d goes and v with it; w, which reads v, came back without a word.
+        var gone = Migrate(e, ([A(true)], []), ([A(true), T("x")], [View(e, "v", "SELECT x FROM t", "t"), View(e, "w", "SELECT x FROM v", "v")]), ["t"]);
+        Assert.Contains("main.w fails after this script: it reads main.v, which is not there then.", gone.Warnings);
+        // A chosen view reads one that can only come back as it was.
+        ModelModule[] Views(string column) => [View(e, "v", $"SELECT {column} FROM a JOIN t", "a", "t"), View(e, "w", $"SELECT {column} FROM v", "v")];
+        var older = Migrate(e, ([A(true), T("z")], Views("z")), ([A(false), T("x")], Views("x")), ["a", "w"]);
+        Assert.Contains("SELECT x FROM a JOIN t", older.Sql);
+        Assert.Contains("main.w fails if it needs the new form of main.v, which comes back as it was.", older.Warnings);
+    }
+
+    /// <summary>The column of a JSON path (`doc#>>'{k}'`) is one the view reads, though `#` may be part of a name elsewhere.</summary>
+    [Fact]
+    public void A_column_in_front_of_a_json_path_is_one_a_view_reads()
+    {
+        const string e = "pg";
+        var r = Migrate(e, ([Table(e, "a", Col("id")), Table(e, "t", Col("id"), Col("doc", "jsonb"))], [View(e, "v", "SELECT a.id, t.doc#>>'{k}' AS k FROM a JOIN t ON true", "a", "t")]),
+            ([Table(e, "a", Col("id", "integer")), Table(e, "t", Col("id"))], [View(e, "v", "SELECT a.id FROM a JOIN t ON true", "a", "t")]), ["a"]);
+        Assert.Contains("SELECT a.id FROM a JOIN t ON true", r.Sql);
+        Assert.DoesNotContain("doc#>>", r.Sql);
     }
 
     /// <summary>Of two missing columns the first was one another table has, and the second was never looked at.</summary>

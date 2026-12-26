@@ -260,7 +260,7 @@ public sealed class MigrationScriptBuilder
                 if (!removedForGood.Contains(key) && !create.ContainsKey(key)) back.Add(key);
             }
         }
-        BringBack(back, staying.ContainsKey, targetModules, sourceModules, create, droppedTables, id => droppedTables.Contains(id) ? null : ColumnsAfter(id));
+        BringBack(back, staying.ContainsKey, targetModules, sourceModules, drop, create, droppedTables, id => droppedTables.Contains(id) ? null : ColumnsAfter(id));
         // Modules that do not block a dropped table (not schema-bound on SQL Server) still break with it.
         foreach (var (key, m) in targetModules)
             if (!drop.ContainsKey(key) && m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name))))
@@ -400,74 +400,115 @@ public sealed class MigrationScriptBuilder
     }
 
     /// <summary>
-    /// Dropped only because something under them changes, these come back in the form that works once the script has run: the source's,
-    /// or their own where the source's reads a column or an object that is not there then (a table left as it is or not chosen, a view
-    /// that comes back as it was). Where neither is sure to work, the script says what fails.
+    /// Dropped only because something under them changes, these come back: in the source's form, which is what their tables become, or
+    /// in their own where the source's needs more than there is then (a table left as it is or not chosen, a view that comes back as it
+    /// was). One goes back to its own form only where that leaves less that fails, those that read it counted too, and what may still
+    /// fail is said.
     /// </summary>
     void BringBack(List<string> back, Func<string, bool> stays, Dictionary<string, ModelModule> inTarget, Dictionary<string, ModelModule> inSource,
-        Dictionary<string, ModelModule> create, HashSet<string> droppedTables, Func<string, HashSet<string>?> columnsAfter)
+        Dictionary<string, ModelModule> drop, Dictionary<string, ModelModule> create, HashSet<string> droppedTables, Func<string, HashSet<string>?> columnsAfter)
     {
         if (back.Count == 0) return;
-        var known = new Dictionary<string, HashSet<string>?>(_names);
-        HashSet<string>? After(string id) => known.TryGetValue(id, out var there) ? there : known[id] = columnsAfter(id);
-        // What a form reads that is not there after the script; no column is named where the whole table is not.
-        Func<ModelModule, (string Table, string? Column, bool Certain)?> Lacks(IEnumerable<ModelTable> tables)
+        const int fails = 1000, mayFail = 1;
+        var isBack = back.ToHashSet(_names);
+        var asItWas = back.Where(k => stays(k) || inSource.GetValueOrDefault(k)?.Definition == null).ToHashSet(_names);
+        ModelModule Form(string key) => asItWas.Contains(key) ? inTarget[key] : inSource[key];
+        bool GoesWithItsTable(ModelModule m) => m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name)));
+        // What stands under a key once the script has run, null for nothing.
+        ModelModule? There(string key) => create.TryGetValue(key, out var made) ? made
+            : isBack.Contains(key) ? Form(key) is { Definition: not null } m && !GoesWithItsTable(m) ? m : null
+            : drop.ContainsKey(key) ? null : inTarget.GetValueOrDefault(key);
+
+        var texts = new Dictionary<ModelModule, string?>(ReferenceEqualityComparer.Instance);
+        string? Text(ModelModule m) => texts.TryGetValue(m, out var text) ? text : texts[m] = m.Definition == null ? null : _d.NormalizeBody(m.Definition);
+        var tables = new Dictionary<string, HashSet<string>?>(_names);
+        HashSet<string>? ColumnsThen(string id) => tables.TryGetValue(id, out var there) ? there : tables[id] = columnsAfter(id);
+        var (ownLacks, sourceLacks) = (Lacks(_c.Target.Tables, ColumnsThen), Lacks(_c.Source.Tables, ColumnsThen));
+        var (ownKeys, sourceKeys) = (inTarget.ToLookup(x => (x.Value.Schema, x.Value.Name), x => x.Key, _pairs), inSource.ToLookup(x => (x.Value.Schema, x.Value.Name), x => x.Key, _pairs));
+
+        // How sure a form is to fail (each doubt counts), and the first reason.
+        (int Cost, string? Why) Trouble(ModelModule m, bool own)
         {
-            var had = tables.ToLookup(TableId, _names);
-            var gone = new Dictionary<string, string[]>(_names);
-            string[] Gone(string id) => gone.TryGetValue(id, out var columns) ? columns
-                : gone[id] = After(id) is { } there ? [.. had[id].SelectMany(t => t.Columns).Select(c => c.Name).Where(c => !there.Contains(c))] : [];
-            return m => m.References.FirstOrDefault(r => TableId(r.Schema, r.Name) is var id && had.Contains(id) && After(id) == null) is { } absent
-                ? (Name(absent.Schema, absent.Name), null, true) : ReadsGone(m, Gone, After);
+            var name = Name(m.Schema, m.Name);
+            var lacks = own ? ownLacks(m) : sourceLacks(m);
+            if (lacks is { Certain: true } l) return (fails, $"{name} fails after this script: it reads {l.Table}{(l.Column == null ? "" : "." + l.Column)}, which is not there then.");
+            var (cost, why) = lacks is { } maybe ? (mayFail, $"{name} fails if its {maybe.Column} is the one of {maybe.Table}, which does not have it after this script.") : (0, (string?)null);
+            var (side, keys) = own ? (inTarget, ownKeys) : (inSource, sourceKeys);
+            foreach (var r in m.References)
+            {
+                var read = keys[(r.Schema, r.Name)].Where(k => !ReferenceEquals(side[k], m)).ToList(); // more than one: a routine's overloads
+                if (read.Count == 0) continue;
+                if (read.TrueForAll(k => There(k) == null)) return (fails, $"{name} fails after this script: it reads {Name(r.Schema, r.Name)}, which is not there then.");
+                if (!read.Exists(k => There(k) is not { } then || Text(then) != Text(side[k]))) continue;
+                cost += mayFail;
+                why ??= own ? $"{name} comes back as it was, and fails if it needs the old form of {Name(r.Schema, r.Name)}, which this script changes."
+                    : $"{name} fails if it needs the new form of {Name(r.Schema, r.Name)}, which stays as it was.";
+            }
+            return (cost, why);
         }
-        var (lacksOwn, lacksTheirs) = (Lacks(_c.Target.Tables), Lacks(_c.Source.Tables));
-        var forms = new Dictionary<string, (ModelModule Form, bool Own, (string Table, string? Column, bool Certain)? Lacks)>(_names);
-        foreach (var key in back)
+
+        var readers = new Dictionary<(string, string), HashSet<string>>(_pairs);
+        void AddReader(string key, ModelModule? m)
         {
-            var own = inTarget[key];
-            var theirs = stays(key) ? null : inSource.GetValueOrDefault(key);
-            var missing = theirs?.Definition == null ? null : lacksTheirs(theirs);
-            if (theirs?.Definition != null && missing == null) { forms[key] = (theirs, false, null); continue; }
-            var mine = lacksOwn(own);
-            var keep = theirs?.Definition == null || mine == null || missing!.Value.Certain;
-            forms[key] = keep ? (own, true, mine) : (theirs!, false, missing);
+            foreach (var r in m?.References ?? []) (readers.TryGetValue((r.Schema, r.Name), out var by) ? by : readers[(r.Schema, r.Name)] = new HashSet<string>(_names)).Add(key);
         }
-        // The source's form of one that reads another which does not get its own source's form: as it was, where that works.
-        var sources = inSource.Select(x => (x.Key, x.Value)).ToLookup(x => (x.Value.Schema, x.Value.Name), _pairs);
-        bool Older(ModelRef r) => sources[(r.Schema, r.Name)].Any(x =>
-            (create.TryGetValue(x.Key, out var made) ? made : forms.TryGetValue(x.Key, out var f) ? f.Form : inTarget.GetValueOrDefault(x.Key))?.Definition != x.Value.Definition);
+        foreach (var (key, m) in create) AddReader(key, m);
+        foreach (var key in back) { AddReader(key, inTarget[key]); AddReader(key, inSource.GetValueOrDefault(key)); }
+        IEnumerable<string> ReadersOf(string key) => readers.TryGetValue((inTarget[key].Schema, inTarget[key].Name), out var by) ? by : [];
+        int Cost(string key) => (create.TryGetValue(key, out var made) ? Trouble(made, own: false) : Trouble(Form(key), asItWas.Contains(key))).Cost;
+        bool Better(IReadOnlyCollection<string> keys)
+        {
+            var counted = keys.Concat(keys.SelectMany(ReadersOf)).ToHashSet(_names);
+            var before = counted.Sum(Cost);
+            asItWas.UnionWith(keys);
+            if (counted.Sum(Cost) < before) return true;
+            asItWas.ExceptWith(keys);
+            return false;
+        }
+        // Ends: each turn that goes on has put at least one more back in its own form.
         for (var more = true; more;)
         {
             more = false;
             foreach (var key in back)
             {
-                if (forms[key].Own || !forms[key].Form.References.Any(Older) || lacksOwn(inTarget[key]) != null) continue;
-                forms[key] = (inTarget[key], true, null);
-                more = true;
+                if (asItWas.Contains(key) || Cost(key) == 0) continue;
+                if (Better([key])) { more = true; continue; }
+                var all = new List<string> { key }; // with those that read it, which then need its old form
+                var seen = new HashSet<string>(all, _names);
+                for (var i = 0; i < all.Count; i++) all.AddRange(ReadersOf(all[i]).Where(k => isBack.Contains(k) && !asItWas.Contains(k) && seen.Add(k)));
+                more |= all.Count > 1 && Better(all);
             }
         }
+
+        foreach (var (_, m) in create)
+            if (m.References.SelectMany(r => sourceKeys[(r.Schema, r.Name)]).FirstOrDefault(k => isBack.Contains(k) && asItWas.Contains(k) && Text(inTarget[k]) != Text(inSource[k])) is { } older)
+                _warnings.Add($"{Name(m.Schema, m.Name)} fails if it needs the new form of {Name(inTarget[older].Schema, inTarget[older].Name)}, which comes back as it was.");
+        var again = new List<(string Key, ModelModule Form)>();
         foreach (var key in back)
         {
-            var (m, own, lacks) = forms[key];
+            var m = Form(key);
             var name = Name(m.Schema, m.Name);
             // A module of a table (or reading one) that is dropped goes with it: created again it would fail on it.
-            if (m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name))))
-            {
-                _warnings.Add($"{name} uses a table that is dropped: it is dropped too.");
-                continue;
-            }
+            if (GoesWithItsTable(m)) { _warnings.Add($"{name} uses a table that is dropped: it is dropped too."); continue; }
             if (m.Definition == null) { _warnings.Add($"{name} depends on a changed object but is encrypted: it is dropped and cannot be recreated."); continue; }
-            create[key] = m;
+            again.Add((key, m));
             _warnings.Add($"{name} depends on a changed object: it is dropped and recreated.");
-            if (lacks is { } l)
-                _warnings.Add(l.Column == null ? $"{name} fails after this script: it reads {l.Table}, which is not there then."
-                    : l.Certain ? $"{name} fails after this script: it reads {l.Table}.{l.Column}, which is not there then."
-                    : $"{name} fails if its {l.Column} is the one of {l.Table}, which does not have it after this script.");
+            if (Trouble(m, asItWas.Contains(key)).Why is { } why) _warnings.Add(why);
         }
-        foreach (var key in back)
-            if (create.ContainsKey(key) && forms[key] is (var m, true, _) && m.References.FirstOrDefault(r => sources[(r.Schema, r.Name)].Any(x =>
-                    create.TryGetValue(x.Key, out var made) && inTarget.TryGetValue(x.Key, out var was) && made.Definition != was.Definition)) is { } changed)
-                _warnings.Add($"{Name(m.Schema, m.Name)} comes back as it was, and fails if it needs the old form of {Name(changed.Schema, changed.Name)}, which this script changes.");
+        foreach (var (key, m) in again) create[key] = m;
+    }
+
+    /// <summary>What a module reads in these tables that is not there after the script, kept per module; no column where the whole table is not.</summary>
+    Func<ModelModule, (string Table, string? Column, bool Certain)?> Lacks(IEnumerable<ModelTable> tables, Func<string, HashSet<string>?> columnsAfter)
+    {
+        var had = tables.ToLookup(TableId, _names);
+        var gone = new Dictionary<string, string[]>(_names);
+        string[] Gone(string id) => gone.TryGetValue(id, out var columns) ? columns
+            : gone[id] = columnsAfter(id) is { } there ? [.. had[id].SelectMany(t => t.Columns).Select(c => c.Name).Where(c => !there.Contains(c))] : [];
+        var known = new Dictionary<ModelModule, (string, string?, bool)?>(ReferenceEqualityComparer.Instance);
+        return m => known.TryGetValue(m, out var lacks) ? lacks
+            : known[m] = m.References.FirstOrDefault(r => TableId(r.Schema, r.Name) is var id && had.Contains(id) && columnsAfter(id) == null) is { } absent
+                ? (Name(absent.Schema, absent.Name), null, true) : ReadsGone(m, Gone, columnsAfter);
     }
 
     /// <summary>
@@ -482,7 +523,7 @@ public sealed class MigrationScriptBuilder
             var id = TableId(r.Schema, r.Name);
             foreach (var column in gone(id) ?? [])
             {
-                if (!Reads(m.Definition, column)) continue;
+                if (!ReadsColumn(m.Definition, column)) continue;
                 if (m.References.All(o => _names.Equals(TableId(o.Schema, o.Name), id) || columnsAfter(TableId(o.Schema, o.Name)) is { } others && !others.Contains(column)))
                     return (Name(r.Schema, r.Name), column, true);
                 maybe ??= (Name(r.Schema, r.Name), column, false);
@@ -500,10 +541,24 @@ public sealed class MigrationScriptBuilder
     }
 
     /// <summary>Whether an expression or a definition names a column, read on the dialect's tokens and never as text.</summary>
-    bool Reads(string? expression, string column) => expression != null
-        // First whether the word is there at all; a name with a quote in it is written another way.
-        && (column.AsSpan().IndexOfAny("\"'`]") >= 0 || RefText.ContainsWord(expression, column, 0, expression.Length))
-        && _d.RenameIdentifier(expression, column, column + "_q") != expression;
+    bool Reads(string? expression, string column) => expression != null && _d.RenameIdentifier(expression, column, column + "_q") != expression;
+
+    /// <summary>The same for a module, where a name after AS is one it gives (an output column, another table's alias), not one it reads.</summary>
+    bool ReadsColumn(string? definition, string column)
+    {
+        const string mark = "querithm__mark";
+        if (definition == null || (column.AsSpan().IndexOfAny("\"'`]") < 0 && !definition.Contains(column, StringComparison.OrdinalIgnoreCase))) return false;
+        var marked = _d.RenameIdentifier(definition, column, mark);
+        if (marked == definition) return false;
+        var tokens = _d.CodeTokens(marked);
+        for (var i = 0; i < tokens.Count; i++)
+        {
+            if (!tokens[i].Contains(mark, StringComparison.OrdinalIgnoreCase)) continue;
+            var alone = tokens[i].AsSpan().Trim("\"[]`").Equals(mark, StringComparison.OrdinalIgnoreCase); // else a routine's whole body
+            if (!alone || i == 0 || !tokens[i - 1].Equals("AS", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
 
     /// <summary>Null when a confirmed rename cannot run: every later step names the column by its new name, so the whole table is left as it is.</summary>
     TablePlan? Plan(ModelTable s, ModelTable t, TableDiff original, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
