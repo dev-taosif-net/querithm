@@ -11,6 +11,8 @@ export interface StagingSource {
   columns: { ordinal: number; name: string; typeName: string }[];
   textPhysical(row: number, col: number): string | null;
   isTruncatedPhysical(row: number, col: number): boolean;
+  /** A binary cell's bytes as one hex literal (textPhysical shows the first 64); undefined for every other column. */
+  binaryPhysical?(row: number, col: number): string | undefined;
 }
 
 /** A staged value: text (the grid's invariant form), SQL NULL (value null), or the server default (inserts only). */
@@ -207,7 +209,7 @@ export class GridStaging {
     return !v || !!v.isDefault || v.value == null;
   }
 
-  /** Why this cell cannot be edited, or null. `fullValue`: the edit carries the whole value (cell viewer), so a shortened display is no obstacle. */
+  /** Why this cell cannot be edited, or null. `fullValue`: the edit needs no more than it carries (the cell viewer's whole value, NULL), so a shortened display is no obstacle. */
   lockReason(ref: RowRef, ordinal: number, fullValue = false): string | null {
     if (!this.edit.editable) return this.edit.reason ?? "Read-only";
     const col = this.column(ordinal);
@@ -222,7 +224,7 @@ export class GridStaging {
     if (this.conflicted.has(ref.row)) return this.conflicted.get(ref.row)!;
     if (col.locked) return col.lockReason ?? "Read-only column";
     if (this.keyTruncated(ref.row)) return "The row's key is shortened in the grid, so the row cannot be matched";
-    if (!fullValue && ref.row < this.src.rowCount && this.isTruncated(ref.row, ordinal) && !this.edits.get(ref.row)?.has(ordinal))
+    if (!fullValue && this.isTruncated(ref.row, ordinal) && !this.edits.get(ref.row)?.has(ordinal))
       return "The value is shortened in the grid; open it in the cell viewer to edit the full value";
     return null;
   }
@@ -237,9 +239,10 @@ export class GridStaging {
     return c.isDefault ? { value: null, isDefault: true } : { value: c.value };
   }
 
-  private isTruncated(row: number, ordinal: number): boolean {
+  /** The row's value is one the grid holds only shortened; not once an apply wrote it (the grid knows that one whole). */
+  isTruncated(row: number, ordinal: number): boolean {
     const ci = this.colIndex.get(ordinal);
-    return ci != null && row < this.src.rowCount && this.src.isTruncatedPhysical(row, ci);
+    return ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal) && this.src.isTruncatedPhysical(row, ci);
   }
 
   private keyTruncated(row: number): boolean {
@@ -529,15 +532,61 @@ export class GridStaging {
     const rows = new Set([...this.edits.keys(), ...this.deleted]);
     for (const row of rows) {
       if (this.tokens.has(row) || this.conflicted.has(row)) continue;
-      const ordinals = this.deleted.has(row) ? this.edit.columns.filter((c) => c.column && c.comparable).map((c) => c.ordinal) : [...(this.edits.get(row)?.keys() ?? [])];
-      const expect: Record<string, GridValue> = {};
-      for (const o of ordinals) {
-        const c = this.column(o);
-        if (c?.column && c.comparable) expect[c.column] = gridValue({ value: this.original(row, o) });
-      }
-      out.push({ row, expect });
+      out.push({ row, expect: Object.fromEntries(this.compared(row).map((o) => [this.column(o)!.column!, this.checked(row, o)])) });
     }
     return out;
+  }
+
+  /**
+   * The whole values of cells the grid holds only shortened, by row and ordinal, for the lost-update check: the shortened
+   * text is another value than the row's, so with it a row nobody touched reads as changed on the server.
+   */
+  private whole = new Map<string, string>();
+
+  /** The comparable columns whose original values go with this row: the changed ones, or all of a row to delete. */
+  private compared(row: number): number[] {
+    const ordinals = this.deleted.has(row) ? this.edit.columns.map((c) => c.ordinal) : [...(this.edits.get(row)?.keys() ?? [])];
+    return ordinals.filter((o) => {
+      const c = this.column(o);
+      return !!c?.column && c.comparable;
+    });
+  }
+
+  /** Shortened cells whose whole value the check needs and does not have (gridEdit reads them); whole values no longer needed go. */
+  wholeToRead(): { row: number; ordinal: number }[] {
+    const out: { row: number; ordinal: number }[] = [];
+    const needed = new Set<string>();
+    for (const row of new Set([...this.edits.keys(), ...this.deleted])) {
+      // A row's token says that it is unchanged; without one (no token kind) every patch compares the values again.
+      if (this.conflicted.has(row) || (this.edit.tokenKind && this.tokens.has(row))) continue;
+      for (const ordinal of this.compared(row)) {
+        if (!this.isTruncated(row, ordinal)) continue;
+        const k = `${row}:${ordinal}`;
+        needed.add(k);
+        if (!this.whole.has(k)) out.push({ row, ordinal });
+      }
+    }
+    for (const k of this.whole.keys()) if (!needed.has(k)) this.whole.delete(k);
+    return out;
+  }
+
+  /** The characters of the whole values held now. */
+  get wholeChars(): number {
+    let n = 0;
+    for (const v of this.whole.values()) n += v.length;
+    return n;
+  }
+
+  setWhole(row: number, ordinal: number, value: string) {
+    this.whole.set(`${row}:${ordinal}`, value);
+  }
+
+  /** What the lost-update check compares the server's value with. */
+  private checked(row: number, ordinal: number): GridValue {
+    const ci = this.colIndex.get(ordinal);
+    const shown = ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal);
+    const whole = shown ? this.whole.get(`${row}:${ordinal}`) ?? this.src.binaryPhysical?.(row, ci) : undefined;
+    return gridValue({ value: whole ?? this.original(row, ordinal) });
   }
 
   keyOf(row: number): GridValue[] {
@@ -565,7 +614,7 @@ export class GridStaging {
         key: this.keyOf(row),
         token: this.edit.tokenKind ? this.tokens.get(row) ?? null : null,
         changes: Object.fromEntries([...m].map(([o, c]) => [name(o), gridValue(c)])),
-        original: Object.fromEntries([...m.keys()].map((o) => [name(o), gridValue({ value: this.original(row, o) })])),
+        original: Object.fromEntries([...m.keys()].map((o) => [name(o), this.checked(row, o)])),
       }));
     const inserts = this.inserted.map((r, i) => ({
       tempIndex: i,
@@ -576,7 +625,7 @@ export class GridStaging {
       rowIndex: row,
       key: this.keyOf(row),
       token: this.edit.tokenKind ? this.tokens.get(row) ?? null : null,
-      original: Object.fromEntries(comparable.map((c) => [c.column!, gridValue({ value: this.original(row, c.ordinal) })])),
+      original: Object.fromEntries(comparable.map((c) => [c.column!, this.checked(row, c.ordinal)])),
     }));
     const patch: GridPatchParams = { sessionId, executionId, resultIndex, updates, inserts, deletes, confirmedProd: false, confirmedDestructive: false, forceOverwriteConflicts: force };
     this.sent.set(patch, this.carried());
@@ -647,6 +696,7 @@ export class GridStaging {
       }
     });
     this.revalidate();
+    this.whole.clear();
     this.undoStack = [];
     this.undoChars = 0;
     this.redoStack = [];

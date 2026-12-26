@@ -1907,6 +1907,23 @@ describe("editable grid", () => {
       expect(staging.cell(ex(0), 2).value).toBeNull();
     });
 
+    it("a cell shown shortened can be NULL too, by Delete, Ctrl+0 and the ⋯ menu; typing in it still needs the viewer", () => {
+      const { staging, ref } = setup();
+      useUi.setState({ toasts: [] });
+      const set = [() => press("Delete"), () => press("0", { ctrlKey: true }), () => act(() => ref.current!.setNull!())];
+      for (const toNull of set) {
+        expect(staging.lockReason(ex(2), 1)).toMatch(/shortened in the grid/);
+        select(1, 2);
+        toNull();
+        expect(staging.cell(ex(2), 1)).toMatchObject({ value: null, staged: true });
+        expect(cell(1, 2).displayData).toBe("NULL");
+        expect(useUi.getState().toasts).toEqual([]);
+        act(() => void staging.undo());
+      }
+      act(() => P().onCellEdited([1, 2], { kind: "text", data: "typed" }));
+      expect(staging.hasChanges).toBe(false);
+    });
+
     it("the handle's setNull (the ⋯ menu) sets the selection to NULL", () => {
       const { staging, ref } = setup();
       select(2, 0);

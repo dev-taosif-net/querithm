@@ -351,6 +351,15 @@ describe("model: ArrowResultSet", () => {
     expect(rs.columns.map((c) => c.name)).toEqual(["id", "name"]);
     expect(rs.version).toBe(v);
   });
+  it("binaryPhysical gives all bytes of a binary cell, where the grid's text stops at 64", () => {
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([{ name: "b", type: new Binary(), values: [new Uint8Array(100).fill(0xab), null] }, { name: "t", type: new Utf8(), values: ["0xAB", "x"] }]));
+    expect(rs.textPhysical(0, 0)).toBe(`0x${"AB".repeat(64)}…`);
+    expect(rs.binaryPhysical(0, 0)).toBe(`0x${"AB".repeat(100)}`);
+    expect(rs.binaryPhysical(1, 0)).toBeUndefined();
+    expect(rs.binaryPhysical(0, 1)).toBeUndefined();
+  });
+
   it("truncation flags come from the hidden __truncated column", () => {
     const rs = new ArrowResultSet(0);
     rs.append(batch([

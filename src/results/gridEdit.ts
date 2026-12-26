@@ -10,6 +10,7 @@ import { useExecutions } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
 import { GridStaging, pendingIn, stagingKey, stagings } from "./staging";
 import { escapeForDisplay } from "../monitor/format";
+import { base64ToBytes, hexLiteral } from "./viewers/detect";
 
 export function editInfo(executionId: string, resultIndex: number): ResultEditInfo | undefined {
   return useExecutions.getState().views[executionId]?.edits?.[resultIndex];
@@ -32,6 +33,31 @@ function sessionOf(executionId: string): string | undefined {
   return useExecutions.getState().views[executionId]?.sessionId;
 }
 
+/**
+ * The whole values one check may hold, in characters: they travel to the sidecar in one request, which it takes up to
+ * 64 MB of (Infrastructure.cs), three bytes a character at worst.
+ */
+export const MAX_WHOLE_CHARS = 16 * 1024 * 1024;
+
+/**
+ * Reads the whole value of every edited or deleted cell that the grid holds only shortened, for the lost-update check
+ * (GridStaging.wholeToRead). A value that is gone refuses: without it nobody can say whether the row changed.
+ */
+async function readWhole(executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
+  // Again after a read: a cell edited meanwhile may need one too.
+  for (let todo = staging.wholeToRead(); todo.length; todo = staging.wholeToRead()) {
+    for (const { row, ordinal } of todo) {
+      const name = escapeForDisplay(staging.column(ordinal)?.column ?? "");
+      const full = await rpc("query.cell", { executionId, resultIndex, row, col: ordinal }).catch(() => null);
+      if (!full || full.unavailable || full.value == null)
+        throw new Error(`The full value of ${name} in row ${row + 1} is no longer available, so the change cannot be checked against the server. Undo it, or re-run the query and make it again.`);
+      staging.setWhole(row, ordinal, full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value);
+      if (staging.wholeChars > MAX_WHOLE_CHARS)
+        throw new Error(`These rows hold more than ${(MAX_WHOLE_CHARS / 1024 / 1024).toFixed(0)} million characters of long values, too many to check against the server at once. Change fewer rows at a time, or use an UPDATE or DELETE statement.`);
+    }
+  }
+}
+
 const pendingTokenReads = new Map<GridStaging, Promise<void>>();
 
 /**
@@ -42,22 +68,25 @@ const pendingTokenReads = new Map<GridStaging, Promise<void>>();
 export function ensureTokens(executionId: string, staging: GridStaging): Promise<void> {
   const running = pendingTokenReads.get(staging);
   if (running) return running.then(() => ensureTokens(executionId, staging));
-  const need = staging.rowsNeedingTokens();
   const sessionId = sessionOf(executionId);
   const resultIndex = indexOf(executionId, staging);
-  if (!need.length || !sessionId) return Promise.resolve();
+  if (!sessionId || (!staging.rowsNeedingTokens().length && !staging.wholeToRead().length)) return Promise.resolve();
   if (resultIndex < 0) return Promise.reject(new Error(CLOSED));
-  const p = rpc("data.rowTokens", {
-    sessionId, executionId, resultIndex, keys: need.map((n) => staging.keyOf(n.row)), expect: need.map((n) => n.expect),
-  })
-    .then((r) => {
-      staging.setTokens(need.map((n) => n.row), r.tokens);
-      const lost = r.tokens.filter((t) => t == null).length;
-      if (lost) toast("warn", `${lost} edited row${lost === 1 ? " has" : "s have"} changed on the server since the query ran. Re-run the query to edit ${lost === 1 ? "it" : "them"}.`);
-    })
-    .finally(() => pendingTokenReads.delete(staging));
+  const p = readTokens(sessionId, executionId, staging, resultIndex).finally(() => pendingTokenReads.delete(staging));
   pendingTokenReads.set(staging, p);
   return p;
+}
+
+async function readTokens(sessionId: string, executionId: string, staging: GridStaging, resultIndex: number): Promise<void> {
+  if (staging.wholeToRead().length) await readWhole(executionId, staging, resultIndex);
+  const need = staging.rowsNeedingTokens();
+  if (!need.length) return;
+  const r = await rpc("data.rowTokens", {
+    sessionId, executionId, resultIndex, keys: need.map((n) => staging.keyOf(n.row)), expect: need.map((n) => n.expect),
+  });
+  staging.setTokens(need.map((n) => n.row), r.tokens);
+  const lost = r.tokens.filter((t) => t == null).length;
+  if (lost) toast("warn", `${lost} edited row${lost === 1 ? " has" : "s have"} changed on the server since the query ran. Re-run the query to edit ${lost === 1 ? "it" : "them"}.`);
 }
 
 /** The result set a staging edits; -1 once its execution was disposed (never a guess: a patch must not reach another set). */

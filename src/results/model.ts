@@ -579,6 +579,17 @@ export class ArrowResultSet {
     return out;
   }
 
+  /** A binary cell's bytes as one hex literal; undefined for a column of another kind and for NULL. */
+  binaryPhysical(row: number, colIndex: number): string | undefined {
+    const col = this.columns[colIndex];
+    if (col.kind !== "binary") return undefined;
+    const [b, i] = this.locate(row);
+    const vec = this.vectors[b][col.field];
+    if (!vec.isValid(i)) return undefined;
+    const bytes = vec.get(i) as Uint8Array;
+    return hex(bytes, bytes.length);
+  }
+
   isTruncatedPhysical(row: number, colIndex: number): boolean {
     const col = this.columns[colIndex];
     if (col.flagField == null) return false;

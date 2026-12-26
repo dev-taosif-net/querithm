@@ -1101,7 +1101,9 @@ Lost updates are caught with the engine's row version — PostgreSQL `xmin`, SQL
 `rowversion` column — read lazily for edited rows (`data.rowTokens`, which also checks that the
 displayed values still hold); without one, the original values of the changed columns are compared
 as typed parameters (float, LOB, xml/json and 7-digit time values are not compared, and the preview
-says so). `data.applyPatch` re-validates the table and columns against the sidecar's own metadata
+says so). A value the grid holds only shortened (text over 1,048,576 characters) is compared by its whole value: the grid
+reads it with `query.cell` before the check, at most `MAX_WHOLE_CHARS` (16 × 1,048,576 characters) per apply, and refuses
+the change with the way out when the value is no longer kept. So such a cell can be set to NULL, and its row deleted. `data.applyPatch` re-validates the table and columns against the sidecar's own metadata
 (the webview names no table), builds parameterized statements (deletes, updates, inserts), runs
 them as one execution through the same lifecycle as `query.execute` (queueing, pinned connection,
 history, notifications) in one transaction — or a savepoint inside an open one — reading SQL

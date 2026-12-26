@@ -1058,7 +1058,7 @@ export function ResultGrid({
       const deleted = ref.kind === "existing" && (staging!.isDeleted(ref.row) || staging!.appliedDeleted.has(ref.row));
       const text = cell.isDefault ? null : cell.value;
       const display = cell.isDefault ? "(default)" : cell.unknown ? "…" : text == null ? "NULL" : text.length > 300 ? `${text.slice(0, 300)}…` : text.replace(/\r?\n/g, " ⏎ ");
-      const truncated = ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && c.flagField != null && rs.isTruncatedPhysical(ref.row, col);
+      const truncated = ref.kind === "existing" && !cell.staged && staging!.isTruncated(ref.row, c.ordinal);
       const numberClass = c.classField != null && ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && isNumberClass(rs.storageClassPhysical(ref.row, col));
       const override: Partial<Theme> = {};
       if (err) override.bgCell = colors.errStrong;
@@ -1313,7 +1313,7 @@ export function ResultGrid({
         const ref = refAt(row);
         const cell = staging.cell(ref, c.ordinal);
         const editable = rs.complete && staging.lockReason(ref, c.ordinal) == null;
-        const truncated = ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && c.flagField != null && rs.isTruncatedPhysical(ref.row, col);
+        const truncated = ref.kind === "existing" && !cell.staged && staging.isTruncated(ref.row, c.ordinal);
         if (editable && !truncated && !needsViewer(c, cell.value)) return; // the inline editor handles it
         let value = cell.isDefault ? "" : cell.value ?? "";
         if (truncated) {
@@ -1334,6 +1334,7 @@ export function ResultGrid({
           onSave: editable || truncated
             ? (v) => {
                 if (v === value && (cell.isDefault || cell.value == null)) return;
+                if (truncated && ref.kind === "existing") staging.setWhole(ref.row, c.ordinal, value); // read already: the check compares with it
                 stage([{ ref, ordinal: c.ordinal, cell: entered(v, ref, c.ordinal, false) }], truncated);
               }
             : undefined,
@@ -1442,13 +1443,14 @@ export function ResultGrid({
         return;
       }
       // Cells that already are NULL are left out (a second Delete, a held key): no empty undo step, and redo is kept.
-      // A locked cell stays in, so the toast still says why it was not changed.
+      // A locked cell stays in, so the toast still says why it was not changed. A value shown shortened can be NULL too:
+      // the check reads the whole one before the change is written (gridEdit readWhole).
       const changes = selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal, cell: { value: null } as Cell }))
         .filter(({ ref, ordinal }) => {
           const now = staging.cell(ref, ordinal);
-          return now.value != null || !!now.isDefault || !!now.unknown || staging.lockReason(ref, ordinal) != null;
+          return now.value != null || !!now.isDefault || !!now.unknown || staging.lockReason(ref, ordinal, true) != null;
         });
-      stage(changes);
+      stage(changes, true);
     },
     [staging, rs, selection, selectedCells, refAt, stage],
   );
