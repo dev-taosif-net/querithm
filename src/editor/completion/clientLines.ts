@@ -162,8 +162,11 @@ function backslashEnd(text: string, at: number, syntax: ClientSyntax, nl: () => 
   return ";:\\".includes(c) || /\s/.test(c) || text[at - 1] === "\\" ? -1 : lineEnd(text, at, nl());
 }
 
-/** The delimiter that mysql's `DELIMITER` or `\d` line sets, from behind that word to the line's end; "" for none. */
-const delimiterOf = (text: string, from: number, end: number): string => text.slice(from, end).trim();
+/** The delimiter that mysql's `DELIMITER` or `\d` line sets, from behind that word to the line's end; "" for none, and for one with a `\`, which mysql refuses. */
+const delimiterOf = (text: string, from: number, end: number): string => {
+  const said = text.slice(from, end).trim();
+  return said.includes("\\") ? "" : said;
+};
 
 /** The delimiter that the client's line `line` of a MySQL script sets, `first` its first token; undefined when it sets none. */
 export function delimiterSetBy(text: string, line: Span, first: Token): string | undefined {

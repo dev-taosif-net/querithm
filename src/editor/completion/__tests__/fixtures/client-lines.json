@@ -258,6 +258,19 @@
     "destructive": 1
   },
   {
+    "name": "mysql: a delimiter with a backslash is refused, and the one before stays",
+    "engines": [
+      "mySql"
+    ],
+    "text": "delimiter \\\nselect 1;\nsource it's.sql\n\\d \\!\nselect 'x';\nsource it's.sql\nselect 1;\ndelete from b;",
+    "literals": [
+      "'s.sql",
+      "'x'",
+      "'s.sql"
+    ],
+    "destructive": 1
+  },
+  {
     "name": "mysql: HELP is the server's too, so a string goes on over the line",
     "engines": [
       "mySql"

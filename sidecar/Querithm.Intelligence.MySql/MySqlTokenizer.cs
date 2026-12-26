@@ -444,8 +444,7 @@ public static class MySqlSplitter
                 {
                     var lineEnd = text.IndexOf('\n', lead);
                     if (lineEnd < 0) lineEnd = text.Length;
-                    var d = text[(lead + 9)..lineEnd].Trim();
-                    if (d.Length > 0) delimiter = d;
+                    delimiter = ClientLines.DelimiterOf(text.AsSpan((lead + 9)..lineEnd)) ?? delimiter;
                     pos = Math.Min(text.Length, lineEnd + 1);
                     continue;
                 }
@@ -472,6 +471,7 @@ public static class MySqlSplitter
                 var at = t.IsTrivia || t.Kind is MySqlTokenKind.String or MySqlTokenKind.QuotedIdent ? -1 : DelimiterAt(text, t, delimiter);
                 if (at >= 0)
                 {
+                    lexState.Lines.IsDelimiter(abs.Offset);
                     if (at > 0) taken.Add(abs with { Length = at, Text = t.Text[..at] });
                     end = abs.Offset + at;
                     break;
@@ -482,8 +482,7 @@ public static class MySqlSplitter
             {
                 // A client command: change the delimiter, never send it to the server.
                 var nl = text.IndexOf('\n', c.At);
-                var d = text[(c.At + c.Length)..(nl < 0 ? text.Length : nl)].Trim();
-                if (d.Length > 0) delimiter = d;
+                delimiter = ClientLines.DelimiterOf(text.AsSpan((c.At + c.Length)..(nl < 0 ? text.Length : nl))) ?? delimiter;
                 pos = nl < 0 ? text.Length : nl + 1;
                 continue;
             }

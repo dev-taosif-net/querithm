@@ -52,8 +52,18 @@ public class MySqlClientDelimiterTests
     [InlineData("\nDELIMITER $$\nDELIMITER ;\nselect a$$\nsource, 'x\n', 1 from t; delete from t; select 'y';")]
     [InlineData("select 1;\n-- c\nDELIMITER |\nDELIMITER ;\nselect a |\ntee, 'x\n', 1 from t; delete from t; select 'y';")]
     [InlineData("DELIMITER |\n\nDELIMITER ;\nselect a |\nsource, 'x\n', 1 from t; delete from t; select 'y';")]
+    // A delimiter that is itself a word of the client's, before an empty statement or in the middle of a line.
+    [InlineData("DELIMITER source\nsource select 'a\nb'; delete from t; select 'c'")]
+    [InlineData("\\d tee\nselect 1 tee\ntee select 'a\nb'; delete from t; select 'c'")]
     public void A_line_is_the_clients_by_the_delimiter_in_force_only(string text) =>
         Assert.Contains(L.Classify(text).Destructive, f => f.Rule == "deleteWithoutWhere");
+
+    /// <summary>mysql refuses a delimiter with a <c>\</c> and keeps the one before. Taken, it cut a script where a client's command begins.</summary>
+    [Theory]
+    [InlineData("\\d \\!\nselect 1 \\! select 'a\nb'; delete from t;")]
+    [InlineData("DELIMITER \\\nselect 1; delete from t;")]
+    [InlineData("\nDELIMITER x\\\nselect 1; delete from t;")]
+    public void A_delimiter_with_a_backslash_is_none(string text) => Assert.All(MySqlSplitter.Split(text), st => Assert.Equal(";", st.Delimiter));
 
     [Theory]
     [InlineData("DELIMITER $$\nCREATE PROCEDURE p() BEGIN DELETE FROM t; UPDATE t SET x = 1; DROP TABLE u; END $$\nDELIMITER ;")]

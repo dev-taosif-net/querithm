@@ -36,6 +36,9 @@ public sealed class ClientLines(ClientSyntax syntax, string? delimiter = ";")
     /// <summary>The end of the client's line read last.</summary>
     int _end = -1;
 
+    /// <summary>Where the token read last outside such a line starts: the one that began the line, if any did.</summary>
+    int _start = -1;
+
     /// <summary>The line break found last, for the commands before it: a text on one line may hold thousands.</summary>
     int _break = -1;
 
@@ -66,6 +69,7 @@ public sealed class ClientLines(ClientSyntax syntax, string? delimiter = ";")
             if (syntax == ClientSyntax.Psql && single && s[start] == '\\' && At(s, end) == '\\') _end = end + 1;
             return;
         }
+        _start = start;
         if (syntax == ClientSyntax.MySql && Fresh && end - start == Delimiter.Length && StartsLine(s, start)
             && s.AsSpan(start, Delimiter.Length).Equals(Delimiter, StringComparison.OrdinalIgnoreCase))
         {
@@ -103,8 +107,23 @@ public sealed class ClientLines(ClientSyntax syntax, string? delimiter = ";")
     /// <summary>The delimiter that the line read last sets, from <paramref name="from"/> on; none stands there: it stays.</summary>
     void ReadDelimiter(string s, int from)
     {
-        var said = s.AsSpan(from, Math.Max(0, _end - from)).Trim();
-        if (said.Length > 0 && _delimiter != null) _delimiter = said.ToString();
+        if (_delimiter != null) _delimiter = DelimiterOf(s.AsSpan(from, Math.Max(0, _end - from))) ?? _delimiter;
+    }
+
+    /// <summary>The delimiter that stands behind <c>DELIMITER</c> or <c>\d</c>; null for none, and for one with a <c>\</c>, which mysql refuses.</summary>
+    public static string? DelimiterOf(ReadOnlySpan<char> rest)
+    {
+        var said = rest.Trim();
+        return said.Length == 0 || said.Contains('\\') ? null : said.ToString();
+    }
+
+    /// <summary>
+    /// The caller's delimiter stands in the token that starts at <paramref name="token"/>: a word such as <c>source</c> begins no client's line
+    /// then. Left to do so, it cut a string of the statement behind it, and hid what the server runs there.
+    /// </summary>
+    public void IsDelimiter(int token)
+    {
+        if (_start == token) _end = -1;
     }
 
     /// <summary>Whether the command that the <c>\</c> at <paramref name="at"/> starts takes the rest of the line.</summary>
