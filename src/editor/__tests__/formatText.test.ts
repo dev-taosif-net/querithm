@@ -176,15 +176,15 @@ create trigger ${name} after insert on ${name} for each row set @a = 1; drop tri
     const words = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name);
     expect(words(r.text)).toHaveLength(words(text).length - (name === "global" ? 1 : 0));
   });
-  it.each(["type", "source", "host", "first", "comment", "order"])("clickHouse writes the column %s alike in a check, an index and a key", async (name) => {
-    const text = `create table t (${name} Int8, b String materialized ${name}, constraint c check ${name} = 1, constraint d assume ${name} > 1, index i ${name} type minmax granularity 1) engine = MergeTree partition by ${name} order by ${name}; alter table t add constraint c check ${name} = 1; alter table t add index i ${name} type minmax;`;
+  it.each(["type", "source", "host", "first", "comment", "order", "index", "database", "query", "table", "setting"])("clickHouse writes the column %s alike in a check, an index and a key", async (name) => {
+    const text = `create table t (${name} Int8, b String materialized ${name}, constraint c check ${name} = 1, constraint d assume ${name} > 1, index i ${name} type minmax granularity 1, index j (${name}) type minmax, index k lower(${name}) type minmax, index l (a, ${name}) type minmax) engine = MergeTree partition by ${name} order by ${name}; alter table t add constraint c check ${name} = 1; alter table t add index i ${name} type minmax; alter table t update a = 1, ${name} = 2 where b = 1; optimize table t deduplicate by a, ${name}, b;`;
     const r = await formatText(text, "clickHouse");
     expect(r.error).toBeFalsy();
-    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, type = name === "type" ? 2 : 0, order = name === "order" ? 1 : 0;
-    expect(count(r.text)).toBe(count(text) - type - order);
+    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, own = ({ type: 5, order: 1, index: 5, table: 5 } as Record<string, number>)[name] ?? 0; // where the word is the keyword
+    expect(count(r.text)).toBe(count(text) - own);
     for (const s of ["CHECK", "MATERIALIZED", "TYPE minmax", "CONSTRAINT c", "INDEX i", "PARTITION BY", "ORDER BY"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
-    const columns = await formatText("create table t (index String default 'x', constraint String, key UInt8) engine = Memory;", "clickHouse");
-    for (const s of ["index String", "constraint String", "key UInt8"]) expect(columns.text).toContain(s);
+    const columns = await formatText("create table t (index Tuple(type String, v Int8), constraint String, key UInt8) engine = Memory; alter table t modify column a remove comment; alter table t drop index i settings mutations_sync = 1; check table t;", "clickHouse");
+    for (const s of ["index Tuple", "constraint String", "key UInt8", "REMOVE COMMENT", "SETTINGS", "CHECK TABLE t"]) expect(columns.text.replace(/\s+/g, " ")).toContain(s);
   });
   it("clickHouse and mySql read many brackets that nothing closes once", () => {
     for (const d of ["clickHouse", "mySql"] as const) {

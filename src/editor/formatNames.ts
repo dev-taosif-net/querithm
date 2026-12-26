@@ -63,18 +63,20 @@ function queryNames(T: readonly Token[]): (i: number) => boolean {
   };
 }
 /** Of the words that VERBS and OBJECTS hold, those that only go with some: `comment order by`, `materialized comment` are a column and a keyword. */
-const goTogether = (a: string, b: string): boolean => VERBS.has(a) && OBJECTS.has(b) && (a !== "COMMENT" || b === "COLUMN") && (a !== "MATERIALIZED" || b === "VIEW") && ((b !== "ORDER" && b !== "COMMENT") || a === "MODIFY");
+const goTogether = (a: string, b: string): boolean => VERBS.has(a) && OBJECTS.has(b) && (a !== "COMMENT" || b === "COLUMN") && (a !== "MATERIALIZED" || b === "VIEW") && a !== "CHECK"
+  && (b !== "ORDER" || a === "MODIFY") && (b !== "COMMENT" || a === "MODIFY" || a === "REMOVE");
 /** Whether `index` or `constraint` in a table's list of columns is the keyword: `index i a type minmax`, `constraint c check a > 1`. Else a column has that name. */
 function namesPart(T: readonly Token[], i: number): boolean {
   if (T[i].upper === "CONSTRAINT") return ["CHECK", "ASSUME"].includes(T[i + 2]?.upper);
-  if (T[i].upper !== "INDEX") return false;
+  // Behind the keyword stands the index's own name: `(index)`, `a, index)` and `index = 1` are the column.
+  if (T[i].upper !== "INDEX" || !(isWord(T[i + 1]) || T[i + 1]?.kind === "qident")) return false;
   // No expression is longer; brackets that nothing closes would be read to the end from each of them.
   for (let k = i + 2, depth = 0; k < Math.min(T.length, i + 500); k++) {
     const s = sign(T[k]);
     if (s === ";" || (depth === 0 && (s === "," || s === ")"))) return false;
     if (s === "(") depth++;
     else if (s === ")") depth--;
-    else if (T[k].upper === "TYPE" && isWord(T[k]) && isWord(T[k + 1])) return true;
+    else if (depth === 0 && T[k].upper === "TYPE" && isWord(T[k]) && isWord(T[k + 1])) return true;
   }
   return false;
 }
@@ -108,6 +110,7 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
     /** Behind these the word that follows tells: a table may be named `function`, and an INSERT's `outfile`. */
     const goesWith = (): boolean => (before === "WITH" && (opens ? w === "RECURSIVE" && isWord(next) && !isQueryName(i) : WITH_WORDS.has(w) && !isQueryName(i)))
       || (before === "TABLE" && w === "FUNCTION" && ["INSERT", "DESCRIBE", "DESC", "EXPLAIN"].includes(verb) && isWord(next) && sign(T[i + 2]) === "(")
+      || (before === "CHECK" && verb === "CHECK" && (w === "TABLE" || w === "GRANT")) // else a constraint's expression
       || (before === "INTO" && w === "OUTFILE" && next?.kind === "string") || (!query && before === "TO" && (w === "TABLE" ? isWord(next) : (w === "DISK" || w === "VOLUME") && next?.kind === "string"));
     const paired = !(before === "WITH" && isQueryName(i)) && ((isWord(next) && (pair(w, next.upper) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || goesWith())));
     // A value or a name begins here.
@@ -139,7 +142,8 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       }
       return !query && GOES_ON.has(w) && (!endsValue(next) || sign(next) === "=" || MAY_END.has(w));
     };
-    if (!isKeyword()) { names.add(t); indexed = !query && before === "INDEX"; continue; }
+    // `add index i type type minmax`; `drop index i` has no expression.
+    if (!isKeyword()) { names.add(t); indexed = !query && before === "INDEX" && (T[i - 2]?.upper === "ADD" || ["(", ","].includes(sign(T[i - 2])) || T[i - 2]?.upper === "EXISTS"); continue; }
     keyword = w;
     if (w === "WITH") opens = first || before === "AS" || before === "EXPLAIN" || sign(prev) === "(" || (verb === "INSERT" && !selected);
     selected = !first && (selected || w === "SELECT");
