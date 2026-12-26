@@ -243,6 +243,37 @@ public class CockroachDbImportTests
         await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a 40001 during a COPY, from real contention. The tab's transaction reads a row, another tab
+    /// changes it, and the COPY writes the same key: the transaction cannot move forward in time past its own read. The import
+    /// ends with the explanation and is not sent again.
+    /// </summary>
+    [IntegrationFact]
+    public async Task A_COPY_that_loses_to_another_transaction_ends_with_the_retry_explanation()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (p, sid) = await TestCockroach.OpenAsync(h);
+        var (_, other) = await TestCockroach.OpenAsync(h);
+        var s = TestCockroach.NewSchema();
+        await Ok(h, sid, $"CREATE SCHEMA {s}; CREATE TABLE {s}.c (id INT8 PRIMARY KEY, name STRING); INSERT INTO {s}.c VALUES (1, 'first')");
+        await RefreshAsync(h, p);
+        var dir = Directory.CreateTempSubdirectory("qcrdb-import-").FullName;
+        try
+        {
+            await h.Rpc.TxBegin(new SessionRef { SessionId = sid });
+            Assert.Equal(1L, await Count(h, sid, $"SELECT count(*) FROM {s}.c"));
+            await Ok(h, other, $"DELETE FROM {s}.c WHERE id = 1");
+            var csv = Path.Combine(dir, "c.csv");
+            await File.WriteAllTextAsync(csv, "id,name\n1,mine\n2,mine\n", new UTF8Encoding(false));
+            var done = await ImportAsync(h, sid, csv, s, "c");
+            Assert.StartsWith(CockroachDbErrors.RetryExplanation, done.Error);
+            await h.Rpc.TxRollback(new SessionRef { SessionId = sid });
+            Assert.Equal(0L, await Count(h, sid, $"SELECT count(*) FROM {s}.c"));
+        }
+        finally { try { Directory.Delete(dir, true); } catch { /* best effort */ } }
+        await Ok(h, sid, $"DROP SCHEMA {s} CASCADE");
+    }
+
     [IntegrationFact]
     public async Task Injected_retry_errors_do_not_reach_the_COPY_and_the_rows_load_once()
     {

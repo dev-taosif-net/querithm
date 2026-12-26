@@ -273,6 +273,24 @@ public class RefactorIntegrationTests
     }
 
     /// <summary>
+    /// OPEN-ITEMS 2026-12-07: a view that reads the renamed column of another view. SQL Server creates the inner view again with
+    /// `placed_on AS order_date`, so the outer one, which the script does not touch, answers as before.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Engines))]
+    public async Task A_view_on_a_view_that_reads_the_renamed_column_answers_as_before(string engine)
+    {
+        var dbo = engine == "mssql" ? "dbo." : "";
+        var go = engine == "mssql" ? "\nGO" : ";";
+        var (h, _, sid) = await SetupAsync(engine, $"CREATE VIEW {dbo}q_rf_zvw AS SELECT id, order_date FROM {dbo}q_rf WHERE id > 0{go}\nCREATE VIEW {dbo}q_rf_avw AS SELECT z.order_date, z.id FROM {dbo}q_rf_zvw z{go}\n");
+        await using var _h = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = sid, Database = Db, Target = Column(engine), NewName = "placed_on" });
+        if (engine == "mssql") Assert.Contains("placed_on AS order_date FROM dbo.q_rf WHERE", preview.Objects.Single(o => o.Object.Name == "q_rf_zvw").After);
+        await Ok(h, sid, preview.Sql);
+        Assert.Equal(1, await Scalar(h, sid, engine == "mssql"
+            ? "SELECT COUNT(*) FROM dbo.q_rf_avw WHERE order_date = '2026-10-21'" : "SELECT count(*)::int FROM q_rf_avw WHERE order_date = '2026-10-21'"));
+    }
+
+    /// <summary>
     /// OPEN-ITEMS 2026-12-06: a view's column. PostgreSQL renames it (ALTER VIEW … RENAME COLUMN, the script runs and the
     /// view answers under the new name); SQL Server's sp_rename changes only the catalog's name, which a refresh of the view
     /// takes back from its definition (measured here), so the preview refuses it with that reason.

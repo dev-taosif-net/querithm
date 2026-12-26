@@ -21,7 +21,7 @@ public sealed class MySqlRefactorTests
         await cmd.ExecuteNonQueryAsync();
     }
 
-    static async Task<(MySqlIntegrationTests.Host H, Profile P, string Sid)> SetupAsync(string product)
+    static async Task<(MySqlIntegrationTests.Host H, Profile P, string Sid)> SetupAsync(string product, params string[] more)
     {
         await EnsureDatabaseAsync(product);
         var db = Db2(product);
@@ -33,7 +33,7 @@ public sealed class MySqlRefactorTests
             "CREATE PROCEDURE p_total(OUT t DECIMAL(12,2)) BEGIN SELECT SUM(price * qty) INTO t FROM item; END",
             "CREATE TRIGGER trg_item BEFORE INSERT ON item FOR EACH ROW SET NEW.qty = IFNULL(NEW.qty, 1)",
             "INSERT INTO item VALUES (1, 5.00, 2), (2, 20.00, 1)",
-        }) await ExecAsync(product, s, db);
+        }.Concat(more)) await ExecAsync(product, s, db);
         var h = new MySqlIntegrationTests.Host();
         var p = await h.Rpc.ProfileSave(ProfileFor(product, database: db));
         var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.MySqlPassword })).SessionId;
@@ -146,6 +146,29 @@ public sealed class MySqlRefactorTests
         var (check, batches, _) = await Run(h, sid, "SELECT COUNT(*) AS n FROM v_cheap; CALL p_total(@t); SELECT @t AS t; INSERT INTO article (id, price) VALUES (3, 1.00); SELECT qty FROM article WHERE id = 3");
         Assert.Null(check.Error);
         Assert.Equal("1", Text(batches[0], "n"));
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-07: the views that read the renamed column are created again with `cost AS price`: a view on one of them
+    /// answers as before, and a union view ordered by its own alias keeps its order.
+    /// </summary>
+    [IntegrationTheory]
+    [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
+    public async Task Renaming_a_column_keeps_the_views_output_names(string product)
+    {
+        var (h, _, sid) = await SetupAsync(product, "CREATE VIEW v_outer AS SELECT c.price, c.id FROM v_cheap c",
+            "CREATE VIEW v_all AS SELECT price FROM item UNION SELECT price FROM item ORDER BY price DESC");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = Db2(product), Name = "item", Column = "price" }, NewName = "cost",
+        });
+        Assert.Contains("v_all", preview.Objects.Select(o => o.Object.Name));
+        var (done, _, id) = await Run(h, sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id).Select(m => m.Message))}\n{preview.Sql}");
+        var (check, batches, _) = await Run(h, sid, "SELECT price FROM v_outer; SELECT price FROM v_all LIMIT 1");
+        Assert.True(check.Error == null, $"{check.Error?.Message}\n{preview.Sql}");
+        Assert.Equal(["5.00", "20.00"], batches.Select(b => Text(b, "price")));
     }
 
     [IntegrationTheory]

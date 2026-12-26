@@ -15,7 +15,7 @@ public sealed class OracleRefactorTests
 
     static readonly (string Kind, string Name)[] Objects =
     [
-        ("TRIGGER", "q_s11r_trg"), ("VIEW", "q_s11r_v"), ("VIEW", "q_s11r_v2"), ("VIEW", "q_s11r_cheap"), ("PROCEDURE", "q_s11r_p"), ("PROCEDURE", "q_s11r_p2"),
+        ("TRIGGER", "q_s11r_trg"), ("VIEW", "q_s11r_vv"), ("VIEW", "q_s11r_v"), ("VIEW", "q_s11r_v2"), ("VIEW", "q_s11r_cheap"), ("PROCEDURE", "q_s11r_p"), ("PROCEDURE", "q_s11r_p2"),
         ("PROCEDURE", "q_s11r_caller"), ("PROCEDURE", "q_s11r_dyn"), ("PACKAGE", "q_s11r_pkg"), ("SYNONYM", "q_s11r_syn"),
         ("TABLE", "q_s11r_item"), ("TABLE", "q_s11r_item2"),
     ];
@@ -140,6 +140,23 @@ public sealed class OracleRefactorTests
         await AllValidAsync();
         await using var c = await OpenAsync();
         await ExecAsync(c, "BEGIN q_s11r_caller; END;");
+    }
+
+    /// <summary>OPEN-ITEMS 2026-12-07: the view is created again with `COST AS price`, so the view on it answers as before.</summary>
+    [IntegrationFact]
+    public async Task A_view_on_a_view_that_reads_the_renamed_column_answers_as_before()
+    {
+        await SetupAsync();
+        await using var c = await OpenAsync();
+        await ExecAsync(c, "CREATE VIEW q_s11r_vv AS SELECT v.price, v.id FROM q_s11r_v v");
+        await using var h = await OracleS11Host.OpenAsync();
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = h.Sid, Database = OracleS11Host.Db, Target = Column("PRICE"), NewName = "cost" });
+        Assert.Contains("COST AS price", preview.Objects.Single(o => o.Object.Name == "Q_S11R_V").After);
+        await h.RunOkAsync(preview.Sql);
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT price FROM q_s11r_vv WHERE id = 1";
+        Assert.Equal(5m, Convert.ToDecimal(await cmd.ExecuteScalarAsync(Timeout()), System.Globalization.CultureInfo.InvariantCulture));
+        await AllValidAsync();
     }
 
     [IntegrationFact]
