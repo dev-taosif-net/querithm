@@ -85,7 +85,7 @@ describe("formatText per engine", () => {
     expect(rpc).not.toHaveBeenCalled();
   });
 
-  // D4 S06: Oracle formats statement by statement (oracleFormat.ts).
+  // D4 S06: Oracle formats statement by statement (localFormat.ts).
   it("oracle keeps q'' literals, binds and every / line alone on its line; formats only plain SQL, never asks the sidecar", async () => {
     rpc.mockClear();
     const src = "select q'[it's; /]' a, :b from dual where x = 1;\ncreate or replace procedure p as begin dbms_output.put_line('x'); end;\n/\nselect 2 from dual\n/\n";
@@ -108,6 +108,87 @@ describe("formatText per engine", () => {
   it("oracle: a selection holding only part of a block is left as it is (no SQL statement in it)", async () => {
     expect(await formatText("BEGIN\n  x := 1;", "oracle")).toEqual({ text: "BEGIN\n  x := 1;" });
   });
+});
+
+// The library reads names and literals with patterns of its own (localFormat.ts): each of these came out changed, or refused the script.
+describe("Format puts every name and literal back as it was written", () => {
+  const same = (text: string) => text.replace(/\s+/g, "");
+  /** The words of `text` that `out` has in another case. */
+  const recased = (text: string, out: string) => { const now = out.match(/\w+/g)!; return text.match(/\w+/g)!.filter((w, i) => w !== now[i]); };
+
+  it.each([
+    "select d, m, name, type, t.key, s from s where name = 'a' order by key, format", "select a name, b as type, count() events from events e join data d on e.key = d.key",
+    "select start, end, desc, limit, offset, order from data where end > start and offset > 1 order by end, desc", "select format('{}', a), url(b), hash(c) x from url('u', CSV) s3",
+    "select top, sample, final, settings from server where (query, role) in (select query, role from roles)", "select sum(d) over (partition by host order by time) change from metrics",
+    "select a from t where date > today() - interval 1 day group by data, key having level > 1 limit 1 by name", "with data as (select 1 as n) select n + 1, m.n[key] from data, memory m",
+    "alter table events add column name String default 'x' after key", "alter table events drop column name, rename column type to kind", "drop table if exists data", "insert into data (key, name, type) values (1, 'x', 2)",
+    "create table events (key String, name String default 'x', type UInt8 comment 'y', d Date) engine = Memory", "create materialized view data to events as select key, name from source",
+    "create table t (key String, d Date) engine = MergeTree partition by d primary key key order by (key, d) ttl d + interval 1 month settings index_granularity = 1",
+  ])("clickHouse keeps the case of names, where a word is a keyword elsewhere too: %s", async (text) => {
+    const r = await formatText(`${text};`, "clickHouse");
+    expect(r.error).toBeFalsy();
+    expect(same(r.text).toLowerCase()).toBe(same(`${text};`).toLowerCase());
+    const KEYWORDS = "select from where order by group having limit as and in is null with join on over partition interval insert into values alter table add column default after drop rename to if exists create engine comment materialized view primary key ttl settings".split(" ");
+    expect(recased(text, r.text).filter((w) => !KEYWORDS.includes(w))).toEqual([]);
+    expect(r.text).toMatch(/^(SELECT|WITH|ALTER TABLE|DROP TABLE|INSERT INTO|CREATE)\b/);
+    expect((await formatText(r.text, "clickHouse")).text).toBe(r.text);
+  });
+  it("clickHouse writes its keywords in capitals and keeps a name between them", async () => {
+    const r = await formatText("select key, name from events final sample 0.1 where key = 1 order by name desc nulls last limit 5 offset 3 settings max_threads = 1 format JSON;", "clickHouse");
+    expect(r.text.replace(/\s+/g, " ")).toBe("SELECT key, name FROM events FINAL SAMPLE 0.1 WHERE key = 1 ORDER BY name DESC NULLS LAST LIMIT 5 OFFSET 3 SETTINGS max_threads = 1 FORMAT JSON;");
+    const ddl = await formatText("create table if not exists events (key String default 'x' codec(ZSTD), type UInt8) engine = Memory order by key; optimize table data final;", "clickHouse");
+    expect(ddl.text.replace(/\s+/g, " ")).toBe("CREATE TABLE IF NOT EXISTS events (key String DEFAULT 'x' CODEC (ZSTD), type UInt8) ENGINE = Memory ORDER BY key; OPTIMIZE TABLE data FINAL;");
+  });
+  it("clickHouse keeps a tuple's element and a nested comment", async () => {
+    const r = await formatText("select (1, 2).1, a.2 /* a /* b */ c */ from t;", "clickHouse");
+    expect(r.error).toBeFalsy();
+    for (const s of ["(1, 2).1", "a.2", "/* a /* b */ c */"]) expect(r.text).toContain(s);
+  });
+  // A server with lower_case_table_names=0 has them as two tables. MySQL 8 reserves `groups` and `system`, MariaDB does not.
+  it("mySql keeps the case of a table's name that is a word of the language", async () => {
+    const r = await formatText("select rank from groups g join handler on g.a = handler.a; update system set a = 1; insert into help values (1); select a from t limit 1 offset 2;", "mySql");
+    expect(r.error).toBeFalsy();
+    for (const s of ["groups g", "JOIN handler ON", "UPDATE system", "help\nVALUES", "OFFSET"]) expect(r.text).toContain(s);
+  });
+
+  it.each(["pg", "cockroachDb", "duckDb"] as const)("%s keeps a string that goes on on the next line there", async (dialect) => {
+    for (const value of ["'a'\n'b'", "'a'\n  'it''s'\n'c'", "'a' -- one\n'b'", "E'a\\'\n'\n'b'"]) {
+      const text = `select ${value} as c, 'd' from t;`, r = await formatText(text, dialect);
+      expect(r.error, value).toBeFalsy();
+      expect(r.text).toContain(`${value} AS c,\n`);
+      expect((await formatText(r.text, dialect)).text).toBe(r.text);
+    }
+  });
+  it.each(["pg", "cockroachDb"] as const)("%s formats a script with an n'…'", async (dialect) => {
+    const r = await formatText("select n'x  y', N'z', b'01', x'ff', U&'d\\0061t' from t; select 2;", dialect);
+    expect(r.error).toBeFalsy();
+    for (const s of ["n'x  y'", "N'z'", "b'01'", "x'ff'", "U&'d\\0061t'"]) expect(r.text).toContain(s);
+  });
+  it.each(["pg", "cockroachDb"] as const)("%s formats a script with a quoted name over two lines", async (dialect) => {
+    const r = await formatText("select 1;\nselect a from \"b\n  c\";", dialect);
+    expect(r).toEqual({ text: "SELECT\n    1;\n\nSELECT\n    a\nFROM\n    \"b\n  c\";" });
+  });
+  it("oracle formats a statement with a q'[…]' over two lines", async () => {
+    for (const value of ["q'[a\n  it's; b]'", "nq'!a\nb!'", "Q'{a\n/\n}'"]) {
+      const r = await formatText(`select ${value} x, 1 from dual;`, "oracle");
+      expect(r.error).toBeFalsy();
+      expect(r.text).toBe(`SELECT\n    ${value} x,\n    1\nFROM\n    dual;`);
+    }
+  });
+  it("oracle formats a statement with a quoted bind", async () => {
+    expect((await formatText('select a from t where b = :"Q x";', "oracle")).text).toBe('SELECT\n    a\nFROM\n    t\nWHERE\n    b = :"Q x";');
+  });
+
+  // Oracle's and what stands between a client's lines is laid out piece by piece.
+  it.each([["pg", "\\echo a"], ["cockroachDb", "\\echo a"], ["mySql", "system a"], ["sqlite", ".print a"], ["duckDb", ".print a"], ["oracle", "PROMPT a"], ["clickHouse", "insert into t format TSV\n1;"]] as const)(
+    "%s counts the lines and columns of an error from the top of the script", async (dialect, line) => {
+      for (const [bad, what] of [["select 'x', (1 from t;", '";"'], ["select 'x', q from", null], ["select 'x' 'y", null]] as const) {
+        const text = `select 1 from dual;\n${line}\nselect 2 from dual;\n  ${bad}`, r = await formatText(text, dialect);
+        if (what || r.error) expect(r.error, bad).toMatch(new RegExp(`^Parse error: Unexpected ${what ?? ".*"} at line ${dialect === "clickHouse" ? 5 : 4} column \\d+$`));
+        if (what) expect(r.error).toMatch(/column 24$/);
+        expect(r.text).toBe(r.error ? text : r.text);
+      }
+    });
 });
 
 // A line that is no SQL holds an apostrophe that begins no string. Read as one, it ended at the comment's own apostrophe, and the

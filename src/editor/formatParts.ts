@@ -9,7 +9,9 @@ import { NEWLINE_VERBS, RESERVED_SOMEWHERE } from "./completion/keywords";
 import { oracleStatements } from "./completion/oracleStatements";
 import { lastStartingBefore } from "./completion/scanner";
 
-export const CHANGED = "This script stays as it is: formatting it would change more than its layout.";
+/** Why the script stays as it is when its layout would not be all that changes; `line`: where. */
+export const stays = (line?: number): string => `This script stays as it is: formatting ${line ? `line ${line}` : "it"} would change more than its layout.`;
+export const CHANGED = stays();
 
 /**
  * The parts of `text` that are no SQL to lay out, in order: a client's lines, a statement with rows below it, `;` included, and
@@ -26,20 +28,26 @@ export function keptParts(text: string, dialect: Dialect): Span[] {
       parts.push({ start: reader.head, end: isSemicolon(next) ? next!.end : found.end });
     }
   }
-  if (dialect === "mySql") {
-    let open: Span | undefined;
-    for (const line of [...parts]) {
-      const first = T[firstStartingAtOrAfter(T, line.start)];
-      if (first.upper !== "DELIMITER") continue;
-      const own = text.slice(first.end, line.end).trim() !== ";";
-      if (open) open.end = line.end;
-      if (!own) open = undefined;
-      else if (!open) parts.push((open = { start: line.start, end: line.end }));
-    }
-    if (open) open.end = text.length;
-  }
+  parts.push(...delimitedParts(text, dialect));
   // One may stand in another: psql's `\copy` line in its rows' part, `source` between two DELIMITER lines.
   return merged(parts);
+}
+
+/** What stands between mysql's `DELIMITER //` and `DELIMITER ;`, or the text's end, with the two lines. */
+export function delimitedParts(text: string, dialect: Dialect): Span[] {
+  if (dialect !== "mySql") return [];
+  const { code: T } = getStream(text, dialect), parts: Span[] = [];
+  let open: Span | undefined;
+  for (const line of clientLinesOf(text, dialect)) {
+    const first = T[firstStartingAtOrAfter(T, line.start)];
+    if (first.upper !== "DELIMITER") continue;
+    const own = text.slice(first.end, line.end).trim() !== ";";
+    if (open) open.end = line.end;
+    if (!own) open = undefined;
+    else if (!open) parts.push((open = { start: line.start, end: line.end }));
+  }
+  if (open) open.end = text.length;
+  return parts;
 }
 
 /** The spans in order, those that overlap as one. */
@@ -62,31 +70,6 @@ export function clientLinesOf(text: string, dialect: Dialect): Span[] {
   const T = getStream(text, dialect).code, lines = new ClientLines(text, syntax);
   lines.read((i) => T[i], T.length);
   return lines.spans;
-}
-
-/** `text` with the SQL between its kept parts laid out by `layOut`. An error names the place in the whole text. */
-export function formatBetween(text: string, parts: readonly Span[], layOut: (sql: string) => string): string {
-  if (!parts.length) return layOut(text);
-  let out = "", at = 0;
-  for (const part of [...parts, { start: text.length, end: text.length }]) {
-    const sql = text.slice(at, part.start), body = sql.trim();
-    if (body === "") out += sql;
-    else {
-      const before = sql.indexOf(body);
-      let done: string;
-      try {
-        done = layOut(body);
-      } catch {
-        // Once more on its own line, so that the message has the right one.
-        const from = at + before, line = text.lastIndexOf("\n", from - 1) + 1;
-        done = layOut((from === 0 ? "" : "\n".repeat(text.slice(0, line).split("\n").length - 1) + " ".repeat(from - line)) + body);
-      }
-      out += sql.slice(0, before) + done.trim() + sql.slice(before + body.length);
-    }
-    out += text.slice(part.start, part.end);
-    at = part.end;
-  }
-  return out;
 }
 
 /**
