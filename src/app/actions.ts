@@ -1176,8 +1176,9 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
 /**
  * How long a run that reported its end may go without a frame before its stream is stopped. Every frame is written
  * before query.done is sent, but thousands of small ones can still be on their way then (of 10,000 result sets 1,001 had
- * not arrived 30 s later, on a busy machine), so only silence counts: a stream without a frame for this long lost its end
- * frame (a data plane that reconnected, §5) and is stopped instead of polling for good. Result sets that never came are said.
+ * not arrived 30 s later, on a busy machine), so only silence counts: a stream that brought no frame between two looks,
+ * this long apart, lost its end frame (a data plane that reconnected, §5) and is stopped instead of polling for good. Sets
+ * that never came are said for a run that ended well: one that failed or was cancelled also counts a set it never sent.
  */
 export const STREAM_LINGER_MS = 30_000;
 
@@ -1190,17 +1191,20 @@ function lingerStream(executionId: string) {
     if (data && data.getVersion() !== seen) return lingerStream(executionId); // still arriving
     stopStream(executionId);
     if (data) {
-      const missing = (useExecutions.getState().views[executionId]?.resultSetCount ?? 0) - data.resultSets.length; // before the aborted ones go
-      data.finishStream();
-      useExecutions.getState().patch(executionId, (v) => ({
-        resultSetCount: data.resultSets.length,
-        ...(missing > 0 && {
-          messages: [...v.messages, {
-            executionId, severity: "error" as const, batchIndex: 0, ts: Date.now(),
-            message: `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} of this run did not arrive. The run itself ended; run it again to see them.`,
-          }],
-        }),
-      }));
+      data.finishStream(); // drops the sets that never got a row or an end
+      useExecutions.getState().patch(executionId, (v) => {
+        const missing = v.state === "done" ? v.resultSetCount - data.resultSets.length : 0;
+        return {
+          resultSetCount: data.resultSets.length,
+          // A warning: the run did its work, and running it again would do it twice.
+          ...(missing > 0 && {
+            messages: [...v.messages, {
+              executionId, severity: "warning" as const, batchIndex: 0, ts: Date.now(),
+              message: `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} of this run did not arrive, although the run itself completed.`,
+            }],
+          }),
+        };
+      });
     }
     enforceResultBudget();
   }, STREAM_LINGER_MS);

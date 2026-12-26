@@ -50,7 +50,7 @@ function bytesOf(rows: readonly (Record<string, GridValue> | null | undefined)[]
   let n = 0;
   for (const row of rows) {
     n += 150;
-    for (const name in row) n += name.length + 50 + jsonBytes(row[name].text ?? "");
+    for (const name in row) n += jsonBytes(name) + 50 + jsonBytes(row[name].text ?? "");
   }
   return n;
 }

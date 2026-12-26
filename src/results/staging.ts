@@ -25,10 +25,15 @@ export interface Cell {
 
 /** The bytes a text takes in a request: UTF-8, with what JSON escapes. */
 export function jsonBytes(s: string): number {
+  if (!/[^ !#-[\]-~]/.test(s)) return s.length; // plain ASCII
   let n = s.length;
   for (let i = 0; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    if (c >= 0x80) n += c < 0x800 || (c >= 0xd800 && c < 0xe000) ? 1 : 2; // a surrogate pair is four bytes: two each
+    if (c >= 0xd800 && c < 0xe000) {
+      const pair = c < 0xdc00 && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00;
+      n += pair ? 2 : 5; // four bytes for the two of them; half a pair is written as \ud800
+      if (pair) i++;
+    } else if (c >= 0x80) n += c < 0x800 ? 1 : 2;
     else if (c < 0x20) n += c === 10 || c === 13 || c === 9 || c === 8 || c === 12 ? 1 : 5;
     else if (c === 0x22 || c === 0x5c) n++;
   }
@@ -705,9 +710,11 @@ export class GridStaging {
 
   buildPatch(sessionId: string, executionId: string, resultIndex: number, force = false): GridPatchParams {
     const name = (o: number) => this.column(o)!.column!;
-    // What the check can compare: a changed image in a column that it cannot is never sent back to the server. They go
-    // with a version token too: a table can lose its token column after the query, and then they are the only check.
-    const originals = (row: number) => (force ? {} : Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])));
+    // What the check can compare: a changed image in a column that it cannot is never sent back to the server. Beside a
+    // SQL Server rowversion too: a table can lose that column after the query, and then they are the only check (a value
+    // that the grid holds shortened counts as changed there). PostgreSQL's and CockroachDB's tokens belong to every row.
+    const kind = this.edit.tokenKind;
+    const originals = (row: number) => (force || (kind && kind !== "rowversion") ? {} : Object.fromEntries(this.compared(row).map((o) => [name(o), this.checked(row, o)])));
     const updates = [...this.edits]
       .filter(([row, m]) => !this.deleted.has(row) && m.size)
       .map(([row, m]) => ({

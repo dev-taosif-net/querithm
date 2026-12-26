@@ -51,7 +51,8 @@ describe("viewerKind", () => {
     expect(of("duckDb", "Varchar", '{"a": 1}')).toBe("json");
     expect(of("duckDb", "Varchar", "<a/>")).toBe("xml");
   });
-  // The type names and the texts of the next two are the sidecar's: NestedValueNamesIntegrationTests holds them to the engines.
+  // NestedValueNamesIntegrationTests holds the usual type names and texts of the next two to the engines; the rest (a type of
+  // the user's own, citext, Variant, the other aggregates) is only read from their documentation.
   it("a PostgreSQL or CockroachDB array, range or shape is that engine's literal; a text or JSON column keeps its viewer", () => {
     const nested = [
       ["integer[]", "{1,2,3}"], ["bigint[]", "{1,2,3}"], ["text[]", "{a,b c}"], ["jsonb[]", "{{}}"], ["app.mood[]", "{sad}"],

@@ -97,10 +97,18 @@ describe("GridStaging", () => {
     t.toggleDelete([ex(1)]);
     const withTokens = t.buildPatch("s", "e", 0);
     expect([withTokens.updates[0].original, withTokens.deletes[0].original!].map((o) => Object.keys(o))).toEqual([["name"], ["id", "name", "qty", "total"]]);
+    // A row of PostgreSQL or CockroachDB always has its token.
+    for (const tokenKind of ["xmin", "mvcc"]) {
+      const p = new GridStaging(edit({ tokenKind }), source(rows()));
+      p.setCell(ex(0), 1, { value: "uno" });
+      p.toggleDelete([ex(1)]);
+      const sent = p.buildPatch("s", "e", 0);
+      expect([sent.updates[0].original, sent.deletes[0].original], tokenKind).toEqual([{}, {}]);
+    }
   });
 
   it("jsonBytes counts a text as the request carries it", () => {
-    for (const s of ["", "plain", "\u00e9\u20ac\u09ac\u09be\u0982\u09b2\u09be", "\ud83d\ude00!", 'a"b\\c', "line\r\n\ttab\b\f", "\u0000\u0001\u001f\u007f"])
+    for (const s of ["", "plain", "\u00e9\u20ac\u09ac\u09be\u0982\u09b2\u09be", "\ud83d\ude00!", 'a"b\\c', "line\r\n\ttab\b\f", "\u0000\u0001\u001f\u007f", " !#[]~", "\ud800 alone", "\udc00\ud83d", "\ud83d\ud83d\ude00"])
       expect(jsonBytes(s), JSON.stringify(s)).toBe(new TextEncoder().encode(JSON.stringify(s)).length - 2);
   });
 

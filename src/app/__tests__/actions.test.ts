@@ -1085,7 +1085,7 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
     }
   });
 
-  it("frames that still arrive after query.done keep the stream open; only 30 s of silence end it, and sets that never came are said", () => {
+  it("frames that still arrive after query.done keep the stream open; only 30 s without one end it, and sets that never came are said", () => {
     vi.useFakeTimers();
     try {
       const off = A.installExecutionListeners();
@@ -1104,12 +1104,35 @@ describe("run lifecycle: streams stop with their runs (M6, M7)", () => {
       }
       expect(h.stopStream).not.toHaveBeenCalled();
       expect(data.streamEnded).toBe(false);
-      vi.advanceTimersByTime(2 * A.STREAM_LINGER_MS);
+      data.get(5).setSchema({ fields: [] } as any); // its rows and its end never come: it is missing as well
+      vi.advanceTimersByTime(10_000); // the look at 90 s sees the frames that came since the one at 60 s
+      vi.advanceTimersByTime(A.STREAM_LINGER_MS - 1);
+      expect(h.stopStream).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
       expect(h.stopStream).toHaveBeenCalledTimes(1);
       expect(data.streamEnded).toBe(true);
       const v = useExecutions.getState().views.e12;
       expect(v.resultSetCount).toBe(5);
-      expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["error", "1,000 result sets of this run did not arrive. The run itself ended; run it again to see them."]]);
+      expect(v.messages.map((m) => [m.severity, m.message])).toEqual([["warning", "1,000 result sets of this run did not arrive, although the run itself completed."]]);
+      off();
+    } finally {
+      h.isStreaming.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["cancelled", "failed"])("a run that ended %s says nothing about missing sets: it also counts one that it never sent", (state) => {
+    vi.useFakeTimers();
+    try {
+      const off = A.installExecutionListeners();
+      const id = A.newQueryTab({ profileId: "ms1" });
+      view("e13", id, "streaming");
+      executionData.set("e13", new ExecutionData("e13"));
+      h.isStreaming.mockReturnValue(true);
+      (h.notify.get("query.done") ?? []).forEach((f) => f({ executionId: "e13", state, resultSetCount: 1 }));
+      vi.advanceTimersByTime(A.STREAM_LINGER_MS);
+      expect(h.stopStream).toHaveBeenCalledWith("e13");
+      expect(useExecutions.getState().views.e13).toMatchObject({ state, resultSetCount: 0, messages: [] });
       off();
     } finally {
       h.isStreaming.mockReturnValue(false);
