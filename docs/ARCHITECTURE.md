@@ -417,8 +417,9 @@ cancelled on any engine (SQL Server with XACT_ABORT ON rolls back on the attenti
 leaves the read as before, with no state read on a connection Querithm may not hold. The state is read only with the tab in
 hand (`Session.ExecLock`), since it gives the connection back where no transaction is left: a run that took the tab meanwhile
 reads it when it ends, and the read leaves its word for it (`Session.DoubtTransaction`). A run that went well and finds the
-transaction gone, without ending it by its own text, says so (a query, a grid edit and an import alike), and the runs queued
-into that transaction are refused; the Commit button asks the server first while that word stands. Long work with a progress view and a cancel of its own (`query.*`, `import.*`, `dataCompare.*`, `meta.refresh`)
+transaction gone, without ending it by its own text, says so in its messages, and the runs queued into that transaction are
+refused; the Commit button asks the server first while that word stands. The messages of a grid edit or an import reach no
+window yet (OPEN-ITEMS 2026-12-26). Long work with a progress view and a cancel of its own (`query.*`, `import.*`, `dataCompare.*`, `meta.refresh`)
 is unchanged.
 
 **Notifications** (sidecar → webview, JSON-RPC notifications relayed by Rust as the Tauri event

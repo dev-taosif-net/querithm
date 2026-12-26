@@ -980,7 +980,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     if (txWasOpen && (cancelled || hadError) && (nothingOpen || conn.IsOpen) && session.TxState == TxState.None)
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
-                    else if (txWasOpen && session.LostToRead(classification.EndsTransaction || (classification.HasDdl && session.Provider.Transactions.Traits.DdlCommitsImplicitly)))
+                    else if (txWasOpen && nothingOpen && session.LostToRead(classification.EndsTransaction || (classification.HasDdl && session.Provider.Transactions.Traits.DdlCommitsImplicitly)))
                         Message(exec, LostToRead(exec), server: false);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-execution state check failed: {Message}", ex.Message); }

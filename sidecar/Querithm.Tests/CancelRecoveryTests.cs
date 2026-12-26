@@ -1340,7 +1340,7 @@ public class CancelRecoveryTests
     public async Task A_run_that_ends_the_transaction_itself_beside_a_failed_read_tells_of_no_loss(string sql, bool ddlCommits)
     {
         await using var rig = new Rig();
-        if (ddlCommits) rig.Provider.Transactions = new DdlCommits();
+        if (ddlCommits) rig.Provider.Transactions = new CommittingDdl();
         var s = rig.Open();
         await rig.Sessions.TxAsync(s.Id, "begin", default);
         var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1355,9 +1355,33 @@ public class CancelRecoveryTests
         Assert.Equal((TxState.None, 0), (s.TxState, s.LostTransactions));
     }
 
-    sealed class DdlCommits : FakeTransactions
+    /// <summary>
+    /// The connection breaks while the state is read at the end of a run beside such a read: the run's changes went with the transaction, so
+    /// they are not said to be saved. The loss of the connection is.
+    /// </summary>
+    [Fact]
+    public async Task A_run_whose_connection_breaks_at_its_end_is_not_told_that_its_changes_were_saved()
     {
-        public override TransactionTraits Traits => base.Traits with { DdlCommitsImplicitly = true };
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn("UPDATE a", async (_, _) => { await goOn.Task; return FakeResult.None; });
+        var update = rig.Run(s, "UPDATE a SET v = 1");
+        await rig.Entered.Task.WaitAsync(Wait);
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            if (cmd.CommandText != "SELECT @@TRANCOUNT") return handle(cmd, ct);
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new InvalidOperationException("the connection is broken"));
+        };
+        goOn.SetResult();
+        await rig.Done(update);
+        Assert.DoesNotContain(rig.Messages(update), m => m.Message.Contains("saved on its own"));
+        Assert.Contains(rig.Messages(update), m => m.Severity != Severity.Info && m.Message.Contains("connection"));
+        Assert.Equal((TxState.None, null), (s.TxState, s.Pinned));
     }
 
     /// <summary>
@@ -1400,7 +1424,14 @@ public class CancelRecoveryTests
         Assert.Equal((TxState.None, 1), (s.TxState, s.LostTransactions));
     }
 
-    /// <summary>The word of such a read is about the transaction it ran in. One begun since, with BEGIN in a run or with the button, is not said to be lost when its own COMMIT ends it.</summary>
+    /// <summary>A procedure that ends the transaction: the text does not show it, so only the read's word decides what is said.</summary>
+    static void EndsInAProcedure(Rig rig) => rig.Provider.Handler = (cmd, _) =>
+    {
+        if (cmd.CommandText.Contains("EXEC finish")) cmd.Fake.TxDepth = 0;
+        return Task.FromResult(FakeResult.None);
+    };
+
+    /// <summary>The word of such a read is about the transaction it ran in. One begun since, with BEGIN in a run or with the button, is not said to be lost when it ends.</summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -1417,14 +1448,15 @@ public class CancelRecoveryTests
         if (button) await rig.Sessions.TxAsync(s.Id, "begin", default);
         else await rig.Done(rig.Run(s, "BEGIN TRAN"));
         Assert.Equal(TxState.Open, s.TxState);
-        var commit = rig.Run(s, "COMMIT");
-        Assert.Equal(ExecState.Done, (await rig.Done(commit)).State);
+        EndsInAProcedure(rig);
+        var ends = rig.Run(s, "EXEC finish");
+        Assert.Equal(ExecState.Done, (await rig.Done(ends)).State);
         Assert.Equal(TxState.None, s.TxState);
-        Assert.DoesNotContain(rig.Messages(commit), m => m.Severity == Severity.Warning);
+        Assert.DoesNotContain(rig.Messages(ends), m => m.Severity == Severity.Warning);
         Assert.Equal(lost, s.LostTransactions);
     }
 
-    /// <summary>A read that failed for a reason that left the transaction alone (a lock not given in time): the run that has the tab finds it open, and nobody is told of a loss, then or at its COMMIT.</summary>
+    /// <summary>A read that failed for a reason that left the transaction alone (a lock not given in time): the run that has the tab finds it open, and nobody is told of a loss, then or when it ends.</summary>
     [Fact]
     public async Task A_transaction_that_outlived_a_failed_read_beside_a_run_is_not_told_as_lost()
     {
@@ -1439,9 +1471,10 @@ public class CancelRecoveryTests
         goOn.SetResult();
         await rig.Done(update);
         Assert.Equal(TxState.Open, s.TxState);
-        var commit = rig.Run(s, "COMMIT");
-        Assert.Equal(ExecState.Done, (await rig.Done(commit)).State);
-        Assert.DoesNotContain(rig.Messages(update).Concat(rig.Messages(commit)), m => m.Severity == Severity.Warning);
+        EndsInAProcedure(rig);
+        var ends = rig.Run(s, "EXEC finish");
+        Assert.Equal(ExecState.Done, (await rig.Done(ends)).State);
+        Assert.DoesNotContain(rig.Messages(update).Concat(rig.Messages(ends)), m => m.Severity == Severity.Warning);
         Assert.Equal(0, s.LostTransactions);
     }
 
