@@ -14,8 +14,8 @@ namespace Querithm.Providers.DuckDb;
 /// of the session's database and of its temp catalog; each marker hashes the object's own SQL — a table's with its indexes'
 /// (foreign keys and checks are in the table's SQL), a sequence's without its START (which moves as values are drawn).
 /// Temp objects exist only on the reading connection and are stamped session-local under the schema "temp" (DuckDB resolves
-/// <c>temp.name</c> to its temp catalog). Object ids are stable hashes of (schema, kind, name). Details come from
-/// duckdb_columns and duckdb_constraints in one query each.
+/// <c>temp.name</c> to its temp catalog). Object ids are stable hashes of (schema, kind, name). The columns, constraints and
+/// indexes of the details come from one query (<see cref="PartsQuery"/>).
 /// </summary>
 public sealed class DuckDbMetadata : IMetadataProvider
 {
@@ -126,87 +126,70 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return stamps;
     }
 
+    // One statement for all three, because one statement sees one state of the catalog: read one after the other, a table that another tab
+    // renamed away and created again in between came back without its primary key, and nothing read it again, since its marker (its SQL)
+    // was the same. A transaction around three statements would do it too, but makes a CHECKPOINT of another tab fail meanwhile (1.5.6).
+    const string PartsQuery = """
+        SELECT part, schema_, table_, is_view, ord, name_, type_, length_, precision_, scale_, nullable_, default_, comment_, cols, ref_table, ref_cols, unique_, expressions
+          FROM (
+            SELECT 1 AS part, CASE WHEN c.database_name = 'temp' THEN 'temp' ELSE c.schema_name END AS schema_, c.table_name AS table_, v.view_name IS NOT NULL AS is_view,
+                   c.column_index::INTEGER AS ord, c.column_name AS name_, c.data_type AS type_, c.character_maximum_length AS length_, c.numeric_precision AS precision_,
+                   c.numeric_scale AS scale_, c.is_nullable AS nullable_, c.column_default AS default_, c.comment AS comment_
+              FROM duckdb_columns() c
+              LEFT JOIN duckdb_views() v ON v.database_name = c.database_name AND v.schema_name = c.schema_name AND v.view_name = c.table_name
+             WHERE c.database_name IN ($db, 'temp') AND NOT c.internal
+            UNION ALL BY NAME
+            SELECT 2 AS part, CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END AS schema_, table_name AS table_, constraint_index::INTEGER AS ord,
+                   constraint_name AS name_, constraint_type AS type_, constraint_column_names AS cols, referenced_table AS ref_table, referenced_column_names AS ref_cols
+              FROM duckdb_constraints() WHERE database_name IN ($db, 'temp') AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+            UNION ALL BY NAME
+            SELECT 3 AS part, CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END AS schema_, table_name AS table_, index_name AS name_, is_unique AS unique_, expressions
+              FROM duckdb_indexes() WHERE database_name IN ($db, 'temp'))
+         ORDER BY part, schema_, table_, ord, name_
+        """;
+
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var wanted = objectIds.ToHashSet();
-        var db = DatabaseOf(connection);
         var columns = new List<ColumnRow>();
-        await using (var cmd = connection.CreateCommand())
-        {
-            cmd.CommandText = $"""
-                SELECT CASE WHEN c.database_name = 'temp' THEN 'temp' ELSE c.schema_name END, c.table_name, v.view_name IS NOT NULL, c.column_index, c.column_name,
-                       c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_nullable, c.column_default, c.comment
-                  FROM duckdb_columns() c
-                  LEFT JOIN duckdb_views() v ON v.database_name = c.database_name AND v.schema_name = c.schema_name AND v.view_name = c.table_name
-                 WHERE c.database_name IN ($db, 'temp') AND NOT c.internal
-                 ORDER BY 1, 2, 4
-                """;
-            cmd.Parameters.Add(new DuckDBParameter("db", db));
-            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await r.ReadAsync(ct).ConfigureAwait(false))
-            {
-                var id = IdOf(r.GetString(0), r.GetBoolean(2) ? "view" : "table", r.GetString(1));
-                if (!wanted.Contains(id)) continue;
-                var type = r.GetString(5);
-                // DECIMAL's precision and scale are in its type text; the binary precision of integers is not shown.
-                var isDecimal = type.StartsWith("DECIMAL", StringComparison.OrdinalIgnoreCase);
-                columns.Add(new ColumnRow(id, r.GetInt32(3), r.GetString(4), type, r.IsDBNull(6) ? null : r.GetInt32(6),
-                    isDecimal && !r.IsDBNull(7) ? r.GetInt32(7) : null, isDecimal && !r.IsDBNull(8) ? r.GetInt32(8) : null,
-                    Nullable: r.GetBoolean(9), Identity: false, Computed: false, Default: r.IsDBNull(10) ? null : r.GetString(10),
-                    Comment: r.IsDBNull(11) ? null : r.GetString(11)));
-            }
-        }
-
         var indexes = new List<IndexRow>();
         var fks = new List<FkRow>();
         await using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = """
-                SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, table_name, constraint_type, constraint_name, constraint_column_names,
-                       referenced_table, referenced_column_names
-                  FROM duckdb_constraints() WHERE database_name IN ($db, 'temp') AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
-                 ORDER BY 1, 2, constraint_index
-                """;
-            cmd.Parameters.Add(new DuckDBParameter("db", db));
+            cmd.CommandText = PartsQuery;
+            cmd.Parameters.Add(new DuckDBParameter("db", DatabaseOf(connection)));
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
-                var schema = r.GetString(0);
-                var id = IdOf(schema, "table", r.GetString(1));
+                var (part, schema) = (r.GetInt32(0), r.GetString(1));
+                var id = IdOf(schema, part == 1 && r.GetBoolean(3) ? "view" : "table", r.GetString(2));
                 if (!wanted.Contains(id)) continue;
-                var cols = Strings(r.GetValue(4));
-                switch (r.GetString(2))
+                switch (part)
                 {
-                    case "PRIMARY KEY":
-                        indexes.Add(new IndexRow(id, r.GetString(3), true, true, cols, Constraint: true));
+                    case 1:
+                        var type = r.GetString(6);
+                        // DECIMAL's precision and scale are in its type text; the binary precision of integers is not shown.
+                        var isDecimal = type.StartsWith("DECIMAL", StringComparison.OrdinalIgnoreCase);
+                        columns.Add(new ColumnRow(id, r.GetInt32(4), r.GetString(5), type, r.IsDBNull(7) ? null : r.GetInt32(7),
+                            isDecimal && !r.IsDBNull(8) ? r.GetInt32(8) : null, isDecimal && !r.IsDBNull(9) ? r.GetInt32(9) : null,
+                            Nullable: r.GetBoolean(10), Identity: false, Computed: false, Default: r.IsDBNull(11) ? null : r.GetString(11),
+                            Comment: r.IsDBNull(12) ? null : r.GetString(12)));
                         break;
-                    case "UNIQUE":
-                        indexes.Add(new IndexRow(id, r.GetString(3), true, false, cols, Constraint: true));
+                    case 2 when r.GetString(6) is "PRIMARY KEY" or "UNIQUE":
+                        indexes.Add(new IndexRow(id, r.GetString(5), true, r.GetString(6) == "PRIMARY KEY", Strings(r.GetValue(13)), Constraint: true));
                         break;
-                    case "FOREIGN KEY" when !r.IsDBNull(5):
+                    case 2 when !r.IsDBNull(14):
                         // DuckDB keeps a foreign key inside one schema.
-                        var refs = Strings(r.GetValue(6));
-                        fks.Add(new FkRow(r.GetString(3), id, IdOf(schema, "table", r.GetString(5)),
-                            cols.Select((c, i) => new FkColumnPair { Parent = c, Referenced = i < refs.Length ? refs[i] : "" }).ToArray()));
+                        var refs = Strings(r.GetValue(15));
+                        fks.Add(new FkRow(r.GetString(5), id, IdOf(schema, "table", r.GetString(14)),
+                            Strings(r.GetValue(13)).Select((c, i) => new FkColumnPair { Parent = c, Referenced = i < refs.Length ? refs[i] : "" }).ToArray()));
+                        break;
+                    case 3:
+                        var cols = IndexColumns(r.IsDBNull(17) ? "" : r.GetString(17));
+                        // An expression key part (lower(x)) is never a grid row key.
+                        indexes.Add(new IndexRow(id, r.GetString(5), r.GetBoolean(16), false, cols, NotAKey: cols.Contains("(expression)")));
                         break;
                 }
-            }
-        }
-        await using (var cmd = connection.CreateCommand())
-        {
-            cmd.CommandText = """
-                SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, table_name, index_name, is_unique, expressions
-                  FROM duckdb_indexes() WHERE database_name IN ($db, 'temp') ORDER BY 1, 2, 3
-                """;
-            cmd.Parameters.Add(new DuckDBParameter("db", db));
-            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await r.ReadAsync(ct).ConfigureAwait(false))
-            {
-                var id = IdOf(r.GetString(0), "table", r.GetString(1));
-                if (!wanted.Contains(id)) continue;
-                var cols = IndexColumns(r.IsDBNull(4) ? "" : r.GetString(4));
-                // An expression key part (lower(x)) is never a grid row key.
-                indexes.Add(new IndexRow(id, r.GetString(2), r.GetBoolean(3), false, cols, NotAKey: cols.Contains("(expression)")));
             }
         }
 

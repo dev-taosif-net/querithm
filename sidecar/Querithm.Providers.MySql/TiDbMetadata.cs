@@ -32,6 +32,16 @@ public sealed class TiDbMetadata : MySqlMetadata
 
     protected override string StampSql => TiDbStampQuery;
 
+    /// <summary>Counted in grouped derived tables, as in <see cref="TiDbStampQuery"/>. One statement of TiDB sees one version of the schema.</summary>
+    protected override string LastLookSql(Func<string, string> named) => $"""
+        SELECT t.TABLE_NAME, 'rel', CASE WHEN t.TABLE_TYPE <> 'VIEW' THEN t.TABLE_COMMENT END, IFNULL(s.n, 0), IFNULL(k.n, 0)
+        FROM information_schema.TABLES t
+        LEFT JOIN (SELECT TABLE_NAME, COUNT(*) AS n FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE(){named("TABLE_NAME")} GROUP BY TABLE_NAME) s ON s.TABLE_NAME = t.TABLE_NAME
+        LEFT JOIN (SELECT TABLE_NAME, COUNT(*) AS n FROM information_schema.KEY_COLUMN_USAGE
+                   WHERE TABLE_SCHEMA = DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL{named("TABLE_NAME")} GROUP BY TABLE_NAME) k ON k.TABLE_NAME = t.TABLE_NAME
+        WHERE t.TABLE_SCHEMA = DATABASE(){named("t.TABLE_NAME")}
+        """;
+
     /// <summary>
     /// Each table and view id the stamp reads saw, with its schema and name, so the detail reads can name the tables they
     /// want (<see cref="NamesOf"/>). Ids are stable hashes of (schema, kind, name), so an entry never goes stale; the map is

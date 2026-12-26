@@ -1,4 +1,3 @@
-using System.Data;
 using MySqlConnector;
 using Querithm.Contract;
 using Querithm.Providers.MySql;
@@ -6,17 +5,18 @@ using Querithm.Tests.Fakes;
 
 namespace Querithm.Tests.Integration;
 
-/// <summary><see cref="TornCatalogReadTests"/> on the servers: what COLUMN_KEY says of real tables, and a table replaced between two reads.</summary>
+/// <summary><see cref="TornCatalogReadTests"/> on the servers: real tables fit together, and one replaced between two reads is read again at once.</summary>
 public class TornCatalogReadIntegrationTests
 {
-    const string Own = "q_torn", Late = "CREATE TABLE late (id INT PRIMARY KEY, name VARCHAR(50))";
+    const string Own = "q_torn", Late = "CREATE TABLE late (id INT PRIMARY KEY, name VARCHAR(50))",
+        Leaf = "CREATE TABLE leaf (late_id INT, CONSTRAINT fk_leaf FOREIGN KEY (late_id) REFERENCES late (id)) COMMENT = 'one key only'", Func = "CREATE TABLE func (a INT, KEY by_sum ((a + 1)))";
 
     [IntegrationTheory]
     [InlineData("mysql")]
     [InlineData("mysql97")]
     [InlineData("mariadb")]
     [InlineData("tidb")]
-    public async Task A_table_replaced_while_the_catalog_is_read_is_read_again_and_no_other(string engine)
+    public async Task A_table_replaced_while_the_catalog_is_read_keeps_its_parts_and_no_other_is_read_twice(string engine)
     {
         var (port, password) = engine == "tidb" ? (TiDbIntegrationTests.ProfileFor().Port!.Value, TestHost.TiDbPassword) : (MySqlIntegrationTests.Port(engine), TestHost.MySqlPassword);
         async Task<MySqlConnection> Open(string user, string secret, string? database)
@@ -34,62 +34,67 @@ public class TornCatalogReadIntegrationTests
                 await cmd.ExecuteNonQueryAsync();
             }
         }
-        // The catalog's reads as they are, with what another program does before and after one of them.
-        static FakeDbConnection Reads(MySqlConnection real, string at = "", Func<Task>? before = null, Func<Task>? after = null) => new(async (cmd, ct) =>
-        {
-            var here = at.Length > 0 && cmd.CommandText.Contains(at, StringComparison.Ordinal);
-            if (here && before != null) await before();
-            var t = new DataTable();
-            await using (var c = real.CreateCommand())
-            {
-                c.CommandText = cmd.CommandText;
-                foreach (var p in cmd.Params) c.Parameters.AddWithValue(p.ParameterName, p.Value);
-                await using var r = await c.ExecuteReaderAsync(ct);
-                for (var i = 0; i < r.FieldCount; i++) t.Columns.Add("c" + i, typeof(object));
-                while (await r.ReadAsync(ct)) { var row = new object[r.FieldCount]; r.GetValues(row); t.Rows.Add(row); }
-            }
-            if (here && after != null) await after();
-            return new FakeResult([t]);
-        });
-
         MySqlMetadata metadata = engine == "tidb" ? new TiDbMetadata() : new MySqlMetadata();
         await using var admin = await Open("root", password, null);
         const string user = "'q_torn_u'@'%'";
+        var tables = new List<(string Name, string Create)> { ("leaf", Leaf) };
+        if (engine != "mariadb") tables.Add(("func", Func));
         var secret = Guid.NewGuid().ToString("N") + "aA1!";
         try
         {
             await Exec(admin, "DROP DATABASE IF EXISTS " + Own, "CREATE DATABASE " + Own, "USE " + Own, Late,
                 "CREATE TABLE plain (a INT)", "CREATE TABLE one (a INT NULL, UNIQUE KEY (a))", "CREATE TABLE comp (a INT, b INT, c INT, PRIMARY KEY (a, b), KEY (c))",
-                "CREATE TABLE child (id INT PRIMARY KEY, late_id INT, FOREIGN KEY (late_id) REFERENCES late (id))", "CREATE TABLE pre (t VARCHAR(200), KEY (t(20)))",
+                Leaf, "CREATE TABLE pre (t VARCHAR(200), KEY (t(20)))",
                 "CREATE VIEW v AS SELECT id, name FROM late", "DROP USER IF EXISTS " + user, $"CREATE USER {user} IDENTIFIED BY '{secret}'", $"GRANT SELECT (a) ON {Own}.comp TO {user}", $"GRANT SELECT ON {Own}.late TO {user}");
-            if (engine.StartsWith("mysql", StringComparison.Ordinal)) await Exec(admin, "CREATE TABLE func (a INT, KEY ((a + 1)))", "CREATE TABLE unseen (a INT, KEY (a) INVISIBLE)");
+            if (engine.StartsWith("mysql", StringComparison.Ordinal)) await Exec(admin, "CREATE TABLE unseen (a INT, KEY (a) INVISIBLE)");
+            if (engine != "mariadb") await Exec(admin, Func);
             if (engine != "tidb") await Exec(admin, "CREATE TABLE words (t TEXT, FULLTEXT KEY (t)) ENGINE = MyISAM");
 
-            // Nobody in between: every key has its index. MariaDB shows a login that may read one column of a table the key, and no index.
+            // Nobody in between: everything fits together, also what a login may see a part of only (one column of a table).
             foreach (var (name, pass) in new[] { ("root", password), ("q_torn_u", secret) })
             {
                 await using var c = await Open(name, pass, Own);
                 var stamps = await metadata.GetStampsAsync(c, default);
-                var all = await metadata.GetDetailsAsync(c, [.. stamps.Select(s => s.Id)], default);
+                var columnReads = 0;
+                await using var watched = WatchedReads.Over(c, sql => { if (sql.Contains("CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION", StringComparison.Ordinal)) columnReads++; return Task.CompletedTask; });
+                var all = await metadata.GetDetailsAsync(watched, [.. stamps.Select(s => s.Id)], default);
                 Assert.NotEmpty(all.Indexes);
-                Assert.Equal(engine == "mariadb" && name != "root" ? ["comp"] : [], stamps.Where(s => all.ReadAgain!.Contains(s.Id)).Select(s => s.Name));
+                Assert.Empty(all.ReadAgain!);
+                Assert.Equal(1, columnReads);
             }
 
             await using var reader = await Open("root", password, Own);
-            var id = MySqlMetadata.IdOf(Own, "rel", "late");
-            async Task<long> Marker() => (await metadata.GetStampsAsync(reader, default)).Single(s => s.Id == id).Marker;
-            var was = await Marker();
-            await using (var torn = Reads(reader, "information_schema.STATISTICS", () => Exec(admin, "RENAME TABLE late TO late_old"), () => Exec(admin, Late)))
-            {
-                var details = await metadata.GetDetailsAsync(torn, [id], default);
-                Assert.Equal(["id", "name"], details.Columns.Select(x => x.Name));
-                Assert.Empty(details.Indexes);
-                Assert.Equal([id], details.ReadAgain!);
-            }
-            Assert.Equal(was, await Marker()); // so the marker alone never has it read again
-            var whole = await metadata.GetDetailsAsync(Reads(reader), [id], default);
-            Assert.True(Assert.Single(whole.Indexes).Primary);
-            Assert.Empty(whole.ReadAgain!);
+            // Each table replaced while its indexes are read, its foreign keys, or everything after its columns; "func" has a key by an expression only.
+            foreach (var (table, create) in tables)
+                foreach (var gap in new[] { "information_schema.STATISTICS", "information_schema.KEY_COLUMN_USAGE", "" })
+                {
+                    var id = MySqlMetadata.IdOf(Own, "rel", table);
+                    async Task<long> Marker() => (await metadata.GetStampsAsync(reader, default)).Single(s => s.Id == id).Marker;
+                    var (was, whole) = (await Marker(), await metadata.GetDetailsAsync(reader, [id], default));
+                    bool gone = false, back = false;
+                    static bool Last(string sql) => sql.Contains("information_schema.TABLES", StringComparison.Ordinal);
+                    await using var torn = WatchedReads.Over(reader,
+                        async sql =>
+                        {
+                            if (gone || !(gap.Length > 0 ? sql.Contains(gap, StringComparison.Ordinal) : sql.Contains("information_schema.STATISTICS", StringComparison.Ordinal))) return;
+                            gone = true;
+                            await Exec(admin, "DROP TABLE " + table);
+                        },
+                        async sql =>
+                        {
+                            if (back || !gone || !(gap.Length > 0 ? sql.Contains(gap, StringComparison.Ordinal) : Last(sql))) return;
+                            back = true;
+                            await Exec(admin, create);
+                        });
+                    var details = await metadata.GetDetailsAsync(torn, [id], default);
+                    Assert.True(gone && back, $"{table} {gap}");
+                    Assert.Equal(whole.Columns, details.Columns);
+                    Assert.Equal(whole.Indexes.Select(i => (i.Name, i.Primary, string.Join(",", i.Columns))), details.Indexes.Select(i => (i.Name, i.Primary, string.Join(",", i.Columns))));
+                    Assert.Equal(whole.Fks.Select(k => k.Name), details.Fks.Select(k => k.Name));
+                    Assert.Equal(whole.Comments!, details.Comments!);
+                    Assert.Empty(details.ReadAgain!);
+                    Assert.Equal(was, await Marker()); // so the marker alone never has it read again
+                }
         }
         finally { await Exec(admin, "DROP DATABASE IF EXISTS " + Own, "DROP USER IF EXISTS " + user); }
     }

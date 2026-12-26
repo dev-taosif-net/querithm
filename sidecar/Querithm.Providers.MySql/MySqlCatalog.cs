@@ -128,9 +128,12 @@ public class MySqlMetadata : IMetadataProvider
     protected virtual IReadOnlyCollection<string>? NamesOf(string schema, IReadOnlyList<long> objectIds) => null;
 
     /// <summary>" AND TABLE_NAME IN (@n0, …)" with its parameters, or "" without names; values are parameters, never text.</summary>
-    static string NameFilter(DbCommand cmd, IReadOnlyCollection<string>? names, string column = "TABLE_NAME")
+    static string NameFilter(DbCommand cmd, IReadOnlyCollection<string>? names) => NameFilters(cmd, names)("TABLE_NAME");
+
+    /// <summary>The same for several places of one statement, which share the parameters: a function from the column to its condition.</summary>
+    static Func<string, string> NameFilters(DbCommand cmd, IReadOnlyCollection<string>? names)
     {
-        if (names == null) return "";
+        if (names == null) return _ => "";
         var marks = new List<string>(names.Count);
         foreach (var n in names)
         {
@@ -140,26 +143,64 @@ public class MySqlMetadata : IMetadataProvider
             cmd.Parameters.Add(p);
             marks.Add(p.ParameterName);
         }
-        return $" AND {column} IN ({string.Join(", ", marks)})";
+        var list = string.Join(", ", marks);
+        return column => $" AND {column} IN ({list})";
     }
 
+    /// <summary>
+    /// What the last of the detail reads says of every relation: its description, and how many index parts and foreign key columns it has.
+    /// A table is named first and its parts counted after, so that one gone while its indexes were read is either not here or has more.
+    /// </summary>
+    protected virtual string LastLookSql(Func<string, string> named) => $"""
+        SELECT t.TABLE_NAME, 'rel', CASE WHEN t.TABLE_TYPE <> 'VIEW' THEN t.TABLE_COMMENT END,
+               (SELECT COUNT(*) FROM information_schema.STATISTICS s WHERE s.TABLE_SCHEMA = t.TABLE_SCHEMA AND s.TABLE_NAME = t.TABLE_NAME),
+               (SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE k WHERE k.TABLE_SCHEMA = t.TABLE_SCHEMA AND k.TABLE_NAME = t.TABLE_NAME AND k.REFERENCED_TABLE_NAME IS NOT NULL)
+        FROM information_schema.TABLES t WHERE t.TABLE_SCHEMA = DATABASE(){named("t.TABLE_NAME")}
+        """;
+
+    /// <summary>How often a table that was replaced between two of the reads is read again at once, before the next refresh has to.</summary>
+    internal const int Rereads = 2;
+
+    /// <summary>
+    /// The columns, indexes and foreign keys come from separate statements, and the catalog has no snapshot over them (MariaDB) or none
+    /// that a login may ask for: a table replaced in between (RENAME and CREATE TABLE, DROP and CREATE) would keep no key, and the marker,
+    /// which is made of the definition, is the same for the new table. Such a table is read again here, by its name.
+    /// </summary>
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var schema = await SchemaAsync(connection, ct).ConfigureAwait(false);
-        var wanted = objectIds.ToHashSet();
-        var names = NamesOf(schema, objectIds);
+        var (details, torn) = await ReadDetailsAsync(connection, schema, objectIds.ToHashSet(), NamesOf(schema, objectIds), modules: true, ct).ConfigureAwait(false);
+        for (var i = 0; i < Rereads && torn.Count > 0; i++)
+        {
+            var (again, still) = await ReadDetailsAsync(connection, schema, [.. torn.Keys], torn.Values, modules: false, ct).ConfigureAwait(false);
+            details = details with
+            {
+                Columns = [.. details.Columns.Where(x => !torn.ContainsKey(x.ObjectId)), .. again.Columns],
+                Indexes = [.. details.Indexes.Where(x => !torn.ContainsKey(x.ObjectId)), .. again.Indexes],
+                Fks = [.. details.Fks.Where(x => !torn.ContainsKey(x.Parent)), .. again.Fks],
+                Comments = [.. (details.Comments ?? []).Where(x => !torn.ContainsKey(x.ObjectId)), .. again.Comments ?? []],
+            };
+            torn = still;
+        }
+        return details with { ReadAgain = torn.Keys };
+    }
+
+    /// <summary>One pass over the detail reads, and the tables (by id, with their names) whose parts do not fit together.</summary>
+    /// <param name="modules">Reads the routines' parameters and descriptions too.</param>
+    async Task<(MetadataBundle Details, Dictionary<long, string> Torn)> ReadDetailsAsync(DbConnection connection, string schema, HashSet<long> wanted,
+        IReadOnlyCollection<string>? names, bool modules, CancellationToken ct)
+    {
         // An empty name set (no table or view among the wanted ids): the relation reads have nothing to find.
         var relations = names is not { Count: 0 };
         var columns = new List<ColumnRow>();
-        // Tables with a key by their columns. One without an index then was replaced between the two reads (RENAME and CREATE TABLE, DROP and
-        // CREATE): the marker is made of the definition, so the new table's may be the same, and nothing else would ever read the index again.
-        var keyed = new HashSet<long>();
+        // Each table with columns: how many index parts and foreign key columns the reads after it found.
+        var parts = new Dictionary<long, (string Name, int Index, int Fk)>();
         if (relations)
         await using (var cmd = connection.CreateCommand())
         {
             cmd.CommandText = $"""
                 SELECT TABLE_NAME, ORDINAL_POSITION, COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE,
-                       IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, ''), COLUMN_COMMENT, COLUMN_KEY
+                       IS_NULLABLE, EXTRA, COLUMN_DEFAULT, IFNULL(GENERATION_EXPRESSION, ''), COLUMN_COMMENT
                 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE(){NameFilter(cmd, names)} ORDER BY TABLE_NAME, ORDINAL_POSITION
                 """;
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -168,7 +209,7 @@ public class MySqlMetadata : IMetadataProvider
                 var id = IdOf(schema, "rel", r.GetString(0));
                 if (!wanted.Contains(id)) continue;
                 var extra = r.IsDBNull(8) ? "" : r.GetString(8);
-                if (!r.IsDBNull(12) && r.GetString(12).Length > 0) keyed.Add(id);
+                parts.TryAdd(id, (r.GetString(0), 0, 0));
                 columns.Add(new ColumnRow(id, Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture), r.GetString(2), r.GetString(3),
                     r.IsDBNull(4) ? null : (int)Math.Min(int.MaxValue, Convert.ToInt64(r.GetValue(4), CultureInfo.InvariantCulture)),
                     r.IsDBNull(5) ? null : Convert.ToInt32(r.GetValue(5), CultureInfo.InvariantCulture), r.IsDBNull(6) ? null : Convert.ToInt32(r.GetValue(6), CultureInfo.InvariantCulture),
@@ -189,11 +230,11 @@ public class MySqlMetadata : IMetadataProvider
                 var id = IdOf(schema, "rel", r.GetString(0));
                 if (wanted.Contains(id)) rows.Add((id, r.GetString(1), Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture) == 0, r.IsDBNull(3) ? "(expression)" : r.GetString(3)));
             }
+            foreach (var x in rows) if (parts.TryGetValue(x.Id, out var n)) parts[x.Id] = n with { Index = n.Index + 1 };
             foreach (var g in rows.GroupBy(x => (x.Id, x.Index)))
                 indexes.Add(new IndexRow(g.Key.Id, g.Key.Index, g.First().Unique, g.Key.Index == "PRIMARY", g.Select(x => x.Column).ToArray(),
                     NotAKey: g.Any(x => x.Column == "(expression)"))); // a functional key part is never a grid row key
         }
-        keyed.ExceptWith(indexes.Select(i => i.ObjectId));
         var fks = new List<FkRow>();
         if (relations)
         await using (var cmd = connection.CreateCommand())
@@ -210,6 +251,7 @@ public class MySqlMetadata : IMetadataProvider
                 var id = IdOf(schema, "rel", r.GetString(0));
                 if (wanted.Contains(id)) rows.Add((id, r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5)));
             }
+            foreach (var x in rows) if (parts.TryGetValue(x.Id, out var n)) parts[x.Id] = n with { Fk = n.Fk + 1 };
             foreach (var g in rows.GroupBy(x => (x.Id, x.Name)))
             {
                 var f = g.First();
@@ -218,6 +260,7 @@ public class MySqlMetadata : IMetadataProvider
             }
         }
         var parms = new List<ParamRow>();
+        if (modules)
         await using (var cmd = connection.CreateCommand())
         {
             cmd.CommandText = """
@@ -236,24 +279,29 @@ public class MySqlMetadata : IMetadataProvider
         }
         // Phase 1 item 7: descriptions of tables (a view's TABLE_COMMENT is the word VIEW, not a description) and routines.
         var comments = new List<ObjectNote>();
+        if (relations || modules)
         await using (var cmd = connection.CreateCommand())
         {
-            // With an empty name set the first part matches nothing (no parameters): only routines' comments are read.
-            cmd.CommandText = $"""
-                SELECT TABLE_NAME, 'rel', TABLE_COMMENT FROM information_schema.TABLES
-                 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE <> 'VIEW' AND TABLE_COMMENT IS NOT NULL AND TABLE_COMMENT <> ''{(relations ? NameFilter(cmd, names) : " AND 1 = 0")}
-                UNION ALL
-                SELECT ROUTINE_NAME, CASE ROUTINE_TYPE WHEN 'PROCEDURE' THEN 'proc' ELSE 'func' END, ROUTINE_COMMENT FROM information_schema.ROUTINES
+            var reads = new List<string>(2);
+            // Last of all, and not before: what it says of a table's parts is compared with what the reads above found.
+            if (relations) reads.Add(LastLookSql(NameFilters(cmd, names)));
+            if (modules) reads.Add("""
+                SELECT ROUTINE_NAME, CASE ROUTINE_TYPE WHEN 'PROCEDURE' THEN 'proc' ELSE 'func' END, ROUTINE_COMMENT, NULL, NULL FROM information_schema.ROUTINES
                  WHERE ROUTINE_SCHEMA = DATABASE() AND ROUTINE_COMMENT IS NOT NULL AND ROUTINE_COMMENT <> ''
-                """;
+                """);
+            cmd.CommandText = string.Join("\nUNION ALL\n", reads);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 var id = IdOf(schema, r.GetString(1), r.GetString(0));
-                if (wanted.Contains(id)) comments.Add(new ObjectNote(id, r.GetString(2)));
+                if (!wanted.Contains(id)) continue;
+                if (!r.IsDBNull(2) && r.GetString(2) is { Length: > 0 } comment) comments.Add(new ObjectNote(id, comment));
+                if (!r.IsDBNull(3) && parts.TryGetValue(id, out var found) && Count(r, 3) == found.Index && Count(r, 4) == found.Fk) parts.Remove(id);
             }
         }
-        return new MetadataBundle(columns, parms, indexes, fks, Comments: comments, ReadAgain: keyed);
+        return (new MetadataBundle(columns, parms, indexes, fks, Comments: comments), parts.ToDictionary(x => x.Key, x => x.Value.Name));
+
+        static long Count(DbDataReader r, int i) => r.IsDBNull(i) ? 0 : Convert.ToInt64(r.GetValue(i), CultureInfo.InvariantCulture);
     }
 
     static string ShowCreateKind(ObjectKind k) => k switch
