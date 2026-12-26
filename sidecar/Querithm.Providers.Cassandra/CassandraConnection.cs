@@ -332,8 +332,7 @@ internal sealed class CassandraConnection(CassandraSettings settings) : DbConnec
         var token = limit?.Token ?? ct;
         try
         {
-            await stream.WriteAsync(frame, token).ConfigureAwait(false);
-            await stream.FlushAsync(token).ConfigureAwait(false);
+            await CqlFrameIO.WriteAsync(stream, frame, token).ConfigureAwait(false);
             while (true)
             {
                 var reply = await CqlFrameIO.ReadAsync(stream, _header, token, most).ConfigureAwait(false);

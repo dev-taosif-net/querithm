@@ -192,6 +192,33 @@ public sealed class CassandraFrameTests
         Assert.True(client.Connected);
     }
 
+    /// <summary>The same for a request: a tab that ran one statement of 16 MB held it until its next one.</summary>
+    [Fact]
+    public async Task An_idle_socket_does_not_hold_its_last_large_request()
+    {
+        var ct = TestContextToken;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        using var client = new TcpClient();
+        await client.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct);
+        using var server = await listener.AcceptTcpClientAsync(ct);
+        var got = new byte[20 * 1024 * 1024];
+        async Task<WeakReference> Sent()
+        {
+            var request = new byte[got.Length];
+            new Random(5).NextBytes(request);
+            var read = server.GetStream().ReadExactlyAsync(got, ct).AsTask();
+            await CqlFrameIO.WriteAsync(client.GetStream(), request, ct);
+            await read;
+            Assert.True(got.AsSpan().SequenceEqual(request));
+            return new(request);
+        }
+        var buffer = await Task.Run(Sent, ct);
+        for (var i = 0; i < 50 && buffer.IsAlive; i++) { GC.Collect(); await Task.Delay(10, ct); }
+        Assert.False(buffer.IsAlive);
+        Assert.True(client.Connected);
+    }
+
     [Theory]
     [InlineData(0), InlineData(1), InlineData(5), InlineData(9), InlineData(10), InlineData(8 * 1024 * 1024 + 5), InlineData(24 * 1024 * 1024 + 8)]
     public async Task A_large_frame_is_read_to_its_last_byte_wherever_its_buffer_ends(int more)

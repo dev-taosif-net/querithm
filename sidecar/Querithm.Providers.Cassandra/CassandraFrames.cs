@@ -43,6 +43,8 @@ internal static class CassandraLimits
     /// clean-up: one page of 100 MB left 430 MB there.
     /// </summary>
     public const int MaxKeptBuffer = 8 * 1024 * 1024;
+    /// <summary>A request over this is not left with the idle socket that sent it: 64 tabs would hold 4 MB of the others.</summary>
+    public const int LargeRequest = 64 * 1024;
     public const int MaxColumns = 32_768;
     public const int MaxTypeDepth = 32;
     /// <summary>All types of one result, nested ones included: a type costs the server two bytes and this process a hundred.</summary>
@@ -92,6 +94,21 @@ internal static class CqlFrameIO
     internal static void GiveBack(byte[] buffer)
     {
         if (buffer.Length <= CassandraLimits.MaxKeptBuffer) ArrayPool<byte>.Shared.Return(buffer);
+    }
+
+    /// <summary>
+    /// Sends one request. A socket holds the memory of its last write as it does that of its last read (measured: 20 MB, alive after
+    /// 50 collections), so the end of a large one goes from a small buffer of its own.
+    /// </summary>
+    public static async ValueTask WriteAsync(Stream stream, ReadOnlyMemory<byte> frame, CancellationToken ct)
+    {
+        if (frame.Length > CassandraLimits.LargeRequest)
+        {
+            await stream.WriteAsync(frame[..^HeaderBytes], ct).ConfigureAwait(false);
+            frame = frame[^HeaderBytes..].ToArray();
+        }
+        await stream.WriteAsync(frame, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>
