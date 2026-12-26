@@ -226,6 +226,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
     public async Task<ImportRunResult> RunAsync(ImportRunParams p)
     {
         var session = sessions.Get(p.SessionId);
+        var lostBefore = session.LostTransactions; // preparing it may take a while, and the open transaction may be lost meanwhile
         FeatureGuard.Require(session.Provider, Feature.Import);
         var ins = Get(p.InspectionId);
         var path = CheckedPath(p.FilePath);
@@ -297,7 +298,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
                         jobId = id;
                         log.LogInformation("Import {JobId}: started, waiting for the session and a connection", id);
                         started.TrySetResult(id);
-                    }).ConfigureAwait(false);
+                    }, lostBefore).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -404,6 +405,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
                     ? $"The import's transaction had already been rolled back when Querithm committed it (an interrupted statement ends it), so nothing was written to {target.Schema}.{target.Table}."
                     : $"A batch's transaction had already been rolled back when Querithm committed it (an interrupted statement ends it): {rows.CommittedRows:N0} row(s) are committed in {target.Schema}.{target.Table}, the batch after them was not written.";
             else error = cancelled ? "The import was cancelled." : ex is RejectLimitException ? ex.Message : session.Provider.TranslateException(ex).FirstOrDefault()?.Message ?? ex.Message;
+            if (!cancelled && executions.TunnelLost(session, db) is { } closed) error = $"{error} {closed}"; // the wizard shows this text alone
             // Inside the user's transaction nothing was written before the savepoint existed: then there is nothing to undo.
             if (tx.Mode != BulkTxMode.Caller || savepointSet) await UndoAsync(ctx, tx.Mode == BulkTxMode.Caller).ConfigureAwait(false);
         }

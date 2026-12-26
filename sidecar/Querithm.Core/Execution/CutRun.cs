@@ -47,22 +47,47 @@ readonly record struct RunCut(BatchInfo? Batch, int Answered, int UnsettledFrom)
 static class CutRun
 {
     /// <param name="before">The tab's transaction when the run began.</param>
-    public static BatchEffect Read(IDialectService language, string sql, RunCut at, TxState before)
+    public static BatchEffect Read(IDialectService language, string sql, RunCut at, TxState before) => new Reading(language, sql, before).Up(to: at);
+
+    /// <summary>
+    /// One run's text, read as far as its batches were answered and kept there: a run may be asked about after each of
+    /// thousands of batches (rows too large for the window), and read from its start each time the work grew with their square.
+    /// </summary>
+    /// <param name="before">The tab's transaction when the run began.</param>
+    /// <param name="beginsItself">Autocommit may be off since an earlier run on the connection.</param>
+    /// <param name="catalog">What the cached catalog knows of the names in it; null: nothing.</param>
+    public sealed class Reading(IDialectService language, string sql, TxState before, bool beginsItself = false, CatalogNames? catalog = null)
     {
-        var (cut, answered, unsettledFrom) = at;
-        var effect = new BatchEffect(before == TxState.Open, orNot: before == TxState.Unknown);
-        var settled = Math.Min(answered, unsettledFrom);
-        if (settled > 0) language.ReadEffect(sql[..settled], effect); // in one piece: a parse for each of 10,000 batches would take a second
-        if (settled < answered)
+        readonly BatchEffect _answered = new(before == TxState.Open, orNot: before == TxState.Unknown, beginsItself) { Catalog = catalog };
+        int _read;
+
+        public BatchEffect Up(RunCut to)
         {
-            effect.NotCertain();
-            language.ReadEffect(sql[settled..answered], effect);
+            var (cut, answered, unsettledFrom) = to;
+            var settled = Math.Min(answered, unsettledFrom);
+            // In as few pieces as there are questions: a parse for each of 10,000 batches would take a second.
+            if (settled > _read)
+            {
+                language.ReadEffect(sql[_read..settled], _answered);
+                _read = settled;
+            }
+            if (settled < answered)
+            {
+                _answered.NextBatch(); // what those wrote outside a transaction is in none that comes later
+                _answered.NotCertain();
+            }
+            if (_read < answered)
+            {
+                language.ReadEffect(sql[_read..answered], _answered);
+                _read = answered;
+            }
+            _answered.NextBatch();
+            var effect = _answered.Copy();
+            if (cut == null) return effect;
+            if (unsettledFrom <= cut.StartOffset) effect.NotCertain();
+            language.ReadEffect(sql.Substring(cut.StartOffset, cut.Length), effect);
+            return effect;
         }
-        effect.NextBatch();
-        if (cut == null) return effect;
-        if (unsettledFrom <= cut.StartOffset) effect.NotCertain();
-        language.ReadEffect(sql.Substring(cut.StartOffset, cut.Length), effect);
-        return effect;
     }
 
     /// <summary>For a text that could not be read: it may have done anything.</summary>
@@ -95,6 +120,8 @@ static class CutRun
             if (alone) batch.Add(ExecutionService.AlsoCommitsOutcomeUnknown);
             if (effect.CommitsEarlierWork || alone) return (batch, null); // that sentence speaks of the transaction
         }
+        // The server's own error speaks of one statement: not of what stands before it in the batch, or in a procedure.
+        else if (lost && effect.Partly != WriteEffect.None) batch.Add(ExecutionService.BatchEndedPartway);
         if (!lost) return (batch, null);
         if (effect.Certain && !effect.KeptWork) return (batch, effect.HeldWork ? SessionManager.TransactionGone : null);
         // The server's answer (a killed session) does not say which statement of the batch it ended.

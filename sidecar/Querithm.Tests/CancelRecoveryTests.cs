@@ -1207,6 +1207,52 @@ public class CancelRecoveryTests
         Assert.Equal(1, ran);
     }
 
+    /// <summary>No transaction was open when the failed run began: it opened the one the waiting run was sent into itself.</summary>
+    [Theory]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0\nGO\nDEADLOCK", false, true)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; DEADLOCK", false, true)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0\nGO\nDEADLOCK", true, true)] // the connection goes with it
+    [InlineData("DEADLOCK", false, false)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT\nGO\nSELECT 'DEADLOCK'", false, false)] // it ended its own: the next one never was in it
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT; SELECT 'DEADLOCK'", false, false)]
+    [InlineData("BEGIN TRY BEGIN TRAN; UPDATE t SET v = 0; COMMIT; SELECT 'DEADLOCK' END TRY BEGIN CATCH ROLLBACK; THROW END CATCH", false, false)]
+    [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT; BEGIN TRAN; SELECT 'DEADLOCK'", false, true)]
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0\nGO\nDEADLOCK", false, true)] // no BEGIN: the UPDATE began it
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0\nGO\nDEADLOCK", true, true)]
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0; COMMIT\nGO\nUPDATE t SET v = 2\nGO\nDEADLOCK", false, true)] // after the COMMIT the next UPDATE began one
+    [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0", true, true)] // stopped before the BEGIN
+    [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0", false, false)] // the run went on, and the next one is in its transaction
+    [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0; COMMIT", true, false)]
+    public async Task A_run_that_waited_behind_one_that_lost_a_transaction_of_its_own_is_not_run_on_its_own(string sql, bool connectionGoes, bool refused)
+    {
+        await using var rig = new Rig();
+        var reader = new Querithm.Providers.SqlServer.SqlServerProvider();
+        rig.Provider.Moved = (text, after) => reader.MovesTables(text, after, null);
+        var s = rig.Open();
+        var (started, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        var ran = 0;
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText == "UPDATE t SET v = 1") Interlocked.Increment(ref ran);
+            if (!cmd.CommandText.Contains("DEADLOCK")) return FakeResult.None;
+            started.TrySetResult();
+            await go.Task;
+            cmd.Fake.TxDepth = 0;
+            if (connectionGoes) cmd.Fake.Break();
+            throw new InvalidOperationException("deadlock victim");
+        };
+        var first = rig.Run(s, sql);
+        await started.Task.WaitAsync(Wait);
+        var waiting = rig.Run(s, "UPDATE t SET v = 1");
+        await rig.Until(() => rig.Notifier.Of<QueryQueuedEvent>().Any(q => q.ExecutionId == waiting));
+        go.SetResult();
+        Assert.Equal(ExecState.Failed, (await rig.Done(first)).State);
+        var done = await rig.Done(waiting);
+        Assert.Equal((refused ? ExecState.Failed : ExecState.Done, refused ? 0 : 1), (done.State, ran));
+        if (refused) Assert.Contains("nothing was run", done.Error!.Message);
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "UPDATE t SET v = 1"))).State); // asked for after it ended
+    }
+
     [Fact]
     public async Task A_run_that_waited_behind_one_that_failed_and_left_the_transaction_open_runs_in_it()
     {

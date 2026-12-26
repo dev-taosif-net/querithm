@@ -39,36 +39,40 @@ static class TSqlBatchEffect
     /// <summary>One pass with its own stack: a script may nest deeper than a recursion can go.</summary>
     static void Statements(IList<TSqlStatement> batch, BatchEffect effect)
     {
-        var left = new Stack<(TSqlStatement Statement, bool Settled, bool Caught)>();
+        var left = new Stack<(TSqlStatement Statement, bool Settled, bool Caught, bool Loops)>();
         var jumps = false;
-        void Push(IList<TSqlStatement>? statements, bool settled, bool caught)
+        void Push(IList<TSqlStatement>? statements, bool settled, bool caught, bool loops)
         {
-            for (var i = (statements?.Count ?? 0) - 1; i >= 0; i--) PushOne(statements![i], settled, caught);
+            for (var i = (statements?.Count ?? 0) - 1; i >= 0; i--) PushOne(statements![i], settled, caught, loops);
         }
-        void PushOne(TSqlStatement? statement, bool settled, bool caught)
+        void PushOne(TSqlStatement? statement, bool settled, bool caught, bool loops)
         {
-            if (statement != null) left.Push((statement, settled, caught));
+            if (statement != null) left.Push((statement, settled, caught, loops));
         }
-        Push(batch, settled: true, caught: false);
+        Push(batch, settled: true, caught: false, loops: false);
         while (left.TryPop(out var next))
+        {
+            effect.GoesOn();
             switch (next.Statement)
             {
-                case BeginEndBlockStatement block: Push(block.StatementList?.Statements, next.Settled, next.Caught); break;
+                case BeginEndBlockStatement block: Push(block.StatementList?.Statements, next.Settled, next.Caught, next.Loops); break;
                 case IfStatement choice:
-                    PushOne(choice.ElseStatement, false, next.Caught);
-                    PushOne(choice.ThenStatement, false, next.Caught);
+                    PushOne(choice.ElseStatement, false, next.Caught, next.Loops);
+                    PushOne(choice.ThenStatement, false, next.Caught, next.Loops);
                     break;
-                case WhileStatement loop: PushOne(loop.Statement, false, next.Caught); break;
+                case WhileStatement loop: PushOne(loop.Statement, false, next.Caught, loops: true); break;
                 case TryCatchStatement attempt:
-                    Push(attempt.CatchStatements?.Statements, false, next.Caught);
-                    Push(attempt.TryStatements?.Statements, false, caught: true);
+                    Push(attempt.CatchStatements?.Statements, false, next.Caught, next.Loops);
+                    Push(attempt.TryStatements?.Statements, false, caught: true, next.Loops);
                     break;
                 case LabelStatement or GoToStatement or ReturnStatement or ThrowStatement: jumps = true; break; // BREAK and CONTINUE stay in their loop
                 default:
                     One(next.Statement, next.Settled && !jumps, effect);
+                    if (next.Loops || jumps) effect.GoesOn(); // a GOTO makes a loop too
                     if (next.Caught && Of(next.Statement) != WriteEffect.None) effect.MayEnd();
                     break;
             }
+        }
     }
 
     static void One(TSqlStatement statement, bool settled, BatchEffect effect)

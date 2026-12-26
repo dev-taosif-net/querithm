@@ -72,6 +72,19 @@ public sealed class SshTunnelLossTests
 
         public void Cancel(string id) => _executions.Cancel(id);
 
+        /// <summary>A write of Querithm's own, as a grid edit's; what it threw at its caller.</summary>
+        public async Task<(string Id, Exception? Error)> Tool(string sql)
+        {
+            string? id = null;
+            var error = await Record.ExceptionAsync(() => _executions.RunToolAsync(_sessions.Get(_sid), "grid save", async ctx =>
+            {
+                await using var cmd = ctx.Connection.Db.CreateCommand();
+                cmd.CommandText = sql;
+                return await cmd.ExecuteNonQueryAsync();
+            }, r => (r, null), started: s => id = s));
+            return (id!, error);
+        }
+
         /// <summary>As the Tx button does.</summary>
         public Task BeginAsync() => _sessions.TxAsync(_sid, "begin", CancellationToken.None);
 
@@ -175,6 +188,61 @@ public sealed class SshTunnelLossTests
         var id = rig.Start(Select);
         await rig.End(id);
         Assert.Single(rig.Told(id), m => m == (Severity.Error, "The connection was reset."));
+    }
+
+    /// <summary>A PRINT loop and then a THROW: the run failed, and Messages said only that more messages were not shown.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_statements_error_is_told_after_a_flood_of_messages_too(bool asMessage)
+    {
+        await using var rig = new Rig(Engine.Mssql);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            for (var i = 0; i < MessageBatcher.MaxMessages + 5; i++) rig.Provider.Emit!(new ProviderMessage(Severity.Info, "n"));
+            if (!asMessage) return Task.FromException<FakeResult>(new FakeDbException("Orders are closed."));
+            rig.Provider.Emit!(new ProviderMessage(Severity.Error, "Orders are closed."));
+            rig.Provider.Emit!(new ProviderMessage(Severity.Error, "And another.")); // the first is enough: a flood may be one of errors
+            return Task.FromResult(FakeResult.None);
+        };
+        var id = rig.Start(Select);
+        Assert.Equal(ExecState.Failed, (await rig.End(id)).State);
+        Assert.Equal((Severity.Error, "Orders are closed."), Assert.Single(rig.Told(id), m => m.Severity == Severity.Error));
+        Assert.Contains($"{(asMessage ? 6 : 5)} more server messages were not shown", rig.Told(id)[^1].Message);
+    }
+
+    /// <summary>A grid edit, an import and a plan run through <see cref="ExecutionService.RunToolAsync"/>: they too name the tunnel, in what the caller shows and in Messages.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_tunnel_lost_under_a_tools_write_is_named(Engine engine)
+    {
+        await using var rig = new Rig(engine);
+        void Lose(FakeDbCommand cmd)
+        {
+            rig.Forwards.Last.Cut();
+            cmd.Fake.Break();
+        }
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            Lose(cmd);
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        var (id, error) = await rig.Tool(Insert);
+        Assert.Equal($"The connection was reset. {ExecutionService.TunnelClosed}", error!.Message);
+        Assert.Equal([ExecutionService.TunnelClosed], (await rig.End(id)).Warnings);
+        rig.EditAndOpenAnotherTab();
+        // The tunnel is up: nothing of it is said.
+        await using var up = new Rig(engine);
+        up.Provider.Handler = (cmd, _) =>
+        {
+            if (!cmd.CommandText.Contains("orders", StringComparison.Ordinal)) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            return Task.FromException<FakeResult>(new IOException("The connection was reset."));
+        };
+        (id, error) = await up.Tool(Insert);
+        Assert.Equal("The connection was reset.", error!.Message);
+        Assert.Empty((await up.End(id)).Warnings);
     }
 
     [Theory, MemberData(nameof(WithTransactions))]

@@ -64,7 +64,7 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         public ExecutionService Executions { get; }
         public Session Session { get; }
 
-        public Rig(IDialectService language, Engine engine = Engine.Mssql, IFrameSink? frames = null)
+        public Rig(IDialectService language, Engine engine = Engine.Mssql, IFrameSink? frames = null, ISchemaSource? schema = null)
         {
             Provider.As(engine, language);
             var store = LocalStore.InMemory();
@@ -72,7 +72,7 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
             var profile = profiles.Save(new Profile { Id = "", Name = "fake", Engine = engine, Host = "h", Auth = AuthKind.Password, Username = "u" });
             Sessions = new SessionManager(profiles, new ProviderRegistry([Provider]), Notifier, Log.Null);
             Sessions.RememberSecret(profile.Id, "x");
-            Executions = new ExecutionService(Sessions, frames ?? new CapturingFrames(), Notifier, new HistoryStore(store), Log.Null) { CancelGrace = Grace, StuckLimit = Grace, FrameDrainLimit = Grace };
+            Executions = new ExecutionService(Sessions, frames ?? new CapturingFrames(), Notifier, new HistoryStore(store), Log.Null, schema) { CancelGrace = Grace, StuckLimit = Grace, FrameDrainLimit = Grace };
             Session = Sessions.Get(Sessions.Open(new SessionOpenParams { ProfileId = profile.Id, Secret = "x" }).SessionId);
         }
 
@@ -719,12 +719,253 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
         Assert.Equal(expected, Codes((await rig.Run("BEGIN;\n" + Insert + ";\n" + statement)).Warnings));
     }
 
+    // ------------------------------------------------------------------ what only the catalog, or an earlier run, knows
+
+    /// <summary>The cached metadata of two databases: each has a function of the user's and a table without transactions.</summary>
+    sealed class Cached : ISchemaSource
+    {
+        static SchemaSnapshot Of(string database, string schema, string function, string table) => new()
+        {
+            ProfileId = "p", Database = database, Fks = [],
+            Objects =
+            [
+                new SnapObject { Id = 1, Schema = schema, Name = "orders", Kind = ObjectKind.Table }, new SnapObject { Id = 2, Schema = schema, Name = "notes", Kind = ObjectKind.Table },
+                new SnapObject { Id = 3, Schema = schema, Name = function, Kind = ObjectKind.Func },
+                new SnapObject { Id = 4, Schema = schema, Name = table, Kind = ObjectKind.Table, NoRollbackEngine = "MyISAM" },
+            ],
+        };
+        public string Schema { get; init; } = "db";
+        public SchemaSnapshot? Get(string? profileId, string? database) => database switch { "db" => Of("db", Schema, "next_no", "log_lines"), "other" => Of("other", "other", "far", "far_lines"), _ => null };
+        public IReadOnlyList<string> Databases(string? profileId) => ["db", "other"];
+    }
+
+    /// <summary>A MyISAM table has no transactions: its rows stay when the transaction they were written in is rolled back, which "rolled back by the server" alone denied.</summary>
+    [Theory]
+    [InlineData("none", "BEGIN;\nINSERT INTO log_lines VALUES (1);\nSELECT id FROM orders", "orders", "R log_lines")]
+    [InlineData("none", "BEGIN;\nINSERT INTO log_lines VALUES (1)", "log_lines", "R log_lines")]
+    [InlineData("open", "INSERT INTO `db`.`log_lines` VALUES (1);\nSELECT id FROM orders", "orders", "R log_lines")]
+    [InlineData("unknown", "REPLACE LOG_LINES VALUES (1);\nSELECT id FROM orders", "orders", "U log_lines")]
+    [InlineData("open", "INSERT INTO other.far_lines SELECT 1;\nLOAD DATA INFILE 'x' INTO TABLE log_lines;\nSELECT id FROM orders", "orders", "R far_lines log_lines")]
+    [InlineData("open", "UPDATE notes n JOIN log_lines l ON l.id = n.id SET l.a = 1;\nSELECT id FROM orders", "orders", "R log_lines")]
+    [InlineData("open", "DELETE LOW_PRIORITY FROM log_lines WHERE id = 1;\nSELECT id FROM orders", "orders", "R log_lines")]
+    [InlineData("open", "USE other;\nINSERT INTO far_lines VALUES (1);\nSELECT id FROM orders", "orders", "R")] // the fake stays in db: not known
+    // Nothing was in a transaction, or a COMMIT kept it all: nothing to say.
+    [InlineData("none", "INSERT INTO log_lines VALUES (1);\nSELECT id FROM orders", "orders", "")]
+    [InlineData("none", "INSERT INTO log_lines VALUES (1)", "log_lines", "W")]
+    [InlineData("none", "BEGIN;\nINSERT INTO log_lines VALUES (1);\nCOMMIT;\nSELECT id FROM orders", "orders", "")]
+    // It is only read, or the table has transactions.
+    [InlineData("none", "BEGIN;\nINSERT INTO notes SELECT * FROM log_lines;\nSELECT id FROM orders", "orders", "R")]
+    [InlineData("none", "BEGIN;\nDELETE FROM notes WHERE id IN (SELECT id FROM log_lines);\nSELECT id FROM orders", "orders", "R")]
+    public async Task Rows_of_a_table_without_transactions_are_not_told_as_rolled_back(string before, string script, string cutAt, string expected)
+    {
+        await using var rig = new Rig(new MySqlLanguageService(), Engine.MySql, schema: new Cached());
+        await rig.StartIn(before);
+        rig.CutAt(cutAt, 1);
+        var (_, warnings) = await rig.Run(script);
+        var said = Codes(warnings.Take(expected.Contains("lines") ? warnings.Length - 1 : warnings.Length));
+        if (expected.Contains("lines")) expected = expected[..expected.IndexOf(' ')] + "|" + ExecutionService.NotRolledBack(expected.Split(' ')[1..].Select(t => $"{t} (MyISAM)"));
+        Assert.Equal(expected, expected.Contains('|') ? $"{said}|{warnings[^1]}" : said);
+    }
+
+    /// <summary>The server stopped the UPDATE and said so: the rows it had changed by then are back, except in a table without transactions.</summary>
+    [Theory]
+    [InlineData("UPDATE log_lines SET a = 1", true)]
+    [InlineData("UPDATE notes SET a = 1", false)]
+    [InlineData("SELECT * FROM log_lines", false)]
+    public async Task A_cancel_the_server_acknowledged_names_the_tables_whose_rows_stay(string sql, bool stay)
+    {
+        await using var rig = new Rig(new MySqlLanguageService(), Engine.MySql, schema: new Cached());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText != sql) return FakeResult.None;
+            entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            return FakeResult.None;
+        };
+        var id = rig.Start(sql);
+        await entered.Task.WaitAsync(Wait);
+        rig.Executions.Cancel(id);
+        var (state, warnings) = await rig.End(id);
+        Assert.Equal(ExecState.Cancelled, state);
+        Assert.Equal(stay ? [ExecutionService.NotRolledBack(["log_lines (MyISAM)"])] : [], warnings);
+    }
+
+    /// <summary>A function of the user's may write, and no text shows it: the cached metadata knows at least that it is one.</summary>
+    [Theory]
+    [InlineData(Engine.Pg, "SELECT next_no() FROM orders", "M")]
+    [InlineData(Engine.Pg, "SELECT public.\"next_no\"(1), orders.* FROM orders", "M")]
+    [InlineData(Engine.Pg, "WITH a AS (SELECT Next_No() FROM orders) SELECT * FROM a", "M")]
+    [InlineData(Engine.Pg, "EXPLAIN ANALYZE SELECT next_no() FROM orders", "M")]
+    [InlineData(Engine.Pg, "EXPLAIN SELECT next_no() FROM orders", "")]
+    [InlineData(Engine.Pg, "SELECT count(*), \"NEXT_NO \"(1) FROM orders", "")]
+    [InlineData(Engine.Pg, "SELECT audit.next_no() FROM orders", "")]
+    [InlineData(Engine.CockroachDb, "SELECT next_no() FROM orders", "M")]
+    [InlineData(Engine.MySql, "SELECT next_no() FROM orders", "M")]
+    [InlineData(Engine.MySql, "SELECT `other`.`far`(id) FROM orders", "M")]
+    [InlineData(Engine.MySql, "SET @a = (SELECT NEXT_NO() FROM orders)", "M")]
+    [InlineData(Engine.MySql, "SELECT now(), next_no FROM orders", "")]
+    [InlineData(Engine.MySql, "EXPLAIN SELECT next_no() FROM orders", "")]
+    // Its functions cannot write.
+    [InlineData(Engine.Mssql, "SELECT dbo.next_no() FROM orders", "")]
+    public async Task A_query_that_calls_a_function_of_the_users_says_that_it_may_have_written(Engine engine, string sql, string expected)
+    {
+        var schema = new Cached { Schema = engine switch { Engine.MySql => "db", Engine.Mssql => "dbo", _ => "public" } };
+        await using var rig = new Rig(Of(engine).Language, engine, schema: schema);
+        rig.CutAt("orders", 1);
+        Assert.Equal(expected, Codes((await rig.Run(sql)).Warnings));
+        // In a transaction it goes with it: a function can neither commit nor roll back.
+        if (Of(engine).Begin is not { } begin || expected != "M") return;
+        rig.CutAt("SELECT 7", 1);
+        Assert.Equal("R", Codes((await rig.Run(string.Join(Of(engine).Between, begin, sql, "SELECT 7"))).Warnings));
+    }
+
+    /// <summary>Autocommit was turned off by an earlier run, and a COMMIT ended what that began: nothing is open when the next run starts, and its first statement begins a transaction.</summary>
+    [Theory]
+    [InlineData(Engine.MySql, "SET autocommit = 0", ";\n")]
+    [InlineData(Engine.TiDb, "SET autocommit = 0", ";\n")]
+    [InlineData(Engine.Mssql, "SET IMPLICIT_TRANSACTIONS ON", "\nGO\n")]
+    public async Task A_run_after_one_that_turned_autocommit_off_is_read_so(Engine engine, string off, string between)
+    {
+        await using var rig = new Rig(Of(engine).Language, engine);
+        rig.Provider.Moved = (sql, _) => sql.Contains(off, StringComparison.Ordinal) ? new TableMoves([], Implicit: true) : TableMoves.None;
+        string[] scripts = [Insert.Replace("orders", "notes") + between + Select, Insert.Replace("orders", "notes") + between + "COMMIT"];
+        foreach (var (script, cutAt, told) in new[] { (scripts[0], "orders", "U"), (scripts[1], "COMMIT", "C") })
+        {
+            rig.Provider.Handler = (_, _) => Task.FromResult(FakeResult.None);
+            Assert.Equal(ExecState.Done, (await rig.Run(off)).State);
+            Assert.Equal(TxState.None, rig.Session.TxState);
+            rig.CutAt(cutAt, 1);
+            Assert.Equal(told, Codes((await rig.Run(script)).Warnings));
+        }
+    }
+
+    /// <summary>No text turned it off: the server has it so. A run that leaves a transaction open that it did not begin tells it to the next one on the connection.</summary>
+    [Fact]
+    public async Task A_server_that_has_autocommit_off_by_itself_is_noticed_by_the_first_run()
+    {
+        await using var rig = new Rig(new MySqlLanguageService(), Engine.MySql);
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText.Contains("notes")) cmd.Fake.TxDepth = 1;
+            return Task.FromResult(FakeResult.None);
+        };
+        await rig.Run("INSERT INTO notes VALUES (1)");
+        Assert.Equal(TxState.Open, rig.Session.TxState);
+        await rig.Run("COMMIT");
+        Assert.Equal(TxState.None, rig.Session.TxState);
+        rig.CutAt("orders", 1);
+        Assert.Equal("U", Codes((await rig.Run("INSERT INTO notes VALUES (1);\n" + Select)).Warnings));
+        // One that began it with a BEGIN says nothing of the server.
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText == "BEGIN") cmd.Fake.TxDepth = 1;
+            return Task.FromResult(FakeResult.None);
+        };
+        await rig.Run("BEGIN");
+        Assert.False(rig.Session.Pinned!.OpensTransactions);
+    }
+
+    /// <summary>The error of a killed session speaks of one statement: what stands before it in the batch was saved by itself.</summary>
+    [Theory]
+    [InlineData("INSERT dbo.notes VALUES (1); UPDATE dbo.orders SET id = 1", "P")]
+    [InlineData("INSERT dbo.notes VALUES (1); WAITFOR DELAY '00:10'; SELECT id FROM orders", "P")]
+    [InlineData("WHILE 1 = 1 DELETE TOP (5) dbo.orders", "P")]
+    [InlineData("BEGIN TRAN; INSERT dbo.notes VALUES (1); COMMIT; SELECT id FROM orders", "P U")] // cut before its COMMIT or after it
+    [InlineData("EXEC dbo.clear_orders", "P")]
+    [InlineData("UPDATE dbo.orders SET id = 1", "")]
+    [InlineData("SELECT 1; UPDATE dbo.orders SET id = 1", "")]
+    [InlineData("INSERT #t VALUES (1); UPDATE dbo.orders SET id = 1", "")]
+    [InlineData("INSERT dbo.notes VALUES (1)\nGO\nUPDATE dbo.orders SET id = 1", "")] // it had its answer
+    [InlineData("BEGIN TRAN; INSERT dbo.notes VALUES (1); UPDATE dbo.orders SET id = 1", "R")]
+    public async Task A_killed_session_does_not_hide_what_its_batch_had_done_by_then(string script, string expected)
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        rig.FailOn("orders", new ServerError("57P01"));
+        Assert.Equal(expected, Codes((await rig.Run(script)).Warnings));
+    }
+
+    /// <summary>The driver cannot read a value of the row that a write returned: the write is done, and only the driver's error was shown.</summary>
+    [Theory]
+    [InlineData("INSERT INTO orders (id) VALUES (1) RETURNING at", "W")]
+    [InlineData("SELECT at FROM orders", "")]
+    public async Task A_returned_row_the_driver_cannot_read_leaves_the_write_named(string sql, string expected)
+    {
+        await using var rig = new Rig(new PgLanguageService(), Engine.Pg);
+        rig.Provider.Handler = (cmd, _) => Task.FromResult(!cmd.CommandText.Contains("orders") ? FakeResult.None
+            : FakeResult.Rows(("at", typeof(DateTime))) with { FailAfterTables = new InvalidCastException("Year is out of range.") });
+        var (state, warnings) = await rig.Run(sql);
+        Assert.Equal((ExecState.Failed, expected), (state, Codes(warnings)));
+        // Before the server's answer it is no row: a parameter the driver cannot send, for one.
+        rig.FailOn("orders", new InvalidCastException("A parameter cannot be sent."), stays: true);
+        Assert.Empty((await rig.Run(sql)).Warnings);
+        // The server's own error after the rows is an answer.
+        rig.Provider.Handler = (cmd, _) => Task.FromResult(!cmd.CommandText.Contains("orders") ? FakeResult.None
+            : FakeResult.Rows(("at", typeof(DateTime))) with { FailAfterTables = new ServerError("23505") });
+        Assert.Empty((await rig.Run(sql)).Warnings);
+    }
+
+    /// <summary>The answer was faster than the cancel: the run is Cancelled, and what the statement did is named, in a transaction as well.</summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_write_answered_while_a_cancel_arrives_says_that_it_may_have_been_done(Engine engine)
+    {
+        var spec = Of(engine);
+        await using var rig = new Rig(spec.Language, engine);
+        async Task<string> Told(string sql)
+        {
+            var (entered, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            rig.Provider.Handler = async (cmd, _) =>
+            {
+                if (cmd.CommandText.Trim() != sql) return FakeResult.None;
+                entered.TrySetResult();
+                await go.Task;
+                return FakeResult.None;
+            };
+            var id = rig.Start(sql);
+            await entered.Task.WaitAsync(Wait);
+            rig.Executions.Cancel(id);
+            go.SetResult();
+            var (state, warnings) = await rig.End(id);
+            Assert.Equal(ExecState.Cancelled, state);
+            return string.Join('|', warnings);
+        }
+        Assert.Equal(ExecutionService.WriteAnsweredCancel, await Told(Insert));
+        Assert.Equal("", await Told(Select));
+        if (spec.Hidden is { } hidden) Assert.Equal(ExecutionService.MayWriteAnsweredCancel, await Told(hidden));
+        if (spec.Begin == null) return;
+        await rig.StartIn("open");
+        Assert.Equal(ExecutionService.WriteAnsweredCancel, await Told(Insert)); // it waits for the user's COMMIT
+        Assert.Equal(TxState.Open, rig.Session.TxState);
+    }
+
+    /// <summary>A live trace keeps the tab on one connection with nothing open: its loss after the last answer took the temporary tables without a word.</summary>
+    [Theory]
+    [InlineData("", ExecState.Done)]
+    [InlineData("SELECT id FROM notes", ExecState.Failed)]
+    public async Task A_tab_with_a_live_trace_says_that_its_connection_was_lost(string failing, ExecState expected)
+    {
+        await using var rig = new Rig(new TSqlLanguageService());
+        var (conn, _) = await rig.Sessions.AcquireAsync(rig.Session, null, CancellationToken.None);
+        rig.Sessions.Pin(rig.Session, conn);
+        rig.Session.TracePinned = true;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText != Select && cmd.CommandText != failing) return Task.FromResult(FakeResult.None);
+            cmd.Fake.Break();
+            return cmd.CommandText == failing ? Task.FromException<FakeResult>(Reset) : Task.FromResult(FakeResult.None);
+        };
+        var (state, warnings) = await rig.Run(failing.Length > 0 ? failing : Select);
+        Assert.Equal((expected, failing.Length > 0 ? "" : ExecutionService.KeptConnectionLost), (state, string.Join('|', warnings))); // an error says it itself
+        Assert.Null(rig.Session.Pinned);
+    }
+
     /// <summary>The sentences as letters, in the order they were told; one that is none of them is given as it is.</summary>
     static string Codes(IEnumerable<string> warnings) => string.Join(' ', warnings.Select(w => w switch
     {
         ExecutionService.WriteOutcomeUnknown => "W",
         ExecutionService.MayWriteOutcomeUnknown => "M",
         ExecutionService.AlsoCommitsOutcomeUnknown => "A",
+        ExecutionService.BatchEndedPartway => "P",
         SessionManager.TransactionGone => "R",
         SessionManager.TransactionGoneUnlessCommitted => "U",
         _ => w.Contains(CommitUnknown) ? "C" : w,
