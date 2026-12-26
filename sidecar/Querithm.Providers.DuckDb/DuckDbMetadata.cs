@@ -23,7 +23,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
     /// <param name="ParamNames">A macro overload's parameter names, in order (<see cref="Params"/> is them as one text).</param>
     /// <param name="ParamTypes">A macro overload's parameter types, null where a parameter has none (DuckDB 1.5: <c>m(a INTEGER, b)</c>).</param>
     internal sealed record Entry(string Schema, string Type, string Name, string? Parent, string? Sql, string? Params, long? Rows, string? Comment = null, string? ColumnComments = null,
-        string[]? ParamNames = null, string?[]? ParamTypes = null);
+        string[]? ParamNames = null, string?[]? ParamTypes = null, string?[]? Defaults = null);
 
     /// <summary>The database (catalog) each connection opened on, read once at open: <c>USE</c> never changes what a snapshot lists.</summary>
     static readonly ConditionalWeakTable<DbConnection, string> Databases = new();
@@ -240,10 +240,11 @@ public sealed class DuckDbMetadata : IMetadataProvider
     /// <summary>
     /// A macro's CREATE statement from every overload's parameters (with their types where the overload has them) and body:
     /// DuckDB stores only the bodies, one catalog row per overload. Parameter defaults are not in the catalog (DuckDB 1.5.6:
-    /// <c>m(a, b := 5)</c> lists <c>a, b</c>), so they cannot be written back: see docs/OPEN-ITEMS.md.
+    /// <c>m(a, b := 5)</c> lists <c>a, b</c>): <see cref="WithDefaultsAsync"/> reads them, and where it could not the text says so.
     /// </summary>
     static string MacroSql(IReadOnlyList<Entry> overloads)
     {
+        var unknown = overloads.Any(o => o.Defaults == null && o.ParamNames is not { Length: 0 }) ? DefaultsUnknown + "\n" : "";
         var e = overloads[0];
         var table = e.Type == "table_macro" ? "TABLE " : "";
         // Several overloads: each body in parentheses, or a table macro's SELECT would run on into the next overload (1.5.6: a parser error).
@@ -251,7 +252,81 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var bodies = overloads.Select(o => $"({Parameters(o)}) AS {table}{(several ? $"({o.Sql})" : o.Sql)}");
         // A temp macro: DuckDB takes the "temp" catalog only with TEMP ("Only TEMPORARY table names can use the \"temp\" catalog").
         var name = e.Schema == "temp" ? $"TEMP MACRO {DuckDbTokenizer.Quote(e.Name)}" : $"MACRO {DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}";
-        return $"CREATE {name}{string.Join(", ", bodies)};";
+        return $"{unknown}CREATE {name}{string.Join(", ", bodies)};";
+    }
+
+    /// <summary>The first line of a macro's text whose parameter defaults could not be read; without it the text is the whole macro.</summary>
+    internal const string DefaultsUnknown = "-- DuckDB did not say whether this macro's parameters have defaults (b := 5): add them before you create it again.";
+
+    /// <summary>
+    /// The overloads with their parameter defaults. No catalog view of DuckDB 1.5.6 has them, but the binder names every
+    /// overload in the error of a call that fits none ("Candidate macros: m(a, b := 5)"), so such a call is bound here, by EXPLAIN,
+    /// which runs nothing. A bind error does not end an open transaction (measured). A default is a constant by then, written as
+    /// EXPORT DATABASE writes it: the value is exact, a type given by hand is not (<c>5::BIGINT</c> comes back as <c>5</c>).
+    /// </summary>
+    static async Task<IReadOnlyList<Entry>> WithDefaultsAsync(DbConnection c, IReadOnlyList<Entry> overloads, CancellationToken ct)
+    {
+        if (overloads.Any(o => o.ParamNames == null) || overloads.All(o => o.ParamNames!.Length == 0)) return overloads;
+        var e = overloads[0];
+        var call = $"{DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}(\"querithm: no such parameter\" := NULL)";
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = e.Type == "table_macro" ? $"EXPLAIN SELECT * FROM {call}" : $"EXPLAIN SELECT {call}";
+        string message;
+        try
+        {
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            return overloads;
+        }
+        catch (DuckDBException ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            message = ex.Message;
+        }
+        return Defaults(message, overloads) is { } read ? [.. overloads.Select((o, i) => o with { Defaults = read[i] })] : overloads;
+    }
+
+    /// <summary>
+    /// Each overload's defaults (null for a parameter without one) from the binder's error: one line per overload, in the
+    /// catalog's order, its names and types as the catalog has them, a default's end found on tokens. Null when anything is not as
+    /// expected: then nothing is known, rather than half.
+    /// </summary>
+    internal static string?[][]? Defaults(string message, IReadOnlyList<Entry> overloads)
+    {
+        const string head = "\nCandidate macros:";
+        var at = message.IndexOf(head, StringComparison.Ordinal);
+        if (at < 0) return null;
+        at += head.Length;
+        bool Take(string text)
+        {
+            if (string.CompareOrdinal(message, at, text, 0, text.Length) != 0) return false;
+            at += text.Length;
+            return true;
+        }
+        var all = new string?[overloads.Count][];
+        for (var o = 0; o < all.Length; o++)
+        {
+            var (names, types) = (overloads[o].ParamNames ?? [], overloads[o].ParamTypes);
+            all[o] = new string?[names.Length];
+            if (!Take($"\n\t{overloads[o].Name}(")) return null;
+            for (var i = 0; i < names.Length; i++)
+            {
+                if ((i > 0 && !Take(", ")) || !Take(names[i])) return null;
+                if (types != null && i < types.Length && !string.IsNullOrEmpty(types[i]) && !Take($" {types[i]}")) return null;
+                if (!Take(" := ")) continue;
+                var (depth, end) = (0, -1);
+                foreach (var t in DuckDbTokenizer.Tokenize(message[at..]))
+                {
+                    if (depth == 0 && t.Text is "," or ")") { end = t.Offset; break; }
+                    if (t.Text is "(" or "[" or "{") depth++;
+                    else if (t.Text is ")" or "]" or "}") depth--;
+                }
+                if (end <= 0) return null;
+                all[o][i] = message.Substring(at, end).Trim();
+                at += end;
+            }
+            if (!Take(")")) return null;
+        }
+        return at == message.Length || message[at] == '\n' ? all : null;
     }
 
     /// <summary>One overload's parameter list: each name (quoted where it is not a plain lower-case word) and its type, if any.</summary>
@@ -262,7 +337,8 @@ public sealed class DuckDbMetadata : IMetadataProvider
         {
             // Lower case and not reserved (a parameter named "order" must be quoted); anything else quoted.
             var name = n.All(c => !char.IsAsciiLetterUpper(c)) && DuckDbLanguageService.IsPlainName(n) ? n : DuckDbTokenizer.Quote(n);
-            return o.ParamTypes is { } types && i < types.Length && !string.IsNullOrEmpty(types[i]) ? $"{name} {types[i]}" : name;
+            var typed = o.ParamTypes is { } types && i < types.Length && !string.IsNullOrEmpty(types[i]) ? $"{name} {types[i]}" : name;
+            return o.Defaults?[i] is { } value ? $"{typed} := {value}" : typed;
         }));
     }
 
@@ -274,9 +350,6 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var all = entries.Where(x => x.Type == e.Type && IdOf(x.Schema, x.Type, x.Name) == id).ToList();
         return all.Count > 0 ? all : [e];
     }
-
-    internal static string? SqlOf(Entry e, IEnumerable<Entry> entries) =>
-        e.Type switch { "macro" or "table_macro" => MacroSql(OverloadsOf(e, entries)), "type" => null, _ => e.Sql };
 
     /// <summary>
     /// A user type's CREATE statement: an ENUM from its labels; any other type from the logical type DuckDB resolves it to
@@ -305,8 +378,12 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return $"CREATE TYPE {name} AS {Convert.ToString(await t.ExecuteScalarAsync(ct).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture)};";
     }
 
-    internal static async Task<string?> DefinitionOf(DbConnection c, Entry e, IEnumerable<Entry> entries, CancellationToken ct) =>
-        e.Type == "type" ? await TypeSqlAsync(c, e, ct).ConfigureAwait(false) : SqlOf(e, entries);
+    internal static async Task<string?> DefinitionOf(DbConnection c, Entry e, IEnumerable<Entry> entries, CancellationToken ct) => e.Type switch
+    {
+        "type" => await TypeSqlAsync(c, e, ct).ConfigureAwait(false),
+        "macro" or "table_macro" => MacroSql(await WithDefaultsAsync(c, OverloadsOf(e, entries), ct).ConfigureAwait(false)),
+        _ => e.Sql,
+    };
 
     public async Task<string?> GetDefinitionAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
@@ -321,7 +398,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var wanted = objectIds.ToHashSet();
         var list = new List<(long Id, string? Definition)>();
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
-        // One definition per object: a macro's covers every overload (SqlOf), not only the first row's. Grouped once, so
+        // One definition per object: a macro's covers every overload (MacroSql), not only the first row's. Grouped once, so
         // each macro's overloads are looked up in its own group, not in every row.
         foreach (var g in entries.Where(e => e.Type != "index").GroupBy(e => IdOf(e.Schema, e.Type, e.Name)))
             if (wanted.Contains(g.Key)) list.Add((g.Key, await DefinitionOf(connection, g.First(), g, ct).ConfigureAwait(false)));

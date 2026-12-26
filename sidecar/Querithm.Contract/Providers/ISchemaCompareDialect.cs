@@ -221,6 +221,14 @@ public interface IRenameScripts
     bool NeedsDropBeforeCreate(ModelModule? existing, ModelModule wanted, int targetMajor);
     string DropModule(ModelModule m);
 
+    /// <summary>
+    /// Whether a routine's text is all of it, so a script may create the routine again from it. DuckDB: not where a macro's
+    /// parameter defaults could not be read; such a macro is left out of the script, with a warning.
+    /// </summary>
+    bool IsWhole(string definition) => true;
+    /// <summary>What to check about a routine that is created again from its text, or null. DuckDB: a macro whose parameters have defaults.</summary>
+    string? CreateAgainNote(string definition) => null;
+
     /// <summary>Renames a table, view, routine, type or sequence; <see cref="NotSupportedException"/> with the reason where the engine cannot.</summary>
     string RenameObject(RefKind kind, string schema, string name, string newName);
 
