@@ -80,6 +80,8 @@ function sideEditor(cursor: { get(): number; set(n: number): void }) {
     /** What the app bound in this side, as long as it is bound. */
     actions: new Set<{ id: string; keybindings?: number[]; precondition?: string }>(),
     addAction(a: { id: string }) { this.actions.add(a); return { dispose: () => void this.actions.delete(a) }; },
+    closes: new Set<() => void>(),
+    onDidDispose(cb: () => void) { this.closes.add(cb); return { dispose: () => void this.closes.delete(cb) }; },
     createContextKey: () => ({ set: vi.fn() }),
     onDidChangeModel: () => ({ dispose: vi.fn() }),
     getModel: () => ({ getLineCount: () => 100, getLineContent: () => "", getLineMaxColumn: () => 41, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
@@ -526,6 +528,7 @@ describe("diff", () => {
   const three = [change(3, 3, 3, 4), change(11, 13, 10, 0), change(19, 0, 20, 22)];
   beforeEach(() => {
     diffs.listeners.clear();
+    for (const side of [left, right]) { side.actions.clear(); side.closes.clear(); }
     diffs.changes = [];
     diffs.line = 1;
     leftLine = 1;
@@ -804,7 +807,8 @@ describe("diff", () => {
       expect([...right.actions]).toMatchObject([{ id: "querithm.commentEnter", keybindings: [3], precondition: "!editorReadonly" }]);
       expect(left.actions.size).toBe(0);
       unmount();
-      expect(right.actions.size).toBe(0); // Monaco keeps an action's key when its editor goes
+      right.closes.forEach((c) => c()); // as Monaco's diff editor does to its two sides
+      expect(right.actions.size).toBe(0);
     });
     it("Enter is Monaco's own in a compare of two copies", () => {
       render(<Dialogs />);

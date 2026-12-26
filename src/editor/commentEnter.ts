@@ -5,6 +5,7 @@
 import type { monaco } from "./monaco";
 import type { Dialect } from "../ipc/contract";
 import { dialectForLanguage } from "../engines";
+import { addAction } from "./addAction";
 import { lineEnd, lineStart, skipBlanks } from "./completion/clientLines";
 import { getStream } from "./completion/lexer";
 import { lastStartingBefore } from "./completion/scanner";
@@ -39,8 +40,8 @@ export function commentEnter(text: string, start: number, end: number, dialect: 
 /** The context key: the cursor stands behind the `*` or `/*` that its line begins with. */
 export const LINE_KEY = "querithm.commentLine";
 
-/** Binds Enter in `editor` to `commentEnter`, for every editor that SQL is typed in. `enter`: Monaco's key code. An editor that is closed before the app disposes it: Monaco keeps an action's key. */
-export function addCommentEnter(editor: monaco.editor.IStandaloneCodeEditor, enter: number): monaco.IDisposable {
+/** Binds Enter in `editor` to `commentEnter`, for every editor that SQL is typed in. `enter`: Monaco's key code. */
+export function addCommentEnter(editor: monaco.editor.IStandaloneCodeEditor, enter: number): void {
   const key = editor.createContextKey<boolean>(LINE_KEY, false);
   const update = () => {
     const model = editor.getModel(), at = editor.getPosition();
@@ -48,12 +49,13 @@ export function addCommentEnter(editor: monaco.editor.IStandaloneCodeEditor, ent
     const line = model.getLineContent(at.lineNumber), first = skipBlanks(line, 0);
     key.set(first < at.column - 1 && (line[first] === "*" || line.startsWith("/*", first)));
   };
-  const bound = [editor.onDidChangeCursorPosition(update), editor.onDidChangeModel(update), editor.addAction({
+  editor.onDidChangeCursorPosition(update);
+  editor.onDidChangeModel(update);
+  addAction(editor, {
     id: "querithm.commentEnter", label: "New Line in Comment", keybindings: [enter], precondition: "!editorReadonly",
     keybindingContext: `${LINE_KEY} && editorTextFocus && !suggestWidgetVisible && !renameInputVisible`,
     run: (ed) => runCommentEnter(ed as monaco.editor.IStandaloneCodeEditor),
-  })];
-  return { dispose: () => bound.forEach((b) => b.dispose()) };
+  });
 }
 
 /** Enter at every cursor: in comments their next line, else what Monaco types. */
