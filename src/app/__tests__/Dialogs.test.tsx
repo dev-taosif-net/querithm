@@ -1538,6 +1538,18 @@ describe("dependencies", () => {
     expect(h.a.openDefinition).toHaveBeenCalledWith("ms1", "Other", expect.objectContaining({ name: "v" }), false);
     expect(useUi.getState().dialogs).toHaveLength(0);
   });
+  // OPEN-ITEMS 2026-12-24: the sidecar says how an object depends (a materialized view, through which one), and the dialog dropped it.
+  it("shows a dependency's note beside its name, as part of what a screen reader says; none, no separator", async () => {
+    h.rpc.mockResolvedValue([
+      { direction: "usedBy", object: { schema: "app", name: "daily", kind: "view" }, note: "materialized view" },
+      { direction: "usedBy", object: { schema: "app", name: "monthly", kind: "view" }, note: null },
+    ]);
+    render(<Dialogs />);
+    show(d);
+    // The testing library drops the space before a span's text; a browser keeps it.
+    expect(await screen.findByRole("button", { name: /^view app\.daily ?· materialized view$/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "view app.monthly" })).toBeInTheDocument();
+  });
   it("shows None for empty groups and the error when loading fails", async () => {
     h.rpc.mockResolvedValueOnce([]);
     render(<Dialogs />);

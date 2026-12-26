@@ -59,7 +59,6 @@ why, where, and the next step with how to verify it. Remove an entry in the chan
 
 - **2026-12-24 · Explorer, Cassandra · triggers are proven with the fake server only.** No fixture has a trigger class (a jar in the node's `triggers` folder), so the list, CREATE and DROP of a trigger ([CassandraCatalog.cs](../sidecar/Querithm.Providers.Cassandra/CassandraCatalog.cs), `TriggersAsync`) were never compared with a real server. Next: put a small trigger jar into the fixture and add a case to `CassandraMetadataIntegrationTests`.
 - **2026-12-24 · Cassandra · a user's own aggregate gets an aggregate's page size only once its keyspace was read.** `CassandraMetadata.IsAggregate` answers from the last catalog read since the start and asks no server; before it, and for a keyspace that no tab opened, the run has an ordinary read's page size. Next: only if a slow aggregate is seen; then read `system_schema.aggregates` with the first run that calls an unknown function.
-- **2026-12-24 · Dependencies dialog, all engines · a dependency's note is never shown** (older than Cassandra, found by S5's review). The sidecar sends one ("materialized view", "through …"), and [Dialogs.tsx](../src/app/Dialogs.tsx) drops it. Next: show it beside the name, with a case in `Dialogs.test.tsx`.
 
 ## Left by Cassandra slice S7, consistency and tracing (2026-12-24)
 
