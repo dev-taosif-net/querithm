@@ -334,10 +334,11 @@ describe("fit-to-data widths", () => {
     const wide = widthOf(0) as number;
     expect(wide).toBeGreaterThan(500);
     // Glide's double click: the value's width up to maxColumnWidth, sent after the press has ended (data-editor normalSizeColumn).
-    const press = (i: number, end: () => void) => act(() => {
-      P().onColumnResizeStart({ id: String(i) }, widthOf(i), i, widthOf(i));
-      end();
-    });
+    // The press is the grid's own mouse-down: Glide's onColumnResizeStart does not come for an edge just outside the last column.
+    const press = (_i: number, end: () => void) => {
+      fireEvent.mouseDown(screen.getByTestId("glide"));
+      act(end);
+    };
     const doubleClick = (i: number, fit: number) => {
       for (let n = 0; n < 2; n++) press(i, () => P().onColumnResizeEnd({ id: String(i) }, P().minColumnWidth, i, P().minColumnWidth));
       act(() => P().onColumnResize({ id: String(i) }, Math.min(fit, P().maxColumnWidth), i, 0));
@@ -2010,9 +2011,12 @@ describe("editable grid", () => {
         box.focus();
         for (const init of [{ key: "0" }, { key: "9", ctrlKey: true }, { key: "0", ctrlKey: true, shiftKey: true }]) fireEvent.keyDown(box, init);
         expect(staging.edits.size).toBe(0);
+        // A range around the edited cell stays as it is: only that cell is NULL.
+        act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [2, 0], range: { x: 1, y: 0, width: 2, height: 2 }, rangeStack: [] } }));
         fireEvent.keyDown(box, { key: "0", ctrlKey: true });
         expect(keys).toEqual(["0", "9", "0", "Escape"]);
         expect(staging.cell(ex(0), 2)).toMatchObject({ value: null, staged: true });
+        expect([...staging.edits].map(([row, m]) => [row, [...m.keys()]])).toEqual([[0, [2]]]);
       } finally {
         latest.overlay = undefined;
         portal.remove();

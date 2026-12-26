@@ -921,7 +921,10 @@ export function ResultGrid({
   const stagingVersion = useSyncExternalStore(staging?.subscribe ?? noSubscribe, staging?.getVersion ?? zero);
   const memory = useMemo(() => gridView(rs, viewKey), [rs, viewKey]);
   const [widths, setWidths] = useState(memory.widths);
-  /** A column's edge is being dragged. */
+  /**
+   * The mouse is down, or was until a drag of a column's edge ended. Not Glide's onColumnResizeStart: a drag of the last
+   * column that begins just outside it has none.
+   */
   const resizing = useRef(false);
   const [selection, setSelection] = useState(memory.selection);
   // The grid font (only mounted grids subscribe): a new value arrives once its font has loaded (src/app/fontEffects.ts).
@@ -1412,10 +1415,16 @@ export function ResultGrid({
    * Sets cells to NULL as one undo step (staged only; locked cells are skipped with the toast). Ctrl+0 and the ⋯ menu take
    * the selection's cells, whole selected rows and columns included; Delete and Backspace take only a cell range: on whole
    * rows they would more likely mean deleting the rows, and a header is clicked to sort or copy, so they name the key instead.
+   * From the open cell editor it is that one cell, whatever is selected around it.
    */
   const setNull = useCallback(
-    (from: "ctrl0" | "delete" | "menu") => {
+    (from: "ctrl0" | "delete" | "menu" | "editor") => {
       if (!staging || !rs.complete) return;
+      if (from === "editor") {
+        const at = selection.current?.cell;
+        if (at) stage(staging.toNull([{ ref: refAt(at[1]), ordinal: rs.columns[at[0]].ordinal }]), true);
+        return;
+      }
       if (from === "delete" && !selection.current) {
         if (selection.rows.length)
           toast("info", `Delete sets the selected cells to NULL. To delete rows press ${displayKeys("Ctrl+Delete")}; to set whole rows to NULL press ${displayKeys("Ctrl+0")}.`);
@@ -1476,6 +1485,11 @@ export function ResultGrid({
     [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply, selection, openCell],
   );
 
+  const onPress = () => {
+    downCols.current = selection.columns;
+    resizing.current = true;
+  };
+
   /**
    * Ctrl+0 in the open cell editor: it closes as Esc closes it, without its text, and the cell becomes NULL. The editor is
    * drawn in #portal, but React brings its keys here, to the grid that opened it.
@@ -1486,7 +1500,7 @@ export function ResultGrid({
     e.preventDefault();
     e.stopPropagation();
     el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
-    setNull("ctrl0");
+    setNull("editor");
   };
 
   /** Pasting a TSV/Excel range stages edits; rows pasted past the end become new rows. */
@@ -1938,8 +1952,8 @@ export function ResultGrid({
         memory.y = el.scrollTop;
       }}
       onKeyDownCapture={onEditorKey}
-      onMouseDownCapture={() => (downCols.current = selection.columns)}
-      onTouchStartCapture={() => (downCols.current = selection.columns)}
+      onMouseDownCapture={onPress}
+      onTouchStartCapture={onPress}
     >
     <DataEditor
       ref={ref}
@@ -1950,11 +1964,10 @@ export function ResultGrid({
       getCellContent={getCellContent}
       getCellsForSelection={true}
       // Keyed by the column's id (its model index), never its view position, so hiding or moving columns keeps widths.
-      onColumnResizeStart={() => void (resizing.current = true)}
       onColumnResizeEnd={() => void (resizing.current = false)}
       onColumnResize={(col, w, i) => {
         const id = col.id ?? String(i);
-        // Outside a drag it is Glide's double click on a resize edge, which fits the column to its values up to
+        // After the press it is Glide's double click on a resize edge, which fits the column to its values up to
         // `maxColumnWidth`: one wide column raises that for all, so the column's own limit is applied here.
         const width = resizing.current ? w : Math.min(w, Math.max(MAX_DRAG_WIDTH, memory.auto?.px[id] ?? fallbackWidth(rs.columns[Number(id)], gf.metrics)));
         setWidths((s) => ({ ...s, [id]: width }));
