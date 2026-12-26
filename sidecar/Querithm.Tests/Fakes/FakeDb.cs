@@ -339,6 +339,16 @@ public sealed class FakeDbProvider : IDbProvider
     public Func<string, long, bool>? StillTable { get; set; }
     public Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct) => Task.FromResult(StillTable?.Invoke(table, objectId) ?? true);
     public bool ReadsRowCount(string batchText) => batchText.Contains("ROW_COUNT()", StringComparison.Ordinal);
+    /// <summary>The batches whose questions were put off, as they were asked for at last.</summary>
+    public ConcurrentQueue<string> Unasked { get; } = new();
+    public Task AfterUnaskedAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct)
+    {
+        Unasked.Enqueue(string.Join('|', batches.Select(b => b.Trim())));
+        return Task.CompletedTask;
+    }
+    /// <summary>What a run's first batch reads of the run before it.</summary>
+    public Func<string, string?>? Earlier { get; set; }
+    public string? ReadsEarlierRun(string batchText) => Earlier?.Invoke(batchText);
     public Func<string, Task<string?>>? Names { get; set; }
     /// <summary>The token a names question got.</summary>
     public Func<CancellationToken, Task>? Asking { get; set; }

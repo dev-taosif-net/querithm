@@ -782,6 +782,17 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         Assert.Single(await o.Said("DROP TABLE IF EXISTS no_such"), m => m.Message.Contains("no_such", StringComparison.Ordinal));
         Assert.Single(await o.Said("INSERT IGNORE INTO u VALUES (1, 1); SELECT id FROM emp"), m => m.Message.Contains("Duplicate", StringComparison.Ordinal));
         Assert.Single(await o.Said("SELECT 1 / 0"), m => m.Message.Contains("ivision by", StringComparison.Ordinal));
+        // MariaDB keeps the list over a statement without a table: it was told a second time.
+        foreach (var kept in new[] { "INSERT IGNORE INTO u VALUES (1, 1); SELECT 1; SELECT 2", "INSERT IGNORE INTO u VALUES (1, 1); SET @a = 1; SELECT 1", "INSERT IGNORE INTO u VALUES (1, 1); INSERT INTO lg VALUES ('n', ROW_COUNT()); SELECT 1" })
+        {
+            var told = await o.Said(kept);
+            Assert.True(told.Count(m => m.Message.Contains("Duplicate", StringComparison.Ordinal)) == (kept.Contains("ROW_COUNT") ? 0 : 1), $"{kept}: {string.Join(" | ", told.Select(m => m.Message))}");
+            await Exec(o.Connection, "DELETE FROM lg");
+        }
+        Assert.Equal(2, (await o.Said("SELECT 1 / 0; SELECT 1 / 0")).Count(m => m.Message.Contains("ivision by", StringComparison.Ordinal)));
+        // At the start of a run it is not the run before's, which is said.
+        await o.RunAll(update);
+        Assert.Single(await o.Said("SELECT ROW_COUNT()"), m => m.Message == Querithm.Core.Execution.ExecutionService.EarlierRunText("ROW_COUNT()"));
         if (!tidb)
         {
             await Exec(o.Connection, "CREATE PROCEDURE p_warn() BEGIN SELECT 1; DROP TABLE IF EXISTS no_such; END");

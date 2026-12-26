@@ -223,6 +223,19 @@ public interface IDbProvider
     bool ReadsRowCount(string batchText) => false;
 
     /// <summary>
+    /// The batches after which nothing was asked, since the next one read their row count: asked now, once nothing of theirs is
+    /// read any more (TiDB: the database a USE among them switched to). No round trip where none of them needs one.
+    /// </summary>
+    Task AfterUnaskedAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct) => Task.CompletedTask;
+
+    /// <summary>
+    /// What the run's first batch reads of the statement before it, as the user wrote it (<c>@@ROWCOUNT</c>, <c>ROW_COUNT()</c>, SHOW
+    /// WARNINGS); null for none. It never is the previous run's: the transaction state was asked in between (and the connection may
+    /// have gone through the pool), so the run says that instead of taking a branch without a word.
+    /// </summary>
+    string? ReadsEarlierRun(string batchText) => null;
+
+    /// <summary>
     /// Why a write to <paramref name="schema"/>.<paramref name="table"/> on this connection would reach another table than the
     /// metadata's (MySQL, MariaDB, TiDB: a TEMPORARY table hides it, also under its full name), or null. Asked before the grid
     /// writes on a connection where <see cref="ChangesNames"/> found something: it need not be the one the rows were read on.

@@ -652,6 +652,7 @@ public sealed class ExecutionService : IAsyncDisposable
         ErrorInfo? firstError = null;
         Exception? told = null; // the failure whose messages the run has already sent
         var batchIndex = 0;
+        var unasked = new List<string>(); // batches after which nothing was asked, for the statement that read their row count
         var batches = classification.Batches;
         var lineOffset = (exec.Options.LineOffset ?? 1) - 1;
         var maxRows = exec.Options.MaxRows ?? DefaultMaxRows;
@@ -753,6 +754,8 @@ public sealed class ExecutionService : IAsyncDisposable
             session.Spid = await session.Provider.GetSpidAsync(conn.Db, ct).ConfigureAwait(false);
 
             await AskNamesAsync(exec, session, conn, batches, ct).ConfigureAwait(false);
+            if (batches.Length > 0 && session.Provider.ReadsEarlierRun(exec.Sql.Substring(batches[0].StartOffset, batches[0].Length)) is { } earlier)
+                Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, BatchIndex = 0, Ts = Time.NowMs(), Message = EarlierRunText(earlier) }, server: false);
 
             using var messages = new Listening(() => session.Provider.SubscribeMessages(conn.Db, m =>
             {
@@ -824,7 +827,7 @@ public sealed class ExecutionService : IAsyncDisposable
                             // returns normally (MySQL's KILL QUERY makes SELECT SLEEP(n) return 1): Cancelled, not Done.
                             ct.ThrowIfCancellationRequested();
                             if (batchIndex == batches.Length - 1 && rep == reps - 1) workDone = true;
-                            if (counted) continue;
+                            if (counted) { unasked.Add(text); continue; }
                             foreach (var m in await AfterBatchAsync(session, conn.Db, text, returnedRows, ct).ConfigureAwait(false))
                             {
                                 // P2: the server's own record of the stop the row limit asked for (MariaDB lists 1317 "Query
@@ -843,6 +846,7 @@ public sealed class ExecutionService : IAsyncDisposable
                                     Number = m.Number, BatchIndex = batchIndex, Ts = Time.NowMs(),
                                 });
                             }
+                            await AskAfterAsync(session, conn.Db, unasked, ct).ConfigureAwait(false);
                             progress.Answered(batch, hadError); // with the errors just read
                         }
                         // No data plane reader, or a frame it broke off: every later batch would fail the same way (or run
@@ -957,6 +961,9 @@ public sealed class ExecutionService : IAsyncDisposable
                     // never meets these reads.
                     using var cleanup = Contract.Providers.Cleanup.Start();
                     await exec.StopsSettledAsync(StopSettleLimit).ConfigureAwait(false);
+                    if (conn.IsOpen)
+                        try { await AskAfterAsync(session, conn.Db, unasked, cleanup.Token).ConfigureAwait(false); }
+                        catch (Exception ex) { conn.OpenAfter(ex); _log.LogWarning("Asking after the run's last statements failed: {Message}", ex.Message); }
                     session.Database = session.Provider.CurrentDatabase(conn.Db) ?? session.Database;
                     // The driver may have reconnected during the run (connection resiliency): record the new identity now,
                     // so the monitor never shows this tab's connection as a foreign session (O2) — and the tab's SPID, read
@@ -1338,6 +1345,25 @@ public sealed class ExecutionService : IAsyncDisposable
         await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
         return await driver.Run(session.Provider.AfterBatchMessagesAsync(db, text, returnedRows, driver.Token)).ConfigureAwait(false);
     }
+
+    /// <summary>The questions that <see cref="IDbProvider.ReadsRowCount"/> put off; none is left in <paramref name="unasked"/>.</summary>
+    async Task AskAfterAsync(Session session, DbConnection db, List<string> unasked, CancellationToken ct)
+    {
+        if (unasked.Count == 0) return;
+        string[] texts = [.. unasked];
+        unasked.Clear();
+        await using var driver = DriverToken.For(session.Provider, db, ct, DriverCancelDelay);
+        await driver.Run(Asked()).ConfigureAwait(false);
+
+        async Task<bool> Asked()
+        {
+            await session.Provider.AfterUnaskedAsync(db, texts, driver.Token).ConfigureAwait(false);
+            return true;
+        }
+    }
+
+    internal static string EarlierRunText(string what) =>
+        $"{what} says nothing about your previous run here: Querithm asks the server a question of its own after every run. Run it together with the statement it is about.";
 
     const string NamesMovedOn = "an earlier statement of this run may have changed which table its name means — run the SELECT again on its own to edit its rows";
 

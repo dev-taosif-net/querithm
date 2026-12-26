@@ -151,8 +151,7 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
     }
 
     /// <summary>TiDB knows no <c>SHOW WARNINGS LIMIT</c>: the first 50 rows are kept.</summary>
-    public override Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
-        WarningsAsync(connection, "SHOW WARNINGS", ct);
+    protected override string ShowWarningsSql => "SHOW WARNINGS";
 
     /// <summary>
     /// As on MySQL, and after a USE (<see cref="MySqlResultShape.MaySwitchDatabase"/>) the database the connection is in now: TiDB 8.5
@@ -162,11 +161,19 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
     async Task<IReadOnlyList<ProviderMessage>> IDbProvider.AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
     {
         var messages = await AfterBatchMessagesAsync(connection, batchText, returnedRows, ct).ConfigureAwait(false);
-        if (!MySqlResultShape.MaySwitchDatabase(batchText)) return messages;
+        if (MySqlResultShape.MaySwitchDatabase(batchText)) await FollowUseAsync(connection, ct).ConfigureAwait(false);
+        return messages;
+    }
+
+    /// <summary>The same for a USE whose row count the next statement read: asked after that one.</summary>
+    Task IDbProvider.AfterUnaskedAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct) =>
+        batches.Any(MySqlResultShape.MaySwitchDatabase) ? FollowUseAsync(connection, ct) : Task.CompletedTask;
+
+    static async Task FollowUseAsync(DbConnection connection, CancellationToken ct)
+    {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = "SELECT DATABASE()";
         if (await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is string { Length: > 0 } now) Databases.AddOrUpdate(connection, now);
-        return messages;
     }
 
     /// <summary>The database of each connection a USE switched, until Querithm switches it.</summary>

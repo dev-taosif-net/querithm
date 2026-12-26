@@ -580,6 +580,8 @@ public sealed partial class SqlServerProvider : IDbProvider
 
     public ITransactionControl Transactions { get; } = new SqlServerTransactions();
 
+    public string? ReadsEarlierRun(string batchText) => StatementBefore.Read(batchText);
+
     public IDisposable SubscribeMessages(DbConnection connection, Action<ProviderMessage> onMessage)
     {
         var sql = (SqlConnection)connection;

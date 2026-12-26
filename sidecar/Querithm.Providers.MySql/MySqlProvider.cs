@@ -2,6 +2,7 @@ using System.Data.Common;
 using System.Globalization;
 using System.Net;
 using System.Net.Security;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using MySqlConnector;
@@ -307,6 +308,7 @@ public class MySqlProvider : IDbProvider
     /// <summary>A text with several statements (under a DELIMITER) gives no result that is edited.</summary>
     public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : MySqlResultShape.MovesTables(batchText);
     public bool ReadsRowCount(string batchText) => MySqlResultShape.ReadsRowCount(batchText);
+    public string? ReadsEarlierRun(string batchText) => MySqlResultShape.ReadsEarlierRun(batchText);
 
     /// <summary>Tables of one run the server is asked about, a round trip each; nothing is edited in a run with more on such a connection.</summary>
     const int MaxAsked = 16;
@@ -464,6 +466,20 @@ public class MySqlProvider : IDbProvider
 
     static List<(int Number, string Message)> RaisedOn(DbConnection c) => Raised.GetValue(c, _ => []);
 
+    /// <summary>The list of the statement before, as last told, and that statement (MariaDB, <see cref="KeptWarnings"/>).</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, StrongBox<(string Batch, (int Number, string Message)[] List)>> Told = new();
+
+    static void Tell(DbConnection c, string batch, (int, string)[] list) => Told.GetValue(c, _ => new()).Value = (batch, list);
+
+    /// <summary>
+    /// MariaDB keeps the list of warnings over a statement that names no table and warns of nothing (measured on 11.8; MySQL 8.4
+    /// clears it), so SHOW WARNINGS after it answers with what was told already. Another text that raised exactly the same
+    /// warnings cannot be told from that and is taken for it.
+    /// </summary>
+    static bool KeptWarnings(DbConnection c, string batch, (int, string)[] list) =>
+        IsMariaDb(c) && Told.TryGetValue(c, out var told) && told.Value.List is { Length: > 0 } before && told.Value.Batch != batch && before.AsSpan().SequenceEqual(list)
+        && MySqlResultShape.Tables(batch) is { Count: 0 };
+
     /// <summary>
     /// The warnings of the batch that just ran: SHOW WARNINGS after each successful statement that returned rows (a diagnostic
     /// statement: it reads, and does not clear, the list), minus those the driver raised itself (<see cref="Raised"/>). After any
@@ -472,17 +488,26 @@ public class MySqlProvider : IDbProvider
     /// </summary>
     public Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, string batchText, bool returnedRows, CancellationToken ct)
     {
-        if (returnedRows) return AfterBatchMessagesAsync(connection, ct);
+        if (returnedRows) return WarningsAsync(connection, batchText, ct);
         var raised = RaisedOn(connection);
-        lock (raised) raised.Clear();
+        lock (raised)
+        {
+            // One that warned of nothing and names no table (SET @a = 1) leaves the list as it was told.
+            var kept = raised.Count == 0 && IsMariaDb(connection) && Told.TryGetValue(connection, out var told) && told.Value.List is { Length: > 0 } && MySqlResultShape.Tables(batchText) is not { Count: > 0 };
+            if (!kept) Tell(connection, batchText, [.. raised.Take(ShownWarnings)]);
+            raised.Clear();
+        }
         return Task.FromResult<IReadOnlyList<ProviderMessage>>([]);
     }
 
-    public virtual Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) =>
-        WarningsAsync(connection, "SHOW WARNINGS LIMIT 50", ct);
+    public Task<IReadOnlyList<ProviderMessage>> AfterBatchMessagesAsync(DbConnection connection, CancellationToken ct) => WarningsAsync(connection, null, ct);
 
-    /// <summary>The rows of <paramref name="showWarnings"/> (at most 50 kept), minus those the driver raised itself.</summary>
-    protected async Task<IReadOnlyList<ProviderMessage>> WarningsAsync(DbConnection connection, string showWarnings, CancellationToken ct)
+    const int ShownWarnings = 50;
+
+    protected virtual string ShowWarningsSql => $"SHOW WARNINGS LIMIT {ShownWarnings}";
+
+    /// <summary>The server's list (at most <see cref="ShownWarnings"/> kept), minus what the driver raised itself and what was told for the statement before.</summary>
+    async Task<IReadOnlyList<ProviderMessage>> WarningsAsync(DbConnection connection, string? batchText, CancellationToken ct)
     {
         var raised = RaisedOn(connection);
         List<(int Number, string Message)> already;
@@ -492,19 +517,25 @@ public class MySqlProvider : IDbProvider
             raised.Clear();
         }
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = showWarnings;
+        cmd.CommandText = ShowWarningsSql;
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         var list = new List<ProviderMessage>();
-        while (list.Count < 50 && await r.ReadAsync(ct).ConfigureAwait(false))
+        var all = new List<(int, string)>();
+        while (list.Count < ShownWarnings && await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var level = r.GetString(0);
             var number = Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture);
             var message = r.GetString(2);
+            all.Add((number, message));
             var at = already.IndexOf((number, message));
             if (at >= 0) { already.RemoveAt(at); continue; } // sent once already, through InfoMessage
             list.Add(new ProviderMessage(level.Equals("Error", StringComparison.OrdinalIgnoreCase) ? Severity.Error : level.Equals("Note", StringComparison.OrdinalIgnoreCase) ? Severity.Info : Severity.Warning,
                 message, Number: number));
         }
+        if (batchText == null) return list;
+        (int, string)[] listed = [.. all];
+        if (KeptWarnings(connection, batchText, listed)) return []; // and told stays: the next statement may keep them too
+        Tell(connection, batchText, listed);
         return list;
     }
 
@@ -514,6 +545,7 @@ public class MySqlProvider : IDbProvider
         var c = (MySqlConnection)connection;
         var raised = RaisedOn(connection);
         lock (raised) raised.Clear();
+        Told.Remove(connection); // also after a statement whose warnings were not read: what the next one keeps of them is news
         void Handler(object? sender, MySqlInfoMessageEventArgs e)
         {
             foreach (var err in e.Errors)

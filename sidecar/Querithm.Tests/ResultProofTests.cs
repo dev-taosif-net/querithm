@@ -427,6 +427,42 @@ public sealed class ResultProofTests
         foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.False(Drivers[engine].ReadsRowCount(sql));
     }
 
+    [Theory]
+    [InlineData("SELECT ROW_COUNT()", "ROW_COUNT()")]
+    [InlineData("/* x */ INSERT INTO lg SELECT found_rows ()", "FOUND_ROWS()")]
+    [InlineData("IF ROW_COUNT() = 0 THEN INSERT INTO t VALUES (1); END IF", "ROW_COUNT()")]
+    [InlineData("show warnings limit 5", "SHOW WARNINGS")]
+    [InlineData("SHOW COUNT(*) ERRORS", "SHOW ERRORS")]
+    [InlineData("GET CURRENT DIAGNOSTICS @n = NUMBER", "GET DIAGNOSTICS")]
+    [InlineData("SHOW TABLES LIKE 'warnings'", null)]
+    [InlineData("SELECT 'ROW_COUNT()', row_count FROM t -- ROW_COUNT()", null)]
+    [InlineData("SELECT 1; SELECT ROW_COUNT()", null)]
+    [InlineData("CREATE PROCEDURE p() SELECT ROW_COUNT()", null)]
+    [InlineData("SELECT * FROM warnings", null)]
+    [InlineData("", null)]
+    public void What_a_run_reads_of_the_run_before_it_is_known_on_the_MySQL_family(string sql, string? reads)
+    {
+        Assert.Equal(reads, Drivers["mysql"].ReadsEarlierRun(sql));
+        Assert.Equal(reads, Drivers["tidb"].ReadsEarlierRun(sql));
+        foreach (var engine in new[] { "postgres", "cockroachdb", "sqlite" }) Assert.Null(Drivers[engine].ReadsEarlierRun(sql));
+    }
+
+    [Theory]
+    [InlineData("IF @@ROWCOUNT = 0 INSERT INTO t VALUES (1)", "@@ROWCOUNT")]
+    [InlineData("DECLARE @n int;\nSELECT @n = @@rowcount", "@@ROWCOUNT")]
+    [InlineData("DECLARE @n bigint = ROWCOUNT_BIG()", "ROWCOUNT_BIG()")]
+    [InlineData("BEGIN TRY IF @@ERROR <> 0 ROLLBACK END TRY BEGIN CATCH THROW END CATCH", "@@ERROR")]
+    [InlineData("WHILE @@ROWCOUNT > 0 DELETE TOP (10) FROM t", "@@ROWCOUNT")]
+    [InlineData("UPDATE t SET a = 1; IF @@ROWCOUNT = 0 INSERT INTO t VALUES (1)", null)]
+    [InlineData("IF EXISTS (SELECT 1 FROM t) SELECT @@ROWCOUNT", null)]
+    [InlineData("CREATE PROCEDURE p AS SELECT @@ROWCOUNT", null)]
+    [InlineData("CREATE TRIGGER g ON t AFTER INSERT AS IF @@ROWCOUNT = 0 RETURN", null)]
+    [InlineData("SELECT '@@ROWCOUNT', [@@ERROR] FROM t", null)]
+    [InlineData("SELECT @@ROWCOUNT FROM WHERE", null)] // does not parse: the server says so
+    [InlineData("SELECT 1", null)]
+    public void What_a_run_reads_of_the_run_before_it_is_known_on_SQL_Server(string sql, string? reads) =>
+        Assert.Equal(reads, Querithm.Intelligence.TSql.StatementBefore.Read(sql));
+
     /// <summary>CockroachDB reads shop.orders as shop.public.orders where the database has no schema shop (fourth review: refused as "a view").</summary>
     [Fact]
     public void Cockroach_a_database_before_the_table_is_its_public_schema()

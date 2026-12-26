@@ -82,6 +82,22 @@ public sealed class MySqlResultShape
         NameChanges.FirstWord(statement, Lexed) is null or "CALL" or "EXECUTE" or "GET" or "BEGIN" or "IF" or "CASE" or "FOR" or "LOOP" or "WHILE" or "REPEAT"
         || statement.Contains("ROW_COUNT", StringComparison.OrdinalIgnoreCase);
 
+    static readonly string[] OfEarlier = ["ROW_COUNT", "FOUND_ROWS", "WARNINGS", "ERRORS", "DIAGNOSTICS"];
+
+    /// <summary>What the batch's first statement reads of the one before it (<see cref="IDbProvider.ReadsEarlierRun"/>).</summary>
+    public static string? ReadsEarlierRun(string batch)
+    {
+        if (!OfEarlier.Any(w => batch.Contains(w, StringComparison.OrdinalIgnoreCase))) return null;
+        var first = Lexed(batch).SkipWhile(t => t.Text == ";").TakeWhile(t => t.Text != ";").ToList();
+        if (first.Count == 0 || first[0].Is("CREATE") || first[0].Is("ALTER")) return null; // a body, which runs later
+        if (first[0].Is("SHOW"))
+            return first.Take(8).FirstOrDefault(t => t.Is("WARNINGS") || t.Is("ERRORS")).Text is { } list ? $"SHOW {list.ToUpperInvariant()}" : null;
+        if (first[0].Is("GET") && first.Take(3).Any(t => t.Is("DIAGNOSTICS"))) return "GET DIAGNOSTICS";
+        for (var i = 0; i + 1 < first.Count; i++)
+            if ((first[i].Is("ROW_COUNT") || first[i].Is("FOUND_ROWS")) && first[i + 1].Text == "(") return $"{first[i].Text.ToUpperInvariant()}()";
+        return null;
+    }
+
     /// <summary>
     /// A statement of the batch may be a USE (under a DELIMITER a batch holds several): its first word, what an executable comment may
     /// hold, or a prepared statement (TiDB 8.5 and MariaDB 11.8 prepare a USE, measured; MySQL 8.4 does not).

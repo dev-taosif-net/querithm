@@ -1043,4 +1043,37 @@ public class EditRecheckTests
         await rig.Notifier.WaitDone(run);
         Assert.Equal([("boom", false), ("SELECT ROW_COUNT()", true)], heard.Where(h => h.Sql is "boom" or "SELECT ROW_COUNT()"));
     }
+
+    /// <summary>What would have been asked after such a statement is asked after the one that read its count, or at the run's end.</summary>
+    [Fact]
+    public async Task What_was_not_asked_after_a_statement_is_asked_once_its_row_count_was_read()
+    {
+        await using var rig = Known((_, _) => null);
+        var sent = new List<string>();
+        var handle = rig.Provider.Handler;
+        rig.Provider.Handler = (cmd, ct) =>
+        {
+            sent.Add($"{cmd.CommandText.Trim()} after {rig.Provider.Unasked.Count}");
+            return cmd.CommandText.Contains("boom", StringComparison.Ordinal) ? throw new InvalidOperationException("boom") : handle(cmd, ct);
+        };
+        await rig.RunAsync("USE a\nGO\nSELECT ROW_COUNT()\nGO\nSELECT 3\nGO\nSELECT 4");
+        Assert.Equal(["USE a"], rig.Provider.Unasked);
+        Assert.Contains("SELECT ROW_COUNT() after 0", sent);
+        Assert.Contains("SELECT 3 after 1", sent);
+        // The statement that reads the count fails: asked before the tab's state is read.
+        await rig.Notifier.WaitDone(rig.Executions.Execute(new QueryExecuteParams { SessionId = rig.SessionId, Sql = "USE b\nGO\nboom ROW_COUNT()" }).ExecutionId!);
+        Assert.Equal(["USE a", "USE b"], rig.Provider.Unasked);
+    }
+
+    [Fact]
+    public async Task A_run_that_opens_by_reading_the_count_of_the_run_before_says_that_it_cannot()
+    {
+        await using var rig = Known((_, _) => null);
+        rig.Provider.Earlier = sql => sql.Contains("@@ROWCOUNT", StringComparison.Ordinal) ? "@@ROWCOUNT" : null;
+        var id = await rig.RunAsync("IF @@ROWCOUNT = 0 INSERT INTO app.t VALUES (1)");
+        var said = Assert.Single(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Message == ExecutionService.EarlierRunText("@@ROWCOUNT"));
+        Assert.Equal((Severity.Warning, 0), (said.Severity, said.BatchIndex));
+        id = await rig.RunAsync("UPDATE app.t SET v = 1\nGO\nIF @@ROWCOUNT = 0 INSERT INTO app.t VALUES (1)");
+        Assert.DoesNotContain(rig.Notifier.Of<ServerMessage>(), m => m.ExecutionId == id && m.Message.Contains("previous run", StringComparison.Ordinal));
+    }
 }
