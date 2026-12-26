@@ -125,11 +125,15 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         return file.Select(f =>
         {
             if (target == null) return new ImportMapping { FileColumn = f.Name, TargetColumn = f.Name };
-            var t = target.FirstOrDefault(c => string.Equals(c.Name, f.Name, StringComparison.OrdinalIgnoreCase))
+            var t = Column(target, f.Name)
                     ?? target.FirstOrDefault(c => Normalize(c.Name) == Normalize(f.Name));
             return new ImportMapping { FileColumn = f.Name, TargetColumn = t?.Name };
         }).ToArray();
     }
+
+    /// <summary>The column of exactly that name (PostgreSQL has "name" and "Name" side by side), or the first one in another case.</summary>
+    static SnapColumn? Column(IReadOnlyList<SnapColumn> columns, string name) =>
+        columns.FirstOrDefault(c => c.Name == name) ?? columns.FirstOrDefault(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase));
 
     public ImportTargetResult CheckTarget(ImportTargetParams p)
     {
@@ -169,7 +173,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         foreach (var m in map)
         {
             if (!profiles.TryGetValue(m.FileColumn, out var prof)) continue;
-            var target = m.TargetColumn == null ? null : table.Columns.FirstOrDefault(c => string.Equals(c.Name, m.TargetColumn, StringComparison.OrdinalIgnoreCase));
+            var target = m.TargetColumn == null ? null : Column(table.Columns, m.TargetColumn);
             if (target == null)
             {
                 list.Add(new ImportColumnVerdict
@@ -255,7 +259,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
         {
             if (m.TargetColumn == null || !fileIndex.TryGetValue(m.FileColumn, out var idx)) continue;
             // Names come from the sidecar's metadata, never from the request (it only says which column).
-            var target = table.Columns.FirstOrDefault(c => string.Equals(c.Name, m.TargetColumn, StringComparison.OrdinalIgnoreCase))
+            var target = Column(table.Columns, m.TargetColumn)
                          ?? throw QuerithmException.Invalid($"{table.Schema}.{table.Name} has no column {m.TargetColumn}.");
             if (target.Computed) throw QuerithmException.Invalid($"{target.Name} is a computed column; it cannot be loaded.");
             if (target.Identity && !options.KeepIdentity) continue;
