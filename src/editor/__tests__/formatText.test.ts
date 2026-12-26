@@ -186,6 +186,19 @@ create trigger ${name} after insert on ${name} for each row set @a = 1; drop tri
     const columns = await formatText("create table t (index Tuple(type String, v Int8), constraint String, key UInt8) engine = Memory; alter table t modify column a remove comment; alter table t drop index i settings mutations_sync = 1; check table t;", "clickHouse");
     for (const s of ["index Tuple", "constraint String", "key UInt8", "REMOVE COMMENT", "SETTINGS", "CHECK TABLE t"]) expect(columns.text.replace(/\s+/g, " ")).toContain(s);
   });
+  it.each(["show", "remove", "modify", "drop", "check", "view", "host", "type", "comment"])("clickHouse writes the column %s alike before a clause and behind an index's name in quotes or behind IF NOT EXISTS", async (name) => {
+    const text = `create table t (a Int8 alias ${name} comment 'y', b Int8 materialized ${name}, index \`m\` ${name} type minmax) engine = MergeTree partition by ${name} order by ${name} primary key ${name} sample by ${name} ttl d + interval 1 day settings x = 1;
+create table u (a Int8) engine = MergeTree order by ${name} comment 'z'; alter table t modify column ${name} comment 'x'; alter table t drop column ${name} settings x = 1;
+alter table t add index if not exists i ${name} type minmax; alter table t add index "i" ${name} type minmax; optimize table t deduplicate by a, ${name} settings x = 1; check table ${name} partition 1;`;
+    const r = await formatText(text, "clickHouse");
+    expect(r.error).toBeFalsy();
+    const count = (s: string) => s.split(/[^A-Za-z]+/).filter((w) => w === name).length, own = ({ drop: 1, modify: 1, check: 1, type: 3, comment: 3 } as Record<string, number>)[name] ?? 0; // where the word is the keyword
+    expect(count(r.text)).toBe(count(text) - own);
+  });
+  it("clickHouse still writes the verbs of ALTER, of rights and of a view in capitals", async () => {
+    const r = await formatText("alter table t (drop column a), (modify column b remove comment); alter table t drop column a, modify order by (a, b), reset setting y; grant show tables, create table on d.* to u; create materialized view v to t as select 1; exists temporary table t;", "clickHouse");
+    for (const s of ["DROP COLUMN a", "MODIFY COLUMN b REMOVE COMMENT", "MODIFY ORDER BY", "RESET SETTING y", "GRANT SHOW TABLES, CREATE TABLE ON", "CREATE MATERIALIZED VIEW v TO t", "EXISTS TEMPORARY TABLE t"]) expect(r.text.replace(/\s+/g, " ")).toContain(s);
+  });
   it("clickHouse and mySql read many brackets that nothing closes once", () => {
     for (const d of ["clickHouse", "mySql"] as const) {
       const T = tokenize("with a ( ".repeat(20_000), d), from = performance.now();

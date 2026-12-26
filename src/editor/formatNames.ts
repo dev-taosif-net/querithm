@@ -99,23 +99,28 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
     const t = T[i], prev = T[i - 1], next = T[i + 1], before = keyword, w = t.upper, expression = indexed;
     keyword = "";
     indexed = false;
+    /** An index's name stands here, with its expression next: `add index if not exists i type type minmax`. `drop index i` has none. */
+    const beforeExpression = !query && (before === "INDEX" ? T[i - 2]?.upper === "ADD" || ["(", ","].includes(sign(T[i - 2])) : before === "EXISTS" && T[i - 4]?.upper === "INDEX" && T[i - 5]?.upper === "ADD");
     if (!isWord(t)) {
-      if (sign(t) === ";") from = [false];
+      if (t.kind === "qident") indexed = beforeExpression;
+      else if (sign(t) === ";") from = [false];
       else if (sign(t) === "(") from.push(false);
       else if (sign(t) === ")" && from.length > 1) from.pop();
       continue;
     }
     const first = !prev || sign(prev) === ";";
-    const pair = (a: string, b: string) => PAIRS.has(`${a}_${b}`) || (JOINS.has(a) && a !== "JOIN" && JOINS.has(b) && (b === "JOIN" || JOINS.has(T[i + 2]?.upper ?? "") || a !== "ANY")) || (!query && goTogether(a, b));
+    // A value or a name begins here.
+    const begins = expression || (before !== "" ? BEFORE_VALUE.has(before) || before === "TABLE" || (!query && BEFORE_NAME.has(before))
+      : !first && ["(", ",", "[", "{"].includes(sign(prev)) || prev?.kind === "operator" && !["]", "}"].includes(sign(prev)) && !(sign(prev) === "*" && sign(T[i - 2]) === "."));
+    /** A verb can stand here: not where a name has to (`drop column show settings …`), but among ALTER's actions and among rights. */
+    const acts = !begins || (sign(prev) === "," && from.length === 1 && ["ALTER", "GRANT", "REVOKE"].includes(verb)) || (sign(prev) === "(" && verb === "ALTER") || (before === "EXISTS" && (i === 1 || sign(T[i - 2]) === ";"));
+    const pair = (a: string, b: string) => PAIRS.has(`${a}_${b}`) || (JOINS.has(a) && a !== "JOIN" && JOINS.has(b) && (b === "JOIN" || JOINS.has(T[i + 2]?.upper ?? "") || a !== "ANY"));
     /** Behind these the word that follows tells: a table may be named `function`, and an INSERT's `outfile`. */
     const goesWith = (): boolean => (before === "WITH" && (opens ? w === "RECURSIVE" && isWord(next) && !isQueryName(i) : WITH_WORDS.has(w) && !isQueryName(i)))
       || (before === "TABLE" && w === "FUNCTION" && ["INSERT", "DESCRIBE", "DESC", "EXPLAIN"].includes(verb) && isWord(next) && sign(T[i + 2]) === "(")
       || (before === "CHECK" && verb === "CHECK" && (w === "TABLE" || w === "GRANT")) // else a constraint's expression
       || (before === "INTO" && w === "OUTFILE" && next?.kind === "string") || (!query && before === "TO" && (w === "TABLE" ? isWord(next) : (w === "DISK" || w === "VOLUME") && next?.kind === "string"));
-    const paired = !(before === "WITH" && isQueryName(i)) && ((isWord(next) && (pair(w, next.upper) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || goesWith())));
-    // A value or a name begins here.
-    const begins = expression || (before !== "" ? BEFORE_VALUE.has(before) || before === "TABLE" || (!query && BEFORE_NAME.has(before))
-      : !first && ["(", ",", "[", "{"].includes(sign(prev)) || prev?.kind === "operator" && !["]", "}"].includes(sign(prev)) && !(sign(prev) === "*" && sign(T[i - 2]) === "."));
+    const paired = !(before === "WITH" && isQueryName(i)) && ((isWord(next) && (pair(w, next.upper) || (!query && acts && goTogether(w, next.upper)) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || (!query && goTogether(before, w) && !(w === "VIEW" && (from.length > 1 || verb === "ALTER"))) || goesWith())));
     const isKeyword = (): boolean => {
       if (sign(prev) === "." || sign(next) === ".") return false;
       if (first) return true;
@@ -142,8 +147,7 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
       }
       return !query && GOES_ON.has(w) && (!endsValue(next) || sign(next) === "=" || MAY_END.has(w));
     };
-    // `add index i type type minmax`; `drop index i` has no expression.
-    if (!isKeyword()) { names.add(t); indexed = !query && before === "INDEX" && (T[i - 2]?.upper === "ADD" || ["(", ","].includes(sign(T[i - 2])) || T[i - 2]?.upper === "EXISTS"); continue; }
+    if (!isKeyword()) { names.add(t); indexed = beforeExpression; continue; }
     keyword = w;
     if (w === "WITH") opens = first || before === "AS" || before === "EXPLAIN" || sign(prev) === "(" || (verb === "INSERT" && !selected);
     selected = !first && (selected || w === "SELECT");
