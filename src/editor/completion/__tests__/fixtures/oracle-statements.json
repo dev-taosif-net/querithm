@@ -320,5 +320,90 @@
         "end": 49
       }
     ]
+  },
+  {
+    "name": "WITH FUNCTION behind INSERT INTO is one unit up to the /",
+    "text": "insert /*+ with_plsql */ into t with function f return number is begin return 1; end; select f from dual\n/\nselect 2 from dual;",
+    "binds": [],
+    "statements": [
+      {
+        "kind": "plsql",
+        "start": 0,
+        "end": 104
+      },
+      {
+        "kind": "sql",
+        "start": 107,
+        "end": 125
+      }
+    ]
+  },
+  {
+    "name": "WITH FUNCTION behind a long column list",
+    "text": "insert into t (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19)\nwith function f return number is begin return 1; end;\nprocedure p is begin null; end;\nselect f, :a from dual;\n/\nselect 2 from dual;",
+    "binds": [
+      "A"
+    ],
+    "statements": [
+      {
+        "kind": "plsql",
+        "start": 0,
+        "end": 210
+      },
+      {
+        "kind": "sql",
+        "start": 213,
+        "end": 231
+      }
+    ]
+  },
+  {
+    "name": "WITH PROCEDURE, and a function with a quoted name",
+    "text": "with procedure p is begin null; end; select 1 from dual\n/\nwith function \"f\" return number is begin return 1; end; select \"f\" from dual\n/\nselect 2 from dual",
+    "binds": [],
+    "statements": [
+      {
+        "kind": "plsql",
+        "start": 0,
+        "end": 55
+      },
+      {
+        "kind": "plsql",
+        "start": 58,
+        "end": 134
+      },
+      {
+        "kind": "sql",
+        "start": 137,
+        "end": 155
+      }
+    ]
+  },
+  {
+    "name": "a query named function or procedure is SQL",
+    "text": "with function as (select 1 a from dual) select a from function; with procedure (a) as (select 1 from dual) select a from procedure;\nwith t as (select 1 a from dual), function as (select 2 a from dual) select * from function;\nselect 2 from dual;",
+    "binds": [],
+    "statements": [
+      {
+        "kind": "sql",
+        "start": 0,
+        "end": 62
+      },
+      {
+        "kind": "sql",
+        "start": 64,
+        "end": 130
+      },
+      {
+        "kind": "sql",
+        "start": 132,
+        "end": 223
+      },
+      {
+        "kind": "sql",
+        "start": 225,
+        "end": 243
+      }
+    ]
   }
 ]

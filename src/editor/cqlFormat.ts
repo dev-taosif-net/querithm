@@ -5,6 +5,7 @@
 // only when it holds the tokens the text had: whatever else happens, formatting changes line breaks, spaces and the case of
 // keywords, and nothing more.
 import { CHANGED } from "./formatParts";
+import { isSign, standAlone } from "./formatOperators";
 import type { DialectOptions } from "sql-formatter";
 import { cqlStatements } from "./completion/cqlStatements";
 import { isNameChar, tokenize, type Token } from "./completion/lexer";
@@ -189,12 +190,14 @@ function inOneLine(src: string, pieces: readonly Piece[], write: (p: Piece) => s
   return out;
 }
 
-/** The library's text of the stand-ins with what they stand for; it must have them all, in their order. */
+/** The library's text of the stand-ins with what they stand for; it must have them all, in their order, and no operator in two. */
 function putBack(laid: string, pieces: readonly Piece[]): string {
-  let out = "", at = 0, n = 0;
+  let out = "", at = 0, n = 0, last: Token | undefined;
   for (const t of lex(laid)) {
-    const p = pieces[n++];
+    const before = pieces[n - 1], p = pieces[n++];
     if (!p || laid.slice(t.start, t.end) !== p.shown) throw new Error(CHANGED);
+    if (isSign(t) && isSign(last) && (before.end === p.start) !== (last.end === t.start) && !standAlone(last.value, t.value, "cql")) throw new Error(CHANGED);
+    last = t;
     out += laid.slice(at, t.start) + p.text;
     at = t.end;
   }

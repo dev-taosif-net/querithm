@@ -8,7 +8,7 @@ import { useTabs } from "../store/tabs";
 import { ask, useUi } from "../store/ui";
 import { complete } from "../editor/completion";
 import { editorForTab, getModel } from "../editor/editors";
-import { quickDiffStats, quickDiffTimes, setBaseline } from "../editor/quickDiff";
+import { quickDiffsFrom, setBaseline } from "../editor/quickDiff";
 import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, openDefinition, runQuery, workspaceHooks } from "./actions";
 import type { ObjectRef, Profile } from "../ipc/contract";
 import { shell } from "../ipc/client";
@@ -125,15 +125,15 @@ function benchBoundTab(lines: number, title: string) {
  * `first`: the tab's first (its baseline copied to the worker); `dropped`: answers dropped for a newer edit.
  */
 async function typingQuickDiff(samples = 200, lines = 5_000, bars = true) {
-  const firstBefore = quickDiffStats.first.length;
+  const opened = quickDiffsFrom();
   const { id } = bars ? benchBoundTab(lines, "bench-quickdiff.sql") : { id: newQueryTab({ text: bigProcedure(lines), title: "bench-quickdiff-off.sql" }) };
   await sleep(800);
   // The tab's first diff (the baseline copied to the worker) drawn before typing starts, so it is timed on its own.
-  for (let i = 0; bars && i < 100 && quickDiffStats.first.length === firstBefore; i++) await sleep(50);
+  for (let i = 0; bars && i < 100 && !opened().first.length; i++) await sleep(50);
   const ed = editorForTab(id);
   const model = getModel(id)!;
   ed?.focus();
-  const before = quickDiffTimes.length, droppedBefore = quickDiffStats.dropped;
+  const typed = quickDiffsFrom();
   const work: number[] = [];
   const toPaint: number[] = [];
   for (let i = 0; i < samples; i++) {
@@ -148,9 +148,8 @@ async function typingQuickDiff(samples = 200, lines = 5_000, bars = true) {
     toPaint.push(tEnd - t0);
     await sleep(i % 10 === 9 ? 600 : 120);
   }
-  const diffs = quickDiffTimes.slice(before);
-  const first = quickDiffStats.first.slice(firstBefore);
-  const dropped = quickDiffStats.dropped - droppedBefore;
+  const { later: diffs, dropped } = typed();
+  const { first } = opened();
   await closeTab(id);
   return { work, toPaint, diffs, first, dropped };
 }

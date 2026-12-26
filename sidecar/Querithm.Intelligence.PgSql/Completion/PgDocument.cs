@@ -323,7 +323,7 @@ sealed class PgDocument
     static (List<PgToken> Raw, List<List<PgToken>> Statements, DocumentBlock.Start[] Starts)? Read(string text, int from, int to, int line, string state, PgCompletionRules rules)
     {
         var part = text[from..to];
-        var raw = rules.Tokenize(part);
+        var raw = state.Length > 0 && rules.TokenizeFrom is { } tokenize ? tokenize(part, state) : rules.Tokenize(part);
         var statements = rules.StatementsFrom?.Invoke(part, raw, state) ?? rules.Statements(part, raw);
         var starts = Starts(statements, rules);
         if (from == 0) return (raw, statements, starts);

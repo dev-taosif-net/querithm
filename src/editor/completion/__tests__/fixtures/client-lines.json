@@ -215,6 +215,73 @@
     "destructive": 0
   },
   {
+    "name": "mysql: a line behind the delimiter that DELIMITER set",
+    "engines": [
+      "mySql"
+    ],
+    "text": "delimiter //\nselect 1//\nsource it's.sql\n//\ncreate procedure p() begin set @a = 1;\nprompt 'a\nb'; end//\nsource it's.sql\n//\ndelete from b//\nDELIMITER ;\nselect 'x';\nsource it's.sql\nselect 1;\ndelete from c;",
+    "literals": [
+      "'s.sql",
+      "'a\nb'",
+      "'s.sql",
+      "'x'",
+      "'s.sql"
+    ],
+    "destructive": 2
+  },
+  {
+    "name": "mysql: a delimiter that is a part of a word, or two of ;",
+    "engines": [
+      "mySql"
+    ],
+    "text": "delimiter $$\ncreate procedure p() begin set @a = 1; end$$\nsource it's.sql\n$$\nselect '$$'\nsystem, 'c\nd' $$\ndelimiter ;;\nselect 1;;\nsource it's.sql\n;;\nselect 1 ;\nprompt 'e\nf';;",
+    "literals": [
+      "'s.sql",
+      "'$$'",
+      "'c\nd'",
+      "'s.sql",
+      "'e\nf'"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "mysql: \\d sets the delimiter too",
+    "engines": [
+      "mySql"
+    ],
+    "text": "\\d //\nselect 1//\nsource it's.sql\n//\nselect 'x'//\n\\d ;\nselect 1;\nsource it's.sql\nselect 1;\ndelete from b;",
+    "literals": [
+      "'s.sql",
+      "'x'",
+      "'s.sql"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "mysql: a delimiter with a backslash is refused, and the one before stays",
+    "engines": [
+      "mySql"
+    ],
+    "text": "delimiter \\\nselect 1;\nsource it's.sql\n\\d \\!\nselect 'x';\nsource it's.sql\nselect 1;\ndelete from b;",
+    "literals": [
+      "'s.sql",
+      "'x'",
+      "'s.sql"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "mysql: HELP is the server's too, so a string goes on over the line",
+    "engines": [
+      "mySql"
+    ],
+    "text": "help 'x\n'; delete from b;\nselect 1;",
+    "literals": [
+      "'x\n'"
+    ],
+    "destructive": 1
+  },
+  {
     "name": "shell: .print",
     "engines": [
       "sqlite",
@@ -433,6 +500,35 @@
     "text": "insert into t format LineAsString\n it's\n\n",
     "literals": [
       "it's"
+    ],
+    "destructive": 0
+  },
+  {
+    "name": "ClickHouse: a format's name in quotes",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "insert into t format \"TSV\"\n1\tdon't run\n;\n-- it's old; delete from b;\ninsert into t format `CSV`\n1,\"a;\nit's\"\n;\ndrop table c;\ninsert into t format \"Values\" ('a\nb');",
+    "literals": [
+      "\"TSV\"",
+      "1\tdon't run",
+      "-- it's old; delete from b;",
+      "`CSV`",
+      "1,\"a;\nit's\"",
+      "\"Values\"",
+      "'a\nb'"
+    ],
+    "destructive": 1
+  },
+  {
+    "name": "ClickHouse: EXPLAIN INSERT has no rows, the server reads SQL there",
+    "engines": [
+      "clickHouse"
+    ],
+    "text": "explain insert into t format TSV\n1\t'a\nb'\n;\nselect 'x';",
+    "literals": [
+      "'a\nb'",
+      "'x'"
     ],
     "destructive": 0
   },

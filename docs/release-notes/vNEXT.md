@@ -59,6 +59,14 @@ Editor and results
 - **Expand \* finds a table that has the same name as a type or a function.**
 - **CockroachDB, TiDB and MariaDB: rows of a tab that reads an earlier point in time are read-only.** Before, an edit there was compared with old rows.
 - **SQLite and DuckDB: two tables whose names differ only in the case of an accented letter (`É` and `é`) are no longer mixed up.**
+- **ClickHouse and MySQL: Format keeps the upper and lower case of your table and column names.** Before, a ClickHouse column called `name` could come out as `NAME`, which is another column.
+- **Format now reads more scripts:** text written as `n'…'`, Oracle text such as `q'[…]'` over several lines, and quoted names that go over a line end. Before, it refused them.
+- **Format understands more operators,** such as `//` in DuckDB and `<->` in Oracle and PostgreSQL extensions, and array slices with spaces like `b[lo : hi]`. Before, it could split an operator in two.
+- **MySQL: scripts that change the delimiter with `\d //` now run**, as they do with `DELIMITER //`.
+- **Enter adds a `*` only inside a comment.** Before, it could also add one in a multiplication over two lines.
+- **The comment commands leave comments that the server runs alone** (hints and `/*! … */`).
+- **A click on a change bar opens Compare with server at that change.**
+- **Selecting many lines no longer holds the window when you let go of the mouse.** In our test with 12,000 lines it took 338 to 577 milliseconds, now about 1.
 
 Connections, import and compare
 

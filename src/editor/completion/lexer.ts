@@ -135,6 +135,8 @@ interface LexRules {
   /** `#` starts a line comment, and `--` needs whitespace after it to be one (MySQL). */
   hashComments: boolean;
   dashNeedsSpace: boolean;
+  /** Such a `#` comment needs a space or a `!` right behind the `#`; any other is code (ClickHouse). */
+  hashNeedsSpaceOrBang?: true;
   /** `//` starts a line comment too (CQL). */
   slashComments: boolean;
   /** Block comments nest (SQL Server, PostgreSQL); in SQLite and MySQL the first `*\/` ends one. */
@@ -156,6 +158,8 @@ interface LexRules {
   longNames?: true;
   /** The command-line client whose own lines a script may hold (clientLines.ts). */
   client?: ClientSyntax;
+  /** A `\` escapes the next character of a quoted name. */
+  backslashNames?: true;
   /** The word that rows may follow: `FORMAT x` (ClickHouse), `FROM STDIN;` (PostgreSQL). */
   rowsWord?: "FORMAT" | "STDIN";
 }
@@ -202,13 +206,13 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     client: "sqlplus",
   },
   // ClickHouse (Phase D5), as the sidecar's ClickHouseTokenizer reads it: '' strings with backslash escapes, `` and "" names,
-  // $tag$ … $tag$ strings, nesting block comments, # comments, names that may start with $. [ ] are arrays and { } parameters,
+  // $tag$ … $tag$ strings, nesting block comments, `# ` and `#!` comments, names that may start with $. [ ] are arrays and { } parameters,
   // never names.
   clickHouse: {
     tsql: false, ops: OPS_C, prefixes: "", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: false,
     brackets: false, backticks: true, dollar: "heredocs", at: null, colonParams: false, questionParams: false, hashComments: true,
     dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
-    rowsWord: "FORMAT",
+    hashNeedsSpaceOrBang: true, backslashNames: true, rowsWord: "FORMAT",
   },
   // CQL (Phase D8), as the sidecar's CqlTokenizer reads it: '' strings without escapes, $$ … $$ strings, "" names, comments
   // that do not nest, -- and // comments, ? and :name markers. A ':' inside { } may be a map's separator instead, which only
@@ -223,13 +227,19 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
 
 /** MySQL under the server's ANSI_QUOTES sql_mode: `"…"` is a name, as in the other dialects (SchemaSnapshot.nameRules). */
 const LEXING_MYSQL_ANSI: LexRules = { ...LEXING.mySql, doubleQuoteStrings: false };
-const LEXING_CQL_LONG_NAMES: LexRules = { ...LEXING.cql, longNames: true };
+/** Each engine's rules with `longNames`, made on first use. */
+const LONG_NAMES = new Map<LexRules, LexRules>();
+function withLongNames(rules: LexRules): LexRules {
+  let own = LONG_NAMES.get(rules);
+  if (!own) LONG_NAMES.set(rules, (own = { ...rules, longNames: true }));
+  return own;
+}
 
 /** Per-call lexer options: the server's name rules where they change the tokens (MySQL ANSI_QUOTES). */
 export interface LexOptions {
   ansiQuotes?: boolean;
   /**
-   * CQL, tokenize only: a quoted name goes on over line ends, as the server reads it. Everywhere else one that is not
+   * tokenize only (CQL's statements, Format): a quoted name goes on over line ends, as the servers read it. Everywhere else one that is not
    * closed ends with its line, so the name being typed does not swallow the statements below it.
    */
   longNames?: boolean;
@@ -370,6 +380,9 @@ interface SyncState {
   keep: number;
   checks: ClientState[];
 }
+
+/** ClickHouse: what the letter behind a `\` stands for, as in its strings; any other character for itself (ClickHouseTokenizer.Unescape). */
+const NAME_ESCAPES: Record<string, string | undefined> = { n: "\n", t: "\t", r: "\r", 0: "\0", b: "\b", f: "\f", a: "\x07", v: "\v", e: "\x1b" };
 
 /** What a client's line holding `pos` makes of a token that starts there and runs over the line's end. */
 interface ClientLimit {
@@ -515,9 +528,10 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
     }
     const start = pos;
     const c1 = pos + 1 < n ? text.charCodeAt(pos + 1) : -1;
-    // -- line comment (MySQL: only when whitespace or the end follows), # line comment (MySQL), // line comment (CQL)
+    // -- line comment (MySQL: only when whitespace or the end follows), # line comment (MySQL, ClickHouse), // line comment (CQL)
     const dash = c === 45 && c1 === 45 && (!rules.dashNeedsSpace || pos + 2 >= n || isSpace(text.charCodeAt(pos + 2)));
-    if (dash || (c === 35 && rules.hashComments) || (c === 47 && c1 === 47 && rules.slashComments)) {
+    const hash = c === 35 && rules.hashComments && (!rules.hashNeedsSpaceOrBang || c1 === C_SP || c1 === 33);
+    if (dash || hash || (c === 47 && c1 === 47 && rules.slashComments)) {
       let e = text.indexOf("\n", pos + 1);
       if (e < 0) e = n;
       else if (e > pos && text.charCodeAt(e - 1) === C_CR) e--;
@@ -596,6 +610,7 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
       let val = "";
       let segStart = pos;
       let closed = false;
+      if (rules.longNames) begins(start);
       while (pos < n) {
         const d = text.charCodeAt(pos);
         if (d === close) {
@@ -605,13 +620,22 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
           closed = true;
           break;
         }
-        if ((d === C_NL || d === C_CR) && !rules.longNames) break; // unterminated: stop at end of line
+        if (d === 92 && rules.backslashNames && pos + 1 < n && text.charCodeAt(pos + 1) !== C_NL) {
+          const e = text[pos + 1];
+          val += text.slice(segStart, pos) + (NAME_ESCAPES[e] ?? e);
+          pos += 2;
+          segStart = pos;
+          continue;
+        }
+        // Unterminated: stop at the end of the line, as every name does on a client's line.
+        if ((d === C_NL || d === C_CR) && (!rules.longNames || (pos >= to && !goesOn(start, pos)))) break;
         pos++;
       }
       if (!closed) val += text.slice(segStart, pos);
       const tok: Token = { kind: "qident", start, end: pos, upper: val.toUpperCase(), value: val };
       if (!closed) tok.open = true;
       code.push(tok);
+      if (reading && rowsWord === "FORMAT") findRows(); // `FORMAT "CSV"`
       continue;
     }
     // SQLite: $name parameters
@@ -846,7 +870,7 @@ function isGoLine(text: string, start: number, end: number): boolean {
 export function tokenize(text: string, dialect: Dialect, opts?: LexOptions): Token[] {
   const out: Lexed = { code: [], comments: [], asked: [], checks: [], rows: [] }, { code, comments } = out;
   try {
-    lexFrom(text ?? "", 0, dialect, out, undefined, opts?.longNames && dialect === "cql" ? LEXING_CQL_LONG_NAMES : rulesOf(dialect, ansiOf(dialect, opts)));
+    lexFrom(text ?? "", 0, dialect, out, undefined, opts?.longNames ? withLongNames(rulesOf(dialect, ansiOf(dialect, opts))) : rulesOf(dialect, ansiOf(dialect, opts)));
   } catch {
     /* tolerant: return what we have */
   }

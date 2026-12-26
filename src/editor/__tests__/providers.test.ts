@@ -10,6 +10,7 @@ import { declaredJoinsOf, useUserJoins } from "../../store/userJoins";
 import { useSnippets } from "../../snippets/snippetStore";
 import { buildSchemaIndex } from "../completion/schemaIndex";
 import { dialectOf, DIALECTS, DIALECT_LIST, ENGINE_LIST } from "../../engines";
+import { clearTokenCache, getStream, tokenCacheSize } from "../completion/lexer";
 import { scan } from "../completion/scanner";
 import { expressionStartsAt } from "../completion/expressionStart";
 import type { ListRow } from "../completion/list";
@@ -164,6 +165,16 @@ describe("document lifetime (M12)", () => {
     hooks.disposed.at(-1)!("nb:cell7");
     expect(rpc).toHaveBeenCalledWith("lang.forget", { docId: "tab42" });
     expect(rpc).toHaveBeenCalledWith("lang.forget", { docId: "nb:cell7" });
+  });
+  it("a closed tab's token stream goes with it, though its quick-diff baseline (plain text, as long as the tab's) is still there", () => {
+    rpc.mockResolvedValue(undefined);
+    clearTokenCache();
+    const text = "select 1 from closed_tab";
+    getStream(text, "tsql");
+    getStream("select 2", "tsql");
+    vi.mocked(fake.monaco.editor.getModels).mockReturnValueOnce([new FakeModel(text, "plaintext", { toString: () => "baseline" }), new FakeModel("select 2", "tsql", { toString: () => "open" })]);
+    hooks.disposed.at(-1)!("tab44");
+    expect(tokenCacheSize()).toBe(1);
   });
   it("a sidecar that is down does not make closing a tab fail", async () => {
     rpc.mockRejectedValue(new Error("sidecar unavailable"));
@@ -1163,6 +1174,26 @@ describe("formatting providers", () => {
       }
     }
   });
+  it("refuses a selection inside a part with a delimiter of its own, and lays out one beside it", async () => {
+    const part = "DELIMITER //\nselect 1//\ncreate procedure p() begin select 2; end//\nDELIMITER ;", text = `select 1,2;\n${part}\nselect 3,4;`, m = doc("mySql", text);
+    const select = (from: number, to: number) => { const a = m.getPositionAt(from), b = m.getPositionAt(to); toast.mockClear(); return range("mysql")(m, new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column)); };
+    const at = (s: string) => text.indexOf(s);
+    for (const [from, to] of [[at("select 1//"), at("select 1//") + 10], [at("select 1//"), at("create")], [at("create"), at("\nDELIMITER ;")], [at("select 2;"), at("select 2;") + 9], [at("create"), text.length]]) {
+      expect(await select(from, to), text.slice(from, to)).toEqual([]);
+      expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(/^The selection stands between two DELIMITER lines, /));
+    }
+    expect((await select(0, 11))[0].text).toMatch(/^SELECT\s+1,\s+2;$/);
+    expect((await select(at("select 3"), text.length))[0].text).toMatch(/^SELECT\s+3,\s+4;$/);
+    // With its first line, or both, it is known for what it is and stays.
+    expect((await select(at("DELIMITER //"), text.length))[0].text).toBe(`${part}\nSELECT\n    3,\n    4;`);
+  });
+  it.each(ALL)("an error in a selection names the line and column of the tab: %s", async (dialect, lang) => {
+    const text = "select 1;\n\n  select (2 from t;", m = doc(dialect, text), lines = (s: string) => s.split("\n").length;
+    rpc.mockImplementation((_: string, p: { text: string }) => Promise.resolve({ text: p.text, error: `Cannot format: line ${lines(p.text)}: x` }));
+    toast.mockClear();
+    expect(await range(lang)(m, new fake.monaco.Range(3, 3, 3, 20))).toEqual([]);
+    expect(toast).toHaveBeenCalledWith("warn", expect.stringMatching(dialect === "tsql" || dialect === "cql" ? /\bline 3\b/ : /^Parse error: Unexpected ";" at line 3 column 19$/));
+  });
   // Both apostrophes on the line: what is selected on it is refused, and the lines above and below are laid out.
   it.each([
     ["oracle", "oracle", "R don't run, it's old;"], ["oracle", "oracle", "select 1 from dual\n\nREM don't run, the users' list;"], ["mySql", "mysql", "help don't run, it's old;"], ["mySql", "mysql", "select 'C:\\', 1 -- it's old;"],
@@ -1563,7 +1594,7 @@ it("returns cached signature help without waiting for or calling the sidecar", a
 it("every editor gets the comment items in its right-click menu", () => {
   const editor = new FakeEditor(null, {});
   hooks.created.forEach((create) => create(editor));
-  expect(editor.actions.map((a) => a.id)).toEqual([
+  expect(editor.actions.filter((a) => a.contextMenuGroupId).map((a) => a.id)).toEqual([
     "querithm.toggleComment",
     "querithm.comment",
     "querithm.uncomment",

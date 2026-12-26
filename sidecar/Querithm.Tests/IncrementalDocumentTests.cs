@@ -520,6 +520,21 @@ public class IncrementalDocumentTests
         TypeAndCompare(rules, ref text, docId, 3, "x/* */", "mysql, in the head");
     }
 
+    /// <summary>Which lines are the mysql client's depends on the delimiter above them: a region read again is read with it.</summary>
+    [Fact]
+    public void A_mysql_script_under_a_delimiter_with_the_clients_lines_reads_as_a_whole_read()
+    {
+        var rules = Rules("mysql");
+        var text = "DELIMITER //\n" + string.Concat(Enumerable.Range(0, 900).Select(i => $"SELECT {i}, 'a' //\nsource it's.sql\n//\nUPDATE orders SET total = {i} //\n"));
+        var docId = "mysql-lines-" + Guid.NewGuid();
+        using (PgCompletionRules.Use(rules)) _ = PgDocument.Get(text, docId).Statements;
+        var before = PgDocument.IncrementalBuilds;
+        TypeAndCompare(rules, ref text, docId, text.IndexOf("SELECT 450,", StringComparison.Ordinal), "SELECT 'x' //\n", "mysql, in the middle");
+        Assert.True(PgDocument.IncrementalBuilds > before, "no edit was read in part");
+        TypeAndCompare(rules, ref text, docId, text.IndexOf("source", StringComparison.Ordinal), "-", "mysql, a line that is no more the client's");
+        TypeAndCompare(rules, ref text, docId, 0, "-", "mysql, no DELIMITER line any more");
+    }
+
     // External review 2026-12-03 item 2 (M13 g): DuckDB maps U+00A0 and similar characters to spaces by a state machine that
     // does not know block comments, so the quote in `/* don't */` changes the mapping of every later one. A region read on
     // its own starts that machine afresh.
