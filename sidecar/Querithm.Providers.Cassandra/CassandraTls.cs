@@ -48,11 +48,7 @@ internal static class CassandraTls
     {
         TargetHost = endpoint.Host,
         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-        // A certificate can name an address to fetch its unknown issuer from. The server chose that address and nothing is trusted
-        // yet, so nobody goes there: only the profile's address is dialled (D2). The server has to send its intermediate
-        // certificates itself, as TLS asks of it. .NET has one switch for both, so Windows does not fetch a public root it does not
-        // have yet either: such a certificate is refused, and the profile can name its CA file.
-        CertificateChainPolicy = new X509ChainPolicy { RevocationMode = X509RevocationMode.NoCheck, DisableCertificateDownloads = true },
+        CertificateChainPolicy = ServerCertificate.HandshakePolicy(),
         RemoteCertificateValidationCallback = (_, certificate, chain, errors) =>
         {
             if (ServerCertificate.Problem(certificate, chain, errors, endpoint.Rule, endpoint.Host, endpoint.Roots) is not { } reason) return true;

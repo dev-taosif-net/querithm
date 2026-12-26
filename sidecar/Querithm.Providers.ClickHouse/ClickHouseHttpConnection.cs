@@ -140,16 +140,19 @@ public sealed class ClickHouseHttpConnection : ClickHouseConnection
             // The self-test's in-memory transport, or a socket.
             ConnectCallback = transport != null ? (_, _) => ValueTask.FromResult(transport()) : (ctx, ct) => connection!.ConnectAsync(ctx, ct),
         };
-        handler.SslOptions = new SslClientAuthenticationOptions
-        {
-            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-            RemoteCertificateValidationCallback = endpoint.Validate,
-            CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-        };
+        handler.SslOptions = TlsOptions(endpoint);
         var http = new HttpClient(new FailureReader(handler, () => connection!), disposeHandler: true) { Timeout = Timeout.InfiniteTimeSpan };
         connection = new ClickHouseHttpConnection(new ClickHouseClientSettings(settings) { HttpClient = http }, http, endpoint, settings, connectTimeoutS);
         return connection;
     }
+
+    /// <summary>What every handshake of the handler is told (§13 rule 2).</summary>
+    internal static SslClientAuthenticationOptions TlsOptions(Endpoint endpoint) => new()
+    {
+        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+        RemoteCertificateValidationCallback = endpoint.Validate,
+        CertificateChainPolicy = ServerCertificate.HandshakePolicy(),
+    };
 
     /// <summary>In an error's <see cref="Exception.Data"/>: the statement may have written rows before it failed.</summary>
     internal const string WroteKey = "Querithm.Wrote";

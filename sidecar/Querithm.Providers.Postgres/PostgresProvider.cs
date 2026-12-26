@@ -87,8 +87,7 @@ public sealed class PostgresProvider : IDbProvider
                 // Npgsql allows one source of passwords: a Passfile named in the profile's options stays the only one.
                 if (string.IsNullOrEmpty(identity.Passfile))
                     b.UsePasswordProvider(_ => made.Password ?? "", (_, _) => ValueTask.FromResult(made.Password ?? ""));
-                // Npgsql fills the options (its own validation callback included) before this runs; only the name changes.
-                if (tlsHost != null) b.UseSslClientAuthenticationOptionsCallback(o => o.TargetHost = tlsHost);
+                b.UseSslClientAuthenticationOptionsCallback(o => SetTls(o, tlsHost));
                 made.Source = b.Build();
                 Sources[key] = entry = made;
             }
@@ -98,6 +97,16 @@ public sealed class PostgresProvider : IDbProvider
         }
         foreach (var r in retired) DisposeIfIdle(r);
         return entry;
+    }
+
+    /// <summary>
+    /// What Querithm changes in the handshake's options, which Npgsql has filled before (its own validation callback included):
+    /// the name behind a tunnel, and that no address named in the certificate is dialled.
+    /// </summary>
+    internal static void SetTls(System.Net.Security.SslClientAuthenticationOptions o, string? tlsHost)
+    {
+        if (tlsHost != null) o.TargetHost = tlsHost;
+        o.CertificateChainPolicy = ServerCertificate.HandshakePolicy(o.CertificateRevocationCheckMode);
     }
 
     /// <summary>
@@ -642,15 +651,6 @@ public sealed class PostgresProvider : IDbProvider
         command.Parameters.Add(prm);
     }
 
-    public ColumnHint GetColumnHint(DbColumn column)
-    {
-        var tn = (column.DataTypeName ?? "").ToLowerInvariant();
-        if (tn is "interval" or "time with time zone" or "timetz" or "money") return ColumnHint.ProviderString;
-        if (tn is "numeric" && column.NumericPrecision is null or 0) return ColumnHint.ProviderString;
-        if (column.DataType == null || column.DataType == typeof(object)) return ColumnHint.ProviderString;
-        return ColumnHint.Default;
-    }
-
     /// <summary>
     /// A routine with a SQL-standard body (<see cref="PgRoutineBody"/>) is one statement with ';' in it, and Npgsql cuts the text
     /// of a command at every ';' unless its parameters go by position. So it gets one that nothing refers to: a CREATE takes no
@@ -662,6 +662,15 @@ public sealed class PostgresProvider : IDbProvider
         command.Parameters.Clear();
         // With a type: the server cannot tell the type of a parameter that is not used, and says so.
         command.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Integer, Value = 0 });
+    }
+
+    public ColumnHint GetColumnHint(DbColumn column)
+    {
+        var tn = (column.DataTypeName ?? "").ToLowerInvariant();
+        if (tn is "interval" or "time with time zone" or "timetz" or "money") return ColumnHint.ProviderString;
+        if (tn is "numeric" && column.NumericPrecision is null or 0) return ColumnHint.ProviderString;
+        if (column.DataType == null || column.DataType == typeof(object)) return ColumnHint.ProviderString;
+        return ColumnHint.Default;
     }
 
     const uint NumericOid = 1700, IntervalOid = 1186, TimetzOid = 1266;

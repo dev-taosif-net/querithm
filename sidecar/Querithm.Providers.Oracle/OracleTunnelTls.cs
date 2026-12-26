@@ -1,4 +1,5 @@
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -42,11 +43,7 @@ internal static class OracleTunnelTls
                 refusal = Check(cert, chain, errors, serverName, roots, out subject, out reason);
                 return refusal == null;
             });
-            await ssl.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-            {
-                TargetHost = serverName,
-                CertificateRevocationCheckMode = X509RevocationMode.NoCheck,
-            }, limit.Token).ConfigureAwait(false);
+            await ssl.AuthenticateAsClientAsync(TlsOptions(serverName), limit.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -69,6 +66,9 @@ internal static class OracleTunnelTls
         return subject ?? throw new CertificateRefusedException($"{serverName} presented no certificate.");
     }
 
+    /// <summary>What the handshake is told. The driver's own one that follows takes no such options (OPEN-ITEMS 2026-12-23).</summary>
+    internal static SslClientAuthenticationOptions TlsOptions(string serverName) => new() { TargetHost = serverName, CertificateChainPolicy = ServerCertificate.HandshakePolicy() };
+
     /// <summary>Null when the certificate passes; else why not, naming the server.</summary>
     internal static string? Check(X509Certificate? certificate, X509Chain? chain, SslPolicyErrors errors, string serverName, X509Certificate2Collection? roots, out string? subject, out TlsCertReason reason)
     {
@@ -76,26 +76,13 @@ internal static class OracleTunnelTls
         reason = TlsCertReason.Other;
         if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return $"{serverName} presented no certificate.";
         using var leaf = new X509Certificate2(certificate);
-        bool trusted;
-        if (roots == null) trusted = (errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0;
-        else
-        {
-            using var custom = new X509Chain();
-            custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            custom.ChainPolicy.CustomTrustStore.AddRange(roots);
-            custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            custom.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1")); // server authentication
-            if (chain != null)
-                foreach (var e in chain.ChainElements) custom.ChainPolicy.ExtraStore.Add(e.Certificate);
-            trusted = custom.Build(leaf);
-        }
-        if (!trusted)
+        if (!ServerCertificate.IsTrusted(leaf, chain, errors, roots))
         {
             reason = TlsCertReason.UntrustedRoot;
-            return "The TLS (TCPS) connection was refused because the server's certificate could not be verified: it is not signed by a CA this computer trusts. " +
-                   "Give the CA file of the server's certificate in the profile.";
+            return "The TLS (TCPS) connection was refused because the server's certificate could not be verified: it is not signed by a CA this computer trusts, " +
+                   "or the server left out its intermediate certificate. Give the CA file of the server's certificate in the profile.";
         }
-        if (!leaf.MatchesHostname(serverName))
+        if (!ServerCertificate.IsIssuedFor(leaf, serverName))
         {
             reason = TlsCertReason.NameMismatch;
             return $"The TLS (TCPS) connection was refused because the server's certificate was not issued for {serverName} (it names {leaf.GetNameInfo(X509NameType.DnsName, false)}). " +
