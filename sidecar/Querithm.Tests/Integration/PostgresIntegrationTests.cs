@@ -69,10 +69,12 @@ public class PostgresIntegrationTests
         Assert.Equal(42, ((Int32Array)batches[0].Column("n")).GetValue(0));
         Assert.Equal(0, ((Int32Array)batches[^1].Column("left_over")).GetValue(0));
 
-        // An error in the body is shown on its line, and what comes after the routine did not run with it.
-        var (failed, _, _) = await h.RunAsync(sid, "SELECT 1;\nCREATE FUNCTION pg_temp.zz_bad() RETURNS int\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT nope;\nEND;\nDROP TABLE zz_log;");
+        // An error in the body is shown on its line, and what comes after the routine did not run with it. (A table of the
+        // database: a temporary one belongs to a connection, and each run borrows one from the pool.)
+        Assert.Equal(ExecState.Done, (await h.RunAsync(sid, "DROP TABLE IF EXISTS zz_atomic_kept; CREATE TABLE zz_atomic_kept (a int);")).Done.State);
+        var (failed, _, _) = await h.RunAsync(sid, "SELECT 1;\nCREATE FUNCTION pg_temp.zz_bad() RETURNS int\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT nope;\nEND;\nDROP TABLE zz_atomic_kept;");
         Assert.Equal((ExecState.Failed, 5), (failed.State, failed.Error!.EditorLine));
-        var (kept, _, last) = await h.RunAsync(sid, "SELECT * FROM zz_log");
+        var (kept, _, last) = await h.RunAsync(sid, "DROP TABLE zz_atomic_kept");
         Assert.True(kept.State == ExecState.Done, string.Join("\n", h.Messages(last)));
     }
 
