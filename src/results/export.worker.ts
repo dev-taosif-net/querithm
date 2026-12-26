@@ -1,6 +1,6 @@
 // Export runs off the main thread over the same Arrow data (§7 Grid wiring): CSV, TSV, JSON or Excel.
 import { tableFromIPC, Type, type Vector } from "apache-arrow";
-import { buildColumns, exactNumber, formatValue, StorageClass, storageClassAt, type ColumnModel } from "./model";
+import { buildColumns, exactNumber, formatValue, isCut, StorageClass, storageClassAt, type ColumnModel } from "./model";
 import { XlsxWriter, zipParts } from "./xlsx";
 import { guardFormula } from "./formulaGuard";
 
@@ -22,6 +22,24 @@ export interface ExportRequest {
   columns?: number[];
   /** CSV and TSV: `'` before a text cell a spreadsheet would run as a formula ({@link guardFormula}). Absent: off. */
   formulaGuard?: boolean;
+}
+
+/** The values that a file does not hold whole; the page says so (export.ts). */
+export interface ExportNotes {
+  /** The sidecar cut them: the grid has only their start. */
+  shortened: number;
+  /** Longer than an Excel cell holds. */
+  cut: number;
+}
+
+/** A row's texts (null = NULL). */
+function rowTexts(cols: ColumnModel[], vectors: Vector[], i: number, notes: ExportNotes): (string | null)[] {
+  return cols.map((c) => {
+    const vec = vectors[c.field];
+    if (!vec.isValid(i)) return null;
+    if (isCut(c, vectors, i)) notes.shortened++;
+    return formatValue(c, vec, i, vectors);
+  });
 }
 
 /**
@@ -81,7 +99,7 @@ export function* drain(batches: (ArrayBuffer | null)[]): Generator<ArrayBuffer> 
   }
 }
 
-async function xlsx({ batches, sheetName, columns }: ExportRequest): Promise<Uint8Array[]> {
+async function xlsx({ batches, sheetName, columns }: ExportRequest, notes: ExportNotes): Promise<Uint8Array[]> {
   let writer: XlsxWriter | undefined;
   for (const buf of drain(batches)) {
     const table = tableFromIPC(new Uint8Array(buf));
@@ -91,17 +109,18 @@ async function xlsx({ batches, sheetName, columns }: ExportRequest): Promise<Uin
     for (const batch of table.batches) {
       const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
       for (let i = 0; i < batch.numRows; i++) {
-        const values = cols.map((c) => (vectors[c.field].isValid(i) ? formatValue(c, vectors[c.field], i, vectors) : null));
+        const values = rowTexts(cols, vectors, i, notes);
         // A number Excel cannot hold exactly (beyond 15 digits, NaN) stays text: the writer checks each one.
         writer.addRow(values, dynamic ? cols.map((c) => dynamicKind(c, vectors, i)) : undefined);
       }
     }
   }
+  notes.cut = writer?.cutValues ?? 0;
   return (writer ?? new XlsxWriter([], { sheetName })).finishParts();
 }
 
 /** Every result set in one workbook, a sheet each (more when a set passes Excel's row limit). */
-async function xlsxAll(all: NonNullable<ExportRequest["all"]>): Promise<Uint8Array[]> {
+async function xlsxAll(all: NonNullable<ExportRequest["all"]>, notes: ExportNotes): Promise<Uint8Array[]> {
   const writer = new XlsxWriter([]);
   for (const set of all) {
     let started = false;
@@ -114,13 +133,14 @@ async function xlsxAll(all: NonNullable<ExportRequest["all"]>): Promise<Uint8Arr
       for (const batch of table.batches) {
         const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
         for (let i = 0; i < batch.numRows; i++) {
-          const values = cols.map((c) => (vectors[c.field].isValid(i) ? formatValue(c, vectors[c.field], i, vectors) : null));
+          const values = rowTexts(cols, vectors, i, notes);
           writer.addRow(values, dynamic ? cols.map((c) => dynamicKind(c, vectors, i)) : undefined);
         }
       }
     }
     if (!started) writer.nextResult([], set.name);
   }
+  notes.cut = writer.cutValues;
   return writer.finishParts();
 }
 
@@ -139,35 +159,37 @@ export function zipEntryNames(names: readonly string[], ext: string): string[] {
 /**
  * The export's bytes in order (memory audit 2026-11-27 M3). CSV, TSV and JSON of one set come a batch at a time, so the
  * whole file is never held; a workbook or a .zip is built (its entries are deflated whole), then handed out in parts,
- * never joined into one more buffer.
+ * never joined into one more buffer. `notes` is complete when the last part is out.
  */
-export async function* exportChunks(request: ExportRequest): AsyncGenerator<Uint8Array> {
+export async function* exportChunks(request: ExportRequest, notes: ExportNotes = { shortened: 0, cut: 0 }): AsyncGenerator<Uint8Array> {
   const { format, batches, all } = request;
   if (all) {
-    if (format === "xlsx") yield* await xlsxAll(all);
+    if (format === "xlsx") yield* await xlsxAll(all, notes);
     else {
       const names = zipEntryNames(all.map((a) => a.name), format);
-      yield* await zipParts(all.map((a, i) => [names[i], [...textParts(format, a.batches, undefined, request.formulaGuard)]]));
+      yield* await zipParts(all.map((a, i) => [names[i], [...textParts(format, a.batches, undefined, request.formulaGuard, notes)]]));
     }
-  } else if (format === "xlsx") yield* await xlsx(request);
-  else yield* textParts(format, batches, request.columns, request.formulaGuard);
+  } else if (format === "xlsx") yield* await xlsx(request, notes);
+  else yield* textParts(format, batches, request.columns, request.formulaGuard, notes);
 }
 
 /**
  * Pull protocol: the page sends the request, then `"next"` for each chunk it is ready to write; the worker answers
- * `{ chunk }` (transferred), `{ done: true }` or `{ error }`. Nothing is produced ahead of the writer, so a slow disk
+ * `{ chunk }` (transferred), `{ done: true, ...ExportNotes }` or `{ error }`. Nothing is produced ahead of the writer, so a slow disk
  * never lets chunks pile up in memory.
  */
 let stream: AsyncGenerator<Uint8Array> | undefined;
+let notes: ExportNotes = { shortened: 0, cut: 0 };
 self.onmessage = async (e: MessageEvent<ExportRequest | "next">) => {
   const post = (m: unknown, transfer: Transferable[] = []) => (self as unknown as Worker).postMessage(m, transfer);
   try {
     if (e.data !== "next") {
-      stream = exportChunks(e.data);
+      notes = { shortened: 0, cut: 0 };
+      stream = exportChunks(e.data, notes);
       return;
     }
     const r = await stream!.next();
-    if (r.done) post({ done: true });
+    if (r.done) post({ done: true, ...notes });
     else {
       // A part may be a view into a larger buffer: send only its own bytes.
       const c = r.value.byteOffset === 0 && r.value.byteLength === r.value.buffer.byteLength ? r.value : r.value.slice();
@@ -195,7 +217,7 @@ export function textFile(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayB
  * {@link textFile} a batch at a time: the header, then each batch's lines, as each is formatted. `columns`:
  * {@link pickColumns}; `guard`: {@link guardFormula} on the header and on every cell that is no number (CSV and TSV).
  */
-export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[], guard = false): Generator<Uint8Array> {
+export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (ArrayBuffer | null)[], columns?: number[], guard = false, notes: ExportNotes = { shortened: 0, cut: 0 }): Generator<Uint8Array> {
   const encoder = new TextEncoder();
   let header = false;
   const sep = format === "tsv" ? "\t" : ",";
@@ -213,7 +235,7 @@ export function* textParts(format: Exclude<ExportFormat, "xlsx">, batches: (Arra
       const vectors = batch.schema.fields.map((_, i) => batch.getChildAt(i)!);
       const lines: string[] = [];
       for (let i = 0; i < batch.numRows; i++) {
-        const values = cols.map((c) => (vectors[c.field].isValid(i) ? formatValue(c, vectors[c.field], i, vectors) : null));
+        const values = rowTexts(cols, vectors, i, notes);
         if (format === "json") {
           // Written key by key: on an object a column named "__proto__" would be lost, and names like "2024" would move first.
           const row = cols.map((c, k) => {

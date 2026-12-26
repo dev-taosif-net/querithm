@@ -8,9 +8,10 @@ import {
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
 import { StorageClass, type ArrowResultSet, type ColumnModel } from "./model";
-import { typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
+import { CUT_BINARY, typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
+import { duplicateRows } from "./gridEdit";
 import { isDecimal } from "./cellInput";
-import { cqlIn } from "./cqlIn";
+import { cqlIn, CUT_IN_LIST } from "./cqlIn";
 import { rpc } from "../ipc/client";
 import { busyKey, isBusy, trackBusy } from "../app/busy";
 import { contrastRatio, parseHex, useThemeKey } from "../app/tabStyle";
@@ -26,7 +27,7 @@ import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
 import { columnFlashRect, startColumnFlash, type ColumnFlash } from "./columnFlash";
-import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
+import { base64ToBytes, hexLiteral, UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
 import { displayKeys, isMac } from "../app/shortcuts";
 import { plural } from "../app/plural";
@@ -626,7 +627,7 @@ export function advances(text: string): number {
 function sampleColumn(rs: ArrowResultSet, col: number, from: number, to: number): { chars: number; nulls: boolean } {
   let chars = 0, nulls = false;
   for (let r = from; r < to; r++) {
-    const t = rs.textPhysical(r, col);
+    const t = rs.shownPhysical(r, col);
     if (t == null) nulls = true;
     chars = Math.max(chars, t == null ? 4 : advances(t));
   }
@@ -873,8 +874,21 @@ function describe(c: ColumnModel, staging?: GridStaging): string {
 /** An integer or real cell of a dynamically typed column (SQLite): right-aligned and copied unquoted, like a number column's. */
 const isNumberClass = (cls: StorageClass | null) => cls === StorageClass.Integer || cls === StorageClass.Real;
 
-/** Values edited in the cell viewer instead of the inline editor. */
+/** The characters of binary and of staged values that one copy takes (32 MB of bytes as hex): the clipboard gets them as text and as HTML. */
+const MAX_COPY_CHARS = 64 * 1024 * 1024;
+
+/** A cell that Copy takes whole while the grid draws its start: Glide reads `copyData` only to copy, so the text is built then. */
+function copiedWhole(cell: GridCell, whole: () => string | null): GridCell {
+  let text: string | undefined;
+  return Object.defineProperty(cell, "copyData", { configurable: true, enumerable: true, get: () => (text ??= whole() ?? "NULL") });
+}
+
+/** The characters that the grid draws of a binary value: "0x" and 64 bytes. */
+const SHOWN_HEX = 2 + 2 * 64;
+
+/** Values edited in the cell viewer instead of the inline editor; a binary value there from 65 bytes on, which the grid draws in part. */
 function needsViewer(c: ColumnModel, text: string | null) {
+  if (c.kind === "binary" && text != null && text.length > SHOWN_HEX) return true;
   return c.typeName === "xml" || /json/.test(c.typeName) || (text != null && (text.includes("\n") || text.length > 2000));
 }
 
@@ -882,6 +896,8 @@ export type CopyFormat = "plain" | "headers" | "in" | "markdown";
 
 export interface ResultGridHandle {
   copySelection(format?: CopyFormat | boolean): string | null;
+  /** What a copy of the selection does not hold whole, as a sentence; undefined when it holds everything. */
+  copyNote?(): string | undefined;
   /** Grid rows (with their row refs) covered by the selection. */
   selectedRefs(): RowRef[];
   /** Scrolls to a row and selects it (a duplicated or added row). */
@@ -1037,11 +1053,14 @@ export function ResultGrid({
     (col: number, row: number): GridCell => {
       const c = rs.columns[col];
       const ref = refAt(row);
-      const cell = staging!.cell(ref, c.ordinal);
+      const cell = staging!.cell(ref, c.ordinal, true);
       const lock = rs.complete ? staging!.lockReason(ref, c.ordinal) : "Rows are still loading";
       const err = staging!.errorFor(ref, c.ordinal);
       const deleted = ref.kind === "existing" && (staging!.isDeleted(ref.row) || staging!.appliedDeleted.has(ref.row));
-      const text = cell.isDefault ? null : cell.value;
+      const whole = cell.isDefault ? null : cell.value;
+      const long = c.kind === "binary" && needsViewer(c, whole);
+      // A long binary value typed or filled in is drawn like any other: Glide writes `data` into the page for screen readers.
+      const text = long ? `${whole!.slice(0, SHOWN_HEX)}…` : whole;
       const display = cell.isDefault ? "(default)" : cell.unknown ? "…" : text == null ? "NULL" : text.length > 300 ? `${text.slice(0, 300)}…` : text.replace(/\r?\n/g, " ⏎ ");
       const truncated = ref.kind === "existing" && !cell.staged && staging!.isTruncated(ref.row, c.ordinal);
       const numberClass = c.classField != null && ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && isNumberClass(rs.storageClassPhysical(ref.row, col));
@@ -1052,7 +1071,7 @@ export function ResultGrid({
       else if (cell.staged) override.bgCell = colors.warnBg;
       if (text == null || cell.unknown) override.textDark = cell.isDefault || cell.unknown ? muted : nullColor;
       else if (deleted) override.textDark = muted;
-      return {
+      const drawn: GridCell = {
         kind: GridCellKind.Text,
         data: text ?? "",
         displayData: truncated ? `${display} ⋯` : display,
@@ -1066,6 +1085,7 @@ export function ResultGrid({
         copyData: text ?? "NULL",
         themeOverride: Object.keys(override).length ? override : undefined,
       };
+      return long ? copiedWhole(drawn, () => staging!.cell(ref, c.ordinal).value) : drawn;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rs, staging, refAt, colors, muted, nullColor, stagingVersion, memory, autoStamp],
@@ -1076,7 +1096,7 @@ export function ResultGrid({
       if (staging) return stagedCell(col, row);
       const c = rs.columns[col];
       const loaded = row < rs.visibleRows;
-      const text = loaded ? rs.text(row, col) : null;
+      const text = loaded ? rs.shownText(row, col) : null;
       const t = loaded && tone ? tone(row, col) : null;
       const bg = t === "changed" ? colors.warnBg : t === "added" ? colors.okBg : t === "removed" ? colors.errBg : undefined;
       if (text === null) {
@@ -1089,7 +1109,7 @@ export function ResultGrid({
       const truncated = c.flagField != null && rs.isTruncated(row, col);
       const display = text.length > 300 ? `${text.slice(0, 300)}…` : text;
       const note = annotate ? annotate(row, col) : null;
-      return {
+      const drawn: GridCell = {
         kind: GridCellKind.Text,
         data: text,
         displayData: (truncated ? `${display} ⋯` : display.replace(/\r?\n/g, " ⏎ ")) + (note ? ` ${note}` : ""),
@@ -1099,6 +1119,7 @@ export function ResultGrid({
         copyData: text,
         themeOverride: bg ? { bgCell: bg } : t === "muted" ? { textDark: muted } : undefined,
       };
+      return c.kind === "binary" && needsViewer(c, text) ? copiedWhole(drawn, () => rs.text(row, col)) : drawn;
     },
     // version re-binds the callback so Glide re-reads cells after batches arrive.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1311,7 +1332,11 @@ export function ResultGrid({
           const full = await fetchCell(ref.row, c.ordinal, c.name);
           if (full === undefined) return;
           if (!full || full.unavailable || full.value == null || full.isBinary) {
-            useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value: `${value}\n\n— ${unavailableNote("edit")}` });
+            const bytes = full && !full.unavailable && full.value != null; // here, and shown; megabytes of hex are no text to edit
+            useUi.getState().openDialog({
+              kind: "cellViewer", title: `${c.name} (${c.typeName})`,
+              value: bytes ? `${hexLiteral(base64ToBytes(full.value!))}\n\n— ${CUT_BINARY}.` : `${value}\n\n— ${unavailableNote("edit")}`,
+            });
             return;
           }
           value = full.value;
@@ -1341,7 +1366,7 @@ export function ResultGrid({
       if (c.flagField != null && rs.isTruncated(row, col)) {
         const full = await fetchCell(rs.physicalRow(row), c.ordinal, c.name);
         if (full === undefined) return;
-        if (full && !full.unavailable && full.value != null) value = full.isBinary ? `0x${base64ToHex(full.value)}` : full.value;
+        if (full && !full.unavailable && full.value != null) value = full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value;
         else value += `\n\n— ${UNAVAILABLE_NOTE}`;
       }
       const lang = c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined;
@@ -1407,7 +1432,7 @@ export function ResultGrid({
 
   const duplicate = useCallback(() => {
     if (!staging?.canInsert) return;
-    const made = staging.duplicateRows(selectedRows().map(refAt));
+    const made = duplicateRows(staging, selectedRows().map(refAt));
     if (made.length) revealRow({ kind: "inserted", index: made[0] });
   }, [staging, selectedRows, refAt, revealRow]);
 
@@ -1586,15 +1611,25 @@ export function ResultGrid({
         return;
       }
       const changes: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
+      // A binary source's whole text is built once, not for every cell it fills.
+      const binary = new Map<number, Cell | undefined>();
+      const source = (x: number, y: number) => {
+        if (rs.columns[x].kind !== "binary") return staging.copyable(refAt(y), rs.columns[x].ordinal);
+        const k = y * rs.columns.length + x;
+        if (!binary.has(k)) binary.set(k, staging.copyable(refAt(y), rs.columns[x].ordinal));
+        return binary.get(k);
+      };
       let notHeld = 0;
+      let cutBinary = 0;
       let noDefault = 0;
       let noColumnDefault = 0;
       for (const c of fillCells(e.patternSource, e.fillDestination)) {
         const [sx, sy] = c.from;
         if (c.y >= totalRows || sy >= totalRows || !rs.columns[c.x] || !rs.columns[sx]) continue;
-        const value = staging.copyable(refAt(sy), rs.columns[sx].ordinal);
+        const value = source(sx, sy);
         if (!value) {
-          notHeld++;
+          if (rs.columns[sx].kind === "binary" && staging.isCut(refAt(sy), rs.columns[sx].ordinal)) cutBinary++;
+          else notHeld++;
           continue;
         }
         const ref = refAt(c.y);
@@ -1618,6 +1653,7 @@ export function ResultGrid({
       const why = [
         locked.skipped ? `${plural(locked.skipped, "cell")} that cannot be changed${locked.why ? ` (${locked.why})` : ""}` : "",
         notHeld ? `${plural(notHeld, "cell")} whose source value is shortened in the grid or not known yet (edit those in the cell viewer, or re-run the query)` : "",
+        cutBinary ? `${plural(cutBinary, "cell")} whose source is a binary value that the grid holds only the start of (use an UPDATE statement)` : "",
         noDefault ? `${plural(noDefault, "cell")} whose source is DEFAULT, which only new rows can take` : "",
         noColumnDefault ? `${plural(noColumnDefault, "cell")} whose source is DEFAULT, in a column that has no default` : "",
       ].filter(Boolean);
@@ -1634,6 +1670,11 @@ export function ResultGrid({
     },
     [staging, rs, refAt],
   );
+
+  /** The grid holds only the start of the value this cell shows. */
+  const cutAt = (row: number, col: number): boolean => {
+    return staging ? staging.isCut(refAt(row), rs.columns[col].ordinal) : rs.isTruncated(row, col);
+  };
 
   /** Storage class of a dynamically typed cell as the grid holds it; null when not dynamic or the value is staged / new. */
   const classAt = (row: number, col: number): StorageClass | null => {
@@ -1736,8 +1777,77 @@ export function ResultGrid({
     return () => ro.disconnect();
   }, [publishVisible, placeFlash]);
 
+  /**
+   * The rows and columns that Copy takes: whole columns, else whole rows, else the range (Glide's Ctrl+C takes the range
+   * first: `rangeFirst`). Null when there are none.
+   */
+  const selectedArea = (rangeFirst = false): { rows: number[]; cols: number[] } | null => {
+    const rows: number[] = [];
+    const cols: number[] = [];
+    const range = rangeFirst && selection.current;
+    if (selection.columns.length && !range) {
+      for (let y = 0; y < totalRows; y++) rows.push(y);
+      for (const x of selection.columns) if (x < rs.columns.length) cols.push(x);
+    } else if (selection.rows.length && !range) {
+      for (const y of selection.rows) if (y < totalRows) rows.push(y);
+      rs.columns.forEach((_, i) => cols.push(i));
+    } else if (selection.current) {
+      const r = selection.current.range;
+      for (let y = r.y; y < r.y + r.height; y++) if (y < totalRows) rows.push(y);
+      for (let x = r.x; x < r.x + r.width; x++) if (x < rs.columns.length) cols.push(x);
+    }
+    return rows.length && cols.length ? { rows, cols } : null;
+  };
+
+  /** Why these cells cannot be copied at once ({@link MAX_COPY_CHARS}), and the note a copy of them needs: how many it has only the start of. */
+  const copyCheck = ({ rows, cols }: { rows: number[]; cols: number[] }): { refused?: string; note?: string } => {
+    const binary = cols.filter((c) => rs.columns[c].kind === "binary");
+    const flagged = cols.filter((c) => rs.columns[c].flagField != null);
+    if (!staging && !binary.length && !flagged.length) return {};
+    let chars = 0, cut = 0;
+    for (const r of rows) {
+      const ref = staging ? refAt(r) : null;
+      // A row as the server sent it: the sidecar's limits bound its texts, so only its binary values are counted.
+      for (const c of !ref || staging!.isUntouched(ref) ? binary : cols)
+        chars += ref ? staging!.copySize(ref, rs.columns[c].ordinal) : 2 * rs.binaryLengthPhysical(rs.physicalRow(r), c);
+      if (chars > MAX_COPY_CHARS)
+        return { refused: `The selected values are too large to copy at once (more than 64 million characters). Select fewer cells${staging?.hasChanges ? "" : ", or export the result"}.` };
+      for (const c of flagged) if (cutAt(r, c)) cut++;
+    }
+    return cut ? { note: `${cut === 1 ? "1 value is" : `${cut.toLocaleString("en-US")} values are`} copied only in part: the grid holds ${cut === 1 ? "its" : "their"} start. Open a cell to read its full value.` } : {};
+  };
+
+  /**
+   * Ctrl+C and Ctrl+X are Glide's own, on the window, for the grid that has the focus (whatever the event's target: Chromium
+   * sends it to text selected elsewhere on the page). This runs before Glide's: too much is stopped here, a part is named.
+   */
+  const beforeCopy = useRef<(e: Event) => void>(() => {});
+  beforeCopy.current = (e) => {
+    if (!box.current?.contains(document.activeElement) || textBoxFocused()) return;
+    const area = selectedArea(true);
+    const { refused, note } = area ? copyCheck(area) : {};
+    if (refused) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toast("error", refused);
+    } else if (note) toast("warn", note);
+  };
+  useEffect(() => {
+    const run = (e: Event) => beforeCopy.current(e);
+    window.addEventListener("copy", run, true);
+    window.addEventListener("cut", run, true);
+    return () => {
+      window.removeEventListener("copy", run, true);
+      window.removeEventListener("cut", run, true);
+    };
+  }, []);
+
   const handle: ResultGridHandle = {
     setNull: () => setNull("menu"),
+    copyNote() {
+      const area = selectedArea();
+      return area ? copyCheck(area).note : undefined;
+    },
     copySelection(formatOrHeaders = false) {
       const mode: CopyFormat =
         typeof formatOrHeaders === "boolean"
@@ -1749,21 +1859,11 @@ export function ResultGrid({
         : sel.current ? sel.current.range.width * sel.current.range.height : 0;
       if ((mode === "in" || mode === "markdown") && cellCount > 50_000)
         throw new Error("Copy as IN/Markdown supports up to 50,000 cells. Select fewer cells or export the result.");
-      const rows: number[] = [];
-      const cols: number[] = [];
-      if (sel.columns.length) {
-        for (let y = 0; y < totalRows; y++) rows.push(y);
-        for (const x of sel.columns) if (x < rs.columns.length) cols.push(x);
-      } else if (sel.rows.length) {
-        for (const y of sel.rows) if (y < totalRows) rows.push(y);
-        rs.columns.forEach((_, i) => cols.push(i));
-      } else if (sel.current) {
-        const r = sel.current.range;
-        for (let y = r.y; y < r.y + r.height; y++) if (y < totalRows) rows.push(y);
-        for (let x = r.x; x < r.x + r.width; x++) if (x < rs.columns.length) cols.push(x);
-      } else return null;
-
-      if (!rows.length || !cols.length) return null;
+      const area = selectedArea();
+      if (!area) return null;
+      const { rows, cols } = area;
+      const { refused } = mode === "in" ? {} : copyCheck(area);
+      if (refused) throw new Error(refused);
 
       if (mode === "in") {
         if (dialectOf(engine) === "cql") return cqlIn(rs, rows, cols);
@@ -1772,8 +1872,8 @@ export function ResultGrid({
           for (const c of cols) {
             // A dynamically typed cell follows its own class: without column affinity SQLite holds 1 and '1' unequal.
             const cls = classAt(r, c);
-            if (rs.columns[c].kind === "binary" || cls === StorageClass.Blob || (!staging && rs.isTruncated(r, c)))
-              throw new Error("IN clauses cannot copy binary or truncated cells. Export or fetch the full value first.");
+            if (rs.columns[c].kind === "binary" || cls === StorageClass.Blob) throw new Error("IN clauses cannot copy binary cells. Use Copy, or export the result.");
+            if (cutAt(r, c)) throw new Error(CUT_IN_LIST);
             const val = textAt(r, c);
             if (val === null) {
               vals.push("NULL");
@@ -1918,8 +2018,8 @@ export function ResultGrid({
       const ref = row < totalRows ? refAt(row) : undefined;
       if (c && ref) {
         const err = staging.errorFor(ref, c.ordinal);
-        const cell = staging.cell(ref, c.ordinal);
-        const was = ref.kind === "existing" && cell.staged ? staging.original(ref.row, c.ordinal) : undefined;
+        const cell = staging.cell(ref, c.ordinal, true);
+        const was = ref.kind === "existing" && cell.staged ? staging.original(ref.row, c.ordinal, true) : undefined;
         const text = err ?? (was !== undefined ? `Was: ${was ?? "NULL"}` : undefined);
         setTip(text ? { text, x: e.bounds.x + 4, y: e.bounds.y + e.bounds.height + 4 } : null);
         return;
@@ -2034,11 +2134,4 @@ function HeaderTip({ text, x, y }: { text: string; x: number; y: number }) {
     </div>,
     document.body,
   );
-}
-
-function base64ToHex(b64: string) {
-  const bin = atob(b64);
-  let s = "";
-  for (let i = 0; i < bin.length; i++) s += bin.charCodeAt(i).toString(16).padStart(2, "0").toUpperCase();
-  return s;
 }

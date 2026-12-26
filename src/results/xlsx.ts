@@ -60,7 +60,8 @@ export function excelDate(v: string, typeId: Type): { serial: number; style: num
   return { serial: days + secs / 86_400, style: d[7] ? S_DATETIME_MS : S_DATETIME };
 }
 
-function cell(ref: string, col: XlsxColumn, v: string, kind = col.kind): string {
+/** One cell; `onCut` when Excel's limit cut its text. A cut binary value ends with "…", as everywhere else. */
+function cell(ref: string, col: XlsxColumn, v: string, kind: XlsxColumn["kind"], onCut: () => void): string {
   if (kind === "number") {
     const n = excelNumber(v);
     if (n != null) return `<c r="${ref}"><v>${n}</v></c>`;
@@ -70,7 +71,11 @@ function cell(ref: string, col: XlsxColumn, v: string, kind = col.kind): string 
     const d = excelDate(v, col.arrowTypeId);
     if (d) return `<c r="${ref}" s="${d.style}"><v>${d.serial}</v></c>`;
   }
-  const text = v.length > MAX_CELL_CHARS ? v.slice(0, MAX_CELL_CHARS) : v;
+  let text = v;
+  if (v.length > MAX_CELL_CHARS) {
+    text = col.kind === "binary" ? `${v.slice(0, MAX_CELL_CHARS - 1)}…` : v.slice(0, MAX_CELL_CHARS);
+    onCut();
+  }
   return `<c r="${ref}" t="inlineStr"><is><t xml:space="preserve">${xmlText(text)}</t></is></c>`;
 }
 
@@ -99,6 +104,9 @@ export class XlsxWriter {
   private part = 0;
   /** The last sheet still takes rows (its closing tags are not written yet). */
   private open = false;
+  /** Values longer than an Excel cell holds: only their start is in the workbook. */
+  cutValues = 0;
+  private readonly onCut = () => void this.cutValues++;
 
   constructor(
     private cols: XlsxColumn[],
@@ -170,7 +178,7 @@ export class XlsxWriter {
     let xml = `<row r="${r}">`;
     for (let i = 0; i < this.cols.length; i++) {
       const v = values[i];
-      if (v != null) xml += cell(`${this.letters[i]}${r}`, this.cols[i], v, kinds?.[i] ?? this.cols[i].kind); // NULL = empty cell
+      if (v != null) xml += cell(`${this.letters[i]}${r}`, this.cols[i], v, kinds?.[i] ?? this.cols[i].kind, this.onCut); // NULL = empty cell
     }
     this.buf += xml + "</row>";
     if (this.buf.length > 1 << 20) this.flush();

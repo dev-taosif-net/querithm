@@ -1,6 +1,7 @@
 // Result data held as Arrow batches (§7 Grid wiring): no row objects are materialized. Sorting and filtering
 // build an index array over the batches. Instances live outside React state; components subscribe to `version`.
 import { Precision, Type, type Data, type DataType, type RecordBatch, type Schema, type Vector } from "apache-arrow";
+import { hexLiteral } from "./viewers/detect";
 
 export type CellKind = "number" | "text" | "bool" | "temporal" | "binary";
 
@@ -203,12 +204,12 @@ export function shortestFloat32Uncached(v: number): number {
   return Number(v.toPrecision(9));
 }
 
-const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0").toUpperCase());
-function hex(bytes: Uint8Array, max = 64): string {
-  let s = "0x";
-  const n = Math.min(bytes.length, max);
-  for (let i = 0; i < n; i++) s += HEX[bytes[i]];
-  return bytes.length > max ? `${s}…` : s;
+/** The bytes of a binary value that the grid draws. */
+const SHOWN_BYTES = 64;
+
+/** The first `max` bytes as a hex literal; "…" says that there are more. */
+function hexStart(bytes: Uint8Array, max: number): string {
+  return bytes.length > max ? `${hexLiteral(bytes.subarray(0, max))}…` : hexLiteral(bytes);
 }
 
 function kindOf(t: DataType): CellKind {
@@ -389,7 +390,7 @@ export class ArrowResultSet {
     return [b, row - starts[b]];
   }
 
-  /** Display text of a cell; null = SQL NULL. */
+  /** A cell's whole value as text; null = SQL NULL. A value that the sidecar cut ({@link isTruncated}) is all of it that is here. */
   text(viewRow: number, colIndex: number): string | null {
     return this.textPhysical(this.physicalRow(viewRow), colIndex);
   }
@@ -400,6 +401,34 @@ export class ArrowResultSet {
     const vec = this.vectors[b][col.field];
     if (!vec.isValid(i)) return NULL;
     return formatValue(col, vec, i, this.vectors[b]);
+  }
+
+  /**
+   * A cell as the grid draws it: {@link text}, but of a binary value only the first 64 bytes, with "…". For drawing, column
+   * widths, the quick filter and previews; never for a value that is copied, exported, compared or edited. (The whole
+   * text of one 64 KB value takes 1.2 ms, so a drawn frame cannot build it for each cell.)
+   */
+  shownText(viewRow: number, colIndex: number): string | null {
+    return this.shownPhysical(this.physicalRow(viewRow), colIndex);
+  }
+
+  shownPhysical(row: number, colIndex: number): string | null {
+    const col = this.columns[colIndex];
+    if (col.kind !== "binary") return this.textPhysical(row, colIndex);
+    const [b, i] = this.locate(row);
+    const bytes = this.vectors[b][col.field].get(i) as Uint8Array | null;
+    return bytes && hexStart(bytes, SHOWN_BYTES);
+  }
+
+  /** The two cells hold the same value (the same view row and column of two result sets). Bytes are compared as they are. */
+  sameCell(viewRow: number, colIndex: number, other: ArrowResultSet): boolean {
+    const mine = this.columns[colIndex], theirs = other.columns[colIndex];
+    if (mine.kind !== "binary" || theirs.kind !== "binary") return this.text(viewRow, colIndex) === other.text(viewRow, colIndex);
+    const a = this.raw(viewRow, mine.field) as Uint8Array | null, b = other.raw(viewRow, theirs.field) as Uint8Array | null;
+    if (!a || !b) return a === b;
+    if (a.length !== b.length || this.isTruncated(viewRow, colIndex) !== other.isTruncated(viewRow, colIndex)) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
   }
 
   /** A small preview can decode an Arrow UTF-8 prefix without materializing the whole cell. */
@@ -417,7 +446,7 @@ export class ArrowResultSet {
       const text = new TextDecoder().decode(bytes.subarray(start, stop), { stream: stop < end });
       return text.slice(0, maxChars);
     }
-    return formatValue(col, vec, i, this.vectors[b]).slice(0, maxChars);
+    return this.shownPhysical(row, colIndex)!.slice(0, maxChars);
   }
 
   /** The raw Arrow value of any field (hidden ones included) at a view row; null for SQL NULL. */
@@ -580,17 +609,6 @@ export class ArrowResultSet {
     return out;
   }
 
-  /** A binary cell's bytes as one hex literal; undefined for a column of another kind and for NULL. */
-  binaryPhysical(row: number, colIndex: number): string | undefined {
-    const col = this.columns[colIndex];
-    if (col.kind !== "binary") return undefined;
-    const [b, i] = this.locate(row);
-    const vec = this.vectors[b][col.field];
-    if (!vec.isValid(i)) return undefined;
-    const bytes = vec.get(i) as Uint8Array;
-    return hex(bytes, bytes.length);
-  }
-
   /** The bytes of a binary cell; 0 for NULL. */
   binaryLengthPhysical(row: number, colIndex: number): number {
     const col = this.columns[colIndex];
@@ -603,7 +621,7 @@ export class ArrowResultSet {
     const col = this.columns[colIndex];
     if (col.flagField == null) return false;
     const [b, i] = this.locate(row);
-    return this.vectors[b][col.flagField].get(i) === true;
+    return isCut(col, this.vectors[b], i);
   }
 
   /** Sort key: number | bigint | string | null. */
@@ -623,7 +641,7 @@ export class ArrowResultSet {
       case Type.Bool:
         return vec.get(i) ? 1 : 0;
       case Type.Binary:
-        return hex(vec.get(i) as Uint8Array, 16);
+        return hexStart(vec.get(i) as Uint8Array, 16);
       default: {
         const v = vec.get(i);
         return typeof v === "number" || typeof v === "bigint" || typeof v === "string" ? v : String(v);
@@ -658,7 +676,7 @@ export class ArrowResultSet {
       const cols = this.filterColumns?.filter((c) => c < this.columns.length) ?? this.columns.map((_, i) => i);
       for (let r = 0; r < this.rowCount; r++) {
         for (const c of cols) {
-          const t = this.textPhysical(r, c);
+          const t = this.shownPhysical(r, c);
           if (t != null && t.toLowerCase().includes(needle)) {
             rows.push(r);
             break;
@@ -730,6 +748,7 @@ export class ArrowResultSet {
   }
 }
 
+/** A value (not NULL) as text, whole. A binary value that the sidecar cut ends with "…"; a cut text's flag says it alone. */
 export function formatValue(col: ColumnModel, vec: Vector, i: number, row: Vector[]): string {
   switch (col.arrowTypeId) {
     case Type.Decimal:
@@ -747,8 +766,10 @@ export function formatValue(col: ColumnModel, vec: Vector, i: number, row: Vecto
     case Type.Bool:
       return vec.get(i) ? "1" : "0";
     case Type.Binary:
-    case Type.LargeBinary:
-      return hex(vec.get(i) as Uint8Array);
+    case Type.LargeBinary: {
+      const text = hexLiteral(vec.get(i) as Uint8Array);
+      return isCut(col, row, i) ? `${text}…` : text;
+    }
     case Type.Float: {
       const v = col.single ? shortestFloat32(vec.get(i) as number) : (vec.get(i) as number);
       return Number.isInteger(v) ? v.toFixed(1).replace(/\.0$/, "") : String(v);
@@ -758,6 +779,11 @@ export function formatValue(col: ColumnModel, vec: Vector, i: number, row: Vecto
       return typeof v === "string" ? v : String(v);
     }
   }
+}
+
+/** The sidecar sent only the start of cell `i` (`row` = the batch's vectors). */
+export function isCut(col: ColumnModel, row: Vector[], i: number): boolean {
+  return col.flagField != null && row[col.flagField]?.get(i) === true;
 }
 
 /** A class byte the sidecar does not define (a newer sidecar) reads as text: shown and sorted as the text it carries. */

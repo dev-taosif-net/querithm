@@ -115,7 +115,7 @@ export function GridConflictsDialog({ d }: { d: Extract<Dialog, { kind: "gridCon
                       return (
                         <tr key={ordinal}>
                           <td className="pr-3 text-muted">{col}</td>
-                          <td className="pr-3">{s.original(c.rowIndex, ordinal) ?? "NULL"}</td>
+                          <td className="pr-3">{s.original(c.rowIndex, ordinal, true) ?? "NULL"}</td>
                           <td className="pr-3 text-warn">{server ? (server.isNull ? "NULL" : server.text) : "?"}</td>
                           <td className="text-accent">{cell.isDefault ? "DEFAULT" : cell.value ?? "NULL"}</td>
                         </tr>

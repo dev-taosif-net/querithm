@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoisted(() => ({
-  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), setNull: vi.fn() },
+  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), setNull: vi.fn(), note: vi.fn((): string | undefined => undefined) },
   chart: { props: null as Record<string, unknown> | null },
   // True: the file was saved (exportResultSet says so; a cancelled save dialog gives false and no row-limit warning).
   exportResultSet: vi.fn(async (..._a: unknown[]) => true),
@@ -21,7 +21,7 @@ vi.mock("../ResultGrid", async (orig) => {
       grid.all.push(props as never);
       if (props.handleRef) {
         grid.props = props as never;
-        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, setNull: grid.setNull };
+        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, setNull: grid.setNull, copyNote: grid.note };
       }
       return <div data-testid="grid" />;
     },
@@ -62,7 +62,7 @@ import { stagings } from "../staging";
 import { stagingFor } from "../gridEdit";
 import { editInfo, makeBatch, ordersSet, registerExecution, view } from "./fixtures";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
-import { Int32, Utf8 } from "apache-arrow";
+import { Binary, Bool, Int32, Utf8 } from "apache-arrow";
 import { TabVisibleContext } from "../../app/tabVisibility";
 import { Profiler } from "react";
 import { PanelWidthContext } from "../../app/panelKit";
@@ -355,6 +355,44 @@ describe("ResultsPanel with data", () => {
     expect(useTabs.getState().tabs.tab1.compare).toBeUndefined();
   });
 
+  // Regression: both were compared by the text the grid draws, 64 bytes, so a change behind them was not marked.
+  it("compare tells binary values apart by all their bytes", async () => {
+    const images = (index: number, last: number, cut = false) => {
+      const set = new (ordersSet(index).constructor as typeof import("../model").ArrowResultSet)(index);
+      const same = new Uint8Array(100).fill(1);
+      const other = Uint8Array.from({ length: 100 }, (_, i) => (i === 99 ? last : 1));
+      set.append(makeBatch([
+        { name: "img", type: new Binary(), values: [other, same, null, null, same] },
+        { name: "img__truncated", type: new Bool(), values: [false, false, false, false, cut], meta: { "q:hidden": "flag", "q:of": "img" } },
+      ]));
+      set.finish(false);
+      return set;
+    };
+    setup([images(0, 1), images(1, 2, true)]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("tab", { name: /Result set 2/ }), { ctrlKey: true });
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(2));
+    const tone = (grid.props as { tone: (r: number, c: number) => string | null }).tone;
+    expect([0, 1, 2, 3, 4].map((r) => tone(r, 0))).toEqual(["changed", null, null, null, "changed"]);
+    expect(screen.getByText(/2 cells differ ·/)).toBeTruthy();
+  });
+
+  it("compare counts fewer rows when their binary values are long, and says how many", async () => {
+    const images = (index: number) => {
+      const set = new (ordersSet(index).constructor as typeof import("../model").ArrowResultSet)(index);
+      set.append(makeBatch([{ name: "img", type: new Binary(), values: Array.from({ length: 5 }, () => new Uint8Array(100)) }]));
+      set.finish(false);
+      vi.spyOn(set, "binaryLengthPhysical").mockReturnValue(6 * 1024 * 1024);
+      return set;
+    };
+    setup([images(0), images(1)]);
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("tab", { name: /Result set 2/ }), { ctrlKey: true });
+    await waitFor(() => expect(screen.getByText(/No differences in the first 3 rows/)).toBeTruthy());
+  });
+
   it("compare starts from a chip's menu (Shift+F10)", async () => {
     useExecutions.setState({ views: { e0: view("e0"), e1: view("e1") } });
     registerExecution("e0", ordersSet(0));
@@ -565,6 +603,10 @@ describe("ResultsPanel with data", () => {
       expect(grid.copy).toHaveBeenLastCalledWith(format);
       await waitFor(() => expect(toast).toHaveBeenCalledWith("success", said));
     }
+    // A shortened value: no plain success.
+    grid.note.mockReturnValueOnce("1 value is copied only in part.");
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(toast).toHaveBeenLastCalledWith("warn", "Copied to clipboard. 1 value is copied only in part."));
     grid.copy.mockReturnValue(null);
     fireEvent.click(screen.getByRole("button", { name: "Copy" }));
     await waitFor(() => expect(toast).toHaveBeenCalledWith("info", "Select cells, rows or columns first."));
@@ -590,7 +632,7 @@ describe("ResultsPanel with data", () => {
     act(() => (grid.props as { onStatsChange: (s: unknown) => void }).onStatsChange({ count: 5, nullCount: 1, distinct: 4, numericCount: 4, sum: 150, avg: 37.5, min: 10, max: 50 }));
     const line = document.querySelector("[data-q-selection-stats]") as HTMLElement;
     expect(line.textContent).toBe("Count 5·NULL 1·Distinct 4·Sum ≈ 150·Avg ≈ 37.5·Min 10·Max 50");
-    act(() => (grid.props as { onStatsChange: (s: unknown) => void }).onStatsChange({ count: 60_000, sampled: true, nullCount: 2, distinct: 3, numericCount: 0, sum: 0, avg: 0, min: 0, max: 0 }));
+    act(() => (grid.props as { onStatsChange: (s: unknown) => void }).onStatsChange({ count: 60_000, read: 50_000, sampled: true, nullCount: 2, distinct: 3, numericCount: 0, sum: 0, avg: 0, min: 0, max: 0 }));
     expect((document.querySelector("[data-q-selection-stats]") as HTMLElement).textContent).toContain("NULL ≈ 2");
     expect(screen.getByText("first 50,000 cells")).toBeTruthy();
   });

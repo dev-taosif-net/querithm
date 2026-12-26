@@ -167,11 +167,25 @@ export function bytesToBase64(b: Uint8Array): string {
   return btoa(s);
 }
 
-/** "0x48656C…" for Copy: the whole value as one hex literal. */
+const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0").toUpperCase());
+
+/** "0x48656C…": the whole value as one hex literal. */
 export function hexLiteral(b: Uint8Array): string {
-  let s = "0x";
-  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, "0").toUpperCase();
-  return s;
+  if (b.length <= 64) {
+    let s = "0x";
+    for (let i = 0; i < b.length; i++) s += HEX[b[i]];
+    return s;
+  }
+  // Longer: one flat text. Joined pair by pair, a 64 KB value is a tree of 65,536 strings.
+  const out = new Uint8Array(2 + 2 * b.length);
+  out[0] = 0x30;
+  out[1] = 0x78;
+  for (let i = 0, j = 2; i < b.length; i++) {
+    const hi = b[i] >> 4, lo = b[i] & 15;
+    out[j++] = hi + (hi < 10 ? 48 : 55);
+    out[j++] = lo + (lo < 10 ? 48 : 55);
+  }
+  return new TextDecoder().decode(out);
 }
 
 /** "1,234 bytes (1.2 KB)". */

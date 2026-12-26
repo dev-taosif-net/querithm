@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
+import { Binary, Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
 import { forwardRef, Profiler, useImperativeHandle } from "react";
 import { createPortal } from "react-dom";
 
@@ -2127,7 +2127,10 @@ describe("editable grid", () => {
     expect((useUi.getState().dialogs[1] as { value: string }).value).toContain("Re-run the query to edit it");
     rpc.mockResolvedValueOnce({ value: "AA==", isBinary: true });
     await act(async () => P().onCellActivated([1, 2]));
-    expect((useUi.getState().dialogs[2] as { value: string }).value).toContain("no longer available");
+    // Bytes behind the grid's limit are shown whole and not edited here; they are there, so nothing says "re-run".
+    const bytes = useUi.getState().dialogs[2] as { value: string; onSave?: unknown };
+    expect(bytes.value).toBe("0x00\n\n— The grid holds only the start of this binary value: change it with an UPDATE statement.");
+    expect(bytes.onSave).toBeUndefined();
     rpc.mockResolvedValueOnce({ value: "FULL" });
     await act(async () => P().onCellActivated([1, 2]));
     const d = useUi.getState().dialogs[3] as { value: string; onSave: (v: string) => void };
@@ -2223,8 +2226,16 @@ describe("editable grid", () => {
     });
     act(() => P().onGridSelectionChange({ current: { cell: [1, 0], range: { x: 1, y: 0, width: 1, height: 4 }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
     expect(ref.current!.copySelection(true)).toBe("name\nuno\ntwo\nlines\n" + "x".repeat(400) + "\nDEFAULT");
-    expect(ref.current!.copySelection("in")).toContain("IN ('uno', 'two\nlines'");
     expect(ref.current!.copySelection("markdown")).toContain("| name |");
+    // An IN list with the start of a shortened text would find other rows, or none: refused, as outside edit mode.
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy truncated cells");
+    const names = (height: number) => act(() => P().onGridSelectionChange({ current: { cell: [1, 0], range: { x: 1, y: 0, width: 1, height }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+    names(2);
+    expect(ref.current!.copySelection("in")).toContain("IN ('uno', 'two\nlines')");
+    // A staged value over the shortened one is whole.
+    act(() => void staging.setCell(ex(2), 1, { value: "tres" }, true)); // from the cell viewer, which read the full value
+    names(3);
+    expect(ref.current!.copySelection("in")).toContain("IN ('uno', 'two\nlines', 'tres')");
     act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(0) }));
     expect(ref.current!.copySelection(false)!.split("\t")).toHaveLength(4);
   });
@@ -3520,5 +3531,191 @@ describe("grid font", () => {
     const need = 13 * 0.6 * size + 2 * m.padding;
     expect(fits(Math.ceil(need))).toBe(true);
     expect(fits(Math.floor(need) - 1)).toBe(false);
+  });
+});
+
+/**
+ * A binary value over 64 bytes: the grid draws its start, everything else works with the whole value. Until 2026-12-26
+ * the drawn text was copied, duplicated, filled and opened for editing. Binary columns that can be edited: SQL Server
+ * binary / varbinary / image, PostgreSQL bytea, CockroachDB BYTES, MySQL / MariaDB / TiDB binary, varbinary and the blob
+ * types, DuckDB BLOB, Oracle RAW. SQLite's BLOB columns and Oracle's BLOB, LONG RAW and BFILE are locked, and
+ * ClickHouse and Cassandra have no grid edit.
+ */
+describe("ResultGrid: long binary values", () => {
+  const bytes = (n: number, first = 0) => Uint8Array.from({ length: n }, (_, i) => (i + first) & 255);
+  const hexOf = (b: Uint8Array) => `0x${[...b].map((x) => x.toString(16).padStart(2, "0").toUpperCase()).join("")}`;
+  const A = bytes(100), B = bytes(100, 7), SMALL = bytes(64);
+  /** id, img: 100 bytes, 100 other bytes, 64 bytes, a value the sidecar cut, NULL. */
+  function images(over: { values?: (Uint8Array | null)[]; cut?: boolean[] } = {}) {
+    const values = over.values ?? [A, B, SMALL, bytes(200), null];
+    const rs = new ArrowResultSet(0);
+    rs.append(makeBatch([
+      { name: "id", type: new Int32(), values: values.map((_, i) => i + 1), meta: { "q:pk": "1", "q:typeName": "int", "q:ordinal": "0" } },
+      { name: "img", type: new Binary(), values, meta: { "q:typeName": "varbinary", "q:ordinal": "1" } },
+      { name: "img__truncated", type: new Bool(), values: over.cut ?? values.map((_, i) => i === 3), meta: { "q:hidden": "flag", "q:of": "img" } },
+    ]));
+    rs.finish(false);
+    return rs;
+  }
+  const info = () => editInfo({
+    columns: [editInfo().columns[0], { ordinal: 1, column: "img", type: "varbinary(max)", nullable: true, hasDefault: false, generated: false, locked: false, lockReason: null, comparable: false, key: false }],
+  });
+  function setup(rs = images()) {
+    const staging = new GridStaging(info(), rs, "mssql");
+    const ref = handle();
+    render(<ResultGrid rs={rs} executionId="e1" staging={staging} handleRef={ref} />);
+    return { rs, staging, ref };
+  }
+  const ex = (row: number) => ({ kind: "existing" as const, row });
+  const select = (x: number, y: number, width: number, height: number) => act(() => P().onGridSelectionChange({
+    columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [x, y], range: { x, y, width, height }, rangeStack: [] },
+  }));
+  /** The dialog opened last. */
+  const dialog = () => useUi.getState().dialogs.at(-1) as unknown as { value: string; onSave?: (v: string) => void };
+  const DRAWN = `${hexOf(SMALL)}…`;
+
+  it("draws the first 64 bytes; Ctrl+C and the Copy button take all of them", () => {
+    const ref = handle();
+    render(<ResultGrid rs={images()} executionId="e1" handleRef={ref} />);
+    expect(cell(1, 0)).toMatchObject({ data: DRAWN, displayData: DRAWN, copyData: hexOf(A) }); // Glide's Ctrl+C reads copyData
+    expect(cell(1, 2)).toMatchObject({ displayData: hexOf(SMALL), copyData: hexOf(SMALL) });
+    expect(cell(1, 3)).toMatchObject({ copyData: `${hexOf(bytes(200))}…` }); // cut by the sidecar: still marked
+    select(1, 0, 1, 2);
+    expect(ref.current!.copySelection()).toBe(`${hexOf(A)}\n${hexOf(B)}`);
+    expect(ref.current!.copySelection("headers")).toBe(`img\n${hexOf(A)}\n${hexOf(B)}`);
+    expect(ref.current!.copySelection("markdown")).toContain(`| ${hexOf(A)} |`);
+  });
+
+  it("edit mode copies them whole too", () => {
+    const { ref } = setup();
+    expect(cell(1, 0)).toMatchObject({ data: DRAWN, displayData: DRAWN, copyData: hexOf(A) });
+    select(1, 0, 1, 2);
+    expect(ref.current!.copySelection()).toBe(`${hexOf(A)}\n${hexOf(B)}`);
+  });
+
+  it("opens in the viewer with every byte, never inline; saving a change keeps the rest of the value", async () => {
+    const { staging } = setup();
+    expect(cell(1, 0)).toMatchObject({ allowOverlay: false, readonly: false });
+    expect(cell(1, 2)).toMatchObject({ allowOverlay: true }); // drawn whole: the inline editor has it whole
+    await act(async () => P().onCellActivated([1, 0]));
+    expect(rpc).not.toHaveBeenCalled(); // the grid holds it
+    expect(dialog().value).toBe(hexOf(A));
+    act(() => dialog().onSave!(hexOf(A)));
+    expect(staging.hasChanges).toBe(false); // saved unchanged
+    act(() => dialog().onSave!(hexOf(A).replace(/63$/, "FF")));
+    expect(staging.cell(ex(0), 1).value).toBe(`${hexOf(A).slice(0, -2)}FF`);
+    expect(staging.problems()).toEqual([]);
+    // The staged value is as long: it opens in the viewer as well, and only its start is drawn, written into the page and
+    // shown as the old value; a copy has all of it.
+    expect(cell(1, 0)).toMatchObject({ allowOverlay: false, data: DRAWN, displayData: DRAWN, copyData: `${hexOf(A).slice(0, -2)}FF` });
+    act(() => P().onItemHovered({ kind: "cell", location: [1, 0], bounds: { x: 0, y: 0, width: 20, height: 22 } }));
+    expect(document.querySelector('[role="tooltip"]')!.textContent).toBe(`Was: ${DRAWN}`);
+  });
+
+  it("the fill handle and Duplicate copy every byte", () => {
+    const { staging } = setup();
+    act(() => P().onFillPattern({ patternSource: { x: 1, y: 0, width: 1, height: 1 }, fillDestination: { x: 1, y: 0, width: 1, height: 3 }, preventDefault: vi.fn() }));
+    expect([1, 2].map((r) => staging.cell(ex(r), 1).value)).toEqual([hexOf(A), hexOf(A)]);
+    act(() => void staging.undo());
+    let made: number[] = [];
+    act(() => void (made = staging.duplicateRows([ex(1)])));
+    expect(staging.cell({ kind: "inserted", index: made[0] }, 1).value).toBe(hexOf(B));
+    expect(staging.problems()).toEqual([]);
+  });
+
+  it("a value the sidecar cut is not edited, filled or duplicated, and each says why", async () => {
+    const { staging } = setup();
+    expect(staging.lockReason(ex(3), 1)).toBe("The grid holds only the start of this binary value: change it with an UPDATE statement");
+    act(() => P().onFillPattern({ patternSource: { x: 1, y: 3, width: 1, height: 1 }, fillDestination: { x: 1, y: 3, width: 1, height: 2 }, preventDefault: vi.fn() }));
+    expect(staging.hasChanges).toBe(false);
+    expect(useUi.getState().toasts.at(-1)?.text).toBe("Not filled: 1 cell whose source is a binary value that the grid holds only the start of (use an UPDATE statement).");
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(3) }));
+    act(() => P().onKeyDown({ key: "d", ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, preventDefault: vi.fn(), cancel: vi.fn() }));
+    expect(staging.cell({ kind: "inserted", index: 0 }, 1).value).toBeNull();
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "warn", text: "Not copied: 1 value that the grid holds only shortened. The new row has NULL or the column's default there." });
+    // NULL needs no value.
+    act(() => void staging.setCell(ex(3), 1, { value: null }, true));
+    expect(staging.cell(ex(3), 1)).toMatchObject({ value: null, staged: true });
+  });
+
+  it("an IN clause says what to do instead: a binary value can be copied, a shortened one opened", () => {
+    const ref = handle();
+    render(<ResultGrid rs={images()} executionId="e1" handleRef={ref} engine="mssql" />);
+    select(1, 0, 1, 1);
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy binary cells. Use Copy, or export the result.");
+    cleanup();
+    render(<ResultGrid rs={build()} executionId="e1" handleRef={ref} engine="mssql" />);
+    select(1, 2, 1, 1);
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy truncated cells: the grid holds only their start. Open the cell to read the full value.");
+  });
+
+  /**
+   * Ctrl+C or Ctrl+X with the focus in the grid; whether Glide, which listens on the window, gets it. Chromium sends the
+   * event to `target`: the focused element, or text selected elsewhere on the page.
+   */
+  const press = (type: "copy" | "cut", target: "grid" | "page" = "grid", focus = true) => {
+    const el = screen.getByTestId("glide");
+    el.tabIndex = 0;
+    if (focus) el.focus();
+    else el.blur();
+    const glide = vi.fn();
+    window.addEventListener(type, glide);
+    act(() => void (target === "grid" ? el : document.body).dispatchEvent(new Event(type, { bubbles: true, cancelable: true })));
+    window.removeEventListener(type, glide);
+    return glide.mock.calls.length === 1;
+  };
+  const WHY = "The selected values are too large to copy at once (more than 64 million characters). Select fewer cells";
+
+  it("a selection with too many bytes is refused with the reason, by the button, Ctrl+C and Ctrl+X", () => {
+    const { rs, ref } = setup();
+    vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(20 * 1024 * 1024);
+    select(1, 0, 1, 1);
+    expect(press("copy")).toBe(true); // 20 MB: Glide copies
+    select(0, 0, 2, 2);
+    expect(() => ref.current!.copySelection()).toThrow(`${WHY}, or export the result.`);
+    for (const [type, target] of [["copy", "grid"], ["cut", "grid"], ["copy", "page"], ["cut", "page"]] as const) {
+      useUi.setState({ toasts: [] });
+      expect(press(type, target)).toBe(false);
+      expect(useUi.getState().toasts).toMatchObject([{ kind: "error", text: `${WHY}, or export the result.` }]);
+    }
+    expect(press("copy", "page", false)).toBe(true); // the focus is elsewhere: not this grid's copy
+    select(0, 0, 1, 2); // the ids alone
+    expect(press("copy")).toBe(true);
+  });
+
+  it("values staged here count for that limit as they are now", () => {
+    const { rs, ref, staging } = setup();
+    const lengths = vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(100);
+    const long = "x".repeat(23 * 1024 * 1024);
+    act(() => staging.setCells([0, 1, 2].map((r) => ({ ref: ex(r), ordinal: 1, cell: { value: long } }))));
+    select(1, 0, 1, 2);
+    expect(ref.current!.copyNote!()).toBeUndefined();
+    expect(press("copy")).toBe(true); // 46 million
+    select(1, 0, 1, 3);
+    expect(() => ref.current!.copySelection()).toThrow(`${WHY}.`); // an export has no staged values: not offered
+    expect(press("copy")).toBe(false);
+    // The other way round: large values that are NULL now.
+    lengths.mockReturnValue(20 * 1024 * 1024);
+    act(() => staging.setCells([0, 1, 2].map((r) => ({ ref: ex(r), ordinal: 1, cell: { value: null } }))));
+    expect(ref.current!.copySelection()).toBe("NULL\nNULL\nNULL");
+    expect(press("copy")).toBe(true);
+  });
+
+  it("a copy of a shortened value says that it is only the start, in and outside edit mode", () => {
+    const one = "1 value is copied only in part: the grid holds its start. Open a cell to read its full value.";
+    const ref = handle();
+    render(<ResultGrid rs={build()} executionId="e1" handleRef={ref} />);
+    select(1, 0, 1, 2);
+    expect(ref.current!.copyNote!()).toBeUndefined();
+    select(0, 0, 2, 3); // with the text that the sidecar cut
+    expect(ref.current!.copyNote!()).toBe(one);
+    expect(press("copy")).toBe(true); // copied, and said
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "warn", text: one });
+    cleanup();
+    const { staging, ref: edit } = setup(images({ cut: [true, false, false, true, false] }));
+    select(1, 0, 1, 5);
+    expect(edit.current!.copyNote!()).toBe("2 values are copied only in part: the grid holds their start. Open a cell to read its full value.");
+    act(() => void staging.setCell(ex(3), 1, { value: null }, true));
+    expect(edit.current!.copyNote!()).toBe(one);
   });
 });

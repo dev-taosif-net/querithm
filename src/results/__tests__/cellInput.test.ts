@@ -92,6 +92,7 @@ describe("validateCellInput", () => {
     bad("varbinary(4)", "0xDEADBEEF00", "mssql");
     bad("binary(2)", "0x010203", "mssql");
     ok("varbinary(max)", "0x" + "00".repeat(9000), "mssql");
+    ok("varbinary(max)", "0x" + "aF".repeat(5_000_000), "mssql"); // 5 MB: the check once ran out of stack here
     ok("money", "-1234.5678", "mssql");
     bad("smallmoney", "not-a-number", "mssql");
     ok("double precision", "Infinity", "pg");

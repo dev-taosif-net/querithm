@@ -17,8 +17,8 @@ import { ask, toast } from "../store/ui";
 import { useDismiss } from "../app/dismiss";
 import { envColor, envLabel, useProfiles } from "../store/profiles";
 import { knownEngine } from "../engines";
-import { MAX_DUPLICATE, stagings, type GridStaging } from "./staging";
-import { applyChanges, scheduleTokens, stagingFor } from "./gridEdit";
+import { stagings, type GridStaging } from "./staging";
+import { applyChanges, duplicateRows, scheduleTokens, stagingFor } from "./gridEdit";
 import { setChartSpec, setResultChart } from "./resultViews";
 import type { ChartSpec } from "../charts/chartSpec";
 import { Icon, type IconName } from "../app/icons";
@@ -329,11 +329,13 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   const copy = async (format: CopyFormat | boolean) => {
     try {
       const text = handle.current?.copySelection(format);
+      const part = handle.current?.copyNote?.();
       if (text == null) return toast("info", "Select cells, rows or columns first.");
       await navigator.clipboard.writeText(text);
       const msg = format === "in" ? "Copied as IN clause." : format === "markdown" ? "Copied as Markdown table." : format === true || format === "headers" ? "Copied with headers." : "Copied to clipboard.";
-      // A cut-off result set: the copy holds the rows that were fetched, and the user is told so.
-      toast(rs?.truncated ? "warn" : "success", rs?.truncated ? `${msg} The row limit cut this result set; the copy holds the fetched rows only.` : msg);
+      // A cut-off result set: the copy holds the rows that were fetched, and the user is told so. The same for a shortened value.
+      const lacks = [rs?.truncated ? "The row limit cut this result set; the copy holds the fetched rows only." : "", part ?? ""].filter(Boolean);
+      toast(lacks.length ? "warn" : "success", [msg, ...lacks].join(" "));
     } catch (error) {
       toast("error", error instanceof Error ? error.message : "Could not copy the selection.");
     }
@@ -671,11 +673,11 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   );
 }
 
-/** Two cells differ (compare): same view row and column, different text; a row or column only one side has differs. */
+/** Two cells differ (compare): same view row and column, different value; a row or column only one side has differs. */
 function differs(a: ArrowResultSet, b: ArrowResultSet, row: number, col: number): boolean {
   // Either side can be the shorter one (the footer count runs to the longer set's rows): read neither past its end.
   if (row >= a.visibleRows || col >= a.columns.length || row >= b.visibleRows || col >= b.columns.length) return true;
-  return a.text(row, col) !== b.text(row, col);
+  return !a.sameCell(row, col, b);
 }
 
 function compareCaption(tab: TabState, rs: ArrowResultSet): string {
@@ -831,17 +833,23 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
 /** The edit hint's tooltip: every way to NULL, and how the word NULL can still be saved as text. */
 const NULL_HINT = displayKeys("Ctrl+0, Delete or the ⋯ menu set the selected cells to NULL. Typing NULL in a cell sets NULL too, and clearing a number, date or similar cell sets NULL (a text cell keeps an empty text). The cell viewer keeps the word NULL as text: Shift+Enter opens it on any cell, and multi-line, long, XML and JSON values always open in it.");
 
-/** How many cells differ, over the first 2,000 rows (read once per version of either side, not per render). */
+/** How many cells differ, over the first 2,000 rows, fewer with long binary values (read once per version of either side, not per render). */
 const COMPARE_COUNT_ROWS = 2000;
+/** Bytes are compared whole; 2,000 values of 64 KB took about 400 ms on a busy machine. */
+const COMPARE_COUNT_BYTES = 16 * 1024 * 1024;
 function CompareCount({ a, b }: { a: ArrowResultSet; b: ArrowResultSet }) {
-  const diff = useMemo(() => {
-    let n = 0;
-    const rows = Math.min(Math.max(a.visibleRows, b.visibleRows), COMPARE_COUNT_ROWS);
-    for (let r = 0; r < rows; r++) for (let c = 0; c < a.columns.length; c++) if (differs(a, b, r, c)) n++;
-    return n;
+  const all = Math.max(a.visibleRows, b.visibleRows);
+  const { diff, rows } = useMemo(() => {
+    let diff = 0, rows = 0, bytes = 0;
+    const binary = a.columns.flatMap((c, i) => (c.kind === "binary" ? [i] : []));
+    for (; rows < Math.min(all, COMPARE_COUNT_ROWS) && bytes < COMPARE_COUNT_BYTES; rows++) {
+      for (let c = 0; c < a.columns.length; c++) if (differs(a, b, rows, c)) diff++;
+      if (rows < a.visibleRows) for (const c of binary) bytes += a.binaryLengthPhysical(a.physicalRow(rows), c);
+    }
+    return { diff, rows };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [a, b, a.version, b.version, a.viewVersion, b.viewVersion]);
-  const capped = Math.max(a.visibleRows, b.visibleRows) > COMPARE_COUNT_ROWS ? ` in the first ${fmt(COMPARE_COUNT_ROWS)} rows` : "";
+  const capped = rows < all ? ` in the first ${fmt(rows)} rows` : "";
   return <span className="truncate">{diff ? `${fmt(diff)} ${diff === 1 ? "cell differs" : "cells differ"}${capped}` : `No differences${capped}`} · rows compared by position</span>;
 }
 
@@ -862,7 +870,7 @@ function StatsLine({ stats }: { stats: SelectionStats }) {
           {sep}<span>Max {v(formatStatNumber(stats.max))}</span>
         </>
       )}
-      {stats.sampled && <>{sep}<span title="Statistics read the first 50,000 cells of the selection">first 50,000 cells</span></>}
+      {stats.sampled && <>{sep}<span title={`Statistics read the first ${stats.read.toLocaleString("en-US")} cells of the selection`}>first {stats.read.toLocaleString("en-US")} cells</span></>}
     </span>
   );
 }
@@ -1003,9 +1011,8 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
   const duplicate = () => {
     const rows = selected();
     if (!rows.length) return toast("info", "Select the rows to duplicate first (click a row number).");
-    const made = staging.duplicateRows(rows);
+    const made = duplicateRows(staging, rows);
     if (made.length) handle.current?.revealRow?.({ kind: "inserted", index: made[0] });
-    if (rows.length > made.length && made.length === MAX_DUPLICATE) toast("info", `Duplicated the first ${MAX_DUPLICATE.toLocaleString("en-US")} rows.`);
   };
   const remove = () => {
     const rows = selected();

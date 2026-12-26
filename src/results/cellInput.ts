@@ -239,7 +239,7 @@ export function validateCellInput(type: string, text: string, engine: Engine): s
       const pgHex = rules.byteaHex && name === "bytea";
       const t = text.trim();
       const prefix = /^0x/i.test(t) || (pgHex && /^\\x/i.test(t)) ? 2 : -1;
-      if (prefix < 0 || !/^([0-9a-f]{2})*$/i.test(t.slice(prefix))) return pgHex ? "Use 0x or \\x followed by hex digits" : "Use 0x followed by hex digits";
+      if (prefix < 0 || t.length % 2 !== 0 || /[^0-9a-f]/i.test(t.slice(prefix))) return pgHex ? "Use 0x or \\x followed by hex digits" : "Use 0x followed by hex digits";
       const n = args[0];
       return (name === "binary" || name === "varbinary") && n && (t.length - prefix) / 2 > n ? `Longer than ${n} bytes` : null;
     }

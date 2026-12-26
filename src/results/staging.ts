@@ -9,11 +9,13 @@ import { emptyIsNull, validateCellInput } from "./cellInput";
 export interface StagingSource {
   rowCount: number;
   columns: { ordinal: number; name: string; typeName: string; kind?: string }[];
+  /** The whole value as text. */
   textPhysical(row: number, col: number): string | null;
+  /** The value as the grid draws it: of a long binary value only the start. */
+  shownPhysical?(row: number, col: number): string | null;
+  /** The source has only the start of this value. */
   isTruncatedPhysical(row: number, col: number): boolean;
-  /** A binary cell's bytes as one hex literal (textPhysical shows the first 64); undefined for every other column. */
-  binaryPhysical?(row: number, col: number): string | undefined;
-  /** How many bytes that cell has. */
+  /** The bytes of a binary cell; 0 for NULL and for every other column. */
   binaryLengthPhysical?(row: number, col: number): number;
 }
 
@@ -97,15 +99,24 @@ const CELL_COST = 16;
 /** The characters an undo step holds (its staged texts plus CELL_COST per cell or deleted row). */
 function snapshotChars(s: StateSnapshot): number {
   let n = s.deleted.length * CELL_COST;
+  // A fill puts one long text into many cells: it is held once, so it counts once.
+  const long = new Set<string>();
   const cells = (list: [number, Cell][]) => {
-    for (const [, c] of list) n += CELL_COST + (c.value?.length ?? 0);
+    for (const [, { value }] of list) {
+      n += CELL_COST;
+      if (value == null || (value.length > 1000 && long.has(value))) continue;
+      if (value.length > 1000) long.add(value);
+      n += value.length;
+    }
   };
-  for (const [, list] of s.edits) cells(list);
-  for (const r of s.inserted) cells(r.values);
+  for (const [, list] of s.edits) if (n <= MAX_UNDO_CHARS) cells(list); // past the limit no more texts are compared
+  for (const r of s.inserted) if (n <= MAX_UNDO_CHARS) cells(r.values);
   return n;
 }
 /** Rows one Duplicate copies at most. */
 export const MAX_DUPLICATE = 1000;
+/** Why a binary value that the sidecar cut is not edited: the cell viewer writes text, and such a value can have megabytes. */
+export const CUT_BINARY = "The grid holds only the start of this binary value: change it with an UPDATE statement";
 export const CHANGED_ON_SERVER = "This row changed on the server after the query ran (or it was deleted). Re-run the query to edit it.";
 
 export class GridStaging {
@@ -186,7 +197,10 @@ export class GridStaging {
 
   private changed() {
     if (this.batching) return; // `batch` tells once, at its end: a paste of 50,000 rows told 50,001 times
-    if (this.whole.size && !this.hasChanges) this.whole.clear(); // nothing left to check with them
+    if (!this.hasChanges) {
+      this.whole.clear(); // nothing left to check with them
+      this.lastCheck = undefined;
+    }
     this.version++;
     this.listeners.forEach((l) => l());
   }
@@ -206,17 +220,28 @@ export class GridStaging {
 
   // ------------------------------------------------------------------------------------------ reading
 
-  /** The value the row has on the server as far as the grid knows (Arrow, or an earlier apply). */
-  original(row: number, ordinal: number): string | null {
+  /** The value the row has on the server as far as the grid knows (Arrow, or an earlier apply). `shown`: {@link StagingSource.shownPhysical}. */
+  original(row: number, ordinal: number, shown = false): string | null {
     const ov = this.applied.get(row);
     if (ov?.has(ordinal)) return ov.get(ordinal)!;
     if (row >= this.src.rowCount) return this.committed[row - this.src.rowCount]?.values.get(ordinal) ?? null;
     const ci = this.colIndex.get(ordinal);
-    return ci == null ? null : this.src.textPhysical(row, ci);
+    if (ci == null) return null;
+    return shown && this.src.shownPhysical ? this.src.shownPhysical(row, ci) : this.src.textPhysical(row, ci);
   }
 
-  /** The staged value if there is one, else the original. */
-  cell(ref: RowRef, ordinal: number): Cell & { staged: boolean; unknown?: boolean } {
+  /** The row's original value is `value`. The whole text of a binary value is built only when it is as long. */
+  private isOriginal(row: number, ordinal: number, value: string | null): boolean {
+    const shown = this.original(row, ordinal, true);
+    if (value == null || shown == null) return value === shown;
+    const ci = this.colIndex.get(ordinal);
+    if (ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal) && this.src.columns[ci].kind === "binary"
+      && this.src.binaryLengthPhysical && value.length !== 2 + 2 * this.src.binaryLengthPhysical(row, ci)) return false;
+    return value === this.original(row, ordinal);
+  }
+
+  /** The staged value if there is one, else the original; `shown`: that one as the grid draws it, for drawing alone. */
+  cell(ref: RowRef, ordinal: number, shown = false): Cell & { staged: boolean; unknown?: boolean } {
     if (ref.kind === "inserted") {
       const r = this.insertedRow(ref.index);
       const c = r?.values.get(ordinal);
@@ -227,7 +252,7 @@ export class GridStaging {
     const staged = this.edits.get(ref.row)?.get(ordinal);
     if (staged) return { ...staged, staged: true };
     const committed = ref.row >= this.src.rowCount ? this.committed[ref.row - this.src.rowCount] : undefined;
-    return { value: this.original(ref.row, ordinal), staged: false, unknown: committed?.unknown.has(ordinal) };
+    return { value: this.original(ref.row, ordinal, shown), staged: false, unknown: committed?.unknown.has(ordinal) };
   }
 
   private insertedRow(index: number): InsertedRow | undefined {
@@ -269,7 +294,7 @@ export class GridStaging {
     if (col.locked) return col.lockReason ?? "Read-only column";
     if (this.keyTruncated(ref.row)) return "The row's key is shortened in the grid, so the row cannot be matched";
     if (!fullValue && this.isTruncated(ref.row, ordinal) && !this.edits.get(ref.row)?.has(ordinal))
-      return "The value is shortened in the grid; open it in the cell viewer to edit the full value";
+      return this.src.columns[this.colIndex.get(ordinal)!].kind === "binary" ? CUT_BINARY : "The value is shortened in the grid; open it in the cell viewer to edit the full value";
     return null;
   }
 
@@ -278,9 +303,34 @@ export class GridStaging {
    * whole: a value shown shortened, or one the server generated on an earlier apply and the grid never read back.
    */
   copyable(ref: RowRef, ordinal: number): Cell | undefined {
+    if (this.isCut(ref, ordinal)) return undefined;
     const c = this.cell(ref, ordinal);
-    if (c.unknown || (ref.kind === "existing" && !c.staged && this.isTruncated(ref.row, ordinal))) return undefined;
+    if (c.unknown) return undefined;
     return c.isDefault ? { value: null, isDefault: true } : { value: c.value };
+  }
+
+  /** The value this cell shows is one the grid holds only the start of. */
+  isCut(ref: RowRef, ordinal: number): boolean {
+    return ref.kind === "existing" && !this.edits.get(ref.row)?.has(ordinal) && this.isTruncated(ref.row, ordinal);
+  }
+
+  /** The row is as the server sent it: nothing staged in it and nothing applied to it. */
+  isUntouched(ref: RowRef): boolean {
+    return ref.kind === "existing" && ref.row < this.src.rowCount && !this.edits.has(ref.row) && !this.applied.has(ref.row);
+  }
+
+  /**
+   * The characters of a cell's text for the size limit of a copy: of a value staged or applied here, and of a binary one.
+   * 0 for every other value that the server sent: counting its characters would read it.
+   */
+  copySize(ref: RowRef, ordinal: number): number {
+    if (ref.kind === "inserted") return this.insertedRow(ref.index)?.values.get(ordinal)?.value?.length ?? 0;
+    const staged = this.edits.get(ref.row)?.get(ordinal);
+    if (staged) return staged.value?.length ?? 0;
+    const ov = this.applied.get(ref.row);
+    if (ov?.has(ordinal) || ref.row >= this.src.rowCount) return this.original(ref.row, ordinal)?.length ?? 0;
+    const ci = this.colIndex.get(ordinal);
+    return ci == null ? 0 : 2 * (this.src.binaryLengthPhysical?.(ref.row, ci) ?? 0);
   }
 
   /** The row's value is one the grid holds only shortened; not once an apply wrote it (the grid knows that one whole). */
@@ -381,7 +431,7 @@ export class GridStaging {
   toNull(cells: readonly { ref: RowRef; ordinal: number }[]): { ref: RowRef; ordinal: number; cell: Cell }[] {
     const out: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
     for (const { ref, ordinal } of cells) {
-      const now = this.cell(ref, ordinal);
+      const now = this.cell(ref, ordinal, true);
       if (now.value != null || now.isDefault || now.unknown || this.lockReason(ref, ordinal, true) != null) out.push({ ref, ordinal, cell: { value: null } });
     }
     return out;
@@ -408,7 +458,7 @@ export class GridStaging {
     if (ref.kind === "inserted") {
       this.insertedRow(ref.index)?.values.set(ordinal, next);
     } else {
-      const same = !next.isDefault && next.value === this.original(ref.row, ordinal);
+      const same = !next.isDefault && this.isOriginal(ref.row, ordinal, next.value);
       let m = this.edits.get(ref.row);
       if (same) {
         m?.delete(ordinal);
@@ -431,8 +481,14 @@ export class GridStaging {
   private cellError(ref: RowRef, col: EditColumn, c: Cell): string | null {
     if (c.isDefault) return ref.kind === "existing" ? "DEFAULT is only allowed on new rows" : null;
     if (c.value == null) return col.nullable ? null : `${col.column} does not allow NULL`;
-    return validateCellInput(col.type ?? "", c.value, this.engine);
+    // A fill writes one value into many cells of a column: a long one is read once, not once a cell.
+    const last = this.lastCheck;
+    if (last && last.value === c.value && last.type === col.type) return last.error;
+    const error = validateCellInput(col.type ?? "", c.value, this.engine);
+    if (c.value.length > 1000) this.lastCheck = { value: c.value, type: col.type, error };
+    return error;
   }
+  private lastCheck?: { value: string; type: EditColumn["type"]; error: string | null };
 
   private revalidate() {
     this.errors.clear();
@@ -475,12 +531,18 @@ export class GridStaging {
     this.changed();
   }
 
+  /** The values that the last {@link duplicateRows} left out because the grid holds only their start. */
+  notCopied = 0;
+  /** The last {@link duplicateRows} stopped at its limit of characters. */
+  duplicateCut = false;
+
   /**
    * Copies rows into new rows (one undo step) and returns their indexes among inserted rows. Server-generated and
    * locked columns are left to the server; a key column is never copied (it would collide): DEFAULT when it has one,
-   * else empty so validation asks for a new value. A value the grid holds only shortened is not copied either.
+   * else empty so validation asks for a new value. A value the grid holds only shortened is not copied either
+   * (`notCopied` counts them, for the notice). It stops before the copies hold more than `maxChars` characters, one row at least.
    */
-  duplicateRows(refs: RowRef[]): number[] {
+  duplicateRows(refs: RowRef[], maxChars = Infinity): number[] {
     if (!this.canInsert) return [];
     const seen = new Set<string>();
     const src = refs.filter((r) => {
@@ -489,9 +551,14 @@ export class GridStaging {
       seen.add(k);
       return true;
     }).slice(0, MAX_DUPLICATE);
+    this.notCopied = 0;
+    this.duplicateCut = false;
     if (!src.length) return [];
     // Read every source cell first: the copies are appended to `inserted`, which inserted-row refs index into.
-    const copies = src.map((ref) => {
+    const copies: Map<number, Cell>[] = [];
+    let chars = 0;
+    for (const ref of src) {
+      let notCopied = 0;
       const values = new Map<number, Cell>();
       for (const col of this.edit.columns) {
         const o = col.ordinal;
@@ -500,10 +567,18 @@ export class GridStaging {
           values.set(o, col.hasDefault ? { value: null, isDefault: true } : { value: null });
           continue;
         }
-        values.set(o, this.copyable(ref, o) ?? (col.hasDefault ? { value: null, isDefault: true } : { value: null }));
+        const copy = this.copyable(ref, o);
+        if (!copy && this.isCut(ref, o)) notCopied++;
+        chars += copy?.value?.length ?? 0;
+        values.set(o, copy ?? (col.hasDefault ? { value: null, isDefault: true } : { value: null }));
       }
-      return values;
-    });
+      if (chars > maxChars && copies.length) {
+        this.duplicateCut = true;
+        break;
+      }
+      copies.push(values);
+      this.notCopied += notCopied;
+    }
     return this.batch(() => copies.map((values) => this.addRow(values)));
   }
 
@@ -684,11 +759,11 @@ export class GridStaging {
     return bytes;
   }
 
-  /** What the lost-update check compares the server's value with. */
+  /** What the lost-update check compares the server's value with: the whole one of a value that the source has only the start of. */
   private checked(row: number, ordinal: number): GridValue {
     const ci = this.colIndex.get(ordinal);
     const shown = ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal);
-    const whole = shown ? this.whole.get(`${row}:${ordinal}`)?.value ?? this.src.binaryPhysical?.(row, ci) : undefined;
+    const whole = shown ? this.whole.get(`${row}:${ordinal}`)?.value : undefined;
     return gridValue({ value: whole ?? this.original(row, ordinal) });
   }
 

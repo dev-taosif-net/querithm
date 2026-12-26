@@ -14,9 +14,9 @@ vi.mock("../../store/ui", () => ({ ask: (make: (r: (v: unknown) => void) => unkn
 import { useExecutions } from "../../store/executions";
 import { useProfiles } from "../../store/profiles";
 import { useTabs } from "../../store/tabs";
-import { applyChanges, editInfo as getEditInfo, ensureTokens, MAX_VALUE_BYTES, resolvePendingEdits, reviewChanges, scheduleTokens, stagingFor } from "../gridEdit";
+import { applyChanges, duplicateRows, editInfo as getEditInfo, ensureTokens, MAX_VALUE_BYTES, resolvePendingEdits, reviewChanges, scheduleTokens, stagingFor } from "../gridEdit";
 import { executionData } from "../model";
-import { stagingKey, stagings } from "../staging";
+import { stagingKey, stagings, type GridStaging } from "../staging";
 import { editInfo, ordersSet, registerExecution, view } from "./fixtures";
 
 const EX = "ex1";
@@ -109,6 +109,23 @@ describe("ensureTokens", () => {
     rpc.mockResolvedValue({ tokens: ["t"] });
     await Promise.all([ensureTokens(EX, staging), ensureTokens(EX, staging)]);
     expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("Duplicate says what it left out: rows past its limits, and values the grid holds only shortened", () => {
+    setup();
+    const refs = Array.from({ length: 1001 }, (_, i) => ex(i));
+    const said = (made: number, over: Partial<GridStaging>) => {
+      toast.mockClear();
+      const staging = { duplicateRows: vi.fn(() => refs.slice(0, made).map((r) => r.row)), duplicateCut: false, notCopied: 0, ...over };
+      expect(duplicateRows(staging as unknown as GridStaging, refs)).toHaveLength(made);
+      expect(staging.duplicateRows).toHaveBeenCalledWith(refs, MAX_VALUE_BYTES);
+      return toast.mock.calls;
+    };
+    expect(said(3, {})).toEqual([]); // deleted rows among them: nothing to say
+    expect(said(1000, {})).toEqual([["info", "Duplicated the first 1,000 rows."]]);
+    expect(said(7, { duplicateCut: true })).toEqual([["info", "Duplicated the first 7 rows: together they hold as much as one Apply can send."]]);
+    expect(said(2, { notCopied: 3 })).toEqual([["warn", "Not copied: 3 values that the grid holds only shortened. The new rows have NULL or the column's default there."]]);
+    expect(said(0, { notCopied: 3 })).toEqual([]);
   });
 
   it("scheduleTokens debounces and reports failures as a toast", async () => {
@@ -205,7 +222,7 @@ describe("a value the grid holds only shortened", () => {
   it("binary cells that the grid holds whole count too: they go as hex, two bytes for one", async () => {
     const { rs, staging } = setup("duckDb", "dev", null);
     rs.columns[1].kind = "binary";
-    vi.spyOn(rs, "binaryPhysical").mockReturnValue("0xAB");
+    vi.spyOn(rs, "textPhysical").mockReturnValue("0xAB");
     vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(MAX_VALUE_BYTES / 4); // two rows fill the request, their "0x" is over
     staging.toggleDelete([ex(0)]);
     answer(null);

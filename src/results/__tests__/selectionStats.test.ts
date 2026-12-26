@@ -6,7 +6,17 @@ describe("selection statistics", () => {
     const read = vi.fn(() => "2");
     const result = selectionStats({ columns: CompactSelection.fromSingleSelection(0), rows: CompactSelection.empty() }, 1_000_000, ["number"], read);
     expect(read).toHaveBeenCalledTimes(50_000);
-    expect(result).toMatchObject({ count: 1_000_000, sampled: true, sum: 100_000 });
+    expect(result).toMatchObject({ count: 1_000_000, sampled: true, read: 50_000, sum: 100_000 });
+  });
+  it("tells binary values apart by all their bytes, and says how many it read when they are long", () => {
+    const column = { columns: CompactSelection.fromSingleSelection(0), rows: CompactSelection.empty() };
+    const start = `0x${"AB".repeat(64)}`;
+    expect(selectionStats(column, 3, ["binary"], (r) => `${start}0${r}`)).toMatchObject({ count: 3, distinct: 3, sampled: false, read: 3 });
+    const long = "x".repeat(1_000_000);
+    const read = vi.fn(() => long);
+    expect(selectionStats(column, 1000, ["binary"], read)).toMatchObject({ count: 1000, sampled: true, read: 5 });
+    expect(read).toHaveBeenCalledTimes(5);
+    expect(selectionStats(column, 10, ["text"], read)).toMatchObject({ sampled: false, read: 10 });
   });
   it("does not interpret text identifiers as numeric values", () => {
     const read = vi.fn(() => "00123");

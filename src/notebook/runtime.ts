@@ -330,7 +330,7 @@ function liveOutput(cell: CellState): SavedOutput | undefined {
   if (!rs?.columns.length) return cell.saved;
   const cols = rs.columns.slice(0, 50);
   const rows: (string | null)[][] = [];
-  for (let r = 0; r < Math.min(rs.rowCount, 1_000); r++) rows.push(cols.map((_, c) => rs.textPhysical(r, c)));
+  for (let r = 0; r < Math.min(rs.rowCount, 1_000); r++) rows.push(cols.map((_, c) => rs.shownPhysical(r, c)));
   return capOutput(cols.map((c) => c.name), rows, rs.rowCount);
 }
 

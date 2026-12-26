@@ -23,6 +23,8 @@ const { saveChunks, saved, toast, flags, workers } = vi.hoisted(() => {
   };
 });
 const cancelNext = vi.hoisted(() => ({ value: false }));
+/** What the worker's "done" says the file does not hold whole. */
+const lacking = vi.hoisted(() => ({ value: {} as { shortened?: number; cut?: number } }));
 vi.mock("../../app/saveBytes", () => ({ saveChunks }));
 vi.mock("../../store/ui", () => ({ toast }));
 vi.mock("../../ipc/transport", () => ({ get isTauri() { return flags.isTauri; } }));
@@ -52,7 +54,7 @@ vi.mock("../export.worker?worker", () => ({
         else if (this.mode === "emptyCrash") this.onerror?.({ message: "" });
         else if (this.mode === "msgErr") this.onmessageerror?.();
         else if (this.sent < 2) this.onmessage?.({ data: { chunk: this.sent++ === 0 ? new Uint8Array([1, 2]) : new Uint8Array([3]) } });
-        else this.onmessage?.({ data: { done: true } });
+        else this.onmessage?.({ data: { done: true, ...lacking.value } });
       });
     }
     terminate() {
@@ -70,6 +72,7 @@ beforeEach(() => {
   saveChunks.mockClear();
   saved.length = 0;
   cancelNext.value = false;
+  lacking.value = {};
   toast.mockClear();
   workers.length = 0;
   flags.isTauri = true;
@@ -112,6 +115,25 @@ describe("exportResultSet", () => {
     await exportResultSet(ordersSet(), "tsv", "n");
     expect(toast).not.toHaveBeenCalled();
     expect(workers).toHaveLength(0); // a cancelled dialog formats nothing: the worker starts on the first pull
+  });
+
+  it("says which values the file does not hold whole, in the app and in the browser", async () => {
+    const part = (n: string) => `${n} in the file only in part: a result holds only the start of a very long value. Open its cell to read all of it.`;
+    lacking.value = { shortened: 1, cut: 0 };
+    await exportResultSet(ordersSet(), "csv", "n");
+    expect(toast).toHaveBeenLastCalledWith("warn", `Exported 3 rows to /tmp/out.csv. ${part("1 value is")}`);
+    lacking.value = { shortened: 1200, cut: 2 };
+    const both = `${part("1,200 values are")} 2 values are longer than the 32,767 characters an Excel cell holds and were cut; CSV, TSV and JSON have no such limit.`;
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
+    expect(toast).toHaveBeenLastCalledWith("warn", `Exported 2 result sets (6 rows) to /tmp/out.csv. ${both}`);
+    flags.isTauri = false;
+    toast.mockClear();
+    await exportResultSet(ordersSet(), "xlsx", "n");
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
+    expect(toast.mock.calls).toEqual([["warn", both], ["warn", both]]);
+    lacking.value = {};
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
+    expect(toast).toHaveBeenCalledTimes(2);
   });
 
   it("two tabs with the same title export their own rows; the same set clicked twice builds once (busy feedback)", async () => {
