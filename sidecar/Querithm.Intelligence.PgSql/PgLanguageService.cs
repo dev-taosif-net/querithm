@@ -77,6 +77,7 @@ public sealed class PgLanguageService : IDialectService
             if (flagReadingChanges && ChangesReading(words, standardStrings, 0))
                 Add("readingChanged", "This statement can change standard_conforming_strings, which decides how the server reads backslashes in the statements after it, so they could not be checked for destructive statements.", words[0].Line);
             scan.Statement(words, Add, "");
+            if (PgRoutineBody.First(words) is { } first) scan.Statement(first, Add, "");
         }
         // One batch per statement: Npgsql would split them anyway, and per-statement execution lets server error
         // positions (relative to the statement) map to exact editor lines. Only a routine's SQL-standard body is put together

@@ -25,7 +25,7 @@ public static class PgRoutineBody
     /// <param name="statements">The splitter's statements without their blanks and comments.</param>
     internal static int Length(List<List<PgToken>> statements, int at)
     {
-        if (!Opens(statements[at])) return 1;
+        if (BodyStart(statements[at]) < 0) return 1;
         for (var i = at + 1; i < statements.Count; i++)
         {
             Tier2Cancellation.Check(i);
@@ -38,20 +38,26 @@ public static class PgRoutineBody
 
     internal static List<PgToken> Code(List<PgToken> statement) => statement.FindAll(t => !t.IsTrivia);
 
-    /// <summary>The header, then BEGIN ATOMIC outside parentheses and the body's first statement.</summary>
-    static bool Opens(List<PgToken> code)
+    /// <summary>
+    /// The body's first statement, which no ';' parts from the header; null when no body begins here. The classifier reads it by
+    /// itself, like the ones after it: <c>BEGIN ATOMIC DELETE FROM t</c> would pass for a CREATE.
+    /// </summary>
+    internal static List<PgToken>? First(List<PgToken> code) => BodyStart(code) is var at and >= 0 ? code.GetRange(at, code.Count - at) : null;
+
+    /// <summary>Where the body's first statement stands: behind the header and BEGIN ATOMIC outside parentheses; -1 without one.</summary>
+    static int BodyStart(List<PgToken> code)
     {
-        if (code.Count < 6 || !code[0].Is("CREATE")) return false;
+        if (code.Count < 6 || !code[0].Is("CREATE")) return -1;
         var at = code[1].Is("OR") && code[2].Is("REPLACE") ? 3 : 1;
-        if (!code[at].Is("FUNCTION") && !code[at].Is("PROCEDURE")) return false;
+        if (!code[at].Is("FUNCTION") && !code[at].Is("PROCEDURE")) return -1;
         var depth = 0;
         for (var i = at + 1; i + 2 < code.Count; i++)
         {
             if (code[i].Text == "(") depth++;
             else if (code[i].Text == ")") depth--;
-            else if (depth == 0 && code[i].Is("BEGIN") && code[i + 1].Is("ATOMIC")) return InBody(code[i + 2]);
+            else if (depth == 0 && code[i].Is("BEGIN") && code[i + 1].Is("ATOMIC")) return InBody(code[i + 2]) ? i + 2 : -1;
         }
-        return false;
+        return -1;
     }
 
     static bool InBody(PgToken first) =>

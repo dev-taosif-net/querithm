@@ -477,6 +477,9 @@ public class PgLanguageServiceTests
 
     [Theory]
     [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC DELETE FROM t; SELECT 1; END; DROP TABLE users", 2, "deleteWithoutWhere", "drop")]
+    [InlineData("CREATE OR REPLACE PROCEDURE p(a int DEFAULT (1)) BEGIN ATOMIC DELETE FROM t; END", 1, "deleteWithoutWhere", null)]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d; END", 1, "deleteWithoutWhere", null)]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC DELETE FROM t", 1, "deleteWithoutWhere", null)]
     [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; DELETE FROM t; END", 1, "deleteWithoutWhere", null)]
     [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d; END", 1, "deleteWithoutWhere", null)]
     public void An_atomic_body_is_still_asked_about(string script, int batches, string rule, string? alsoRule)
