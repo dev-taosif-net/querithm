@@ -431,16 +431,33 @@ public sealed class SessionManager : IAsyncDisposable
         if (tunnel == null)
         {
             if (Tunnels == null) throw new QuerithmException("sshUnavailable", "SSH tunnels are not available in this build.");
-            tunnel = await Tunnels.EnsureAsync(profile, sshSecret, host, port, ct).ConfigureAwait(false);
+            // The sweep may close an unused one between the two: the next one asked for is new.
+            do tunnel = await Tunnels.EnsureAsync(profile, sshSecret, host, port, ct).ConfigureAwait(false);
+            while (!tunnel.TryUse());
         }
-        var (routed, _) = provider.RouteThrough(profile, tunnel.Local.Address.ToString(), tunnel.Local.Port);
-        using (tunnel.Expect(provider.TunnelConnectsPerOpen(routed)))
+        else tunnel.TryUse();
+        System.Data.Common.DbConnection? conn = null;
+        try
         {
-            var conn = await OpenProviderWithTlsGuardAsync(profile, routed, provider, secret, database, ct).ConfigureAwait(false);
+            var (routed, _) = provider.RouteThrough(profile, tunnel.Local.Address.ToString(), tunnel.Local.Port);
+            using (tunnel.Expect(provider.TunnelConnectsPerOpen(routed)))
+                conn = await OpenProviderWithTlsGuardAsync(profile, routed, provider, secret, database, ct).ConfigureAwait(false);
             _viaTunnel.AddOrUpdate(conn, tunnel);
+            provider.RunsThroughTunnel(conn, () => tunnel.Alive);
             return conn;
         }
+        catch (Exception ex) when (conn == null && ex is not (QuerithmException or OperationCanceledException) && !ct.IsCancellationRequested && !provider.ServerAnswered(ex))
+        {
+            // Each driver words it as a server that hung up. The SSH server is asked, so that the user looks in the right place.
+            if (!tunnel.Alive || await tunnel.ReachesTargetAsync(TunnelProbeLimit, ct).ConfigureAwait(false)) throw;
+            _log.LogInformation("Profile {Profile}: the SSH server did not reach the target ({Message})", profile.Id, LogScrubber.Scrub(ex.Message));
+            throw new QuerithmException("sshNoAnswer", TunnelTexts.NoAnswer(host.Contains(':') ? $"[{host}]:{port}" : $"{host}:{port}"));
+        }
+        finally { tunnel.Used(conn); }
     }
+
+    /// <summary>How long a failed open waits to learn whether the SSH server reaches the target. Settable for tests.</summary>
+    internal TimeSpan TunnelProbeLimit { get; set; } = TimeSpan.FromSeconds(2);
 
     static async Task<System.Data.Common.DbConnection> OpenProviderWithTlsGuardAsync(Profile originalProfile, Profile targetProfile,
         IDbProvider provider, string? secret, string? database, CancellationToken ct)
@@ -1430,6 +1447,8 @@ public sealed class SessionManager : IAsyncDisposable
             if (!IsSessionPoolKey(key) && pool.TryRetireIfEmpty()) _pools.TryRemove(new KeyValuePair<string, Pool>(key, pool));
         }
         Registry.Prune();
+        // An open tab keeps its tunnel, so that its next run does not wait for another SSH sign-in.
+        Tunnels?.CloseUnused(profileId => _sessions.Values.Any(s => s.Profile.Id == profileId));
     }
 
     public async ValueTask DisposeAsync()

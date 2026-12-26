@@ -175,6 +175,9 @@ public sealed class CassandraProvider : IDbProvider
     public bool IsCancelError(Exception error) => CassandraErrors.IsCancel(error);
     public bool OutcomeUnknown(Exception ex) => CassandraErrors.OutcomeUnknown(ex);
     public bool OutcomeKnown(Exception ex) => CassandraErrors.OutcomeKnown(ex);
+    /// <summary>Its client sees whether a byte came back, and says the same itself (<see cref="CassandraTls.NoAnswerThroughTunnel"/>).</summary>
+    public bool ServerAnswered(Exception ex) => true;
+    public void RunsThroughTunnel(DbConnection connection, Func<bool> tunnelAlive) => ((CassandraConnection)connection).TunnelAlive = tunnelAlive;
     public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => CassandraErrors.Translate(ex);
     public TlsCertError? ClassifyTlsCertificateError(Exception ex, Profile profile) => CassandraErrors.CertificateError(ex, profile, Engine.Cassandra);
 

@@ -281,6 +281,18 @@ public interface IDbProvider
     }
 
     /// <summary>
+    /// The server itself answered (a refused password, no such database), so its address was reached. Asked where an open through an
+    /// SSH tunnel failed, before Core looks whether the SSH server gets there (<see cref="TunnelTexts.NoAnswer"/>).
+    /// </summary>
+    bool ServerAnswered(Exception ex) => OutcomeKnown(ex);
+
+    /// <summary>
+    /// The connection runs through an SSH tunnel; <paramref name="tunnelAlive"/> says whether that is still up. For a provider whose text
+    /// about a lost connection names a cause: the tunnel's end is another one, which Core tells.
+    /// </summary>
+    void RunsThroughTunnel(DbConnection connection, Func<bool> tunnelAlive) { }
+
+    /// <summary>
     /// Creates and opens a physical connection. <paramref name="file"/> is the injected grant of a file profile (Phase
     /// D0c): the provider opens exactly that path in exactly that mode and never creates a file; Core checks the file's
     /// identity before and after. Server providers ignore it.

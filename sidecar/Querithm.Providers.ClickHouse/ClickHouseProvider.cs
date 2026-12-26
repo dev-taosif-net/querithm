@@ -316,6 +316,8 @@ public sealed class ClickHouseProvider : IDbProvider
 
     public bool OutcomeKnown(Exception ex) => !OutcomeUnknown(ex) && (Find<ClickHouseServerException>(ex) != null || NeverSent(ex));
 
+    public bool ServerAnswered(Exception ex) => Find<ClickHouseServerException>(ex) != null;
+
     static bool NeverSent(Exception ex) =>
         Find<ClickHouseConnectException>(ex) != null || FindTls(ex) != null
         || Find<HttpRequestException>(ex) is { HttpRequestError: HttpRequestError.ConnectionError or HttpRequestError.NameResolutionError or HttpRequestError.SecureConnectionError };

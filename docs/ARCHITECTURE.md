@@ -940,7 +940,15 @@ yes. SQL Server says yes from severity 20 on. The default is no, since the other
 sentences, once, on every engine: "The SSH tunnel closed. The next run opens it again.", or "The SSH tunnel closed.
 Reconnect the tab to open it again." where that run would be refused (an edit of the profile closes its tunnels). The
 tunnel is asked, not the connection's state: ClickHouse's connection stays open when its socket goes. A tunnel that is
-up is never named, and nothing waits for SSH to notice its own end. Tests: `SshTunnelLossTests`, `CassandraSshTests`.
+up is never named, and nothing waits for SSH to notice its own end. A provider whose own text names a cause for a lost
+connection can ask whether its tunnel is still up (`IDbProvider.RunsThroughTunnel`): Cassandra leaves out "Querithm uses
+only this node. If it is down, …" when it is not. Tests: `SshTunnelLossTests`, `CassandraSshTests`.
+
+**An address the SSH server does not reach (2026-12-26).** The forward accepts every connection and closes it without a
+word when the SSH server cannot open the channel, and each driver named another reason. So when an open through a tunnel
+fails and the server itself did not answer (`IDbProvider.ServerAnswered`), one more connection through the forward, for at
+most 2 s, tells whether anybody is there; if not, every engine says `TunnelTexts.NoAnswer`: "The connection closed before
+host:port answered. The SSH server may not reach that address: …". Tests: `SshTunnelLossTests`, `SshIntegrationTests`.
 
 **Oracle (Phase D4).** `tx.begin` turns the driver's autocommit off and has the server allocate the transaction
 (`DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(TRUE)`, §16 "Oracle transactions"); a PL/SQL `BEGIN … END;` block is never taken
@@ -3817,6 +3825,7 @@ answering the user's own @@ROWCOUNT, and result sets counted past a conditional 
 | Traits `singleTableQueries` and `databaseOptional` (Phase D8 S6, 2026-12-24) | `DialectTraits` / `EngineTraits` hold what differs between engines | `singleTableQueries`: see above. `databaseOptional`: a tab often has no database, so completion knows the server's list there and follows a `USE` that has not run yet. True for Cassandra only; MySQL, TiDB and ClickHouse tabs without a database could take it too (not tried) |
 | Lines and rows that are no SQL (2026-12-25, §9) | §9: the two lexers read a text the same way, as the server does | A string, comment or quoted name that starts on a command-line client's line ends with it, on both sides, though the server would read on. COPY's rows are one token in the webview only | The server refuses such a line, so what it would make of the string is never run, and what stands below has to be seen as what it is. COPY's rows are different: Querithm sends them to PostgreSQL as SQL (it has no COPY protocol for a script), so the sidecar's splitter and guard go on reading them as what the server gets |
 | Session state between tabs (2026-12-26) | §6: a connection goes back to the pool as the run left it, the database aside | §6 rule 8: reset or closed before anybody but the same tab gets it | On PostgreSQL a tab that ran `SET search_path` and was closed left the next tab writing into another schema's table; `sql_mode`, `LOCK TABLES` and Oracle's CURRENT_SCHEMA stayed the same way. Known limits: on SQL Server and Oracle, where the connection is closed only after a text that may leave something, what a trigger, a view's function or a package keeps in the session is not seen; in a full pool, and after 5 min idle, an open tab loses its own settings without a word (OPEN-ITEMS) |
+| The life of an SSH tunnel (2026-12-26) | one tunnel per profile until Disconnect, a changed profile or the end of Querithm; one lock over the opening of all of them | The sweep that runs each minute closes a tunnel once its profile has no open tab, no connection uses it and none is being opened through it; each tunnel is opened under a lock of its own | A tunnel stayed up for hours after its last tab, and one SSH server that did not answer made the tunnels of the other connections wait (2.1 s became 16.9 s). The next tab after the sweep signs in to the SSH server again |
 | Table scripts on a connection of their own (2026-12-26) | §6: helpers borrow from the profile's pool | SQL Server's Script as CREATE / DROP and CREATE of a table opens its own connection (`IObjectScripter.NeedsOwnConnection`), unless the tab has a transaction open | SMO reads synchronously and takes no token. On a server that stopped answering, a cancelled script held a pool connection until the server came back, and closing it under SMO waits for the same answer. One more sign-in for each such script (about 49 ms on the fixture). A script reads with the server's errors thrown, not as messages, so one chosen as a deadlock's victim says that the tab's transaction is gone |
 
 ### TiDB release gate (Phase D7, exposed 2026-12-14)
