@@ -47,6 +47,8 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
     /// <summary>TiDB has no mysql.servers (FEDERATED does not exist).</summary>
     public override ILinkedServerProvider? LinkedServers => null;
 
+    protected override string? ReadsPast(DbConnection connection) => "@@tidb_snapshot <> '' OR @@tidb_read_staleness NOT IN ('', '0') OR @@tidb_enable_external_ts_read";
+
     public override EngineTraits Traits { get; } = new()
     {
         Name = "TiDB", DefaultDatabase = null, DefaultSchema = null, DefaultPort = 4000, DefaultAuth = AuthKind.Password,
@@ -60,6 +62,8 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
         CancelsOnlyThroughProvider = true,
         DatabaseNotReported = true,
         ObjectIdsAreNames = true,
+        ReadsHoldNoTable = true,
+        TransactionsKeepOldTables = true,
     };
 
 

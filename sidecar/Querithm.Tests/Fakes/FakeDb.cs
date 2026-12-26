@@ -334,10 +334,16 @@ public sealed class FakeDbProvider : IDbProvider
     public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names, string? before) => before ?? names;
     /// <summary>Why a grid write would reach another table (the table, whether a transaction is open).</summary>
     public Func<string, bool, string?>? Hidden { get; set; }
-    public Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct) => Task.FromResult(Hidden?.Invoke(table, inTransaction));
+    public Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct, bool view = false) => Task.FromResult(Hidden?.Invoke(table, inTransaction));
     /// <summary>What the server says of a table's id when a grid write asks (the table, the metadata's id).</summary>
     public Func<string, long, bool>? StillTable { get; set; }
-    public Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct) => Task.FromResult(StillTable?.Invoke(table, objectId) ?? true);
+    /// <summary>What Apply asked about the last table.</summary>
+    public RowsTable? AskedAbout { get; private set; }
+    public Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
+    {
+        AskedAbout = rows;
+        return Task.FromResult(StillTable?.Invoke(rows.Table, rows.ObjectId) ?? true ? null : rows.Replaced);
+    }
     public bool ReadsRowCount(string batchText) => batchText.Contains("ROW_COUNT()", StringComparison.Ordinal);
     /// <summary>The batches whose questions were put off, as they were asked for at last.</summary>
     public ConcurrentQueue<string> Unasked { get; } = new();

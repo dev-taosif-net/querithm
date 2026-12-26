@@ -52,7 +52,8 @@ public static class TableMovesReader
         if (statement.Length > ResultProof.MaxText || code(statement) is not { } all) return TableMoves.Unknown;
 
         var names = new List<(string? Schema, string Name)>();
-        bool undone = false, settled = false, begins = false, commits = false;
+        bool undone = false, settled = false, begins = false, commits = false, own = true;
+        string? used = null;
         for (var i = 0; i < all.Count;)
         {
             var end = i;
@@ -63,14 +64,16 @@ public static class TableMovesReader
                 var part = One(s);
                 // A block, maybe: what follows is inside it, its END too.
                 if (part.Any) return TableMoves.Unknown;
-                names.AddRange(part.Names);
-                (undone, settled, begins, commits) = (undone || part.Undone, settled || part.Settled, begins || part.Begins, commits || part.Commits);
+                if (several && s[0].Is("USE") && Chain(s, 1) is var (to, _)) used = to.Name;
+                own &= part.Own || part.Names.Count == 0;
+                names.AddRange(used == null ? part.Names : part.Names.Select(n => (n.Schema ?? used, n.Name)));
+                (undone, settled, begins, commits) = (undone || part.Undone, settled || part.Settled, begins || part.Begins, part.Commits || commits && !part.Begins);
                 // The body of a routine is not run now, and goes on to the end of the text, its own semicolons included.
                 if (s[0].Is("CREATE") && Kind(s) is var (at, _) && Routines.Contains(s[at].Text) && (!several || EndsBlock(all))) break;
             }
             i = end + 1;
         }
-        return names.Count == 0 && !undone && !settled && !begins ? TableMoves.None : new TableMoves(names, Undone: undone, Settled: settled, Begins: begins, Commits: commits);
+        return names.Count == 0 && !undone && !settled && !begins ? TableMoves.None : new TableMoves(names, Undone: undone, Settled: settled, Begins: begins, Commits: commits) { Own = own && names.Count > 0 };
 
         // Its first word does not say all: a block, a function in a WITH, EXPLAIN ANALYZE of what is no query.
         bool Careful(string word, string text) => word switch
@@ -111,7 +114,7 @@ public static class TableMovesReader
                 case "CREATE":
                     return Made(s);
                 case "DROP":
-                    return Kind(s) is var (at, tables) ? tables ? new TableMoves(Names(s, at + 1)) : TableMoves.None : TableMoves.Unknown;
+                    return Kind(s) is var (at, tables) ? tables ? new TableMoves(Names(s, at + 1)) { Own = Temporary(s, at) } : TableMoves.None : TableMoves.Unknown;
                 case "ALTER":
                     return s.Exists(t => t.Is("RENAME") || t.Is("EXCHANGE") || t.Is("CHANGE")) ? new TableMoves(Names(s, 1)) : TableMoves.None;
                 case "RENAME":
@@ -141,10 +144,14 @@ public static class TableMovesReader
         if (Kind(s) is not var (at, table)) return TableMoves.Unknown;
         // Oracle: CREATE SCHEMA AUTHORIZATION u CREATE TABLE … CREATE VIEW ….
         if (!table) return s[at].Is("SCHEMA") && s.Skip(at).Any(t => t.Is("CREATE")) ? TableMoves.Unknown : TableMoves.None;
+        var own = Temporary(s, at);
         at++;
         if (at + 2 < s.Count && s[at].Is("IF") && s[at + 1].Is("NOT") && s[at + 2].Is("EXISTS")) at += 3;
-        return Chain(s, at) is var (name, _) ? new TableMoves([name]) : TableMoves.Unknown;
+        return Chain(s, at) is var (name, _) ? new TableMoves([name]) { Own = own } : TableMoves.Unknown;
     }
+
+    /// <summary>CREATE TEMP TABLE, DROP TEMPORARY TABLE; not Oracle's GLOBAL TEMPORARY, which every session has.</summary>
+    static bool Temporary(List<PgToken> s, int kind) => s.Take(kind).Any(t => t.Is("TEMP") || t.Is("TEMPORARY")) && !s.Take(kind).Any(t => t.Is("GLOBAL"));
 
     /// <summary>Every name from <paramref name="i"/> on, <c>schema.name</c> as one, the words of the grammar left out.</summary>
     static List<(string? Schema, string Name)> Names(List<PgToken> s, int i)

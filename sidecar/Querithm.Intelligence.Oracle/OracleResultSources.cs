@@ -81,10 +81,17 @@ public static class OracleResultSources
     public static TracedOrigins Trace(string statement, SchemaSnapshot snapshot, string? currentSchema, IReadOnlyList<string> resultNames, IReadOnlySet<string>? own = null)
     {
         if (Code(statement) is not { Count: > 0 } code) return new TracedOrigins(null, NotRead);
-        return ResultTracer.Trace(StatementScope.Read(code, Facts), new TraceRules
+        Dictionary<long, (string? Schema, string Name)>? synonyms = null;
+        return ResultTracer.Trace(StatementScope.Read(code, Facts), new TraceRules { NotRead = NotRead, RowAddress = RowId, Resolve = Resolved }, resultNames) with { Bare = synonyms };
+
+        // A name the current schema does not have is a PUBLIC synonym's, until a procedure or another session makes a table of that name there.
+        TraceSource Resolved(ScopeItem item)
         {
-            NotRead = NotRead, RowAddress = RowId, Resolve = item => Source(snapshot, item, currentSchema, own),
-        }, resultNames);
+            var source = Source(snapshot, item, currentSchema, own);
+            if (item.Schema == null && source.Object is { } table && !snapshot.Objects.Any(o => o.Kind is ObjectKind.Table or ObjectKind.View or ObjectKind.Synonym && o.Schema == currentSchema && o.Name == item.Name))
+                (synonyms ??= [])[table.Id] = (currentSchema, item.Name!);
+            return source;
+        }
     }
 
     /// <summary>The table or view a FROM item names, or why there is none.</summary>

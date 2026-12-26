@@ -407,8 +407,12 @@ public class ResultSourcesTests
     [InlineData("SELECT COUNT(*) FROM Orders; SELECT * FROM Orders", 1, 2, false)]
     [InlineData("SELECT COUNT(*) AS n FROM Orders; SELECT * FROM Orders", 1, 2, true)]
     [InlineData("UPDATE #a SET Status = o.Status FROM #a JOIN Orders o ON 1 = 1; SELECT * FROM Orders", 0, 1, true)]
-    public void A_batch_says_how_its_result_sets_match_its_statements(string sql, int result, int? count, bool firm) =>
-        Assert.Equal(new BatchResults(count, firm), ResultSources.Results(sql, Sales, result));
+    public void A_batch_says_how_its_result_sets_match_its_statements(string sql, int result, int? count, bool firm)
+    {
+        var results = ResultSources.Results(sql, Sales, result);
+        Assert.Equal((count, (bool?)firm), (results?.Count, results?.Firm));
+        if (count is { } all) Assert.Equal(all, results!.Known);
+    }
 
     [Theory]
     [InlineData("SET NOEXEC ON; SELECT * FROM Orders; SET NOEXEC OFF; SELECT * FROM Customers", "SET NOEXEC")]
@@ -469,6 +473,11 @@ public class ResultSourcesTests
     [InlineData("UPDATE t SET a = 'sp_rename'", true)] // a false alarm costs the edits of the results after it
     [InlineData("SELECT * FROM page_views", false)]
     // Last review: a table made under a default schema of the user's own stands before dbo's.
+    [InlineData("UPDATE t SET a = (SELECT 1) OUTPUT [inserted].id INTO dbo.log", false, false)] // its table is there already
+    [InlineData("DELETE t OUTPUT deleted.id INTO dbo.log", false, false)]
+    [InlineData("INSERT TOP (5) INTO t SELECT a FROM u", false, false)]
+    [InlineData("again: SELECT 1 AS a", false, false)]
+    [InlineData("SELECT (SELECT 1) AS a INTO emp FROM t", false, true)]
     [InlineData("CREATE TABLE emp (id int)", false, true)]
     [InlineData("SELECT * INTO emp FROM t", false, true)]
     [InlineData("create /* x */ table s2.emp (id int)", false, true)]

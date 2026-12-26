@@ -1219,6 +1219,7 @@ public class CancelRecoveryTests
     [InlineData("BEGIN TRAN; UPDATE t SET v = 0; COMMIT; BEGIN TRAN; SELECT 'DEADLOCK'", false, true)]
     [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0\nGO\nDEADLOCK", false, true)] // no BEGIN: the UPDATE began it
     [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0\nGO\nDEADLOCK", true, true)]
+    [InlineData("SET IMPLICIT_TRANSACTIONS ON; SET IMPLICIT_TRANSACTIONS OFF; UPDATE t SET v = 0\nGO\nDEADLOCK", false, false)]
     [InlineData("SET IMPLICIT_TRANSACTIONS ON; UPDATE t SET v = 0; COMMIT\nGO\nUPDATE t SET v = 2\nGO\nDEADLOCK", false, true)] // after the COMMIT the next UPDATE began one
     [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0", true, true)] // stopped before the BEGIN
     [InlineData("DEADLOCK\nGO\nBEGIN TRAN; UPDATE t SET v = 0", false, false)] // the run went on, and the next one is in its transaction

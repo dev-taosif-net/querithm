@@ -22,6 +22,36 @@ public sealed record TracedOrigins(ColumnOrigin?[]? Columns, string? Why = null,
     public static readonly TracedOrigins None = new((ColumnOrigin?[]?)null);
     /// <summary>The columns are not those of the statement whose turn it is: the batch's later result sets are not the ones their place says either.</summary>
     public bool AnotherSet { get; init; }
+    /// <summary>
+    /// By object id: a table the statement names without a schema although the server looks for that name somewhere else first (SQL Server: the
+    /// user's default schema, null here, and then dbo; Oracle: the current schema, and then the PUBLIC synonyms). What another session or a procedure
+    /// made there since the metadata was read is what the rows are of. Null: there is none.
+    /// </summary>
+    public IReadOnlyDictionary<long, (string? Schema, string Name)>? Bare { get; init; }
+}
+
+/// <summary>The table a grid's rows are of, by the metadata, as Apply asks the server about it: see <see cref="IDbProvider.AnotherTableAsync"/>.</summary>
+public sealed record RowsTable(string Schema, string Table, long ObjectId)
+{
+    /// <summary>The name the statement had for it, where the server may find another table by it: <see cref="TracedOrigins.Bare"/>.</summary>
+    public (string? Schema, string Name)? Bare { get; init; }
+    /// <summary>
+    /// How long ago the rows were read, where <see cref="ObjectId"/> alone does not tell the table from one that took its place since: the
+    /// metadata that names it was read after the rows, or its ids are made of names. Null elsewhere.
+    /// </summary>
+    public TimeSpan? ReadAgo { get; init; }
+    /// <summary>What <see cref="IDbProvider.TableMark"/> said while the rows were read.</summary>
+    public string? Mark { get; init; }
+    /// <summary>Querithm itself changed the structure of the database since: that it is another one now says nothing.</summary>
+    public bool StructureChanged { get; init; }
+
+    public string Replaced => $"The table {Schema}.{Table} was replaced or renamed since its metadata was read";
+    public string Newer => $"The table {Schema}.{Table} was made, replaced or altered after these rows were read";
+    public string MayBeNewer => $"The structure of the database was changed after these rows were read, and {Schema}.{Table} may have been replaced";
+    public string IsView => $"{Schema}.{Table} is a view now";
+    public string Unread => $"Whether {Schema}.{Table} is still the table these rows came from could not be read";
+    /// <param name="by">What has the name now.</param>
+    public string Taken(string by) => $"{by} was made since the metadata was read, and these rows may be its and not {Schema}.{Table}'s";
 }
 
 /// <summary>
@@ -30,7 +60,11 @@ public sealed record TracedOrigins(ColumnOrigin?[]? Columns, string? Why = null,
 /// <see cref="Firm"/>: no earlier statement can have added one (a trigger that returns rows), so the number alone says which
 /// statement it is, as long as none failed and each before it looked like its own. Otherwise only the count at the batch's end proves it.
 /// </summary>
-public sealed record BatchResults(int? Count, bool Firm);
+public sealed record BatchResults(int? Count, bool Firm)
+{
+    /// <summary>The data result sets, from the batch's first, that are known to be a certain statement's: no row of a later one is edited.</summary>
+    public int Known { get; init; }
+}
 
 public interface IDbProvider
 {
@@ -190,11 +224,17 @@ public interface IDbProvider
     TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => TableMoves.None;
 
     /// <summary>
-    /// The table named so on the server now is still the one with this id of the metadata, asked right before a grid write (which names
-    /// its table): the metadata may be older than a DROP, a RENAME or the end of a transaction. Asked where the ids are the server's own
-    /// (not <see cref="EngineTraits.ObjectIdsAreNames"/>), on the write's connection and in its transaction, so it must fail no transaction.
+    /// Why the table the server has under that name now may not be the one the grid's rows were read from (one of <see cref="RowsTable"/>'s
+    /// sentences), or null; asked right before a grid write, which names its table: the metadata may be older than a DROP, a RENAME, another
+    /// session's new table or the end of a transaction. Asked once, on the write's connection and in its transaction, so it must fail no transaction.
     /// </summary>
-    Task<bool> IsStillTableAsync(DbCommand command, string schema, string table, long objectId, CancellationToken ct) => Task.FromResult(true);
+    Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct) => Task.FromResult<string?>(null);
+
+    /// <summary>
+    /// What tells the tables of a result from others of their names, read while its rows are (SQLite: where each begins in the file), for
+    /// <see cref="AnotherTableAsync"/>. As <see cref="OriginScope(DbConnection, IReadOnlyList{DbColumn}, string, string?)"/>: no round trip, and it begins nothing.
+    /// </summary>
+    string? TableMark(DbConnection connection, IReadOnlyList<DbColumn> columns) => null;
 
     /// <summary>
     /// The text may leave its connection reading table names another way than the metadata was read (USE, SET search_path, a
@@ -210,7 +250,8 @@ public interface IDbProvider
     /// they read no table. Asked at most once a run, before its first statement, with no transaction open: a question of
     /// Querithm's between two statements of the user's has answered @@ROWCOUNT, and has ended their transaction (§16,
     /// 2026-12-16). <see cref="NamesUnknown"/> when it cannot be told, <see cref="NamesNotAsked"/> when asking would itself open
-    /// a transaction, <see cref="NamesTooMany"/> when the run names more tables than are asked about. It may wait for a lock as the statement will
+    /// a transaction, <see cref="NamesTooMany"/> when the run names more tables than are asked about, <see cref="NamesPast"/> when the session is set to
+    /// read rows of an earlier time. It may wait for a lock as the statement will
     /// (SQL Server: a second at most, for its locks on names), and Cancel ends it.
     /// </summary>
     Task<string?> ReadNamesAsync(DbConnection connection, IReadOnlyList<string> batches, CancellationToken ct) => Task.FromResult<string?>(null);
@@ -236,15 +277,16 @@ public interface IDbProvider
     string? ReadsEarlierRun(string batchText) => null;
 
     /// <summary>
-    /// Why a write to <paramref name="schema"/>.<paramref name="table"/> on this connection would reach another table than the
+    /// Why a write to <paramref name="schema"/>.<paramref name="table"/> on this connection, or a data compare's read of it, would reach another table than the
     /// metadata's (MySQL, MariaDB, TiDB: a TEMPORARY table hides it, also under its full name), or null. Asked before the grid
     /// writes on a connection where <see cref="ChangesNames"/> found something: it need not be the one the rows were read on.
     /// <paramref name="inTransaction"/>: the server is not asked, and the write is refused where it would have to be.
+    /// <paramref name="view"/>: it is a view in the metadata already.
     /// </summary>
-    Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct) => Task.FromResult<string?>(null);
+    Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct, bool view = false) => Task.FromResult<string?>(null);
 
     /// <summary>The answers of <see cref="ReadNamesAsync"/> that are none: no result of the run is edited.</summary>
-    const string NamesUnknown = "\u0001", NamesNotAsked = "\u0003", NamesTooMany = "\u0004";
+    const string NamesUnknown = "\u0001", NamesNotAsked = "\u0003", NamesTooMany = "\u0004", NamesPast = "\u0005";
 
     /// <summary>See <see cref="BatchResults"/>; null when a result set is its statement's beyond doubt (one statement a batch) or the batch is not read.</summary>
     BatchResults? ResultSetsOf(string batchText, int resultInBatch, SchemaSnapshot? snapshot) => null;
@@ -476,6 +518,22 @@ public sealed record EngineTraits
     /// </summary>
     public bool ObjectIdsAreNames { get; init; }
     /// <summary>
+    /// A routine may begin the session's transaction, or end one the text began, and the text of a run does not show it (SQL Server's
+    /// procedures). Where an edit verdict depends on that, <see cref="ITransactionControl.StateAsync"/> is asked between two batches, also inside the
+    /// user's transaction: it must read no table, so that it waits for no lock, and it must begin nothing.
+    /// </summary>
+    public bool RoutinesMoveTransactions { get; init; }
+    /// <summary>
+    /// A query does not keep others from dropping or renaming its table until its rows are there (Oracle, TiDB), so the table may be gone when the
+    /// first of them comes: what was replaced since the statement was sent counts, not since then.
+    /// </summary>
+    public bool ReadsHoldNoTable { get; init; }
+    /// <summary>
+    /// An open transaction may show the tables as they were when it first read, although another session has renamed or replaced one since: DuckDB,
+    /// SQLite in WAL mode, and TiDB without its metadata lock (measured on 8.5.8; the lock is on unless the server's settings say otherwise).
+    /// </summary>
+    public bool TransactionsKeepOldTables { get; init; }
+    /// <summary>
     /// The server does not tell the driver when a statement switches the database (TiDB sends no session tracking), so
     /// <see cref="IDbProvider.CurrentDatabase"/> proves nothing of a connection another run had: the pool sets the database at every
     /// reuse. One round trip each.
@@ -505,7 +563,7 @@ public sealed record EngineTraits
 /// transactions nest (SQL Server), so that a COMMIT may only count down.
 /// </param>
 /// <param name="Begins">It may open a transaction.</param>
-/// <param name="Commits">It has a COMMIT.</param>
+/// <param name="Commits">It has a COMMIT, and behind it no transaction begins.</param>
 /// <param name="Implicit">From it on, any statement on the connection may open a transaction (SQL Server's SET IMPLICIT_TRANSACTIONS), in later runs too.</param>
 /// <param name="Skips">
 /// The server may pass over statements, in later runs on the connection too, so that what a text says may not have happened (SQL Server's SET NOEXEC,
@@ -521,6 +579,15 @@ public sealed record TableMoves(IReadOnlyList<(string? Schema, string Name)> Nam
     /// null where none did, or the batch itself <see cref="Skips"/>. The end of a later transaction concerns only this.
     /// </summary>
     public TableMoves? Since { get; init; }
+
+    /// <summary>The last it says of <see cref="Implicit"/> turns that off again, in a statement that surely ran if the batch did.</summary>
+    public bool Explicit { get; init; }
+
+    /// <summary>It changes the structure of the database, whatever of it: what the version in a SQLite file counts.</summary>
+    public bool Structure { get; init; }
+
+    /// <summary>All <see cref="Names"/> are temporary tables': no other connection sees what it does with them.</summary>
+    public bool Own { get; init; }
 
     public bool Moves => Any || Names.Count > 0;
 

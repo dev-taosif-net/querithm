@@ -106,6 +106,8 @@ public class SqliteIntegrationTests
         {
             SessionId = sid, Sql = "INSERT INTO t(v) SELECT i FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000000) SELECT i FROM n)",
         });
+        // On a busy computer the statement may not have begun after a fixed time, and a Cancel before it leaves the transaction open.
+        for (var i = 0; i < 1_000 && h.Services.Executions.Find(r.ExecutionId!)?.CurrentCommand == null; i++) await Task.Delay(10);
         await Task.Delay(200);
         await h.Rpc.QueryCancel(new ExecutionRef { ExecutionId = r.ExecutionId! });
         await h.Notifier.WaitDone(r.ExecutionId!);
@@ -291,6 +293,30 @@ public class SqliteIntegrationTests
         var (done, b, _) = await h.RunAsync(sid, sql, null, [new QueryParameter { Name = name, Value = "bound" }]);
         Assert.Null(done.Error);
         Assert.Equal(["bound"], Texts(b.Single(), "x"));
+    }
+
+    /// <summary>Review of 2026-12-26: nobody else can reach the database, but every DDL of the tab itself took the edit from the rows it had shown.</summary>
+    [Fact]
+    public async Task Rows_of_an_in_memory_table_stay_editable_after_the_tabs_own_ddl()
+    {
+        await using var h = new SqliteHost();
+        var (p, sid) = await h.OpenMemoryAsync();
+        Assert.Null((await h.RunAsync(sid, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL); INSERT INTO t VALUES (1, 'a')")).Done.Error);
+        await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = "main", SessionId = sid, Full = true });
+        await h.Services.Metadata.WaitAsync(p.Id, "main", sid).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var (done, _, id) = await h.RunAsync(sid, "SELECT id, v FROM t");
+        Assert.Null(done.Error);
+        var value = "a";
+        foreach (var ddl in new[] { "CREATE INDEX by_v ON t (v)", "CREATE TABLE u (id INT)", "ANALYZE", "DROP TABLE u" })
+        {
+            Assert.Null((await h.RunAsync(sid, ddl)).Done.Error);
+            var r = await h.Rpc.DataApplyPatch(new GridPatchParams
+            {
+                SessionId = sid, ExecutionId = id,
+                Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "1" }], Original = new() { ["v"] = new GridValue { Text = value } }, Changes = new() { ["v"] = new GridValue { Text = value += "x" } } }],
+            });
+            Assert.True(r.Ok, $"{ddl}: {r.Error}");
+        }
     }
 
     [Fact]

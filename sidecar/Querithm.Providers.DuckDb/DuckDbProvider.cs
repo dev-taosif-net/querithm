@@ -47,6 +47,7 @@ public sealed class DuckDbProvider(string? dataDir = null, long? memoryLimitByte
         // DuckDB keeps the case of names but compares them case-insensitively, quoted or not (A to Z only).
         NameMatch = AsciiNames.Comparer,
         ObjectIdsAreNames = true,
+        TransactionsKeepOldTables = true,
         OneAccessModePerFile = true, // DuckDbInstances: one instance, one mode per file
     };
 

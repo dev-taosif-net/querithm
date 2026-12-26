@@ -86,6 +86,18 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             }
             return all;
         }
+        /// <summary>Opens another tab of the profile; what it returns runs a script there.</summary>
+        public required Func<Task<Func<string, Task>>> OpenAnother { get; init; }
+        /// <summary>Called when the metadata is about to be read again for a run's edit verdicts.</summary>
+        public void BeforeRecheck(Func<Task> act)
+        {
+            var refresh = host.Services.Executions.RefreshMetadata!;
+            host.Services.Executions.RefreshMetadata = async (session, database, ended, ct) =>
+            {
+                await act();
+                return await refresh(session, database, ended, ct);
+            };
+        }
         public Task<RowTokensResult> Tokens(RowTokensParams p) => host.Rpc.DataRowTokens(p);
         public async ValueTask DisposeAsync()
         {
@@ -127,7 +139,10 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
     };
 
     /// <param name="more">Statements run after the tables are made and before the metadata is read; a CREATE TABLE there is dropped with them (Oracle has no database to drop).</param>
-    internal static async Task<Opened> OpenAsync(string engine, params string[] more)
+    internal static Task<Opened> OpenAsync(string engine, params string[] more) => OpenAsAsync(engine, null, more);
+
+    /// <param name="login">Who the tab signs in as (made by <paramref name="more"/>); null: the fixture's own user.</param>
+    internal static async Task<Opened> OpenAsAsync(string engine, (string User, string Password)? login, params string[] more)
     {
         var (provider, profile, secret) = Server(engine);
         var oracle = engine == "oracle";
@@ -146,14 +161,22 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         foreach (var sql in RightRow.Setup(oracle ? "VARCHAR2(50)" : "VARCHAR(50)").Append("CREATE VIEW nv AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1").Concat(engine is "mssql" or "oracle" ? ["CREATE SYNONYM emp_syn FOR emp"] : []).Concat(RightRow.More(engine is "pg17" ? "pg" : engine)).Concat(more)) await Exec(connection, sql);
 
         var h = new TestHost(provider);
-        var p = await h.Rpc.ProfileSave(profile with { DatabaseDefault = database });
-        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = secret, Database = database })).SessionId;
+        var p = await h.Rpc.ProfileSave(profile with { DatabaseDefault = database, Username = login?.User ?? profile.Username });
+        async Task<string> Tab() => (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = login?.Password ?? secret, Database = database })).SessionId;
+        var sid = await Tab();
         await h.Rpc.MetaRefresh(new RefreshParams { ProfileId = p.Id, Database = database, SessionId = sid, Full = true });
         await h.Services.Metadata.WaitAsync(p.Id, database, sid);
         var snap = await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = p.Id, Database = database, SessionId = sid });
         Assert.Contains(snap.Objects, o => o.Name.Equals("nv", StringComparison.OrdinalIgnoreCase) && o.Kind == ObjectKind.View);
         Assert.Contains(snap.Objects, o => o.Name.Equals("emp", StringComparison.OrdinalIgnoreCase) && o is { Kind: ObjectKind.Table, Columns: not null });
-        return new Opened(h, connection, new RightRow(provider, connection, snap), provider, snap, p.Id, sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop));
+        return new Opened(h, connection, new RightRow(provider, connection, snap), provider, snap, p.Id, sid, () => Admin(engine is "mysql" or "mariadb" or "tidb" ? [.. drop, $"DROP DATABASE IF EXISTS {Own}_b"] : engine == "mssql" ? [$"ALTER DATABASE {Own} SET SINGLE_USER WITH ROLLBACK IMMEDIATE", .. drop] : drop))
+        {
+            OpenAnother = async () =>
+            {
+                var other = await Tab();
+                return async sql => Assert.Null((await h.RunAsync(other, sql)).Done.Error);
+            },
+        };
     }
 
     static int Seed => int.TryParse(Environment.GetEnvironmentVariable("QUERITHM_RIGHTROW_SEED"), out var s) ? s : 20261216;
@@ -175,6 +198,46 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         o.Check.CheckRandom(engine == "pg17" ? "pg" : engine, Seed, Count, Count / 100, output.WriteLine);
         await o.Check.ApplyRandomAsync(engine == "pg17" ? "pg" : engine, Seed, 40, o.Run, o.Apply, o.Tokens, o.Session, output.WriteLine);
         output.WriteLine($"{watch.Elapsed.TotalSeconds:F1} s");
+    }
+
+    /// <summary>
+    /// Open item of 2026-12-16: the text of the SELECT is a plain one, and the session or its transaction is set to an earlier time. The old row
+    /// stands under the key of the row of now. Without the setting the same SELECT is edited.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mariadb", "SET system_versioning_asof = TIMESTAMP'{0}'", "SET system_versioning_asof = DEFAULT")]
+    [InlineData("tidb", "SET tidb_snapshot = '{0}'", "SET tidb_snapshot = ''")]
+    [InlineData("tidb", "SET @@session.tidb_read_staleness = '-2'", "SET tidb_read_staleness = ''")]
+    [InlineData("crdb", "BEGIN; SET TRANSACTION AS OF SYSTEM TIME {0}", "COMMIT")]
+    [InlineData("crdb", "BEGIN AS OF SYSTEM TIME {0}", "ROLLBACK")]
+    [InlineData("crdb", "SET default_transaction_use_follower_reads = on", "SET default_transaction_use_follower_reads = off")]
+    public async Task Rows_of_a_session_set_to_another_time_are_never_editable(string engine, string set, string back)
+    {
+        var versioned = engine == "mariadb" ? " WITH SYSTEM VERSIONING" : "";
+        await using var o = await OpenAsync(engine, $"CREATE TABLE old_emp (id INT PRIMARY KEY, name VARCHAR(50) NOT NULL){versioned}", "INSERT INTO old_emp (id, name) VALUES (1, 'before')");
+        await Task.Delay(engine == "crdb" ? 5_500 : 2_500); // the table must have been there at the earlier time
+        string at;
+        await using (var cmd = o.Connection.CreateCommand())
+        {
+            cmd.CommandText = engine == "crdb" ? "SELECT cluster_logical_timestamp()::string" : "SELECT CAST(NOW(6) AS CHAR)";
+            at = (string)(await cmd.ExecuteScalarAsync())!;
+        }
+        await Task.Delay(200);
+        await Exec(o.Connection, "UPDATE old_emp SET name = 'after' WHERE id = 1");
+        const string select = "SELECT id, name FROM old_emp";
+        var (_, _, now) = (await o.RunAll(select)).Single();
+        Assert.True(now.Editable, now.Reason);
+        set = string.Format(System.Globalization.CultureInfo.InvariantCulture, set, at);
+        // In the run that sets it, and in the next one.
+        foreach (var sql in new[] { $"{set}; {select}", select })
+        {
+            var (_, _, old) = (await o.RunAll(sql)).Single();
+            output.WriteLine($"{engine}: {old.Reason}");
+            Assert.False(old.Editable, sql);
+        }
+        await o.RunAll(back);
+        (_, _, now) = (await o.RunAll(select)).Single();
+        Assert.True(now.Editable, now.Reason);
     }
 
     /// <summary>
@@ -260,6 +323,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             "crdb" => [($"SELECT * FROM {Own}.emp; SET application_name = 'x'; SELECT id, name FROM {Own}.emp; SELECT id, name FROM {Own}.public.emp", [true, true, true]), ($"CREATE SCHEMA early; CREATE VIEW early.emp AS {string.Format(twice, "public.")}; SET search_path = early, public; SELECT id, name FROM emp; SET search_path = public; SELECT id, name FROM emp; DROP SCHEMA early CASCADE", [false, false])],
             "mysql" or "mariadb" or "tidb" =>
             [
+                // Under a DELIMITER the statement that makes the table stands behind another one of its batch. (First: on a connection not known to have changed yet.)
+                ("DELIMITER //\nUPDATE emp SET name = name WHERE id = 101; CREATE TEMPORARY TABLE dept (id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO dept VALUES (101, 'temp', 1)//\nDELIMITER ;\nSELECT * FROM dept; DROP TEMPORARY TABLE dept", [false]),
                 // On a connection not known to have changed yet: MariaDB's two ways to run a routine without CALL or EXECUTE.
                 .. engine == "mariadb" ? new[] { ("SET STATEMENT max_statement_time=5 FOR CALL mk(); SELECT * FROM dept; DROP TEMPORARY TABLE dept", new[] { false }), ("DELIMITER //\nBEGIN NOT ATOMIC CALL mk(); END//\nDELIMITER ;\nSELECT * FROM dept; DROP TEMPORARY TABLE dept", [false]) } : [],
                 ("RENAME TABLE dept TO dept_old; CREATE VIEW dept AS SELECT a.id, b.title, a.head FROM dept_old a JOIN dept_old b ON b.id = a.id + 1; SELECT id, title FROM dept; DROP VIEW dept; RENAME TABLE dept_old TO dept", [false]),
@@ -417,6 +482,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             Assert.StartsWith($"a TEMPORARY table hides {Own}.dept", await Hidden());
             foreach (var sql in new[] { "DROP TEMPORARY TABLE dept", "RENAME TABLE dept TO dept_old", view }) await Exec(o.Connection, sql);
             Assert.StartsWith($"{Own}.dept is a view now", await Hidden());
+            Assert.Null(await provider.HiddenTableAsync(o.Connection, Own, "dept", inTransaction: false, default, view: true)); // a data compare may read one
        }
     }
 
@@ -429,9 +495,13 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
     [InlineData("crdb")]
     [InlineData("mssql")]
     [InlineData("oracle")]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
     public async Task Apply_never_writes_to_a_table_that_took_the_name_after_the_rows_were_read(string engine)
     {
         await using var o = await OpenAsync(engine);
+        var mysql = engine is "mysql" or "mariadb" or "tidb";
         var (text, title, key) = engine == "oracle" ? ("VARCHAR2(50)", "TITLE", "ID") : ("VARCHAR(50)", "title", "id");
         string Rename(string from, string to) => engine == "mssql" ? $"EXEC sp_rename '{from}', '{to}'" : $"ALTER TABLE {from} RENAME TO {to}";
         string[] replace = [Rename("dept", "dept_old"), $"CREATE TABLE dept (id INT PRIMARY KEY, title {text}, head INT)", "INSERT INTO dept VALUES (101, 'dept.title.0', 1)"];
@@ -459,13 +529,43 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         // Another program replaced the table; this tab's metadata does not know.
         var (id, _, edit) = (await o.RunAll("SELECT id, title FROM dept")).Single();
         Assert.True(edit.Editable, edit.Reason);
+        // The MySQL family has no ids: the table's own time tells, in whole seconds.
+        if (mysql) await Task.Delay(1_100);
         foreach (var sql in replace) await Exec(o.Connection, sql);
         await Refused(id);
         Assert.Equal("dept.title.0", await Title());
         foreach (var sql in back) await Exec(o.Connection, sql);
 
-        // The tab's own run did, in a transaction still open: the metadata is read again only when it ends. (DDL commits on Oracle.)
-        if (engine != "oracle")
+        // What another tab renames is known, also where the older table keeps its time (MySQL, TiDB).
+        if (mysql)
+        {
+            await Exec(o.Connection, $"CREATE TABLE dept_two (id INT PRIMARY KEY, title {text}, head INT)");
+            await Exec(o.Connection, "INSERT INTO dept_two VALUES (101, 'dept.title.0', 1)");
+            await Task.Delay(1_100);
+            var other = await o.OpenAnother();
+            await Exec(o.Connection, "CREATE TABLE dept_three LIKE dept_two");
+            await Exec(o.Connection, "INSERT INTO dept_three SELECT * FROM dept_two");
+            foreach (var (first, by) in new[] { ("", "dept_two"), ($"USE {Own}; ", "dept_three") })
+            {
+                (id, _, edit) = (await o.RunAll("SELECT id, title FROM dept")).Single();
+                Assert.True(edit.Editable, edit.Reason);
+                if (first.Length > 0) await other("USE information_schema"); // the run begins in another database
+                await other($"{first}ALTER TABLE dept RENAME TO dept_old; ALTER TABLE {by} RENAME TO dept");
+                await Refused(id);
+                Assert.Equal("dept.title.0", await Title());
+                foreach (var sql in back) await Exec(o.Connection, sql);
+            }
+            // A view took the name.
+            (id, _, edit) = (await o.RunAll("SELECT id, title FROM dept")).Single();
+            Assert.True(edit.Editable, edit.Reason);
+            await Exec(o.Connection, "ALTER TABLE dept RENAME TO dept_old");
+            await Exec(o.Connection, "CREATE VIEW dept AS SELECT * FROM dept_old");
+            await Refused(id);
+            foreach (var sql in new[] { "DROP VIEW dept", back[1] }) await Exec(o.Connection, sql);
+        }
+
+        // The tab's own run did, in a transaction still open: the metadata is read again only when it ends. (DDL commits on Oracle and in the MySQL family.)
+        if (engine != "oracle" && !mysql)
         {
             await o.Begin();
             var gap = engine == "mssql" ? "\nGO\n" : "; ";
@@ -480,6 +580,107 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         Assert.True(edit.Editable, edit.Reason);
         Assert.True((await o.Apply(await To(id, "after"))).Ok);
         Assert.Equal("after", await Title());
+    }
+
+    /// <summary>
+    /// The table is not in the cached metadata, which is read again after the run for the verdict, and another session replaces the table in
+    /// between: the verdict names the new one, with its own id, for the rows of the old one. What the run itself made and read stays editable.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mssql")]
+    [InlineData("oracle")]
+    [InlineData("mysql")]
+    [InlineData("mariadb")]
+    [InlineData("tidb")]
+    public async Task Apply_never_writes_to_a_table_that_took_the_name_before_the_metadata_was_read_again(string engine)
+    {
+        var columns = engine == "oracle" ? "(id INT PRIMARY KEY, name VARCHAR2(50))" : "(id INT PRIMARY KEY, name VARCHAR(50))";
+        const string name = "q_rr_late";
+        async Task Drop(DbConnection c)
+        {
+            try { await Exec(c, $"DROP TABLE {name}"); }
+            catch (DbException) { /* not there */ }
+        }
+        await using var o = await OpenAsync(engine);
+        await Drop(o.Connection);
+        try
+        {
+            string[] make = [$"CREATE TABLE {name} {columns}", $"INSERT INTO {name} VALUES (1, 'n')"];
+            GridPatchParams To(string run, int index, string value)
+            {
+                var column = engine == "oracle" ? "NAME" : "name";
+                return new()
+                {
+                    SessionId = o.Session, ExecutionId = run, ResultIndex = index,
+                    Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "1" }], Changes = new() { [column] = new GridValue { Text = value } }, Original = new() { [column] = new GridValue { Text = "n" } } }]
+                };
+            }
+            foreach (var sql in make) await Exec(o.Connection, sql);
+            var replaced = 0;
+            o.BeforeRecheck(async () =>
+            {
+                if (replaced++ > 0) return;
+                await Task.Delay(1_100); // the MySQL family and Oracle keep whole seconds
+                await Exec(o.Connection, $"DROP TABLE {name}");
+                foreach (var sql in make) await Exec(o.Connection, sql);
+            });
+            var (id, index, edit) = (await o.RunAll($"SELECT id, name FROM {name}")).Single();
+            Assert.Equal(1, replaced);
+            Assert.True(edit.Editable, edit.Reason);
+            var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => o.Apply(To(id, index, "x")));
+            output.WriteLine($"{engine}: {refused.Message}");
+            Assert.Contains("was made, replaced or altered after these rows were read", refused.Message);
+            Assert.Equal(1, await o.Scalar($"SELECT COUNT(*) FROM {name} WHERE name = 'n'"));
+
+            await Drop(o.Connection);
+            (id, index, edit) = (await o.RunAll(string.Join(engine == "mssql" ? "\nGO\n" : ";\n", [.. make, $"SELECT id, name FROM {name}"]))).Single();
+            Assert.True(edit.Editable, edit.Reason);
+            var applied = await o.Apply(To(id, index, "mine"));
+            Assert.True(applied.Ok, applied.Error);
+            Assert.Equal(1, await o.Scalar($"SELECT COUNT(*) FROM {name} WHERE name = 'mine'"));
+        }
+        finally { await Drop(o.Connection); }
+    }
+
+    /// <summary>
+    /// The user's default schema is not dbo, and another session makes a table there: a name without a schema is that one's from then on, while
+    /// the cached metadata has only dbo's, whose rows the grid then wrote to.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Sql_server_a_table_another_session_made_in_the_users_schema_is_never_edited_as_dbos()
+    {
+        (string User, string Password) login = ("it_rightrow", "It_RightRow_2026!");
+        await using var o = await OpenAsAsync("mssql", login, "CREATE SCHEMA s2", $"IF SUSER_ID('{login.User}') IS NULL CREATE LOGIN {login.User} WITH PASSWORD = '{login.Password}', CHECK_POLICY = OFF",
+            $"CREATE USER {login.User} FOR LOGIN {login.User} WITH DEFAULT_SCHEMA = s2", $"ALTER ROLE db_owner ADD MEMBER {login.User}");
+        GridPatchParams To(string run, string value, string from = "dept.title.0") => new()
+        {
+            SessionId = o.Session, ExecutionId = run,
+            Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "101" }], Changes = new() { ["title"] = new GridValue { Text = value } }, Original = new() { ["title"] = new GridValue { Text = from } } }]
+        };
+        const string select = "SELECT id, title FROM dept";
+        var (id, _, edit) = (await o.RunAll(select)).Single();
+        Assert.True(edit.Editable, edit.Reason);
+        Assert.True((await o.Apply(To(id, "first"))).Ok);
+
+        // Made before the rows were read, and after: which it was the server does not say.
+        await Exec(o.Connection, "CREATE TABLE s2.dept (id INT PRIMARY KEY, title VARCHAR(50), head INT); INSERT INTO s2.dept VALUES (101, 'first', 1)");
+        foreach (var run in new[] { (await o.RunAll(select)).Single(), (id, 0, edit) })
+        {
+            Assert.True(run.Item3.Editable, run.Item3.Reason);
+            var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => o.Apply(To(run.Item1, "x", "first")));
+            Assert.Equal("schemaChanged", refused.Code);
+            Assert.Contains("s2.dept was made since the metadata was read, and these rows may be its and not dbo.dept's", refused.Message);
+        }
+        // Written with its schema there is no doubt.
+        (id, _, edit) = (await o.RunAll("SELECT id, title FROM dbo.dept")).Single();
+        Assert.True(edit.Editable, edit.Reason);
+        Assert.True((await o.Apply(To(id, "second", "first"))).Ok);
+        Assert.Equal((1, 1), (await o.Scalar("SELECT COUNT(*) FROM dbo.dept WHERE title = 'second'"), await o.Scalar("SELECT COUNT(*) FROM s2.dept WHERE title = 'first'")));
+        await o.Refresh();
+        (id, _, edit) = (await o.RunAll(select)).Single();
+        Assert.Equal((true, "s2"), (edit.Editable, edit.Schema));
+        Assert.True((await o.Apply(To(id, "own", "first"))).Ok);
+        Assert.Equal(1, await o.Scalar("SELECT COUNT(*) FROM s2.dept WHERE title = 'own'"));
     }
 
     /// <summary>
@@ -578,6 +779,34 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
 
         // Fifth review: the first ROLLBACK is passed over.
         await Taken("a ROLLBACK under SET NOEXEC ON", $"BEGIN TRAN; {swap}\nGO\nSET NOEXEC ON\nGO\nROLLBACK\nGO\nSET NOEXEC OFF\nGO\n{select}\nGO\nROLLBACK");
+
+        // Open item of 2026-12-25: what a procedure does to the transaction is in no text, and the server is asked. The procedure opens it itself, and an
+        // error or another procedure ends it; an earlier COMMIT is another transaction's, or a word of a comment in a batch too long to be read.
+        await o.RunAll($"CREATE PROCEDURE open_swap AS BEGIN BEGIN TRAN; {swap} END");
+        await o.RunAll("CREATE PROCEDURE undo AS IF @@TRANCOUNT > 0 ROLLBACK");
+        await Taken("a procedure's transaction, ended by an error", $"SET XACT_ABORT ON\nGO\nEXEC open_swap\nGO\n{select}\nGO\nSELECT id / 0 AS x INTO #q FROM dept");
+        await o.RunAll("SET XACT_ABORT OFF");
+        await Taken("a procedure's transaction, ended by another one", $"EXEC open_swap\nGO\n{select}\nGO\nEXEC undo");
+        await Taken("a procedure's transaction, then another one", $"EXEC open_swap\nGO\n{select}\nGO\nEXEC undo\nGO\nBEGIN TRAN", open: true);
+        await Taken("a second transaction", $"BEGIN TRAN; COMMIT\nGO\nBEGIN TRAN; EXEC try_out\nGO\n{select}\nGO\nEXEC undo");
+        await Taken("a COMMIT in a long comment", $"BEGIN TRAN; EXEC try_out /* COMMIT {new string('x', 500_001)} */\nGO\n{select}\nGO\nEXEC undo");
+        // And where the transaction is known to be over, the rows read after it are the table's.
+        await o.RunAll("CREATE PROCEDURE harmless AS PRINT 'h'");
+        foreach (var sql in new[]
+        {
+            $"BEGIN TRAN; EXEC try_out; IF @@TRANCOUNT > 0 ROLLBACK\nGO\n{select}", $"BEGIN TRY BEGIN TRAN; EXEC try_out; ROLLBACK END TRY BEGIN CATCH ROLLBACK END CATCH\nGO\n{select}",
+            $"BEGIN TRAN; EXEC harmless; COMMIT\nGO\n{select}\nGO\nBEGIN TRAN; PRINT 'x'; ROLLBACK", $"EXEC harmless\nGO\n{select}\nGO\nEXEC harmless",
+        })
+        {
+            var (id, _, over) = (await o.RunAll(sql)).Single();
+            Assert.True(over.Editable, $"{sql}: {over.Reason}");
+            foreach (var (from, to) in new[] { ("dept.title.0", "written"), ("written", "dept.title.0") })
+                Assert.True((await o.Apply(new GridPatchParams
+                {
+                    SessionId = o.Session, ExecutionId = id,
+                    Updates = [new GridRowUpdate { RowIndex = 0, Key = [new GridValue { Text = "101" }], Changes = new() { ["title"] = new GridValue { Text = to } }, Original = new() { ["title"] = new GridValue { Text = from } } }]
+                })).Ok);
+        }
 
         // Transactions that open by themselves, since a run before this one said so. The tab's runs take the pool's connections in turn, so each gets the setting.
         for (var i = 0; i < 4; i++) await o.RunAll("SET XACT_ABORT, IMPLICIT_TRANSACTIONS ON");

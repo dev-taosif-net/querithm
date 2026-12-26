@@ -328,12 +328,13 @@ public class MySqlProvider : IDbProvider
         }
         if (tables.Count == 0) return null;
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT DATABASE(), @@autocommit";
+        cmd.CommandText = "SELECT DATABASE(), @@autocommit" + (ReadsPast(connection) is { } past ? $", {past}" : "");
         string database;
         await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
             if (!await r.ReadAsync(ct).ConfigureAwait(false)) return IDbProvider.NamesUnknown;
             if (Convert.ToInt32(r.GetValue(1), CultureInfo.InvariantCulture) == 0) return IDbProvider.NamesNotAsked; // SHOW CREATE TABLE would open a transaction
+            if (r.FieldCount > 2 && !r.IsDBNull(2) && Convert.ToInt32(r.GetValue(2), CultureInfo.InvariantCulture) != 0) return IDbProvider.NamesPast;
             database = r.IsDBNull(0) ? "" : r.GetString(0);
         }
         var found = new List<string> { database };
@@ -341,6 +342,13 @@ public class MySqlProvider : IDbProvider
             if (await KindAsync(cmd, schema, name, ct).ConfigureAwait(false) is { } kind) found.Add($"{kind}{schema ?? database}.{name}");
         return string.Join('\0', found);
     }
+
+    /// <summary>An expression that is not 0 where the session is set to read the rows of an earlier time; null where the server has no such setting.</summary>
+    protected virtual string? ReadsPast(DbConnection connection) => IsMariaDb(connection) && HasSystemVersioning(connection.ServerVersion) ? "@@system_versioning_asof <> 'DEFAULT'" : null;
+
+    /// <summary>MariaDB has the setting since 10.3.4; asked for before that, the whole question would fail.</summary>
+    internal static bool HasSystemVersioning(string serverVersion) =>
+        !Version.TryParse(CleanVersion(serverVersion, mariaDb: true).Split('-', '+', '~', '_')[0], out var version) || version >= new Version(10, 3, 4);
 
     /// <summary><see cref="Temporary"/> or <see cref="View"/>; null for a saved table and a name that is none.</summary>
     static async Task<string?> KindAsync(DbCommand cmd, string? schema, string name, CancellationToken ct)
@@ -356,17 +364,37 @@ public class MySqlProvider : IDbProvider
         catch (MySqlException e) when (e.ErrorCode is MySqlErrorCode.NoSuchTable or MySqlErrorCode.UnknownDatabase) { return null; /* the statement will say it itself */ }
     }
 
-    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct)
+    public async Task<string?> HiddenTableAsync(DbConnection connection, string schema, string table, bool inTransaction, CancellationToken ct, bool view = false)
     {
         if (inTransaction)
             return $"this tab has run statements that can put a TEMPORARY table in the place of {schema}.{table}, and Querithm does not ask the server inside your transaction. Commit or roll back, and apply again";
         await using var cmd = connection.CreateCommand();
         return await KindAsync(cmd, schema, table, ct).ConfigureAwait(false) switch
         {
-            Temporary => $"a TEMPORARY table hides {schema}.{table} on this connection, so the change would go into it. Drop the temporary table, or reconnect, and apply again",
-            View => $"{schema}.{table} is a view now: run the query again",
+            Temporary => $"a TEMPORARY table hides {schema}.{table} on this connection. Drop the temporary table, or reconnect, and try again",
+            View when !view => $"{schema}.{table} is a view now: run the query again",
             _ => null,
         };
+    }
+
+    /// <summary>
+    /// Ids are made of names here, so the table's age is asked: one that is younger than the rows is another one, or was altered. In whole
+    /// seconds: a table made in the second the rows were read in passes, and on MySQL and TiDB so does an older one that was given the name since
+    /// (a RENAME leaves its CREATE_TIME; what another tab renames is known, <c>MovedNames</c>). A partitioned table may have no time (MariaDB).
+    /// </summary>
+    public async Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
+    {
+        command.CommandText = "SELECT TABLE_NAME, TABLE_TYPE, TIMESTAMPDIFF(MICROSECOND, CREATE_TIME, SYSDATE(6)) FROM information_schema.TABLES WHERE TABLE_SCHEMA = @s AND TABLE_NAME = @t";
+        command.Parameters.Add(new MySqlParameter("@s", rows.Schema));
+        command.Parameters.Add(new MySqlParameter("@t", rows.Table));
+        string? type = null;
+        long? age = null;
+        await using (var r = await command.ExecuteReaderAsync(ct).ConfigureAwait(false))
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
+                if (type == null || r.GetString(0) == rows.Table) (type, age) = (r.GetString(1), r.IsDBNull(2) ? null : Convert.ToInt64(r.GetValue(2), CultureInfo.InvariantCulture));
+        if (type == null) return rows.Replaced;
+        if (type.Contains("VIEW", StringComparison.OrdinalIgnoreCase)) return rows.IsView;
+        return rows.ReadAgo is { } ago && age / 1000 < (long)ago.TotalMilliseconds ? rows.Newer : null;
     }
 
     /// <summary>What the server said of the names, else the database the driver knows the connection is in.</summary>

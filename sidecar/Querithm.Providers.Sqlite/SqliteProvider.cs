@@ -49,6 +49,7 @@ public sealed class SqliteProvider : IDbProvider
         // The driver's command timeout is its busy-retry budget only (a running statement is never timed out by it).
         FixedCommandTimeoutS = BusyTimeoutSeconds,
         ObjectIdsAreNames = true,
+        TransactionsKeepOldTables = true,
     };
 
     public string? FeatureRefusal(Feature feature) => feature switch
@@ -104,6 +105,49 @@ public sealed class SqliteProvider : IDbProvider
         var views = new System.Text.StringBuilder();
         while (reader.Read()) views.Append(reader.GetString(0)).Append('\n');
         return views.ToString();
+    }
+
+    /// <summary>
+    /// Of each table the driver names: the page it begins on and its text, and the schema's version. The reader of its rows is open, so
+    /// a transaction the user began has its view of the file already.
+    /// </summary>
+    public string? TableMark(DbConnection connection, IReadOnlyList<DbColumn> columns)
+    {
+        var tables = columns.Where(c => !string.IsNullOrEmpty(c.BaseTableName) && !string.IsNullOrEmpty(c.BaseCatalogName)).Select(c => (c.BaseCatalogName!, c.BaseTableName!)).Distinct().ToList();
+        if (tables.Count == 0) return null;
+        using var cmd = connection.CreateCommand();
+        cmd.CommandTimeout = 1; // a result without rows holds no lock, and another program's may keep these questions waiting
+        return string.Join('\0', tables.Select(t =>
+        {
+            var (version, page, text) = MarkOf(cmd, t.Item1, t.Item2);
+            return string.Join('\u0001', t.Item1, t.Item2, version, page, text);
+        }));
+    }
+
+    static (string Version, string Page, string Text) MarkOf(DbCommand cmd, string schema, string table)
+    {
+        var name = SqliteTokenizer.Quote(schema);
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"PRAGMA {name}.schema_version";
+        var version = Convert.ToString(cmd.ExecuteScalar(), CultureInfo.InvariantCulture) ?? "";
+        cmd.CommandText = $"SELECT rootpage, sql FROM {name}.sqlite_schema WHERE type = 'table' AND name = @t COLLATE NOCASE";
+        cmd.Parameters.Add(new SqliteParameter("@t", table));
+        using var r = cmd.ExecuteReader();
+        return r.Read() ? (version, r.GetInt64(0).ToString(CultureInfo.InvariantCulture), r.GetString(1)) : (version, "", "");
+    }
+
+    /// <summary>
+    /// Ids are made of names here. A table with another text is another one or was altered; one that begins on another page is another one, or
+    /// VACUUM moved it. One that was dropped and made again just so may begin on the page of the first: then only the schema's version is
+    /// another, which every DDL changes, so that counts where no tab ran one.
+    /// </summary>
+    public Task<string?> AnotherTableAsync(DbCommand command, RowsTable rows, CancellationToken ct)
+    {
+        if (rows.ReadAgo == null) return Task.FromResult<string?>(null); // no rows of a result
+        if (rows.Mark?.Split('\0').Select(m => m.Split('\u0001', 5)).FirstOrDefault(m => m.Length == 5 && Traits.NameMatch.Equals(m[0], rows.Schema) && Traits.NameMatch.Equals(m[1], rows.Table)) is not [_, _, var version, var page, var text])
+            return Task.FromResult<string?>(rows.Unread);
+        var now = MarkOf(command, rows.Schema, rows.Table);
+        return Task.FromResult(now.Text.Length == 0 ? rows.Replaced : now.Text != text ? rows.Newer : now.Page != page || now.Version != version && !rows.StructureChanged ? rows.MayBeNewer : null);
     }
 
     public TableMoves MovesTables(string batchText, int afterResult, SchemaSnapshot? snapshot) => afterResult >= 0 ? TableMoves.None : SqliteResultShape.MovesTables(batchText);

@@ -24,6 +24,13 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     sealed record Resolved(Session Session, string Database, IDataCompareDialect Compare, IDataEditDialect Edit, string? Schema, string? Table, string? Query,
         IReadOnlyList<(string Name, string Type, bool Pk, bool Identity, bool Computed)> Columns)
     {
+        /// <summary>The metadata has a view under the name.</summary>
+        public bool IsView { get; init; }
+
+        /// <summary>A pooled connection keeps the temporary tables an earlier run made on it: their rows are not the ones to compare.</summary>
+        public Task RequireTheTableAsync(PhysicalConnection conn, CancellationToken ct) => Table == null ? Task.CompletedTask
+            : DataEditorService.EnsureTheTableAsync(Session, conn, Schema!, Table, "Nothing was compared", inTransaction: false, ct, IsView);
+
         public string Label => Table != null ? $"{Session.Profile.Name} · {Database}.{Schema}.{Table}" : $"{Session.Profile.Name} · {Database} (query)";
     }
 
@@ -162,7 +169,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
                       ?? throw new QuerithmException("compareTable", $"{side.Schema}.{side.Table} is not in the cached metadata of {db}. Refresh the database in the explorer and try again.");
             var cols = (obj.Columns ?? []).Select(c => (c.Name, c.Type, c.Pk, c.Identity, c.Computed)).ToList();
             if (cols.Count == 0) throw new QuerithmException("compareTable", $"No columns are cached for {obj.Schema}.{obj.Name}. Refresh the database and try again.");
-            return new Resolved(s, db, compare, s.Provider.DataEdit, obj.Schema, obj.Name, null, cols);
+            return new Resolved(s, db, compare, s.Provider.DataEdit, obj.Schema, obj.Name, null, cols) { IsView = obj.Kind == ObjectKind.View };
         }
         var sql = side.Query!.Trim();
         if (compare.QueryRefusal(sql) is { } why) throw new QuerithmException("compareQuery", $"The {role} query: {why}");
@@ -220,7 +227,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     /// <param name="sqlFor">The SELECT for the connection the read borrowed (a dialect may order keys by what that server is).</param>
     async Task<T> ReadAsync<T>(Session s, string db, IDataCompareDialect d, Func<DbConnection, string> sqlFor, Func<DbDataReader, CancellationToken, Task<T>> read,
         CancellationToken ct, Func<DbConnection, CancellationToken, Task>? prove = null, Action<PhysicalConnection>? opened = null,
-        ConcurrentDictionary<PhysicalConnection, ReadEntry>? reads = null)
+        ConcurrentDictionary<PhysicalConnection, ReadEntry>? reads = null, Resolved? of = null)
     {
         var (conn, release) = await BorrowForReadAsync(s, db, ct).ConfigureAwait(false);
         opened?.Invoke(conn);
@@ -229,6 +236,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         var tx = new ReadTransaction();
         try
         {
+            if (of != null) await of.RequireTheTableAsync(conn, ct).ConfigureAwait(false);
             await using var cmd = conn.Db.CreateCommand();
             cmd.CommandText = sqlFor(conn.Db);
             // A file engine's driver retries a locked database for the whole timeout, and forever at 0 (SQLite): its fixed
@@ -601,7 +609,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
                     if (now - lastProgress >= 250) { lastProgress = now; Progress(false); }
                 }, c).ConfigureAwait(false);
                 return true;
-            }, ct, (c, t) => ProveAsync(st, true, c, t), c => sourceConn = c, st.Reads).ConfigureAwait(false);
+            }, ct, (c, t) => ProveAsync(st, true, c, t), c => sourceConn = c, st.Reads, st.Source).ConfigureAwait(false);
             await Flush().ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -705,6 +713,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         var tx = new ReadTransaction();
         try
         {
+            await r.RequireTheTableAsync(conn, ct).ConfigureAwait(false);
             await using var cmd = conn.Db.CreateCommand();
             cmd.CommandText = sqlFor(conn.Db);
             cmd.CommandTimeout = r.Session.Provider.Traits.FixedCommandTimeoutS ?? 0;

@@ -1014,7 +1014,9 @@ the question fails, the result is refused with its reason; a failure is also a w
 goes on. On SQL Server, where another session's ALTER TABLE locks the very name, the question waits a second at most (a LOCK_TIMEOUT that
 ends with it), since the run's first statement may be the one that ends the wait (KILL); elsewhere it waits as the statement would, and
 Cancel ends it. Nothing is asked where runs only read and changed rows, nor of a run that names more tables than the engine's limit (16 to 64). After USE the driver itself says which database the connection is in (on TiDB, which does not
-tell the driver, the provider asks, §16; it names a table and a view with their own database as well: measured). Apply, row tokens
+tell the driver, the provider asks, §16; it names a table and a view with their own database as well: measured). A session set to read an earlier time (CockroachDB's
+follower reads, `tidb_snapshot`, `tidb_read_staleness`, `system_versioning_asof`), or a transaction begun so (`AS OF`), marks the tab too, and the same question reads the setting: while
+it is on, no result is edited. Apply, row tokens
 and an import ask the same of the connection they write on (`HiddenTableAsync`), which need not be the one the rows came
 from: on MySQL, MariaDB and TiDB a temporary table hides `db.t` under its full name, and the write went into it and said Ok. In
 the user's open transaction they refuse instead. **The one exception:** DuckDB and SQLite run in our own process, and what hides a table
@@ -1032,20 +1034,30 @@ makes every earlier "checked against freshly read metadata" void.
 (2026-12-25). What a later statement of the run does to names is read from its tokens (`MovesTables`: DROP, RENAME, CREATE,
 `ALTER SCHEMA … TRANSFER`, a routine or a block that may do any of them). A result read before it whose table has such a name is not decided
 again to be editable. Where the metadata's ids are made of names (`EngineTraits.ObjectIdsAreNames`: SQLite, DuckDB, MySQL, MariaDB, TiDB) a verdict
-already given is taken back too: `query.resultEdit` with the reason, "run the SELECT again on its own". On the other engines Apply asks the server,
-in its own transaction and before the first row is written, whether the name still is the table with the metadata's id
-(`IsStillTableAsync`), and refuses with `schemaChanged` where it is not; a rename in the instant between that question and the statement is not
-excluded. A transaction that is undone gives back the names its statements moved (`Session.MovedInTransaction`), and rows read inside it are then
+already given is taken back too: `query.resultEdit` with the reason, "run the SELECT again on its own". What another tab, another program or a
+procedure did is asked by Apply on every engine, once per grid write, in its own transaction and before the first row is written
+(`AnotherTableAsync`), and refused with `schemaChanged`; a rename in the instant between that question and the statement is not excluded. SQL
+Server, Oracle, PostgreSQL and CockroachDB: whether the name still has the metadata's id; for a verdict decided after its run, also whether the
+table was made, replaced or altered since the rows were read (`modify_date`, `last_ddl_time`); and whether a name written without its schema means
+an object of the login's own schema that the metadata did not know. MySQL, MariaDB and TiDB: the age of `CREATE_TIME`, in whole seconds, so a table replaced in the
+second the rows were read passes, and on MySQL and TiDB an older table given the name by RENAME. SQLite: the file's `schema_version` with the
+table's root page and text, read as the result starts (`TableMark`). DuckDB keeps no such mark, and one process holds the file, so
+the app's own log says it (`MovedNames`): which names each tab's runs moved, per file, or per server and the database the connection was in as the batch
+was sent, counted again when the transaction that did it ends. Rows read inside a transaction on DuckDB, SQLite (WAL mode) and TiDB (without its metadata lock)
+are as old as the transaction, which shows the tables from before another tab's rename (`TransactionsKeepOldTables`, `SeenBy`), and on Oracle and TiDB, where a query holds no table, as old as their statement. The log serves the other engines with name-made ids too, and past 10,000 names it forgets and refuses. A transaction that is undone gives back the names its statements moved (`Session.MovedInTransaction`), and rows read inside it are then
 under a name that means the older table again: their verdicts are taken back on every engine whose DDL does not commit by itself. That is told by a
 ROLLBACK in the text, by the Rollback button and a grid write's error (`OnTransactionEnded`), and at the end of a run by the state the server
 reports: a transaction was open, none is now, and the run failed, was stopped or lost its connection, or a routine ran and no COMMIT is in the text
 (`SettleMoves`). SQL Server needs more: a run goes on after an error, which may have ended the transaction with another one after it, so the error
-itself counts as a rollback there; `SET IMPLICIT_TRANSACTIONS ON` is remembered on the connection until it closes (`OpensTransactions`; OFF opens
-none, and does not take the mark away, as a branch may hold it); and the Commit button inside a nested `BEGIN TRAN` only counts down, so the names
+itself counts as a rollback there; `SET IMPLICIT_TRANSACTIONS ON` is remembered on the connection (`OpensTransactions`, as MySQL's `SET autocommit = 0` is) until
+a statement that surely ran turns it off again (`TableMoves.Explicit`; one in a branch does not); and the Commit button inside a nested `BEGIN TRAN` only counts down, so the names
 stay the open transaction's. A ROLLBACK there ends all that was open, so a routine that ran before it says nothing of what is read after it or was
 read outside (`TableMoves.Since`): only one that surely ran, with no IF, WHILE, TRY, RETURN or GOTO before it in its batch and no word behind it
 that may be a savepoint's name, and on a connection where no run has turned on SET NOEXEC, PARSEONLY, FMTONLY or a SHOWPLAN option, under which the
-server passes statements over (`SkipsStatements`, kept until the connection closes). A batch with a name in brackets or a text in `"…"` that goes
+server passes statements over (`SkipsStatements`, kept until the connection closes). What a procedure did to the transaction no text shows,
+so SQL Server is asked `SELECT @@TRANCOUNT` between two batches (`AskTransactionAsync`): it reads no table and waits for no lock, so
+it cannot become a deadlock victim. Only after a batch that left the transaction unsure (an EXEC, an error or a doubtful ROLLBACK), only while a
+verdict of the run depends on it, and not before a batch that reads what the statement before it left (`@@ROWCOUNT`, `@@ERROR`); one question took 2.7 ms on the Docker fixture (500 in a row, 2026-12-26, a busy machine). A batch with a name in brackets or a text in `"…"` that goes
 on over a line's end is not read, as one that is too long: it may do anything its words say. Changes staged until then stay visible to be discarded, with the
 reason in the footer. Apply reads the verdict again once it holds the tab, so a patch that waited for such a run is refused. On PostgreSQL and
 CockroachDB the driver names each column's table by its OID, so only Apply's question concerns them; ClickHouse and Cassandra have no grid edits.
