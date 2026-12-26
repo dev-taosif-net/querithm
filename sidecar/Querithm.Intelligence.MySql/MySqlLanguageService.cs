@@ -83,7 +83,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// </summary>
     /// <param name="everyVersion">
     /// Read every version the text's gated comments name, also when none of them changes the split (plans; the classifier
-    /// reads those per statement instead, see <see cref="StatementGateReadings"/>).
+    /// reads those per statement instead, see <see cref="ClassifyAll"/>).
     /// </param>
     public static IEnumerable<MySqlLexMode> ModesToRead(string text, MySqlLexMode mode, bool everyVersion = false)
     {
@@ -135,25 +135,6 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         if (mysql.Count <= MaxGateVersions && maria.Count <= MaxGateVersions) return false;
         // Only where the text is read per version as a whole: some reading's gate changes the split (mysqldump's do not).
         return AllModes.Any(m => MySqlTokenizer.SplitChangingGates(text, m).Count > 0);
-    }
-
-    /// <summary>
-    /// The statements of <paramref name="text"/> in reading <paramref name="m"/> that hold gated comments, each with the
-    /// gate readings of its own text: one per version it names. With no gated comment that changes the split, every
-    /// reading splits the text the same way, so mixing run and skipped gates can only change a statement from within —
-    /// and a statement is read once per version it holds, not the whole text once per version in it.
-    /// </summary>
-    static IEnumerable<(int Start, int End, IReadOnlyList<MySqlLexMode> Readings)> StatementGateReadings(string text, MySqlLexMode m)
-    {
-        foreach (var st in MySqlSplitter.Split(text, m))
-        {
-            if (st.Tokens.Count == 0) continue;
-            var start = st.Tokens[0].Offset;
-            var end = st.Tokens[^1].Offset + st.Tokens[^1].Length;
-            var part = text[start..end];
-            if (!MySqlTokenizer.HasGatedComment(part)) continue;
-            yield return (start, end, [.. GateReadings(part, m, perVersion: true)]);
-        }
     }
 
     /// <summary>
@@ -220,30 +201,50 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 if (seen.Add(Key(f)))
                     findings.Add(f with { Description = f.Description + OtherReading(mode) });
         }
+        // The gated comments of one part, read by itself once per version it names.
+        void ReadGates(int start, int end, MySqlLexMode m)
+        {
+            var part = text[start..end];
+            if (!MySqlTokenizer.HasGatedComment(part)) return;
+            int PartLine(int offset) => lineAt(start + offset);
+            foreach (var gate in GateReadings(part, m, perVersion: true)) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth), gate);
+            var (mysql, maria) = MySqlTokenizer.GateVersions(part);
+            if ((mysql.Count > MaxGateVersions || maria.Count > MaxGateVersions) && seen.Add(("unparsed", lineAt(start), "")))
+                findings.Add(new DestructiveFinding
+                {
+                    Rule = "unparsed", Statement = "", Line = lineAt(start), Column = 1,
+                    Description = $"A statement holds version-gated comments of more than {MaxGateVersions} versions; Querithm read only the first, so it could not be checked for destructive statements.",
+                });
+        }
         var readings = ModesToRead(text, primaryMode).ToList();
         foreach (var mode in readings)
         {
             if (mode == primaryMode) continue;
-            Merge(ClassifyIn(text, mode, lineAt, modeMatters, depth), mode);
+            var whole = ClassifyIn(text, mode, lineAt, modeMatters, depth);
+            Merge(whole, mode);
+            // The server gets each batch by itself. In this reading of the whole text a comment or a string before it may run on
+            // into it and hide what the server will run (review 2026-12-26), so it is read as it is sent too.
+            if (depth > 0) continue; // a prepared text is sent whole
+            var statements = whole.Batches.Select(b => (b.StartOffset, b.Length)).ToHashSet();
+            foreach (var b in primary.Batches)
+            {
+                if (statements.Contains((b.StartOffset, b.Length)) || b.Length == text.Length) continue;
+                var part = text.Substring(b.StartOffset, b.Length);
+                if (ReadsTheSameInEveryMode(part)) continue;
+                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth), mode);
+                if (mode.AllCode) ReadGates(b.StartOffset, b.StartOffset + b.Length, mode);
+            }
         }
         // Gates that change no split: each statement that holds some is read once per version it names (C1).
         if (MySqlTokenizer.HasGatedComment(text))
             foreach (var m in readings.Where(r => r.AllCode))
             {
                 if (MySqlTokenizer.SplitChangingGates(text, m).Count > 0) continue; // read per version above
-                foreach (var (start, end, gates) in StatementGateReadings(text, m))
-                {
-                    var part = text[start..end];
-                    int PartLine(int offset) => lineAt(start + offset);
-                    foreach (var gate in gates) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth), gate);
-                    var (mysql, maria) = MySqlTokenizer.GateVersions(part);
-                    if ((mysql.Count > MaxGateVersions || maria.Count > MaxGateVersions) && seen.Add(("unparsed", lineAt(start), "")))
-                        findings.Add(new DestructiveFinding
-                        {
-                            Rule = "unparsed", Statement = "", Line = lineAt(start), Column = 1,
-                            Description = $"A statement holds version-gated comments of more than {MaxGateVersions} versions; Querithm read only the first, so it could not be checked for destructive statements.",
-                        });
-                }
+                // With no gated comment that changes the split, every reading splits the text the same way, so mixing run and
+                // skipped gates can only change a statement from within: it is read once per version it holds, not the whole
+                // text once per version in it.
+                foreach (var st in MySqlSplitter.Split(text, m))
+                    if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m);
             }
         if (TooManyGates(text))
             findings.Add(new DestructiveFinding

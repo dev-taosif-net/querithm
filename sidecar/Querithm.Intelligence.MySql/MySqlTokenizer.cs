@@ -286,9 +286,10 @@ public static class MySqlTokenizer
     /// <summary>
     /// Whether the executable comment at <paramref name="i"/> is code on some servers of the reading's kind only. TiDB runs
     /// <c>/*!NNNNN</c> whatever the version, reads <c>/*M!</c> as a comment, and skips <c>/*T![feature]</c> without the feature.
+    /// Up to 5.5, the oldest server that the driver connects to, <c>/*!NNNNN</c> runs on every MySQL and MariaDB.
     /// </summary>
     internal static bool RunsOnSomeOnly(string s, int i, bool tidb) =>
-        Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version != null));
+        Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version > 50500));
 
     /// <summary>The text holds a version-gated executable comment (a character check, so a reading is added at most needlessly).</summary>
     public static bool HasGatedComment(string s)

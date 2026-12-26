@@ -47,28 +47,42 @@ public sealed class PgLanguageService : IDialectService
         var mayMisread = text.IndexOf('\\') >= 0;
         var standard = Classify(text, PgTokenizer.Script(text), standardStrings: true, mayMisread, code, _cockroach);
         if (!mayMisread) return standard;
-        var other = Classify(text, PgTokenizer.Script(text, standardStrings: false), standardStrings: false, flagReadingChanges: true, code: null, _cockroach);
         var findings = standard.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(f => (f.Rule, f.Line, f.Statement)));
-        foreach (var f in other.Destructive)
-            if (seen.Add((f.Rule, f.Line, f.Statement)))
-                findings.Add(f with { Description = f.Description + " The text reads this way when the session has standard_conforming_strings off." });
-        return standard with
+        bool ddl = standard.HasDdl, begins = standard.BeginsTransaction, ends = standard.EndsTransaction;
+        // The text, or a part of it that starts so many lines below its top, with the setting off. Gives its batches.
+        BatchInfo[] Other(string part, int above)
         {
-            Destructive = findings.ToArray(), HasDdl = standard.HasDdl || other.HasDdl,
-            BeginsTransaction = standard.BeginsTransaction || other.BeginsTransaction, EndsTransaction = standard.EndsTransaction || other.EndsTransaction,
-        };
+            var other = Classify(part, PgTokenizer.Script(part, standardStrings: false), standardStrings: false, flagReadingChanges: true, code: [], _cockroach);
+            ddl |= other.HasDdl;
+            begins |= other.BeginsTransaction;
+            ends |= other.EndsTransaction;
+            foreach (var f in other.Destructive)
+                if (seen.Add((f.Rule, f.Line + above, f.Statement)))
+                    findings.Add(f with { Line = f.Line + above, Description = f.Description + " The text reads this way when the session has standard_conforming_strings off." });
+            return other.Batches;
+        }
+        var whole = Other(text, 0).Select(b => (b.StartOffset, b.Length)).ToHashSet();
+        // The server gets each batch by itself. In that reading of the whole text a comment or a string before it may run on into
+        // it and hide what the server will run (review 2026-12-26), so it is read as it is sent too.
+        foreach (var b in standard.Batches)
+        {
+            if (whole.Contains((b.StartOffset, b.Length)) || b.Length == text.Length) continue;
+            var part = text.Substring(b.StartOffset, b.Length);
+            if (part.Contains('\\')) Other(part, b.StartLine - 1);
+        }
+        return standard with { Destructive = findings.ToArray(), HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }
 
-    /// <param name="code">Takes the statements of the reading that is sent; null for another reading, which gives no batches.</param>
-    static Classification Classify(string text, List<PgToken> tokens, bool standardStrings, bool flagReadingChanges, List<List<PgToken>>? code, bool cockroach)
+    /// <param name="code">Takes the statements, without their blanks and comments.</param>
+    static Classification Classify(string text, List<PgToken> tokens, bool standardStrings, bool flagReadingChanges, List<List<PgToken>> code, bool cockroach)
     {
         var scan = new Scan(standardStrings);
         foreach (var stmt in PgTokenizer.Statements(tokens, cockroach))
         {
             var words = PgRoutineBody.Code(stmt);
             if (words.Count == 0) continue;
-            code?.Add(words);
+            code.Add(words);
             var snippet = Snippet(text, words);
             void Add(string rule, string description, int line) => scan.Findings.Add(new DestructiveFinding
             {
@@ -83,8 +97,8 @@ public sealed class PgLanguageService : IDialectService
         // positions (relative to the statement) map to exact editor lines. Only a routine's SQL-standard body is put together
         // again: its pieces are read one by one above, and sent as the one statement they are.
         var batches = new List<BatchInfo>();
-        var lineOf = code == null ? null : LineIndex(text);
-        for (var i = 0; lineOf != null && i < code!.Count;)
+        var lineOf = LineIndex(text);
+        for (var i = 0; i < code.Count;)
         {
             var next = cockroach ? i + 1 : i + PgRoutineBody.Length(code, i);
             var last = code[next - 1][^1];

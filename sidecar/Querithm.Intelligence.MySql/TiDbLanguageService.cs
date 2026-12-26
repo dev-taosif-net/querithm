@@ -38,20 +38,32 @@ public sealed class TiDbLanguageService : IDialectService
         }
         var refusal = primary.Refusal;
         bool ddl = primary.HasDdl, begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
-        if (HasTiDbComment(text))
+        // The text, or a part of it that starts so many lines below its top.
+        void Read(string part, int above)
         {
-            var other = _plain.Classify(text);
-            refusal ??= other.Refusal;
-            ddl |= other.HasDdl;
-            begins |= other.BeginsTransaction;
-            ends |= other.EndsTransaction;
-            foreach (var f in other.Destructive) Add(f, " (Read with TiDB's /*T! … */ comments as comments: a server without the feature they name skips them.)");
+            if (HasTiDbComment(part))
+            {
+                var other = _plain.Classify(part);
+                refusal ??= other.Refusal;
+                ddl |= other.HasDdl;
+                begins |= other.BeginsTransaction;
+                ends |= other.EndsTransaction;
+                foreach (var f in other.Destructive) Add(f with { Line = f.Line + above }, " (Read with TiDB's /*T! … */ comments as comments: a server without the feature they name skips them.)");
+            }
+            foreach (var mode in Readings(part))
+            {
+                foreach (var f in TiDbFindings(part, mode)) Add(f with { Line = f.Line + above });
+                if (TiDbDdl(part, mode)) ddl = true;
+                refusal ??= UnsupportedObject(part, mode);
+            }
         }
-        foreach (var mode in Readings(text))
+        Read(text, 0);
+        // Each batch as it is sent too, where a server can read it in more than one way (as MySQL's classifier does).
+        foreach (var b in primary.Batches)
         {
-            foreach (var f in TiDbFindings(text, mode)) Add(f);
-            if (TiDbDdl(text, mode)) ddl = true;
-            refusal ??= UnsupportedObject(text, mode);
+            if (b.Length == text.Length) continue;
+            var part = text.Substring(b.StartOffset, b.Length);
+            if (!MySqlLanguageService.ReadsTheSameInEveryMode(part) || part.Contains("/*T!", StringComparison.Ordinal)) Read(part, b.StartLine - 1);
         }
         return primary with { Destructive = findings.ToArray(), Refusal = refusal, HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }

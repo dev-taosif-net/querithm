@@ -1,0 +1,65 @@
+using Querithm.Contract.Providers;
+using Querithm.Intelligence.MySql;
+using Querithm.Intelligence.PgSql;
+
+namespace Querithm.Tests.Security;
+
+/// <summary>
+/// The server gets one batch at a time, so what stands before a batch in the editor is not there when the server reads it. In
+/// the whole text a comment or a string that only some servers see can take in the next batch and hide it from the guard
+/// (review 2026-12-26). Every batch is therefore read as it is sent too, in each reading a server can have.
+/// </summary>
+public class BatchReadAloneTests
+{
+    static readonly MySqlLanguageService My = new();
+    static readonly TiDbLanguageService TiDb = new();
+
+    // A server that skips 99999 ends the first statement's comment behind the second one's "*/" when it reads the whole text.
+    const string GateBefore = "SELECT 1 /*!99999 -- /*\n */;";
+    // With NO_BACKSLASH_ESCAPES the first statement ends in a line comment.
+    const string ModeBefore = "SELECT '\\' -- ' ;";
+
+    [Theory]
+    [InlineData(GateBefore + " /*!99999 SELECT '*/ DROP TABLE t -- ' */", 2)]
+    [InlineData(GateBefore + " SELECT 1 /*!99999 + '*/ ; DROP TABLE t -- ' */", 2)]
+    [InlineData(GateBefore + "\n\nSELECT 2;\n/*!99999 SELECT '*/ DROP TABLE t -- ' */;", 5)]
+    [InlineData("/*!99999 -- /*\n */ /*!99999 SELECT '*/ DROP TABLE t -- ' */", 2)] // one batch, behind a comment that is not sent
+    [InlineData(ModeBefore + " SELECT 'x\\'; DROP TABLE t; -- '", 1)]
+    [InlineData("SELECT 1;\n" + ModeBefore + " SELECT /*!80000 'x\\'; DROP TABLE t; -- ' */", 2)]
+    public void A_drop_that_the_text_before_it_hides_is_asked_about_on_mysql(string text, int line)
+    {
+        Assert.Equal(line, Assert.Single(My.Classify(text).Destructive, f => f.Rule == "drop").Line);
+        Assert.Contains(TiDb.Classify(text).Destructive, f => f.Rule == "drop");
+    }
+
+    const string TiDbBefore = "SELECT 1 /*T![x] -- */ '\n */;";
+
+    [Theory]
+    [InlineData(TiDbBefore + " /*T![x] SELECT '*/ DROP TABLE t -- ' */", "drop", 2)]
+    [InlineData(TiDbBefore + " /*T![x] SELECT '*/ SHUTDOWN -- ' */", "shutdown", 2)]
+    [InlineData(ModeBefore + " SELECT 'x\\'; SHUTDOWN; -- '", "shutdown", 1)]
+    [InlineData(GateBefore + " /*!99999 SELECT '*/ SHUTDOWN -- ' */", "shutdown", 2)]
+    public void And_on_tidb(string text, string rule, int line) =>
+        Assert.Equal(line, Assert.Single(TiDb.Classify(text).Destructive, f => f.Rule == rule).Line);
+
+    /// <summary>With standard_conforming_strings off the first statement ends in a line comment.</summary>
+    [Theory]
+    [InlineData("SELECT ' \\'' -- '; SELECT 'y\\'' ; DROP TABLE t; -- '", 1)]
+    [InlineData("SELECT 1;\n\nSELECT ' \\'' -- '; SELECT 'y\\'' ; DROP TABLE t; -- '", 3)]
+    public void And_on_postgres_and_cockroachdb(string text, int line)
+    {
+        Assert.Equal(line, Assert.Single(new PgLanguageService().Classify(text).Destructive, f => f.Rule == "drop").Line);
+        Assert.Equal(line, Assert.Single(new CockroachDbLanguageService().Classify(text).Destructive, f => f.Rule == "drop").Line);
+    }
+
+    /// <summary>What every server reads as plain queries asks nothing, and nothing is asked twice.</summary>
+    [Fact]
+    public void Plain_scripts_get_no_new_question()
+    {
+        const string script = "SELECT 'it\\'s';\nINSERT INTO t VALUES ('a\\\\', \"b\");\n/*!80000 SET @a = 1 */;\nSELECT /*!40001 SQL_NO_CACHE */ 1;";
+        Assert.Empty(My.Classify(script).Destructive);
+        Assert.Empty(TiDb.Classify(script).Destructive);
+        Assert.Empty(new PgLanguageService().Classify("SELECT 'C:\\dir';\nSELECT E'it\\'s';\nSELECT 2").Destructive);
+        Assert.Single(My.Classify("SELECT '\\\\';\nDROP TABLE t;\nSELECT 'a\\'b'").Destructive);
+    }
+}

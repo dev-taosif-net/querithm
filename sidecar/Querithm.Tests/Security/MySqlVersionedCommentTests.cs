@@ -40,6 +40,7 @@ public class MySqlVersionedCommentTests
     [InlineData("SELECT 1;\n/*!50001 SELECT 2 */;\nSELECT 3", "SELECT 1", "/*!50001 SELECT 2 */", "SELECT 3")]
     // Runs on every server: the marks change nothing, and each statement is one of its own.
     [InlineData("/*! SELECT 1; SELECT 2 */", "SELECT 1", "SELECT 2")]
+    [InlineData("/*!40101 SET @a = 1; SET @b = 2 */;", "SET @a = 1", "SET @b = 2")]
     public void A_batch_keeps_the_marks_around_its_first_and_last_code(string text, params string[] sent)
     {
         Assert.Equal(sent, Sent(My, text));
@@ -65,12 +66,12 @@ public class MySqlVersionedCommentTests
     [InlineData("/*M! SELECT 1; DROP TABLE t */;")]
     [InlineData("/*!99999 DROP TABLE t; */")]
     [InlineData("/*!99999 DROP TABLE t")]
-    [InlineData("/*!50000 SELECT 1; */ /*!50000 SELECT 2 */;")]
+    [InlineData("/*!80000 SELECT 1; */ /*!80000 SELECT 2 */;")]
     public void A_gated_comment_that_a_delimiter_cuts_is_refused(string text)
     {
         var c = My.Classify(text);
         Assert.Contains("Give each statement its own comment", c.Refusal);
-        Assert.Contains("Give each statement its own comment", TiDb.Classify(text.Replace("/*!50000", "/*T![x]").Replace("/*!99999", "/*T![x]")).Refusal);
+        Assert.Contains("Give each statement its own comment", TiDb.Classify(text.Replace("/*!80000", "/*T![x]").Replace("/*!99999", "/*T![x]")).Refusal);
     }
 
     [Fact]
