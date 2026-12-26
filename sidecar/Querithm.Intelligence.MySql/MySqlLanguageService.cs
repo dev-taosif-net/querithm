@@ -72,12 +72,11 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     /// <summary>
     /// The text reads the same in every reading: it holds no <c>\</c> and no <c>"</c>, the only characters ANSI_QUOTES and
-    /// NO_BACKSLASH_ESCAPES read differently, no executable comment that a server may skip (a version-gated one, or
-    /// TiDB's that names a feature), and no number that ends in <c>e</c> right before a comment.
+    /// NO_BACKSLASH_ESCAPES read differently, and no executable comment that a server may skip (a version-gated one, or
+    /// TiDB's that names a feature).
     /// </summary>
     public static bool ReadsTheSameInEveryMode(string text) =>
-        text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text) && !MySqlTokenizer.NamesTiDbFeature(text)
-        && !MySqlTokenizer.HasOpenExponent(text);
+        text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text) && !MySqlTokenizer.NamesTiDbFeature(text);
 
     /// <summary>
     /// The readings that can differ from <paramref name="mode"/>'s on this text, <paramref name="mode"/> first: only a
@@ -99,11 +98,10 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         foreach (var m in AllModes)
             if (!(m.AnsiQuotes == mode.AnsiQuotes && m.NoBackslashEscapes == mode.NoBackslashEscapes)
                 && (backslash || m.NoBackslashEscapes == mode.NoBackslashEscapes) && (doubleQuote || m.AnsiQuotes == mode.AnsiQuotes))
-                bases.Add(m with { TiDb = mode.TiDb, TiDbFeatures = mode.TiDbFeatures, OtherSign = mode.OtherSign }); // Phase D7: a TiDB reading stays one in every sql_mode
+                bases.Add(m with { TiDb = mode.TiDb, TiDbFeatures = mode.TiDbFeatures }); // Phase D7: a TiDB reading stays one in every sql_mode
         // A TiDB that knows the features the text names, and one that knows none. Asked of each text that is read, so of the one a
         // PREPARE literal holds too: '/*T!\[x] …' names a feature only once it is unescaped (review 2026-12-26).
         if (mode.TiDb && mode.TiDbFeatures && MySqlTokenizer.NamesTiDbFeature(text)) bases.AddRange(bases.ConvertAll(m => m with { TiDbFeatures = false }));
-        if (!mode.TiDb && MySqlTokenizer.HasOpenExponent(text)) bases.AddRange(bases.ConvertAll(m => m with { OtherSign = !m.OtherSign }));
         yield return mode;
         foreach (var m in bases)
         {
@@ -345,7 +343,6 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     static string OtherReading(MySqlLexMode mode) => (mode.AnsiQuotes, mode.NoBackslashEscapes) switch
     {
-        _ when mode.OtherSign => OtherReading(mode with { OtherSign = false }) + " Servers differ on a number like 1e or 1.5e right before \"--\": to one a comment starts there, to another it is a minus.",
         _ when mode.TiDb && !mode.TiDbFeatures => OtherReading(mode with { TiDbFeatures = true }) + " It reads this way on a TiDB without the features that the /*T![feature] … */ comments name: it skips them.",
         _ when mode.TiDb && mode == mode.TiDbGates => OtherReading(mode with { CodeUpTo = int.MaxValue }) + " It reads this way on TiDB, which runs every /*!NNNNN … */ comment and skips MariaDB's /*M! … */.",
         _ when !mode.AllCode => OtherReading(mode with { CodeUpTo = int.MaxValue, MariaDb = false })

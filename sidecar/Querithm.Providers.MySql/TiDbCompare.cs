@@ -230,6 +230,7 @@ public sealed class TiDbSchemaCompare : MySqlSchemaCompare
 public sealed class TiDbDataCompare : MySqlDataCompare, IDataCompareDialect
 {
     public override bool PadsTrailingSpaces => true;
+    protected override MySqlLexMode Reading => TiDbLanguageService.TiDbMode;
 
     /// <summary>
     /// The read's snapshot (a stale read as of now, TiDbTransactions) cannot see the table yet (1146: created in the same
