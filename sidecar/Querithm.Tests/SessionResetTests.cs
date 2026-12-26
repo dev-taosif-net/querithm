@@ -346,6 +346,71 @@ public sealed class SessionResetTests
         rig.Pool.Return(next);
     }
 
+    /// <summary>A driver that goes on asking whether the server is still there: the connection never goes to the next borrower with that question on it.</summary>
+    [Fact]
+    public async Task A_tab_cancelled_while_the_server_is_asked_goes_at_once_and_the_connection_is_closed()
+    {
+        using var rig = new PoolRig();
+        var old = await rig.MarkedIdleAsync("a");
+        rig.Pool.Doubt(); // so it is asked
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnValidate = async (_, _) => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, CancellationToken.None); };
+        rig.Pool.AnswerLimit = TimeSpan.FromMinutes(5);
+        using var cts = new CancellationTokenSource();
+        var tab = rig.Pool.BorrowForTabAsync(null, null, cts.Token, "a");
+        await entered.Task.WaitAsync(Wait);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => tab.WaitAsync(Wait));
+        await Until(() => (rig.Pool.Total, old.DisposeCount) == (0, 1));
+        var next = await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, "a").WaitAsync(Wait);
+        Assert.NotSame(old, next.Db);
+        rig.Pool.Return(next);
+    }
+
+    /// <summary>
+    /// A loss is noticed by whoever uses the connection first, also by a reset or by the question whether the server is there: the others,
+    /// used a moment ago, are asked before they are handed out.
+    /// </summary>
+    [Theory]
+    [InlineData("the reset finds it closed")]
+    [InlineData("the reset fails and closes it")]
+    [InlineData("the reset is not answered")]
+    [InlineData("the question is not answered")]
+    public async Task A_loss_found_before_a_run_makes_the_pool_ask_the_other_connections(string how)
+    {
+        using var rig = new PoolRig(max: 2);
+        var (first, second) = (await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, "a"), await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, "b"));
+        first.WillLeave("a", SessionTrace.Kept);
+        second.WillLeave("b", SessionTrace.Kept);
+        rig.Pool.Return(first);
+        rig.Pool.Return(second);
+        var never = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously).Task;
+        var lost = 0;
+        rig.Pool.Lost += () => lost++;
+        rig.Pool.AnswerLimit = TimeSpan.FromMilliseconds(50);
+        rig.Provider.OnReset = (c, _) =>
+        {
+            if (how.Contains("closed")) { c.Close(); return Task.FromResult(true); }
+            if (how.Contains("fails")) { c.Close(); return Task.FromException<bool>(new InvalidOperationException("the connection was reset by the peer")); }
+            return never;
+        };
+        var question = how.StartsWith("the question", StringComparison.Ordinal);
+        if (question)
+        {
+            rig.Pool.Doubt();
+            rig.Provider.OnValidate = (_, _) => never;
+        }
+        var got = await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, question ? "a" : "c").WaitAsync(Wait);
+        Assert.Equal(1, lost);
+        var asked = new List<FakeDbConnection>();
+        rig.Provider.OnValidate = (c, _) => { asked.Add(c); return Task.CompletedTask; };
+        var (left, tab) = ((FakeDbConnection)first.Db).DisposeCount == 0 ? (first, "a") : (second, "b");
+        Assert.Same(left, await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, tab).WaitAsync(Wait));
+        Assert.Same(left.Db, Assert.Single(asked));
+        rig.Pool.Return(left);
+        rig.Pool.Return(got);
+    }
+
     /// <summary>The order in which a borrower takes idle connections: its own, an untouched one, one that likely holds nothing, and only in a full pool another tab's.</summary>
     [Fact]
     public async Task A_borrower_takes_another_tabs_connection_last()

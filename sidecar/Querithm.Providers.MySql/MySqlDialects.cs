@@ -407,7 +407,7 @@ public sealed class MySqlInsertLoader(ITransactionControl transactions) : IBulkL
         var values = new object[batchRows * n];
         var row = new object[n];
         long sent = 0, sinceCommit = 0;
-        // The full batch's statement, prepared on its first use and reused (deallocated with the command).
+        // The full batch's statement, prepared on its first use and reused. The driver keeps it as long as the connection lives.
         DbCommand? full = null;
         // The batch on the server while the next one is read and converted, and its one-off statement (if not `full`).
         Task? inFlight = null;
@@ -479,6 +479,7 @@ public sealed class MySqlInsertLoader(ITransactionControl transactions) : IBulkL
                         full.CommandTimeout = commandTimeoutS ?? 0;
                         full.CommandText = Statement(batchRows);
                         for (var k = 0; k < batchRows * n; k++) full.Parameters.Add(new MySqlParameter { Value = values[k] });
+                        MySqlProvider.WillPrepare(connection);
                         await full.PrepareAsync(ct).ConfigureAwait(false);
                     }
                     else
@@ -509,7 +510,6 @@ public sealed class MySqlInsertLoader(ITransactionControl transactions) : IBulkL
         }
         finally
         {
-            // Deallocates the prepared statement on the server (COM_STMT_CLOSE); a broken connection has nothing left to free.
             if (full != null) try { await full.DisposeAsync().ConfigureAwait(false); } catch { /* the connection is gone */ }
         }
     }

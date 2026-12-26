@@ -868,7 +868,7 @@ public sealed class SessionManager : IAsyncDisposable
     }
 
     /// <summary>A longer text is not read for what it leaves: it counts as leaving something (§14 "Session reset").</summary>
-    internal const int MaxTraceText = 1 << 20;
+    internal const int MaxTraceText = 1 << 16;
 
     /// <summary>
     /// Notes on the connection what <paramref name="text"/> may leave there, before it is sent: a run that fails or is cancelled may
@@ -1274,8 +1274,8 @@ public sealed class SessionManager : IAsyncDisposable
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
             var open = conn.OpenAfter(ex);
             // An error the server gave may have ended the transaction (a deadlock's victim); any other left it alone, and may mean
-            // that the connection is not Querithm's to ask right now.
-            if (open && !guarded && !cancelled && ex is not System.Data.Common.DbException) throw;
+            // that the connection is not Querithm's to ask right now (Npgsql's "a command is already in progress").
+            if (open && !guarded && !cancelled && !s.Provider.OutcomeKnown(ex)) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
             if (open && guarded)

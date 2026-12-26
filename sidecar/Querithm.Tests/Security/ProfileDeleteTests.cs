@@ -146,9 +146,11 @@ public class ProfileDeleteTests
         var (host, p) = await Rig(engine);
         await using var _ = host;
         host.Rpc.OwnWorkLimit = TimeSpan.FromHours(1);
-        var reading = host.Services.Sessions.Get(await Open(host, p));
+        await Open(host, p);
+        await Open(host, p);
+        var tabs = host.Services.Sessions.All.Where(x => x.Profile.Id == p.Id).ToArray(); // in the order the delete takes them
+        var (reading, later) = (tabs[0], tabs[1].Id);
         await reading.ExecLock.WaitAsync(); // the catalog read
-        var later = await Open(host, p);
         await host.Rpc.TxBegin(new SessionRef { SessionId = later });
         Task Delete() => host.Rpc.ProfileDelete(new ProfileRef { ProfileId = p.Id }).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
         var ex = await Assert.ThrowsAsync<QuerithmException>(Delete);

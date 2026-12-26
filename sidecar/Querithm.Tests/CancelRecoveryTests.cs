@@ -1202,6 +1202,41 @@ public class CancelRecoveryTests
         Assert.Equal(1, s.ExecLock.CurrentCount);
     }
 
+    sealed class ReadError(string? state) : System.Data.Common.DbException("the read failed")
+    {
+        public override string? SqlState => state;
+    }
+
+    /// <summary>
+    /// A read on the tab's connection that failed without a cancel. An error of the server may have ended the transaction (a deadlock's victim);
+    /// one of the driver's own, "a command is already in progress", means that the tab's query has the connection, and nothing is asked on it.
+    /// </summary>
+    [Theory]
+    [InlineData("40P01", true)]
+    [InlineData(null, false)]
+    public async Task A_read_that_failed_asks_for_the_transaction_only_when_the_server_answered(string? state, bool asks)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var stateReads = 0;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT") stateReads++;
+            return Task.FromResult(FakeResult.None);
+        };
+        Task<int> Read()
+        {
+            if (state != null) ((FakeDbConnection)s.Pinned!.Db).TxDepth = 0; // the server rolled it back
+            return Task.FromException<int>(new ReadError(state));
+        }
+        var why = await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, Read, CancellationToken.None));
+        Assert.Equal(asks, stateReads > 0);
+        Assert.Equal(asks ? TxState.None : TxState.Open, s.TxState);
+        if (asks) Assert.Contains("the transaction that was open on this tab has ended", Assert.IsType<QuerithmException>(why).Message);
+        else Assert.IsType<ReadError>(why);
+    }
+
     /// <summary>
     /// A tab closed while a background read (a definition, row counts) holds it: the close stops the read instead of waiting
     /// for its deadline, and closes the connection after it, not under it. TiDB's pinned read and a file database's read.

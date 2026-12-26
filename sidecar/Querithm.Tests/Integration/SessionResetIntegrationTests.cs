@@ -130,6 +130,53 @@ public sealed class SessionResetIntegrationTests(ITestOutputHelper output)
         public ValueTask DisposeAsync() => host.DisposeAsync();
     }
 
+    /// <summary>
+    /// Two imports of the same shape, each on a tab of its own, one after the other on the only connection there is: MySQL's driver went on with
+    /// the statement it had prepared for the first, which the reset between them had dropped on the server.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("mssql", "tempdb", "dbo")]
+    [InlineData("pg", "postgres", "public")]
+    [InlineData("cockroachdb", null, "public")]
+    [InlineData("mysql", null, null)]
+    [InlineData("mariadb", null, null)]
+    [InlineData("tidb", null, null)]
+    public async Task An_import_works_again_from_the_next_tab(string engine, string? database, string? schema)
+    {
+        await using var r = await Rig.StartAsync(engine);
+        var dir = Directory.CreateTempSubdirectory("qreset-").FullName;
+        var csv = Path.Combine(dir, "rows.csv");
+        await File.WriteAllLinesAsync(csv, ["id", .. Enumerable.Range(1, 2_100).Select(i => $"{i}")]);
+        var set = await r.OpenAsync();
+        database ??= r.Host.Services.Sessions.Get(set).Database;
+        schema ??= database;
+        await r.Ok(set, "DROP TABLE IF EXISTS q_reset_import");
+        await r.Ok(set, "CREATE TABLE q_reset_import (id int)");
+        await r.CloseAsync(set);
+        try
+        {
+            for (var round = 1; round <= 3; round++)
+            {
+                var tab = await r.OpenAsync();
+                var ins = await r.Host.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
+                var run = await r.Host.Rpc.ImportRun(new ImportRunParams { SessionId = tab, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = schema, Table = "q_reset_import" });
+                ImportProgressEvent? done = null;
+                for (var i = 0; i < 2_000 && done == null; i++)
+                {
+                    done = r.Host.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == run.JobId && e.Done);
+                    if (done == null) await Task.Delay(25);
+                }
+                Assert.True(done is { Error: null, RowsLoaded: 2_100 }, $"{engine}, import {round}: {done?.Error ?? $"{done?.RowsLoaded} rows"}");
+                await r.CloseAsync(tab);
+            }
+        }
+        finally
+        {
+            await r.Host.RunAsync(await r.OpenAsync(), "DROP TABLE IF EXISTS q_reset_import", confirmed: true);
+            Directory.Delete(dir, true);
+        }
+    }
+
     /// <summary>A role the fixture's root may switch to; dropped again at the end.</summary>
     static async Task RoleAsync(Rig r, string engine, bool create)
     {

@@ -437,8 +437,16 @@ public class MySqlProvider : IDbProvider
             await c.OpenAsync(ct).ConfigureAwait(false);
             // The handshake's version names the product, so this costs no round trip.
             if (RefuseServer(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
-            var role = await SetUpAsync(c, afterReset: false, ct).ConfigureAwait(false);
-            Roles.AddOrUpdate(c, new System.Runtime.CompilerServices.StrongBox<string?>(role.Role));
+            try
+            {
+                var role = await SetUpAsync(c, afterReset: false, HasRoles(c), ct).ConfigureAwait(false);
+                Roles.AddOrUpdate(c, new System.Runtime.CompilerServices.StrongBox<string?>(role.Role));
+            }
+            catch (MySqlException e) when (HasRoles(c) && e.Number > 0 && c.State == System.Data.ConnectionState.Open)
+            {
+                // A server that calls itself MySQL 8 and has no CURRENT_ROLE(). Without a role to compare, its connections are never reset.
+                await SetUpAsync(c, afterReset: false, withRole: false, ct).ConfigureAwait(false);
+            }
             return c;
         }
         catch
@@ -454,10 +462,10 @@ public class MySqlProvider : IDbProvider
     /// roles, and after a reset the character set the driver asks for when it signs in (a reset gives the server's own) and
     /// the server's <c>init_connect</c>, which runs at sign-in and not after a reset.
     /// </summary>
-    static async Task<(string? Role, string? InitConnect)> SetUpAsync(MySqlConnection c, bool afterReset, CancellationToken ct)
+    static async Task<(string? Role, string? InitConnect)> SetUpAsync(MySqlConnection c, bool afterReset, bool withRole, CancellationToken ct)
     {
         await using var cmd = c.CreateCommand();
-        var role = HasRoles(c) ? "CURRENT_ROLE()" : "NULL";
+        var role = withRole ? "CURRENT_ROLE()" : "NULL";
         cmd.CommandText = (afterReset ? "SET NAMES utf8mb4; " : "") + "SET SESSION group_concat_max_len = 16777216; SELECT " + role + (afterReset ? ", @@GLOBAL.init_connect" : ", NULL");
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         return await r.ReadAsync(ct).ConfigureAwait(false) ? (r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)) : (null, null);
@@ -470,6 +478,14 @@ public class MySqlProvider : IDbProvider
     /// <summary>The role each connection had when it opened.</summary>
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, System.Runtime.CompilerServices.StrongBox<string?>> Roles = new();
 
+    /// <summary>
+    /// The connections with a statement the driver prepared. The driver remembers it by its text for as long as the connection lives, and is
+    /// not told that a reset dropped it on the server: the next import of the same shape would execute it (error 1243).
+    /// </summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, object> Prepared = new();
+
+    internal static void WillPrepare(DbConnection c) => Prepared.AddOrUpdate(c, c.GetType());
+
     public virtual SessionTrace LeavesOnSession(string text) => MySqlSessionTrace.Read(text);
 
     /// <summary>
@@ -477,14 +493,15 @@ public class MySqlProvider : IDbProvider
     /// temporary tables, prepared statements, LOCK TABLES and GET_LOCK go; the database stays. It keeps the active role
     /// (measured on MySQL 8.4 and MariaDB 11.8), and SET ROLE DEFAULT is no way back where every granted role is active at
     /// sign-in, so a connection whose role is another one than when it opened cannot be reset. Nor can one on a server
-    /// with an <c>init_connect</c>.
+    /// with an <c>init_connect</c>, or one the driver prepared a statement on (<see cref="Prepared"/>).
     /// </summary>
     public virtual async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
     {
         var c = (MySqlConnection)connection;
+        if (!Roles.TryGetValue(c, out var opened) || Prepared.TryGetValue(c, out _)) return false;
         await c.ResetConnectionAsync(ct).ConfigureAwait(false);
-        var now = await SetUpAsync(c, afterReset: true, ct).ConfigureAwait(false);
-        return string.IsNullOrWhiteSpace(now.InitConnect) && Roles.TryGetValue(c, out var opened) && string.Equals(opened.Value, now.Role, StringComparison.Ordinal);
+        var now = await SetUpAsync(c, afterReset: true, HasRoles(c), ct).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(now.InitConnect) && string.Equals(opened.Value, now.Role, StringComparison.Ordinal);
     }
 
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => ((MySqlConnection)connection).ChangeDatabaseAsync(database, ct);

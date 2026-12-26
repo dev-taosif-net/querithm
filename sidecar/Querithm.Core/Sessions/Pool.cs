@@ -328,8 +328,14 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
 
     internal void Doubt() => Volatile.Write(ref _lostAtMs, Time.NowMs());
 
-    /// <summary>A connection of this pool was found lost, or closed under a run that did not stop.</summary>
+    /// <summary>A connection of this pool was found lost, or closed under a run that did not stop, or its server did not answer in time.</summary>
     internal event Action? Lost;
+
+    void FoundLost()
+    {
+        Doubt();
+        Lost?.Invoke();
+    }
 
     /// <summary>Asks the server whether the connection still stands, for at most <see cref="AnswerLimit"/>, whatever the driver makes of its token.</summary>
     async Task ValidateAsync(PhysicalConnection conn, CancellationToken ct)
@@ -338,10 +344,17 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         limit.CancelAfter(AnswerLimit);
         var asked = Provider.ValidateAsync(conn.Db, limit.Token);
         try { await asked.WaitAsync(limit.Token).ConfigureAwait(false); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             _ = asked.ContinueWith(t => _ = t.Exception, TaskScheduler.Default); // observed, never awaited past the limit
-            throw new TimeoutException($"no answer in {AnswerLimit.TotalSeconds:0} s");
+            if (!ct.IsCancellationRequested)
+            {
+                FoundLost();
+                throw new TimeoutException($"no answer in {AnswerLimit.TotalSeconds:0} s");
+            }
+            // The borrower goes at once. While the question is still on the connection nobody else may have it: it is closed behind them.
+            if (!asked.IsCompleted) _ = DiscardAsync(conn);
+            throw;
         }
     }
 
@@ -352,7 +365,11 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
     /// </summary>
     async Task<bool> TryResetAsync(PhysicalConnection conn, CancellationToken ct = default)
     {
-        if (!Alive(conn)) return false;
+        if (!Alive(conn))
+        {
+            FoundLost();
+            return false;
+        }
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(AnswerLimit);
         // Awaited no longer than the limit, whatever the driver makes of the token.
@@ -360,9 +377,10 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         try
         {
             reset = Provider.ResetAsync(conn.Db, limit.Token);
-            if (!await reset.WaitAsync(limit.Token).ConfigureAwait(false) || !conn.IsOpen) return false;
-            conn.WasReset();
-            return true;
+            var undone = await reset.WaitAsync(limit.Token).ConfigureAwait(false);
+            if (!conn.IsOpen) FoundLost();
+            else if (undone) conn.WasReset();
+            return undone && conn.IsOpen;
         }
         catch (Exception ex)
         {
@@ -374,6 +392,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 throw;
             }
             log.LogInformation("Pool {Key}: a used connection could not be reset and is closed ({Message})", Key, ex.Message);
+            if (!conn.IsOpen || limit.IsCancellationRequested) FoundLost();
             return false;
         }
     }
@@ -544,11 +563,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         if (!conn.MoveToDiscarded()) return;
         lock (_gate) _idle.Remove(conn);
         conn.LeasedBy = null;
-        if (!conn.IsOpen)
-        {
-            Doubt();
-            Lost?.Invoke();
-        }
+        if (!conn.IsOpen) FoundLost();
         await CloseAsync(conn).ConfigureAwait(false);
         ReleaseSlot();
     }
