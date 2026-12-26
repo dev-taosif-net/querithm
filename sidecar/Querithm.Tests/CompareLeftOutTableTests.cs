@@ -159,8 +159,66 @@ public class CompareLeftOutTableTests
         var r = Migrate(e, ([A(unique: true), Table(e, "t", Col("id", "INTEGER"), Col("z", "TEXT")) with { Definition = "CREATE TABLE t (id INTEGER, z TEXT)" }], [View(e, "v", "SELECT z FROM a JOIN t", "a", "t")]),
             ([A(unique: false), Table(e, "t", Col("id", "INTEGER"), Col("x", "TEXT"))], [View(e, "v", "SELECT x FROM a JOIN t", "a", "t")]), ["a", "t"], dataLoss: false);
         Assert.Contains("DROP VIEW", r.Sql);
-        Assert.Contains(elsewhere ? "SELECT z FROM a JOIN t" : "SELECT x FROM a JOIN t", r.Sql);
-        Assert.Equal(elsewhere, r.Warnings.Any(w => w.StartsWith("main.v fails if its z is the one of main.t", StringComparison.Ordinal)));
+        Assert.Contains("SELECT x FROM a JOIN t", r.Sql);
+        Assert.DoesNotContain("SELECT z FROM a JOIN t", r.Sql);
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("fails", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// The same around it: the changed table that was not chosen either, a view on that view, and one whose own form reads a column the
+    /// script renames. SQLite commits each without a word, and the views fail afterwards.
+    /// </summary>
+    [Fact]
+    public void Sqlite_brings_views_that_were_not_chosen_back_in_a_form_that_works_and_says_where_none_does()
+    {
+        const string e = "sqlite";
+        ModelTable A(string column, bool unique) => Table(e, "a", Col(column, "INTEGER")) with
+        {
+            Definition = $"CREATE TABLE a ({column} INTEGER{(unique ? " UNIQUE" : "")})", Uniques = unique ? [new ModelKey { Name = "u", Columns = [column] }] : [],
+        };
+        ModelTable T(string column) => Table(e, "t", Col("id", "INTEGER"), Col(column, "TEXT")) with { Definition = $"CREATE TABLE t (id INTEGER, {column} TEXT)" };
+        ModelModule[] Views(string column) =>
+            [View(e, "v", $"SELECT {column} FROM a JOIN t", "a", "t"), View(e, "w", $"SELECT {column} FROM v", "v"), View(e, "q", $"SELECT {column} AS k FROM w", "w")];
+        foreach (var chosen in new[] { new[] { "a", "t" }, ["a"] })
+        {
+            var r = Migrate(e, ([A("id", unique: true), T("z")], Views("z")), ([A("id", unique: false), T("x")], Views("x")), chosen, dataLoss: false);
+            foreach (var form in new[] { "SELECT x FROM a JOIN t", "SELECT x FROM v", "SELECT x AS k FROM w" }) Assert.Contains(form, r.Sql);
+            Assert.DoesNotContain("SELECT z", r.Sql);
+            Assert.DoesNotContain(r.Warnings, w => w.Contains("fails", StringComparison.Ordinal));
+        }
+        // With the data loss included both tables get the source's columns, and the views the source's form.
+        var all = Migrate(e, ([A("id", unique: true), T("z")], Views("z")), ([A("id", unique: false), T("x")], Views("x")), ["a", "t"]);
+        Assert.Contains("SELECT z FROM v", all.Sql);
+        Assert.DoesNotContain("SELECT x", all.Sql);
+        // a.was becomes a.now, t stays: neither form can work, and the script says so.
+        var renamed = Migrate(e, ([A("now", unique: false), T("z")], [View(e, "v", "SELECT now, z FROM a JOIN t", "a", "t")]), ([A("was", unique: false), T("x")], [View(e, "v", "SELECT was, x FROM a JOIN t", "a", "t")]),
+            ["a"], [("a", "was", "now")]);
+        Assert.Contains("SELECT was, x FROM a JOIN t", renamed.Sql);
+        Assert.Contains("main.v fails after this script: it reads main.a.was, which is not there then.", renamed.Warnings);
+    }
+
+    /// <summary>A view that was not chosen on one that was: its own form may need the old one.</summary>
+    [Fact]
+    public void Sqlite_says_where_a_view_that_comes_back_as_it_was_reads_one_the_script_changes()
+    {
+        const string e = "sqlite";
+        ModelTable A(bool unique) => Table(e, "a", Col("id", "INTEGER")) with { Definition = $"CREATE TABLE a (id INTEGER{(unique ? " UNIQUE" : "")})", Uniques = unique ? [new ModelKey { Name = "u", Columns = ["id"] }] : [] };
+        ModelTable T(string column) => Table(e, "t", Col(column, "TEXT")) with { Definition = $"CREATE TABLE t ({column} TEXT)" };
+        ModelModule[] Views(string column, string name) => [View(e, "v", $"SELECT id AS {name} FROM a", "a"), View(e, "w", $"SELECT {name}, {column} FROM v JOIN t", "v", "t")];
+        var r = Migrate(e, ([A(true), T("z")], Views("z", "m")), ([A(false), T("x")], Views("x", "n")), ["a", "v"], dataLoss: false);
+        Assert.Contains("SELECT n, x FROM v JOIN t", r.Sql);
+        Assert.Contains("main.w comes back as it was, and fails if it needs the old form of main.v, which this script changes.", r.Warnings);
+    }
+
+    /// <summary>Of two missing columns the first was one another table has, and the second was never looked at.</summary>
+    [Fact]
+    public void A_view_that_reads_two_columns_a_left_out_table_does_not_get_is_judged_by_the_certain_one()
+    {
+        var o = Table("tidb", "o", Col("a"));
+        ModelTable T(params string[] more) => Clustered("z") with { Columns = [.. Clustered("z").Columns, .. more.Select(m => Col(m))] };
+        var r = Migrate("tidb", ([T("a", "b"), o], [View("tidb", "v", "select `o`.`a` AS `a`, `t`.`b` AS `b` from `db`.`o` join `db`.`t`", "o", "t")]), ([Clustered("x"), o], []), ["t", "v"], [("t", "x", "z")]);
+        Assert.Empty(Statements(r, "VIEW v"));
+        Assert.Contains("db.v is not created: it reads db.t.b, and that table is left as it is.", r.Warnings);
     }
 
     /// <summary>A key keeps the name of its referenced column as it was typed: `REFERENCES p (ID)` is a key to `id`, and was dropped for good.</summary>
@@ -205,7 +263,8 @@ public class CompareLeftOutTableTests
     public void Two_tables_whose_names_differ_only_in_case_do_not_stop_a_script()
     {
         ModelTable[] both = [Table("mssql", "Orders", Col("id")), Table("mssql", "orders", Col("no"))];
-        var r = Migrate("mssql", ([.. both, Table("mssql", "t", Col("id"), Col("z"))], []), ([.. both, Table("mssql", "t", Col("id"))], []), ["t"]);
+        ModelModule[] views = [View("mssql", "Report", "SELECT id FROM dbo.Orders", "Orders"), View("mssql", "report", "SELECT no FROM dbo.orders", "orders")];
+        var r = Migrate("mssql", ([.. both, Table("mssql", "t", Col("id"), Col("z"))], views), ([.. both, Table("mssql", "t", Col("id"))], views), ["t"]);
         Assert.NotEmpty(Statements(r, "[z]"));
     }
 
