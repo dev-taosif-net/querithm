@@ -80,9 +80,13 @@ function namesPart(T: readonly Token[], i: number): boolean {
   }
   return false;
 }
-const UNITS = set("NANOSECOND MICROSECOND MILLISECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR");
-/** Only a name follows them, never a value. */
-const ONLY_NAME = set("TABLE VIEW DATABASE DICTIONARY COLUMN INDEX CONSTRAINT PROJECTION AFTER EXISTS INTO");
+/** A tuple's element is read as a word and a number: `source.1` is `source` and `.1`. */
+const touches = (t: Token, next: Token | undefined): boolean => next?.kind === "number" && next.start === t.end;
+/** An interval's units, in every spelling. */
+const UNITS = new Set([..."NANOSECOND MICROSECOND MILLISECOND SECOND MINUTE HOUR DAY WEEK MONTH QUARTER YEAR".split(" ").flatMap((u) => [u, `${u}S`, `SQL_TSI_${u}`]),
+  ..."NS US MS S SS MI N H HH D DD WK WW M MM Q QQ YY YYYY".split(" ")]);
+/** Behind them `interval` is a name: no interval is a table, a key or an interval's value. */
+const NO_INTERVAL = set("TABLE VIEW DATABASE DICTIONARY COLUMN INDEX CONSTRAINT PROJECTION AFTER EXISTS INTO FROM JOIN BY KEY INTERVAL");
 /** Whether INTERVAL at `i` has its value and a unit behind it: `interval n day`, `interval f(x) * 60 second`. Else a column or a table is named so: `interval String`, `interval desc`, `interval[1]`. */
 function isInterval(T: readonly Token[], i: number): boolean {
   if (T[i + 1]?.kind === "string") return true; // may hold the unit: '1 day'
@@ -92,9 +96,9 @@ function isInterval(T: readonly Token[], i: number): boolean {
     if (["(", "[", "{"].includes(s)) { depth++; operand = false; }
     else if ([")", "]", "}"].includes(s)) { if (--depth < 0) return false; }
     else if (depth > 0) continue;
-    else if ([".", "+", "-", "*", "/", "%", "::"].includes(s)) operand = true;
+    else if ([".", "+", "-", "*", "/", "%", "::"].includes(s) || (!operand && ["DIV", "MOD"].includes(T[k].upper))) operand = true;
     else if (operand && s === "") operand = false;
-    else return isWord(T[k]) && (UNITS.has(T[k].upper) || (T[k].upper.endsWith("S") && UNITS.has(T[k].upper.slice(0, -1))));
+    else if (!touches(T[k - 1], T[k])) return isWord(T[k]) && UNITS.has(T[k].upper);
   }
   return false;
 }
@@ -141,13 +145,13 @@ function clickHouseNames(T: readonly Token[]): Set<Token> {
     const paired = !(before === "WITH" && isQueryName(i)) && ((isWord(next) && (pair(w, next.upper) || (!query && acts && goTogether(w, next.upper)) || (!query && w === "DEPENDS" && next.upper === "ON"))) || (before !== "" && (pair(before, w) || (!query && goTogether(before, w) && !(w === "VIEW" && (from.length > 1 || verb === "ALTER"))) || goesWith())));
     const isKeyword = (): boolean => {
       if (sign(prev) === "." || sign(next) === ".") return false;
-      if (next?.kind === "number" && next.start === t.end) return false; // a tuple's element, `source.1`, is a word and the number `.1`
+      if (touches(t, next) && !ALWAYS.has(w)) return false;
       if (first) return true;
       if (before === "AS") return w === "SELECT" || w === "WITH";
       if (before === "FORMAT" || before === "ENGINE") return w === "VALUES";
       if (before === "EXPLAIN") return true;
       if (ALWAYS.has(w) || paired) return true;
-      if (begins) return (w === "INTERVAL" && !ONLY_NAME.has(before) && !endsValue(next) && isInterval(T, i)) || (!query && !expression && ["(", ","].includes(sign(prev)) && namesPart(T, i));
+      if (begins) return (w === "INTERVAL" && !NO_INTERVAL.has(before) && !endsValue(next) && isInterval(T, i)) || (!query && !expression && ["(", ","].includes(sign(prev)) && namesPart(T, i));
       if (before !== "" && !["NULL", "TRUE", "FALSE", "END", "ASC", "DESC", "FINAL", "FIRST", "LAST"].includes(before)) return BEHIND_VALUE.has(w);
       if (BEHIND_VALUE.has(w)) return true;
       switch (w) {
