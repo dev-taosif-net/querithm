@@ -251,7 +251,7 @@ public class MySqlProvider : IDbProvider
         }
         if (k.Has("Server") && FailoverNote(b.Server) is { } failover) notes.Add(failover);
         if (k.Has("SSL CA") && !string.IsNullOrEmpty(b.SslCa))
-            notes.Add($"SslCa={b.SslCa}: the server's certificate is checked against the CA file {b.SslCa} instead of the system's trusted CAs; remove it unless you know that file is your server's CA.");
+            notes.Add($"SslCa={b.SslCa}: the server's certificate may come from the CA file {b.SslCa} as well as from the system's trusted CAs; remove it unless you know that file is your server's CA.");
         int? PortOf() => b.Port == 3306 ? null : (int)b.Port;
         // A field the string does not name keeps the editor's value (as PostgreSQL and SQL Server do); a new server
         // without a port takes the default one.
