@@ -1,6 +1,7 @@
 // Chart data (Phase C1): aggregation, binning and down-sampling of result columns. Pure functions over typed arrays,
 // run in chartData.worker.ts so a 1M-row result is never walked on the main thread.
 import { isoYear } from "../results/model";
+import { guardFormula } from "../results/formulaGuard";
 import { DEFAULT_BINS, MAX_BINS, MAX_SCATTER_SERIES, type ChartAgg, type ChartSpec } from "./chartSpec";
 
 /** x values: numbers (NaN = NULL; dates and timestamps as epoch ms) or labels (null = NULL). */
@@ -591,22 +592,23 @@ export function computeChart(spec: ChartSpec, input: ChartInput, maxPoints = MAX
   return data;
 }
 
-/** The plotted (aggregated) data as CSV: the x column, then one column per series. */
-export function chartCsv(data: ChartData): string {
+/** The plotted (aggregated) data as CSV: the x column, then one column per series. `guard`: guardFormula on every name and category. */
+export function chartCsv(data: ChartData, guard = false): string {
   const cell = (v: string) => (/[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
+  const text = (v: string) => cell(guard ? guardFormula(v) : v);
   const num = (v: number) => (Number.isNaN(v) ? "" : formatNumber(v));
   const lines: string[] = [];
   if (data.shape === "histogram") {
     lines.push(["bin_start", "bin_end", "count"].join(","));
     for (let b = 0; b < data.counts.length; b++) lines.push([cell(formatX(data.edges[b], data.xKind)), cell(formatX(data.edges[b + 1], data.xKind)), num(data.counts[b])].join(","));
   } else if (data.shape === "category") {
-    lines.push([cell(data.xName), ...data.series.map((s) => cell(s.name))].join(","));
-    data.categories.forEach((c, i) => lines.push([cell(c), ...data.series.map((s) => num(s.values[i]))].join(",")));
+    lines.push([text(data.xName), ...data.series.map((s) => text(s.name))].join(","));
+    data.categories.forEach((c, i) => lines.push([text(c), ...data.series.map((s) => num(s.values[i]))].join(",")));
   } else if (data.shape === "xy") {
-    lines.push([cell(data.xName), ...data.series.map((s) => cell(s.name))].join(","));
+    lines.push([text(data.xName), ...data.series.map((s) => text(s.name))].join(","));
     for (let i = 0; i < data.x.length; i++) {
-      const x = data.labels ? data.labels[data.x[i]] ?? "" : formatX(data.x[i], data.xKind);
-      lines.push([cell(x), ...data.series.map((s) => num(s.values[i]))].join(","));
+      const x = data.labels ? text(data.labels[data.x[i]] ?? "") : cell(formatX(data.x[i], data.xKind));
+      lines.push([x, ...data.series.map((s) => num(s.values[i]))].join(","));
     }
   }
   return lines.join("\r\n") + (lines.length ? "\r\n" : "");

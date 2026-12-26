@@ -14,6 +14,7 @@ import { useDismiss } from "../app/dismiss";
 import { DropMenu } from "../app/ToolbarMenu";
 import { saveBytes } from "../app/saveBytes";
 import { toast } from "../store/ui";
+import { useSettings } from "../store/settings";
 
 /** Paint times of the chart view (bench metric 34 reads them through window.__bench). */
 export const chartTimings = { painted: [] as number[], listeners: new Set<() => void>() };
@@ -220,7 +221,7 @@ export const ChartView = memo(function ChartView({ rs, spec: saved, onSpecChange
     const base = `${title}-chart`;
     try {
       if (what === "csv") {
-        await saveBytes(`${base}.csv`, new TextEncoder().encode(chartCsv(computed.data)), { name: "CSV", extension: "csv", mime: "text/csv" });
+        await saveBytes(`${base}.csv`, new TextEncoder().encode(chartCsv(computed.data, useSettings.getState().exportFormulaGuard)), { name: "CSV", extension: "csv", mime: "text/csv" });
         return;
       }
       const img = renderChartImage(computed.data, describe(spec, undefined), Math.max(480, size?.w ?? 800), Math.max(320, Math.min(size?.h ?? 400, 900)), chartTheme());

@@ -2,6 +2,7 @@
 import { tableFromIPC, Type, type Vector } from "apache-arrow";
 import { buildColumns, exactNumber, formatValue, StorageClass, storageClassAt, type ColumnModel } from "./model";
 import { XlsxWriter, zipParts } from "./xlsx";
+import { guardFormula } from "./formulaGuard";
 
 export type ExportFormat = "csv" | "json" | "tsv" | "xlsx";
 
@@ -45,20 +46,6 @@ export function pickColumns(cols: ColumnModel[], columns: readonly unknown[] | u
 function csvCell(v: string | null, sep: string): string {
   if (v == null) return "";
   return /["\n\r]/.test(v) || v.includes(sep) ? `"${v.replace(/"/g, '""')}"` : v;
-}
-
-/** What a spreadsheet starts a formula with, the full-width forms included (some programs read them alike). */
-const FORMULA_START = "=+-@\uff1d\uff0b\uff0d\uff20";
-const PLAIN_NUMBER = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
-
-/**
- * A text that a spreadsheet would run as a formula, with `'` before it: it starts with `=`, `+`, `-` or `@`, also after
- * tabs or line breaks (some programs drop them). A text that is a plain number ("-5") stays: it is read as that number.
- */
-export function guardFormula(v: string): string {
-  let i = 0;
-  while (i < v.length && (v[i] === "\t" || v[i] === "\r" || v[i] === "\n")) i++;
-  return i < v.length && FORMULA_START.includes(v[i]) && !PLAIN_NUMBER.test(v) ? `'${v}` : v;
 }
 
 /**
