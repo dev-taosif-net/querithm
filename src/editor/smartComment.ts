@@ -170,15 +170,14 @@ function isBlankLine(text: string, line: LineSpan): boolean {
   return firstNonSpaceOffset(text, line) === line.end;
 }
 
-/** An Oracle hint (`/*+`, `--+`) or a MySQL hint or executable comment (`/*+`, `/*!`): code, never toggled off. */
-export function isHintOrVersionedComment(text: string, tok: Token, dialect: Dialect): boolean {
-  if (dialect === "oracle") {
-    if (tok.line && text.startsWith("--+", tok.start)) return true;
-    if (!tok.line && text.startsWith("/*+", tok.start)) return true;
-  }
-  if (dialect === "mySql" && !tok.line && (text.startsWith("/*!", tok.start) || text.startsWith("/*+", tok.start))) return true;
-  return false;
-}
+/**
+ * How a comment begins that is code to a server, which the comment commands never take off and Run sends: Oracle's hints,
+ * MySQL's hints and executable comments with MariaDB's `/*M!` and TiDB's `/*T!`, and pg_hint_plan's hints. Such a comment alone
+ * is the server's to answer; holding back a text that would run is the worse mistake.
+ */
+const CODE_COMMENTS: Partial<Record<Dialect, readonly string[]>> = { oracle: ["/*+", "--+"], mySql: ["/*+", "/*!", "/*M!", "/*T!"], pg: ["/*+"] };
+export const isHintOrVersionedComment = (text: string, tok: Token, dialect: Dialect): boolean =>
+  !!CODE_COMMENTS[dialect]?.some((begin) => text.startsWith(begin, tok.start));
 
 function stringContaining(code: Token[], offset: number): Token | undefined {
   let lo = 0;

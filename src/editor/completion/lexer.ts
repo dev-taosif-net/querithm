@@ -135,6 +135,8 @@ interface LexRules {
   /** `#` starts a line comment, and `--` needs whitespace after it to be one (MySQL). */
   hashComments: boolean;
   dashNeedsSpace: boolean;
+  /** Such a `#` comment needs a space or a `!` right behind the `#`; any other is code (ClickHouse). */
+  hashNeedsSpaceOrBang?: true;
   /** `//` starts a line comment too (CQL). */
   slashComments: boolean;
   /** Block comments nest (SQL Server, PostgreSQL); in SQLite and MySQL the first `*\/` ends one. */
@@ -202,13 +204,13 @@ const LEXING: Record<Dialect, LexRules> = pgFamily({
     client: "sqlplus",
   },
   // ClickHouse (Phase D5), as the sidecar's ClickHouseTokenizer reads it: '' strings with backslash escapes, `` and "" names,
-  // $tag$ … $tag$ strings, nesting block comments, # comments, names that may start with $. [ ] are arrays and { } parameters,
+  // $tag$ … $tag$ strings, nesting block comments, `# ` and `#!` comments, names that may start with $. [ ] are arrays and { } parameters,
   // never names.
   clickHouse: {
     tsql: false, ops: OPS_C, prefixes: "", backslashPrefixes: "", backslashStrings: true, doubleQuoteStrings: false,
     brackets: false, backticks: true, dollar: "heredocs", at: null, colonParams: false, questionParams: false, hashComments: true,
     dashNeedsSpace: false, slashComments: false, nestedComments: true, hexLiterals: true, go: false, dollarStart: true, oracle: false,
-    rowsWord: "FORMAT",
+    hashNeedsSpaceOrBang: true, rowsWord: "FORMAT",
   },
   // CQL (Phase D8), as the sidecar's CqlTokenizer reads it: '' strings without escapes, $$ … $$ strings, "" names, comments
   // that do not nest, -- and // comments, ? and :name markers. A ':' inside { } may be a map's separator instead, which only
@@ -515,9 +517,10 @@ function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?:
     }
     const start = pos;
     const c1 = pos + 1 < n ? text.charCodeAt(pos + 1) : -1;
-    // -- line comment (MySQL: only when whitespace or the end follows), # line comment (MySQL), // line comment (CQL)
+    // -- line comment (MySQL: only when whitespace or the end follows), # line comment (MySQL, ClickHouse), // line comment (CQL)
     const dash = c === 45 && c1 === 45 && (!rules.dashNeedsSpace || pos + 2 >= n || isSpace(text.charCodeAt(pos + 2)));
-    if (dash || (c === 35 && rules.hashComments) || (c === 47 && c1 === 47 && rules.slashComments)) {
+    const hash = c === 35 && rules.hashComments && (!rules.hashNeedsSpaceOrBang || c1 === C_SP || c1 === 33);
+    if (dash || hash || (c === 47 && c1 === 47 && rules.slashComments)) {
       let e = text.indexOf("\n", pos + 1);
       if (e < 0) e = n;
       else if (e > pos && text.charCodeAt(e - 1) === C_CR) e--;

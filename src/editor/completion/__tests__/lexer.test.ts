@@ -31,6 +31,25 @@ describe("lexer: comments", () => {
   });
 });
 
+describe("lexer: #", () => {
+  it("ClickHouse: a comment only before a space or a !, as the server reads it", () => {
+    expect(kt("select 1 # it's\n#! it's\n#x 'a'", "clickHouse")).toEqual(["keyword:select", "number:1", "comment:# it's", "comment:#! it's", "operator:#", "ident:x", "string:'a'"]);
+    for (const t of ["#", "#\n", "#\t'a'", "##"]) expect(tokenize(t, "clickHouse").some((x) => x.kind === "comment"), JSON.stringify(t)).toBe(false);
+  });
+  it("MySQL: always a comment; elsewhere never", () => {
+    for (const t of ["#x", "# x", "#! x", "#"]) expect(kt(t, "mySql")).toEqual([`comment:${t}`]);
+    for (const d of DIALECT_LIST.filter((x) => x !== "mySql" && x !== "clickHouse")) expect(tokenize("# x", d).some((t) => t.kind === "comment"), d).toBe(false);
+  });
+  it("ClickHouse: what is typed behind the # makes it a comment and takes it back", () => {
+    for (const [before, after] of [["select 1;\n#it's a\nselect 'b';", "select 1;\n# it's a\nselect 'b';"], ["#", "#!"], ["a #\n'b'", "a # \n'b'"]]) for (const [from, to] of [[before, after], [after, before]]) {
+      clearTokenCache();
+      getStream(from, "clickHouse");
+      const s = getStream(to, "clickHouse");
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start)), to).toEqual(shape(tokenize(to, "clickHouse")));
+    }
+  });
+});
+
 describe("lexer: CQL", () => {
   it("-- and // both start a line comment; elsewhere // is two operators", () => {
     expect(kt("a // b\n-- c\nd", "cql")).toEqual(["ident:a", "comment:// b", "comment:-- c", "ident:d"]);
