@@ -651,6 +651,19 @@ public sealed class PostgresProvider : IDbProvider
         return ColumnHint.Default;
     }
 
+    /// <summary>
+    /// A routine with a SQL-standard body (<see cref="PgRoutineBody"/>) is one statement with ';' in it, and Npgsql cuts the text
+    /// of a command at every ';' unless its parameters go by position. So it gets one that nothing refers to: a CREATE takes no
+    /// parameters, and a <c>$1</c> in the body is the routine's own argument. The server refuses a second statement in such a command.
+    /// </summary>
+    public void PrepareCommand(DbCommand command)
+    {
+        if (!PgRoutineBody.IsOne(command.CommandText)) return;
+        command.Parameters.Clear();
+        // With a type: the server cannot tell the type of a parameter that is not used, and says so.
+        command.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Integer, Value = 0 });
+    }
+
     const uint NumericOid = 1700, IntervalOid = 1186, TimetzOid = 1266;
 
     public string? ReadAsString(DbDataReader reader, int ordinal)

@@ -431,8 +431,9 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     /// CREATE [OR REPLACE] FUNCTION / PROCEDURE … BEGIN ATOMIC … END [;], as pg_get_functiondef writes a SQL-standard body:
     /// the header, BEGIN ATOMIC at depth 0 with a statement after it, and END as the last word. Fails closed: anything
     /// else is the classifier's to split. A statement hidden between BEGIN ATOMIC and the last END is not hidden where it
-    /// matters: the run splits the module at each ';' (PgSplitter, and Npgsql again), so each piece is classified and
-    /// guarded, and the first piece fails before it — a body's statements each end in ';', so a body that is not empty is
+    /// matters: the classifier reads each piece. A body of queries and row changes is then sent as one command, in which the
+    /// server takes no second statement (PgRoutineBody); with any other piece the run splits the module at each ';', and the
+    /// first piece fails before it — a body's statements each end in ';', so a body that is not empty is
     /// still open in the first piece (a syntax error). An empty body (BEGIN ATOMIC END) would close it there, so it is
     /// refused: it is one batch anyway, and never needs this. The first piece is read with the splitter itself, which also
     /// splits before a statement keyword without a ';': BEGIN ATOMIC and a body token must be in it, so a header that is

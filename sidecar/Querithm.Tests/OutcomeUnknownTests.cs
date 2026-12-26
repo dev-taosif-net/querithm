@@ -808,6 +808,8 @@ public sealed class OutcomeUnknownTests(Xunit.Abstractions.ITestOutputHelper out
     [InlineData(Engine.Pg, "COPY t (a, b) TO STDOUT", WriteEffect.None)]
     [InlineData(Engine.Pg, "SELECT * FROM f() AS (update int)", WriteEffect.None)]
     [InlineData(Engine.Pg, "DO $$ BEGIN DELETE FROM t; END $$", WriteEffect.Possible)]
+    [InlineData(Engine.Pg, "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END", WriteEffect.Write)]
+    [InlineData(Engine.Pg, "BEGIN; CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END; ROLLBACK", WriteEffect.None)]
     [InlineData(Engine.Pg, "COMMIT PREPARED 'x'", WriteEffect.Write)]
     [InlineData(Engine.Pg, "VACUUM t", WriteEffect.None)]
     // CockroachDB
