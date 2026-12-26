@@ -664,8 +664,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
     [IntegrationFact]
     public async Task Sql_server_a_table_another_session_made_in_the_users_schema_is_never_edited_as_dbos()
     {
-        (string User, string Password) login = ("it_rightrow", "It_RightRow_2026!");
-        await using var o = await OpenAsAsync("mssql", login, "CREATE SCHEMA s2", $"IF SUSER_ID('{login.User}') IS NULL CREATE LOGIN {login.User} WITH PASSWORD = '{login.Password}', CHECK_POLICY = OFF",
+        (string User, string Password) login = ("it_rightrow", $"It_{Guid.NewGuid():N}"); // of this run only
+        await using var o = await OpenAsAsync("mssql", login, "CREATE SCHEMA s2", $"IF SUSER_ID('{login.User}') IS NULL CREATE LOGIN {login.User} WITH PASSWORD = '{login.Password}', CHECK_POLICY = OFF ELSE ALTER LOGIN {login.User} WITH PASSWORD = '{login.Password}'",
             $"CREATE USER {login.User} FOR LOGIN {login.User} WITH DEFAULT_SCHEMA = s2", $"ALTER ROLE db_owner ADD MEMBER {login.User}");
         GridPatchParams To(string run, string value, string from = "dept.title.0") => new()
         {
