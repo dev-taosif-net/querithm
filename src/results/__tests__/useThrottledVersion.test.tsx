@@ -45,6 +45,24 @@ describe("useThrottledVersion", () => {
     expect(seen).toBe(1000);
   });
 
+  it("a last notification between the render and the subscription is not lost", () => {
+    const src = source();
+    const subscribe = src.subscribe;
+    src.subscribe = (cb) => {
+      src.subscribe = subscribe;
+      src.notify(); // nobody listens yet
+      return subscribe(cb);
+    };
+    let seen = -1;
+    function Probe() {
+      seen = useThrottledVersion(src);
+      return null;
+    }
+    render(<Probe />);
+    act(() => void vi.advanceTimersByTime(300));
+    expect(seen).toBe(1);
+  });
+
   it("unsubscribes on unmount and when the source changes; no source, version 0", () => {
     const a = source();
     const b = source();

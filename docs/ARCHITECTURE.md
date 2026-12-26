@@ -2760,7 +2760,7 @@ tab takes the editor back); the other SQL cells are Monaco's colourised text on 
 syntax themes' contrast checks cover them. Cell models are owned by the notebook tab (`createModel(..., owner)`), so
 completion, signature help and diagnostics read its connection. Each SQL cell shows what its run did (rows, time, the
 first errors, the other messages on request) and its result as a compact grid (≤ 300 px) or a chart (the same chart
-view, its spec saved in the cell). Text cells render with marked: raw HTML is escaped — every text token, whatever
+view, its spec saved in the cell); several result sets are the ledger's chips in a row of their own. Text cells render with marked: raw HTML is escaped — every text token, whatever
 marked's raw-block state (`<kbd>`, `<code>`, `<pre>`, `<script>` no longer let the text after them through, M4) — images show their alt text (no
 request leaves the app), only http(s) and mailto links stay links, and clicking one copies its address (the webview
 never navigates). Export ▾ writes a static Markdown or HTML page — cell text, results as tables (first 100 rows), charts

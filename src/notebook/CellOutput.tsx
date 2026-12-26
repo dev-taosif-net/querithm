@@ -1,9 +1,10 @@
 // A SQL cell's output (Phase C3/C4): what the run did (rows, time, errors, messages), then its result as a compact grid
 // or a chart. A result read from the file is shown as a plain table until the cell runs again.
-import { lazy, memo, Suspense, useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useState } from "react";
 import { useExecutions } from "../store/executions";
-import { useExecutionData } from "../results/ResultsPanel";
-import type { ArrowResultSet } from "../results/model";
+import { executionData, type ArrowResultSet } from "../results/model";
+import { useThrottledVersion } from "../results/useThrottledVersion";
+import { Chips, type ChipModel } from "../app/panelKit";
 import type { ChartSpec } from "../charts/chartSpec";
 import type { SavedOutput } from "./format";
 import { setCellChart } from "./runtime";
@@ -18,8 +19,14 @@ const GRID_MAX = 300;
 export const CHART_HEIGHT = 260;
 const SAVED_ROWS_SHOWN = 200;
 
-const noSubscribe = () => () => {};
-const zero = () => 0;
+const NUMBER = new Intl.NumberFormat(); // toLocaleString() builds one per call
+const rowsText = (n: number) => `${NUMBER.format(n)} row${n === 1 ? "" : "s"}`;
+/** A set of the cell's run as a chip of the results panel's strip; its text is written when the chip is drawn or listed. */
+const chipOf = (s: ArrowResultSet): ChipModel => ({
+  key: `s${s.index}`, n: String(s.index + 1), icon: "results",
+  get text() { return `${rowsText(s.rowCount)}${s.interrupted ? " · stopped" : s.truncated ? " · limit" : s.complete ? "" : "…"}`; },
+  get aria() { return `Result set ${s.index + 1}, ${rowsText(s.rowCount)}${s.truncated ? ", row limit reached" : s.complete ? "" : ", still loading"}`; },
+});
 
 /** How far outside the notebook's scroll view a cell's grid or chart stays mounted (H2: only cells near the view hold one). */
 export const NEAR_VIEW_MARGIN = "600px 0px";
@@ -55,12 +62,14 @@ function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: stri
   const near = useNearViewport(box);
   const mounted = visible && near;
   const view = useExecutions((s) => s.views[executionId]);
-  const data = useExecutionData(executionId);
+  const data = executionData.get(executionId);
+  // The numbers follow a run a few times a second, as the results panel's do: a cell of 5,000 SELECTs brings a frame for each.
+  useThrottledVersion(data);
   const [selected, setSelected] = useState(0);
   const [allMessages, setAllMessages] = useState(false);
   const sets = data?.resultSets ?? [];
   const rs: ArrowResultSet | undefined = sets[Math.min(selected, Math.max(0, sets.length - 1))];
-  useSyncExternalStore(rs?.subscribe ?? noSubscribe, rs?.getVersion ?? zero);
+  useThrottledVersion(rs);
   const onSpec = useCallback((spec: ChartSpec) => setCellChart(tabId, cell.id, { chart: spec }), [tabId, cell.id]);
   if (!view) return null;
   const errors = view.messages.filter((m) => m.severity === "error");
@@ -71,7 +80,7 @@ function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: stri
     ? view.state === "queued" ? "Queued — waiting for a free connection…" : sets.length ? `Running… ${rows.toLocaleString()} rows so far` : "Running…"
     : view.state === "cancelled" ? "Cancelled"
     : view.state === "failed" || view.error || errors.length ? "Failed"
-    : sets.length ? `${sets.length > 1 ? `${sets.length} result sets · ` : ""}${rows.toLocaleString()} row${rows === 1 ? "" : "s"}`
+    : sets.length ? `${sets.length > 1 ? `${sets.length.toLocaleString()} result sets · ` : ""}${rows.toLocaleString()} row${rows === 1 ? "" : "s"}`
     : view.affectedRows != null ? `${view.affectedRows.toLocaleString()} row(s) affected` : "Done, no result set";
   const failed = !running && (view.state === "failed" || !!view.error || errors.length > 0);
   const chartOn = cell.view === "chart" && !!rs;
@@ -82,21 +91,6 @@ function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: stri
         {view.elapsedMs != null && !running && <span className="text-muted">{view.elapsedMs.toLocaleString()} ms</span>}
         {rs?.interrupted && <span className="text-warn">(incomplete — execution stopped)</span>}
         {rs?.truncated && <span className="text-warn">row limit reached</span>}
-        {sets.length > 1 && (
-          <span className="flex items-center gap-1" role="tablist" aria-label="Result sets">
-            {sets.map((s, i) => (
-              <button
-                key={s.index}
-                role="tab"
-                aria-selected={i === selected}
-                className={`h-[20px] px-1.5 rounded ${i === selected ? "bg-row-sel text-fg font-semibold" : "text-muted hover:bg-hover"}`}
-                onClick={() => setSelected(i)}
-              >
-                #{s.index + 1} · {s.rowCount.toLocaleString()}
-              </button>
-            ))}
-          </span>
-        )}
         {rs && (
           <div className="ml-auto flex items-center rounded border border-line-strong overflow-hidden h-[20px]" role="radiogroup" aria-label="Show the result as">
             {(["grid", "chart"] as const).map((v) => (
@@ -113,6 +107,12 @@ function LiveOutput({ tabId, cell, executionId, engine, visible }: { tabId: stri
           </div>
         )}
       </div>
+      {sets.length > 1 && (
+        // A row of its own: the strip scrolls sideways in it, and thousands of chips are drawn in part (panelKit).
+        <div className="mt-1 flex items-center min-w-0">
+          <Chips key={executionId} label="Result sets" chips={sets.map(chipOf)} selected={rs && `s${rs.index}`} onSelect={(key) => setSelected(sets.findIndex((s) => `s${s.index}` === key))} />
+        </div>
+      )}
       {(errors.length > 0 || view.error) && (
         <div className="mt-1 space-y-0.5">
           {(errors.length ? errors.slice(0, 3).map((m) => m.message) : [view.error!.message]).map((m, i) => (
