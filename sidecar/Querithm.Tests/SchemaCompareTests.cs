@@ -787,4 +787,18 @@ public class SchemaCompareTests
         Assert.Equal("ALTER VIEW \"app\".\"v\" RENAME TO \"v2\";", d.RenameObject(RefKind.View, "app", "v", "v2", null));
         Assert.Equal("ALTER TABLE \"app\".\"t\" RENAME TO \"t2\";", d.RenameObject(RefKind.Table, "app", "t", "t2", "materialized view"));
     }
+
+    /// <summary>
+    /// A snapshot an older version stored has no such note, and one is stored only with an object whose marker changed: that of a
+    /// materialized view (and of a partitioned ClickHouse table, whose partition key is new too) differs once, and no other does.
+    /// </summary>
+    [Fact]
+    public async Task What_an_older_version_did_not_store_is_read_with_the_next_refresh()
+    {
+        var sql = "";
+        await using var c = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) => { sql = cmd.CommandText; return Task.FromResult(Querithm.Tests.Fakes.FakeResult.Rows([.. Enumerable.Range(0, 9).Select(i => ($"c{i}", typeof(object)))])); });
+        await new PostgresMetadata().GetStampsAsync(c, default);
+        Assert.Contains("COALESCE(fs.srvname, ''), CASE WHEN c.relkind = 'm' THEN 'm' END)", sql); // concat_ws leaves a NULL out
+        Assert.Contains("+ (partition_key != '')", Querithm.Providers.ClickHouse.ClickHouseMetadata.StampQuery);
+    }
 }

@@ -59,8 +59,9 @@ public sealed class ClickHouseMetadata : IMetadataProvider
         return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string ?? throw new InvalidOperationException("No database is selected for this connection.");
     }
 
-    const string StampQuery = """
-        SELECT database, name, engine, toInt64(bitAnd(cityHash64(create_table_query, engine_full, comment), 9223372036854775807)) AS marker
+    /// <remarks>One more for a partitioned table: its marker differs from the one stored before the partition key was read (2026-12-27).</remarks>
+    internal const string StampQuery = """
+        SELECT database, name, engine, toInt64(bitAnd(cityHash64(create_table_query, engine_full, comment) + (partition_key != ''), 9223372036854775807)) AS marker
         FROM system.tables WHERE database = currentDatabase() AND NOT is_temporary ORDER BY name
         """;
 
