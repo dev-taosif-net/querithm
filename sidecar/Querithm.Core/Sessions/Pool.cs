@@ -67,6 +67,20 @@ public sealed class PhysicalConnection(DbConnection db, Pool pool)
         Left = trace;
     }
 
+    /// <summary>
+    /// Querithm sets options on it around a run of <paramref name="tab"/>: it counts as changed until they are off again and <see cref="TookOff"/>
+    /// gets what this returns. A run cut short in between leaves it so.
+    /// </summary>
+    internal (string? Tab, SessionTrace Left) PutsOn(string tab)
+    {
+        var was = (StateOf, Left);
+        WillLeave(tab, SessionTrace.Perhaps);
+        return was;
+    }
+
+    /// <summary>The options of <see cref="PutsOn"/> are off again: what earlier runs left still counts, as before.</summary>
+    internal void TookOff((string? Tab, SessionTrace Left) was) => (StateOf, Left) = was;
+
     /// <summary>It is as it was opened again (<see cref="IDbProvider.ResetAsync"/>), so what earlier runs may have changed is no more.</summary>
     internal void WasReset()
     {
@@ -359,7 +373,8 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         catch (Exception ex)
         {
             // The simplest question there is was refused: SqlClient says why at once and closes the connection a moment later.
-            if (conn.OpenAfter(ex)) FoundLost(); // a closed one is noticed where it is discarded
+            // Not where a Cancel stopped it, which SqlClient reports as an error too. A closed one is noticed where it is discarded.
+            if (conn.OpenAfter(ex) && !ct.IsCancellationRequested) FoundLost();
             throw;
         }
     }
@@ -513,14 +528,19 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         lock (_gate)
         {
             if (conn.State != ConnLifecycle.Leased) return;
-            while (_waiters.First is { } node)
+            if (!_closed)
             {
-                _waiters.RemoveFirst();
-                if (node.Value.TrySetResult(new Grant(conn))) return; // stays Leased: the waiter owns it now
+                while (_waiters.First is { } node)
+                {
+                    _waiters.RemoveFirst();
+                    if (node.Value.TrySetResult(new Grant(conn))) return; // stays Leased: the waiter owns it now
+                }
+                conn.Move(ConnLifecycle.Leased, ConnLifecycle.Idle);
+                _idle.Add(conn);
+                return;
             }
-            conn.Move(ConnLifecycle.Leased, ConnLifecycle.Idle);
-            _idle.Add(conn);
         }
+        _ = DiscardAsync(conn); // CloseAllAsync came between: nobody looks at this pool's idle connections any more
     }
 
     /// <summary>

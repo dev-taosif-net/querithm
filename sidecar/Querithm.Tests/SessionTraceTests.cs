@@ -165,17 +165,4 @@ public class SessionTraceTests
         Assert.Equal(SessionTrace.Kept, MySql.LeavesOnSession(sql));
         Assert.Equal(SessionTrace.Kept, TiDb.LeavesOnSession(sql));
     }
-
-    /// <summary>A long script is read once per run: no reader may take longer for each statement the more there are.</summary>
-    [Fact]
-    public void A_long_script_is_read_in_one_pass()
-    {
-        var sql = string.Concat(Enumerable.Repeat("UPDATE t SET a = 1 WHERE b = 2;\n", 20_000));
-        foreach (var (provider, expected) in new[] { (SqlServer, SessionTrace.None), (Oracle, SessionTrace.None), (Postgres, SessionTrace.Perhaps), (Cockroach, SessionTrace.Perhaps), (MySql, SessionTrace.Perhaps), (TiDb, SessionTrace.Perhaps) })
-        {
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            Assert.Equal(expected, provider.LeavesOnSession(sql));
-            Assert.True(clock.Elapsed < TestTime.Of(TimeSpan.FromSeconds(5)), $"{provider.Engine}: {clock.ElapsedMilliseconds} ms");
-        }
-    }
 }

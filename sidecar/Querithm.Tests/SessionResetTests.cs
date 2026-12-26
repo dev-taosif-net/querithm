@@ -25,7 +25,7 @@ namespace Querithm.Tests;
 
 /// <summary>
 /// What a tab's runs leave on their connection (a schema, a mode, a lock, a temporary table) is that tab's alone (ARCHITECTURE §6
-/// rule 7): another tab or a read of Querithm's own gets the connection after a reset, or a new one where the engine has
+/// rule 8): another tab or a read of Querithm's own gets the connection after a reset, or a new one where the engine has
 /// no reset. Before, <c>SET search_path</c> in a tab since closed sent the next tab's unqualified write to another schema's
 /// table. The engines are fakes with each engine's own reader and traits; the servers are in SessionResetIntegrationTests.
 /// </summary>
@@ -437,6 +437,23 @@ public sealed class SessionResetTests
         rig.Pool.Return(second);
     }
 
+    /// <summary>A connection given back while its pool closes (an edited profile) is closed too: it stayed in a pool nobody looks at any more.</summary>
+    [Fact]
+    public async Task A_connection_given_back_while_the_pool_closes_is_closed()
+    {
+        for (var i = 0; i < 3_000; i++)
+        {
+            using var rig = new PoolRig();
+            var conn = await rig.Pool.BorrowAsync(null, null, CancellationToken.None);
+            using var both = new Barrier(2);
+            var back = Task.Run(() => { both.SignalAndWait(); rig.Pool.Return(conn); });
+            both.SignalAndWait();
+            await rig.Pool.CloseAllAsync();
+            await back.WaitAsync(Wait);
+            Assert.True(SpinWait.SpinUntil(() => ((FakeDbConnection)conn.Db).DisposeCount == 1, Wait), $"round {i}: the connection is {conn.State}");
+        }
+    }
+
     /// <summary>A dead connection whose close hangs: Cancel ends the wait at once, and the slot is free again when the close has ended.</summary>
     [Fact]
     public async Task A_tab_cancelled_while_a_dead_connection_closes_goes_at_once()
@@ -463,11 +480,13 @@ public sealed class SessionResetTests
 
     /// <summary>
     /// SQL Server's STATISTICS and actual plan are turned on before a run and off after it. Where turning them off fails, or the run is cut short
-    /// before it, the connection stays on: no other tab gets it, whatever the run's own text leaves.
+    /// before it, the connection stays on: no other tab gets it, whatever the run's own text leaves. Turned off, as after almost every run
+    /// (STATISTICS TIME is on by default), the next tab gets the connection as it is, without a new sign-in.
     /// </summary>
     [Theory]
     [InlineData("after")]
     [InlineData("before")]
+    [InlineData("nothing")]
     public async Task Run_options_that_were_not_turned_off_never_reach_another_tab(string fails)
     {
         await using var rig = new Rig("sqlserver", max: 1);
@@ -480,16 +499,21 @@ public sealed class SessionResetTests
                 on.Add(cmd.Fake);
                 if (fails == "before") return Task.FromException<FakeResult>(new FakeDbException("stopped after the first option"));
             }
-            if (cmd.CommandText == "SET STATISTICS IO OFF;") return Task.FromException<FakeResult>(new FakeDbException("time limit"));
+            if (cmd.CommandText == "SET STATISTICS IO OFF;")
+            {
+                if (fails == "after") return Task.FromException<FakeResult>(new FakeDbException("time limit"));
+                on.Remove(cmd.Fake);
+            }
             if (cmd.CommandText.StartsWith("DELETE", StringComparison.Ordinal)) rig.Writes.Enqueue(on.Contains(cmd.Fake) ? "statistics on" : "");
             return Task.FromResult(FakeResult.None);
         };
         var first = rig.Open();
         var id = rig.Executions.Execute(new QueryExecuteParams { SessionId = first.Id, Sql = "SELECT 1", Options = new ExecuteOptions { NoHistory = true, StatisticsIo = true } }).ExecutionId!;
         Assert.Equal(fails == "before" ? ExecState.Failed : ExecState.Done, (await rig.Notifier.WaitDone(id, (int)Wait.TotalMilliseconds)).State);
-        Assert.Single(on);
+        Assert.Equal(fails == "nothing" ? 0 : 1, on.Count);
         rig.Provider.OptionsSql = (null, null);
         Assert.Equal("", await rig.WriteUnder(rig.Open()));
+        Assert.Equal(fails == "nothing" ? 1 : 2, rig.Provider.Opened.Count);
     }
 
     /// <summary>The order in which a borrower takes idle connections: its own, an untouched one, one that likely holds nothing, and only in a full pool another tab's.</summary>

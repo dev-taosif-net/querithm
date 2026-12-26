@@ -1248,8 +1248,11 @@ public sealed class SessionManager : IAsyncDisposable
     /// cancel, and a read chosen as the victim of a deadlock ended it too), the state is read again and the tab told; a
     /// transaction that ended is said in the error. A savepoint that cannot be set (the connection is busy, the transaction
     /// already failed) leaves the read as it was: unguarded, and no state read on a connection Querithm may not hold.
+    /// Where no transaction is left, that state read gives the connection back to the pool, so it is made only with the tab in hand
+    /// (<see cref="Session.ExecLock"/>; <paramref name="lockHeld"/> = the caller has it): a run of the tab that has the connection meanwhile
+    /// reads the state itself when it ends.
     /// </summary>
-    public async Task<T> PinnedReadAsync<T>(Session s, PhysicalConnection conn, Func<Task<T>> work, CancellationToken ct)
+    public async Task<T> PinnedReadAsync<T>(Session s, PhysicalConnection conn, Func<Task<T>> work, CancellationToken ct, bool lockHeld = false)
     {
         if (conn != s.Pinned || s.TxState == TxState.None) return await work().ConfigureAwait(false);
         var tx = s.Provider.Transactions;
@@ -1269,8 +1272,9 @@ public sealed class SessionManager : IAsyncDisposable
         try { result = await work().ConfigureAwait(false); }
         catch (Exception ex)
         {
-            // The tab is closing and takes the connection, and what is open on it, with it: nothing to undo or read.
-            if (s.Closed) throw;
+            // The tab is closing and takes the connection, and what is open on it, with it; or a run of the tab ended the
+            // transaction and gave the connection back: nothing to undo or read.
+            if (s.Closed || s.Pinned != conn) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
             var open = conn.OpenAfter(ex);
             // The server or the driver may have ended the transaction with the read: a deadlock's victim, or SqlClient's own
@@ -1296,14 +1300,20 @@ public sealed class SessionManager : IAsyncDisposable
                 _notifier.Notify("session.stateChanged", s.State());
                 throw new QuerithmException("txLost", $"{what}, and its connection broke: the transaction that was open on this tab is gone (the server rolled it back).");
             }
-            try { await RefreshTxStateAsync(s, conn, limit.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
-            _notifier.Notify("session.stateChanged", s.State());
-            if (wasOpen && s.TxState == TxState.None)
-            {
-                s.TransactionLost();
-                throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server{(cancelled ? " (a cancel rolls it back with XACT_ABORT ON)" : "")}: its changes were rolled back.{(cancelled ? "" : $" The server said: {LogScrubber.Scrub(ex.Message)}")}");
-            }
+            if (lockHeld || s.ExecLock.Wait(0))
+                try
+                {
+                    if (s.Pinned != conn) throw; // a run that ended just now has settled it
+                    try { await RefreshTxStateAsync(s, conn, limit.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { if (s.TxState == TxState.Open) s.TxState = TxState.Unknown; }
+                    _notifier.Notify("session.stateChanged", s.State());
+                    if (wasOpen && s.TxState == TxState.None)
+                    {
+                        s.TransactionLost();
+                        throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server{(cancelled ? " (a cancel rolls it back with XACT_ABORT ON)" : "")}: its changes were rolled back.{(cancelled ? "" : $" The server said: {LogScrubber.Scrub(ex.Message)}")}");
+                    }
+                }
+                finally { if (!lockHeld) s.ExecLock.Release(); }
             if (!undone)
                 throw new QuerithmException("txAborted", $"{what}, and Querithm could not undo it inside your transaction: the transaction may now refuse every statement until it is rolled back.");
             throw;

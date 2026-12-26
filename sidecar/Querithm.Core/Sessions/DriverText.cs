@@ -14,16 +14,19 @@ public static class DriverText
     public static string Of(IDbProvider provider, Exception ex)
     {
         if (ex is QuerithmException) return ex.Message;
-        var text = string.Join("\n", provider.TranslateException(ex).Select(m => m.Message).Where(m => m.Length > 0).Distinct());
-        return text.Length > 0 ? text : ex.Message;
+        try
+        {
+            var text = string.Join("\n", provider.TranslateException(ex).Select(m => m.Message).Where(m => m.Length > 0).Distinct());
+            return text.Length > 0 ? text : ex.Message;
+        }
+        catch (Exception) { return ex.Message; } // a translation that fails never hides the error it was asked about
     }
 
     /// <summary>Remembers the text with the exception, which goes on unchanged: who catches it still sees the driver's own type and message.</summary>
     public static void Keep(IDbProvider provider, Exception ex)
     {
         if (ex is QuerithmException or OperationCanceledException) return;
-        try { Kept.AddOrUpdate(ex, Of(provider, ex)); }
-        catch (Exception) { /* a translation that fails never hides the error it was asked about */ }
+        Kept.AddOrUpdate(ex, Of(provider, ex));
     }
 
     /// <summary>The kept text, else the exception's own message.</summary>

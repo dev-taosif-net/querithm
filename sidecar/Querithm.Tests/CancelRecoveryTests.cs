@@ -1245,6 +1245,45 @@ public class CancelRecoveryTests
     }
 
     /// <summary>
+    /// The state read after a failed read gives the connection back to the pool where no transaction is left. While a run of the tab has the
+    /// connection that would hand it to a second borrower: the run reads the state itself when it ends.
+    /// </summary>
+    [Fact]
+    public async Task A_read_that_failed_beside_the_tabs_run_leaves_the_connection_to_the_run()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        var stateReads = 0;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText == "SELECT @@TRANCOUNT") stateReads++;
+            return Task.FromResult(FakeResult.None);
+        };
+        var error = new ReadError("40001");
+        Task<int> Read()
+        {
+            ((FakeDbConnection)conn.Db).TxDepth = 0; // the run's COMMIT, between two of its batches
+            return Task.FromException<int>(error);
+        }
+        await s.ExecLock.WaitAsync(); // the run
+        try
+        {
+            Assert.Same(error, await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, conn, Read, CancellationToken.None)));
+            Assert.Equal((0, conn, ConnLifecycle.Leased), (stateReads, s.Pinned, conn.State));
+            // The run ended meanwhile and gave the connection back: nothing is asked on what may be somebody else's.
+            Assert.Same(error, await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, conn, () => { s.Pinned = null; return Read(); }, CancellationToken.None)));
+            Assert.Equal(0, stateReads);
+        }
+        finally { s.ExecLock.Release(); }
+        // With the tab in hand it is asked, by a caller that holds the lock and by one that does not.
+        s.Pinned = conn;
+        Assert.Equal("txLost", (await Assert.ThrowsAsync<QuerithmException>(() => rig.Sessions.PinnedReadAsync(s, conn, Read, CancellationToken.None))).Code);
+        Assert.Equal((1, null, ConnLifecycle.Idle, 1), (stateReads, s.Pinned, conn.State, s.ExecLock.CurrentCount));
+    }
+
+    /// <summary>
     /// A tab closed while a background read (a definition, row counts) holds it: the close stops the read instead of waiting
     /// for its deadline, and closes the connection after it, not under it. TiDB's pinned read and a file database's read.
     /// </summary>

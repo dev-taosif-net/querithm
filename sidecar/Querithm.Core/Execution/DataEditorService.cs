@@ -115,7 +115,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
                             await ReadTokensAsync(d, conn.Db, session, edit, keyCols, expect.Select(n => byName[n]).ToArray(), p, chunk, tokens, driver.Token).ConfigureAwait(false);
                     }
                     return true;
-                }), ct).ConfigureAwait(false);
+                }), ct, lockHeld: true).ConfigureAwait(false);
             }
             finally { await sessions.ReleaseAsync(session, conn, borrowed).ConfigureAwait(false); }
         }

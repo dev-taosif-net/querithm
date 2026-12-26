@@ -19,6 +19,16 @@ namespace Querithm.Tests;
 /// </summary>
 public class DriverTextTests
 {
+    /// <summary>A refresh asks for the text while it reports its own failure: a translation that fails must not end that.</summary>
+    [Fact]
+    public void A_translation_that_fails_leaves_the_errors_own_text()
+    {
+        var error = new IOException("The connection was reset.");
+        var provider = new FakeDbProvider { TranslateFails = new InvalidCastException("a field of another type") };
+        Assert.Equal("The connection was reset.", Querithm.Core.Sessions.DriverText.Of(provider, error));
+        Querithm.Core.Sessions.DriverText.Keep(provider, error);
+        Assert.Equal("The connection was reset.", Querithm.Core.Sessions.DriverText.Of(error));
+    }
 
     /// <summary>The control plane as the app has it: what the webview gets for an error.</summary>
     sealed class Wire : IDisposable

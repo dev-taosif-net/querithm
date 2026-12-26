@@ -470,7 +470,9 @@ public sealed class FakeDbProvider : IDbProvider
     {
         public void Dispose() => done();
     }
-    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => [new ProviderMessage(Severity.Error, ex.Message)];
+    /// <summary>Set by tests: the translation itself fails.</summary>
+    public Exception? TranslateFails { get; set; }
+    public IReadOnlyList<ProviderMessage> TranslateException(Exception ex, string? commandText = null) => TranslateFails is { } fail ? throw fail : [new ProviderMessage(Severity.Error, ex.Message)];
 
     /// <summary>Which errors say the write's outcome is unknown (CockroachDB's 40003); null = the interface's default.</summary>
     public Func<Exception, bool>? ConnectionGoneImpl { get; set; }

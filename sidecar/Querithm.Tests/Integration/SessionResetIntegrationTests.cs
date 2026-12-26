@@ -303,6 +303,7 @@ public sealed class SessionResetIntegrationTests(ITestOutputHelper output)
             var clock = Stopwatch.StartNew();
             await elsewhere.Ok(admin, "INSERT INTO q_reset_locked VALUES (1)");
             output.WriteLine($"{engine}: the table was free after {clock.ElapsedMilliseconds} ms");
+            Assert.True(clock.Elapsed < TestTime.Of(TimeSpan.FromSeconds(5)), $"{clock.ElapsedMilliseconds} ms"); // not at the pool's next sweep
         }
         finally { await elsewhere.Host.RunAsync(admin, "DROP TABLE IF EXISTS q_reset_locked", confirmed: true); }
     }

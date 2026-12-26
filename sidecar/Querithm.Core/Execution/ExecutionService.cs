@@ -774,11 +774,8 @@ public sealed class ExecutionService : IAsyncDisposable
             }));
 
             var (before, after) = session.Provider.SessionOptionsSql(exec.Options);
-            if (before != null)
-            {
-                conn.WillLeave(session.Id, Contract.Providers.SessionTrace.Perhaps); // a run cut short may leave them on (§6 rule 8)
-                await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
-            }
+            var asItWas = before == null ? default : conn.PutsOn(session.Id); // a run cut short may leave them on (§6 rule 8)
+            if (before != null) await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
             // Phase D4: server output follows the session (the run option sets it), whichever connection this run borrowed.
             if (exec.Options.ServerOutput is { } so) session.ServerOutput = so;
             var toggles = classification.ServerOutput ?? [];
@@ -911,6 +908,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     {
                         using var cleanup = Contract.Providers.Cleanup.Start();
                         await ExecuteNonQueryAsync(conn.Db, after, cleanup.Token).ConfigureAwait(false);
+                        conn.TookOff(asItWas);
                     }
                     catch (Exception ex) { conn.OpenAfter(ex); /* best effort; a connection it says is gone is not kept */ }
             }

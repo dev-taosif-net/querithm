@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core.Sessions;
 using Xunit.Abstractions;
 
@@ -20,9 +21,7 @@ public sealed class SessionTraceCostTests(ITestOutputHelper output)
     [InlineData(Engine.Oracle)]
     public void Reading_the_longest_text_costs_less_than_its_budget(Engine engine)
     {
-        var dir = Directory.CreateTempSubdirectory("qtrace-").FullName;
-        var provider = Querithm.Host.EngineSetup.Providers(dir).Single(p => p.Engine == engine);
-        Directory.Delete(dir, true);
+        var provider = Provider(engine);
         double Median(int length, int rounds)
         {
             var text = string.Concat(Enumerable.Repeat(Line, Math.Max(1, length / Line.Length)));
@@ -39,7 +38,31 @@ public sealed class SessionTraceCostTests(ITestOutputHelper output)
         }
         Median(Line.Length, 50); // compiled
         var (one, ten, longest) = (Median(Line.Length, 41), Median(10_000, 21), Median(SessionManager.MaxTraceText - 100, 5));
-        output.WriteLine($"{engine}: one statement {one:0.000} ms, 10 KB {ten:0.0} ms, {SessionManager.MaxTraceText >> 10} KiB {longest:0} ms");
+        output.WriteLine($"{engine}: one statement {one:0.000} ms, 10,000 characters {ten:0.0} ms, {SessionManager.MaxTraceText} {longest:0} ms");
         Assert.True(longest < TestTime.Budget(500), $"{engine}: {longest:0} ms");
+    }
+
+    /// <summary>A script is read once per run: no reader may take longer for each statement the more there are (5,000 of them read 5,000 times take minutes).</summary>
+    [Theory]
+    [InlineData(Engine.Mssql, SessionTrace.None)]
+    [InlineData(Engine.Oracle, SessionTrace.None)]
+    [InlineData(Engine.Pg, SessionTrace.Perhaps)]
+    [InlineData(Engine.CockroachDb, SessionTrace.Perhaps)]
+    [InlineData(Engine.MySql, SessionTrace.Perhaps)]
+    [InlineData(Engine.TiDb, SessionTrace.Perhaps)]
+    public void A_script_of_many_statements_is_read_in_one_pass(Engine engine, SessionTrace expected)
+    {
+        var sql = string.Concat(Enumerable.Repeat("UPDATE t SET a = 1 WHERE b = 2;\n", 5_000));
+        var provider = Provider(engine);
+        var clock = Stopwatch.StartNew();
+        Assert.Equal(expected, provider.LeavesOnSession(sql));
+        Assert.True(clock.Elapsed < TestTime.Of(TimeSpan.FromSeconds(10)), $"{engine}: {clock.ElapsedMilliseconds} ms");
+    }
+
+    static IDbProvider Provider(Engine engine)
+    {
+        var dir = Directory.CreateTempSubdirectory("qtrace-").FullName;
+        try { return Querithm.Host.EngineSetup.Providers(dir).Single(p => p.Engine == engine); }
+        finally { Directory.Delete(dir, true); }
     }
 }
