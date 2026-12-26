@@ -1343,6 +1343,7 @@ public class CancelRecoveryTests
         await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => LostTransaction(s.Pinned!), CancellationToken.None));
         await rig.Sessions.RefreshTxStateAsync(s, s.Pinned!, CancellationToken.None);
         s.ExecLock.Release();
+        var lost = s.LostTransactions;
         if (button) await rig.Sessions.TxAsync(s.Id, "begin", default);
         else await rig.Done(rig.Run(s, "BEGIN TRAN"));
         Assert.Equal(TxState.Open, s.TxState);
@@ -1350,6 +1351,27 @@ public class CancelRecoveryTests
         Assert.Equal(ExecState.Done, (await rig.Done(commit)).State);
         Assert.Equal(TxState.None, s.TxState);
         Assert.DoesNotContain(rig.Messages(commit), m => m.Severity == Severity.Warning);
+        Assert.Equal(lost, s.LostTransactions);
+    }
+
+    /// <summary>A read that failed for a reason that left the transaction alone (a lock not given in time): the run that has the tab finds it open, and nobody is told of a loss, then or at its COMMIT.</summary>
+    [Fact]
+    public async Task A_transaction_that_outlived_a_failed_read_beside_a_run_is_not_told_as_lost()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var goOn = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.StuckOn("UPDATE a", async (_, _) => { await goOn.Task; return FakeResult.None; });
+        var update = rig.Run(s, "UPDATE a SET v = 1");
+        await rig.Entered.Task.WaitAsync(Wait);
+        await Assert.ThrowsAsync<ReadError>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, () => Task.FromException<int>(new ReadError("HY000")), CancellationToken.None));
+        goOn.SetResult();
+        await rig.Done(update);
+        Assert.Equal(TxState.Open, s.TxState);
+        var commit = rig.Run(s, "COMMIT");
+        Assert.Equal(ExecState.Done, (await rig.Done(commit)).State);
+        Assert.DoesNotContain(rig.Messages(update).Concat(rig.Messages(commit)), m => m.Severity == Severity.Warning);
         Assert.Equal(0, s.LostTransactions);
     }
 

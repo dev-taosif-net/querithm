@@ -137,10 +137,15 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     int _transactionInDoubt;
     /// <summary>
     /// A read of Querithm's own on the pinned connection ended in a way that may have ended the open transaction, and a run of the tab
-    /// may have the tab by then, so that the read cannot ask. That run asks when it ends, as every run does, and says what it finds.
+    /// may have the tab by then, so that the read cannot ask. That run asks when it ends, as every run does: a transaction that is gone
+    /// then counts as lost (<see cref="SessionManager.RefreshTxStateAsync"/>), and a query run says so.
     /// </summary>
     internal void DoubtTransaction() => Volatile.Write(ref _transactionInDoubt, 1);
-    /// <summary>Whether such a read left its word; it is settled with this. A transaction that begins settles it too: the word was not about that one.</summary>
+    internal bool TransactionInDoubt => Volatile.Read(ref _transactionInDoubt) == 1;
+    /// <summary>
+    /// Whether the transaction was in doubt; it no longer is. Settled by whoever says what became of it, by a transaction found open, and by
+    /// one that begins: the doubt was not about that one.
+    /// </summary>
     internal bool SettleTransactionDoubt() => Interlocked.Exchange(ref _transactionInDoubt, 0) == 1;
 
     /// <summary>One execution at a time per session; later ones queue (§7).</summary>

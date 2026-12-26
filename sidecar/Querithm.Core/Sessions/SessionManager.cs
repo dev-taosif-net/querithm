@@ -1365,13 +1365,14 @@ public sealed class SessionManager : IAsyncDisposable
                 // A transaction is open: one begun in the editor since, or the one whose COMMIT did not go through after all.
                 // Either way an earlier COMMIT's unknown outcome says nothing about it.
                 s.CommitOutcomeUnknown = false;
-                s.SettleTransactionDoubt();
             }
             s.TxState = TxState.Open;
+            s.SettleTransactionDoubt();
         }
         else if (state == TxState.None)
         {
             var ended = s.TxState != TxState.None;
+            if (ended && s.TransactionInDoubt) s.TransactionLost(); // not settled: the run that asked says it
             s.TxState = TxState.None;
             s.TxStartedAt = null;
             // A session-owned connection stays with its session after commit or rollback (Phase D0d).
