@@ -1286,6 +1286,27 @@ describe.each(["mssql", "pg", "mysql", "oracle", "sqlite", "duckdb"] as const)("
     }
   });
 
+  // OPEN-ITEMS 2026-12-22: Glide focuses a clicked cell again in the next frame; Ctrl+G within that frame opened the box and closed it at once.
+  it("focus that the grid takes in the box's first frame goes back to the box; later it closes the box", async () => {
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => frames.push(f));
+    try {
+      setup([joinSet()]);
+      render(<LivePanel />);
+      const canvas = await screen.findByTestId("grid");
+      canvas.tabIndex = 0;
+      fireEvent.click(button());
+      act(() => canvas.focus());
+      await waitFor(() => expect(document.activeElement).toBe(box()));
+      act(() => frames.splice(0).forEach((f) => f(0)));
+      act(() => canvas.focus());
+      expect(screen.queryByRole("dialog", { name: "Go to column" })).toBeNull();
+      expect(document.activeElement).toBe(canvas);
+    } finally {
+      raf.mockRestore();
+    }
+  });
+
   it("duplicate names stay distinct by position; no match says so", async () => {
     setup([joinSet()]);
     render(<LivePanel />);

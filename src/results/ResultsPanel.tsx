@@ -820,7 +820,7 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
         {problems > 0 && <span className="text-err"> · {problems} invalid</span>} · {refused ? <span title={refused} data-q-edit-note>{refused}</span> : "stays local until applied as one transaction"}
       </span>
     ) : (
-      <span className="truncate" title={NULL_HINT}>Type or double-click to edit · Ctrl+0 or Delete NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply</span>
+      <span className="truncate" title={NULL_HINT}>{displayKeys("Type or double-click to edit · Ctrl+0 or Delete NULL · Alt+Insert new row · Ctrl+D duplicate · Ctrl+Delete delete · Ctrl+S apply")}</span>
     );
   } else if (comparing) {
     left = <CompareCount a={rs} b={comparing} />;
@@ -829,7 +829,7 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
 }
 
 /** The edit hint's tooltip: every way to NULL, and how the word NULL can still be saved as text. */
-const NULL_HINT = "Ctrl+0, Delete or the ⋯ menu set the selected cells to NULL. Typing NULL in a cell sets NULL too, and clearing a number, date or similar cell sets NULL (a text cell keeps an empty text). The cell viewer, which opens for multi-line, long, XML and JSON values, keeps the word NULL as text.";
+const NULL_HINT = displayKeys("Ctrl+0, Delete or the ⋯ menu set the selected cells to NULL. Typing NULL in a cell sets NULL too, and clearing a number, date or similar cell sets NULL (a text cell keeps an empty text). The cell viewer keeps the word NULL as text: Shift+Enter opens it on any cell, and multi-line, long, XML and JSON values always open in it.");
 
 /** How many cells differ, over the first 2,000 rows (read once per version of either side, not per render). */
 const COMPARE_COUNT_ROWS = 2000;
@@ -1047,11 +1047,11 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
       <span className="flex-1" />
       {filterBox}
       {/* Fixed order, nothing ever hidden: the same button is always in the same place for repetitive work. */}
-      <EditAction icon="plus" label="Row" compact={compact} title="Add a row (Alt+Insert)" disabled={insertBlocked} onClick={() => staging.addRow()} />
-      <EditAction icon="copy" label="Duplicate" compact={compact} title="Copy the selected rows as new rows (Ctrl+D)" disabled={insertBlocked} onClick={duplicate} />
-      <EditAction icon="trash" label="Delete rows" compact={compact} title="Mark the selected rows for deletion, or unmark them (Ctrl+Delete)" disabled={busy ? WAIT : loading} onClick={remove} />
-      <PanelIconButton icon="undo" label="Undo (Ctrl+Z)" disabled={busy ? WAIT : staging.canUndo ? undefined : "Nothing to undo"} onClick={() => staging.undo()} />
-      <PanelIconButton icon="redo" label="Redo (Ctrl+Y)" disabled={busy ? WAIT : staging.canRedo ? undefined : "Nothing to redo"} onClick={() => staging.redo()} />
+      <EditAction icon="plus" label="Row" compact={compact} title={displayKeys("Add a row (Alt+Insert)")} disabled={insertBlocked} onClick={() => staging.addRow()} />
+      <EditAction icon="copy" label="Duplicate" compact={compact} title={displayKeys("Copy the selected rows as new rows (Ctrl+D)")} disabled={insertBlocked} onClick={duplicate} />
+      <EditAction icon="trash" label="Delete rows" compact={compact} title={displayKeys("Mark the selected rows for deletion, or unmark them (Ctrl+Delete)")} disabled={busy ? WAIT : loading} onClick={remove} />
+      <PanelIconButton icon="undo" label={displayKeys("Undo (Ctrl+Z)")} disabled={busy ? WAIT : staging.canUndo ? undefined : "Nothing to undo"} onClick={() => staging.undo()} />
+      <PanelIconButton icon="redo" label={displayKeys("Redo (Ctrl+Y)")} disabled={busy ? WAIT : staging.canRedo ? undefined : "Nothing to redo"} onClick={() => staging.redo()} />
       <MenuButton
         label="More edit actions"
         icon="more"
@@ -1084,7 +1084,7 @@ function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone,
         className={reviewFirst && env === "prod" ? "q-btn-danger" : "q-btn-primary"}
         // The longest label sets the width, so "Applying…" never moves Cancel.
         minWidth={reviewFirst ? undefined : 74}
-        title={reviewFirst ? `Shows the SQL, then writes ${plural(total, "change")} in one transaction (Ctrl+S)` : `Write ${plural(total, "change")} in one transaction (Ctrl+S)`}
+        title={`${reviewFirst ? "Shows the SQL, then writes" : "Write"} ${plural(total, "change")} in one transaction (${displayKeys("Ctrl+S")})`}
         disabled={applyBlocked}
         onClick={() => void applyChanges(tabId, executionId, staging)}
       />

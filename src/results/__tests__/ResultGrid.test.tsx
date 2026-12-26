@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Bool, Decimal, Float64, Int32, Int64, Utf8 } from "apache-arrow";
 import { forwardRef, Profiler, useImperativeHandle } from "react";
+import { createPortal } from "react-dom";
 
-const { latest, scrollTo, focusGrid, getBounds, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0 }, scrollTo: vi.fn(), focusGrid: vi.fn(), getBounds: vi.fn(), rpc: vi.fn() }));
+const { latest, scrollTo, focusGrid, getBounds, rpc } = vi.hoisted(() => ({ latest: { props: null as any, renders: 0, overlay: undefined as any }, scrollTo: vi.fn(), focusGrid: vi.fn(), getBounds: vi.fn(), rpc: vi.fn() }));
 
 vi.mock("@glideapps/glide-data-grid", async (orig) => {
   const actual = await orig<typeof import("@glideapps/glide-data-grid")>();
@@ -14,7 +15,7 @@ vi.mock("@glideapps/glide-data-grid", async (orig) => {
       latest.props = props;
       latest.renders++;
       useImperativeHandle(ref, () => ({ scrollTo, focus: focusGrid, getBounds }) as never);
-      return <div className="dvn-scroller" data-testid="scroll"><canvas data-testid="glide" /></div>;
+      return <div className="dvn-scroller" data-testid="scroll"><canvas data-testid="glide" />{latest.overlay}</div>;
     }),
   };
 });
@@ -1924,6 +1925,71 @@ describe("editable grid", () => {
       expect(staging.hasChanges).toBe(false);
     });
 
+    it("whole columns selected: Ctrl+0 and the ⋯ menu set them to NULL, Delete says which key does; the limit holds", () => {
+      const { staging, ref, rs } = setup();
+      const columns = (...at: number[]) => act(() => P().onGridSelectionChange({ columns: at.reduce((s, x) => s.add(x), CompactSelection.empty()), rows: CompactSelection.empty(), current: undefined }));
+      const nulls = () => [0, 1, 2].map((r) => [2, 3].map((o) => staging.edits.get(r)?.get(o)?.value));
+      columns(2, 3);
+      press("Delete");
+      expect(staging.hasChanges).toBe(false);
+      expect(useUi.getState().toasts.at(-1)?.text).toBe("Delete sets the selected cells to NULL. To set whole columns to NULL press Ctrl+0.");
+      press("0", { ctrlKey: true });
+      expect(nulls()).toEqual([[null, null], [undefined, null], [null, undefined]]); // what was NULL already is not staged
+      act(() => void staging.undo());
+      act(() => ref.current!.setNull!());
+      expect(staging.counts.updates).toBe(3);
+      act(() => void staging.undo());
+      vi.spyOn(rs, "visibleRows", "get").mockReturnValue(MAX_FILL_CELLS + 1);
+      act(() => staging.addRow()); // the grid renders again and reads the row count
+      columns(2);
+      press("0", { ctrlKey: true });
+      expect(useUi.getState().toasts.at(-1)?.text).toMatch(/^Up to 100,000 cells can be set to NULL at once/);
+      expect(staging.counts.updates).toBe(0);
+    });
+
+    it("Shift+Enter opens the viewer on any cell, and there the word NULL is saved as text", () => {
+      const { staging } = setup();
+      useUi.setState({ dialogs: [] });
+      select(1, 0);
+      const e = press("Enter", { shiftKey: true });
+      expect(e.cancel).toHaveBeenCalled(); // Glide's own Shift+Enter opens the inline editor
+      const d = useUi.getState().dialogs.at(-1) as unknown as { kind: string; value: string; onSave: (v: string) => void };
+      expect(d).toMatchObject({ kind: "cellViewer", value: "one" });
+      act(() => d.onSave("NULL"));
+      expect(staging.cell(ex(0), 1)).toMatchObject({ value: "NULL", staged: true });
+      // A locked cell opens to read; Enter alone and Ctrl+Enter are not this key.
+      select(0, 0);
+      press("Enter", { shiftKey: true });
+      expect((useUi.getState().dialogs.at(-1) as { onSave?: unknown }).onSave).toBeUndefined();
+      const open = useUi.getState().dialogs.length;
+      for (const init of [{}, { shiftKey: true, ctrlKey: true }]) expect(press("Enter", init).cancel).not.toHaveBeenCalled();
+      expect(useUi.getState().dialogs).toHaveLength(open);
+    });
+
+    it("Ctrl+0 in the open cell editor closes it without its text and sets NULL; its other keys stay its own", () => {
+      const { staging } = setup();
+      select(2, 0);
+      const portal = document.createElement("div");
+      portal.id = "portal";
+      document.body.append(portal);
+      const keys: string[] = [];
+      const Editor = () => createPortal(<textarea defaultValue="99" onKeyDown={(e) => keys.push(e.key)} />, portal);
+      latest.overlay = <Editor />;
+      try {
+        act(() => staging.addRow()); // draws the grid again, now with an open editor
+        const box = portal.querySelector("textarea")!;
+        box.focus();
+        for (const init of [{ key: "0" }, { key: "9", ctrlKey: true }, { key: "0", ctrlKey: true, shiftKey: true }]) fireEvent.keyDown(box, init);
+        expect(staging.edits.size).toBe(0);
+        fireEvent.keyDown(box, { key: "0", ctrlKey: true });
+        expect(keys).toEqual(["0", "9", "0", "Escape"]);
+        expect(staging.cell(ex(0), 2)).toMatchObject({ value: null, staged: true });
+      } finally {
+        latest.overlay = undefined;
+        portal.remove();
+      }
+    });
+
     it("the handle's setNull (the ⋯ menu) sets the selection to NULL", () => {
       const { staging, ref } = setup();
       select(2, 0);
@@ -2044,7 +2110,7 @@ describe("editable grid", () => {
       staging.setCell(ex(0), 1, { value: "uno" });
       staging.toggleDelete([ex(1)]);
     });
-    const ctx = { strokeStyle: "", lineWidth: 0, fillStyle: "", beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fillRect: vi.fn() };
+    const ctx = { strokeStyle: "", lineWidth: 0, fillStyle: "", beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(), fillRect: vi.fn(), save: vi.fn(), restore: vi.fn() };
     const draw = (col: number, row: number) => {
       const content = vi.fn();
       P().drawCell({ ctx, rect: { x: 0, y: 0, width: 100, height: 20 }, col, row }, content);
@@ -2057,6 +2123,39 @@ describe("editable grid", () => {
     draw(9, 0); // column that does not exist
     draw(1, 2);
     expect(ctx.fillRect).toHaveBeenCalledTimes(1);
+  });
+
+  // OPEN-ITEMS 2026-12-22: Glide sets the text colour once and keeps it for the cells that follow, so a colour left on the
+  // canvas drew the unchanged cell below a changed one in the warning orange (and one below a "###" muted).
+  it("a cell's marks leave the canvas as they found it: changed, deleted, and a number that does not fit", () => {
+    const { staging } = setup();
+    act(() => {
+      staging.setCell(ex(0), 1, { value: "uno" });
+      staging.toggleDelete([ex(1)]);
+    });
+    const kept: Record<string, unknown>[] = [];
+    const used: string[] = [];
+    const state = { fillStyle: "#text", strokeStyle: "#line", lineWidth: 3, textAlign: "start", direction: "inherit", font: "12px x" };
+    const ctx = {
+      ...state,
+      save() { kept.push({ fillStyle: this.fillStyle, strokeStyle: this.strokeStyle, lineWidth: this.lineWidth, textAlign: this.textAlign, direction: this.direction, font: this.font }); },
+      restore() { Object.assign(this, kept.pop()); },
+      beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() { used.push(this.strokeStyle); },
+      fillRect() { used.push(this.fillStyle); },
+      fillText() { used.push(this.fillStyle); },
+      measureText: (t: string) => ({ width: t.length * 7, actualBoundingBoxAscent: 8, actualBoundingBoxDescent: 2 }),
+    };
+    const theme = { cellHorizontalPadding: 8, baseFontStyle: "12px", fontFamily: "marks", baseFontFull: "12px marks", textDark: "#text", textMedium: "#muted", bgCell: "#fff" };
+    const rect = { x: 0, y: 0, width: 40, height: 22 };
+    P().drawCell({ ctx, rect, col: 1, row: 0, theme }, vi.fn());
+    P().drawCell({ ctx, rect, col: 1, row: 1, theme }, vi.fn());
+    drawFitted({ ctx, rect, theme, cell: { kind: GridCellKind.Text, data: "123456789", displayData: "123456789", contentAlign: "right" }, highlighted: false } as never, vi.fn());
+    expect(used).toHaveLength(3); // the bar, the strike line, the "###"
+    expect(used[2]).toBe("#muted");
+    expect(used.slice(0, 2)).not.toContain("#text");
+    expect(ctx).toMatchObject(state);
+    expect(kept).toEqual([]);
   });
 
   it("hover tooltips show validation errors and the original value of staged cells", () => {

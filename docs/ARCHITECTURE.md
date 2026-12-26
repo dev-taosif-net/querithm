@@ -1092,10 +1092,13 @@ viewer keeps it as text, the one place the word can still be written), and an em
 has no empty value — numbers, dates and times, booleans, GUIDs, hex binary, JSON, arrays — per engine type name
 (`emptyIsNull` in `src/results/cellInput.ts`; SQLite by the declared type's affinity), while text types and any type not
 known there keep `''`. Ctrl+0, Delete (Backspace too) on a cell range and the edit row's ⋯ menu set NULL as one undo step;
-Delete on whole selected rows sets nothing and says to use Ctrl+Delete. Glide's own delete stays off (its `onDelete`
+Delete on whole selected rows sets nothing and says to use Ctrl+Delete, and on whole selected columns it names Ctrl+0, which
+(like the ⋯ menu) takes them. Ctrl+0 in the open cell editor drops the text typed there and sets NULL; Shift+Enter opens any
+cell in the cell viewer, Enter only one the inline editor cannot show (long text, line breaks, JSON…). On a Mac ⌘+Backspace
+deletes rows too: its delete key sends Backspace. Glide's own delete stays off (its `onDelete`
 returns `false`): Delete and Backspace are the grid's `onKeyDown` keys, and Glide's cut (Ctrl+X), which calls `onDelete`
 too, only copies. Cells already NULL are left out (no empty undo step), more than `MAX_FILL_CELLS` (100,000) at once are
-refused with a toast (§14 40fill), and on a new row an emptied value that would be NULL (a number, date… column) goes back to DEFAULT when the column
+refused with a toast (§14 40fill, which times both), and on a new row an emptied value that would be NULL (a number, date… column) goes back to DEFAULT when the column
 has one (typed, pasted, a row a paste adds, the cell viewer).
 Lost updates are caught with the engine's row version — PostgreSQL `xmin`, SQL Server a
 `rowversion` column — read lazily for edited rows (`data.rowTokens`, which also checks that the
@@ -2614,7 +2617,7 @@ one per tab.
 | Explorer (tree focus): insert name / column list, rename, find usages, refresh, copy name | Ctrl+Enter / Ctrl+Alt+Enter, F2, Shift+F12, F5, Ctrl+C |
 | Explorer (search focus): open the first result / insert its name / its column list | Enter / Ctrl+Enter / Ctrl+Alt+Enter |
 | Apply procedure | Ctrl+Shift+S |
-| Grid (editable result): apply staged changes / NULL / new row / delete rows / undo / redo | Ctrl+S / Ctrl+0 or Delete (Backspace) / Alt+Insert / Ctrl+Delete / Ctrl+Z / Ctrl+Y (grid focus only) |
+| Grid (editable result): apply staged changes / NULL / new row / delete rows / undo / redo / cell viewer | Ctrl+S / Ctrl+0 or Delete (Backspace) / Alt+Insert / Ctrl+Delete / Ctrl+Z / Ctrl+Y / Shift+Enter (grid focus only) |
 | ER diagram (current statement's tables, else the database) | Ctrl+Shift+E |
 | Import data from a file | Ctrl+Alt+I |
 | Schema compare (the tab's database as the source) | Ctrl+Shift+D |

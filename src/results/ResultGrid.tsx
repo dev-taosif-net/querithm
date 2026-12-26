@@ -1,6 +1,6 @@
 // Glide Data Grid over Arrow vectors (§7 Grid wiring). The grid owns its canvas; React does not re-render on scroll.
 // When the result set is editable the same grid stages edits: values come from the staging overlay first.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   CompactSelection, DataEditor, GridCellKind, drawTextCell, getMiddleCenterBias, roundedRect, type DataEditorRef, type DrawCellCallback, type DrawHeaderCallback, type EditableGridCell, type FillPatternEventArgs, type GridCell, type GridColumn, type GridKeyEventArgs,
@@ -28,7 +28,7 @@ import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./
 import { columnFlashRect, startColumnFlash, type ColumnFlash } from "./columnFlash";
 import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
-import { displayKeys } from "../app/shortcuts";
+import { displayKeys, isMac } from "../app/shortcuts";
 import { plural } from "../app/plural";
 import { gridViews, type GridViewMemory } from "./gridMemory";
 export { selectedColumns } from "./gridMemory";
@@ -325,7 +325,11 @@ export const drawFitted: DrawCellCallback = (args, drawContent) => {
     // Querithm Dark), as the NULL chip does.
     const fill = (args as { cellFillColor?: string }).cellFillColor;
     const tinted = cell.themeOverride?.bgCell !== undefined || (fill !== undefined && fill !== theme.bgCell);
+    // Glide sets the text colour once and draws every following cell of that colour with it (prepTextCell): a colour of our
+    // own must not stay on ctx, or the next cell is drawn muted too.
+    ctx.save();
     drawTextCell({ ...full, theme: { ...full.theme, textDark: tinted || args.highlighted ? theme.textDark : theme.textMedium } }, NUMBER_OVERFLOW, "right");
+    ctx.restore();
   }
 };
 
@@ -1128,18 +1132,23 @@ export function ResultGrid({
       const { ctx, rect, col, row } = args;
       const ref = refAt(row);
       const ordinal = rs.columns[col]?.ordinal;
-      if (ordinal == null) return;
-      if (ref.kind === "existing" && (staging.isDeleted(ref.row) || staging.appliedDeleted.has(ref.row))) {
+      if (ordinal == null || ref.kind !== "existing") return;
+      const deleted = staging.isDeleted(ref.row) || staging.appliedDeleted.has(ref.row);
+      if (!deleted && !staging.edits.get(ref.row)?.has(ordinal)) return;
+      // Saved and restored: Glide keeps the text colour it set for the next cell, which else took the bar's.
+      ctx.save();
+      if (deleted) {
         ctx.strokeStyle = colors.err;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(rect.x + 4, rect.y + rect.height / 2);
         ctx.lineTo(rect.x + rect.width - 4, rect.y + rect.height / 2);
         ctx.stroke();
-      } else if (ref.kind === "existing" && staging.edits.get(ref.row)?.has(ordinal)) {
+      } else {
         ctx.fillStyle = colors.warn;
         ctx.fillRect(rect.x, rect.y + 1, 2, rect.height - 2);
       }
+      ctx.restore();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [staging, refAt, rs, colors, stagingVersion],
@@ -1306,15 +1315,16 @@ export function ResultGrid({
     [staging, engine],
   );
 
+  /** Opens a cell in the viewer; in edit mode a plain value is left to the inline editor, unless `viewer` asks for this one. */
   const openCell = useCallback(
-    async ([col, row]: Item) => {
+    async ([col, row]: Item, viewer = false) => {
       const c = rs.columns[col];
       if (staging) {
         const ref = refAt(row);
         const cell = staging.cell(ref, c.ordinal);
         const editable = rs.complete && staging.lockReason(ref, c.ordinal) == null;
         const truncated = ref.kind === "existing" && !cell.staged && staging.isTruncated(ref.row, c.ordinal);
-        if (editable && !truncated && !needsViewer(c, cell.value)) return; // the inline editor handles it
+        if (editable && !truncated && !viewer && !needsViewer(c, cell.value)) return; // the inline editor handles it
         let value = cell.isDefault ? "" : cell.value ?? "";
         if (truncated) {
           const full = await fetchCell(ref.row, c.ordinal, c.name);
@@ -1359,6 +1369,8 @@ export function ResultGrid({
     [rs, staging, refAt, stage, onViewCell, fetchCell, entered],
   );
 
+  const activate = useCallback((cell: Item) => openCell(cell), [openCell]);
+
   const onCellEdited = useCallback(
     ([col, row]: Item, nv: EditableGridCell) => {
       if (!staging || nv.kind !== GridCellKind.Text) return;
@@ -1386,9 +1398,10 @@ export function ResultGrid({
     if (selection.current) {
       const r = selection.current.range;
       for (let y = r.y; y < r.y + r.height; y++) for (let x = r.x; x < r.x + r.width; x++) out.push([x, y]);
-    } else for (const y of selection.rows) rs.columns.forEach((_, x) => out.push([x, y]));
+    } else if (selection.rows.length) for (const y of selection.rows) rs.columns.forEach((_, x) => out.push([x, y]));
+    else for (let y = 0; y < totalRows; y++) for (const x of selection.columns) out.push([x, y]);
     return out;
-  }, [selection, rs]);
+  }, [selection, rs, totalRows]);
 
   const addRow = useCallback(() => {
     if (!staging?.canInsert) return;
@@ -1419,8 +1432,8 @@ export function ResultGrid({
 
   /**
    * Sets cells to NULL as one undo step (staged only; locked cells are skipped with the toast). Ctrl+0 and the ⋯ menu take
-   * the selection's cells, whole selected rows included; Delete and Backspace take only a cell range: on whole rows they
-   * would more likely mean deleting the rows, so they say which keys do that instead.
+   * the selection's cells, whole selected rows and columns included; Delete and Backspace take only a cell range: on whole
+   * rows they would more likely mean deleting the rows, and a header is clicked to sort or copy, so they name the key instead.
    */
   const setNull = useCallback(
     (from: "ctrl0" | "delete" | "menu") => {
@@ -1428,10 +1441,11 @@ export function ResultGrid({
       if (from === "delete" && !selection.current) {
         if (selection.rows.length)
           toast("info", `Delete sets the selected cells to NULL. To delete rows press ${displayKeys("Ctrl+Delete")}; to set whole rows to NULL press ${displayKeys("Ctrl+0")}.`);
+        else if (selection.columns.length) toast("info", `Delete sets the selected cells to NULL. To set whole columns to NULL press ${displayKeys("Ctrl+0")}.`);
         return;
       }
       const r = selection.current?.range;
-      const count = r ? r.width * r.height : selection.rows.length * rs.columns.length;
+      const count = r ? r.width * r.height : selection.rows.length ? selection.rows.length * rs.columns.length : selection.columns.length * totalRows;
       if (!count) {
         if (from === "menu") toast("info", "Select the cells to set to NULL first.");
         return;
@@ -1462,8 +1476,10 @@ export function ResultGrid({
       const key = e.key.toLowerCase();
       // Delete / Backspace with no modifier set NULL; never while a text box has the key (the cell editor, Glide's search).
       const clear = !mod && !e.altKey && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace") && !textBoxFocused();
+      // A Mac keyboard's delete key sends Backspace (Delete only with Fn). In a text box these keys delete text.
+      const remove = mod && (e.key === "Delete" || (isMac && e.key === "Backspace")) && !textBoxFocused();
       // Until every row has arrived only undo/redo work (the buttons are locked the same way; a key must not slip past).
-      const changes = (mod && (key === "0" || key === "d" || e.key === "Delete" || key === "s")) || (e.altKey && e.key === "Insert") || clear;
+      const changes = (mod && (key === "0" || key === "d" || key === "s")) || (e.altKey && e.key === "Insert") || clear || remove;
       if (!rs.complete && changes) {
         e.preventDefault();
         e.cancel();
@@ -1476,7 +1492,9 @@ export function ResultGrid({
       else if (clear) setNull("delete");
       else if (e.altKey && e.key === "Insert") addRow();
       else if (mod && key === "d" && !e.shiftKey) duplicate();
-      else if (mod && e.key === "Delete") staging.toggleDelete(selectedRows().map(refAt));
+      else if (remove) staging.toggleDelete(selectedRows().map(refAt));
+      // Any cell in the viewer, where the word NULL stays text (Enter opens the inline editor).
+      else if (e.key === "Enter" && e.shiftKey && !mod && !e.altKey && selection.current && !textBoxFocused()) void openCell(selection.current.cell, true);
       else if (mod && key === "z" && !e.shiftKey) staging.undo();
       else if (mod && (key === "y" || (key === "z" && e.shiftKey))) staging.redo();
       else if (mod && key === "s") onApply?.();
@@ -1486,8 +1504,21 @@ export function ResultGrid({
         e.cancel();
       }
     },
-    [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply],
+    [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply, selection, openCell],
   );
+
+  /**
+   * Ctrl+0 in the open cell editor: it closes as Esc closes it, without its text, and the cell becomes NULL. The editor is
+   * drawn in #portal, but React brings its keys here, to the grid that opened it.
+   */
+  const onEditorKey = (e: ReactKeyboardEvent<HTMLElement>) => {
+    const el = e.target as HTMLElement;
+    if (!staging || e.key !== "0" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || !el.closest("#portal")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    setNull("ctrl0");
+  };
 
   /** Pasting a TSV/Excel range stages edits; rows pasted past the end become new rows. */
   const onPaste = useCallback(
@@ -1937,6 +1968,7 @@ export function ResultGrid({
         memory.x = el.scrollLeft;
         memory.y = el.scrollTop;
       }}
+      onKeyDownCapture={onEditorKey}
       onMouseDownCapture={() => (downCols.current = selection.columns)}
       onTouchStartCapture={() => (downCols.current = selection.columns)}
     >
@@ -1957,7 +1989,7 @@ export function ResultGrid({
       maxColumnWidth={maxColumnWidth}
       onHeaderClicked={onHeaderClicked}
       onHeaderMenuClick={onHeaderMenuClick}
-      onCellActivated={openCell}
+      onCellActivated={activate}
       onCellEdited={staging ? onCellEdited : undefined}
       onPaste={staging ? onPaste : undefined}
       fillHandle={!!staging}
