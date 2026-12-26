@@ -239,7 +239,7 @@ public sealed class QuerithmJsonRpc(IJsonRpcMessageHandler handler) : JsonRpc(ha
             System.Data.Common.DbException db => new JsonRpcError.ErrorDetail
             {
                 Code = (JsonRpcErrorCode)DatabaseError,
-                Message = LogScrubber.Scrub(db.Message),
+                Message = LogScrubber.Scrub(Core.Sessions.DriverText.Of(db)), // a run's words for it, where a session's call failed
                 Data = new Dictionary<string, object?> { ["code"] = "database" },
             },
             OperationCanceledException => new JsonRpcError.ErrorDetail
@@ -251,7 +251,7 @@ public sealed class QuerithmJsonRpc(IJsonRpcMessageHandler handler) : JsonRpc(ha
             _ => new JsonRpcError.ErrorDetail
             {
                 Code = JsonRpcErrorCode.InternalError,
-                Message = LogScrubber.Scrub(ex.Message),
+                Message = LogScrubber.Scrub(Core.Sessions.DriverText.Of(ex)),
                 Data = new Dictionary<string, object?> { ["code"] = "internal", ["type"] = ex.GetType().Name },
             },
         };

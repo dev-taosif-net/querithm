@@ -291,7 +291,8 @@ shell owns `filePath` and `fileGrant`: before anything is injected, a call whose
 than exactly (`FilePath`, `SECRET`), is refused (`shellOwned`, M1); session.open decides what it needs from the stored
 profile only. The sidecar binds member names exactly as the contract spells them (`Json.CreateRpc`: camelCase,
 case-sensitive), so a case variant could not reach a service even past the shell. Every method takes and
-returns a DTO; ids are opaque strings (ULIDs).
+returns a DTO; ids are opaque strings (ULIDs). A driver's error in a call on a tab, and in a metadata refresh, is told in the words a
+run shows for it (`DriverText`, from the engine's `TranslateException`), scrubbed; its code stays `database`.
 
 | Method | Params | Returns | Notes |
 |---|---|---|---|
