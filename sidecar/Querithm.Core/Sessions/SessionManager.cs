@@ -1227,10 +1227,10 @@ public sealed class SessionManager : IAsyncDisposable
     /// cancelled statement aborts the transaction (PostgreSQL 25P02: <see cref="TransactionTraits.FailedStatementAbortsTransaction"/>
     /// with savepoints) it runs inside SAVEPOINT … RELEASE and is rolled back to on any failure, so the deadline never
     /// leaves the user's transaction unusable; the savepoint commands have the cleanup bound, never the deadline. After a
-    /// read that failed inside the savepoint, or was cancelled on any engine (SQL Server with XACT_ABORT ON rolls the
-    /// transaction back on a cancel), the state is read again and the tab told; a transaction that ended is said in the
-    /// error. A savepoint that cannot be set (the connection is busy, the transaction already failed) leaves the read as
-    /// it was: unguarded, and no state read on a connection Querithm may not hold.
+    /// read that failed, or was cancelled, on any engine (SQL Server with XACT_ABORT ON rolls the transaction back on a
+    /// cancel, and a read chosen as the victim of a deadlock ended it too), the state is read again and the tab told; a
+    /// transaction that ended is said in the error. A savepoint that cannot be set (the connection is busy, the transaction
+    /// already failed) leaves the read as it was: unguarded, and no state read on a connection Querithm may not hold.
     /// </summary>
     public async Task<T> PinnedReadAsync<T>(Session s, PhysicalConnection conn, Func<Task<T>> work, CancellationToken ct)
     {
@@ -1256,7 +1256,9 @@ public sealed class SessionManager : IAsyncDisposable
             if (s.Closed) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
             var open = conn.OpenAfter(ex);
-            if (open && !guarded && !cancelled) throw;
+            // An error the server gave may have ended the transaction (a deadlock's victim); any other left it alone, and may mean
+            // that the connection is not Querithm's to ask right now.
+            if (open && !guarded && !cancelled && ex is not System.Data.Common.DbException) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
             if (open && guarded)
@@ -1280,7 +1282,7 @@ public sealed class SessionManager : IAsyncDisposable
             if (wasOpen && s.TxState == TxState.None)
             {
                 s.TransactionLost();
-                throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server (a cancel rolls it back with XACT_ABORT ON): its changes were rolled back.");
+                throw new QuerithmException("txLost", $"{what}, and the transaction that was open on this tab has ended on the server{(cancelled ? " (a cancel rolls it back with XACT_ABORT ON)" : "")}: its changes were rolled back.{(cancelled ? "" : $" The server said: {LogScrubber.Scrub(ex.Message)}")}");
             }
             if (!undone)
                 throw new QuerithmException("txAborted", $"{what}, and Querithm could not undo it inside your transaction: the transaction may now refuse every statement until it is rolled back.");

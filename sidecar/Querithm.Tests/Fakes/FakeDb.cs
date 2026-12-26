@@ -100,7 +100,9 @@ public sealed class FakeDbConnection : DbConnection
         ? throw new InvalidOperationException("Connection open, connector closed")
         : _state;
     public override void ChangeDatabase(string databaseName) { DatabaseName = databaseName; MovedTo = null; }
-    public override void Close() => Closed();
+    /// <summary>Runs first in Close: a driver whose close takes its time.</summary>
+    public Action? OnClose { get; set; }
+    public override void Close() { OnClose?.Invoke(); Closed(); }
     /// <summary>Says that it closed, as the drivers do: the session manager gives back what it held for the connection (§7 "A thread for Cancel").</summary>
     void Closed()
     {
@@ -383,8 +385,6 @@ public sealed class FakeDbProvider : IDbProvider
         return r;
     }
 
-    public Exception? ChangeDatabaseError { get; set; }
-
     /// <summary>What a run's text leaves on its connection (§6 rule 8); nothing unless a test says so.</summary>
     public Func<string, SessionTrace> Leaves { get; set; } = _ => SessionTrace.None;
     public SessionTrace LeavesOnSession(string text) => Leaves(text);
@@ -402,6 +402,8 @@ public sealed class FakeDbProvider : IDbProvider
     /// <summary>The server's word, which a USE the driver never heard of has moved.</summary>
     public Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) =>
         Task.FromResult(((FakeDbConnection)connection).RunsIn is { Length: > 0 } now ? now : null);
+
+    public Exception? ChangeDatabaseError { get; set; }
 
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
     {

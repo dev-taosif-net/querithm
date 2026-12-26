@@ -37,7 +37,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             var c = await pool.BorrowAsync(database, null, ct).ConfigureAwait(false);
             try
             {
-                using var stuck = CloseIfStuck(c, s.Provider, ct);
+                await using var stuck = StuckReadClose.Arm(s.Provider, c.Db, StopGrace, ct);
                 await using var other = DriverToken.For(s.Provider, c.Db, ct);
                 return await other.Run(work(c, other.Token)).ConfigureAwait(false);
             }
@@ -57,43 +57,37 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             await using var driver = DriverToken.For(s.Provider, conn.Db, ct);
             // On the pinned connection the token ends before PinnedReadAsync's state read after a stopped read.
             if (!borrowed) return await sessions.PinnedReadAsync(s, conn, () => driver.RunAndEnd(dct => work(conn, dct)), ct).ConfigureAwait(false); // the user's transaction lives there
-            using var stuck = CloseIfStuck(conn, s.Provider, ct);
+            await using var stuck = StuckReadClose.Arm(s.Provider, conn.Db, StopGrace, ct);
             return await driver.Run(work(conn, driver.Token)).ConfigureAwait(false);
         }
         finally { await sessions.ReleaseAsync(s, conn, borrowed).ConfigureAwait(false); }
     }
 
-    /// <summary>How long a cancelled catalog read may take to stop before its borrowed connection is closed under it. Settable for tests.</summary>
+    /// <summary>
+    /// How long a cancelled catalog read may take to stop before its borrowed connection is closed under it (<see cref="StuckReadClose"/>), so the
+    /// read fails and the pool discards the connection instead of the slot staying taken. Never a pinned or session-owned
+    /// connection: the user's transaction or database lives there (the RPC still answers at its deadline). Settable for tests.
+    /// </summary>
     internal TimeSpan StopGrace { get; set; } = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// The RPC's deadline fired and the read is still on its connection <see cref="StopGrace"/> later: where closing aborts
-    /// the command (SQL Server, whose driver waits for the server to acknowledge a cancel for good) the borrowed connection
-    /// is closed, so the read fails and the pool discards it instead of the slot staying taken. Never a pinned or
-    /// session-owned connection: the user's transaction or database lives there (the RPC still answers at its deadline).
-    /// It ends only an asynchronous read: under a synchronous one SqlClient's Close waits for the same answer, so SMO's
-    /// reads are cancelled by the scripter itself (SqlServerScripter.StoppedByAsync).
+    /// A script read by a library that takes no token (SMO), on a connection of its own (<see cref="IObjectScripter.NeedsOwnConnection"/>): a
+    /// cancel is answered at once, and what the library still does goes on behind it until its scripter stopped it or the
+    /// server answered. It holds no connection of the pool and none of the tab's meanwhile, and nobody closes the
+    /// connection under it: SqlClient's Close would wait for the same answer.
     /// </summary>
-    IDisposable? CloseIfStuck(PhysicalConnection c, IDbProvider provider, CancellationToken ct)
+    async Task<T> OnOwnConnectionAsync<T>(Session s, string? database, Func<System.Data.Common.DbConnection, CancellationToken, Task<T>> work, CancellationToken ct)
     {
-        if (!provider.CloseAbortsCommand || !ct.CanBeCanceled) return null;
-        var finished = new CancellationTokenSource();
-        var registration = ct.Register(() => _ = Task.Delay(StopGrace, finished.Token).ContinueWith(t =>
+        var c = await sessions.OpenForReadAsync(s, database, ct).ConfigureAwait(false);
+        var running = Task.Run(() => work(c, ct));
+        // Its end is what the connection waits for; the wait of the caller below has the caller's token.
+        _ = running.ContinueWith(async t =>
         {
-            if (t.IsCanceled) return;
-            try { c.Db.Close(); } catch { /* the read fails either way */ }
-        }, TaskScheduler.Default));
-        return new Stopper(registration, finished);
-    }
-
-    sealed class Stopper(CancellationTokenRegistration registration, CancellationTokenSource finished) : IDisposable
-    {
-        public void Dispose()
-        {
-            registration.Dispose();
-            finished.Cancel();
-            finished.Dispose();
-        }
+            _ = t.Exception; // the caller saw it, or was cancelled and is gone
+            try { await c.DisposeAsync().ConfigureAwait(false); }
+            catch { /* already broken */ }
+        }, TaskScheduler.Default);
+        return await running.WaitAsync(ct).ConfigureAwait(false);
     }
 
     /// <summary>Runs <paramref name="work"/> on a connection of the session, on <paramref name="database"/> when it is another one.</summary>
@@ -153,9 +147,12 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         string sql;
         try
         {
-            sql = await WithConnectionAsync(s, (c, dct) => p.Arguments is { } a
-                ? s.Provider.Scripter.ScriptExecuteAsync(c.Db, p.Object, a, dct)
-                : s.Provider.Scripter.ScriptAsync(c.Db, p.Object, p.Kind, p.WithBody, dct), ct, p.Object.Database).ConfigureAwait(false);
+            // A tab with an open transaction reads on its own connection: only there is a table that the transaction made.
+            sql = p.Arguments == null && s.Pinned == null && !s.SessionOwned && s.Provider.Scripter.NeedsOwnConnection(p.Object, p.Kind)
+                ? await OnOwnConnectionAsync(s, p.Object.Database ?? s.Database, (c, dct) => s.Provider.Scripter.ScriptAsync(c, p.Object, p.Kind, p.WithBody, dct), ct).ConfigureAwait(false)
+                : await WithConnectionAsync(s, (c, dct) => p.Arguments is { } a
+                    ? s.Provider.Scripter.ScriptExecuteAsync(c.Db, p.Object, a, dct)
+                    : s.Provider.Scripter.ScriptAsync(c.Db, p.Object, p.Kind, p.WithBody, dct), ct, p.Object.Database).ConfigureAwait(false);
         }
         catch (ArgumentException ex) when (p.Arguments != null)
         {

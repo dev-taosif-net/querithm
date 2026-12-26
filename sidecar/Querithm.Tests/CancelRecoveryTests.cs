@@ -540,6 +540,63 @@ public class CancelRecoveryTests
         Assert.Equal([1, 0], rig.Provider.Opened.Select(c => c.DisposeCount));
     }
 
+    // ------------------------------------------------------------------ closing a connection under a read that does not stop (StuckReadClose)
+
+    /// <summary>The read ends just as the close under it begins: its owner disposed the connection while another thread still closed it.</summary>
+    [Fact]
+    public async Task A_read_that_ends_as_its_connection_is_being_closed_waits_for_that_close()
+    {
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new ManualResetEventSlim();
+        var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)) { OnClose = () => { closing.TrySetResult(); gate.Wait(Wait); } };
+        using var cts = new CancellationTokenSource();
+        var stuck = StuckReadClose.Arm(new FakeDbProvider(), c, TimeSpan.Zero, cts.Token)!;
+        cts.Cancel();
+        await closing.Task.WaitAsync(Wait);
+        var ended = stuck.DisposeAsync().AsTask();
+        await Task.Delay(50);
+        Assert.False(ended.IsCompleted);
+        gate.Set();
+        await ended.WaitAsync(Wait);
+        Assert.Equal(ConnectionState.Closed, c.State);
+    }
+
+    [Fact]
+    public async Task A_close_that_never_ends_holds_the_reads_owner_only_for_the_limit()
+    {
+        var closing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var gate = new ManualResetEventSlim();
+        var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)) { OnClose = () => { closing.TrySetResult(); gate.Wait(); } };
+        using var cts = new CancellationTokenSource();
+        var stuck = StuckReadClose.Arm(new FakeDbProvider(), c, TimeSpan.Zero, cts.Token, closeLimit: TimeSpan.FromMilliseconds(50))!;
+        cts.Cancel();
+        await closing.Task.WaitAsync(Wait);
+        await stuck.DisposeAsync().AsTask().WaitAsync(Wait);
+        gate.Set();
+    }
+
+    /// <summary>Whoever comes first, the read's end or the grace's: afterwards nobody closes the connection any more.</summary>
+    [Fact]
+    public async Task Once_a_read_has_ended_nobody_closes_its_connection()
+    {
+        var closedByStuck = 0;
+        for (var i = 0; i < 300; i++)
+        {
+            var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)) { OnClose = () => { Interlocked.Increment(ref closedByStuck); Thread.SpinWait(200); } };
+            using var cts = new CancellationTokenSource();
+            var stuck = StuckReadClose.Arm(new FakeDbProvider(), c, TimeSpan.Zero, cts.Token)!;
+            var cancel = Task.Run(cts.Cancel);
+            if (i % 3 == 0) await cancel;
+            if (i % 3 == 1) await Task.Yield();
+            await stuck.DisposeAsync().AsTask().WaitAsync(Wait);
+            var (state, closes) = (c.State, Volatile.Read(ref closedByStuck));
+            await cancel;
+            Thread.SpinWait(2_000);
+            Assert.Equal((state, closes), (c.State, Volatile.Read(ref closedByStuck)));
+        }
+        Assert.Null(StuckReadClose.Arm(new FakeDbProvider { CloseAbortsCommand = false }, new FakeDbConnection((_, _) => Task.FromResult(FakeResult.None)), TimeSpan.Zero, new CancellationTokenSource().Token));
+    }
+
     // ------------------------------------------------------------------ cancel racing completion (M10)
 
     [Fact]
