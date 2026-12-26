@@ -129,6 +129,20 @@ public sealed class LoaderCommitFileEngineTests : IDisposable
         Assert.Equal(TxState.None, await new DuckDbTransactions().StateAsync(c, CancellationToken.None));
     }
 
+    /// <summary>DuckDB folds A to Z only: "é" and "É" are two columns, and each gets the file column that was given to it.</summary>
+    [Theory]
+    [InlineData("INTEGER")]
+    [InlineData("DOUBLE[]")] // no appender: INSERT statements
+    public async Task Duckdb_columns_that_differ_in_the_case_of_an_accented_letter_are_filled_from_their_own(string more)
+    {
+        await using var c = DuckDb($"CREATE TABLE t (id INTEGER, \"é\" VARCHAR, \"É\" VARCHAR, more {more});");
+        await new DuckDbBulkLoader().LoadAsync(c, new BulkTarget("main", "t", [new BulkColumn("ID", "INTEGER"), new BulkColumn("É", "VARCHAR")]),
+            new Rows(Data(1)), new ImportRunOptions(), new BulkTransaction(BulkTxMode.Own), null, CancellationToken.None);
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = "SELECT count(*) FROM t WHERE id IS NOT NULL AND \"é\" IS NULL AND \"É\" IS NOT NULL";
+        Assert.Equal(1L, cmd.ExecuteScalar());
+    }
+
     [Fact]
     public async Task Duckdb_batches_commit_each_batch_and_say_so()
     {

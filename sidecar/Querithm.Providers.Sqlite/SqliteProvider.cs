@@ -45,7 +45,7 @@ public sealed class SqliteProvider : IDbProvider
         Name = "SQLite", DefaultDatabase = "main", DefaultSchema = "main", DefaultPort = null, DefaultAuth = AuthKind.None,
         AuthKinds = [AuthKind.None], Locations = [LocationKind.File, LocationKind.Memory],
         // SQLite compares identifiers case-insensitively (ASCII).
-        NameMatch = StringComparer.OrdinalIgnoreCase,
+        NameMatch = AsciiNames.Comparer,
         // The driver's command timeout is its busy-retry budget only (a running statement is never timed out by it).
         FixedCommandTimeoutS = BusyTimeoutSeconds,
         ObjectIdsAreNames = true,
@@ -117,7 +117,7 @@ public sealed class SqliteProvider : IDbProvider
     {
         if (snapshot == null) return TracedOrigins.None;
         if (scope == null && columns.Any(c => !string.IsNullOrEmpty(c.BaseTableName))) return new TracedOrigins(null, "the session's temporary views could not be read, and one of them may hide a table of this query");
-        var hiding = scope is { Length: > 0 } ? scope.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
+        var hiding = scope is { Length: > 0 } ? scope.Split('\n', StringSplitOptions.RemoveEmptyEntries).ToHashSet(AsciiNames.Comparer) : null;
         return SqliteResultShape.Read(batchText, snapshot, hiding).Keep(Named(columns, snapshot), [.. columns.Select(c => new DriverColumn(c.BaseCatalogName, c.BaseTableName, null, c.BaseColumnName, c.ColumnName))]);
     }
 
@@ -150,14 +150,14 @@ public sealed class SqliteProvider : IDbProvider
             var column = columns[i].BaseColumnName;
             if (string.IsNullOrEmpty(table) || string.IsNullOrEmpty(column)) continue;
             var database = columns[i].BaseCatalogName;
-            var matches = snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && string.Equals(o.Name, table, StringComparison.OrdinalIgnoreCase)
+            var matches = snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && AsciiNames.Comparer.Equals(o.Name, table)
                                                       && (string.IsNullOrEmpty(database) || string.Equals(o.Schema, database, StringComparison.OrdinalIgnoreCase))).Take(2).ToList();
             var own = table.StartsWith("sqlite_", StringComparison.OrdinalIgnoreCase);
             if (matches.Count == 2) twice ??= $"table {table} exists in more than one schema (main and temp), so its rows cannot be told apart";
             // sqlite_master and its kin are SQLite's own, and an attached database's tables are another file's: no snapshot
             // of this database lists them.
             else if (matches.Count == 0) { if (!own && !Attached(columns[i])) missing ??= table; }
-            else if (matches[0].Columns?.FirstOrDefault(c => string.Equals(c.Name, column, StringComparison.OrdinalIgnoreCase))?.Name is { } name) origins[i] = new ColumnOrigin(matches[0].Id, name);
+            else if (matches[0].Columns?.FirstOrDefault(c => AsciiNames.Comparer.Equals(c.Name, column))?.Name is { } name) origins[i] = new ColumnOrigin(matches[0].Id, name);
             // rowid and its aliases are not listed columns: nothing newer metadata would add.
             else if (!RowIdNames.Contains(column)) missing ??= table;
         }

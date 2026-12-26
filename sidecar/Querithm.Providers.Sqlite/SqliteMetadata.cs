@@ -39,7 +39,7 @@ public sealed class SqliteMetadata : IMetadataProvider
     internal static long Hash(params string?[] parts) => ObjectIds.Hash(parts);
 
     /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
-    internal static long IdOf(string schema, string type, string name) => ObjectIds.Safe(Hash(schema, type == "view" ? "table" : type, name.ToLowerInvariant()));
+    internal static long IdOf(string schema, string type, string name) => ObjectIds.Safe(Hash(schema, type == "view" ? "table" : type, AsciiNames.Lower(name)));
 
     static ObjectKind? KindOf(string type) => type switch { "table" => ObjectKind.Table, "view" => ObjectKind.View, "trigger" => ObjectKind.Trigger, _ => null };
 
@@ -47,10 +47,10 @@ public sealed class SqliteMetadata : IMetadataProvider
     {
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
         var bySchemaTable = entries.Where(e => e.Type is "table" or "view")
-            .ToDictionary(e => (e.Schema, e.Name.ToLowerInvariant()), e => e);
+            .ToDictionary(e => (e.Schema, AsciiNames.Lower(e.Name)), e => e);
         // A table's indexes and triggers, grouped once (names folded: SQLite compares names case-insensitively). Before, each
         // table scanned every entry: 4,000 tables with an index each took 593 ms against 16 ms for 500 (audit M23).
-        var dependents = entries.Where(d => d.Type is "index" or "trigger").ToLookup(d => (d.Schema, d.TableName.ToLowerInvariant()));
+        var dependents = entries.Where(d => d.Type is "index" or "trigger").ToLookup(d => (d.Schema, AsciiNames.Lower(d.TableName)));
         // A view's columns come from the tables and views it reads, which SQLite does not record: its marker also covers
         // every table's and view's SQL, so a base table dropped and created again (or changed) reads the view again —
         // before, a view described while its table was missing kept no columns until a full refresh (M11).
@@ -70,16 +70,16 @@ public sealed class SqliteMetadata : IMetadataProvider
             var marker = e.Sql;
             if (kind == ObjectKind.Table)
             {
-                var deps = dependents[(e.Schema, e.Name.ToLowerInvariant())]
+                var deps = dependents[(e.Schema, AsciiNames.Lower(e.Name))]
                     .OrderBy(d => d.Type, StringComparer.Ordinal).ThenBy(d => d.Name, StringComparer.Ordinal).Select(d => $"{d.Type}:{d.Name}:{d.Sql}");
                 marker = string.Join("\n", deps.Prepend(e.Sql ?? ""));
                 // Fourth round (L5): REFERENCES parent without columns names the parent's key, which is the parent's SQL:
                 // a parent created, dropped or changed later changes the child's foreign key, so it changes its marker.
                 foreach (var referenced in KeylessReferences(e.Sql))
-                    marker += "\nref:" + (bySchemaTable.TryGetValue((e.Schema, referenced.ToLowerInvariant()), out var p) ? p.Sql : "\0none");
+                    marker += "\nref:" + (bySchemaTable.TryGetValue((e.Schema, AsciiNames.Lower(referenced)), out var p) ? p.Sql : "\0none");
             }
             else if (kind == ObjectKind.View) marker = (e.Sql ?? "") + "\n" + Relations(e.Schema);
-            long? parent = kind == ObjectKind.Trigger && bySchemaTable.TryGetValue((e.Schema, e.TableName.ToLowerInvariant()), out var owner)
+            long? parent = kind == ObjectKind.Trigger && bySchemaTable.TryGetValue((e.Schema, AsciiNames.Lower(e.TableName)), out var owner)
                 ? IdOf(owner.Schema, owner.Type, owner.Name) : null;
             stamps.Add(new ObjectStamp(IdOf(e.Schema, e.Type, e.Name), e.Schema, e.Name, kind, Hash(marker), null, parent, SessionLocal: e.Schema == "temp"));
         }
@@ -90,7 +90,7 @@ public sealed class SqliteMetadata : IMetadataProvider
     {
         var wanted = objectIds.ToHashSet();
         var entries = (await ReadSchemaAsync(connection, ct).ConfigureAwait(false)).Where(e => e.Type is "table" or "view").ToList();
-        var ids = entries.ToDictionary(e => (e.Schema, e.Name.ToLowerInvariant()), e => IdOf(e.Schema, e.Type, e.Name));
+        var ids = entries.ToDictionary(e => (e.Schema, AsciiNames.Lower(e.Name)), e => IdOf(e.Schema, e.Type, e.Name));
         var columns = new List<ColumnRow>();
         var pkCols = new Dictionary<long, List<(int Pk, string Name)>>();
         var tableSql = entries.ToDictionary(e => IdOf(e.Schema, e.Type, e.Name), e => e.Sql ?? "");
@@ -124,7 +124,7 @@ public sealed class SqliteMetadata : IMetadataProvider
             cmd.Parameters.Add(new SqliteParameter("$tempTables", tempTables));
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
-                if (ids.TryGetValue((r.GetString(0), r.GetString(1).ToLowerInvariant()), out var id))
+                if (ids.TryGetValue((r.GetString(0), AsciiNames.Lower(r.GetString(1))), out var id))
                     AddColumn(id, SqliteColumnRow.Read(r));
         }
         // Views in one query first (code audit 2026-11-25, M6: one query per view, 500 views meant 500 commands); a view
@@ -154,7 +154,7 @@ public sealed class SqliteMetadata : IMetadataProvider
             if (rows != null)
             {
                 foreach (var (schema, name, row) in rows)
-                    if (ids.TryGetValue((schema, name.ToLowerInvariant()), out var id)) AddColumn(id, row);
+                    if (ids.TryGetValue((schema, AsciiNames.Lower(name)), out var id)) AddColumn(id, row);
                 views.Clear();
             }
         }
@@ -207,7 +207,7 @@ public sealed class SqliteMetadata : IMetadataProvider
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             var rows = new List<(long Id, string Index, bool Unique, bool Pk, string? Column, bool Partial)>();
             while (await r.ReadAsync(ct).ConfigureAwait(false))
-                if (ids.TryGetValue((r.GetString(0), r.GetString(1).ToLowerInvariant()), out var id) && wanted.Contains(id))
+                if (ids.TryGetValue((r.GetString(0), AsciiNames.Lower(r.GetString(1))), out var id) && wanted.Contains(id))
                     rows.Add((id, r.GetString(2), r.GetInt32(3) == 1, r.GetString(4) == "pk", r.IsDBNull(6) ? null : r.GetString(6), r.GetInt32(7) == 1));
             // Never a grid row key: a partial index (WHERE …) or one with an expression part (no column name).
             foreach (var g in rows.GroupBy(x => (x.Id, x.Index)))
@@ -247,7 +247,7 @@ public sealed class SqliteMetadata : IMetadataProvider
             cmd.Parameters.Add(new SqliteParameter("$tempTables", tempTables));
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
-                if (ids.TryGetValue((r.GetString(0), r.GetString(1).ToLowerInvariant()), out var id))
+                if (ids.TryGetValue((r.GetString(0), AsciiNames.Lower(r.GetString(1))), out var id))
                     rowsFk.Add((r.GetString(0), id, r.GetString(1), r.GetInt32(2), r.GetString(4), r.GetString(5), r.IsDBNull(6) ? null : r.GetString(6)));
         }
         // REFERENCES parent without a column list means the parent's primary key, in its declared order (audit M26: the
@@ -255,7 +255,7 @@ public sealed class SqliteMetadata : IMetadataProvider
         var parentKeys = new Dictionary<(string, string), string[]>();
         async Task<string[]> KeyOf(string schema, string table)
         {
-            if (parentKeys.TryGetValue((schema, table.ToLowerInvariant()), out var known)) return known;
+            if (parentKeys.TryGetValue((schema, AsciiNames.Lower(table)), out var known)) return known;
             await using var cmd = connection.CreateCommand();
             cmd.CommandText = "SELECT name FROM pragma_table_info($name, $schema) WHERE pk > 0 ORDER BY pk";
             cmd.Parameters.Add(new SqliteParameter("$name", table));
@@ -269,12 +269,12 @@ public sealed class SqliteMetadata : IMetadataProvider
             // A parent that cannot be described (a view over a dropped table, G#11): it has no key, so the FK is left out
             // instead of failing the whole read.
             catch (SqliteException ex) when (ex.SqliteErrorCode == SqliteError) { names.Clear(); }
-            return parentKeys[(schema, table.ToLowerInvariant())] = [.. names];
+            return parentKeys[(schema, AsciiNames.Lower(table))] = [.. names];
         }
         foreach (var g in rowsFk.GroupBy(x => (x.Id, x.Fk)))
         {
             var first = g.First();
-            if (!ids.TryGetValue((first.Schema, first.Ref.ToLowerInvariant()), out var refId)) continue; // a reference to a missing table
+            if (!ids.TryGetValue((first.Schema, AsciiNames.Lower(first.Ref)), out var refId)) continue; // a reference to a missing table
             var list = g.ToList();
             string[] referenced;
             if (list.All(x => x.To != null)) referenced = list.Select(x => x.To!).ToArray();
@@ -369,7 +369,7 @@ public sealed class SqliteMetadata : IMetadataProvider
     {
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
         return entries.FirstOrDefault(e => (obj.ObjectId is { } id ? IdOf(e.Schema, e.Type, e.Name) == id
-            : string.Equals(e.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && string.Equals(e.Name, obj.Name, StringComparison.OrdinalIgnoreCase)))?.Sql;
+            : string.Equals(e.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && AsciiNames.Comparer.Equals(e.Name, obj.Name)))?.Sql;
     }
 
     public async Task<IReadOnlyList<(long Id, string? Definition)>> GetDefinitionsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
@@ -395,7 +395,7 @@ public sealed class SqliteMetadata : IMetadataProvider
         // or anywhere else unless they are a call (followed by '('), a column (after '.') or an alias (after AS).
         HashSet<string> Named(Entry module)
         {
-            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var set = new HashSet<string>(AsciiNames.Comparer);
             if (module.Sql == null) return set;
             var toks = SqliteTokenizer.Tokenize(module.Sql).Where(t => !t.IsTrivia).ToList();
             var start = toks.FindIndex(t => t.Kind == SqliteTokenKind.Word && (t.Text.Equals("AS", StringComparison.OrdinalIgnoreCase) || t.Text.Equals("BEGIN", StringComparison.OrdinalIgnoreCase)));
@@ -410,21 +410,21 @@ public sealed class SqliteMetadata : IMetadataProvider
             }
             return set;
         }
-        var self = entries.FirstOrDefault(e => e.Schema == obj.Schema && string.Equals(e.Name, obj.Name, StringComparison.OrdinalIgnoreCase) && e.Type != "index");
+        var self = entries.FirstOrDefault(e => e.Schema == obj.Schema && AsciiNames.Comparer.Equals(e.Name, obj.Name) && e.Type != "index");
         if (self == null) return [];
         var list = new List<Dependency>();
         if (self.Type is "view" or "trigger")
         {
             var named = Named(self);
-            foreach (var rel in relations.Where(r => r.Schema == self.Schema && !string.Equals(r.Name, self.Name, StringComparison.OrdinalIgnoreCase) && named.Contains(r.Name)))
+            foreach (var rel in relations.Where(r => r.Schema == self.Schema && !AsciiNames.Comparer.Equals(r.Name, self.Name) && named.Contains(r.Name)))
                 list.Add(Dep(DependencyDirection.Uses, rel));
-            if (self.Type == "trigger" && relations.FirstOrDefault(r => r.Schema == self.Schema && string.Equals(r.Name, self.TableName, StringComparison.OrdinalIgnoreCase)) is { } table
-                && list.All(d => !string.Equals(d.Object.Name, table.Name, StringComparison.OrdinalIgnoreCase)))
+            if (self.Type == "trigger" && relations.FirstOrDefault(r => r.Schema == self.Schema && AsciiNames.Comparer.Equals(r.Name, self.TableName)) is { } table
+                && list.All(d => !AsciiNames.Comparer.Equals(d.Object.Name, table.Name)))
                 list.Add(Dep(DependencyDirection.Uses, table));
         }
         if (self.Type is "table" or "view")
             foreach (var m in entries.Where(e => e.Type is "view" or "trigger" && e.Schema == self.Schema && e != self))
-                if (Named(m).Contains(self.Name) || (m.Type == "trigger" && string.Equals(m.TableName, self.Name, StringComparison.OrdinalIgnoreCase)))
+                if (Named(m).Contains(self.Name) || (m.Type == "trigger" && AsciiNames.Comparer.Equals(m.TableName, self.Name)))
                     list.Add(Dep(DependencyDirection.UsedBy, m));
         return list.ToArray();
     }
@@ -448,7 +448,7 @@ public sealed class SqliteMetadata : IMetadataProvider
     public async Task<RowCount[]> GetRowCountsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var wanted = objectIds.ToHashSet();
-        var stats = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var stats = new Dictionary<string, long>(AsciiNames.Comparer);
         try
         {
             await using var cmd = connection.CreateCommand();

@@ -82,7 +82,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
     static string Group(string type) => type switch { "view" => "table", "table_macro" => "macro", _ => type };
 
     /// <summary>A stable object id the webview holds exactly (<see cref="ObjectIds"/>: 53 bits of the hash).</summary>
-    internal static long IdOf(string schema, string type, string name) => ObjectIds.Safe(Hash(schema, Group(type), name.ToLowerInvariant()));
+    internal static long IdOf(string schema, string type, string name) => ObjectIds.Safe(Hash(schema, Group(type), AsciiNames.Lower(name)));
 
     static ObjectKind? KindOf(string type) => type switch
     {
@@ -107,16 +107,16 @@ public sealed class DuckDbMetadata : IMetadataProvider
     {
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
         // A table's indexes, grouped once: before, each table scanned every entry (audit M23).
-        var indexesOf = entries.Where(d => d.Type == "index" && d.Parent != null).ToLookup(d => (d.Schema, d.Parent!.ToLowerInvariant()));
+        var indexesOf = entries.Where(d => d.Type == "index" && d.Parent != null).ToLookup(d => (d.Schema, AsciiNames.Lower(d.Parent!)));
         var stamps = new List<ObjectStamp>();
         // Macros may be overloaded: one object per name, its marker over every overload.
-        foreach (var g in entries.Where(e => KindOf(e.Type) != null).GroupBy(e => (e.Schema, Group(e.Type), e.Name.ToLowerInvariant())))
+        foreach (var g in entries.Where(e => KindOf(e.Type) != null).GroupBy(e => (e.Schema, Group(e.Type), AsciiNames.Lower(e.Name))))
         {
             var e = g.First();
             var kind = KindOf(e.Type)!.Value;
             var marker = kind switch
             {
-                ObjectKind.Table => string.Join("\n", indexesOf[(e.Schema, e.Name.ToLowerInvariant())]
+                ObjectKind.Table => string.Join("\n", indexesOf[(e.Schema, AsciiNames.Lower(e.Name))]
                     .OrderBy(d => d.Name, StringComparer.Ordinal).Select(d => d.Sql).Prepend(e.Sql)),
                 ObjectKind.Sequence => SequenceMarker(e.Sql),
                 _ => string.Join("\n", g.Select(x => $"{x.Params}|{string.Join(",", x.ParamTypes ?? [])}|{x.Sql}").Order(StringComparer.Ordinal)),
@@ -329,7 +329,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
     {
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
         var e = entries.FirstOrDefault(e => e.Type != "index" && (obj.ObjectId is { } id ? IdOf(e.Schema, e.Type, e.Name) == id
-            : string.Equals(e.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && string.Equals(e.Name, obj.Name, StringComparison.OrdinalIgnoreCase)));
+            : string.Equals(e.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && AsciiNames.Comparer.Equals(e.Name, obj.Name)));
         return e == null ? null : await DefinitionOf(connection, e, entries, ct).ConfigureAwait(false);
     }
 
@@ -351,7 +351,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
     /// </summary>
     static HashSet<string> Named(string? sql)
     {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var set = new HashSet<string>(AsciiNames.Comparer);
         if (sql == null) return set;
         var toks = DuckDbTokenizer.Tokenize(sql).Where(t => !t.IsTrivia).ToList();
         for (var i = 0; i < toks.Count; i++)
@@ -371,7 +371,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var entries = (await ReadSchemaAsync(connection, ct).ConfigureAwait(false)).Where(e => KindOf(e.Type) != null).ToList();
         Dependency Dep(DependencyDirection d, Entry e) =>
             new() { Direction = d, Object = new ObjectRef { Schema = e.Schema, Name = e.Name, Kind = KindOf(e.Type)!.Value, ObjectId = IdOf(e.Schema, e.Type, e.Name) } };
-        var self = entries.FirstOrDefault(e => e.Schema == obj.Schema && string.Equals(e.Name, obj.Name, StringComparison.OrdinalIgnoreCase));
+        var self = entries.FirstOrDefault(e => e.Schema == obj.Schema && AsciiNames.Comparer.Equals(e.Name, obj.Name));
         if (self == null) return [];
         var list = new List<Dependency>();
         if (self.Type is "view" or "macro" or "table_macro")
@@ -415,7 +415,7 @@ public sealed class DuckDbScripter : IObjectScripter
     {
         var entries = await DuckDbMetadata.ReadSchemaAsync(connection, ct).ConfigureAwait(false);
         var e = entries
-                    .FirstOrDefault(x => x.Type != "index" && string.Equals(x.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Name, obj.Name, StringComparison.OrdinalIgnoreCase))
+                    .FirstOrDefault(x => x.Type != "index" && string.Equals(x.Schema, obj.Schema, StringComparison.OrdinalIgnoreCase) && AsciiNames.Comparer.Equals(x.Name, obj.Name))
                 ?? throw new InvalidOperationException($"{obj.Schema}.{obj.Name} no longer exists.");
         var name = $"{DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}";
         var create = ((await DuckDbMetadata.DefinitionOf(connection, e, entries, ct).ConfigureAwait(false)) ?? "").TrimEnd().TrimEnd(';') + ";";

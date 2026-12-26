@@ -684,6 +684,26 @@ public sealed class JoinedResultFileEngineTests
         }
     }
 
+    /// <summary>Both engines fold A to Z only, so "émp" and "ÉMP" are two tables. Taken for one name (open item of 2026-12-25), neither could be edited, and a temporary one hid the other.</summary>
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public async Task Names_that_differ_in_the_case_of_a_letter_beyond_a_to_z_are_two_tables(string engine)
+    {
+        await using var tab = await Open(engine);
+        foreach (var name in new[] { "émp", "ÉMP" }) await tab.Do($"CREATE TABLE \"{name}\" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO \"{name}\" VALUES (1, 'first')");
+        await tab.Do("CREATE TABLE \"été\" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL); INSERT INTO \"été\" VALUES (1, 'first')");
+        await tab.Do("CREATE TEMP TABLE \"ÉTÉ\" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL)");
+        await tab.ReadMetadata();
+        foreach (var (written, to) in new[] { ("émP", "small"), ("ÉMp", "big"), ("éTé", "summer") })
+        {
+            var (id, edit) = await tab.Run($"SELECT id, name FROM \"{written}\"");
+            Assert.True(edit.Editable, $"{written}: {edit.Reason}");
+            Assert.True((await tab.Update(id, 0, "1", "name", "first", to)).Ok);
+        }
+        Assert.Equal(("small", "big", "summer"), (tab.Scalar("SELECT name FROM \"émp\""), tab.Scalar("SELECT name FROM \"ÉMP\""), tab.Scalar("SELECT name FROM \"été\"")));
+    }
+
     /// <summary>
     /// The one exception to "nothing is asked inside the user's transaction" (ARCHITECTURE §7): DuckDB and SQLite run in our process, and what
     /// hides a table there is read from the connection as a result starts. The same script with and without that read: what
@@ -746,6 +766,36 @@ public sealed class JoinedResultFileEngineTests
                     foreach (var c in new[] { mine, other }) Run(c, "USE s2");
                 }
                 foreach (var sql in new[] { "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER)", "CREATE TABLE u (id INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1, 1)" }.Concat(duck ? [] : new[] { "PRAGMA journal_mode = WAL" })) Run(mine, sql);
+                // Nor for one that has read only temporary tables: DuckDB alone would show it what is committed until it reads the file.
+                if (duck)
+                {
+                    Run(mine, "CREATE TEMP TABLE tmp AS SELECT 7 AS id");
+                    var n = 100;
+                    foreach (var only in new[] { "SELECT id FROM tmp", "SELECT x.id FROM main.tmp x JOIN temp.tmp y ON x.id = y.id", "SELECT id FROM temp.main.tmp", "SELECT id FROM TMP WHERE id IN (SELECT id FROM tmp)" })
+                    {
+                        Run(mine, "BEGIN");
+                        Run(mine, only);
+                        Run(other, $"INSERT INTO t VALUES ({n}, {n++})");
+                        Run(mine, "SELECT count(*) FROM t");
+                        Run(mine, "ROLLBACK");
+                    }
+                    // DuckDB looks into the file itself for main.tmp.
+                    Assert.Equal(["7", "2", "7", "2", "7", "4", "7", "5"], log.TakeLast(8));
+                }
+                // After USE s2 it is asked what a name reaches: one that reaches nothing any more is an error of ours, and the transaction goes on.
+                if (inSchema)
+                {
+                    foreach (var sql in new[] { "BEGIN", "CREATE TABLE gone (id INTEGER)", "CREATE VIEW over_gone AS SELECT * FROM gone", "DROP TABLE gone" }) Run(mine, sql);
+                    if (reads)
+                        foreach (var sql in new[] { "SELECT id FROM over_gone", "SELECT id FROM gone" })
+                        {
+                            var before = provider.ScopeBefore(mine, sql);
+                            Assert.NotNull(before);
+                            try { provider.OriginScope(mine, [], sql, null, before); } catch (DbException) { /* refused */ }
+                        }
+                    foreach (var sql in new[] { "INSERT INTO t VALUES (200, 200)", "COMMIT", "SELECT id FROM t WHERE id = 200" }) Run(mine, sql);
+                    Assert.Equal("200", log[^1]);
+                }
                 // A transaction only begun has no snapshot yet: the read must not take one for it.
                 Run(mine, "BEGIN");
                 Run(mine, "SELECT 1 AS one");

@@ -1019,7 +1019,7 @@ and an import ask the same of the connection they write on (`HiddenTableAsync`),
 from: on MySQL, MariaDB and TiDB a temporary table hides `db.t` under its full name, and the write went into it and said Ok. In
 the user's open transaction they refuse instead. **The one exception:** DuckDB and SQLite run in our own process, and what hides a table
 there is read from the connection as a result starts (`OriginScope`, below), in a transaction too: no server, no lock to wait
-for, no time limit. A statement that names no table is not followed by such a read, which would take the snapshot of a
+for, no time limit. A statement that names no table, or on DuckDB only temporary ones, is not followed by such a read, which would take the snapshot of a
 transaction the user had only begun; the same script with and without the reads gives the same, in an open transaction and
 in an aborted one (`Reading_the_connections_own_state_leaves_a_transaction_as_it_was`).
 The warnings of a statement are not read before one that names ROW_COUNT() or runs a routine or prepared statement, by us or by the
