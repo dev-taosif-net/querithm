@@ -398,7 +398,7 @@ public class MySqlProvider : IDbProvider
     }
 
     /// <summary>What the server said of the names, else the database the driver knows the connection is in.</summary>
-    public string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names ?? connection.Database;
+    public virtual string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) => names ?? connection.Database;
 
     /// <summary>The origins the server names.</summary>
     TracedOrigins Named(IReadOnlyList<DbColumn> columns, SchemaSnapshot? snapshot)

@@ -186,6 +186,10 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
 
     string? IDbProvider.CurrentDatabase(DbConnection connection) => Databases.TryGetValue(connection, out var now) ? (now.Length > 0 ? now : null) : CurrentDatabase(connection);
 
+    /// <summary>The server's word before the driver's: a reset may leave the connection in another database than the driver says.</summary>
+    public override string? OriginScope(DbConnection connection, IReadOnlyList<DbColumn> columns, string batchText, string? names) =>
+        names ?? (Databases.TryGetValue(connection, out var now) ? now : connection.Database);
+
     public Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) => ReadDatabaseAsync(connection, "", ct);
 
     static async Task<string?> ReadDatabaseAsync(DbConnection connection, string first, CancellationToken ct)

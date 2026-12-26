@@ -425,6 +425,22 @@ public sealed class PooledDatabaseTests
         rig.Pool.Return(untouched);
     }
 
+    /// <summary>
+    /// A reset puts a TiDB connection back into a database its driver does not name: a result read there is of that database's tables, not of the
+    /// one an earlier tab had switched to. What the server said of the statement's own names comes first, and Querithm's own switch ends it.
+    /// </summary>
+    [Fact]
+    public async Task Tidb_names_the_database_of_a_result_by_the_servers_word()
+    {
+        IDbProvider tidb = new TiDbProvider();
+        await using var c = new FakeDbConnection((_, _) => Task.FromResult(FakeResult.Value("login"))) { DatabaseName = Shop };
+        Assert.Equal(Shop, tidb.OriginScope(c, [], "SELECT 1", null));
+        Assert.Equal("login", await tidb.ReadDatabaseAsync(c, CancellationToken.None));
+        Assert.Equal(("login", "login", "said"), (tidb.CurrentDatabase(c), tidb.OriginScope(c, [], "SELECT 1", null), tidb.OriginScope(c, [], "SELECT 1", "said")));
+        IDbProvider mysql = new MySqlProvider();
+        Assert.Equal(Shop, mysql.OriginScope(c, [], "SELECT 1", null));
+    }
+
     /// <summary>Many tabs at once, some with a database and some without, on a small pool: every write lands where its tab stands and the pool keeps its limit.</summary>
     [Theory]
     [InlineData("sqlserver")]

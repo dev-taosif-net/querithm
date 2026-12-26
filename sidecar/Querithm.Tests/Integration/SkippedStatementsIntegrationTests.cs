@@ -65,6 +65,38 @@ public sealed class SkippedStatementsIntegrationTests
     }
 
     /// <summary>
+    /// The tab keeps the connection that skips statements, since a transaction may be open on it. Querithm's own reads for the tab go past it: the
+    /// definition and the CREATE script of an object that exists read as missing, and so did everything in another database.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("SET NOEXEC ON")]
+    [InlineData("SET SHOWPLAN_XML ON")]
+    public async Task Definitions_and_scripts_are_read_while_the_tab_skips_statements(string on)
+    {
+        await using var h = new TestHost();
+        var (_, sid) = await h.OpenMssqlAsync("tempdb");
+        await using var outside = await Server.Provider.OpenAsync(Server.Profile, Server.Secret, "tempdb", null, CancellationToken.None);
+        await Scalar(outside, "DROP VIEW IF EXISTS dbo.q_skip_view; DROP TABLE IF EXISTS dbo.q_skip_table; CREATE TABLE dbo.q_skip_table (id int)");
+        await Scalar(outside, "CREATE VIEW dbo.q_skip_view AS SELECT 42 AS answer");
+        try
+        {
+            Assert.Equal(ExecState.Done, (await h.RunAsync(sid, on)).Item1.State);
+            Assert.Equal(TxState.Unknown, h.Services.Sessions.Get(sid).TxState);
+            var view = new ObjectRef { Schema = "dbo", Name = "q_skip_view", Kind = ObjectKind.View };
+            Assert.Contains("42 AS answer", (await h.Rpc.MetaDefinition(new DefinitionParams { SessionId = sid, Object = view })).Sql);
+            var table = new ObjectRef { Schema = "dbo", Name = "q_skip_table", Kind = ObjectKind.Table };
+            Assert.Contains("q_skip_table", (await h.Services.Objects.ScriptAsync(new ScriptParams { SessionId = sid, Object = table, Kind = ScriptKind.Create }, CancellationToken.None)).Sql);
+            Assert.Equal("master", await h.Services.Objects.OnConnectionAsync(sid, "master", c => Task.FromResult(c.Database), CancellationToken.None));
+            Assert.NotNull(h.Services.Sessions.Get(sid).Pinned);
+        }
+        finally
+        {
+            await h.Rpc.SessionClose(new SessionCloseParams { SessionId = sid, Force = true }); // unknown is not "no transaction"
+            await Scalar(outside, "DROP VIEW IF EXISTS dbo.q_skip_view; DROP TABLE IF EXISTS dbo.q_skip_table");
+        }
+    }
+
+    /// <summary>
     /// The server applies SET PARSEONLY while it parses the batch, under SHOWPLAN and in a branch that never runs too, and then
     /// only parses the SET SHOWPLAN_XML OFF: the connection would pass over everything after it. NOEXEC and FMTONLY are only
     /// planned there, so a text with them keeps its plan and the connection works on.

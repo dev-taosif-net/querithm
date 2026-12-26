@@ -36,7 +36,7 @@ Running queries
 - **Closing a tab with very large values gives their memory back.** In our test with Cassandra the background service went from 336 MB to 74 MB; before, it kept the 336 MB.
 - **The buttons for transactions and plans are greyed, with the reason, on databases that have none.** Before, some of them sent a request that could only fail.
 - **If the server ends your open transaction while Querithm reads in the background, your next query says so.** Queries that were already waiting are not run outside the transaction.
-- **SQL Server: Querithm tells you when the server skipped a COMMIT**, for example because of a setting that makes it check statements without running them. While such a setting is on, the tab shows "TX state unknown".
+- **SQL Server: Querithm tells you when the server skipped a COMMIT**, for example because of a setting that makes it check statements without running them. While such a setting is on, the tab shows "TX state unknown". You can still open definitions and scripts then.
 - **"Fetch all rows" always runs in the database of the first run.** Before, it could run in another one after a script that switched the database itself.
 - **MariaDB: each warning is shown once.** Before, some were shown twice.
 - **After a network loss, Querithm checks its other connections before it uses them.**

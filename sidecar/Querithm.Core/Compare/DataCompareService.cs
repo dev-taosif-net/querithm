@@ -27,7 +27,10 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         /// <summary>The metadata has a view under the name.</summary>
         public bool IsView { get; init; }
 
-        /// <summary>A pooled connection keeps the temporary tables an earlier run made on it: their rows are not the ones to compare.</summary>
+        /// <summary>
+        /// A temporary table, or a view made since the metadata was read, may stand under the name: its rows are not the ones to compare. A file
+        /// database's tab reads on its own connection, with what its runs made there; one of the pool comes without what earlier runs left.
+        /// </summary>
         public Task RequireTheTableAsync(PhysicalConnection conn, CancellationToken ct) => Table == null ? Task.CompletedTask
             : DataEditorService.EnsureTheTableAsync(Session, conn, Schema!, Table, "Nothing was compared", inTransaction: false, ct, IsView);
 

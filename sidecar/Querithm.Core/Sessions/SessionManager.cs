@@ -814,15 +814,15 @@ public sealed class SessionManager : IAsyncDisposable
     /// </summary>
     public async Task<(PhysicalConnection Conn, bool Borrowed)> AcquireAsync(Session s, Action? onQueued, CancellationToken ct, string? text = null, bool helper = false)
     {
-        if (s.Pinned != null)
+        if ((helper ? s.PinnedForReads : s.Pinned) is { } pinned)
         {
             // A file database's tab keeps its connection for its whole life (Phase D0d), so an edit that re-points the
             // profile (another file, the in-memory database, another engine) never reached it: it went on reading and
             // writing the old file. Like a server tab (below) it is refused once no transaction holds the connection.
             if (s.SessionOwned && s.TxState == TxState.None && Stored(s.Profile.Id) is { } edited && !SameConnectionSettings(s.Profile, edited))
                 throw ProfileChanged();
-            WillRun(s, s.Pinned, text);
-            return (s.Pinned, false);
+            WillRun(s, pinned, text);
+            return (pinned, false);
         }
         if (s.SessionOwned)
         {

@@ -30,7 +30,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             // Ended before PinnedReadAsync reads the state again after a stopped read: no stop meets that read.
             return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), lease.Token, lockHeld: true).ConfigureAwait(false);
         }
-        if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal) && s.Pinned == null)
+        if (database != null && !string.Equals(database, s.Database, StringComparison.Ordinal) && s.PinnedForReads == null)
         {
             // Object in another database of the same server: use a pool connection for that database.
             var pool = sessions.PoolFor(s.Profile, s.Provider, database);
@@ -98,7 +98,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
     public Task<T> OnConnectionAsync<T>(string sessionId, string? database, Func<System.Data.Common.DbConnection, CancellationToken, Task<T>> work, CancellationToken ct)
     {
         var s = sessions.Get(sessionId);
-        if (database != null && s.Pinned != null && !s.SessionOwned && !string.Equals(database, s.Database, StringComparison.Ordinal))
+        if (database != null && s.PinnedForReads != null && !s.SessionOwned && !string.Equals(database, s.Database, StringComparison.Ordinal))
             throw new QuerithmException("txOpen", "The session has an open transaction on another database. Commit or roll it back first.");
         return WithConnectionAsync(s, (c, dct) => work(c.Db, dct), ct, database);
     }
@@ -148,7 +148,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         try
         {
             // A tab with an open transaction reads on its own connection: only there is a table that the transaction made.
-            sql = p.Arguments == null && s.Pinned == null && !s.SessionOwned && s.Provider.Scripter.NeedsOwnConnection(p.Object, p.Kind)
+            sql = p.Arguments == null && s.PinnedForReads == null && !s.SessionOwned && s.Provider.Scripter.NeedsOwnConnection(p.Object, p.Kind)
                 ? await OnOwnConnectionAsync(s, p.Object.Database ?? s.Database, (c, dct) => s.Provider.Scripter.ScriptAsync(c, p.Object, p.Kind, p.WithBody, dct), ct).ConfigureAwait(false)
                 : await WithConnectionAsync(s, (c, dct) => p.Arguments is { } a
                     ? s.Provider.Scripter.ScriptExecuteAsync(c.Db, p.Object, a, dct)

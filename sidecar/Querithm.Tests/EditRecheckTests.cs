@@ -2,6 +2,7 @@ using Querithm.Contract;
 using Querithm.Contract.Providers;
 using Querithm.Core;
 using Querithm.Core.Execution;
+using Querithm.Core.Metadata;
 using Querithm.Core.Sessions;
 using Querithm.Core.Store;
 using Querithm.Providers.DuckDb;
@@ -659,6 +660,55 @@ public class EditRecheckTests
         tx.Says = null;
         await rig.Sessions.TxAsync(rig.SessionId, "rollback", default);
         Assert.False(rig.Recorded(still).Editable);
+    }
+
+    /// <summary>
+    /// A read of Querithm's own ended the transaction beside a run of the tab (a deadlock's victim): that run went well, and has no error or
+    /// ROLLBACK to tell of it. The name is the old table's again all the same. A COMMIT that the doubt did not touch keeps the names it saved.
+    /// </summary>
+    [Theory]
+    [InlineData("UPDATE app.u SET v = 1", false)]
+    [InlineData("COMMIT", true)]
+    public async Task Sql_server_a_transaction_lost_to_a_read_gives_its_names_back(string next, bool editable)
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SaidState { Says = TxState.Open };
+        rig.Provider.Transactions = tx;
+        await rig.RunAsync("BEGIN TRAN; DROP TABLE app.t; CREATE TABLE app.t (id INT PRIMARY KEY, v INT)");
+        var inside = await rig.RunAsync(Select);
+        Assert.True(rig.Recorded(inside).Editable, rig.Recorded(inside).Reason);
+        rig.Sessions.Get(rig.SessionId).DoubtTransaction();
+        tx.Says = TxState.None;
+        await rig.RunAsync(next);
+        Assert.Equal(editable, rig.Recorded(inside).Editable);
+    }
+
+    /// <summary>
+    /// While the server passes over statements, the tab keeps its connection: a transaction may be open on it. A read of Querithm's own gets no
+    /// answer there either: an object that exists read as missing, and one in another database was refused for a transaction nobody had begun.
+    /// </summary>
+    [Fact]
+    public async Task Sql_server_a_read_of_querithms_own_goes_past_a_connection_that_skips_statements()
+    {
+        await using var rig = SqlServerReader();
+        var tx = new SaidState { Says = TxState.Unknown };
+        rig.Provider.Transactions = tx;
+        var store = new MetadataStore(LocalStore.InMemory());
+        var objects = new ObjectService(rig.Sessions, new MetadataService(rig.Sessions, store, new SchemaCache(store), rig.Notifier, Log.Null));
+        var s = rig.Sessions.Get(rig.SessionId);
+
+        await rig.RunAsync("SET SHOWPLAN_XML ON");
+        var kept = s.Pinned!;
+        Assert.Equal((true, TxState.Unknown), (kept.SkipsStatements, s.TxState));
+        await using (var lease = await rig.Sessions.LeaseAsync(s, default)) Assert.NotSame(kept, lease.Conn);
+        Assert.NotSame(kept.Db, await objects.OnConnectionAsync(s.Id, null, c => Task.FromResult(c), default));
+        Assert.NotSame(kept.Db, await objects.OnConnectionAsync(s.Id, "other", c => Task.FromResult(c), default));
+        Assert.Same(kept, s.Pinned);
+        // The tab's own runs stay on it, and once the server answers again, so do the reads: only there is what the transaction made.
+        tx.Says = TxState.Open;
+        await rig.RunAsync("SET SHOWPLAN_XML OFF");
+        await using (var lease = await rig.Sessions.LeaseAsync(s, default)) Assert.Same(kept, lease.Conn);
+        Assert.Equal("txOpen", (await Assert.ThrowsAsync<QuerithmException>(() => objects.OnConnectionAsync(s.Id, "other", c => Task.FromResult(c), default))).Code);
     }
 
     /// <summary>Where DDL ends the transaction by itself (Oracle, the MySQL family), a rollback gives no name back.</summary>
