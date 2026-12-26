@@ -1108,7 +1108,7 @@ says so). A value the grid holds only shortened (text over 1,048,576 characters)
 reads it with `query.cell` before the check, at most `MAX_VALUE_BYTES` (56 MB) of values per check or patch, and refuses
 the change with the way out when the value is no longer kept. So such a cell can be set to NULL, and its row deleted. A binary value of
 more than 64 bytes opens in the cell viewer, as hex and whole; one that the sidecar cut (over 64 KB) is not edited, filled or
-duplicated, and the cell, the toast and the viewer say why. Binary columns that the grid edits: SQL Server `binary` /
+duplicated, and the notice of each and the cell viewer say why. Binary columns that the grid edits: SQL Server `binary` /
 `varbinary` / `image`, PostgreSQL `bytea`, CockroachDB `BYTES`, MySQL / MariaDB / TiDB `binary` / `varbinary` / the blob types,
 DuckDB `BLOB`, Oracle `RAW`; SQLite's `BLOB` columns and Oracle's `BLOB`, `LONG RAW` and `BFILE` are locked, and ClickHouse and
 Cassandra have no grid edit (`LongValueEdit.CheckBinaryAsync` writes one on each engine). `data.applyPatch` re-validates the table and columns against the sidecar's own metadata
