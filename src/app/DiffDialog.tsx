@@ -4,6 +4,7 @@ import { useSettings } from "../store/settings";
 import { sameDefinition, useTabs } from "../store/tabs";
 import { getModel } from "../editor/editors";
 import { initMonaco, monaco } from "../editor/monaco";
+import { addCommentEnter } from "../editor/commentEnter";
 import { openDiffEditor } from "../editor/diffEditors";
 import { fontOptions } from "./fontEffects";
 import { Modal } from "./Modal";
@@ -191,6 +192,8 @@ export function DiffDialog({ d, close }: { d: Extract<Dialog, { kind: "diff" }>;
     const ed = diff.editor;
     editor.current = ed;
     const left = ed.getOriginalEditor(), right = ed.getModifiedEditor();
+    // The tab's SQL is typed here too: Enter goes on with a block comment as in the main editor (off while the side is read-only).
+    const enter = own && addCommentEnter(right, monaco.KeyCode.Enter);
     // Changed words, marked by the dialog's own editors only (an editor's decorations are drawn by that editor alone: the
     // tab's model is the main editor's too).
     const words = { original: left.createDecorationsCollection(), modified: right.createDecorationsCollection() };
@@ -242,6 +245,7 @@ export function DiffDialog({ d, close }: { d: Extract<Dialog, { kind: "diff" }>;
       gone?.dispose();
       sub.dispose();
       cursorSubs.forEach((c) => c.dispose());
+      enter?.dispose();
       editor.current = null;
       changes.current = [];
       // The marks first, while the editors still show the models (a collection clears on the model shown now).

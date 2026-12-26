@@ -106,4 +106,14 @@ describe("the action on Enter", () => {
     ed.setModel(null);
     expect(ed.keys.get(LINE_KEY)).toBe(false);
   });
+
+  it("lets go of the key and its listeners when the editor's owner is done", () => {
+    const { ed } = open("/* a"), before = ed.liveListeners(), gone: string[] = [];
+    ed.addAction = () => ({ dispose: () => void gone.push("action") });
+    ed.onDidChangeCursorPosition = () => ({ dispose: () => void gone.push("cursor") });
+    const bound = addCommentEnter(ed as unknown as monaco.editor.IStandaloneCodeEditor, 3);
+    expect(ed.liveListeners()).toBe(before + 1);
+    bound.dispose();
+    expect([gone, ed.liveListeners()]).toEqual([["cursor", "action"], before]);
+  });
 });

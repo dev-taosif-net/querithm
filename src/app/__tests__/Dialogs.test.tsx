@@ -38,7 +38,7 @@ vi.mock("../../editor/editors", () => ({
 }));
 vi.mock("../../editor/monaco", () => ({
   initMonaco: vi.fn(),
-  monaco: { editor: { createDiffEditor: (...a: any[]) => { h.createDiff(...a); return h.diff; }, createModel: (...a: any[]) => h.createModel(...(a as [string])), create: (...a: any[]) => { h.create(...a); return h.ed; } } },
+  monaco: { KeyCode: { Enter: 3 }, editor: { createDiffEditor: (...a: any[]) => { h.createDiff(...a); return h.diff; }, createModel: (...a: any[]) => h.createModel(...(a as [string])), create: (...a: any[]) => { h.create(...a); return h.ed; } } },
 }));
 vi.mock("../../connections/ConnectDialog", () => ({ ConnectDialog: ({ onClose, focus }: any) => <button onClick={onClose}>connect-dialog {focus ?? ""}</button> }));
 vi.mock("../../connections/ProfileEditor", () => ({
@@ -77,7 +77,12 @@ function sideEditor(cursor: { get(): number; set(n: number): void }) {
     takesFocus() { focuses.forEach((f) => f()); },
     hasTextFocus() { return this.focused; },
     revealLinesInCenter: vi.fn(),
-    getModel: () => ({ getLineCount: () => 100, getLineMaxColumn: () => 41, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
+    /** What the app bound in this side, as long as it is bound. */
+    actions: new Set<{ id: string; keybindings?: number[]; precondition?: string }>(),
+    addAction(a: { id: string }) { this.actions.add(a); return { dispose: () => void this.actions.delete(a) }; },
+    createContextKey: () => ({ set: vi.fn() }),
+    onDidChangeModel: () => ({ dispose: vi.fn() }),
+    getModel: () => ({ getLineCount: () => 100, getLineContent: () => "", getLineMaxColumn: () => 41, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
     createDecorationsCollection() {
       const self = this;
       return { set: vi.fn((d: any[]) => { self.marks = d; }), clear: vi.fn(() => { self.marks = []; }) };
@@ -792,6 +797,20 @@ describe("diff", () => {
       expect(h.diff.setModel).toHaveBeenLastCalledWith(null);
       expect(h.diff.setModel.mock.invocationCallOrder[1]).toBeLessThan(h.diff.dispose.mock.invocationCallOrder.at(-1)!);
       expect(willDispose).toBeUndefined(); // its listener is gone too
+    });
+    it("Enter goes on with a block comment on the tab's side, not on the server's", () => {
+      const { unmount } = render(<Dialogs />);
+      show(live());
+      expect([...right.actions]).toMatchObject([{ id: "querithm.commentEnter", keybindings: [3], precondition: "!editorReadonly" }]);
+      expect(left.actions.size).toBe(0);
+      unmount();
+      expect(right.actions.size).toBe(0); // Monaco keeps an action's key when its editor goes
+    });
+    it("Enter is Monaco's own in a compare of two copies", () => {
+      render(<Dialogs />);
+      show(diff());
+      expect(createdWith()).toMatchObject({ readOnly: true });
+      expect(right.actions.size + left.actions.size).toBe(0);
     });
     it("Reset tab to server asks first, then replaces the whole tab in one undo step", async () => {
       render(<Dialogs />);
