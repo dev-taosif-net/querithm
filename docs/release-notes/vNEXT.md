@@ -4,6 +4,8 @@ Please read first
 
 - **When a connection is lost or a run is stopped half-way, Querithm now tells you what may have happened to your data.** If your script changes data and the change may already be saved, the message says so and asks you to check before you run it again. Before, such a run looked as if nothing had happened. A few cases are still not covered: a SELECT that calls a function which changes data, MySQL tables of the type MyISAM, a SQL Server session that an administrator ends, and a change that finishes in the moment you press Cancel. Check your data after these.
 - **A tab without a database never runs in another tab's database anymore.** Before, a tab with no database chosen could get a connection that another tab had switched to its own database.
+- **What you set in one tab no longer reaches another tab.** This covers a schema, a session option or a temporary table. Before, a tab could get a connection as another tab had left it, and a change could go to a table in the wrong schema. If the connection behind your tab has to be replaced, set such options again.
+- **A grid edit is refused when the table was replaced after its rows were read.** The message says why. Run the query again and make the change there.
 
 New database: Apache Cassandra
 
@@ -33,6 +35,11 @@ Running queries
 - **A row with a very large amount of text or binary data (over 64 MB) is shown shortened, with a warning.** Cancel now also works in the middle of such a row.
 - **Closing a tab with very large values gives their memory back.** In our test with Cassandra the background service went from 336 MB to 74 MB; before, it kept the 336 MB.
 - **The buttons for transactions and plans are greyed, with the reason, on databases that have none.** Before, some of them sent a request that could only fail.
+- **If the server ends your open transaction while Querithm reads in the background, your next query says so.** Queries that were already waiting are not run outside the transaction.
+- **SQL Server: Querithm tells you when the server skipped a COMMIT**, for example because of a setting that makes it check statements without running them. While such a setting is on, the tab shows "TX state unknown".
+- **"Fetch all rows" always runs in the database of the first run.** Before, it could run in another one after a script that switched the database itself.
+- **MariaDB: each warning is shown once.** Before, some were shown twice.
+- **After a network loss, Querithm checks its other connections before it uses them.**
 
 Editor and results
 
@@ -50,12 +57,23 @@ Editor and results
 - **DuckDB: after `USE`, a table that was made a moment ago in that schema can now be edited**, also when `main` has a table of the same name.
 - **MySQL, MariaDB and TiDB: a table that was renamed and created again no longer stays read-only.** In rare cases Querithm missed its primary key and said "has no primary key" until you chose "Full metadata reload". If you have such a table now, choose it once.
 - **Expand \* finds a table that has the same name as a type or a function.**
+- **CockroachDB, TiDB and MariaDB: rows of a tab that reads an earlier point in time are read-only.** Before, an edit there was compared with old rows.
+- **SQLite and DuckDB: two tables whose names differ only in the case of an accented letter (`É` and `é`) are no longer mixed up.**
+
+Connections, import and compare
+
+- **PostgreSQL and CockroachDB: Test connection lists the databases even when your login may not open the one you typed.**
+- **SSH: when the SSH server cannot reach the database's address, every database now gives the same clear message.** An SSH tunnel closes by itself once no tab uses it, and one SSH server that does not answer no longer holds up the others.
+- **Deleting a connection says at once what still uses it.**
+- **Import: a column of the file goes to the table column with exactly the same name first**, when two names differ only in upper and lower case.
+- **MySQL, MariaDB and TiDB: data compare refuses a temporary table that hides the real one.** Before, it compared the temporary table.
 
 Object Explorer and status bar
 
 - **The first entry of a table's menu now names the number of rows it really asks for**: "Select top 100" on SQLite, MySQL, TiDB, DuckDB and ClickHouse. It said 1000.
 - **A new button in the status bar turns the selection bar on and off**, left of "Engine ready". It is the same setting as Settings › Editor › Show selection actions.
 - **In a narrow window the connection's name stays readable longer**: the server address is shortened first.
+- **SQL Server: opening the CREATE script of a table that was deleted says so.** Before, the script was empty.
 
 Security
 
