@@ -437,10 +437,8 @@ public class MySqlProvider : IDbProvider
             await c.OpenAsync(ct).ConfigureAwait(false);
             // The handshake's version names the product, so this costs no round trip.
             if (RefuseServer(c.ServerVersion) is { } refusal) throw new NotSupportedException(refusal);
-            // The catalog markers hash GROUP_CONCAT output: the default 1 KB limit would truncate it silently.
-            await using var cmd = c.CreateCommand();
-            cmd.CommandText = "SET SESSION group_concat_max_len = 16777216";
-            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            var role = await SetUpAsync(c, afterReset: false, ct).ConfigureAwait(false);
+            Roles.AddOrUpdate(c, new System.Runtime.CompilerServices.StrongBox<string?>(role.Role));
             return c;
         }
         catch
@@ -448,6 +446,45 @@ public class MySqlProvider : IDbProvider
             await c.DisposeAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    /// <summary>
+    /// What every connection of ours has set, in one round trip, when it opens and after a reset: the catalog markers hash GROUP_CONCAT
+    /// output, which the default 1 KB limit would truncate silently. With it the role that is active, where the server has
+    /// roles, and after a reset the character set the driver asks for when it signs in (a reset gives the server's own) and
+    /// the server's <c>init_connect</c>, which runs at sign-in and not after a reset.
+    /// </summary>
+    static async Task<(string? Role, string? InitConnect)> SetUpAsync(MySqlConnection c, bool afterReset, CancellationToken ct)
+    {
+        await using var cmd = c.CreateCommand();
+        var role = HasRoles(c) ? "CURRENT_ROLE()" : "NULL";
+        cmd.CommandText = (afterReset ? "SET NAMES utf8mb4; " : "") + "SET SESSION group_concat_max_len = 16777216; SELECT " + role + (afterReset ? ", @@GLOBAL.init_connect" : ", NULL");
+        await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        return await r.ReadAsync(ct).ConfigureAwait(false) ? (r.IsDBNull(0) ? null : r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1)) : (null, null);
+    }
+
+    /// <summary>CURRENT_ROLE() exists: MySQL 8, MariaDB 10 (TiDB's reset puts the role back itself).</summary>
+    static bool HasRoles(MySqlConnection c) =>
+        !TiDbProvider.IsTiDb(c) && int.TryParse(CleanVersion(c.ServerVersion, IsMariaDb(c)).Split('.')[0], NumberStyles.None, CultureInfo.InvariantCulture, out var major) && major >= (IsMariaDb(c) ? 10 : 8);
+
+    /// <summary>The role each connection had when it opened.</summary>
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<DbConnection, System.Runtime.CompilerServices.StrongBox<string?>> Roles = new();
+
+    public virtual SessionTrace LeavesOnSession(string text) => MySqlSessionTrace.Read(text);
+
+    /// <summary>
+    /// COM_RESET_CONNECTION (MySQL 5.7.3, MariaDB 10.2.4; an older server answers with an error): session variables, user variables,
+    /// temporary tables, prepared statements, LOCK TABLES and GET_LOCK go; the database stays. It keeps the active role
+    /// (measured on MySQL 8.4 and MariaDB 11.8), and SET ROLE DEFAULT is no way back where every granted role is active at
+    /// sign-in, so a connection whose role is another one than when it opened cannot be reset. Nor can one on a server
+    /// with an <c>init_connect</c>.
+    /// </summary>
+    public virtual async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        var c = (MySqlConnection)connection;
+        await c.ResetConnectionAsync(ct).ConfigureAwait(false);
+        var now = await SetUpAsync(c, afterReset: true, ct).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(now.InitConnect) && Roles.TryGetValue(c, out var opened) && string.Equals(opened.Value, now.Role, StringComparison.Ordinal);
     }
 
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => ((MySqlConnection)connection).ChangeDatabaseAsync(database, ct);

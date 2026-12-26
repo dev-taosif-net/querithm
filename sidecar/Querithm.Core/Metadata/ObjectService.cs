@@ -51,7 +51,7 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
             await using var leased = DriverToken.For(s.Provider, lease.Conn.Db, lease.Token);
             return await sessions.PinnedReadAsync(s, lease.Conn, () => leased.RunAndEnd(dct => work(lease.Conn, dct)), lease.Token).ConfigureAwait(false);
         }
-        var (conn, borrowed) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
+        var (conn, borrowed) = await sessions.AcquireAsync(s, null, ct, helper: true).ConfigureAwait(false);
         try
         {
             await using var driver = DriverToken.For(s.Provider, conn.Db, ct);

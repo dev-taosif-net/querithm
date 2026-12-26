@@ -385,6 +385,24 @@ public sealed class FakeDbProvider : IDbProvider
 
     public Exception? ChangeDatabaseError { get; set; }
 
+    /// <summary>What a run's text leaves on its connection (§6 rule 8); nothing unless a test says so.</summary>
+    public Func<string, SessionTrace> Leaves { get; set; } = _ => SessionTrace.None;
+    public SessionTrace LeavesOnSession(string text) => Leaves(text);
+    /// <summary>This fake engine's reset; null = it has none (SQL Server, Oracle).</summary>
+    public Func<FakeDbConnection, CancellationToken, Task<bool>>? OnReset { get; set; }
+
+    public async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        FakeDbInvariants.CheckNoLock("reset");
+        if (OnReset is not { } reset) return false;
+        ((FakeDbConnection)connection).Log.Enqueue("RESET");
+        return await reset((FakeDbConnection)connection, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The server's word, which a USE the driver never heard of has moved.</summary>
+    public Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) =>
+        Task.FromResult(((FakeDbConnection)connection).RunsIn is { Length: > 0 } now ? now : null);
+
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct)
     {
         FakeDbInvariants.CheckNoLock("changeDatabase");

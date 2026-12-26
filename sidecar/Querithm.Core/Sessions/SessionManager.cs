@@ -669,6 +669,8 @@ public sealed class SessionManager : IAsyncDisposable
                     (db, ct) => OpenRememberedAsync(current, provider, db, ct), MaxPerProfile, _log, TransportAlive,
                     ReidentifyAsync);
                 created.Opened += Registry.Attach;
+                // The profile's other pools (PostgreSQL has one per database) reach the same server.
+                created.Lost += () => { foreach (var other in _pools.Values) if (other != created && other.Profile.Id == current.Id) other.Doubt(); };
                 return created;
             });
             if (CredentialEpoch(profile.Id) == epoch && SameConnectionSettings(pool.Profile, Current(profile))) return pool;
@@ -730,12 +732,12 @@ public sealed class SessionManager : IAsyncDisposable
             }
             var pinnedNeedsLock = s.Provider.Traits.CancelsOnlyThroughProvider;
             if (!lockHeld && (s.SessionOwned || (pinnedNeedsLock && s.Pinned != null))) await LockAsync().ConfigureAwait(false);
-            var (conn, borrowed) = await AcquireAsync(s, null, linked.Token).ConfigureAwait(false);
+            var (conn, borrowed) = await AcquireAsync(s, null, linked.Token, helper: true).ConfigureAwait(false);
             if (pinnedNeedsLock && !borrowed && !locked && !lockHeld)
             {
                 // A BEGIN pinned the connection in between: wait for the tab, then take what it has by then.
                 await LockAsync().ConfigureAwait(false);
-                (conn, borrowed) = await AcquireAsync(s, null, linked.Token).ConfigureAwait(false);
+                (conn, borrowed) = await AcquireAsync(s, null, linked.Token, helper: true).ConfigureAwait(false);
             }
             return new SessionLease(this, s, conn, borrowed, locked, linked);
         }
@@ -788,8 +790,12 @@ public sealed class SessionManager : IAsyncDisposable
         return TransactionGone;
     }
 
-    /// <summary>A connection for one execution: the pinned one, or a borrowed one set to the session database.</summary>
-    public async Task<(PhysicalConnection Conn, bool Borrowed)> AcquireAsync(Session s, Action? onQueued, CancellationToken ct)
+    /// <summary>
+    /// A connection for one execution: the pinned one, or a borrowed one set to the session database. <paramref name="text"/> is
+    /// what the caller will run on it for the user: what it leaves there stays with this tab (§6 rule 8). <paramref name="helper"/>:
+    /// a read of Querithm's own, which gets no connection with the settings of a run on it, this tab's included.
+    /// </summary>
+    public async Task<(PhysicalConnection Conn, bool Borrowed)> AcquireAsync(Session s, Action? onQueued, CancellationToken ct, string? text = null, bool helper = false)
     {
         if (s.Pinned != null)
         {
@@ -798,6 +804,7 @@ public sealed class SessionManager : IAsyncDisposable
             // writing the old file. Like a server tab (below) it is refused once no transaction holds the connection.
             if (s.SessionOwned && s.TxState == TxState.None && Stored(s.Profile.Id) is { } edited && !SameConnectionSettings(s.Profile, edited))
                 throw ProfileChanged();
+            WillRun(s, s.Pinned, text);
             return (s.Pinned, false);
         }
         if (s.SessionOwned)
@@ -816,16 +823,47 @@ public sealed class SessionManager : IAsyncDisposable
             }
             return (owned, false);
         }
-        // PT10-1: a tab opened before its profile's connection settings were edited gets no new connection: neither to the
-        // old server (with the current secret) nor silently to the new one (its transaction and state belong to the old).
-        // Its pinned connection (an open transaction) stays usable above, so the user can still commit or roll back.
+        CheckMayConnect(s);
+        var conn = await PoolFor(s).BorrowForTabAsync(s.Database, onQueued, ct, helper ? null : s.Id).ConfigureAwait(false);
+        conn.LeasedBy = s.Id;
+        MarkConnected(s, conn);
+        WillRun(s, conn, text);
+        return (conn, true);
+    }
+
+    /// <summary>
+    /// PT10-1: a tab opened before its profile's connection settings were edited gets no new connection: neither to the old server
+    /// (with the current secret) nor silently to the new one (its transaction and state belong to the old). Its pinned
+    /// connection (an open transaction) stays usable, so the user can still commit or roll back.
+    /// </summary>
+    void CheckMayConnect(Session s)
+    {
         if (Stored(s.Profile.Id) is { } stored && !SameConnectionSettings(s.Profile, stored)) throw ProfileChanged();
         if (!HasCredentials(s.Profile.Id) && NeedsSecret(s.Profile))
             throw new QuerithmException("needsSecret", "The connection's credentials are not loaded. Reconnect the profile.");
-        var conn = await PoolFor(s).BorrowForTabAsync(s.Database, onQueued, ct).ConfigureAwait(false);
-        conn.LeasedBy = s.Id;
-        MarkConnected(s, conn);
-        return (conn, true);
+    }
+
+    /// <summary>A connection of its own, outside the pool, for a read of the session's server; the caller closes it.</summary>
+    internal Task<System.Data.Common.DbConnection> OpenForReadAsync(Session s, string? database, CancellationToken ct)
+    {
+        CheckMayConnect(s);
+        return OpenDedicatedAsync(s.Profile, s.Provider, database, ct);
+    }
+
+    /// <summary>A longer text is not read for what it leaves: it counts as leaving something (§14 "Session reset").</summary>
+    internal const int MaxTraceText = 1 << 20;
+
+    /// <summary>
+    /// Notes on the connection what <paramref name="text"/> may leave there, before it is sent: a run that fails or is cancelled may
+    /// have come that far. A session-owned connection is its tab's alone, for life.
+    /// </summary>
+    static void WillRun(Session s, PhysicalConnection conn, string? text)
+    {
+        if (text == null || s.SessionOwned || (conn.StateOf == s.Id && conn.Left == SessionTrace.Kept)) return;
+        SessionTrace trace;
+        try { trace = text.Length > MaxTraceText ? SessionTrace.Kept : s.Provider.LeavesOnSession(text); }
+        catch (Exception) { trace = SessionTrace.Kept; } // a text its reader cannot take
+        conn.WillLeave(s.Id, trace);
     }
 
     static bool NeedsSecret(Profile p) => ProfileRules.NeedsSecret(p);
@@ -987,6 +1025,7 @@ public sealed class SessionManager : IAsyncDisposable
                 else TransactionEnded?.Invoke(s);
             }
             SessionClosed?.Invoke(s);
+            _ = Task.Run(() => SettleAsync(s.Profile.Id));
         }
         // The shell owns temporary retention; the sidecar needs credentials only while sessions exist.
         if (ForgetsCredentials(s)) ForgetProfile(s.Profile.Id);
@@ -1366,8 +1405,20 @@ public sealed class SessionManager : IAsyncDisposable
         foreach (var key in _prodConfirmed.Keys.Where(k => k.StartsWith(profileId + '\u001f', StringComparison.Ordinal)).ToList()) _prodConfirmed.TryRemove(key, out _);
     }
 
+    /// <summary>
+    /// What closed tabs left on idle connections goes now (<see cref="Pool.SettleAsync"/>). Not waited for: it is bounded, and nobody
+    /// gets such a connection as it is. A run that ends after its tab closed is settled by the sweep, or by the next borrower.
+    /// </summary>
+    async Task SettleAsync(string? profileId = null)
+    {
+        foreach (var pool in _pools.Values.Where(p => profileId == null || p.Profile.Id == profileId))
+            try { await pool.SettleAsync(tab => !_sessions.ContainsKey(tab)).ConfigureAwait(false); }
+            catch (Exception ex) { _log.LogDebug("Pool {Key}: resetting the connections of closed tabs failed: {Message}", pool.Key, ex.Message); }
+    }
+
     async Task SweepAsync()
     {
+        await SettleAsync().ConfigureAwait(false);
         foreach (var (key, pool) in _pools)
         {
             try { await pool.SweepAsync(5 * 60_000).ConfigureAwait(false); }

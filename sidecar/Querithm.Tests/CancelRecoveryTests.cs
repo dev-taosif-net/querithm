@@ -515,6 +515,31 @@ public class CancelRecoveryTests
         Assert.Equal(2, rig.Provider.Opened.Count);
     }
 
+    /// <summary>§6 rule 8: the connection another tab left something on is reset before this run gets it. A server that never answers that must not hold Cancel.</summary>
+    [Fact]
+    public async Task Cancel_ends_a_run_whose_connection_is_still_being_reset_and_the_tab_runs_on()
+    {
+        await using var rig = new Rig();
+        rig.Sessions.MaxPerProfile = 1;
+        rig.StuckOn("nothing", (_, _) => Task.FromResult(FakeResult.None));
+        rig.Provider.Leaves = text => text.StartsWith("SET", StringComparison.Ordinal) ? SessionTrace.Kept : SessionTrace.None;
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(rig.Open(), "SET LANGUAGE French"))).State);
+
+        var resetting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnReset = async (_, _) => { resetting.TrySetResult(); await Task.Delay(Timeout.Infinite, CancellationToken.None); return true; }; // deaf to its token
+        var s = rig.Open();
+        var run = rig.Run(s, "SELECT 1 AS a");
+        await resetting.Task.WaitAsync(Wait);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        rig.Executions.Cancel(run);
+        Assert.Equal(ExecState.Cancelled, (await rig.Done(run)).State);
+        Assert.True(clock.Elapsed < TestTime.Of(TimeSpan.FromSeconds(2)), $"the cancel took {clock.ElapsedMilliseconds} ms"); // well inside the reset's own 5 s
+        await rig.Until(() => s.ExecLock.CurrentCount == 1);
+
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(s, "SELECT 1 AS a"))).State);
+        Assert.Equal([1, 0], rig.Provider.Opened.Select(c => c.DisposeCount));
+    }
+
     // ------------------------------------------------------------------ cancel racing completion (M10)
 
     [Fact]

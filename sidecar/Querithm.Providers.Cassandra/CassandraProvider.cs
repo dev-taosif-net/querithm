@@ -98,6 +98,8 @@ public sealed class CassandraProvider : IDbProvider
     public Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct) => connection.ChangeDatabaseAsync(database, ct);
     /// <summary>What the server last confirmed, also after the connection closed (D5): the tab's next connection opens there.</summary>
     public string? CurrentDatabase(DbConnection connection) => string.IsNullOrEmpty(connection.Database) ? null : connection.Database;
+    /// <summary>Nothing but the keyspace, which Core follows as the database: consistency, paging and tracing go with each request.</summary>
+    public SessionTrace LeavesOnSession(string text) => SessionTrace.None;
     public Task ValidateAsync(DbConnection connection, CancellationToken ct) => ((CassandraConnection)connection).ValidateAsync(ct);
     /// <summary>The server names no session that a statement could be found by.</summary>
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(null);

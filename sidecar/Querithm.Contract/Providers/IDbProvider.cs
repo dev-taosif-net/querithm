@@ -289,6 +289,28 @@ public interface IDbProvider
 
     Task ChangeDatabaseAsync(DbConnection connection, string database, CancellationToken ct);
     string? CurrentDatabase(DbConnection connection);
+
+    /// <summary>
+    /// What a run of <paramref name="text"/> leaves on its connection for whoever uses it next: settings, temporary tables, locks, a
+    /// role (ARCHITECTURE §6 rule 8). Read from the engine's tokens or AST before the text is sent; what the text does not settle
+    /// counts as left. The database is not meant: Core follows that itself. Default: something, for an engine that does not say.
+    /// </summary>
+    SessionTrace LeavesOnSession(string text) => SessionTrace.Kept;
+
+    /// <summary>
+    /// Makes the connection as <see cref="OpenAsync"/> left it, but for its database: whatever earlier runs left on it is gone, and what the
+    /// provider sets on a new connection is set again. Never called while a transaction is open. False = this engine, server or
+    /// connection has no safe reset: the pool closes the connection instead. So it does after an exception or a cancel, with
+    /// which nobody knows how far the reset came.
+    /// </summary>
+    Task<bool> ResetAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(false);
+
+    /// <summary>
+    /// The database the server has the connection in, asked of the server where it does not report a USE
+    /// (<see cref="EngineTraits.DatabaseNotReported"/>), and what <see cref="CurrentDatabase"/> says from then on; null = in none.
+    /// </summary>
+    Task<string?> ReadDatabaseAsync(DbConnection connection, CancellationToken ct) => Task.FromResult(CurrentDatabase(connection));
+
     string ServerVersion(DbConnection connection);
     Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct);
 
@@ -517,6 +539,17 @@ public sealed record TableMoves(IReadOnlyList<(string? Schema, string Name)> Nam
 
 /// <summary>See <see cref="IDbProvider.LifetimeFor"/>.</summary>
 public enum ConnectionLifetime { Pooled, SessionOwned }
+
+/// <summary>What a run may leave on its connection (<see cref="IDbProvider.LeavesOnSession"/>).</summary>
+public enum SessionTrace
+{
+    /// <summary>Nothing: anybody may use the connection next.</summary>
+    None,
+    /// <summary>Nothing the text shows, but it does not rule it out (a trigger, a function in a view): reset before anybody else uses it.</summary>
+    Perhaps,
+    /// <summary>The text leaves something its tab may count on in its next run: as before, and the connection stays the tab's while the pool has room for another.</summary>
+    Kept,
+}
 
 /// <summary>Engine features that a provider may not implement (Phase D0a); see <see cref="IDbProvider.FeatureRefusal"/>.</summary>
 public enum Feature

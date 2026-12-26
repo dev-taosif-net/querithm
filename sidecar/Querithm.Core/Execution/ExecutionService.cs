@@ -737,7 +737,7 @@ public sealed class ExecutionService : IAsyncDisposable
             _log.LogInformation("Execution {Id} started on session {Session} ({Batches} batch(es))", exec.IdText, session.Id, batches.Length);
 
             (conn, borrowed) = await _sessions.AcquireAsync(session, () =>
-                _notifier.Notify("query.queued", new QueryQueuedEvent { ExecutionId = exec.IdText, SessionId = session.Id }), ct).ConfigureAwait(false);
+                _notifier.Notify("query.queued", new QueryQueuedEvent { ExecutionId = exec.IdText, SessionId = session.Id }), ct, exec.Sql).ConfigureAwait(false);
             // After the connection: the first one learns the database (none configured) or the server's spelling of it, and
             // a refresh of the name before that missed it or kept a second snapshot under the other case (review 2026-11-26).
             startDatabase = session.Database;
@@ -1977,7 +1977,7 @@ public sealed class ExecutionService : IAsyncDisposable
             exec.State = ExecState.Running;
             _notifier.Notify("query.started", new QueryStartedEvent { ExecutionId = exec.IdText, SessionId = session.Id, BatchCount = 1, StartedAt = Time.NowMs() });
             _notifier.Notify("session.stateChanged", session.State());
-            (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct).ConfigureAwait(false);
+            (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct, exec.Sql).ConfigureAwait(false);
             exec.Hold(conn);
             txWasOpen = session.TxState == TxState.Open;
             var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,

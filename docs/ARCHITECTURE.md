@@ -619,8 +619,8 @@ costs nothing because nothing is reconnected.
    A tab with no database picked, on a profile without a default one, runs where the server puts a new connection, never where
    another tab went (2026-12-23): it only gets a connection that was opened with none and is still there (`Pool.BorrowForTabAsync`).
    Without such an idle connection a new one is opened; in a full pool the one unused longest is closed and replaced. Where the
-   server does not report a `USE` (TiDB, `DatabaseNotReported`) nobody can tell, so such a tab signs in for every run. Tests:
-   `PooledDatabaseTests`, `PooledDatabaseIntegrationTests`.
+   server does not report a `USE` (TiDB, `DatabaseNotReported`) the server is asked (`ReadDatabaseAsync`, one round trip) before
+   the tab gets the connection. Tests: `PooledDatabaseTests`, `PooledDatabaseIntegrationTests`.
 3. `tx.begin` pins a physical connection to the session until commit/rollback. Pinned
    connections are never shared. (An active Trace also pins, so the SPID filter stays valid.)
 4. Two sessions on the same profile run queries concurrently on different physical connections.
@@ -638,7 +638,8 @@ costs nothing because nothing is reconnected.
    connection, whose in-memory database would go with it). Grid edits and imports read an unknown state on the connection
    first and write nothing when it stays unknown (a transaction of their own would end or nest into the user's).
 6. Pool connections are validated with a 1-byte roundtrip (`SELECT 1`) only if idle for more
-   than 30 s.
+   than 30 s, or not used since a connection of the same profile was found lost (2026-12-26): what took that one may have
+   taken the others. A server that does not answer in 5 s (`Pool.AnswerLimit`) costs the connection, not the run.
 7. Every physical open reads the connection's own server identity (`SessionKey`: spid + `login_time` / pid +
    `backend_start`) before it is handed out, so the activity monitor can recognise Querithm's connections. A failed
    connection fails the open and frees the slot. When the server refuses the read itself on a working connection (an
@@ -646,6 +647,27 @@ costs nothing because nothing is reconnected.
    no own row returned), a tab or dedicated connection is kept unidentified and serves queries, and the monitor refuses
    every kill while one is open (`querithmUnidentified`, §16); the monitor's own connections must identify themselves,
    so a monitor on such a server stops with the reason.
+   A connection that comes back from a helper is identified again, since the driver may have reconnected under it.
+8. **What a run leaves on its connection is its tab's alone (2026-12-26).** A `SET`, a chosen schema or role, `LOCK TABLES`, a
+   temporary table or a prepared statement stays for the next runs of the same tab, as far as the pool still has that
+   connection (as before: it is no promise, a tab that needs one opens a transaction). Before another tab, a metadata read or
+   a helper gets the connection it is reset, and where the engine has no safe reset, or the reset fails or takes over 5 s, it is
+   closed and a new one is opened. An open transaction is never touched: its connection is pinned (rule 3), or was closed when it came
+   back. What a text leaves is read from the engine's tokens or AST before it is sent (`IDbProvider.LeavesOnSession`:
+   nothing, perhaps something, surely something); a text that does not parse, or is longer than 1 MiB, leaves something.
+   The pool hands out, in this order: the connection with this tab's own settings, one that is as it was opened, one a reset
+   costs nobody anything, a new one while there is room, and in a full pool the one unused longest. What a closed tab surely
+   left (a locked table) is reset at once, not at the next borrow.
+
+   | Engine | Before somebody else gets it |
+   |---|---|
+   | PostgreSQL, CockroachDB | `DISCARD ALL`, after every run: a trigger or a function in a view may set something no text shows |
+   | MySQL, MariaDB, TiDB | `COM_RESET_CONNECTION` and Querithm's own settings again, after every run; closed instead where the server has an `init_connect` (it does not run again) or the role is not the one of the sign-in (MySQL and MariaDB keep it) |
+   | SQL Server, Oracle | Closed after a run that may leave something: neither driver offers a reset, and `sp_reset_connection` is refused as text |
+   | ClickHouse, Cassandra | Nothing stays on a connection |
+   | SQLite, DuckDB | Not pooled: the connection is the tab's |
+
+   Tests: `SessionTraceTests`, `SessionResetTests`, `SessionResetIntegrationTests` (each pooled engine), cost: §14 "Session reset".
 
 **Connection ownership (Phase D0d).** A provider declares per profile who owns its connections (`LifetimeFor`): **pooled**
 (servers: the rules above) or **session-owned** (file and memory databases): each session opens one connection on first
@@ -666,10 +688,11 @@ pool lock, every I/O runs outside it)
 | From → to | Trigger | Rule |
 |---|---|---|
 | (none) → Probing | a borrower takes a free slot | open + identity read outside the lock; failure → slot released, nothing registered; a read the server refuses on a working connection → registered unidentified (rule 7) |
-| Idle → Probing | a borrower picks an idle connection | validation (idle > 30 s) and re-identification run outside the lock; a probing connection is invisible to other borrowers |
+| Idle → Probing | a borrower picks an idle connection | the reset (rule 8), validation (rule 6) and re-identification run outside the lock; a probing connection is invisible to other borrowers |
+| Idle → Probing → Idle / next borrower | the tab whose runs left something on it closed (and every 60 s, `SettleAsync`) | reset outside the lock, or discarded |
 | Probing → Leased | probe succeeded | `LeasedBy` = the session id |
 | Probing → Idle | probe cancelled, connection still open | returned like any other connection, never dropped |
-| Leased → Idle / next borrower | `ReturnAsync` (not pinned): the transaction state is read first, outside the lock; `Return` only where the caller just read it as none (after an execution) | handed straight to the first queued waiter, else idle; returning twice is a no-op |
+| Leased → Idle / next borrower | `ReturnAsync` (not pinned): the transaction state and the identity are read first, outside the lock; `Return` only where the caller just read it as none (after an execution) | handed straight to the first queued waiter, else idle; returning twice is a no-op |
 | Leased (pinned) | open transaction, active Trace | stays leased to its session between executions; never handed to anyone |
 | any → Discarded | broken on return, returned inside an open or unknown transaction or with an unreadable state (Phase D0b), a closed session left a transaction open, pool closed | disposed once, slot freed once (idempotent) |
 | shutdown | `CloseAllAsync` | queued borrowers fail `poolClosed`; idle connections disposed; leased ones on return |
@@ -3110,6 +3133,7 @@ record loops, a temp table); a 1,000,000-row, 40-column result query. 5 runs, me
 | 2 | Idle RSS after start, no connections | Tauri + webview + sidecar RSS | ≤ 180 MB |
 | 3 | Typing latency in the 12k-line proc | onDidChangeModelContent → next paint | p95 ≤ 16 ms |
 | 3qd, 3qd.off, 3qdDiff | Typing with the quick-diff bars on (§10 "Quick-diff bars"): a 5,000-line bound procedure (`bigProcedure`) | `pnpm bench -- --editor-ui` (no Docker): `window.__bench.typingQuickDiff`, 200 keys as #3 measures them, 120 ms apart in bursts of ten with a 600 ms pause after each, so the debounced diff runs between bursts. `3qd.off`: the same tab unbound (no bars), measured first in the same run as the reference. `3qdDiff`: each diff, request (300 ms after the last key) → bars drawn | 3qd and 3qd.off p95 ≤ 16 ms (as #3); 3qdDiff p95 ≤ 400 ms (set from the first measurements, 2026-12-21: bars at most about 0.7 s after the last key in this worst case of ~200 scattered edits; the diff runs in the worker, so typing does not wait on it). Measured 2026-12-21 (i5-1335U, `bench/results/2026-12-21-05-57-32-windows.json`): 3qd 5.3 ms, 3qd.off 4.7 ms; 3qdDiff p95 192 ms, median 110 ms, the tab's first diff 21.5 ms, none dropped. With the Docker fixture's SQL Server, PostgreSQL and MySQL running beside it the same code read 3qd 6.1–9.6 ms, 3qd.off 8.8–11.5 ms and 3qdDiff 265–289 ms (median 131), and up to 4 of 20 answers were dropped for an edit that came first |
+| Session reset | A connection goes from one tab to another (§6 rule 8): what the next run waits for more than with a connection of its own tab | `SessionResetIntegrationTests.What_a_hand_over_costs` (`QUERITHM_IT=1`, each pooled engine): on a pool of one a different tab each time, 100 borrows (20 where the engine has no reset), median, beside 100 borrows of one tab; it prints the numbers | ≤ 25 ms where the engine has a reset. Measured 2026-12-26 on the local fixture, on a computer busy with other work: PostgreSQL 2.7 ms, CockroachDB 4.7 ms, MySQL 8.4 10.5 ms, MariaDB 11.8 4.1 ms, TiDB 8.5 10.9 ms. SQL Server and Oracle have none and sign in anew after a run that left something: 49 ms and 113 ms. The same tab again: under 0.03 ms, TiDB 3.5 ms (its database is set each time) |
 | 45compare | Compare with server dialog: open → first change shown, 5,000-line bound procedure, one line changed | `pnpm bench -- --editor-ui`: `window.__bench.compareOpen`, 20 dialogs, each from `ask({ kind: "diff" })` to the frame after the counter reads "Change 1 of 1". The server's read is left out (a `meta.definition`, as Modify's: #12's read) | p95 ≤ 400 ms (set from the first measurements, 2026-12-21). Measured 2026-12-21 (same file): p95 133 ms, median 62 ms; with the fixture's containers running, 401–488 ms (median 222 ms) on the same code |
 | 4 | Tier-1 completion latency | keystroke → popup items ready | p95 ≤ 5 ms |
 | 4b | Tier-1 completion on a 5,000-table schema (21 columns each, 3,000 FKs), `FROM \|` and `JOIN \|` (completion audit 2026-11-25, H9) | `perf.test.ts` "5,000-table schema", every engine (Vitest; the suite counts what a keystroke reads of the schema, `QUERITHM_PERF_STRICT=1` asserts the p95 too — under a full suite's load the p95 of a 2 ms case swung to 18.8 ms; §16 "Timing tests that count work"), 150 runs; the same through an esbuild bundle under node, 200 runs — `pnpm bench -- --tier1` (metric `4b`, also in a plain `pnpm bench`, so the 20 % rule covers it; review 2026-11-25: nothing asserted the p95 before; first run, busy machine: p95 4.58 ms worst case, T-SQL `FROM \|`, others 1.96–3.47 ms). Measured 2026-11-25 on this machine with sidecar builds running: SQL Server median 1.27 ms, p95 2.14 ms; every engine p95 1.71–3.45 ms; strict mode passed three runs of three. Before: median 4.98 ms, p95 12.33 ms (the morning's build), 14.2–15.7 / 19.6–25.8 ms at HEAD 862c72d. Profile before (1,500 calls, 9,596 ms): ranking 28 %, GC 20.5 %, building every object's item 11.6 %; after (2,197 ms): items built for the kept 500 only, numeric sort keys, FKs looked up per table | p95 ≤ 5 ms (as #4) — met |

@@ -539,6 +539,21 @@ public sealed class PostgresProvider : IDbProvider
 
     public string? CurrentDatabase(DbConnection connection) => connection.Database;
 
+    public SessionTrace LeavesOnSession(string text) => PgSessionTrace.Read(text, cockroach: false);
+
+    /// <summary>
+    /// DISCARD ALL: settings go back to what they were at sign-in (the login's own and the connection string's included), role and
+    /// session authorization too; temporary tables, prepared statements, cursors, LISTEN and session advisory locks go. The
+    /// provider sets nothing of its own on a connection.
+    /// </summary>
+    public async Task<bool> ResetAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "DISCARD ALL";
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
     public string ServerVersion(DbConnection connection) => $"PostgreSQL {((NpgsqlConnection)connection).PostgreSqlVersion}";
 
     public Task<int?> GetSpidAsync(DbConnection connection, CancellationToken ct) => Task.FromResult<int?>(((NpgsqlConnection)connection).ProcessID);
