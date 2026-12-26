@@ -1,5 +1,4 @@
 using System.Data.Common;
-using System.Globalization;
 using Querithm.Contract;
 using Querithm.Contract.Providers;
 
@@ -29,11 +28,28 @@ public sealed class SqlServerTransactions : SqlTransactionControl
     protected override string RollbackToSavepointSql(string name) => $"ROLLBACK TRANSACTION {name}";
     protected override string? ReleaseSavepointSql(string name) => null;
 
-    public override async Task<TxState> StateAsync(DbConnection connection, CancellationToken ct)
+    /// <summary>
+    /// A connection under SET NOEXEC, PARSEONLY or FMTONLY (or SHOWPLAN_…) passes over Querithm's own statements as well: a
+    /// question then has no answer, or a plan for one. That says nothing about the transaction (it was read as none, and the
+    /// connection went back to the pool with one open).
+    /// </summary>
+    public override async Task<TxState> StateAsync(DbConnection connection, CancellationToken ct) =>
+        await AnswerAsync(connection, "SELECT @@TRANCOUNT", ct).ConfigureAwait(false) switch { > 0 => TxState.Open, 0 => TxState.None, _ => TxState.Unknown };
+
+    internal const string CommitSkipped =
+        "The server passed over the COMMIT, so nothing was committed and the transaction is still as it was: SET NOEXEC, PARSEONLY, FMTONLY or a SHOWPLAN option is ON on this tab. Turn it OFF (for example SET NOEXEC OFF), then commit again.";
+
+    /// <summary>The COMMIT answers behind itself in its own round trip: passed over, it gives no error (measured), and no answer either.</summary>
+    public override async Task CommitAsync(DbConnection connection, CancellationToken ct)
+    {
+        if (await AnswerAsync(connection, $"{CommitSql}; SELECT 1", ct).ConfigureAwait(false) != 1) throw new InvalidOperationException(CommitSkipped);
+    }
+
+    /// <summary>The number the server answered; null when it did not run the statement.</summary>
+    static async Task<int?> AnswerAsync(DbConnection connection, string sql, CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();
-        cmd.CommandText = "SELECT @@TRANCOUNT";
-        var n = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
-        return n > 0 ? TxState.Open : TxState.None;
+        cmd.CommandText = sql;
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as int?;
     }
 }
