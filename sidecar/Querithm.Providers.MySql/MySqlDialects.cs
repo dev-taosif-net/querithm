@@ -572,11 +572,10 @@ public class MySqlDataCompare : IDataCompareDialect
     {
         var query = MySqlSplitter.Split(sql).Find(st => st.Tokens.Exists(t => !t.IsTrivia && t.Text != ";"));
         if (query == null) return ("", sql);
-        var code = query.Tokens.FindAll(t => !t.IsTrivia);
-        // As a run would send it, with the marks of a versioned comment at its ends.
-        if (code[^1].Text != ";") return ("", sql[query.Start..query.End]);
-        while (code[^1].Text == ";") code.RemoveAt(code.Count - 1); // under a DELIMITER of its own
-        return ("", sql[code[0].Offset..(code[^1].Offset + code[^1].Length)]);
+        // As a run would send it, with the marks of a versioned comment at its ends. (A ';' of its own: under another DELIMITER.)
+        var last = query.Tokens.FindLast(t => !t.IsTrivia && t.Text != ";");
+        var mark = query.Tokens.Find(t => t.Offset > last.Offset && t.Kind == MySqlTokenKind.Comment && MySqlTokenizer.IsExecutableMark(sql, t));
+        return ("", sql[query.Start..(last.Offset + last.Length)] + (mark.Text == "*/" ? " */" : ""));
     }
 
     public virtual string IsolationHint =>

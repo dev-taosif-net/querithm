@@ -148,12 +148,15 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// a statement before the SET can shift every uniform reading's quotes so that none sees what follows. Such a SET (and
     /// a change of the client character set) is therefore a finding of its own, <c>readingChanged</c>.
     /// </summary>
-    public Classification Classify(string text)
+    public Classification Classify(string text) => Classify(text, sent: true);
+
+    /// <param name="sent">The batches of this reading are what the server gets. False where another service cuts the text and asks for the findings only.</param>
+    internal Classification Classify(string text, bool sent)
     {
         // One memo per top-level call (the reading is synchronous, so it stays on this thread).
         var outer = t_dynamicMemo == null;
         if (outer) t_dynamicMemo = [];
-        try { return ClassifyAll(text, _mode, 0, false); }
+        try { return ClassifyAll(text, _mode, 0, false, sent); }
         finally { if (outer) t_dynamicMemo = null; }
     }
 
@@ -175,7 +178,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// or EXECUTE IMMEDIATE literal holds is read this way too, not in its statement's reading only — its unescaped
     /// <c>/\*!99999 WHERE 1 */</c> is a gated comment the outer text never showed.
     /// </summary>
-    static Classification ClassifyAll(string text, MySqlLexMode primaryMode, int depth, bool flagReadingChanges)
+    static Classification ClassifyAll(string text, MySqlLexMode primaryMode, int depth, bool flagReadingChanges, bool sent = false)
     {
         var lineAt = LineIndex(text);
         var mayMisread = !ReadsTheSameInEveryMode(text);
@@ -183,8 +186,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // mysqldump file sets SQL_MODE inside /*!40101 … */).
         var modeMatters = flagReadingChanges || SqlModeMatters(text);
         // The batches are the primary reading's, and only the text of the call itself is sent in batches.
-        var delimiters = new List<string>(); // what ends each batch in the editor
-        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent: depth == 0, delimiters: delimiters);
+        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent);
         if (!mayMisread) return primary;
         var findings = primary.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(Key));
@@ -203,12 +205,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                     findings.Add(f with { Description = f.Description + OtherReading(mode) });
         }
         // The gated comments of one part, read by itself once per version it names.
-        void ReadGates(int start, int end, MySqlLexMode m, string delimiter)
+        void ReadGates(int start, int end, MySqlLexMode m)
         {
             var part = text[start..end];
             if (!MySqlTokenizer.HasGatedComment(part)) return;
             int PartLine(int offset) => lineAt(start + offset);
-            foreach (var gate in GateReadings(part, m, perVersion: true)) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth, delimiter: delimiter), gate);
+            foreach (var gate in GateReadings(part, m, perVersion: true)) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth, alone: true), gate);
             var (mysql, maria) = MySqlTokenizer.GateVersions(part);
             if ((mysql.Count > MaxGateVersions || maria.Count > MaxGateVersions) && seen.Add(("unparsed", lineAt(start), "")))
                 findings.Add(new DestructiveFinding
@@ -231,9 +233,9 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 if (seams == null || seams.Hold(b.StartOffset, b.Length) || alone.Contains((b.Index, mode with { CodeUpTo = int.MaxValue, MariaDb = false }))) continue;
                 var part = text.Substring(b.StartOffset, b.Length);
                 if (ReadsTheSameInEveryMode(part)) continue;
-                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth, delimiter: delimiters[b.Index]), mode);
+                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth, alone: true), mode);
                 if (!mode.AllCode) continue;
-                ReadGates(b.StartOffset, b.StartOffset + b.Length, mode, delimiters[b.Index]);
+                ReadGates(b.StartOffset, b.StartOffset + b.Length, mode);
                 alone.Add((b.Index, mode));
             }
         }
@@ -246,7 +248,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 // skipped gates can only change a statement from within: it is read once per version it holds, not the whole
                 // text once per version in it.
                 foreach (var st in MySqlSplitter.Split(text, m))
-                    if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m, st.Delimiter);
+                    if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m);
             }
         if (TooManyGates(text))
             findings.Add(new DestructiveFinding
@@ -353,10 +355,9 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// <param name="flagReadingChanges">Report <c>readingChanged</c>: only when the text has characters the readings differ on.</param>
     /// <param name="sent">The batches of this reading are what the server gets.</param>
     /// <param name="seams">Takes where this reading stands between two statements.</param>
-    /// <param name="delimiter">What ends a statement at the start of the text: a routine from a <c>DELIMITER $$</c> script is one to its end.</param>
-    /// <param name="delimiters">Takes what ends each batch.</param>
+    /// <param name="alone">The text is one batch, read as the server gets it: without the client's DELIMITER, so a routine is one statement to its end.</param>
     static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth, bool sent = false,
-        MySqlSplitter.Seams? seams = null, string delimiter = ";", List<string>? delimiters = null)
+        MySqlSplitter.Seams? seams = null, bool alone = false)
     {
         var nesting = 0; // SET STATEMENT … FOR / ANALYZE / EXPLAIN ANALYZE inside each other
         var destructive = new List<DestructiveFinding>();
@@ -364,12 +365,11 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         string? refusal = null, use = null;
         bool ddl = false, begins = false, ends = false;
         var prepared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var st in MySqlSplitter.Split(text, mode, delimiter, seams))
+        foreach (var st in MySqlSplitter.Split(text, mode, alone ? "" : ";", seams))
         {
             var code = st.Tokens.Where(t => !t.IsTrivia).ToList();
             if (code.Count == 0) continue;
             if (sent && st.CutsGate) refusal ??= CutGateRefusal;
-            delimiters?.Add(st.Delimiter);
             // Token lines count from where each statement was tokenized: lines are taken from offsets in the whole text.
             var startLine = lineAt(st.Start);
             batches.Add(new BatchInfo

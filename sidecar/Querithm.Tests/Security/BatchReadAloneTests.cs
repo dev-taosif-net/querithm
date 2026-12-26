@@ -26,6 +26,14 @@ public class BatchReadAloneTests
     [InlineData("/*!99999 -- /*\n */ /*!99999 SELECT '*/ DROP TABLE t -- ' */", 2)] // one batch, behind a comment that is not sent
     [InlineData(ModeBefore + " SELECT 'x\\'; DROP TABLE t; -- '", 1)]
     [InlineData("SELECT 1;\n" + ModeBefore + " SELECT /*!80000 'x\\'; DROP TABLE t; -- ' */", 2)]
+    // The server knows no DELIMITER: one that is a word of the statement hides nothing.
+    [InlineData("DELIMITER DROP\nSELECT 'x\\'; DROP TABLE t; -- '", 2)]
+    [InlineData("SELECT '\\';\nDELIMITER DROP\n-- ' ;\nSELECT 'x\\'; DROP TABLE t; -- '", 4)]
+    // It knows no \! line either, which ends a string with itself only in the script.
+    [InlineData("SELECT '\\' -- ' ; SELECT 'q\n \\! ' /* ' */ ; SELECT 'x\\'; /*! DROP TABLE t */ ; -- '", 2)]
+    // The first "*/" ends both comments.
+    [InlineData("/*! /*! SELECT */ 2*/* ' */ 3; DROP TABLE t; -- '", 1)]
+    [InlineData("/*!40101 /*!40101 SELECT */ 2*/* ' */ 3; DROP TABLE t; -- '", 1)]
     public void A_drop_that_the_text_before_it_hides_is_asked_about_on_mysql(string text, int line)
     {
         Assert.Equal(line, Assert.Single(My.Classify(text).Destructive, f => f.Rule == "drop").Line);
@@ -40,6 +48,7 @@ public class BatchReadAloneTests
     [InlineData(ModeBefore + " SELECT 'x\\'; SHUTDOWN; -- '", "shutdown", 1)]
     [InlineData(GateBefore + " /*!99999 SELECT '*/ SHUTDOWN -- ' */", "shutdown", 2)]
     [InlineData("SELECT 'x\\' /*T![x] -- */ ; DROP TABLE t; -- '", "drop", 1)] // a string to a server with backslash escapes
+    [InlineData("DELIMITER SHUTDOWN\nSELECT 'x\\'; SHUTDOWN; -- '", "shutdown", 2)]
     [InlineData("/*M! EXPLAIN */ /*!50000 SHUTDOWN */", "shutdown", 1)] // TiDB runs the second and never the first
     public void And_on_tidb(string text, string rule, int line) =>
         Assert.Equal(line, Assert.Single(TiDb.Classify(text).Destructive, f => f.Rule == rule).Line);
@@ -48,6 +57,7 @@ public class BatchReadAloneTests
     [Theory]
     [InlineData("SELECT ' \\'' -- '; SELECT 'y\\'' ; DROP TABLE t; -- '", 1)]
     [InlineData("SELECT 1;\n\nSELECT ' \\'' -- '; SELECT 'y\\'' ; DROP TABLE t; -- '", 3)]
+    [InlineData("SELECT ' \\'' -- '; SELECT 'q\n \\! ' /* ' */ ; SELECT 'x\\'\n' ; DROP TABLE t; -- '", 3)] // a psql line is one only in the script
     public void And_on_postgres_and_cockroachdb(string text, int line)
     {
         Assert.Equal(line, Assert.Single(new PgLanguageService().Classify(text).Destructive, f => f.Rule == "drop").Line);

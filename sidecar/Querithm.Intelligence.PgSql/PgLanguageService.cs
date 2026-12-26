@@ -51,9 +51,9 @@ public sealed class PgLanguageService : IDialectService
         var seen = new HashSet<(string, int, string)>(findings.Select(f => (f.Rule, f.Line, f.Statement)));
         bool ddl = standard.HasDdl, begins = standard.BeginsTransaction, ends = standard.EndsTransaction;
         // The text, or a part of it that starts so many lines below its top, with the setting off. Gives its batches.
-        BatchInfo[] Other(string part, int above)
+        BatchInfo[] Other(string part, int above, List<PgToken> tokens)
         {
-            var other = Classify(part, PgTokenizer.Script(part, standardStrings: false), standardStrings: false, flagReadingChanges: true, code: [], _cockroach);
+            var other = Classify(part, tokens, standardStrings: false, flagReadingChanges: true, code: [], _cockroach);
             ddl |= other.HasDdl;
             begins |= other.BeginsTransaction;
             ends |= other.EndsTransaction;
@@ -62,14 +62,17 @@ public sealed class PgLanguageService : IDialectService
                     findings.Add(f with { Line = f.Line + above, Description = f.Description + " The text reads this way when the session has standard_conforming_strings off." });
             return other.Batches;
         }
-        var whole = Other(text, 0).Select(b => (b.StartOffset, b.Length)).ToHashSet();
+        var reading = PgTokenizer.Script(text, standardStrings: false);
+        var whole = Other(text, 0, reading).Select(b => (b.StartOffset, b.Length)).ToHashSet();
         // The server gets each batch by itself. In that reading of the whole text a comment or a string before it may run on into
         // it and hide what the server will run (review 2026-12-26), so it is read as it is sent too.
+        // Where that reading has a psql line, the same bounds prove nothing: a string ends with such a line, and the server knows none.
+        if (reading.Exists(ClientLines.IsBackslash)) whole.Clear();
         foreach (var b in standard.Batches)
         {
             if (whole.Contains((b.StartOffset, b.Length)) || b.Length == text.Length) continue;
             var part = text.Substring(b.StartOffset, b.Length);
-            if (part.Contains('\\')) Other(part, b.StartLine - 1);
+            if (part.Contains('\\')) Other(part, b.StartLine - 1, PgTokenizer.Script(part, standardStrings: false));
         }
         return standard with { Destructive = findings.ToArray(), HasDdl = ddl, BeginsTransaction = begins, EndsTransaction = ends };
     }

@@ -44,7 +44,7 @@ public sealed class TiDbLanguageService : IDialectService
         {
             if (HasTiDbComment(part))
             {
-                var other = _plain.Classify(part);
+                var other = _plain.Classify(part, sent: false);
                 refusal ??= other.Refusal;
                 ddl |= other.HasDdl;
                 begins |= other.BeginsTransaction;

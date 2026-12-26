@@ -88,6 +88,11 @@ public class MySqlVersionedCommentTests
         Assert.Contains("Give each statement its own comment", TiDb.Classify(text.Replace("/*!40101", "/*!80000")).Refusal);
     }
 
+    /// <summary>TiDB runs /*!80000 whatever its version, so nothing here is cut off, whatever other comment the script has.</summary>
+    [Fact]
+    public void A_tidb_comment_elsewhere_refuses_nothing() =>
+        Assert.Null(TiDb.Classify("/*!80000 SELECT 1; SELECT 2 */; CREATE TABLE t (id INT) /*T! SHARD_ROW_ID_BITS=4 */").Refusal);
+
     [Fact]
     public void A_prepared_text_is_sent_whole_and_not_refused() =>
         Assert.Null(My.Classify("PREPARE s FROM '/*!50000 SELECT 1; */';").Refusal);

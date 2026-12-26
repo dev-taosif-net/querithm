@@ -62,6 +62,7 @@ public static class MySqlTokenizer
     /// <summary>What lexing carries from one statement to the next: the executable comments still open, and the client's line it is on.</summary>
     public sealed class LexState
     {
+        /// <summary>How many "/*!" stand open. The first "*/" ends them all: MySQL, MariaDB and TiDB keep one flag, not a count.</summary>
         public int InExecutable;
         /// <summary>The mysql client's lines. A ';' in a body kept whole by a DELIMITER starts no statement of the script's.</summary>
         internal readonly ClientLines Lines = new(ClientSyntax.MySql);
@@ -94,7 +95,7 @@ public static class MySqlTokenizer
             else if (st.InExecutable > 0 && c == '*' && At(s, i + 1) == '/')
             {
                 i += 2;
-                st.InExecutable--;
+                st.InExecutable = 0;
                 kind = MySqlTokenKind.Comment; // the executable comment's closing marker
             }
             else if (c == '#' || (c == '-' && At(s, i + 1) == '-' && (i + 2 >= s.Length || DashCommentEnd(s[i + 2]))))
@@ -291,6 +292,9 @@ public static class MySqlTokenizer
     internal static bool RunsOnSomeOnly(string s, int i, bool tidb) =>
         Executable(s, i, tidb) is { } e && (e.Maria || (tidb ? At(s, i + 2) == 'T' && At(s, i + 4) == '[' : e.Version > 40101));
 
+    /// <summary>The comment token of a reading that runs every executable comment is a mark of one: "/*!" or the "*/" that ends it.</summary>
+    public static bool IsExecutableMark(string s, MySqlToken t) => t.Text == "*/" || Executable(s, t.Offset) != null;
+
     /// <summary>The text holds a version-gated executable comment (a character check, so a reading is added at most needlessly).</summary>
     public static bool HasGatedComment(string s)
     {
@@ -318,15 +322,19 @@ public static class MySqlTokenizer
                 continue;
             }
             if (open.Count == 0) continue;
-            var top = open.Pop();
             if (t.Kind == MySqlTokenKind.Comment && t.Text == "*/")
             {
-                var line = 0;
-                var commentEnd = SkippedEnd(s, Executable(s, top.Offset, mode.TiDb)!.Value.End, ref line);
-                if ((top.Maria || top.Version != null) && (top.Risky || top.Parens != 0 || commentEnd != t.Offset + 2)) result.Add((top.Maria, top.Version));
-                if (open.Count > 0) { var outer = open.Pop(); open.Push(outer with { Risky = true }); } // nested executable comments
+                var nested = open.Count > 1; // it ends them all, unless the server skips an inner one
+                foreach (var m in open)
+                {
+                    if (!m.Maria && m.Version == null) continue;
+                    var line = 0;
+                    if (nested || m.Risky || m.Parens != 0 || SkippedEnd(s, Executable(s, m.Offset, mode.TiDb)!.Value.End, ref line) != t.Offset + 2) result.Add((m.Maria, m.Version));
+                }
+                open.Clear();
                 continue;
             }
+            var top = open.Pop();
             if (t.IsP("(")) top.Parens++;
             else if (t.IsP(")")) top.Parens--;
             else if (t.IsP(";") || (t.Kind == MySqlTokenKind.Comment && !t.Text.StartsWith("/*!", StringComparison.Ordinal)) || t.Kind == MySqlTokenKind.Hint
@@ -439,11 +447,13 @@ public static class MySqlSplitter
 
     /// <summary>
     /// Where a reading of the whole text stands between two statements. A part that begins and ends there is read the same by
-    /// itself; any other may read otherwise, since a comment or a string runs on over one of its ends.
+    /// itself, unless something of the client's stands in it: the server knows no <c>DELIMITER</c> and no <c>\!</c> line.
+    /// Any other part may read otherwise, since a comment or a string runs on over one of its ends.
     /// </summary>
     public sealed class Seams
     {
         readonly HashSet<int> _starts = [], _ends = [];
+        readonly List<int> _client = []; // ascending
         internal void Start(int offset) => _starts.Add(offset);
         /// <summary>A statement ends behind its last code, or behind any blank or comment after that.</summary>
         internal void End(List<MySqlToken> taken)
@@ -454,10 +464,21 @@ public static class MySqlSplitter
                 if (!taken[i].IsTrivia) break;
             }
         }
-        public bool Hold(int offset, int length) => _starts.Contains(offset) && _ends.Contains(offset + length);
+        /// <summary>A DELIMITER line, a delimiter other than ";", or a token on one of the client's lines.</summary>
+        internal void Client(int offset) => _client.Add(offset);
+        public bool Hold(int offset, int length)
+        {
+            if (!_starts.Contains(offset) || !_ends.Contains(offset + length)) return false;
+            var next = _client.BinarySearch(offset);
+            if (next < 0) next = ~next;
+            return next == _client.Count || _client[next] >= offset + length;
+        }
     }
 
-    /// <param name="delimiter">What ends a statement at the start of the text: ";", unless the text is a later part of a script.</param>
+    /// <param name="delimiter">
+    /// What ends a statement at the start of the text: ";", unless the text is a later part of a script. Empty for a batch as the
+    /// server gets it: one statement here, whatever ";" or DELIMITER line is in it (<see cref="MySqlLanguageService.ServerStatements"/> cuts it).
+    /// </param>
     /// <param name="seams">Takes where this reading stands between two statements.</param>
     public static List<Statement> Split(string text, MySqlLexMode? mode = null, string delimiter = ";", Seams? seams = null)
     {
@@ -468,6 +489,8 @@ public static class MySqlSplitter
         var lexState = new MySqlTokenizer.LexState();
         var reading = mode ?? MySqlLexMode.Default;
         var open = new List<(int Mark, bool SomeOnly)>(); // the executable comments the lexer stands in, outermost first
+        var gate = int.MaxValue; // the first of them that only some servers run
+        var client = delimiter.Length > 0;
         while (pos < text.Length)
         {
             Tier2Cancellation.Check(statements++);
@@ -476,7 +499,7 @@ public static class MySqlSplitter
             // rest of the line was cut out and trimmed for every statement, so 100,000 statements on one line allocated
             // the line 100,000 times; and a DELIMITER after a statement on the same line counted, which the mysql client
             // does not do. Now the text is only compared in place, at a line start.
-            if (LineStartsAt(text, pos))
+            if (client && LineStartsAt(text, pos))
             {
                 var lead = pos;
                 while (lead < text.Length && text[lead] is ' ' or '\t' or '\r') lead++;
@@ -486,6 +509,7 @@ public static class MySqlSplitter
                     if (lineEnd < 0) lineEnd = text.Length;
                     var d = text[(lead + 9)..lineEnd].Trim();
                     if (d.Length > 0) delimiter = d;
+                    seams?.Client(lead);
                     pos = Math.Min(text.Length, lineEnd + 1);
                     continue;
                 }
@@ -502,17 +526,23 @@ public static class MySqlSplitter
             {
                 var abs = t;
                 if (!startedCode && open.Count == 0) seams?.Start(t.Offset);
+                if (lexState.Lines.Holds(t.Offset)) seams?.Client(t.Offset);
                 // Only the lexer knows whether "/*!" and "*/" are marks here.
-                if (lexState.InExecutable > open.Count) open.Add((t.Offset, MySqlTokenizer.RunsOnSomeOnly(text, t.Offset, reading.TiDb)));
+                if (lexState.InExecutable > open.Count)
+                {
+                    open.Add((t.Offset, MySqlTokenizer.RunsOnSomeOnly(text, t.Offset, reading.TiDb)));
+                    if (open[^1].SomeOnly) gate = Math.Min(gate, t.Offset);
+                }
                 else if (lexState.InExecutable < open.Count)
                 {
-                    (closed ??= []).Add((open[^1].Mark, t.Offset, t.Offset + t.Length, open[^1].SomeOnly));
-                    open.RemoveAt(open.Count - 1);
+                    foreach (var m in open) (closed ??= []).Add((m.Mark, t.Offset, t.Offset + t.Length, m.SomeOnly));
+                    open.Clear();
+                    gate = int.MaxValue;
                 }
                 if (!t.IsTrivia && !startedCode)
                 {
                     startedCode = true;
-                    if (t.Is("DELIMITER") && LineStartsAt(text, abs.Offset)) { command = abs.Offset; break; }
+                    if (client && t.Is("DELIMITER") && LineStartsAt(text, abs.Offset)) { command = abs.Offset; break; }
                 }
                 // The delimiter may end a word ("END$$") or sit inside an operator run; never inside a string or identifier.
                 // It may also run on past the token: mysqldump's ";;" is two ';' tokens.
@@ -521,6 +551,7 @@ public static class MySqlSplitter
                 {
                     if (at > 0) taken.Add(abs with { Length = at, Text = t.Text[..at] });
                     end = abs.Offset + at;
+                    if (delimiter != ";") seams?.Client(abs.Offset + at);
                     break;
                 }
                 taken.Add(abs);
@@ -531,6 +562,7 @@ public static class MySqlSplitter
                 var nl = text.IndexOf('\n', c);
                 var d = text[(c + "DELIMITER".Length)..(nl < 0 ? text.Length : nl)].Trim();
                 if (d.Length > 0) delimiter = d;
+                seams?.Client(c);
                 pos = nl < 0 ? text.Length : nl + 1;
                 continue;
             }
@@ -540,7 +572,9 @@ public static class MySqlSplitter
             if (code.Count > 0)
             {
                 int first = code[0].Offset, last = code[^1].Offset, from = first, to = last + code[^1].Length;
-                var cuts = open.Exists(m => m.Mark < last && (m.SomeOnly || m.Mark > first));
+                var inner = open.Count - 1; // the innermost that begins before the last code
+                while (inner >= 0 && open[inner].Mark > last) inner--;
+                var cuts = inner >= 0 && (open[inner].Mark > first || gate < last);
                 foreach (var m in closed ?? [])
                 {
                     if (m.Mark < pos) { cuts |= m.Close > first && (m.SomeOnly || m.Close < last); continue; } // an earlier statement opened it
@@ -557,7 +591,7 @@ public static class MySqlSplitter
     /// <summary>Where in the token the delimiter starts (compared with the text, so it may run past the token), or -1.</summary>
     static int DelimiterAt(string text, MySqlToken t, string delimiter)
     {
-        if (delimiter.Length == 1) return t.Text.IndexOf(delimiter[0]);
+        if (delimiter.Length < 2) return delimiter.Length == 0 ? -1 : t.Text.IndexOf(delimiter[0]);
         for (var k = 0; k < t.Length; k++)
             if (string.CompareOrdinal(text, t.Offset + k, delimiter, 0, delimiter.Length) == 0) return k;
         return -1;
