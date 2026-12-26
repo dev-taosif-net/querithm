@@ -784,6 +784,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             yield return row;
             if (entry != null) entry.Waiting = false; // not in a finally: after a failed read, what is left is this side's own end
         }
+        if (entry != null) entry.Waiting = true; // read to its end, or empty: the merge asks the other side now
     }
 
     /// <summary>

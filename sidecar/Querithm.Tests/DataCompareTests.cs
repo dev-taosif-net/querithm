@@ -714,7 +714,9 @@ public class DataCompareTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_read_that_waits_for_the_stuck_other_side_keeps_its_connection(bool rollbackHangs)
+    [InlineData(false, 1)] // read to its end, it waits too
+    [InlineData(false, 0)]
+    public async Task A_read_that_waits_for_the_stuck_other_side_keeps_its_connection(bool rollbackHangs, int rows = 2)
     {
         var (sourceRead, targetStuck) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
         Fakes.FakeDbConnection? mine = null, stuck = null;
@@ -724,7 +726,7 @@ public class DataCompareTests
             {
                 mine = cmd.Fake;
                 sourceRead.TrySetResult();
-                return Table([["1", "v"], ["2", "v"]]);
+                return Table([.. new[] { "1", "2" }.Take(rows).Select(k => new[] { k, "v" })]);
             }
             stuck = cmd.Fake;
             targetStuck.TrySetResult();
