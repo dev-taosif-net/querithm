@@ -326,7 +326,7 @@ public sealed class SshTunnelLossTests
     public async Task A_server_the_ssh_server_does_reach_keeps_the_drivers_reason()
     {
         await using var h = new TestHost();
-        h.Services.Sessions.TunnelProbeLimit = TimeSpan.FromMilliseconds(300);
+        h.Services.Sessions.TunnelProbeLimit = TestTime.Of(TimeSpan.FromMilliseconds(300));
         using var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         server.Start();
         var came = 0;
@@ -343,6 +343,7 @@ public sealed class SshTunnelLossTests
         var test = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind(Engine.Pg), Secret = "x" });
         Assert.False(test.Ok);
         Assert.DoesNotContain("The SSH server may not reach", test.Error);
+        for (var i = 0; i < 500 && Volatile.Read(ref came) < 2; i++) await Task.Delay(10); // the probe came, too: a busy computer accepts it late
         Assert.Equal(2, came);
     }
 

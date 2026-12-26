@@ -774,7 +774,11 @@ public sealed class ExecutionService : IAsyncDisposable
             }));
 
             var (before, after) = session.Provider.SessionOptionsSql(exec.Options);
-            if (before != null) await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
+            if (before != null)
+            {
+                conn.WillLeave(session.Id, Contract.Providers.SessionTrace.Perhaps); // a run cut short may leave them on (§6 rule 8)
+                await ExecuteNonQueryAsync(conn.Db, before, ct).ConfigureAwait(false);
+            }
             // Phase D4: server output follows the session (the run option sets it), whichever connection this run borrowed.
             if (exec.Options.ServerOutput is { } so) session.ServerOutput = so;
             var toggles = classification.ServerOutput ?? [];

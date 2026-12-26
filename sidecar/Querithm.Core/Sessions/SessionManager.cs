@@ -1273,9 +1273,12 @@ public sealed class SessionManager : IAsyncDisposable
             if (s.Closed) throw;
             var cancelled = ex is OperationCanceledException || ct.IsCancellationRequested;
             var open = conn.OpenAfter(ex);
-            // An error the server gave may have ended the transaction (a deadlock's victim); any other left it alone, and may mean
-            // that the connection is not Querithm's to ask right now (Npgsql's "a command is already in progress").
-            if (open && !guarded && !cancelled && !s.Provider.OutcomeKnown(ex)) throw;
+            // The server or the driver may have ended the transaction with the read: a deadlock's victim, or SqlClient's own
+            // time limit under XACT_ABORT ON. Any other error left it alone, and may mean that the connection is not
+            // Querithm's to ask right now. Npgsql gives that one ("a command is already in progress") as a database error too:
+            // there, where a savepoint would have guarded the read, only the server's own answer counts.
+            var ended = s.Provider.OutcomeKnown(ex) || (ex is System.Data.Common.DbException && !tx.Traits.FailedStatementAbortsTransaction);
+            if (open && !guarded && !cancelled && !ended) throw;
             using var limit = Cleanup.Start();
             var undone = !guarded;
             if (open && guarded)

@@ -1208,33 +1208,40 @@ public class CancelRecoveryTests
     }
 
     /// <summary>
-    /// A read on the tab's connection that failed without a cancel. An error of the server may have ended the transaction (a deadlock's victim);
-    /// one of the driver's own, "a command is already in progress", means that the tab's query has the connection, and nothing is asked on it.
+    /// A read on the tab's connection that failed without a cancel. The server may have ended the transaction with it (a deadlock's victim), or
+    /// the driver (SqlClient's time limit, whose stop rolls back under XACT_ABORT ON): it is asked. "A command is already in progress" means
+    /// that the tab's query has the connection, and nothing is asked on it; Npgsql gives that as a database error, the other drivers do not.
     /// </summary>
     [Theory]
-    [InlineData("40P01", true)]
-    [InlineData(null, false)]
-    public async Task A_read_that_failed_asks_for_the_transaction_only_when_the_server_answered(string? state, bool asks)
+    [InlineData(false, "the server's error", true)]
+    [InlineData(false, "the driver's time limit", true)]
+    [InlineData(false, "busy", false)]
+    [InlineData(true, "the server's error", true)]
+    [InlineData(true, "busy", false)]
+    public async Task A_read_that_failed_asks_for_the_transaction_unless_the_connection_is_busy(bool pg, string how, bool asks)
     {
         await using var rig = new Rig();
+        if (pg) rig.Provider.Transactions = new FakePgTransactions();
         var s = rig.Open();
         await rig.Sessions.TxAsync(s.Id, "begin", default);
         var stateReads = 0;
         rig.Provider.Handler = (cmd, _) =>
         {
-            if (cmd.CommandText == "SELECT @@TRANCOUNT") stateReads++;
+            if (cmd.CommandText.StartsWith("SAVEPOINT", StringComparison.Ordinal)) return Task.FromException<FakeResult>(new ReadError(null)); // so nothing guards the read
+            if (cmd.CommandText is "SELECT @@TRANCOUNT" or "SELECT pg_current_xact_id_if_assigned()") stateReads++;
             return Task.FromResult(FakeResult.None);
         };
+        Exception error = how == "busy" && !pg ? new InvalidOperationException("already in use") : new ReadError(how == "the server's error" ? "40P01" : null);
         Task<int> Read()
         {
-            if (state != null) ((FakeDbConnection)s.Pinned!.Db).TxDepth = 0; // the server rolled it back
-            return Task.FromException<int>(new ReadError(state));
+            if (asks) ((FakeDbConnection)s.Pinned!.Db).TxDepth = 0; // rolled back
+            return Task.FromException<int>(error);
         }
         var why = await Assert.ThrowsAnyAsync<Exception>(() => rig.Sessions.PinnedReadAsync(s, s.Pinned!, Read, CancellationToken.None));
         Assert.Equal(asks, stateReads > 0);
         Assert.Equal(asks ? TxState.None : TxState.Open, s.TxState);
         if (asks) Assert.Contains("the transaction that was open on this tab has ended", Assert.IsType<QuerithmException>(why).Message);
-        else Assert.IsType<ReadError>(why);
+        else Assert.Same(error, why);
     }
 
     /// <summary>

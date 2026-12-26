@@ -477,7 +477,8 @@ public sealed class FakeDbProvider : IDbProvider
     public bool ConnectionGone(Exception ex) => ConnectionGoneImpl?.Invoke(ex) ?? false;
     public Func<Exception, bool>? OutcomeUnknownImpl { get; set; }
     public bool OutcomeUnknown(Exception ex) => OutcomeUnknownImpl?.Invoke(ex) ?? ex is CommitOutcomeUnknownException;
-    public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => (null, null);
+    public (string? Before, string? After) OptionsSql { get; set; }
+    public (string? Before, string? After) SessionOptionsSql(ExecuteOptions options) => OptionsSql;
     public void AddParameter(DbCommand command, QueryParameter parameter)
     {
         var p = command.CreateParameter();

@@ -376,6 +376,8 @@ public sealed class SessionResetTests
     [InlineData("the reset fails and closes it")]
     [InlineData("the reset is not answered")]
     [InlineData("the question is not answered")]
+    [InlineData("the question is refused")]
+    [InlineData("the question is refused by a connection the driver has yet to close")]
     public async Task A_loss_found_before_a_run_makes_the_pool_ask_the_other_connections(string how)
     {
         using var rig = new PoolRig(max: 2);
@@ -398,7 +400,8 @@ public sealed class SessionResetTests
         if (question)
         {
             rig.Pool.Doubt();
-            rig.Provider.OnValidate = (_, _) => never;
+            rig.Provider.ConnectionGoneImpl = _ => how.Contains("yet to close");
+            rig.Provider.OnValidate = (_, _) => how.Contains("refused") ? Task.FromException(new FakeDbException("a transport-level error has occurred")) : never;
         }
         var got = await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, question ? "a" : "c").WaitAsync(Wait);
         Assert.Equal(1, lost);
@@ -409,6 +412,84 @@ public sealed class SessionResetTests
         Assert.Same(left.Db, Assert.Single(asked));
         rig.Pool.Return(left);
         rig.Pool.Return(got);
+    }
+
+    /// <summary>
+    /// The transaction state is read when a helper gives its connection back. An error there says that the connection is gone before the driver
+    /// closes it (SqlClient does that on another thread): the others are asked all the same.
+    /// </summary>
+    [Fact]
+    public async Task A_loss_found_when_a_connection_comes_back_makes_the_pool_ask_the_others()
+    {
+        using var rig = new PoolRig(max: 2);
+        var (first, second) = (await rig.Pool.BorrowAsync(null, null, CancellationToken.None), await rig.Pool.BorrowAsync(null, null, CancellationToken.None));
+        rig.Pool.Return(second);
+        var lost = 0;
+        rig.Pool.Lost += () => lost++;
+        rig.Provider.ConnectionGoneImpl = _ => true;
+        rig.Provider.Handler = (cmd, _) => ReferenceEquals(cmd.Fake, first.Db) ? Task.FromException<FakeResult>(new FakeDbException("a transport-level error has occurred")) : Task.FromResult(FakeResult.None);
+        await rig.Pool.ReturnAsync(first).WaitAsync(Wait);
+        Assert.Equal((1, 1), (lost, ((FakeDbConnection)first.Db).DisposeCount));
+        var asked = 0;
+        rig.Provider.OnValidate = (_, _) => { asked++; return Task.CompletedTask; };
+        Assert.Same(second, await rig.Pool.BorrowAsync(null, null, CancellationToken.None).WaitAsync(Wait));
+        Assert.Equal(1, asked);
+        rig.Pool.Return(second);
+    }
+
+    /// <summary>A dead connection whose close hangs: Cancel ends the wait at once, and the slot is free again when the close has ended.</summary>
+    [Fact]
+    public async Task A_tab_cancelled_while_a_dead_connection_closes_goes_at_once()
+    {
+        using var rig = new PoolRig();
+        var dead = await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, "a");
+        rig.Pool.Return(dead);
+        rig.Pool.Doubt();
+        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ((FakeDbConnection)dead.Db).DisposeGate = close;
+        var refused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Provider.OnValidate = (_, _) => { refused.TrySetResult(); return Task.FromException(new FakeDbException("a transport-level error has occurred")); };
+        using var cts = new CancellationTokenSource();
+        var borrow = rig.Pool.BorrowForTabAsync(null, null, cts.Token, "a");
+        try
+        {
+            await refused.Task.WaitAsync(Wait);
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => borrow.WaitAsync(Wait));
+        }
+        finally { close.TrySetResult(); }
+        rig.Pool.Return(await rig.Pool.BorrowForTabAsync(null, null, CancellationToken.None, "a").WaitAsync(Wait)); // the one slot is there
+    }
+
+    /// <summary>
+    /// SQL Server's STATISTICS and actual plan are turned on before a run and off after it. Where turning them off fails, or the run is cut short
+    /// before it, the connection stays on: no other tab gets it, whatever the run's own text leaves.
+    /// </summary>
+    [Theory]
+    [InlineData("after")]
+    [InlineData("before")]
+    public async Task Run_options_that_were_not_turned_off_never_reach_another_tab(string fails)
+    {
+        await using var rig = new Rig("sqlserver", max: 1);
+        rig.Provider.OptionsSql = ("SET STATISTICS IO ON;", "SET STATISTICS IO OFF;");
+        var on = new HashSet<FakeDbConnection>();
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText == "SET STATISTICS IO ON;")
+            {
+                on.Add(cmd.Fake);
+                if (fails == "before") return Task.FromException<FakeResult>(new FakeDbException("stopped after the first option"));
+            }
+            if (cmd.CommandText == "SET STATISTICS IO OFF;") return Task.FromException<FakeResult>(new FakeDbException("time limit"));
+            if (cmd.CommandText.StartsWith("DELETE", StringComparison.Ordinal)) rig.Writes.Enqueue(on.Contains(cmd.Fake) ? "statistics on" : "");
+            return Task.FromResult(FakeResult.None);
+        };
+        var first = rig.Open();
+        var id = rig.Executions.Execute(new QueryExecuteParams { SessionId = first.Id, Sql = "SELECT 1", Options = new ExecuteOptions { NoHistory = true, StatisticsIo = true } }).ExecutionId!;
+        Assert.Equal(fails == "before" ? ExecState.Failed : ExecState.Done, (await rig.Notifier.WaitDone(id, (int)Wait.TotalMilliseconds)).State);
+        Assert.Single(on);
+        rig.Provider.OptionsSql = (null, null);
+        Assert.Equal("", await rig.WriteUnder(rig.Open()));
     }
 
     /// <summary>The order in which a borrower takes idle connections: its own, an untouched one, one that likely holds nothing, and only in a full pool another tab's.</summary>

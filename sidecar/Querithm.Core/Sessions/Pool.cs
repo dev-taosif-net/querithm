@@ -356,6 +356,12 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
             if (!asked.IsCompleted) _ = DiscardAsync(conn);
             throw;
         }
+        catch (Exception ex)
+        {
+            // The simplest question there is was refused: SqlClient says why at once and closes the connection a moment later.
+            if (conn.OpenAfter(ex)) FoundLost(); // a closed one is noticed where it is discarded
+            throw;
+        }
     }
 
     /// <summary>
@@ -428,9 +434,10 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
     /// </summary>
     async Task<PhysicalConnection?> ProbeAsync(PhysicalConnection conn, string? db, bool asOpened, bool fresh, bool reset, CancellationToken ct)
     {
+        // A Cancel does not wait for a close (<see cref="CloseLimit"/>): that goes on, and frees the slot when it ends.
         if (!Alive(conn))
         {
-            await DiscardAsync(conn).ConfigureAwait(false);
+            await DiscardAsync(conn).WaitAsync(ct).ConfigureAwait(false);
             return null;
         }
         try
@@ -446,7 +453,8 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     log.LogInformation("Pool {Key}: stale connection dropped ({Message})", Key, ex.Message);
-                    await DiscardAsync(conn).ConfigureAwait(false);
+                    conn.OpenAfter(ex);
+                    await DiscardAsync(conn).WaitAsync(ct).ConfigureAwait(false);
                     return null;
                 }
             }
@@ -455,7 +463,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
             var unsure = !fresh && !reset && Provider.Traits.DatabaseNotReported;
             if (asOpened && !fresh && !StandsWhereOpened(conn, unsure ? await Provider.ReadDatabaseAsync(conn.Db, ct).ConfigureAwait(false) : Provider.CurrentDatabase(conn.Db)))
             {
-                await DiscardAsync(conn).ConfigureAwait(false);
+                await DiscardAsync(conn).WaitAsync(ct).ConfigureAwait(false);
                 return null;
             }
             if (db != null && !Provider.DatabaseScopedConnections && (unsure ||
@@ -536,6 +544,7 @@ public sealed class Pool(string key, Profile profile, IDbProvider provider, stri
         catch (Exception ex)
         {
             log.LogInformation("Pool {Key}: transaction state or identity unreadable on return, connection dropped ({Message})", Key, ex.Message);
+            conn.OpenAfter(ex);
             state = TxState.Unknown;
         }
         if (state != TxState.None)

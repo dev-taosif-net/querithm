@@ -6,6 +6,7 @@ using Xunit.Abstractions;
 namespace Querithm.Tests;
 
 /// <summary>What a run waits for while its text is read for what it leaves on the connection (ARCHITECTURE §6 rule 8, §14 "Session reset").</summary>
+[Collection("timing")]
 public sealed class SessionTraceCostTests(ITestOutputHelper output)
 {
     const string Line = "SELECT a.id, a.name, b.total FROM sales_orders a JOIN customers b ON b.id = a.customer_id WHERE a.created > '2026-01-01' AND b.name LIKE 'x%' ORDER BY a.id;\n";
@@ -19,7 +20,9 @@ public sealed class SessionTraceCostTests(ITestOutputHelper output)
     [InlineData(Engine.Oracle)]
     public void Reading_the_longest_text_costs_less_than_its_budget(Engine engine)
     {
-        var provider = Querithm.Host.EngineSetup.Providers(Directory.CreateTempSubdirectory("qtrace-").FullName).Single(p => p.Engine == engine);
+        var dir = Directory.CreateTempSubdirectory("qtrace-").FullName;
+        var provider = Querithm.Host.EngineSetup.Providers(dir).Single(p => p.Engine == engine);
+        Directory.Delete(dir, true);
         double Median(int length, int rounds)
         {
             var text = string.Concat(Enumerable.Repeat(Line, Math.Max(1, length / Line.Length)));
