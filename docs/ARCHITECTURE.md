@@ -925,7 +925,9 @@ name; autocommit turned off, or unknown once the transaction from before the run
 statement that commits on some servers or settings only (LOAD INDEX and CACHE INDEX; CockroachDB's DDL in a
 transaction, `autocommit_before_ddl`, and its RELEASE, `force_savepoint_restart`; Oracle's private temporary table
 that stays after a COMMIT, whose CREATE and DROP commit against the documentation, measured on 23.26; a kind of object
-no list of the reader knows; a versioned comment of MySQL that some servers skip); an earlier GO batch that failed; GO
+no list of the reader knows; a versioned comment of MySQL, or a feature's of TiDB, that some servers skip); a batch for
+MySQL, MariaDB or TiDB that shows more when it is read by itself in another way a server may (its sql_mode, version or
+features: `SELECT 'a\'; DELETE …; -- '`), where a write that only that reading shows is a possible one; an earlier GO batch that failed; GO
 n; a syntax error; a transaction state that could not be read. No statement makes it certain again. From there every
 write or possible write of the cut batch is told as "may or may not", a cut batch with a COMMIT says that the commit
 is unknown when anything before it may be in a transaction, and "rolled back" is never said plainly, only "The server

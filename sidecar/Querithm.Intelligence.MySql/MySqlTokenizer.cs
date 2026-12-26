@@ -232,6 +232,18 @@ public static class MySqlTokenizer
         return Math.Min(i, to);
     }
 
+    /// <summary>False for a string or quoted name that the text ends in, or a client's line: no server takes it.</summary>
+    public static bool IsClosed(MySqlToken t, MySqlLexMode mode)
+    {
+        if (t.Kind is not (MySqlTokenKind.String or MySqlTokenKind.QuotedIdent or MySqlTokenKind.Variable)) return true;
+        var quote = t.Kind == MySqlTokenKind.Variable ? 1 : 0; // @'x'
+        var c = At(t.Text, quote);
+        if (c is not ('\'' or '"' or '`')) return true;
+        var line = 0;
+        // Read once more with a sign behind it: a closed one ends before that.
+        return Quoted(t.Text + " ", quote, t.Length + 1, c, !mode.NoBackslashEscapes && (c == '\'' || (c == '"' && !mode.AnsiQuotes)), ref line) == t.Length;
+    }
+
     static char At(string s, int i) => i < s.Length ? s[i] : '\0';
 
     /// <summary>

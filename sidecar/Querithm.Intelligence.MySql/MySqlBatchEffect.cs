@@ -30,21 +30,66 @@ static class MySqlBatchEffect
     public static void Read(string text, MySqlLexMode mode, BatchEffect effect)
     {
         effect.AutocommitMayBeOff();
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        var same = MySqlLanguageService.ReadsTheSameInEveryMode(text);
+        var seams = new MySqlSplitter.Seams();
+        foreach (var st in MySqlSplitter.Split(text, mode, seams: seams))
         {
-            if (st.Tokens.Exists(SkippedSomewhere)) effect.NotCertain();
-            foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
-            {
-                if (code.Count == 0) continue;
-                effect.GoesOn();
-                Statement(code, mode.TiDb, effect, 0);
-            }
+            var cut = !seams.Hold(st.Start, st.End - st.Start);
+            var before = same && !cut ? null : effect.Copy();
+            if (st.Tokens.Exists(t => SkippedSomewhere(t, mode.TiDb))) effect.NotCertain();
+            foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList())) Next(code, mode, effect);
+            if (before != null) OtherReadings(text[st.Start..st.End], mode, cut, before, effect);
         }
     }
 
-    /// <summary>The marker of a comment that is code on some servers of today only: <c>/*!80000</c> (MariaDB skips 50700 to 99999, MySQL what is newer than itself) and <c>/*M!</c>.</summary>
-    static bool SkippedSomewhere(MySqlToken t) =>
-        t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*", StringComparison.Ordinal) && MySqlTokenizer.Executable(t.Text, 0) is { } e && (e.Maria || e.Version >= 50700);
+    static void Next(List<MySqlToken> code, MySqlLexMode mode, BatchEffect effect)
+    {
+        if (code.Count == 0) return;
+        effect.GoesOn();
+        Statement(code, mode.TiDb, effect, 0);
+    }
+
+    /// <summary>
+    /// The session's sql_mode, the server's version and its features are not known here, and in <c>SELECT 'a\'; DELETE FROM t; -- '</c> they
+    /// decide whether there is a DELETE. So the batch is also read by itself in the other ways a server may, and what only one of them shows
+    /// may have happened. One that shows less changes nothing: data with a <c>\'</c> in it keeps its precise answer.
+    /// </summary>
+    /// <param name="cut">In <paramref name="mode"/> too the batch may read otherwise by itself than in its script: something before it is still open there.</param>
+    static void OtherReadings(string batch, MySqlLexMode mode, bool cut, BatchEffect before, BatchEffect effect)
+    {
+        if (!mode.TiDb && MySqlTokenizer.OpenReal(batch) >= 0) effect.Call(); // MySQL runs what no reading here shows
+        var readings = MySqlLanguageService.ReadsTheSameInEveryMode(batch) ? [mode] : MySqlLanguageService.ModesToRead(batch, mode).Select(OfToday).Distinct();
+        foreach (var m in readings)
+        {
+            if (m == mode && !cut) continue; // read in its script
+            var other = before.Copy();
+            foreach (var st in MySqlSplitter.Split(batch, m, ""))
+                foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
+                {
+                    if (code.Count > 0 && (code.Exists(t => t.IsP("\\")) || !MySqlTokenizer.IsClosed(code[^1], m))) break; // refused, and nothing behind it runs
+                    Next(code, m, other);
+                }
+            if (other.Wrote > effect.Wrote || other.Lasting > effect.Lasting || other.Partly > effect.Partly) effect.Call();
+            else if ((other.MayBeOpen && !effect.MayBeOpen) || (other.EndsInTransaction && !effect.EndsInTransaction)
+                || (effect.Certain && (!other.Certain || !other.MayBeOpen && effect.MayBeOpen))) effect.NotCertain(mayBegin: other.MayBeOpen || other.EndsInTransaction);
+            if (other.CommitsEarlierWork && !effect.CommitsEarlierWork) effect.Commit();
+            if (other.AlsoCommitsEarlierWork && !effect.AlsoCommitsEarlierWork) effect.ImpliedCommit();
+        }
+    }
+
+    /// <summary>Every server of today runs a <c>/*!NNNNN</c> below this version.</summary>
+    const int SkippedFrom = 50700;
+
+    /// <summary>The guard also reads as a server that skips every version. None does: mysqldump's <c>/*!50001 CREATE … */</c> runs, and commits.</summary>
+    static MySqlLexMode OfToday(MySqlLexMode m) => m.AllCode ? m : m.TiDb ? m.TiDbGates : m with { CodeUpTo = Math.Max(m.CodeUpTo, SkippedFrom - 1) };
+
+    /// <summary>
+    /// The marker of a comment that is code on some servers of today only: <c>/*!80000</c> (MariaDB skips 50700 to 99999, MySQL what is newer
+    /// than itself), <c>/*M!</c>, and TiDB's <c>/*T![feature]</c>.
+    /// </summary>
+    static bool SkippedSomewhere(MySqlToken t, bool tidb) =>
+        t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*", StringComparison.Ordinal)
+        && (MySqlTokenizer.Executable(t.Text, 0) is { } e && (e.Maria || e.Version >= SkippedFrom) || tidb && MySqlTokenizer.NamesTiDbFeature(t.Text));
 
     static bool Is(List<MySqlToken> code, int i, string word) => i < code.Count && code[i].Is(word);
 
