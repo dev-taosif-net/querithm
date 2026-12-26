@@ -2477,7 +2477,9 @@ by arrow, Home/End, Enter or double-click fits); sets after the 20th start colla
 mounted** (the panes near the view by IntersectionObserver, plus the selected one; the others are placeholders of the
 same height), since each grid holds its own canvases; grids coming into view mount one per frame, panes far from the
 view skip layout (`content-visibility: auto` with their reserved size), and a pane that is not selected re-renders only
-when its own set, rows, size or mount change. **Pin** (a caption's pin, the chip menu): up to 2 sets of any kept run
+when its own set, rows, size or mount change. A run of more than 500 sets is stacked in groups of 50, of which only those within
+1,200 px of the view (and the selected set's) hold panes, the others being one empty box of the same height
+(`resultLayout.ts` `STACK_ALL`, `STACK_GROUP`). **Pin** (a caption's pin, the chip menu): up to 2 sets of any kept run
 stay on screen across runs, first and read-only ("Pinned · Run 1 · …"), and are unpinned with a message when their run
 falls out of the kept 3; in Tabs, Pin is unavailable with the reason. **Show alone** (a caption's maximize, the chip
 menu) draws the set as Tabs would until "Back to Stacked" or Esc (not in a field). Compare (Ctrl+click) draws its two

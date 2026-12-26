@@ -207,6 +207,60 @@ describe("Stacked", () => {
     expect(within(sections()[0]).getByRole("button", { name: "Expand result set 1" })).toBeTruthy();
   });
 
+  it("thousands of sets: only the groups near the view are drawn, the others are boxes of their height; a chosen far set is drawn and shown", async () => {
+    // Every observer of the stack, with what it watches; a report is given by the test.
+    const all: { cb: IntersectionObserverCallback; margin?: string; targets: Set<Element> }[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      o: (typeof all)[number];
+      constructor(cb: IntersectionObserverCallback, opt?: IntersectionObserverInit) { all.push((this.o = { cb, margin: opt?.rootMargin, targets: new Set() })); }
+      observe(t: Element) { this.o.targets.add(t); }
+      unobserve(t: Element) { this.o.targets.delete(t); }
+      disconnect() { this.o.targets.clear(); }
+    });
+    const scrolled = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) { scrolled(this.getAttribute("data-q-stack-key")); };
+    try {
+      setup(2000, "stacked");
+      render(<LivePanel />);
+      await waitFor(() => expect(sections()).toHaveLength(50));
+      const groups = [...document.querySelectorAll<HTMLElement>("[data-q-stack-group]")];
+      expect(groups).toHaveLength(40);
+      // 50 collapsed sets: a caption and the line above it each.
+      expect(groups[1].style.height).toBe("1250px");
+      expect(groups[1].childElementCount).toBe(0);
+      expect(groups[0].style.height).toBe("");
+      const byGroup = () => all.findLast((o) => [...o.targets].some((t) => t.hasAttribute("data-q-stack-group")))!;
+      const report = (seen: Record<number, boolean>, height = 1250) => act(() => byGroup().cb(Object.entries(seen).map(([g, isIntersecting]) => ({ target: groups[Number(g)], isIntersecting, boundingClientRect: { height } })) as never, null as never));
+      expect(byGroup().targets.size).toBe(40);
+      report({ 0: true, 1: true, 2: false });
+      expect(sections()).toHaveLength(100);
+      expect(sections().at(-1)!.dataset.qPaneKey).toBe("e1:99");
+      // Panes that go are no longer watched, and a group that was higher than computed keeps that height as a box.
+      const watched = () => all.reduce((n, o) => n + [...o.targets].filter((t) => t.hasAttribute("data-q-pane-key")).length, 0);
+      expect(watched()).toBe(100);
+      report({ 1: false, 20: true }, 1300);
+      expect(groups[1].childElementCount).toBe(0);
+      expect(groups[1].style.height).toBe("1300px");
+      expect(watched()).toBe(100);
+      // A set chosen far away (its chip, Alt+PageDown): drawn, open, and scrolled to.
+      act(() => useTabs.getState().update("tab1", { resultIndex: 1777 }));
+      await waitFor(() => expect(scrolled).toHaveBeenLastCalledWith("e1:1777"));
+      const pane = sections().find((s) => s.dataset.qPaneKey === "e1:1777")!;
+      expect(pane.hasAttribute("data-q-pane-selected")).toBe(true);
+      expect(pane.querySelector("[aria-label='Collapse result set 1778']")).toBeTruthy();
+      expect(sections()).toHaveLength(150);
+      // The group that holds the focus stays when it is scrolled away.
+      groups[20].querySelector<HTMLElement>("button")!.focus();
+      report({ 0: false, 20: false, 21: true });
+      expect(groups[0].childElementCount).toBe(0);
+      expect(groups[20].childElementCount).toBe(50);
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("the caption's button collapses and expands a set by a real click (pointer then click), the selected one too, without selecting it", async () => {
     setup(3, "stacked");
     render(<LivePanel />);
