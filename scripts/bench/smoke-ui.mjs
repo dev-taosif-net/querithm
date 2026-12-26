@@ -87,8 +87,7 @@ async function cursorToColumn(page, grid, name) {
   await page.mouse.click(grid.x + 52, grid.y + 28 + 12);
   const gridFocused = () => page.waitForFunction(() => !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 }).then(() => true, () => false);
   if (!(await gridFocused())) return "the grid did not take focus after the click on its first row";
-  // Glide focuses the clicked cell again in the next frame; Ctrl+G a few ms after the click would lose the box to it.
-  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  // No wait here: Glide focuses the clicked cell again in the next frame, and the box keeps the focus against it.
   await page.keyboard.down("Control"); await page.keyboard.press("g"); await page.keyboard.up("Control");
   // Typed before the box has focus, the letters would start a cell edit in the grid.
   const opened = await page.waitForFunction(() => !!document.activeElement?.matches("[data-q-goto-column-box] [role=combobox]"), { timeout: 3_000 }).then(() => true, () => false);
@@ -2195,6 +2194,26 @@ try {
         await page.waitForFunction(() => document.body.innerText.includes("3 changed"), { timeout: 5_000 }).catch(() => errors.push("grid fast edit: 5 Enter 6 Enter typed at once did not stage both rows"));
       }
       await shot("03a5-grid-fast-edit");
+      // Ctrl+0 with the cell editor open closes it and sets NULL; Shift+Enter opens the cell viewer on any cell.
+      at = await cursorToColumn(page, nullGrid, "a");
+      if (at) errors.push(`grid keys: ${at}`);
+      else {
+        const editing = () => page.evaluate(() => !!document.querySelector("#portal textarea, #portal input"));
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("9");
+        await page.waitForFunction(() => !!document.querySelector("#portal textarea, #portal input"), { timeout: 5_000 }).catch(() => errors.push("grid keys: typing did not open the cell editor"));
+        await page.keyboard.down("Control"); await page.keyboard.press("0"); await page.keyboard.up("Control");
+        await sleep(300);
+        if (await editing()) errors.push("grid keys: Ctrl+0 left the cell editor open");
+        await page.keyboard.down("Shift"); await page.keyboard.press("Enter"); await page.keyboard.up("Shift");
+        const viewer = await page.waitForFunction(() => document.querySelector('[role="dialog"]')?.textContent ?? null, { timeout: 5_000 }).then((h) => h.jsonValue(), () => null);
+        if (!viewer) errors.push("grid keys: Shift+Enter did not open the cell viewer");
+        else if (!viewer.startsWith("a (")) errors.push(`grid keys: Shift+Enter opened "${viewer.slice(0, 60)}", not column a in the cell viewer`);
+        // The viewer of a NULL holds no text; the number that was staged, or the 9 typed, would be there.
+        else if (!/\b0 characters/.test(viewer)) errors.push(`grid keys: the cell is not NULL after Ctrl+0 ("${viewer.slice(0, 60)}")`);
+        await page.keyboard.press("Escape");
+        await sleep(300);
+      }
     }
     await page.evaluate(() => document.querySelector("[data-q-edit-cancel]")?.click());
     await sleep(200);
