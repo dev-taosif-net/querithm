@@ -63,12 +63,15 @@ public class NumberBeforeCommentTests
     [InlineData("SELECT 1.5e--\t7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT .5E-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT 1.e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT 1.e5.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
+    [InlineData("SELECT 2.E0.0e-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT +.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT 0x1e-5.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT 1.5e5e-- '\n, 1.5e-- 7; DROP TABLE t; -- '")]
     [InlineData("SELECT /*!0x1e.5e-- 7 */; DROP TABLE t; SELECT 1\n */")]
     [InlineData("SELECT q 1.5e.5e-- '\n FROM (SELECT 1 AS `5e`) q; DROP TABLE t; -- '")]
     [InlineData("SELECT q 1.5e-.5e-- '\n FROM (SELECT 1 AS `5e`) q; DROP TABLE t; -- '")]
+    [InlineData("SET NAMES latin1; SELECT à1.5e-- 7 FROM (SELECT 1 AS à) z; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT \\N1.e-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("SELECT `q`.5e-- 7; DROP TABLE t; SELECT 1\n, 2")]
     [InlineData("PREPARE s FROM 'SELECT 1\\.5e-- 7\n'; EXECUTE s")]
@@ -99,6 +102,7 @@ public class NumberBeforeCommentTests
     [InlineData("SELECT t1.e-- 7; DROP TABLE t\nFROM t1", 1)]
     [InlineData("SELECT t1.5e-- 7; DROP TABLE t\nFROM t1", 1)]
     [InlineData("SELECT `t1`.e-- 7; DROP TABLE t\nFROM t1", 1)]
+    [InlineData("SELECT db.t1.e-- 7; DROP TABLE t\nFROM db.t1", 1)]
     public void A_comment_behind_a_number_or_a_name_asks_nothing(string text, int batches)
     {
         foreach (var service in new IDialectService[] { new MySqlLanguageService(), new TiDbLanguageService() })

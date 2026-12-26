@@ -315,7 +315,8 @@ public static class MySqlTokenizer
     /// starts the comment there, as TiDB does; MariaDB refuses the text; MySQL's lexer takes the first <c>-</c> into the number and
     /// drops both, so <c>1.5e-- 7; DROP TABLE t</c> is a minus, a 7 and a DROP (measured on 8.4 and 9.7, 2026-12-26). No script means
     /// that, so such a text is asked about, and gets no plan and no compare, instead of being read as MySQL's lexer steps through it.
-    /// A character check, at most needless: behind a name (<c>t.5e-- </c>, <c>t1.e-- </c>) every server starts the comment.
+    /// A character check, so some of the questions are needless (<c>2024_sales.e-- </c>). Only behind a plain name (<c>t.5e-- </c>,
+    /// <c>t1.e-- </c>), where every server starts the comment, it answers no.
     /// </summary>
     public static int OpenReal(string s)
     {
@@ -326,9 +327,18 @@ public static class MySqlTokenizer
             while (dot >= 0 && SqlChars.IsDigit(s[dot])) dot--;
             if (dot < 0 || s[dot] != '.') continue;
             var from = dot;
-            while (from > 0 && SqlChars.IsIdentPart(s[from - 1])) from--;
-            // Before the '.': nothing (.5e), what starts with a digit (1.e, 0x1e.5e), or the N of \N (\N1.e), which is no name.
-            if (from == dot ? dot + 1 < e : SqlChars.IsDigit(s[from]) || (from > 0 && s[from - 1] == '\\')) return from;
+            var ascii = true;
+            while (from > 0 && SqlChars.IsIdentPart(s[from - 1])) ascii &= s[--from] < '\u0080';
+            if (from == dot)
+            {
+                if (dot + 1 < e) return from; // .5e
+                continue; // `q`.e
+            }
+            // Before the '.' stands a plain name, unless it starts with a digit (1.e, 0x1e.5e), is the end of \N or of a number with an
+            // exponent (\N1.e, 1.e5.5e), or has a letter outside ASCII, which can be a blank to a latin1 session (à1.5e).
+            var name = ascii && !SqlChars.IsDigit(s[from])
+                && !(from > 0 && s[from - 1] == '\\') && !(from > 1 && s[from - 1] == '.' && SqlChars.IsDigit(s[from - 2]));
+            if (!name) return from;
         }
         return -1;
     }

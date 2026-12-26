@@ -257,7 +257,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
                 foreach (var st in MySqlSplitter.Split(text, m))
                     if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m);
             }
-        if (!primaryMode.TiDb && MySqlTokenizer.OpenReal(text) is var open and >= 0)
+        if (!primaryMode.TiDb && MySqlTokenizer.OpenReal(text) is var open and >= 0 && seen.Add(("unparsed", lineAt(open), "")))
             findings.Add(new DestructiveFinding
             {
                 Rule = "unparsed", Statement = "", Line = lineAt(open), Column = 1,
