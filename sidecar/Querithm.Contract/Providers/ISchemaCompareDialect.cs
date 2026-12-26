@@ -402,6 +402,12 @@ public interface ISchemaCompareDialect : IRenameScripts
     IReadOnlyList<string> CodeTokens(string text);
 
     /// <summary>
+    /// Whether this argument of a function (counted from 0) is a unit or a type, never a column: DATEPART(year, x) and CONVERT(date, x) on
+    /// SQL Server, CONVERT(x, date) and TIMESTAMPDIFF(DAY, x, y) on MySQL. EXTRACT(year FROM x) is known without it.
+    /// </summary>
+    bool IsWordArgument(string function, int argument) => false;
+
+    /// <summary>
     /// A saved module's script that the engine's classifier splits but that is one statement of the engine's own (a
     /// PostgreSQL 14+ SQL-standard body, BEGIN ATOMIC … END, whose ';' the classifier splits at). Only the saved-file check
     /// asks; the editor and the migration's run still split it, so each piece is classified and guarded on its own.

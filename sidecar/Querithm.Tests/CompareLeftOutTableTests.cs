@@ -449,6 +449,43 @@ public class CompareLeftOutTableTests
         Assert.Contains("dbo.w fails after this script: it reads dbo.v, which is not there then.", r.Warnings);
     }
 
+    /// <summary>v computes `year` itself from another table: t, left as it is without its new column of that name, does not hold v back.</summary>
+    [Theory]
+    [InlineData("year", "EXTRACT(YEAR FROM `db`.`a`.`made`)")]
+    [InlineData("day", "TIMESTAMPDIFF(DAY, `db`.`a`.`made`, NOW())")]
+    [InlineData("date", "CONVERT(`db`.`a`.`made`, DATE)")]
+    public void Tidb_a_unit_named_like_the_column_does_not_hold_a_view_back(string column, string value)
+    {
+        const string e = "tidb";
+        ModelTable T(string x, params ModelColumn[] more) => Clustered(x) with { Columns = [.. Clustered(x).Columns, .. more] };
+        var a = Table(e, "a", Col("id"), Col("made", "datetime"));
+        var v = View(e, "v", $"SELECT {value} AS `{column}` FROM `db`.`a` JOIN `db`.`t`", "a", "t");
+        var r = Migrate(e, ([T("z", Col(column)), a], [v]), ([T("x"), a], []), ["t", "v"], [("t", "x", "z")]);
+        Assert.Contains(r.Warnings, w => w.StartsWith("db.t ", StringComparison.Ordinal)); // t is left as it is
+        Assert.Contains($"{value} AS `{column}`", r.Sql);
+        Assert.DoesNotContain(r.Warnings, w => w.StartsWith("db.v is ", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// v, which nobody chose, reads t.x only in the source, and t does not get it: v goes back to its own form, or the script fails and is
+    /// rolled back. A column whose method is called and one behind TOP are reads too, a unit of that name is none.
+    /// </summary>
+    [Theory]
+    [InlineData("doc", "SELECT a.id, t.doc.value('(/r/x)[1]', 'int') AS k FROM dbo.a JOIN dbo.t ON t.id = a.id", true)]
+    [InlineData("total", "SELECT TOP 100 PERCENT total, a.id FROM dbo.a JOIN dbo.t ON t.id = a.id ORDER BY total", true)]
+    [InlineData("year", "SELECT a.id, DATEPART(year, a.made) AS year FROM dbo.a JOIN dbo.t ON t.id = a.id", false)]
+    [InlineData("category", "SELECT a.id, c.name FROM dbo.a JOIN dbo.t ON t.id = a.id JOIN dbo.category AS c ON c.id = t.id", false)]
+    public void A_schema_bound_view_goes_back_only_where_its_new_form_reads_the_column(string column, string body, bool goesBack)
+    {
+        const string e = "mssql";
+        ModelTable Category() => Table(e, "category", Col("id", "int"), Col("name"));
+        string[] reads = column == "category" ? ["a", "t", "category"] : ["a", "t"];
+        var r = Migrate(e, ([Table(e, "a", Col("id", "bigint"), Col("made", "date")), Table(e, "t", Col("id", "int"), Col(column)), Category()], [Bound("v", body, reads), Bound("w", "SELECT v.* FROM dbo.v", "v")]),
+            ([Table(e, "a", Col("id", "int"), Col("made", "date")), Table(e, "t", Col("id", "int")), Category()], [Bound("v", "SELECT a.id FROM dbo.a JOIN dbo.t ON t.id = a.id", "a", "t"), Bound("w", "SELECT v.id FROM dbo.v", "v")]), ["a", "w"]);
+        Assert.Equal(!goesBack, r.Sql.Contains(body, StringComparison.Ordinal));
+        Assert.Equal(goesBack, r.Sql.Contains("SCHEMABINDING AS SELECT a.id FROM dbo.a", StringComparison.Ordinal));
+    }
+
     /// <summary>A chosen view that is left as it is and comes back with its table is named once to what reads it.</summary>
     [Fact]
     public void Sqlite_says_once_that_a_view_is_left_as_it_is()

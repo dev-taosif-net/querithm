@@ -373,6 +373,12 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
         return list;
     }
 
+    public bool IsWordArgument(string function, int argument) => function.ToUpperInvariant() switch
+    {
+        "TIMESTAMPDIFF" or "TIMESTAMPADD" or "GET_FORMAT" => argument == 0,
+        "CONVERT" => argument == 1,
+        _ => false,
+    };
     public IReadOnlyList<string> CodeTokens(string text) => MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
 
     /// <summary>
