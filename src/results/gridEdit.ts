@@ -8,7 +8,7 @@ import { useProfiles } from "../store/profiles";
 import { ask, toast } from "../store/ui";
 import { useExecutions } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
-import { GridStaging, MAX_DUPLICATE, pendingIn, stagingKey, stagings, jsonBytes, type RowRef } from "./staging";
+import { GridStaging, MAX_DUPLICATE, pendingIn, ROW_BYTES, stagingKey, stagings, valueBytes, type RowRef } from "./staging";
 import { escapeForDisplay } from "../monitor/format";
 import { plural } from "../app/plural";
 import { base64ToBytes, hexLiteral } from "./viewers/detect";
@@ -53,8 +53,8 @@ function refuseTooMany(bytes: number) {
 function bytesOf(rows: readonly (Record<string, GridValue> | null | undefined)[]): number {
   let n = 0;
   for (const row of rows) {
-    n += 150;
-    for (const name in row) n += jsonBytes(name) + 50 + jsonBytes(row[name].text ?? "");
+    n += ROW_BYTES;
+    for (const name in row) n += valueBytes(name, row[name].text);
     if (n > MAX_VALUE_BYTES) break;
   }
   return n;
@@ -82,7 +82,7 @@ async function readWhole(executionId: string, staging: GridStaging, resultIndex:
 /** Duplicate (the button and Ctrl+D): copies rows into new ones, returns their indexes and says what was left out. */
 export function duplicateRows(staging: GridStaging, refs: RowRef[]): number[] {
   const made = staging.duplicateRows(refs, MAX_VALUE_BYTES); // more could not be applied (refuseTooMany)
-  if (staging.duplicateCut) toast("info", `Duplicated the first ${plural(made.length, "row")}: together they hold as much as one Apply can send.`);
+  if (staging.duplicateCut) toast("info", `Duplicated the first ${plural(made.length, "row")}: one Apply cannot send more than these hold.`);
   else if (refs.length > made.length && made.length === MAX_DUPLICATE) toast("info", `Duplicated the first ${MAX_DUPLICATE.toLocaleString("en-US")} rows.`);
   const n = made.length ? staging.notCopied : 0;
   if (n) toast("warn", `Not copied: ${n === 1 ? "1 value" : `${n.toLocaleString("en-US")} values`} that the grid holds only shortened. ${made.length === 1 ? "The new row has" : "The new rows have"} NULL or the column's default there.`);

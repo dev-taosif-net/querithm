@@ -42,6 +42,14 @@ export function jsonBytes(s: string): number {
   return n;
 }
 
+/** The bytes a row takes in a request beside its values (its key and token), estimated. */
+export const ROW_BYTES = 150;
+/** The bytes of one value in a request, with its name and its two flags. */
+export const valueBytes = (name: string, text: string | null | undefined): number => jsonBytes(name) + 50 + jsonBytes(text ?? "");
+
+/** A text for a tooltip or a small table: a long one in part. */
+export const brief = (text: string): string => (text.length > 300 ? `${text.slice(0, 300)}…` : text);
+
 /**
  * The one way typed or pasted text becomes a staged cell: exactly `NULL` (what Copy writes and the chip shows) is SQL
  * NULL, and an empty value is NULL in a column whose type has no empty value (a number, a date…; see `emptyIsNull`);
@@ -113,6 +121,8 @@ function snapshotChars(s: StateSnapshot): number {
   for (const r of s.inserted) if (n <= MAX_UNDO_CHARS) cells(r.values);
   return n;
 }
+/** The long values of one column type whose check is remembered. */
+const MAX_CHECKED = 256;
 /** Rows one Duplicate copies at most. */
 export const MAX_DUPLICATE = 1000;
 /** Why a binary value that the sidecar cut is not edited: the cell viewer writes text, and such a value can have megabytes. */
@@ -199,7 +209,7 @@ export class GridStaging {
     if (this.batching) return; // `batch` tells once, at its end: a paste of 50,000 rows told 50,001 times
     if (!this.hasChanges) {
       this.whole.clear(); // nothing left to check with them
-      this.lastCheck = undefined;
+      this.checkedLong.clear();
     }
     this.version++;
     this.listeners.forEach((l) => l());
@@ -230,13 +240,15 @@ export class GridStaging {
     return shown && this.src.shownPhysical ? this.src.shownPhysical(row, ci) : this.src.textPhysical(row, ci);
   }
 
-  /** The row's original value is `value`. The whole text of a binary value is built only when it is as long. */
+  /** The row's original value is `value`. The whole text of a binary value is built only when it is as long and starts alike. */
   private isOriginal(row: number, ordinal: number, value: string | null): boolean {
     const shown = this.original(row, ordinal, true);
     if (value == null || shown == null) return value === shown;
     const ci = this.colIndex.get(ordinal);
-    if (ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal) && this.src.columns[ci].kind === "binary"
-      && this.src.binaryLengthPhysical && value.length !== 2 + 2 * this.src.binaryLengthPhysical(row, ci)) return false;
+    if (ci != null && row < this.src.rowCount && !this.applied.get(row)?.has(ordinal) && this.src.columns[ci].kind === "binary") {
+      if (this.src.binaryLengthPhysical && value.length !== 2 + 2 * this.src.binaryLengthPhysical(row, ci)) return false;
+      if (shown.endsWith("…") && !value.startsWith(shown.slice(0, -1))) return false; // as long, but another start
+    }
     return value === this.original(row, ordinal);
   }
 
@@ -481,14 +493,20 @@ export class GridStaging {
   private cellError(ref: RowRef, col: EditColumn, c: Cell): string | null {
     if (c.isDefault) return ref.kind === "existing" ? "DEFAULT is only allowed on new rows" : null;
     if (c.value == null) return col.nullable ? null : `${col.column} does not allow NULL`;
-    // A fill writes one value into many cells of a column: a long one is read once, not once a cell.
-    const last = this.lastCheck;
-    if (last && last.value === c.value && last.type === col.type) return last.error;
-    const error = validateCellInput(col.type ?? "", c.value, this.engine);
-    if (c.value.length > 1000) this.lastCheck = { value: c.value, type: col.type, error };
+    const type = col.type ?? "";
+    if (c.value.length <= 1000) return validateCellInput(type, c.value, this.engine);
+    // A fill writes a few values into many cells: a long one is read once for each type, not once for each cell.
+    let checked = this.checkedLong.get(type);
+    if (!checked) this.checkedLong.set(type, (checked = new Map()));
+    let error = checked.get(c.value);
+    if (error === undefined) {
+      if (checked.size >= MAX_CHECKED) checked.delete(checked.keys().next().value!); // the oldest
+      checked.set(c.value, (error = validateCellInput(type, c.value, this.engine)));
+    }
     return error;
   }
-  private lastCheck?: { value: string; type: EditColumn["type"]; error: string | null };
+  /** Long staged values and their errors, by column type; emptied when nothing is staged. */
+  private readonly checkedLong = new Map<string, Map<string, string | null>>();
 
   private revalidate() {
     this.errors.clear();
@@ -533,16 +551,16 @@ export class GridStaging {
 
   /** The values that the last {@link duplicateRows} left out because the grid holds only their start. */
   notCopied = 0;
-  /** The last {@link duplicateRows} stopped at its limit of characters. */
+  /** The last {@link duplicateRows} stopped at its limit of bytes. */
   duplicateCut = false;
 
   /**
    * Copies rows into new rows (one undo step) and returns their indexes among inserted rows. Server-generated and
    * locked columns are left to the server; a key column is never copied (it would collide): DEFAULT when it has one,
    * else empty so validation asks for a new value. A value the grid holds only shortened is not copied either
-   * (`notCopied` counts them, for the notice). It stops before the copies hold more than `maxChars` characters, one row at least.
+   * (`notCopied` counts them, for the notice). It stops before the copies take more than `maxBytes` in a request, after one row at least.
    */
-  duplicateRows(refs: RowRef[], maxChars = Infinity): number[] {
+  duplicateRows(refs: RowRef[], maxBytes = Infinity): number[] {
     if (!this.canInsert) return [];
     const seen = new Set<string>();
     const src = refs.filter((r) => {
@@ -556,8 +574,9 @@ export class GridStaging {
     if (!src.length) return [];
     // Read every source cell first: the copies are appended to `inserted`, which inserted-row refs index into.
     const copies: Map<number, Cell>[] = [];
-    let chars = 0;
+    let bytes = 0;
     for (const ref of src) {
+      bytes += ROW_BYTES;
       let notCopied = 0;
       const values = new Map<number, Cell>();
       for (const col of this.edit.columns) {
@@ -569,10 +588,10 @@ export class GridStaging {
         }
         const copy = this.copyable(ref, o);
         if (!copy && this.isCut(ref, o)) notCopied++;
-        chars += copy?.value?.length ?? 0;
+        bytes += valueBytes(col.column, copy?.value);
         values.set(o, copy ?? (col.hasDefault ? { value: null, isDefault: true } : { value: null }));
       }
-      if (chars > maxChars && copies.length) {
+      if (bytes > maxBytes && copies.length) {
         this.duplicateCut = true;
         break;
       }

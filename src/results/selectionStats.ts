@@ -23,7 +23,7 @@ function* range(start: number, end: number) { for (let n = start; n < end; n++) 
 
 const MAX_CELLS = 50_000;
 /** Binary values are read whole (two that start alike are two values), but no more than this many characters of them. */
-const MAX_BINARY_CHARS = 4_000_000;
+const MAX_BINARY_CHARS = 1_000_000;
 
 /** Iterates at most 50k cells; selecting a million-row column never allocates a million indices. */
 export function selectionStats(sel: GridSelection, totalRows: number, kinds: readonly string[], textAt: (row: number, col: number) => string | null): SelectionStats | null {

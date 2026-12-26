@@ -3642,7 +3642,7 @@ describe("ResultGrid: long binary values", () => {
     const ref = handle();
     render(<ResultGrid rs={images()} executionId="e1" handleRef={ref} engine="mssql" />);
     select(1, 0, 1, 1);
-    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy binary cells. Use Copy, or export the result.");
+    expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy binary cells. Use Copy instead.");
     cleanup();
     render(<ResultGrid rs={build()} executionId="e1" handleRef={ref} engine="mssql" />);
     select(1, 2, 1, 1);
@@ -3664,7 +3664,7 @@ describe("ResultGrid: long binary values", () => {
     window.removeEventListener(type, glide);
     return glide.mock.calls.length === 1;
   };
-  const WHY = "The selected values are too large to copy at once (more than 64 million characters). Select fewer cells";
+  const WHY = "The selected values are too large to copy at once (more than 64 million characters). Select fewer cells.";
 
   it("a selection with too many bytes is refused with the reason, by the button, Ctrl+C and Ctrl+X", () => {
     const { rs, ref } = setup();
@@ -3672,11 +3672,11 @@ describe("ResultGrid: long binary values", () => {
     select(1, 0, 1, 1);
     expect(press("copy")).toBe(true); // 20 MB: Glide copies
     select(0, 0, 2, 2);
-    expect(() => ref.current!.copySelection()).toThrow(`${WHY}, or export the result.`);
+    expect(() => ref.current!.copySelection()).toThrow(WHY);
     for (const [type, target] of [["copy", "grid"], ["cut", "grid"], ["copy", "page"], ["cut", "page"]] as const) {
       useUi.setState({ toasts: [] });
       expect(press(type, target)).toBe(false);
-      expect(useUi.getState().toasts).toMatchObject([{ kind: "error", text: `${WHY}, or export the result.` }]);
+      expect(useUi.getState().toasts).toMatchObject([{ kind: "error", text: WHY }]);
     }
     expect(press("copy", "page", false)).toBe(true); // the focus is elsewhere: not this grid's copy
     select(0, 0, 1, 2); // the ids alone
@@ -3692,7 +3692,7 @@ describe("ResultGrid: long binary values", () => {
     expect(ref.current!.copyNote!()).toBeUndefined();
     expect(press("copy")).toBe(true); // 46 million
     select(1, 0, 1, 3);
-    expect(() => ref.current!.copySelection()).toThrow(`${WHY}.`); // an export has no staged values: not offered
+    expect(() => ref.current!.copySelection()).toThrow(WHY);
     expect(press("copy")).toBe(false);
     // The other way round: large values that are NULL now.
     lengths.mockReturnValue(20 * 1024 * 1024);

@@ -8,7 +8,7 @@ import {
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
 import { StorageClass, type ArrowResultSet, type ColumnModel } from "./model";
-import { CUT_BINARY, typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
+import { brief, CUT_BINARY, typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
 import { duplicateRows } from "./gridEdit";
 import { isDecimal } from "./cellInput";
 import { cqlIn, CUT_IN_LIST } from "./cqlIn";
@@ -1811,7 +1811,7 @@ export function ResultGrid({
       for (const c of !ref || staging!.isUntouched(ref) ? binary : cols)
         chars += ref ? staging!.copySize(ref, rs.columns[c].ordinal) : 2 * rs.binaryLengthPhysical(rs.physicalRow(r), c);
       if (chars > MAX_COPY_CHARS)
-        return { refused: `The selected values are too large to copy at once (more than 64 million characters). Select fewer cells${staging?.hasChanges ? "" : ", or export the result"}.` };
+        return { refused: `The selected values are too large to copy at once (more than 64 million characters). Select fewer cells.` };
       for (const c of flagged) if (cutAt(r, c)) cut++;
     }
     return cut ? { note: `${cut === 1 ? "1 value is" : `${cut.toLocaleString("en-US")} values are`} copied only in part: the grid holds ${cut === 1 ? "its" : "their"} start. Open a cell to read its full value.` } : {};
@@ -1872,7 +1872,7 @@ export function ResultGrid({
           for (const c of cols) {
             // A dynamically typed cell follows its own class: without column affinity SQLite holds 1 and '1' unequal.
             const cls = classAt(r, c);
-            if (rs.columns[c].kind === "binary" || cls === StorageClass.Blob) throw new Error("IN clauses cannot copy binary cells. Use Copy, or export the result.");
+            if (rs.columns[c].kind === "binary" || cls === StorageClass.Blob) throw new Error("IN clauses cannot copy binary cells. Use Copy instead.");
             if (cutAt(r, c)) throw new Error(CUT_IN_LIST);
             const val = textAt(r, c);
             if (val === null) {
@@ -2020,7 +2020,7 @@ export function ResultGrid({
         const err = staging.errorFor(ref, c.ordinal);
         const cell = staging.cell(ref, c.ordinal, true);
         const was = ref.kind === "existing" && cell.staged ? staging.original(ref.row, c.ordinal, true) : undefined;
-        const text = err ?? (was !== undefined ? `Was: ${was ?? "NULL"}` : undefined);
+        const text = err ?? (was !== undefined ? `Was: ${was == null ? "NULL" : brief(was)}` : undefined);
         setTip(text ? { text, x: e.bounds.x + 4, y: e.bounds.y + e.bounds.height + 4 } : null);
         return;
       }

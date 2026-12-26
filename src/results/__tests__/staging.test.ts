@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ResultEditInfo } from "../../ipc/contract";
+import * as cellInput from "../cellInput";
 import { CHANGED_ON_SERVER, GridStaging, MAX_UNDO_CHARS, gridValue, jsonBytes, pendingIn, stagingKey, stagings, typedCell, type StagingSource } from "../staging";
 
 // orders(id PK identity, name NOT NULL, qty NULL, notes NULL truncatable, total computed); a fake Arrow source.
@@ -590,11 +591,28 @@ describe("GridStaging: binary values that the grid draws in part", () => {
 
   it("Duplicate stops before its copies hold more than it may, and says so; one row is always copied", () => {
     const s = new GridStaging(binary(), bytesSource(WHOLE));
-    expect(s.duplicateRows([ex(0), ex(1), ex(2)], 2.5 * WHOLE.length)).toHaveLength(2);
+    expect(s.duplicateRows([ex(0), ex(1), ex(2)], 2.5 * (WHOLE.length + 400))).toHaveLength(2);
     expect(s.duplicateCut).toBe(true);
     expect(s.duplicateRows([ex(0), ex(1)], 10)).toHaveLength(1);
     expect(s.duplicateRows([ex(0), ex(1)])).toHaveLength(2);
     expect(s.duplicateCut).toBe(false);
+  });
+
+  it("a fill from several long values reads each of them once, not once for every cell", () => {
+    const check = vi.spyOn(cellInput, "validateCellInput");
+    const s = new GridStaging(binary(), bytesSource(WHOLE));
+    const long = [1, 2, 3].map((b) => `0x${`0${b}`.repeat(600)}`);
+    const rowsOf = (n: number) => Array.from({ length: n }, (_, i) => ({ ref: ex(i % 3), ordinal: 3, cell: { value: long[i % 3] } }));
+    s.setCells(rowsOf(3));
+    s.setCells(rowsOf(3).map((c, i) => ({ ...c, cell: { value: long[(i + 1) % 3] } })));
+    s.undo();
+    expect(check.mock.calls.filter(([, text]) => text.length > 1000)).toHaveLength(3);
+    // Emptied with the last change: nothing long is kept.
+    s.undo();
+    check.mockClear();
+    s.setCells(rowsOf(3));
+    expect(check.mock.calls.filter(([, text]) => text.length > 1000)).toHaveLength(3);
+    check.mockRestore();
   });
 
   it("a key of more than 64 bytes identifies its row whole", () => {

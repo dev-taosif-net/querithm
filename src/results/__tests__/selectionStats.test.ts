@@ -12,10 +12,10 @@ describe("selection statistics", () => {
     const column = { columns: CompactSelection.fromSingleSelection(0), rows: CompactSelection.empty() };
     const start = `0x${"AB".repeat(64)}`;
     expect(selectionStats(column, 3, ["binary"], (r) => `${start}0${r}`)).toMatchObject({ count: 3, distinct: 3, sampled: false, read: 3 });
-    const long = "x".repeat(1_000_000);
+    const long = "x".repeat(300_000);
     const read = vi.fn(() => long);
-    expect(selectionStats(column, 1000, ["binary"], read)).toMatchObject({ count: 1000, sampled: true, read: 5 });
-    expect(read).toHaveBeenCalledTimes(5);
+    expect(selectionStats(column, 1000, ["binary"], read)).toMatchObject({ count: 1000, sampled: true, read: 4 });
+    expect(read).toHaveBeenCalledTimes(4);
     expect(selectionStats(column, 10, ["text"], read)).toMatchObject({ sampled: false, read: 10 });
   });
   it("does not interpret text identifiers as numeric values", () => {

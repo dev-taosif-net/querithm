@@ -123,7 +123,7 @@ describe("ensureTokens", () => {
     };
     expect(said(3, {})).toEqual([]); // deleted rows among them: nothing to say
     expect(said(1000, {})).toEqual([["info", "Duplicated the first 1,000 rows."]]);
-    expect(said(7, { duplicateCut: true })).toEqual([["info", "Duplicated the first 7 rows: together they hold as much as one Apply can send."]]);
+    expect(said(7, { duplicateCut: true })).toEqual([["info", "Duplicated the first 7 rows: one Apply cannot send more than these hold."]]);
     expect(said(2, { notCopied: 3 })).toEqual([["warn", "Not copied: 3 values that the grid holds only shortened. The new rows have NULL or the column's default there."]]);
     expect(said(0, { notCopied: 3 })).toEqual([]);
   });
