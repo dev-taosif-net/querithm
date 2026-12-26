@@ -6,14 +6,15 @@ public enum LambdaSyntax
     None,
     /// <summary>ClickHouse: <c>x -> …</c>, <c>(x, y) -> …</c>; the arrow is nothing else.</summary>
     Arrow,
-    /// <summary>DuckDB: the same, but an arrow may also read JSON (<c>c -> '$.a'</c>), and <c>lambda x, y: …</c>.</summary>
+    /// <summary>DuckDB: the same inside a call of a function that takes one, elsewhere the arrow reads JSON (<c>c -> '$.a'</c>, <c>c -> key</c>); and <c>lambda x, y: …</c>.</summary>
     DuckDb,
 }
 
 public sealed partial class FileEngineReferenceFinder
 {
     /// <summary>A lambda's parameters and the tokens [From, To) in which they hide a column of the same name.</summary>
-    readonly record struct Lambda(int From, int To, HashSet<string> Names);
+    /// <param name="Open">The bracket around it, -1 for none.</param>
+    readonly record struct Lambda(int From, int To, HashSet<string> Names, int Open);
 
     static bool Opens(Doc d, int i) => d.P(i, "(") || d.P(i, "[") || d.P(i, "{");
     static bool Closes(Doc d, int i) => d.P(i, ")") || d.P(i, "]") || d.P(i, "}");
@@ -35,16 +36,15 @@ public sealed partial class FileEngineReferenceFinder
                 var k = i + 1;
                 for (; k < end && (IsIdent(d[k]) || d.P(k, ",")); k++)
                     if (IsIdent(d[k])) own.Add(d.Name(k));
-                if (k < end && (d.P(k, ":") || d[k].Kind == PgTokenKind.Param)) list.Add(new Lambda(i, BodyEnd(d, k + 1, end), own));
+                if (k < end && (d.P(k, ":") || d[k].Kind == PgTokenKind.Param)) list.Add(new Lambda(i, BodyEnd(d, k + 1, end), own, open.TryPeek(out var around) ? around : -1));
                 continue;
             }
             if (d[i].Kind != PgTokenKind.Operator || !d[i].Text.StartsWith("->", StringComparison.Ordinal) || d[i].Text.StartsWith("->>", StringComparison.Ordinal) || i == start) continue;
-            if (lambdas == LambdaSyntax.DuckDb)
-            {
-                if (open.Count == 0) continue;
-                var takesLambda = open.Peek() > start && StatementStructure.DuckDbLambdas.Contains(d[open.Peek() - 1].Text);
-                if (!takesLambda && i + 1 < end && d[i + 1].Kind is PgTokenKind.String or PgTokenKind.Number) continue; // reads JSON
-            }
+            var bracket = open.TryPeek(out var inner) ? inner : -1;
+            // DuckDB binds every other arrow to its JSON operator, whatever is right of it, and so a second one in a lambda's body. (One in a
+            // macro's argument that the macro hands to such a function reads as JSON here: the parameter is then renamed in its whole body.)
+            if (lambdas == LambdaSyntax.DuckDb && (bracket <= start || !StatementStructure.DuckDbLambdas.Contains(d[bracket - 1].Text)
+                || list.Exists(l => l.Open == bracket && l.From <= i && i < l.To))) continue;
             var names = new HashSet<string>(N);
             var from = i - 1;
             if (IsIdent(d[from])) names.Add(d.Name(from));
@@ -55,7 +55,7 @@ public sealed partial class FileEngineReferenceFinder
                     else if (!d.P(from, ",")) break;
                 if (from < start || !d.P(from, "(")) continue;
             }
-            if (names.Count > 0) list.Add(new Lambda(from, BodyEnd(d, i + 1, end), names));
+            if (names.Count > 0) list.Add(new Lambda(from, BodyEnd(d, i + 1, end), names, bracket));
         }
         return list;
     }
