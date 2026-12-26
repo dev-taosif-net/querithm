@@ -570,10 +570,13 @@ public class MySqlDataCompare : IDataCompareDialect
     /// <summary>MySQL takes WITH and ORDER BY inside a derived table: only trailing semicolons and comments go.</summary>
     public (string Prefix, string Body) DerivedQuery(string sql)
     {
-        var code = MySqlSplitter.Split(sql).SelectMany(st => st.Tokens).Where(t => !t.IsTrivia).ToList();
-        while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
-        if (code.Count == 0) return ("", sql);
-        return ("", sql[code[0].Offset..(code[^1].Offset + code[^1].Length)]);
+        // The query as a run would send it, with the marks of a versioned comment at its ends.
+        var query = MySqlSplitter.Split(sql).Find(st => st.Tokens.Exists(t => !t.IsTrivia && t.Text != ";"));
+        if (query == null) return ("", sql);
+        var code = query.Tokens.FindAll(t => !t.IsTrivia);
+        var end = query.End;
+        for (; code[^1].Text == ";"; code.RemoveAt(code.Count - 1)) end = code[^1].Offset; // under a DELIMITER of its own
+        return ("", sql[query.Start..end].TrimEnd());
     }
 
     public virtual string IsolationHint =>
