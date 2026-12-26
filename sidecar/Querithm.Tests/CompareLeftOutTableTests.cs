@@ -251,6 +251,142 @@ public class CompareLeftOutTableTests
         Assert.Contains("main.w fails if it needs the new form of main.v, which comes back as it was.", older.Warnings);
     }
 
+    /// <summary>A SQL Server view a changed table is held by; without a body it is encrypted.</summary>
+    static ModelModule Bound(string name, string? body, params string[] reads) => View("mssql", name, "", reads) with
+    {
+        SchemaBound = true, Definition = body == null ? null : $"CREATE VIEW dbo.{name} WITH SCHEMABINDING AS {body}",
+    };
+
+    /// <summary>An encrypted view has no form of its own to go back to: with any doubt about the source's it was dropped for good.</summary>
+    [Fact]
+    public void An_encrypted_view_that_was_not_chosen_comes_back_in_the_source_s_form_with_its_doubt()
+    {
+        const string e = "mssql", v = "SELECT a.id, x.id AS k FROM dbo.a JOIN dbo.x ON x.id = a.id";
+        var r = Migrate(e, ([Table(e, "a", Col("id"))], [Bound("x", "SELECT 1 AS id, 2 AS more"), Bound("v", v, "a", "x")]),
+            ([Table(e, "a", Col("id", "int"))], [Bound("x", "SELECT 1 AS id"), Bound("v", null, "a", "x")]), ["a"]);
+        Assert.Contains(v, r.Sql);
+        Assert.Contains("dbo.v fails if it needs the new form of dbo.x, which stays as it was.", r.Warnings);
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("encrypted", StringComparison.Ordinal));
+    }
+
+    /// <summary>Its own form reads a table that is dropped, so there is none to go back to: it was dropped for good to spare w a doubt.</summary>
+    [Fact]
+    public void A_view_whose_own_form_goes_with_a_dropped_table_stays_in_the_source_s()
+    {
+        const string e = "pg";
+        var r = Migrate(e, ([Table(e, "a", Col("id"))], [View(e, "u", "SELECT 1 AS id"), View(e, "v", "SELECT a.id FROM a JOIN u ON true", "a", "u"), View(e, "w", "SELECT v.id FROM v JOIN x ON true", "v", "x"), View(e, "x", "SELECT 2 AS id")]),
+            ([Table(e, "a", Col("id", "integer")), Table(e, "d", Col("id"))], [View(e, "v", "SELECT a.id FROM a JOIN d ON true", "a", "d"), View(e, "w", "SELECT a.id FROM a", "a"), View(e, "x", "SELECT 1 AS id")]), ["a", "d"]);
+        Assert.Contains("SELECT a.id FROM a JOIN u ON true", r.Sql);
+        Assert.Contains("public.v fails after this script: it reads public.u, which is not there then.", r.Warnings);
+        Assert.DoesNotContain("public.v uses a table that is dropped: it is dropped too.", r.Warnings);
+    }
+
+    /// <summary>A chosen view reads one that goes for good: it does not "come back as it was".</summary>
+    [Theory]
+    [InlineData(false)] // the source's text is encrypted, and its own reads a table that is dropped
+    [InlineData(true)] // encrypted on both sides
+    public void A_chosen_view_that_reads_one_that_is_gone_is_said_to_fail(bool both)
+    {
+        const string e = "mssql";
+        var own = Bound("v", both ? null : "SELECT a.id FROM dbo.a JOIN dbo.d ON d.id = a.id", both ? ["a"] : ["a", "d"]);
+        var r = Migrate(e, ([Table(e, "a", Col("id"))], [Bound("v", null, "a"), Bound("w", "SELECT id FROM dbo.v", "v")]),
+            ([Table(e, "a", Col("id", "int")), Table(e, "d", Col("id"))], [own, Bound("w", "SELECT id AS k FROM dbo.v", "v")]), ["a", "d", "w"]);
+        Assert.Contains("dbo.w fails after this script: it reads dbo.v, which is not there then.", r.Warnings);
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("as it was", StringComparison.Ordinal));
+    }
+
+    /// <summary>A view whose own form is all there is, on a view the script changes.</summary>
+    [Fact]
+    public void A_view_that_comes_back_as_it_was_on_one_the_script_changes_may_fail()
+    {
+        const string e = "mssql";
+        var r = Migrate(e, ([Table(e, "a", Col("id"))], [Bound("v", "SELECT id AS k FROM dbo.a", "a")]),
+            ([Table(e, "a", Col("id", "int"))], [Bound("v", "SELECT id FROM dbo.a", "a"), Bound("w", "SELECT id FROM dbo.v", "v")]), ["a", "v"]);
+        Assert.Contains("SELECT id FROM dbo.v", r.Sql);
+        Assert.Contains("dbo.w comes back as it was, and fails if it needs the old form of dbo.v, which this script changes.", r.Warnings);
+    }
+
+    /// <summary>PostgreSQL's triggers are often named like the function they call: the function is what a trigger reads, not another table's trigger.</summary>
+    [Fact]
+    public void A_trigger_named_like_its_function_does_not_read_the_triggers_of_other_tables()
+    {
+        const string e = "pg", f = "set_updated_at";
+        var function = new ModelModule { Schema = "public", Name = f, Kind = ModuleKind.Function, Signature = "", Returns = "trigger", Definition = $"CREATE FUNCTION public.{f}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$" };
+        ModelModule Trigger(string table, string when) => new()
+            { Schema = "public", Name = f, Table = table, Kind = ModuleKind.Trigger, Definition = $"CREATE TRIGGER {f} {when} ON public.{table} FOR EACH ROW EXECUTE FUNCTION {f}()", References = [new("public", f), new("public", table)] };
+        const string old = "BEFORE UPDATE", now = "BEFORE INSERT OR UPDATE";
+        // The trigger changes on both tables and only t1 is chosen; t5 with its trigger is new and not chosen.
+        var r = Migrate(e, ([Table(e, "t1", Col("id")), Table(e, "t2", Col("id")), Table(e, "t5", Col("id"))], [function, Trigger("t1", now), Trigger("t2", now), Trigger("t5", now)]),
+            ([Table(e, "t1", Col("id", "integer")), Table(e, "t2", Col("id"))], [function, Trigger("t1", old), Trigger("t2", old)]), ["t1"]);
+        Assert.Contains($"{now} ON public.t1", r.Sql);
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("fails", StringComparison.Ordinal));
+    }
+
+    /// <summary>What is a view on one side may be a table on the other: it is there under that name.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Sqlite_a_view_s_table_that_is_a_view_on_the_other_side_is_there(bool viewInTheSource)
+    {
+        const string e = "sqlite";
+        ModelTable T(string name, string column) => Table(e, name, Col(column, "INTEGER")) with { Definition = $"CREATE TABLE {name} ({column} INTEGER)" };
+        (ModelTable[], ModelModule[]) Side(string column, bool view) => view
+            ? ([T("a", column), T("b", "id")], [View(e, "x", "SELECT id FROM b", "b"), View(e, "v", $"SELECT a.{column}, x.id FROM a JOIN x", "a", "x")])
+            : ([T("a", column), T("b", "id"), T("x", "id")], [View(e, "v", $"SELECT a.{column}, x.id FROM a JOIN x", "a", "x")]);
+        var r = Migrate(e, Side("now", viewInTheSource), Side("was", !viewInTheSource), ["a"], [("a", "was", "now")]);
+        Assert.Contains("SELECT a.now, x.id FROM a JOIN x", r.Sql);
+        Assert.DoesNotContain(r.Warnings, w => w.Contains("fails", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A name the view gives is not the column of that name in a table that does not get it, however it is given; where it is read
+    /// again the script may be wrong about it and says "if". The view stayed behind in its own form, and w, which was chosen, failed.
+    /// </summary>
+    [Theory]
+    [InlineData("v", "SELECT a.amount AS total FROM a JOIN t ORDER BY total", true)]
+    [InlineData("v", "SELECT a.amount total FROM a JOIN t", false)]
+    [InlineData("v", "SELECT max(a.amount) total FROM a JOIN t", true)]
+    [InlineData("v(total)", "SELECT a.amount FROM a JOIN t", false)]
+    [InlineData("v", "SELECT s.total FROM (SELECT a.amount AS total FROM a) s JOIN t", true)]
+    [InlineData("v", "SELECT s.total AS total FROM a AS s JOIN t AS u", true)]
+    public void Sqlite_a_name_the_view_gives_is_no_certain_column(string name, string body, bool doubt)
+    {
+        const string e = "sqlite";
+        ModelTable T(string table, params string[] columns) => Table(e, table, [.. columns.Select(c => Col(c, "INTEGER"))]) with { Definition = $"CREATE TABLE {table} ({string.Join(", ", columns.Select(c => c + " INTEGER"))})" };
+        var given = View(e, "v", body, "a", "t") with { Definition = $"CREATE VIEW {name} AS {body}" };
+        var r = Migrate(e, ([T("a", "id", "amount"), T("t", "id", "total")], [given, View(e, "w", "SELECT total FROM v", "v")]),
+            ([T("a", "id", "gone"), T("t", "id")], [View(e, "v", "SELECT a.id FROM a JOIN t", "a", "t"), View(e, "w", "SELECT id FROM v", "v")]), ["a", "w"]);
+        Assert.Contains($"{name} AS {body}", r.Sql);
+        Assert.Equal(doubt ? ["main.v fails if its total is the one of main.t, which does not have it after this script."] : [], r.Warnings.Where(w => w.Contains("main.v fails", StringComparison.Ordinal)));
+    }
+
+    /// <summary>A column of the table itself stays a certain one beside a name the view gives, by the table's name or its alias.</summary>
+    [Theory]
+    [InlineData("SELECT t.total AS total FROM a JOIN t")]
+    [InlineData("SELECT u.total AS total FROM a JOIN t u")]
+    [InlineData("SELECT u.total AS total FROM a JOIN t AS u")]
+    [InlineData("SELECT total FROM a JOIN t")]
+    public void Sqlite_a_column_of_the_table_itself_is_a_certain_one(string body)
+    {
+        const string e = "sqlite";
+        ModelTable T(string table, params string[] columns) => Table(e, table, [.. columns.Select(c => Col(c, "INTEGER"))]) with { Definition = $"CREATE TABLE {table} ({string.Join(", ", columns.Select(c => c + " INTEGER"))})" };
+        var r = Migrate(e, ([T("a", "id", "now"), T("t", "id", "total")], [View(e, "v", body, "a", "t")]), ([T("a", "id", "was"), T("t", "id")], [View(e, "v", "SELECT a.was FROM a JOIN t", "a", "t")]), ["a"], [("a", "was", "now")]);
+        Assert.Contains("main.v fails after this script: it reads main.t.total, which is not there then.", r.Warnings);
+    }
+
+    /// <summary>A chosen view that is left as it is and comes back with its table is named once to what reads it.</summary>
+    [Fact]
+    public void Sqlite_says_once_that_a_view_is_left_as_it_is()
+    {
+        const string e = "sqlite";
+        ModelTable T(string table, params string[] columns) => Table(e, table, [.. columns.Select(c => Col(c, "INTEGER"))]) with { Definition = $"CREATE TABLE {table} ({string.Join(", ", columns.Select(c => c + " INTEGER"))})" };
+        // a gets a key and is built again, so v goes with it and comes back.
+        var a = T("a", "id") with { Definition = "CREATE TABLE a (id INTEGER UNIQUE)", Uniques = [new ModelKey { Name = "u", Columns = ["id"] }] };
+        var r = Migrate(e, ([a, T("t", "id", "z")], [View(e, "v", "SELECT a.id, t.z FROM a JOIN t", "a", "t"), View(e, "w", "SELECT id FROM v", "v")]),
+            ([T("a", "id"), T("t", "id", "x")], [View(e, "v", "SELECT a.id, t.x FROM a JOIN t", "a", "t"), View(e, "w", "SELECT id, id AS b FROM v", "v")]), ["a", "t", "v", "w"], dataLoss: false);
+        Assert.Equal("main.w fails if it needs the new form of main.v, which is left as it is.", Assert.Single(r.Warnings, w => w.StartsWith("main.w fails", StringComparison.Ordinal)));
+    }
+
     /// <summary>The column of a JSON path (`doc#>>'{k}'`) is one the view reads, though `#` may be part of a name elsewhere.</summary>
     [Fact]
     public void A_column_in_front_of_a_json_path_is_one_a_view_reads()
