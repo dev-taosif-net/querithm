@@ -170,6 +170,8 @@ public class MySqlIntelligenceTests
     {
         Assert.Empty(Complete("SELECT * FROM orders o; SELECT o.|"));
         Assert.Equal(["CustomerId", "id", "order"], Labels("DELIMITER $$\nCREATE PROCEDURE p() BEGIN DELETE FROM orders WHERE id < 0; SELECT o.| FROM orders o; END$$\nDELIMITER ;"));
+        // A line of the mysql client's under that delimiter: its apostrophe begins no string that the cursor would stand in.
+        Assert.Equal(["CustomerId", "id", "order"], Labels("DELIMITER $$\nsource it's.sql\n$$\nSELECT o.| FROM orders o$$\nDELIMITER ;"));
         Assert.Equal(["qty"], Labels("INSERT INTO `Order Lines` (|"));
         Assert.Equal(["CustomerId", "order"], Labels("REPLACE INTO orders (id, |"));
     }

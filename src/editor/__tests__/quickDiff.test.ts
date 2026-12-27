@@ -18,7 +18,6 @@ vi.mock("../monaco", () => ({
   monaco: {
     Uri: { parse: (s: string) => ({ toString: () => s }) },
     editor: {
-      MouseTargetType: { GUTTER_LINE_DECORATIONS: 4 },
       createModel: vi.fn((text: string, lang: string, uri: any) => {
         const m = { text, lang, uri, disposed: false, setValue(t: string) { this.text = t; }, dispose() { this.disposed = true; }, isDisposed() { return this.disposed; } };
         h.baselines.push(m);
@@ -44,11 +43,21 @@ vi.mock("../monacoInternals", () => ({
 
 const qd = await import("../quickDiff");
 
-/** A tab's model: its version goes up with each edit. */
+/** A tab's model of 40 lines: its version goes up with each edit; its decorations are the lines they are on. */
 function tabModel() {
   const name = `inmemory://querithm/${Math.random()}.sql`;
-  return { version: 1, uri: { toString: () => name }, disposed: false, getVersionId() { return this.version; }, isDisposed() { return this.disposed; } };
+  return {
+    version: 1, uri: { toString: () => name }, disposed: false, getVersionId() { return this.version; }, isDisposed() { return this.disposed; }, getLineCount: () => 40,
+    lines: new Map<string, number>(), ids: 0,
+    deltaDecorations(old: string[], add: any[]) {
+      old.forEach((id) => this.lines.delete(id));
+      return add.map((d) => { const id = `d${++this.ids}`; this.lines.set(id, d.range.startLineNumber); return id; });
+    },
+    getDecorationRange(id: string) { const l = this.lines.get(id); return l === undefined ? null : { startLineNumber: l }; },
+  };
 }
+/** The line a bar's change was at when it was clicked, and how to ask for it again. */
+let line: () => number;
 /** A main editor: its model, its bars (per collection), its mouse and model listeners. */
 function mainEditor() {
   const ed: any = {
@@ -56,22 +65,35 @@ function mainEditor() {
     /** Bars per model: Monaco removes an editor's own decorations from a model it switches away from. */
     drawn: new Map<any, any[]>(),
     modelCbs: [] as (() => void)[],
-    mouseCbs: [] as ((e: any) => void)[],
+    /** The capture listener on the editor's own element, before Monaco's. */
+    press: undefined as ((e: any) => void) | undefined,
+    getContainerDomNode() {
+      return { addEventListener: (_: string, cb: any, capture: boolean) => { expect(capture).toBe(true); this.press = cb; }, removeEventListener: (_: string, cb: any) => { if (this.press === cb) this.press = undefined; } };
+    },
+    disposeCbs: [] as (() => void)[],
+    /** 20 px lines from 0. */
+    getTargetAtClientPoint: (_: number, y: number) => ({ position: { lineNumber: Math.floor(y / 20) + 1 } }),
+    /** Lines that an edit moved the drawn bars by. */
+    moved: 0,
     getModel() { return this.model; },
     show(m: any) { this.drawn.delete(this.model); this.model = m; this.modelCbs.forEach((c: () => void) => c()); },
     onDidChangeModel(cb: () => void) { this.modelCbs.push(cb); },
-    onMouseDown(cb: (e: any) => void) { this.mouseCbs.push(cb); },
-    onDidDispose() {},
+    onDidDispose(cb: () => void) { this.disposeCbs.push(cb); },
     createDecorationsCollection() {
       // A collection works on the model its editor shows now.
-      return { set: vi.fn((d: any[]) => { if (this.model) this.drawn.set(this.model, d); }), clear: vi.fn(() => { if (this.model) this.drawn.delete(this.model); }) };
+      return {
+        set: vi.fn((d: any[]) => { this.moved = 0; if (this.model) this.drawn.set(this.model, d); }), clear: vi.fn(() => { if (this.model) this.drawn.delete(this.model); }),
+        getRange: (i: number) => { const r = this.bars()[i]?.range; return r ? { startLineNumber: r.startLineNumber + this.moved, endLineNumber: r.endLineNumber + this.moved } : null; },
+      };
     },
     /** The bars drawn now on the model shown. */
     bars() { return this.drawn.get(this.model) ?? []; },
-    click(line: number, cls = "q-qd q-qd-mod", type = 4, leftButton = true) {
-      const el = { classList: { contains: (c: string) => cls.split(" ").includes(c) } };
-      const event = { preventDefault: vi.fn(), leftButton };
-      this.mouseCbs.forEach((cb: (e: any) => void) => cb({ target: { type, element: el, position: { lineNumber: line } }, event }));
+    /** A press on the bar of `line`, `down` px under the line's top. */
+    click(line: number, cls = "q-qd q-qd-mod", button = 0, down = 10) {
+      const top = (line - 1) * 20;
+      const target = { classList: { contains: (c: string) => cls.split(" ").includes(c) }, getBoundingClientRect: () => ({ top, bottom: top + 20 }) };
+      const event = { preventDefault: vi.fn(), stopPropagation: vi.fn(), button, target, clientX: 3, clientY: top + down };
+      this.press?.(event);
       return event;
     },
   };
@@ -94,7 +116,7 @@ beforeEach(() => {
   h.hold = false;
   h.answer = [];
   clicks.length = 0;
-  qd.installQuickDiff((tabId, line) => clicks.push([tabId, line]));
+  qd.installQuickDiff((tabId, at) => { line = at; clicks.push([tabId, at()]); });
   ed = mainEditor();
   h.created.forEach((l) => l(ed));
   useTabs.setState({ tabs: { t1: { id: "t1", boundObject: bound } as any, t2: { id: "t2", boundObject: bound } as any }, order: ["t1", "t2"], activeId: "t1" });
@@ -120,12 +142,19 @@ describe("bars from a diff", () => {
   });
   it("barAt: the line of the right text a bar opens the compare on", () => {
     const changes = [change(3, 4, 3, 5), change(12, 15, 15, 15), change(1, 2, 1, 1)];
-    expect([3, 4, 5, 14, 1, 2].map((l) => qd.barAt(changes, l))).toEqual([3, 3, undefined, 15, 1, undefined]);
+    const drawn = qd.barDecorations(changes).map((b) => b.range);
+    const at = (l: number, removed: boolean, by = 0) =>
+      qd.barAt(changes, (i) => ({ startLineNumber: drawn[i].startLineNumber + by, endLineNumber: drawn[i].endLineNumber + by }), l, removed);
+    expect([3, 4, 5].map((l) => at(l, false))).toEqual([3, 3, undefined]);
+    expect([14, 1, 2].map((l) => at(l, true))).toEqual([15, 1, undefined]);
+    // Two lines typed above since the diff: the bars went down with their text.
+    expect([at(5, false, 2), at(3, false, 2), at(16, true, 2)]).toEqual([5, undefined, 17]);
   });
 });
 
 describe("quick-diff bars in the main editor", () => {
   it("a bound tab with a baseline gets bars once the editor shows it, from the worker's diff of the baseline and the tab", async () => {
+    const timed = qd.quickDiffsFrom();
     qd.setBaseline("t1", "SELECT 1;");
     h.answer = [change(1, 2, 1, 2)];
     await vi.runAllTimersAsync();
@@ -135,17 +164,31 @@ describe("quick-diff bars in the main editor", () => {
     expect(h.asked).toHaveLength(1);
     expect(h.asked[0].ed).toBe(ed);
     expect(h.asked[0].b).toBe(h.models.get("t1").uri.toString());
-    // The baseline is a hidden plaintext model of its own.
+    // The baseline is a hidden plaintext model of its own (providers.ts leaves plain models out of what it keeps lexed).
     const base = h.baselines.at(-1);
     expect(base.lang).toBe("plaintext");
     expect(h.asked[0].a).toBe(base.uri.toString());
     expect(ed.bars().map((b: any) => b.options.linesDecorationsClassName)).toEqual(["q-qd q-qd-mod"]);
     // Timed for the bench: the tab's first diff apart (its baseline goes to the worker then), later ones together.
-    expect(qd.quickDiffStats.first.length).toBeGreaterThan(0);
-    const later = qd.quickDiffTimes.length;
+    expect(timed().first).toHaveLength(1);
+    expect(timed().later).toEqual([]);
     edit("t1");
     await vi.runAllTimersAsync();
-    expect(qd.quickDiffTimes.length).toBe(later + 1);
+    expect(timed().first).toHaveLength(1);
+    expect(timed().later).toHaveLength(1);
+  });
+  it("the bench's counts go on past what is kept (50 first diffs, 500 later ones)", async () => {
+    ed.show(h.models.get("t1"));
+    for (let i = 0; i < 60; i++) {
+      qd.setBaseline("t1", `${i}`);
+      await vi.runAllTimersAsync();
+      qd.clearBaseline("t1");
+    }
+    expect(qd.quickDiffsFrom()()).toEqual({ first: [], later: [], dropped: 0 });
+    const timed = qd.quickDiffsFrom();
+    qd.setBaseline("t1", "a");
+    await vi.runAllTimersAsync();
+    expect(timed().first).toHaveLength(1);
   });
   it("edits wait for 300 ms of quiet; a keystroke only restarts the wait (§12: nothing per key)", async () => {
     qd.setBaseline("t1", "a");
@@ -191,18 +234,63 @@ describe("quick-diff bars in the main editor", () => {
     await vi.runAllTimersAsync();
     const e = ed.click(4);
     expect(clicks).toEqual([["t1", 3]]);
+    // Monaco never sees the press: it would select the line.
     expect(e.preventDefault).toHaveBeenCalled();
+    expect(e.stopPropagation).toHaveBeenCalled();
     ed.click(14, "q-qd q-qd-del");
     expect(clicks.at(-1)).toEqual(["t1", 15]); // removed lines: the compare opens where they were
-    // The lower half of the removed-lines mark lies over the next line: the same change.
-    ed.click(15, "q-qd q-qd-del");
-    expect(clicks.at(-1)).toEqual(["t1", 15]);
-    clicks.pop();
-    ed.click(4, "q-qd q-qd-mod", 4, false); // a right or middle click
-    ed.click(4, "codicon codicon-folding-expanded");
-    ed.click(4, "q-qd q-qd-mod", 2); // the text, not the gutter
-    ed.click(30);
+    for (const other of [ed.click(4, "q-qd q-qd-mod", 2), ed.click(4, "codicon codicon-folding-expanded"), ed.click(30)]) // a right click; the arrow; no bar
+      expect(other.stopPropagation).not.toHaveBeenCalled();
     expect(clicks).toHaveLength(2);
+    // The editor goes: so does the listener.
+    ed.disposeCbs.forEach((cb: () => void) => cb());
+    expect(ed.press).toBeUndefined();
+  });
+  it("the lower half of a removed-lines mark lies over the next line, also when that one has a mark too: its own change opens", async () => {
+    qd.setBaseline("t1", "a");
+    h.answer = [change(12, 15, 15, 15), change(16, 18, 16, 16)];
+    ed.show(h.models.get("t1"));
+    await vi.runAllTimersAsync();
+    ed.click(14, "q-qd q-qd-del", 0, 22);
+    ed.click(15, "q-qd q-qd-del", 0, 2);
+    expect(clicks).toEqual([["t1", 15], ["t1", 16]]);
+  });
+  it("lines typed above a bar move its change: before the next diff, and while the server is read after the click", async () => {
+    qd.setBaseline("t1", "a");
+    h.answer = [change(3, 4, 3, 5), change(12, 15, 15, 15)];
+    ed.show(h.models.get("t1"));
+    await vi.runAllTimersAsync();
+    ed.moved = 6; // Monaco moved the decorations; the diff has not run yet
+    ed.click(10);
+    expect(clicks).toEqual([["t1", 9]]);
+    const model = h.models.get("t1");
+    expect(line()).toBe(9);
+    for (const id of model.lines.keys()) model.lines.set(id, 11);
+    expect(line()).toBe(11);
+    // The next click follows its own change; one decoration at a time.
+    ed.click(20, "q-qd q-qd-del");
+    expect(clicks.at(-1)).toEqual(["t1", 21]);
+    expect(model.lines.size).toBe(1);
+    // Removed at the end of the text: the line behind the last.
+    ed.moved = 26;
+    ed.click(40, "q-qd q-qd-del");
+    expect(clicks.at(-1)).toEqual(["t1", 41]);
+    model.disposed = true;
+    expect(line()).toBe(41);
+  });
+  it("Apply on a tab not on screen: shown again, it draws no bars of the old baseline before the next diff", async () => {
+    qd.setBaseline("t1", "old");
+    h.answer = [change(1, 2, 1, 2)];
+    ed.show(h.models.get("t1"));
+    await vi.runAllTimersAsync();
+    expect(ed.bars()).toHaveLength(1);
+    ed.show(h.models.get("t2"));
+    qd.setBaseline("t1", "applied");
+    h.answer = [];
+    ed.show(h.models.get("t1"));
+    expect(ed.bars()).toEqual([]);
+    await vi.runAllTimersAsync();
+    expect(ed.bars()).toEqual([]);
   });
   it("Apply sets a new baseline: the bars start again from what was applied", async () => {
     qd.setBaseline("t1", "old");
@@ -274,7 +362,7 @@ describe("quick-diff bars in the main editor", () => {
     expect(ed.bars().map((b: any) => b.options.linesDecorationsClassName)).toEqual(["q-qd q-qd-add"]);
   });
   it("a tab's first diff is timed apart until one is drawn, also when the first answer was dropped for an edit", async () => {
-    const first = qd.quickDiffStats.first.length, later = qd.quickDiffTimes.length;
+    const timed = qd.quickDiffsFrom();
     qd.setBaseline("t1", "a");
     ed.show(h.models.get("t1"));
     h.hold = true;
@@ -284,8 +372,9 @@ describe("quick-diff bars in the main editor", () => {
     await vi.advanceTimersByTimeAsync(qd.QUICK_DIFF_DEBOUNCE_MS);
     h.pending.at(-1)!([]);
     await vi.runAllTimersAsync();
-    expect(qd.quickDiffStats.first.length).toBe(first + 1);
-    expect(qd.quickDiffTimes.length).toBe(later);
+    expect(timed().first).toHaveLength(1);
+    expect(timed().later).toEqual([]);
+    expect(timed().dropped).toBe(1);
   });
   it("a closed tab takes its baseline model with it", async () => {
     qd.setBaseline("t1", "a");

@@ -237,7 +237,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
     internal static Core.QuerithmException Cancelled(string what) => new("cancelled", $"{what} was cancelled.");
 
     internal static Core.QuerithmException TimedOut(string what, TimeSpan deadline) => new("timeout",
-        $"{what} did not finish within {Describe(deadline)}: the server did not answer (a lock held by another session, a server that stopped responding, or this tab's connection busy with a long query). Try again, or check the server.");
+        $"{what} did not finish within {Describe(deadline)}: the server did not answer (a lock held by another session or by this tab's own transaction, a server that stopped responding, or this tab's connection busy with a long query). Try again, or check the server.");
 
     static string Describe(TimeSpan t) => t.TotalMinutes >= 1 && t.Seconds == 0 ? $"{t.TotalMinutes:0} min" : $"{t.TotalSeconds:0} s";
 

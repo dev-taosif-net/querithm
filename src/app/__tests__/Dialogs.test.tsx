@@ -38,7 +38,7 @@ vi.mock("../../editor/editors", () => ({
 }));
 vi.mock("../../editor/monaco", () => ({
   initMonaco: vi.fn(),
-  monaco: { editor: { createDiffEditor: (...a: any[]) => { h.createDiff(...a); return h.diff; }, createModel: (...a: any[]) => h.createModel(...(a as [string])), create: (...a: any[]) => { h.create(...a); return h.ed; } } },
+  monaco: { KeyCode: { Enter: 3 }, editor: { createDiffEditor: (...a: any[]) => { h.createDiff(...a); return h.diff; }, createModel: (...a: any[]) => h.createModel(...(a as [string])), create: (...a: any[]) => { h.create(...a); return h.ed; } } },
 }));
 vi.mock("../../connections/ConnectDialog", () => ({ ConnectDialog: ({ onClose, focus }: any) => <button onClick={onClose}>connect-dialog {focus ?? ""}</button> }));
 vi.mock("../../connections/ProfileEditor", () => ({
@@ -77,7 +77,14 @@ function sideEditor(cursor: { get(): number; set(n: number): void }) {
     takesFocus() { focuses.forEach((f) => f()); },
     hasTextFocus() { return this.focused; },
     revealLinesInCenter: vi.fn(),
-    getModel: () => ({ getLineCount: () => 100, getLineMaxColumn: () => 41, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
+    /** What the app bound in this side, as long as it is bound. */
+    actions: new Set<{ id: string; keybindings?: number[]; precondition?: string }>(),
+    addAction(a: { id: string }) { this.actions.add(a); return { dispose: () => void this.actions.delete(a) }; },
+    closes: new Set<() => void>(),
+    onDidDispose(cb: () => void) { this.closes.add(cb); return { dispose: () => void this.closes.delete(cb) }; },
+    createContextKey: () => ({ set: vi.fn() }),
+    onDidChangeModel: () => ({ dispose: vi.fn() }),
+    getModel: () => ({ getLineCount: () => 100, getLineContent: () => "", getLineMaxColumn: () => 41, getFullModelRange: () => ({ startLineNumber: 1, startColumn: 1, endLineNumber: 100, endColumn: 1 }) }),
     createDecorationsCollection() {
       const self = this;
       return { set: vi.fn((d: any[]) => { self.marks = d; }), clear: vi.fn(() => { self.marks = []; }) };
@@ -521,6 +528,7 @@ describe("diff", () => {
   const three = [change(3, 3, 3, 4), change(11, 13, 10, 0), change(19, 0, 20, 22)];
   beforeEach(() => {
     diffs.listeners.clear();
+    for (const side of [left, right]) { side.actions.clear(); side.closes.clear(); }
     diffs.changes = [];
     diffs.line = 1;
     leftLine = 1;
@@ -793,6 +801,21 @@ describe("diff", () => {
       expect(h.diff.setModel.mock.invocationCallOrder[1]).toBeLessThan(h.diff.dispose.mock.invocationCallOrder.at(-1)!);
       expect(willDispose).toBeUndefined(); // its listener is gone too
     });
+    it("Enter goes on with a block comment on the tab's side, not on the server's", () => {
+      const { unmount } = render(<Dialogs />);
+      show(live());
+      expect([...right.actions]).toMatchObject([{ id: "querithm.commentEnter", keybindings: [3], precondition: "!editorReadonly" }]);
+      expect(left.actions.size).toBe(0);
+      unmount();
+      right.closes.forEach((c) => c()); // as Monaco's diff editor does to its two sides
+      expect(right.actions.size).toBe(0);
+    });
+    it("Enter is Monaco's own in a compare of two copies", () => {
+      render(<Dialogs />);
+      show(diff());
+      expect(createdWith()).toMatchObject({ readOnly: true });
+      expect(right.actions.size + left.actions.size).toBe(0);
+    });
     it("Reset tab to server asks first, then replaces the whole tab in one undo step", async () => {
       render(<Dialogs />);
       show(live());
@@ -976,6 +999,18 @@ describe("diff", () => {
     act(() => right.takesFocus());
     diffs.line = 1;
     await userEvent.setup().click(screen.getByText("↓ Next"));
+    expect(counter()).toBe("Change 1 of 3");
+  });
+  it("after a switch to Inline, Next steps from the right side's cursor: the left one is not seen there", async () => {
+    render(<Dialogs />);
+    show(diff());
+    computed(three);
+    act(() => left.takesFocus());
+    leftLine = 12;
+    diffs.line = 1;
+    const user = userEvent.setup();
+    await user.click(screen.getByText("Inline"));
+    await user.click(screen.getByText("↓ Next"));
     expect(counter()).toBe("Change 1 of 3");
   });
   it("a cursor moved by the user, on either side, takes the counter's place away; a step puts it back", async () => {
@@ -1537,6 +1572,18 @@ describe("dependencies", () => {
     await user.click(screen.getByText(/Other.dbo.v/));
     expect(h.a.openDefinition).toHaveBeenCalledWith("ms1", "Other", expect.objectContaining({ name: "v" }), false);
     expect(useUi.getState().dialogs).toHaveLength(0);
+  });
+  // OPEN-ITEMS 2026-12-24: the sidecar says how an object depends (a materialized view, through which one), and the dialog dropped it.
+  it("shows a dependency's note beside its name, as part of what a screen reader says; none, no separator", async () => {
+    h.rpc.mockResolvedValue([
+      { direction: "usedBy", object: { schema: "app", name: "daily", kind: "view" }, note: "materialized view" },
+      { direction: "usedBy", object: { schema: "app", name: "monthly", kind: "view" }, note: null },
+    ]);
+    render(<Dialogs />);
+    show(d);
+    // The testing library drops the space before a span's text; a browser keeps it.
+    expect(await screen.findByRole("button", { name: /^view app\.daily ?· materialized view$/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "view app.monthly" })).toBeInTheDocument();
   });
   it("shows None for empty groups and the error when loading fails", async () => {
     h.rpc.mockResolvedValueOnce([]);

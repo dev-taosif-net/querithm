@@ -57,6 +57,18 @@ describe("PlanView", () => {
     expect(screen.getByTestId("empty").textContent).toMatch(/Estimated plan: Ctrl\+L/);
   });
 
+  it("another run's statements get a chip strip of their own, at its start; the same run keeps its strip", () => {
+    load([stmt(node("0")), stmt(node("1"))]);
+    const { rerender } = render(<PlanView tab={tab} />);
+    const strip = screen.getByRole("tablist", { name: "Plan statements" });
+    rerender(<PlanView tab={{ id: "t", activeExecutionId: "e1", dirty: true } as never} />);
+    expect(screen.getByRole("tablist", { name: "Plan statements" })).toBe(strip);
+    const { views } = useExecutions.getState();
+    useExecutions.setState({ views: { ...views, e2: { ...views.e1, id: "e2" } } } as never);
+    rerender(<PlanView tab={{ id: "t", activeExecutionId: "e2" } as never} />);
+    expect(screen.getByRole("tablist", { name: "Plan statements" })).not.toBe(strip);
+  });
+
   it("says it is waiting while the query is still running", () => {
     useExecutions.setState({ views: { e1: { state: "running", plans: [] } } } as never);
     render(<PlanView tab={tab} />);
@@ -207,10 +219,10 @@ describe("PlanView", () => {
     expect(list.getAttribute("aria-label")).toBe("All plan statements");
     fireEvent.click(list);
     const menu = screen.getByRole("menu", { name: "Plan statements" });
-    expect(within(menu).getAllByRole("menuitemcheckbox").map((x) => x.getAttribute("aria-label"))).toEqual(["1 · select 1", "2 · select 2", "3 · select 3"]);
+    expect(within(menu).getAllByRole("menuitemradio").map((x) => x.getAttribute("aria-label"))).toEqual(["1 · select 1", "2 · select 2", "3 · select 3"]);
     expect(within(menu).queryAllByRole("menuitem")).toHaveLength(0);
     expect(within(menu).queryByRole("separator")).toBeNull();
-    fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "3 · select 3" }));
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "3 · select 3" }));
     expect(screen.getByText("Third")).toBeTruthy();
   });
 

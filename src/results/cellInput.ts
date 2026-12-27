@@ -78,7 +78,21 @@ const INT_RANGES: Record<string, [bigint, bigint]> = {
 };
 
 /** "character varying(20)[]" → { name: "character varying", args: [20], array: true } */
-export function parseType(type: string): { name: string; args: number[]; array: boolean } {
+export function parseType(type: string): ParsedType {
+  let parsed = parsedTypes.get(type);
+  if (!parsed) {
+    // A result has a type per column; more than this many are leftovers of earlier ones.
+    if (parsedTypes.size >= 1000) parsedTypes.clear();
+    parsedTypes.set(type, (parsed = readType(type)));
+  }
+  return parsed;
+}
+
+type ParsedType = { readonly name: string; readonly args: readonly number[]; readonly array: boolean };
+/** Read once per type: a fill or a paste checks 100,000 values of the same few columns. */
+const parsedTypes = new Map<string, ParsedType>();
+
+function readType(type: string): ParsedType {
   const t = type.trim().toLowerCase();
   const array = t.endsWith("[]");
   const body = array ? t.slice(0, -2) : t;
@@ -94,7 +108,13 @@ export function parseType(type: string): { name: string; args: number[]; array: 
   return { name: `${body.slice(0, open).trim()}${suffix ? ` ${suffix}` : ""}`.trim(), args, array };
 }
 
-const isDigits = (s: string) => s.length > 0 && [...s].every((c) => c >= "0" && c <= "9");
+function isDigits(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return s.length > 0;
+}
 
 function isInteger(s: string) {
   const t = s.trim();
@@ -219,7 +239,7 @@ export function validateCellInput(type: string, text: string, engine: Engine): s
       const pgHex = rules.byteaHex && name === "bytea";
       const t = text.trim();
       const prefix = /^0x/i.test(t) || (pgHex && /^\\x/i.test(t)) ? 2 : -1;
-      if (prefix < 0 || !/^([0-9a-f]{2})*$/i.test(t.slice(prefix))) return pgHex ? "Use 0x or \\x followed by hex digits" : "Use 0x followed by hex digits";
+      if (prefix < 0 || t.length % 2 !== 0 || /[^0-9a-f]/i.test(t.slice(prefix))) return pgHex ? "Use 0x or \\x followed by hex digits" : "Use 0x followed by hex digits";
       const n = args[0];
       return (name === "binary" || name === "varbinary") && n && (t.length - prefix) / 2 > n ? `Longer than ${n} bytes` : null;
     }

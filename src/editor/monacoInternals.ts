@@ -241,6 +241,9 @@ interface WorkerDiffService {
   } | null>;
 }
 
+/** How long an answer is waited for: past it the worker is taken for gone (it gives up by itself at `maxMs`). */
+export const WORKER_ANSWER_MS = 5_000;
+
 /**
  * Two models' line diff, computed in Monaco's editor worker with the diff editor's own algorithm (`advanced`), so the
  * editor's bars and Compare with server (opened from a bar with whitespace shown) count changes alike. The worker keeps its copy of each model in step by their
@@ -258,7 +261,10 @@ export async function workerLineDiff(editor: monaco.editor.ICodeEditor, original
     return undefined;
   }
   if (typeof svc?.computeDiff !== "function") return undefined;
-  const r = await svc.computeDiff(original, modified, { ignoreTrimWhitespace: false, maxComputationTimeMs: maxMs, computeMoves: false }, "advanced");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => { timer = setTimeout(() => resolve(undefined), WORKER_ANSWER_MS); });
+  const r = await Promise.race([svc.computeDiff(original, modified, { ignoreTrimWhitespace: false, maxComputationTimeMs: maxMs, computeMoves: false }, "advanced"), late])
+    .finally(() => clearTimeout(timer));
   if (!r || r.quitEarly) return undefined;
   return r.changes.map((c) => ({
     original: { start: c.original.startLineNumber, endExclusive: c.original.endLineNumberExclusive },

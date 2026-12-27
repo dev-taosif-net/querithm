@@ -149,6 +149,17 @@ describe("GridConflictsDialog", () => {
     expect(screen.getAllByText("?").length).toBe(2);
   });
 
+  it("shows long values whole, wrapped in columns of one width: any part may be what changed", () => {
+    const long = "0x" + "AB".repeat(3000);
+    const staging = new GridStaging(editInfo(), ordersSet() as never);
+    staging.setCell({ kind: "existing", row: 0 }, 1, { value: `${long}02` });
+    const current = { name: { isNull: false, useDefault: false, text: `${long}01` } };
+    render(<GridConflictsDialog d={{ kind: "gridConflicts", conflicts: [{ rowIndex: 0, insert: false, reason: "changedOnServer", current }] as never, staging, resolve: vi.fn() }} />);
+    for (const value of [`${long}01`, `${long}02`]) expect(screen.getByText(value).className).toMatch(/max-h-.*overflow-auto whitespace-pre-wrap break-words/);
+    expect(screen.getByRole("table").className).toContain("table-fixed");
+    expect(screen.getByRole("table").parentElement!.className).toContain("[content-visibility:auto]"); // many such rows: only those in sight are laid out
+  });
+
   it("truncates long conflict lists to 50 and says how many more", () => {
     setup(Array.from({ length: 55 }, (_, i) => ({ rowIndex: i, insert: false, reason: "changedOnServer" })));
     expect(screen.getByText("…and 5 more.")).toBeTruthy();

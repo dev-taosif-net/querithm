@@ -2,6 +2,7 @@
 // Keeps zero runtime imports of `monaco.ts` / `editors.ts` so both editor contexts and unit tests stay lightweight.
 import type { monaco } from "./monaco";
 import { dialectForLanguage } from "../engines";
+import { addAction } from "./addAction";
 import { useSettings } from "../store/settings";
 import { toast } from "../store/ui";
 import { applyTextEdits, coalesceEditsForRange, computeCommentEdits, type CommentMode, type CommentOptions, type SelectionSpan } from "./smartComment";
@@ -139,7 +140,7 @@ const MENU: { id: string; label: string; action: CommentMode }[] = [
 export function addCommentMenu(editor: monaco.editor.IStandaloneCodeEditor, chords?: CommentChords) {
   MENU.forEach((m, i) => {
     const keybindings = m.action === "add" ? chords?.add : m.action === "remove" ? chords?.remove : undefined;
-    editor.addAction({
+    addAction(editor, {
       id: m.id,
       label: m.label,
       ...(keybindings ? { keybindings } : {}),

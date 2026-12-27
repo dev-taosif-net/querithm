@@ -3,13 +3,15 @@
 // lines (clientLines.ts) and the rows below a statement as SQL, so they stay as written and only the SQL between them is laid
 // out. The boundaries are the tier-1 lexer's (§15 rule 6).
 import type { Dialect } from "../ipc/contract";
-import { ClientLines, lineEnd, rowsReader, type Span } from "./completion/clientLines";
+import { ClientLines, delimiterSetBy, lineEnd, rowsReader, type Span } from "./completion/clientLines";
 import { clientOf, firstStartingAtOrAfter, getStream, isSpace, rowsWordOf, tokenize, type Token } from "./completion/lexer";
 import { NEWLINE_VERBS, RESERVED_SOMEWHERE } from "./completion/keywords";
 import { oracleStatements } from "./completion/oracleStatements";
 import { lastStartingBefore } from "./completion/scanner";
 
-export const CHANGED = "This script stays as it is: formatting it would change more than its layout.";
+/** Why the script stays as it is when its layout would not be all that changes; `line`: where. */
+export const stays = (line?: number): string => `This script stays as it is: formatting ${line ? `line ${line}` : "it"} would change more than its layout.`;
+export const CHANGED = stays();
 
 /**
  * The parts of `text` that are no SQL to lay out, in order: a client's lines, a statement with rows below it, `;` included, and
@@ -26,20 +28,25 @@ export function keptParts(text: string, dialect: Dialect): Span[] {
       parts.push({ start: reader.head, end: isSemicolon(next) ? next!.end : found.end });
     }
   }
-  if (dialect === "mySql") {
-    let open: Span | undefined;
-    for (const line of [...parts]) {
-      const first = T[firstStartingAtOrAfter(T, line.start)];
-      if (first.upper !== "DELIMITER") continue;
-      const own = text.slice(first.end, line.end).trim() !== ";";
-      if (open) open.end = line.end;
-      if (!own) open = undefined;
-      else if (!open) parts.push((open = { start: line.start, end: line.end }));
-    }
-    if (open) open.end = text.length;
-  }
+  parts.push(...delimitedParts(text, dialect));
   // One may stand in another: psql's `\copy` line in its rows' part, `source` between two DELIMITER lines.
   return merged(parts);
+}
+
+/** What stands between mysql's `DELIMITER //` and `DELIMITER ;` (or `\d //` and `\d ;`), or the text's end, with the two lines. */
+export function delimitedParts(text: string, dialect: Dialect): Span[] {
+  if (dialect !== "mySql") return [];
+  const { code: T } = getStream(text, dialect), parts: Span[] = [];
+  let open: Span | undefined;
+  for (const line of clientLinesOf(text, dialect)) {
+    const set = delimiterSetBy(text, line, T[firstStartingAtOrAfter(T, line.start)]);
+    if (!set) continue;
+    if (open) open.end = line.end;
+    if (set === ";") open = undefined;
+    else if (!open) parts.push((open = { start: line.start, end: line.end }));
+  }
+  if (open) open.end = text.length;
+  return parts;
 }
 
 /** The spans in order, those that overlap as one. */
@@ -62,31 +69,6 @@ export function clientLinesOf(text: string, dialect: Dialect): Span[] {
   const T = getStream(text, dialect).code, lines = new ClientLines(text, syntax);
   lines.read((i) => T[i], T.length);
   return lines.spans;
-}
-
-/** `text` with the SQL between its kept parts laid out by `layOut`. An error names the place in the whole text. */
-export function formatBetween(text: string, parts: readonly Span[], layOut: (sql: string) => string): string {
-  if (!parts.length) return layOut(text);
-  let out = "", at = 0;
-  for (const part of [...parts, { start: text.length, end: text.length }]) {
-    const sql = text.slice(at, part.start), body = sql.trim();
-    if (body === "") out += sql;
-    else {
-      const before = sql.indexOf(body);
-      let done: string;
-      try {
-        done = layOut(body);
-      } catch {
-        // Once more on its own line, so that the message has the right one.
-        const from = at + before, line = text.lastIndexOf("\n", from - 1) + 1;
-        done = layOut((from === 0 ? "" : "\n".repeat(text.slice(0, line).split("\n").length - 1) + " ".repeat(from - line)) + body);
-      }
-      out += sql.slice(0, before) + done.trim() + sql.slice(before + body.length);
-    }
-    out += text.slice(part.start, part.end);
-    at = part.end;
-  }
-  return out;
 }
 
 /**
@@ -149,9 +131,9 @@ export function strayQuote(text: string, dialect: Dialect, from = text.length, u
     const found = cutComment(text, code[i], astray, dialect, begin);
     return !!found && (astray || (dialect !== "tsql" && (found.open ? closesNone(code[i]) : goesOn(i))));
   };
-  /** Whether a `*\/` at `at` may end MySQL's `/*! … *\/`: the lexer ends that at the first one, a comment's in it. */
+  /** Whether a `*\/` at `at` may end MySQL's `/*! … *\/`, MariaDB's `/*M! … *\/` or TiDB's `/*T! … *\/`: the lexer ends that at the first one, a comment's in it. */
   const endsExecutable = (at: number) => {
-    executable ??= comments.find((c) => dialect === "mySql" && text.startsWith("/*!", c.start) && text.slice(c.start + 2, c.end).includes("/*"))?.start ?? Infinity;
+    executable ??= comments.find((c) => dialect === "mySql" && ["/*!", "/*M!", "/*T!"].some((s) => text.startsWith(s, c.start)) && text.slice(c.start + 2, c.end).includes("/*"))?.start ?? Infinity;
     return executable < at;
   };
   for (const t of code) {
@@ -188,7 +170,7 @@ const partsLeftAlone = (text: string, dialect: Dialect): Span[] =>
  * The comment that string `t`'s text ends inside of. Behind a stray quote its own line is the client's, so the text is read from
  * the next line on too, and its last line alone, as a line between may hold another quote. Unless the text has a stray quote, a
  * comment counts only as people write one: with a word in it, and behind a blank or a `;`. `'-----'`, `'-- done'`, `'image/*'`,
- * `'a--b'`, `'Apt. #4'` and a URL's `//` or `#` are values, and `/*+` begins a hint.
+ * `'a--b'`, `'Apt. #4'` and a URL's `//` or `#` are values (not `#1 users'`), and `/*+` begins a hint.
  */
 function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect, begin = opening(text, t)): Token | undefined {
   const end = t.end - (t.tag ?? 1), nl = text.slice(begin, end).indexOf("\n");
@@ -197,13 +179,21 @@ function cutComment(text: string, t: Token, astray: boolean, dialect: Dialect, b
     if (last?.kind !== "comment" || last.end < own.length || !(last.line || last.open)) return undefined;
     if (astray) return last;
     const at = from + last.start;
-    if (at === begin ? nl < 0 : !" \t\r\n;".includes(text[at - 1])) return undefined;
-    const c = text.charCodeAt(at + 1);
-    if ((text[at] === "#" && c >= 48 && c <= 57) || text.startsWith("/*+", at)) return undefined;
+    // `'-- done'` is a value; behind an early end (`'C:\'-- x'`) the comment stands in the code.
+    if (at === begin ? nl < 0 && begin === opening(text, t) : !" \t\r\n;".includes(text[at - 1])) return undefined;
+    if ((text[at] === "#" && isNumber(text, at + 1, end)) || text.startsWith("/*+", at)) return undefined;
     for (let k = at; k < end; k++) if (isWordChar(text.charCodeAt(k))) return last;
     return undefined;
   };
   return nl < 0 ? lastIn(begin) : lastIn(text.lastIndexOf("\n", end - 1) + 1) ?? lastIn(begin + nl + 1) ?? lastIn(begin);
+}
+
+/** Whether a number stands at `at` with no word behind it up to `end`: `4`, `12-B`. */
+function isNumber(text: string, at: number, end: number): boolean {
+  if (!isDigit(text.charCodeAt(at))) return false;
+  while (at < end && !isSpace(text.charCodeAt(at))) at++;
+  while (at < end && !isWordChar(text.charCodeAt(at))) at++;
+  return at >= end;
 }
 
 /** What an apostrophe is followed by inside an English word: `don't`, `it's`, `we're`. */
@@ -261,10 +251,10 @@ function hasLetter(text: string, t: Token): boolean {
   return false;
 }
 
-/** MySQL: where string `t` ends under NO_BACKSLASH_ESCAPES, behind the first `\'` in it, if what follows can stand behind a string (`'C:\', 1`). */
+/** MySQL: where string `t` ends under NO_BACKSLASH_ESCAPES, behind the first `\'` in it, if what follows can stand behind a string (`'C:\', 1`, `'C:\'-- x`). */
 function earlyEnd(text: string, t: Token): number | undefined {
   const own = text.slice(t.start, t.end - 1), k = own.indexOf("\\" + text[t.end - 1]) + 2;
-  return k > 1 && k < own.length && " \t\r\n,;)".includes(own[k]) ? t.start + k : undefined;
+  return k > 1 && k < own.length && (" \t\r\n,;)#".includes(own[k]) || own.startsWith("--", k) || own.startsWith("/*", k)) ? t.start + k : undefined;
 }
 
 /** Where a string's text begins, behind its prefix and quote or its `$tag$`. */

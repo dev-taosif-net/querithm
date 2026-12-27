@@ -41,6 +41,14 @@ public sealed class Session(string id, Profile profile, IDbProvider provider, st
     public long? TxStartedAt { get; set; }
     /// <summary>Held while a transaction is open or a Trace is running. Never shared.</summary>
     public PhysicalConnection? Pinned { get; set; }
+
+    /// <summary>
+    /// The pinned connection for a read of Querithm's own; null where there is none, or where a setting of the tab makes the server pass over
+    /// statements there (SQL Server: SET NOEXEC, SHOWPLAN_XML …). The question about the transaction got no answer on that one
+    /// (<see cref="TxState.Unknown"/>), and a read would get none either: an object that exists would read as missing. A connection of the pool has the answer,
+    /// or waits for the lock of a transaction that is open here after all, until the read's deadline. A session-owned connection is the only one there is.
+    /// </summary>
+    internal PhysicalConnection? PinnedForReads => !SessionOwned && Pinned is { SkipsStatements: true } && TxState == TxState.Unknown ? null : Pinned;
     public bool TracePinned { get; set; }
     public bool Connected { get; set; }
     public string? ServerVersion { get; set; }

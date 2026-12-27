@@ -8,7 +8,7 @@ import { useTabs } from "../store/tabs";
 import { ask, useUi } from "../store/ui";
 import { complete } from "../editor/completion";
 import { editorForTab, getModel } from "../editor/editors";
-import { quickDiffStats, quickDiffTimes, setBaseline } from "../editor/quickDiff";
+import { quickDiffsFrom, setBaseline } from "../editor/quickDiff";
 import { activateTab, cancelQuery, changeConnection, closeTab, enforceResultBudget, newQueryTab, benchMarks, openDefinition, runQuery, workspaceHooks } from "./actions";
 import type { ObjectRef, Profile } from "../ipc/contract";
 import { shell } from "../ipc/client";
@@ -125,15 +125,15 @@ function benchBoundTab(lines: number, title: string) {
  * `first`: the tab's first (its baseline copied to the worker); `dropped`: answers dropped for a newer edit.
  */
 async function typingQuickDiff(samples = 200, lines = 5_000, bars = true) {
-  const firstBefore = quickDiffStats.first.length;
+  const opened = quickDiffsFrom();
   const { id } = bars ? benchBoundTab(lines, "bench-quickdiff.sql") : { id: newQueryTab({ text: bigProcedure(lines), title: "bench-quickdiff-off.sql" }) };
   await sleep(800);
   // The tab's first diff (the baseline copied to the worker) drawn before typing starts, so it is timed on its own.
-  for (let i = 0; bars && i < 100 && quickDiffStats.first.length === firstBefore; i++) await sleep(50);
+  for (let i = 0; bars && i < 100 && !opened().first.length; i++) await sleep(50);
   const ed = editorForTab(id);
   const model = getModel(id)!;
   ed?.focus();
-  const before = quickDiffTimes.length, droppedBefore = quickDiffStats.dropped;
+  const typed = quickDiffsFrom();
   const work: number[] = [];
   const toPaint: number[] = [];
   for (let i = 0; i < samples; i++) {
@@ -148,9 +148,8 @@ async function typingQuickDiff(samples = 200, lines = 5_000, bars = true) {
     toPaint.push(tEnd - t0);
     await sleep(i % 10 === 9 ? 600 : 120);
   }
-  const diffs = quickDiffTimes.slice(before);
-  const first = quickDiffStats.first.slice(firstBefore);
-  const dropped = quickDiffStats.dropped - droppedBefore;
+  const { later: diffs, dropped } = typed();
+  const { first } = opened();
   await closeTab(id);
   return { work, toPaint, diffs, first, dropped };
 }
@@ -773,7 +772,7 @@ async function ledgerStrip(sets = 500) {
   ledgerBench.passes = [];
   ledgerBench.on = true;
   const frames: number[] = [];
-  let end = { ms: [] as number[], revealed: false };
+  let end = { ms: [] as number[], strip: [] as number[], revealed: false };
   try {
     // The strip resized: the ledger's box narrowed to half its row and back.
     const ledger = scroller()?.closest<HTMLElement>("[data-q-ledger]");
@@ -802,14 +801,15 @@ async function ledgerStrip(sets = 500) {
   }
   end = await ledgerEnd(scroller, chips, sets);
   return {
-    sets, chips: chips().length, rows, passes: ledgerBench.passes.splice(0), endMs: end.ms, endRevealed: end.revealed,
+    sets, chips: chips().length, rows, passes: ledgerBench.passes.splice(0), endMs: end.ms, endStripMs: end.strip, endRevealed: end.revealed,
     scrollFrames: frames, longScrollFrames: frames.filter((f) => f > 32).length, worstScrollFrameMs: frames.length ? Math.max(...frames) : 0,
     longTasks, longTasksObserved: !!observer,
   };
 }
 
 /** End on the first chip → the last chip selected and the strip at its end, painted (a warm-up press, then 7 samples,
- *  Home before each). */
+ *  Home before each). `strip`: 7 more presses, each only up to the strip laid out at its end; the rest of a press is the
+ *  new set's grid and the paint. */
 async function ledgerEnd(scroller: () => HTMLElement | null, chips: () => ArrayLike<HTMLElement>, sets: number) {
   const key = (k: string) => {
     const on = Array.from(chips()).find((c) => c.getAttribute("aria-selected") === "true");
@@ -829,13 +829,23 @@ async function ledgerEnd(scroller: () => HTMLElement | null, chips: () => ArrayL
     const s = scroller();
     if (!s || chips()[sets - 1]?.getAttribute("aria-selected") !== "true" || s.scrollLeft < s.scrollWidth - s.clientWidth - 1) revealed = false;
   }
+  const strip: number[] = [];
+  for (let i = 0; i < 7; i++) {
+    key("Home");
+    await sleep(150);
+    await raf();
+    const t0 = performance.now();
+    key("End");
+    await Promise.resolve(); // React draws a key's changes before the next microtask
+    if ((scroller()?.scrollLeft ?? 0) > 0) strip.push(performance.now() - t0); // the read lays the strip out
+  }
   key("Home");
   await sleep(150);
-  return { ms, revealed };
+  return { ms, strip, revealed };
 }
 
 /** What the active tab showed before `manyResultSets`, put back by `manyResultSetsDone`. */
-let beforeMany: { tabId: string; patch: Record<string, unknown> } | null = null;
+let beforeMany: { tabId: string; patch?: Record<string, unknown> } | null = null;
 
 /**
  * UI smoke (chips overflow S4): a finished run of `sets` synthetic result sets in the active tab, in Tabs, with an
@@ -845,13 +855,15 @@ async function manyResultSets(sets = 10, errorAt?: number) {
   const id = useTabs.getState().activeId;
   const t = id ? useTabs.getState().tabs[id] : undefined;
   if (t) beforeMany = { tabId: t.id, patch: { activeExecutionId: t.activeExecutionId, executions: t.executions, resultIndex: t.resultIndex, ledgerError: t.ledgerError, bottomOpen: t.bottomOpen, bottomTab: t.bottomTab, resultLayout: t.resultLayout } };
-  const { exId } = await syntheticSets(sets, { errorAt });
+  const { exId, tabId } = await syntheticSets(sets, { errorAt });
+  if (!t) beforeMany = { tabId }; // the tab opened for it
   return exId;
 }
 
 function manyResultSetsDone() {
   if (!beforeMany) return;
-  useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  if (beforeMany.patch) useTabs.getState().update(beforeMany.tabId, beforeMany.patch as never);
+  else void closeTab(beforeMany.tabId);
   beforeMany = null;
 }
 

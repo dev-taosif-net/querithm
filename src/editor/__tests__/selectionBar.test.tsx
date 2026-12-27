@@ -159,7 +159,7 @@ describe("the selection bar", () => {
     expect(t.bar()).toBeUndefined();
   });
 
-  it("a press released outside the editor, or a right-click, leaves no press for a later foreign mouse-up", () => {
+  it("a drag released outside the editor shows the bar; it, or a right-click, leaves no press for a later foreign mouse-up", () => {
     const t = setup();
     (t.editor.dom as unknown as { ownerDocument: Document }).ownerDocument = document;
     // A drag-select released over the results panel: the window sees the release, the editor does not.
@@ -167,6 +167,11 @@ describe("the selection bar", () => {
     t.select();
     window.dispatchEvent(new MouseEvent("mouseup"));
     t.advance(0);
+    expect(t.bar()).toBeUndefined();
+    t.advance(SHOW_DELAY_MS);
+    expect(t.bar()).toBeDefined();
+    t.editor.keyDownCbs.forEach((cb) => cb({ browserEvent: { key: "Escape" }, preventDefault() {}, stopPropagation() {} }));
+    expect(t.bar()).toBeUndefined();
     // Then the splitter is dragged and released over the editor.
     t.mouseUp();
     t.advance(1000);

@@ -1174,18 +1174,38 @@ export function trackExecution(tabId: string, sessionId: string, executionId: st
 }
 
 /**
- * How long a run's frames may still arrive after its query.done. Every frame is written before query.done is sent, so
- * what is left is at most what the shell buffers (8 batches) plus the socket; a stream still open after this lost its
- * end frame (a data plane that reconnected, §5) and is stopped instead of polling for good.
+ * How long a run that reported its end may go without a frame before its stream is stopped. Every frame is written
+ * before query.done is sent, but thousands of small ones can still be on their way then (of 10,000 result sets 1,001 had
+ * not arrived 30 s later, on a busy machine), so only silence counts: a stream that brought no frame between two looks,
+ * this long apart, lost its end frame (a data plane that reconnected, §5) and is stopped instead of polling for good. Sets
+ * that never came are said. In a run that failed or was cancelled a set can rightly have no rows and no end, so there
+ * only the ones of which nothing came count.
  */
 export const STREAM_LINGER_MS = 30_000;
 
 function lingerStream(executionId: string) {
   if (!isStreaming(executionId)) return;
+  const seen = executionData.get(executionId)?.getVersion();
   setTimeout(() => {
     if (!isStreaming(executionId)) return;
+    const data = executionData.get(executionId);
+    if (data && data.getVersion() !== seen) return lingerStream(executionId); // still arriving
     stopStream(executionId);
-    executionData.get(executionId)?.finishStream();
+    if (data) {
+      const view = useExecutions.getState().views[executionId];
+      const begun = data.resultSets.length;
+      data.finishStream(); // drops the sets that never got a row or an end
+      const missing = (view?.resultSetCount ?? 0) - (view?.state === "done" ? data.resultSets.length : begun);
+      // A warning: an error would turn a notebook cell that did its work to "Failed".
+      const message = `${missing.toLocaleString("en-US")} ${missing === 1 ? "result set" : "result sets"} that this run began did not arrive.`;
+      useExecutions.getState().patch(executionId, (v) => ({
+        resultSetCount: data.resultSets.length,
+        ...(missing > 0 && { messages: [...v.messages, { executionId, severity: "warning" as const, message, batchIndex: 0, ts: Date.now() }] }),
+      }));
+      const t = view && tab(view.tabId);
+      // Messages alone would not be seen, and the tab may run something else by now.
+      if (missing > 0 && t) toast("warn", `${tabTitleText(t.title)}, run of ${new Date(view.startedAt).toLocaleTimeString(undefined, { hour12: false })}: ${message}`);
+    }
     enforceResultBudget();
   }, STREAM_LINGER_MS);
 }
@@ -1290,27 +1310,33 @@ export const MESSAGE_LIMIT = 21_200;
 // Message arrays this module made: a batch is pushed onto them in place, so appending costs O(batch), not a copy of the
 // whole log per message (O(n²) over a PRINT flood). An array made elsewhere (a view's first lines, a spread) is copied
 // once and owned from then on; the view object is new on every append that shows (appendMessages), so every subscriber
-// still re-renders.
-const ownedMessages = new WeakSet<ServerMessage[]>();
+// still re-renders. The value is how many errors the array holds.
+const ownedMessages = new WeakMap<ServerMessage[], number>();
+const errorsIn = (messages: readonly ServerMessage[]) => messages.reduce((n, m) => (m.severity === "error" ? n + 1 : n), 0);
 
 /**
- * Appends one batch of a run's messages (query.messages, or a lone query.message); false when nothing was kept. While
- * result sets of the run wait, the messages show with them: a statement that sends both would else draw the panel for
- * each. Never an error: it is shown at once.
+ * Appends one batch of a run's messages (query.messages, or a lone query.message): false when nothing was kept, "waits"
+ * when what waits for the run shows it. While result sets of the run wait, the messages show with them: a statement
+ * that sends both would else draw the panel for each. The first errors never wait; past SHOWN_ONE_BY_ONE they do too.
  */
-function appendMessages(executionId: string, batch: readonly ServerMessage[]): boolean {
-  if (batch.some((m) => m.severity === "error")) flushResultSets(executionId);
+function appendMessages(executionId: string, batch: readonly ServerMessage[]): boolean | "waits" {
+  const errors = errorsIn(batch);
+  const late = errors > 0 && (ownedMessages.get(useExecutions.getState().views[executionId]?.messages ?? []) ?? 0) >= SHOWN_ONE_BY_ONE;
+  if (errors && !late) flushResultSets(executionId);
   const v = useExecutions.getState().views[executionId];
   if (!v || batch.length === 0 || v.messages.length >= MESSAGE_LIMIT) return false;
   let list = v.messages;
+  if (late) waitingFor(executionId).errors = true;
   const wait = ownedMessages.has(list) && waitingSets.has(executionId);
   if (!ownedMessages.has(list)) {
     list = list.slice();
-    ownedMessages.add(list);
+    ownedMessages.set(list, errorsIn(list));
   }
   const room = MESSAGE_LIMIT - list.length;
   for (let i = 0; i < batch.length && i < room; i++) list.push(batch[i]);
-  if (!wait) useExecutions.getState().patch(executionId, { messages: list });
+  if (errors) ownedMessages.set(list, ownedMessages.get(list)! + errorsIn(batch.slice(0, room)));
+  if (wait) return "waits";
+  useExecutions.getState().patch(executionId, { messages: list });
   return true;
 }
 
@@ -1320,22 +1346,26 @@ function appendMessages(executionId: string, batch: readonly ServerMessage[]): b
  * the run announcement. The editor markers are set once per batch that holds an error, not once per error.
  */
 function receiveMessages(executionId: string, batch: readonly ServerMessage[]) {
-  if (!appendMessages(executionId, batch) || !batch.some((m) => m.severity === "error")) return;
+  if (appendMessages(executionId, batch) !== true || !batch.some((m) => m.severity === "error")) return;
   const v = useExecutions.getState().views[executionId];
   if (v) markErrors(v.tabId, v.messages);
 }
 
 /**
- * A run's first result sets reach its view one by one; past this many they are applied together, at most every
- * CHROME_UPDATE_MS and always before an error, a plan or the end of the run. Each view change draws the panel again and
+ * A run's first result sets, errors and actual plans reach its view one by one; past this many of a kind they are
+ * applied together, at most every CHROME_UPDATE_MS and always before one that is shown at once or the end of the run. Each view change draws the panel again and
  * copies the run's per-set records, so 10,000 sets applied one by one held the window for minutes (performance stress
  * 2026-12-25).
  */
-export const SETS_ONE_BY_ONE = 100;
+export const SHOWN_ONE_BY_ONE = 100;
 /** `after`: the messages that had arrived when the set began. */
 type SetBegan = { resultIndex: number; after: number; edit?: ResultEditInfo | null };
-/** What waits for a run: the sets that began, and final verdicts (query.resultEdit), which come after their set. */
-type Waiting = { sets: SetBegan[]; verdicts: Map<number, ResultEditInfo> };
+/**
+ * What waits for a run: the sets that began, final verdicts (query.resultEdit), which come after their set, and actual
+ * plans. Its messages are in the run's own list already; `errors`: some of them are errors, whose markers wait too.
+ */
+type Waiting = { sets: SetBegan[]; verdicts: Map<number, ResultEditInfo>; plans?: ActualPlan[]; errors?: boolean };
+type ActualPlan = ReturnType<typeof useExecutions.getState>["views"][string]["plans"][number];
 const waitingSets = new Map<string, Waiting & { timer: ReturnType<typeof setTimeout> }>();
 
 function waitingFor(executionId: string): Waiting {
@@ -1345,9 +1375,14 @@ function waitingFor(executionId: string): Waiting {
 }
 
 function receiveResultSet(executionId: string, resultIndex: number, edit: ResultEditInfo | null | undefined) {
-  const set = { resultIndex, edit, after: useExecutions.getState().views[executionId]?.messages.length ?? 0 };
-  if (resultIndex < SETS_ONE_BY_ONE && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [set], verdicts: new Map() });
-  else waitingFor(executionId).sets.push(set);
+  const view = useExecutions.getState().views[executionId];
+  const set = { resultIndex, edit, after: view?.messages.length ?? 0 };
+  if (resultIndex < SHOWN_ONE_BY_ONE && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [set], verdicts: new Map() });
+  else {
+    waitingFor(executionId).sets.push(set);
+    // Its rows may be drawn before it is applied, and errors that come after it are in the run's list at once: in place, as they are.
+    if (view) (view.setAfter ??= {})[resultIndex] = set.after;
+  }
 }
 
 /**
@@ -1355,17 +1390,29 @@ function receiveResultSet(executionId: string, resultIndex: number, edit: Result
  * other: every set of a run on a database whose metadata was not read yet. Those of a long ledger are applied together.
  */
 function receiveResultEdit(executionId: string, resultIndex: number, edit: ResultEditInfo) {
-  const few = (useExecutions.getState().views[executionId]?.resultSetCount ?? 0) <= SETS_ONE_BY_ONE;
+  const few = (useExecutions.getState().views[executionId]?.resultSetCount ?? 0) <= SHOWN_ONE_BY_ONE;
   if (few && !waitingSets.has(executionId)) applyResultSets(executionId, { sets: [], verdicts: new Map([[resultIndex, edit]]) });
   else waitingFor(executionId).verdicts.set(resultIndex, edit);
 }
 
-/** Applies the sets and verdicts of a run that still wait. Call it before the run's view takes what replaces or ends them. */
+/** An actual plan of a statement (query.plan): each one copies the list and draws the panel. */
+function receivePlan(executionId: string, plan: ActualPlan) {
+  if ((useExecutions.getState().views[executionId]?.plans.length ?? 0) >= SHOWN_ONE_BY_ONE) {
+    (waitingFor(executionId).plans ??= []).push(plan);
+    return;
+  }
+  flushResultSets(executionId);
+  useExecutions.getState().patch(executionId, (v) => ({ plans: [...v.plans, plan] }));
+}
+
+/** Applies what still waits for a run. Call it before the run's view takes what replaces or ends them. */
 function flushResultSets(executionId: string) {
   const waiting = waitingSets.get(executionId);
   if (!waiting) return;
   dropResultSets(executionId);
   applyResultSets(executionId, waiting);
+  const v = waiting.errors ? useExecutions.getState().views[executionId] : undefined;
+  if (v) markErrors(v.tabId, v.messages);
 }
 
 function dropResultSets(executionId: string) {
@@ -1373,7 +1420,7 @@ function dropResultSets(executionId: string) {
   waitingSets.delete(executionId);
 }
 
-function applyResultSets(executionId: string, { sets, verdicts }: Waiting) {
+function applyResultSets(executionId: string, { sets, verdicts, plans }: Waiting) {
   useExecutions.getState().patch(executionId, (v) => {
     const setAfter = { ...v.setAfter };
     let count = v.resultSetCount;
@@ -1389,7 +1436,7 @@ function applyResultSets(executionId: string, { sets, verdicts }: Waiting) {
     }
     if (verdicts.size) edits = { ...edits, ...Object.fromEntries(verdicts) };
     // A verdict alone may come after the end of the run: it is no new result set.
-    return { ...(sets.length ? { state: "streaming", resultSetCount: count, setAfter } : {}), ...(edits !== v.edits ? { edits } : {}) };
+    return { ...(sets.length ? { state: "streaming", resultSetCount: count, setAfter } : {}), ...(edits !== v.edits ? { edits } : {}), ...(plans ? { plans: [...v.plans, ...plans] } : {}) };
   });
 }
 
@@ -1427,10 +1474,7 @@ export function installExecutionListeners() {
     // run (a table created or altered since the cache was read) and decided once more. It may arrive after query.done.
     onNotify("query.resultEdit", (e) => whenView(e.executionId, () => receiveResultEdit(e.executionId, e.resultIndex, e.edit))),
     onNotify("query.plan", (e) =>
-      whenView(e.executionId, () => {
-        flushResultSets(e.executionId);
-        ex().patch(e.executionId, (v) => ({ plans: [...v.plans, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw }] }));
-      }),
+      whenView(e.executionId, () => receivePlan(e.executionId, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw })),
     ),
     onNotify("query.done", (e) =>
       whenView(e.executionId, () => {

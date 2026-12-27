@@ -1,6 +1,6 @@
 // Glide Data Grid over Arrow vectors (§7 Grid wiring). The grid owns its canvas; React does not re-render on scroll.
 // When the result set is editable the same grid stages edits: values come from the staging overlay first.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   CompactSelection, DataEditor, GridCellKind, drawTextCell, getMiddleCenterBias, roundedRect, type DataEditorRef, type DrawCellCallback, type DrawHeaderCallback, type EditableGridCell, type FillPatternEventArgs, type GridCell, type GridColumn, type GridKeyEventArgs,
@@ -8,9 +8,10 @@ import {
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
 import { StorageClass, type ArrowResultSet, type ColumnModel } from "./model";
-import { typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
+import { brief, CUT_BINARY, typedCell, type Cell, type GridStaging, type RowRef } from "./staging";
+import { duplicateRows } from "./gridEdit";
 import { isDecimal } from "./cellInput";
-import { cqlIn } from "./cqlIn";
+import { cqlIn, CUT_IN_LIST } from "./cqlIn";
 import { rpc } from "../ipc/client";
 import { busyKey, isBusy, trackBusy } from "../app/busy";
 import { contrastRatio, parseHex, useThemeKey } from "../app/tabStyle";
@@ -26,9 +27,9 @@ import { DEFAULT_ENGINE, dialectOf, DIALECTS } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { columnOffsets, fullyVisibleColumns, type VisibleColumnsStore } from "./goToColumn";
 import { columnFlashRect, startColumnFlash, type ColumnFlash } from "./columnFlash";
-import { UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
+import { base64ToBytes, hexLiteral, UNAVAILABLE_NOTE, unavailableNote } from "./viewers/detect";
 import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
-import { displayKeys } from "../app/shortcuts";
+import { displayKeys, isMac } from "../app/shortcuts";
 import { plural } from "../app/plural";
 import { gridViews, type GridViewMemory } from "./gridMemory";
 export { selectedColumns } from "./gridMemory";
@@ -325,7 +326,11 @@ export const drawFitted: DrawCellCallback = (args, drawContent) => {
     // Querithm Dark), as the NULL chip does.
     const fill = (args as { cellFillColor?: string }).cellFillColor;
     const tinted = cell.themeOverride?.bgCell !== undefined || (fill !== undefined && fill !== theme.bgCell);
+    // Glide sets the text colour once and draws every following cell of that colour with it (prepTextCell): a colour of our
+    // own must not stay on ctx, or the next cell is drawn muted too.
+    ctx.save();
     drawTextCell({ ...full, theme: { ...full.theme, textDark: tinted || args.highlighted ? theme.textDark : theme.textMedium } }, NUMBER_OVERFLOW, "right");
+    ctx.restore();
   }
 };
 
@@ -622,7 +627,7 @@ export function advances(text: string): number {
 function sampleColumn(rs: ArrowResultSet, col: number, from: number, to: number): { chars: number; nulls: boolean } {
   let chars = 0, nulls = false;
   for (let r = from; r < to; r++) {
-    const t = rs.textPhysical(r, col);
+    const t = rs.shownPhysical(r, col);
     if (t == null) nulls = true;
     chars = Math.max(chars, t == null ? 4 : advances(t));
   }
@@ -765,48 +770,24 @@ export function runNumberScans(rs: ArrowResultSet, memory: GridViewMemory, now: 
  * A staged or new value wider than its number column (an edit, a paste): the column grows once to hold it, by the same
  * rule as a batch. A NULL staged in any column (a number or a text one), or shown on a new row whose column got no
  * value and has no default ("+ Row", a paste that fills only some columns), makes room for the chip once. Growth only:
- * an undo never narrows a column. Runs when the staged values change, never while scrolling; returns whether a width
- * changed.
+ * an undo never narrows a column. Runs when the staged values change, never while scrolling, and reads what the staging
+ * kept of them (`shown`), not the cells; returns whether a width changed.
  */
 function growForStaged(rs: ArrowResultSet, memory: GridViewMemory, staging: GridStaging): boolean {
   const a = memory.auto;
   if (!a) return false;
-  const byOrdinal = new Map<number, number>();
-  rs.columns.forEach((c, i) => byOrdinal.set(c.ordinal, i));
-  if (!byOrdinal.size) return false;
-  const widest = new Map<number, number>();
-  /** Columns that get their first NULL from a staged value (DEFAULT shows "(default)", not the chip). */
-  const firstNulls = new Set<number>();
-  const take = (ordinal: number, value: string | null, isDefault = false) => {
-    const i = byOrdinal.get(ordinal);
-    if (i === undefined) return;
-    if (value == null) {
-      if (!isDefault && !a.nulls[String(i)]) firstNulls.add(i);
-      return;
-    }
-    // Only a number column grows for a wider value; a text column keeps its sampled width (the user can widen it).
-    if (a.num[String(i)] && value.length > (widest.get(i) ?? 0)) widest.set(i, value.length);
-  };
-  for (const cells of staging.edits.values()) for (const [o, c] of cells) take(o, c.value, c.isDefault);
-  for (const r of staging.inserted) for (const [o, c] of r.values) take(o, c.value, c.isDefault);
-  for (const cells of staging.applied.values()) for (const [o, v] of cells) take(o, v);
-  for (const r of staging.committed) for (const [o, v] of r.values) take(o, v);
-  // A new row's column without a value shows NULL unless it has a default or is generated (staging.cell): only the
-  // columns with no NULL so far are checked, each once it is found.
-  if (staging.inserted.length) {
-    const open = rs.columns.filter((c, i) => !a.nulls[String(i)] && !firstNulls.has(i) && !staging.column(c.ordinal)?.hasDefault && !staging.column(c.ordinal)?.generated);
-    for (const c of open) if (staging.inserted.some((r) => !r.values.has(c.ordinal))) firstNulls.add(byOrdinal.get(c.ordinal)!);
-  }
   let grew = false;
-  for (const i of new Set([...widest.keys(), ...firstNulls])) {
+  rs.columns.forEach((c, i) => {
     const id = String(i);
-    const chars = widest.get(i) ?? 0;
-    if (chars <= a.chars[id] && !firstNulls.has(i)) continue;
-    if (firstNulls.has(i)) a.nulls[id] = true;
+    const firstNull = !a.nulls[id] && staging.shown.nulls.has(c.ordinal);
+    // Only a number column grows for a wider value; a text column keeps its sampled width (the user can widen it).
+    const chars = a.num[id] ? staging.shown.chars.get(c.ordinal) ?? 0 : 0;
+    if (chars <= a.chars[id] && !firstNull) return;
+    if (firstNull) a.nulls[id] = true;
     a.chars[id] = Math.max(a.chars[id], chars);
-    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(rs.columns[i], a.chars[id], a.num[id], a.m, a.nulls[id]));
+    a.px[id] = Math.max(a.px[id] ?? 0, fitWidth(c, a.chars[id], a.num[id], a.m, a.nulls[id]));
     grew = true;
-  }
+  });
   if (grew) a.stamp++;
   return grew;
 }
@@ -893,8 +874,21 @@ function describe(c: ColumnModel, staging?: GridStaging): string {
 /** An integer or real cell of a dynamically typed column (SQLite): right-aligned and copied unquoted, like a number column's. */
 const isNumberClass = (cls: StorageClass | null) => cls === StorageClass.Integer || cls === StorageClass.Real;
 
-/** Values edited in the cell viewer instead of the inline editor. */
+/** The characters of binary and of staged values that one copy takes (32 MB of bytes as hex): the clipboard gets them as text and as HTML. */
+const MAX_COPY_CHARS = 64 * 1024 * 1024;
+
+/** A cell that Copy takes whole while the grid draws its start: Glide reads `copyData` only to copy, so the text is built then. */
+function copiedWhole(cell: GridCell, whole: () => string | null): GridCell {
+  let text: string | undefined;
+  return Object.defineProperty(cell, "copyData", { configurable: true, enumerable: true, get: () => (text ??= whole() ?? "NULL") });
+}
+
+/** The characters that the grid draws of a binary value: "0x" and 64 bytes. */
+const SHOWN_HEX = 2 + 2 * 64;
+
+/** Values edited in the cell viewer instead of the inline editor; a binary value there from 65 bytes on, which the grid draws in part. */
 function needsViewer(c: ColumnModel, text: string | null) {
+  if (c.kind === "binary" && text != null && text.length > SHOWN_HEX) return true;
   return c.typeName === "xml" || /json/.test(c.typeName) || (text != null && (text.includes("\n") || text.length > 2000));
 }
 
@@ -902,6 +896,8 @@ export type CopyFormat = "plain" | "headers" | "in" | "markdown";
 
 export interface ResultGridHandle {
   copySelection(format?: CopyFormat | boolean): string | null;
+  /** What a copy of the selection does not hold whole, as a sentence; undefined when it holds everything. */
+  copyNote?(): string | undefined;
   /** Grid rows (with their row refs) covered by the selection. */
   selectedRefs(): RowRef[];
   /** Scrolls to a row and selects it (a duplicated or added row). */
@@ -941,6 +937,11 @@ export function ResultGrid({
   const stagingVersion = useSyncExternalStore(staging?.subscribe ?? noSubscribe, staging?.getVersion ?? zero);
   const memory = useMemo(() => gridView(rs, viewKey), [rs, viewKey]);
   const [widths, setWidths] = useState(memory.widths);
+  /**
+   * The mouse is down, or was until a drag of a column's edge ended. Not Glide's onColumnResizeStart: a drag of the last
+   * column that begins just outside it has none.
+   */
+  const resizing = useRef(false);
   const [selection, setSelection] = useState(memory.selection);
   // The grid font (only mounted grids subscribe): a new value arrives once its font has loaded (src/app/fontEffects.ts).
   const gf = useGridFont();
@@ -1052,13 +1053,16 @@ export function ResultGrid({
     (col: number, row: number): GridCell => {
       const c = rs.columns[col];
       const ref = refAt(row);
-      const cell = staging!.cell(ref, c.ordinal);
+      const cell = staging!.cell(ref, c.ordinal, true);
       const lock = rs.complete ? staging!.lockReason(ref, c.ordinal) : "Rows are still loading";
       const err = staging!.errorFor(ref, c.ordinal);
       const deleted = ref.kind === "existing" && (staging!.isDeleted(ref.row) || staging!.appliedDeleted.has(ref.row));
-      const text = cell.isDefault ? null : cell.value;
+      const whole = cell.isDefault ? null : cell.value;
+      const long = c.kind === "binary" && needsViewer(c, whole);
+      // A long binary value typed or filled in is drawn like any other: Glide writes `data` into the page for screen readers.
+      const text = long ? `${whole!.slice(0, SHOWN_HEX)}…` : whole;
       const display = cell.isDefault ? "(default)" : cell.unknown ? "…" : text == null ? "NULL" : text.length > 300 ? `${text.slice(0, 300)}…` : text.replace(/\r?\n/g, " ⏎ ");
-      const truncated = ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && c.flagField != null && rs.isTruncatedPhysical(ref.row, col);
+      const truncated = ref.kind === "existing" && !cell.staged && staging!.isTruncated(ref.row, c.ordinal);
       const numberClass = c.classField != null && ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && isNumberClass(rs.storageClassPhysical(ref.row, col));
       const override: Partial<Theme> = {};
       if (err) override.bgCell = colors.errStrong;
@@ -1067,7 +1071,7 @@ export function ResultGrid({
       else if (cell.staged) override.bgCell = colors.warnBg;
       if (text == null || cell.unknown) override.textDark = cell.isDefault || cell.unknown ? muted : nullColor;
       else if (deleted) override.textDark = muted;
-      return {
+      const drawn: GridCell = {
         kind: GridCellKind.Text,
         data: text ?? "",
         displayData: truncated ? `${display} ⋯` : display,
@@ -1081,6 +1085,7 @@ export function ResultGrid({
         copyData: text ?? "NULL",
         themeOverride: Object.keys(override).length ? override : undefined,
       };
+      return long ? copiedWhole(drawn, () => staging!.cell(ref, c.ordinal).value) : drawn;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rs, staging, refAt, colors, muted, nullColor, stagingVersion, memory, autoStamp],
@@ -1091,7 +1096,7 @@ export function ResultGrid({
       if (staging) return stagedCell(col, row);
       const c = rs.columns[col];
       const loaded = row < rs.visibleRows;
-      const text = loaded ? rs.text(row, col) : null;
+      const text = loaded ? rs.shownText(row, col) : null;
       const t = loaded && tone ? tone(row, col) : null;
       const bg = t === "changed" ? colors.warnBg : t === "added" ? colors.okBg : t === "removed" ? colors.errBg : undefined;
       if (text === null) {
@@ -1104,7 +1109,7 @@ export function ResultGrid({
       const truncated = c.flagField != null && rs.isTruncated(row, col);
       const display = text.length > 300 ? `${text.slice(0, 300)}…` : text;
       const note = annotate ? annotate(row, col) : null;
-      return {
+      const drawn: GridCell = {
         kind: GridCellKind.Text,
         data: text,
         displayData: (truncated ? `${display} ⋯` : display.replace(/\r?\n/g, " ⏎ ")) + (note ? ` ${note}` : ""),
@@ -1114,6 +1119,7 @@ export function ResultGrid({
         copyData: text,
         themeOverride: bg ? { bgCell: bg } : t === "muted" ? { textDark: muted } : undefined,
       };
+      return c.kind === "binary" && needsViewer(c, text) ? copiedWhole(drawn, () => rs.text(row, col)) : drawn;
     },
     // version re-binds the callback so Glide re-reads cells after batches arrive.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1128,18 +1134,23 @@ export function ResultGrid({
       const { ctx, rect, col, row } = args;
       const ref = refAt(row);
       const ordinal = rs.columns[col]?.ordinal;
-      if (ordinal == null) return;
-      if (ref.kind === "existing" && (staging.isDeleted(ref.row) || staging.appliedDeleted.has(ref.row))) {
+      if (ordinal == null || ref.kind !== "existing") return;
+      const deleted = staging.isDeleted(ref.row) || staging.appliedDeleted.has(ref.row);
+      if (!deleted && !staging.edits.get(ref.row)?.has(ordinal)) return;
+      // Saved and restored: Glide keeps the text colour it set for the next cell, which else took the bar's.
+      ctx.save();
+      if (deleted) {
         ctx.strokeStyle = colors.err;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(rect.x + 4, rect.y + rect.height / 2);
         ctx.lineTo(rect.x + rect.width - 4, rect.y + rect.height / 2);
         ctx.stroke();
-      } else if (ref.kind === "existing" && staging.edits.get(ref.row)?.has(ordinal)) {
+      } else {
         ctx.fillStyle = colors.warn;
         ctx.fillRect(rect.x, rect.y + 1, 2, rect.height - 2);
       }
+      ctx.restore();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [staging, refAt, rs, colors, stagingVersion],
@@ -1306,21 +1317,26 @@ export function ResultGrid({
     [staging, engine],
   );
 
+  /** Opens a cell in the viewer; in edit mode a plain value is left to the inline editor, unless `viewer` asks for this one. */
   const openCell = useCallback(
-    async ([col, row]: Item) => {
+    async ([col, row]: Item, viewer = false) => {
       const c = rs.columns[col];
       if (staging) {
         const ref = refAt(row);
         const cell = staging.cell(ref, c.ordinal);
         const editable = rs.complete && staging.lockReason(ref, c.ordinal) == null;
-        const truncated = ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && c.flagField != null && rs.isTruncatedPhysical(ref.row, col);
-        if (editable && !truncated && !needsViewer(c, cell.value)) return; // the inline editor handles it
+        const truncated = ref.kind === "existing" && !cell.staged && staging.isTruncated(ref.row, c.ordinal);
+        if (editable && !truncated && !viewer && !needsViewer(c, cell.value)) return; // the inline editor handles it
         let value = cell.isDefault ? "" : cell.value ?? "";
         if (truncated) {
           const full = await fetchCell(ref.row, c.ordinal, c.name);
           if (full === undefined) return;
           if (!full || full.unavailable || full.value == null || full.isBinary) {
-            useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value: `${value}\n\n— ${unavailableNote("edit")}` });
+            const bytes = full && !full.unavailable && full.value != null; // here, and shown; megabytes of hex are no text to edit
+            useUi.getState().openDialog({
+              kind: "cellViewer", title: `${c.name} (${c.typeName})`,
+              value: bytes ? `${hexLiteral(base64ToBytes(full.value!))}\n\n— ${CUT_BINARY}.` : `${value}\n\n— ${unavailableNote("edit")}`,
+            });
             return;
           }
           value = full.value;
@@ -1334,6 +1350,7 @@ export function ResultGrid({
           onSave: editable || truncated
             ? (v) => {
                 if (v === value && (cell.isDefault || cell.value == null)) return;
+                if (truncated && ref.kind === "existing") staging.setWhole(ref.row, c.ordinal, value); // read already: the check compares with it
                 stage([{ ref, ordinal: c.ordinal, cell: entered(v, ref, c.ordinal, false) }], truncated);
               }
             : undefined,
@@ -1349,7 +1366,7 @@ export function ResultGrid({
       if (c.flagField != null && rs.isTruncated(row, col)) {
         const full = await fetchCell(rs.physicalRow(row), c.ordinal, c.name);
         if (full === undefined) return;
-        if (full && !full.unavailable && full.value != null) value = full.isBinary ? `0x${base64ToHex(full.value)}` : full.value;
+        if (full && !full.unavailable && full.value != null) value = full.isBinary ? hexLiteral(base64ToBytes(full.value)) : full.value;
         else value += `\n\n— ${UNAVAILABLE_NOTE}`;
       }
       const lang = c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined;
@@ -1357,6 +1374,8 @@ export function ResultGrid({
     },
     [rs, staging, refAt, stage, onViewCell, fetchCell, entered],
   );
+
+  const activate = useCallback((cell: Item) => openCell(cell), [openCell]);
 
   const onCellEdited = useCallback(
     ([col, row]: Item, nv: EditableGridCell) => {
@@ -1385,9 +1404,10 @@ export function ResultGrid({
     if (selection.current) {
       const r = selection.current.range;
       for (let y = r.y; y < r.y + r.height; y++) for (let x = r.x; x < r.x + r.width; x++) out.push([x, y]);
-    } else for (const y of selection.rows) rs.columns.forEach((_, x) => out.push([x, y]));
+    } else if (selection.rows.length) for (const y of selection.rows) rs.columns.forEach((_, x) => out.push([x, y]));
+    else for (let y = 0; y < totalRows; y++) for (const x of selection.columns) out.push([x, y]);
     return out;
-  }, [selection, rs]);
+  }, [selection, rs, totalRows]);
 
   const addRow = useCallback(() => {
     if (!staging?.canInsert) return;
@@ -1412,45 +1432,44 @@ export function ResultGrid({
 
   const duplicate = useCallback(() => {
     if (!staging?.canInsert) return;
-    const made = staging.duplicateRows(selectedRows().map(refAt));
+    const made = duplicateRows(staging, selectedRows().map(refAt));
     if (made.length) revealRow({ kind: "inserted", index: made[0] });
   }, [staging, selectedRows, refAt, revealRow]);
 
   /**
    * Sets cells to NULL as one undo step (staged only; locked cells are skipped with the toast). Ctrl+0 and the ⋯ menu take
-   * the selection's cells, whole selected rows included; Delete and Backspace take only a cell range: on whole rows they
-   * would more likely mean deleting the rows, so they say which keys do that instead.
+   * the selection's cells, whole selected rows and columns included; Delete and Backspace take only a cell range: on whole
+   * rows they would more likely mean deleting the rows, and a header is clicked to sort or copy, so they name the key instead.
+   * From the open cell editor it is that one cell, whatever is selected around it.
    */
   const setNull = useCallback(
-    (from: "ctrl0" | "delete" | "menu") => {
+    (from: "ctrl0" | "delete" | "menu" | "editor") => {
       if (!staging || !rs.complete) return;
+      if (from === "editor") {
+        const at = selection.current?.cell;
+        if (at) stage(staging.toNull([{ ref: refAt(at[1]), ordinal: rs.columns[at[0]].ordinal }]), true);
+        return;
+      }
       if (from === "delete" && !selection.current) {
         if (selection.rows.length)
           toast("info", `Delete sets the selected cells to NULL. To delete rows press ${displayKeys("Ctrl+Delete")}; to set whole rows to NULL press ${displayKeys("Ctrl+0")}.`);
+        else if (selection.columns.length) toast("info", `Delete sets the selected cells to NULL. To set whole columns to NULL press ${displayKeys("Ctrl+0")}.`);
         return;
       }
       const r = selection.current?.range;
-      const count = r ? r.width * r.height : selection.rows.length * rs.columns.length;
+      const count = r ? r.width * r.height : selection.rows.length ? selection.rows.length * rs.columns.length : selection.columns.length * totalRows;
       if (!count) {
         if (from === "menu") toast("info", "Select the cells to set to NULL first.");
         return;
       }
-      // The fill handle's cell limit, shared so Ctrl+A then Delete cannot stage a million cells. §14 40fill measures
-      // the fill handle only; this path's time at the limit is not measured (OPEN-ITEMS 2026-12-22).
+      // The fill handle's cell limit, shared so Ctrl+A then Delete cannot stage a million cells (§14 40fill times both).
       if (count > MAX_FILL_CELLS) {
         toast("warn", `Up to ${MAX_FILL_CELLS.toLocaleString("en-US")} cells can be set to NULL at once. Select fewer cells, or use an UPDATE statement.`);
         return;
       }
-      // Cells that already are NULL are left out (a second Delete, a held key): no empty undo step, and redo is kept.
-      // A locked cell stays in, so the toast still says why it was not changed.
-      const changes = selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal, cell: { value: null } as Cell }))
-        .filter(({ ref, ordinal }) => {
-          const now = staging.cell(ref, ordinal);
-          return now.value != null || !!now.isDefault || !!now.unknown || staging.lockReason(ref, ordinal) != null;
-        });
-      stage(changes);
+      stage(staging.toNull(selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal }))), true);
     },
-    [staging, rs, selection, selectedCells, refAt, stage],
+    [staging, rs, selection, selectedCells, refAt, stage, totalRows],
   );
 
   const onKeyDown = useCallback(
@@ -1460,8 +1479,10 @@ export function ResultGrid({
       const key = e.key.toLowerCase();
       // Delete / Backspace with no modifier set NULL; never while a text box has the key (the cell editor, Glide's search).
       const clear = !mod && !e.altKey && !e.shiftKey && (e.key === "Delete" || e.key === "Backspace") && !textBoxFocused();
+      // A Mac keyboard's delete key sends Backspace (Delete only with Fn). In a text box these keys delete text.
+      const remove = mod && (e.key === "Delete" || (isMac && e.key === "Backspace")) && !textBoxFocused();
       // Until every row has arrived only undo/redo work (the buttons are locked the same way; a key must not slip past).
-      const changes = (mod && (key === "0" || key === "d" || e.key === "Delete" || key === "s")) || (e.altKey && e.key === "Insert") || clear;
+      const changes = (mod && (key === "0" || key === "d" || key === "s")) || (e.altKey && e.key === "Insert") || clear || remove;
       if (!rs.complete && changes) {
         e.preventDefault();
         e.cancel();
@@ -1474,7 +1495,9 @@ export function ResultGrid({
       else if (clear) setNull("delete");
       else if (e.altKey && e.key === "Insert") addRow();
       else if (mod && key === "d" && !e.shiftKey) duplicate();
-      else if (mod && e.key === "Delete") staging.toggleDelete(selectedRows().map(refAt));
+      else if (remove) staging.toggleDelete(selectedRows().map(refAt));
+      // Any cell in the viewer, where the word NULL stays text (Enter opens the inline editor).
+      else if (e.key === "Enter" && e.shiftKey && !mod && !e.altKey && selection.current && !textBoxFocused()) void openCell(selection.current.cell, true);
       else if (mod && key === "z" && !e.shiftKey) staging.undo();
       else if (mod && (key === "y" || (key === "z" && e.shiftKey))) staging.redo();
       else if (mod && key === "s") onApply?.();
@@ -1484,8 +1507,26 @@ export function ResultGrid({
         e.cancel();
       }
     },
-    [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply],
+    [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply, selection, openCell],
   );
+
+  const onPress = () => {
+    downCols.current = selection.columns;
+    resizing.current = true;
+  };
+
+  /**
+   * Ctrl+0 in the open cell editor: it closes as Esc closes it, without its text, and the cell becomes NULL. The editor is
+   * drawn in #portal, but React brings its keys here, to the grid that opened it.
+   */
+  const onEditorKey = (e: ReactKeyboardEvent<HTMLElement>) => {
+    const el = e.target as HTMLElement;
+    if (!staging || e.key !== "0" || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || !el.closest("#portal")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+    setNull("editor");
+  };
 
   /** Pasting a TSV/Excel range stages edits; rows pasted past the end become new rows. */
   const onPaste = useCallback(
@@ -1570,15 +1611,24 @@ export function ResultGrid({
         return;
       }
       const changes: { ref: RowRef; ordinal: number; cell: Cell }[] = [];
+      // A source is read once, not for every cell it fills: they share its cell object, which remembers its check too (staging).
+      const read = new Map<number, Cell | undefined>();
+      const source = (x: number, y: number) => {
+        const k = y * rs.columns.length + x;
+        if (!read.has(k)) read.set(k, staging.copyable(refAt(y), rs.columns[x].ordinal));
+        return read.get(k);
+      };
       let notHeld = 0;
+      let cutBinary = 0;
       let noDefault = 0;
       let noColumnDefault = 0;
       for (const c of fillCells(e.patternSource, e.fillDestination)) {
         const [sx, sy] = c.from;
         if (c.y >= totalRows || sy >= totalRows || !rs.columns[c.x] || !rs.columns[sx]) continue;
-        const value = staging.copyable(refAt(sy), rs.columns[sx].ordinal);
+        const value = source(sx, sy);
         if (!value) {
-          notHeld++;
+          if (rs.columns[sx].kind === "binary" && staging.isCut(refAt(sy), rs.columns[sx].ordinal)) cutBinary++;
+          else notHeld++;
           continue;
         }
         const ref = refAt(c.y);
@@ -1602,6 +1652,7 @@ export function ResultGrid({
       const why = [
         locked.skipped ? `${plural(locked.skipped, "cell")} that cannot be changed${locked.why ? ` (${locked.why})` : ""}` : "",
         notHeld ? `${plural(notHeld, "cell")} whose source value is shortened in the grid or not known yet (edit those in the cell viewer, or re-run the query)` : "",
+        cutBinary ? `${plural(cutBinary, "cell")} whose source is a binary value that the grid holds only the start of (use an UPDATE statement)` : "",
         noDefault ? `${plural(noDefault, "cell")} whose source is DEFAULT, which only new rows can take` : "",
         noColumnDefault ? `${plural(noColumnDefault, "cell")} whose source is DEFAULT, in a column that has no default` : "",
       ].filter(Boolean);
@@ -1618,6 +1669,11 @@ export function ResultGrid({
     },
     [staging, rs, refAt],
   );
+
+  /** The grid holds only the start of the value this cell shows. */
+  const cutAt = (row: number, col: number): boolean => {
+    return staging ? staging.isCut(refAt(row), rs.columns[col].ordinal) : rs.isTruncated(row, col);
+  };
 
   /** Storage class of a dynamically typed cell as the grid holds it; null when not dynamic or the value is staged / new. */
   const classAt = (row: number, col: number): StorageClass | null => {
@@ -1720,8 +1776,77 @@ export function ResultGrid({
     return () => ro.disconnect();
   }, [publishVisible, placeFlash]);
 
+  /**
+   * The rows and columns that Copy takes: whole columns, else whole rows, else the range (Glide's Ctrl+C takes the range
+   * first: `rangeFirst`). Null when there are none.
+   */
+  const selectedArea = (rangeFirst = false): { rows: number[]; cols: number[] } | null => {
+    const rows: number[] = [];
+    const cols: number[] = [];
+    const range = rangeFirst && selection.current;
+    if (selection.columns.length && !range) {
+      for (let y = 0; y < totalRows; y++) rows.push(y);
+      for (const x of selection.columns) if (x < rs.columns.length) cols.push(x);
+    } else if (selection.rows.length && !range) {
+      for (const y of selection.rows) if (y < totalRows) rows.push(y);
+      rs.columns.forEach((_, i) => cols.push(i));
+    } else if (selection.current) {
+      const r = selection.current.range;
+      for (let y = r.y; y < r.y + r.height; y++) if (y < totalRows) rows.push(y);
+      for (let x = r.x; x < r.x + r.width; x++) if (x < rs.columns.length) cols.push(x);
+    }
+    return rows.length && cols.length ? { rows, cols } : null;
+  };
+
+  /** Why these cells cannot be copied at once ({@link MAX_COPY_CHARS}), and the note a copy of them needs: how many it has only the start of. */
+  const copyCheck = ({ rows, cols }: { rows: number[]; cols: number[] }): { refused?: string; note?: string } => {
+    const binary = cols.filter((c) => rs.columns[c].kind === "binary");
+    const flagged = cols.filter((c) => rs.columns[c].flagField != null);
+    if (!staging && !binary.length && !flagged.length) return {};
+    let chars = 0, cut = 0;
+    for (const r of rows) {
+      const ref = staging ? refAt(r) : null;
+      // A row as the server sent it: the sidecar's limits bound its texts, so only its binary values are counted.
+      for (const c of !ref || staging!.isUntouched(ref) ? binary : cols)
+        chars += ref ? staging!.copySize(ref, rs.columns[c].ordinal) : 2 * rs.binaryLengthPhysical(rs.physicalRow(r), c);
+      if (chars > MAX_COPY_CHARS)
+        return { refused: `The selected values are too large to copy at once (more than 64 million characters). Select fewer cells.` };
+      for (const c of flagged) if (cutAt(r, c)) cut++;
+    }
+    return cut ? { note: `${cut === 1 ? "1 value is" : `${cut.toLocaleString("en-US")} values are`} copied only in part: the grid holds ${cut === 1 ? "its" : "their"} start. Open a cell to read its full value.` } : {};
+  };
+
+  /**
+   * Ctrl+C and Ctrl+X are Glide's own, on the window, for the grid that has the focus (whatever the event's target: Chromium
+   * sends it to text selected elsewhere on the page). This runs before Glide's: too much is stopped here, a part is named.
+   */
+  const beforeCopy = useRef<(e: Event) => void>(() => {});
+  beforeCopy.current = (e) => {
+    if (!box.current?.contains(document.activeElement) || textBoxFocused()) return;
+    const area = selectedArea(true);
+    const { refused, note } = area ? copyCheck(area) : {};
+    if (refused) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      toast("error", refused);
+    } else if (note) toast("warn", note);
+  };
+  useEffect(() => {
+    const run = (e: Event) => beforeCopy.current(e);
+    window.addEventListener("copy", run, true);
+    window.addEventListener("cut", run, true);
+    return () => {
+      window.removeEventListener("copy", run, true);
+      window.removeEventListener("cut", run, true);
+    };
+  }, []);
+
   const handle: ResultGridHandle = {
     setNull: () => setNull("menu"),
+    copyNote() {
+      const area = selectedArea();
+      return area ? copyCheck(area).note : undefined;
+    },
     copySelection(formatOrHeaders = false) {
       const mode: CopyFormat =
         typeof formatOrHeaders === "boolean"
@@ -1733,21 +1858,11 @@ export function ResultGrid({
         : sel.current ? sel.current.range.width * sel.current.range.height : 0;
       if ((mode === "in" || mode === "markdown") && cellCount > 50_000)
         throw new Error("Copy as IN/Markdown supports up to 50,000 cells. Select fewer cells or export the result.");
-      const rows: number[] = [];
-      const cols: number[] = [];
-      if (sel.columns.length) {
-        for (let y = 0; y < totalRows; y++) rows.push(y);
-        for (const x of sel.columns) if (x < rs.columns.length) cols.push(x);
-      } else if (sel.rows.length) {
-        for (const y of sel.rows) if (y < totalRows) rows.push(y);
-        rs.columns.forEach((_, i) => cols.push(i));
-      } else if (sel.current) {
-        const r = sel.current.range;
-        for (let y = r.y; y < r.y + r.height; y++) if (y < totalRows) rows.push(y);
-        for (let x = r.x; x < r.x + r.width; x++) if (x < rs.columns.length) cols.push(x);
-      } else return null;
-
-      if (!rows.length || !cols.length) return null;
+      const area = selectedArea();
+      if (!area) return null;
+      const { rows, cols } = area;
+      const { refused } = mode === "in" ? {} : copyCheck(area);
+      if (refused) throw new Error(refused);
 
       if (mode === "in") {
         if (dialectOf(engine) === "cql") return cqlIn(rs, rows, cols);
@@ -1756,8 +1871,8 @@ export function ResultGrid({
           for (const c of cols) {
             // A dynamically typed cell follows its own class: without column affinity SQLite holds 1 and '1' unequal.
             const cls = classAt(r, c);
-            if (rs.columns[c].kind === "binary" || cls === StorageClass.Blob || (!staging && rs.isTruncated(r, c)))
-              throw new Error("IN clauses cannot copy binary or truncated cells. Export or fetch the full value first.");
+            if (rs.columns[c].kind === "binary" || cls === StorageClass.Blob) throw new Error("IN clauses cannot copy binary cells. Use Copy instead.");
+            if (cutAt(r, c)) throw new Error(CUT_IN_LIST);
             const val = textAt(r, c);
             if (val === null) {
               vals.push("NULL");
@@ -1902,9 +2017,9 @@ export function ResultGrid({
       const ref = row < totalRows ? refAt(row) : undefined;
       if (c && ref) {
         const err = staging.errorFor(ref, c.ordinal);
-        const cell = staging.cell(ref, c.ordinal);
-        const was = ref.kind === "existing" && cell.staged ? staging.original(ref.row, c.ordinal) : undefined;
-        const text = err ?? (was !== undefined ? `Was: ${was ?? "NULL"}` : undefined);
+        const cell = staging.cell(ref, c.ordinal, true);
+        const was = ref.kind === "existing" && cell.staged ? staging.original(ref.row, c.ordinal, true) : undefined;
+        const text = err ?? (was !== undefined ? `Was: ${was == null ? "NULL" : brief(was)}` : undefined);
         setTip(text ? { text, x: e.bounds.x + 4, y: e.bounds.y + e.bounds.height + 4 } : null);
         return;
       }
@@ -1935,8 +2050,9 @@ export function ResultGrid({
         memory.x = el.scrollLeft;
         memory.y = el.scrollTop;
       }}
-      onMouseDownCapture={() => (downCols.current = selection.columns)}
-      onTouchStartCapture={() => (downCols.current = selection.columns)}
+      onKeyDownCapture={onEditorKey}
+      onMouseDownCapture={onPress}
+      onTouchStartCapture={onPress}
     >
     <DataEditor
       ref={ref}
@@ -1947,7 +2063,14 @@ export function ResultGrid({
       getCellContent={getCellContent}
       getCellsForSelection={true}
       // Keyed by the column's id (its model index), never its view position, so hiding or moving columns keeps widths.
-      onColumnResize={(col, w, i) => setWidths((s) => ({ ...s, [col.id ?? String(i)]: w }))}
+      onColumnResizeEnd={() => void (resizing.current = false)}
+      onColumnResize={(col, w, i) => {
+        const id = col.id ?? String(i);
+        // After the press it is Glide's double click on a resize edge, which fits the column to its values up to
+        // `maxColumnWidth`: one wide column raises that for all, so the column's own limit is applied here.
+        const width = resizing.current ? w : Math.min(w, Math.max(MAX_DRAG_WIDTH, memory.auto?.px[id] ?? fallbackWidth(rs.columns[Number(id)], gf.metrics)));
+        setWidths((s) => ({ ...s, [id]: width }));
+      }}
       // Columns are fitted down to 48 px (28 in Compact): Glide's default 50 would snap one to 50 on the first resize move.
       minColumnWidth={minWidth(gf.metrics)}
       // Glide's default 500 would snap a wider fitted column (a 64-character name at a large font, a wide number) to
@@ -1955,7 +2078,7 @@ export function ResultGrid({
       maxColumnWidth={maxColumnWidth}
       onHeaderClicked={onHeaderClicked}
       onHeaderMenuClick={onHeaderMenuClick}
-      onCellActivated={openCell}
+      onCellActivated={activate}
       onCellEdited={staging ? onCellEdited : undefined}
       onPaste={staging ? onPaste : undefined}
       fillHandle={!!staging}
@@ -2010,11 +2133,4 @@ function HeaderTip({ text, x, y }: { text: string; x: number; y: number }) {
     </div>,
     document.body,
   );
-}
-
-function base64ToHex(b64: string) {
-  const bin = atob(b64);
-  let s = "";
-  for (let i = 0; i < bin.length; i++) s += bin.charCodeAt(i).toString(16).padStart(2, "0").toUpperCase();
-  return s;
 }

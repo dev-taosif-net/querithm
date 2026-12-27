@@ -965,6 +965,7 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
    scrollbar (the wheel and the keyboard move it) and, as the tab strip, fades an edge that cuts a chip. The scroller is
    positioned so a chip's offsetLeft is its place in the strip. */
 .q-ledger-frame {
+  --q-strip-bg: var(--q-bg); /* what the edges fade to: the ground the strip stands on */
   position: relative;
   display: flex;
   min-width: 0;
@@ -989,13 +990,16 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
   pointer-events: none;
   z-index: 1;
 }
+[data-q-cell-output] .q-ledger-frame {
+  --q-strip-bg: var(--q-panel);
+}
 .q-ledger-frame[data-q-fade-l]::before {
   left: 0;
-  background: linear-gradient(to right, var(--q-bg), transparent);
+  background: linear-gradient(to right, var(--q-strip-bg), transparent);
 }
 .q-ledger-frame[data-q-fade-r]::after {
   right: 0;
-  background: linear-gradient(to left, var(--q-bg), transparent);
+  background: linear-gradient(to left, var(--q-strip-bg), transparent);
 }
 /* Forced colours drop the gradient: no fades (the "≡ N" count still says chips are out of view). */
 @media (forced-colors: active) {
@@ -1518,15 +1522,16 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
   margin-left: 4px;
   margin-top: 5px;
 }
-/* Decoration fills stay at 12 %: every syntax palette keeps 4.5:1 on them over the editor and the current line (§13). */
+/* The line the debugger or a trace stands on. The fill is 5 %, the most that keeps every syntax palette's comments at
+   4.5:1 on every App Theme, over the editor and the current line (§13); too faint alone, so the full colour goes on the
+   line's top and bottom edge, where no text sits (3:1 or more, appThemeSyntax.test.ts). */
 .q-debug-line {
-  background: color-mix(in srgb, var(--q-warn) 12%, transparent);
+  background: color-mix(in srgb, var(--q-warn) 5%, transparent);
+  box-shadow: inset 0 1px 0 var(--q-warn), inset 0 -1px 0 var(--q-warn);
 }
 .q-trace-line {
-  background: color-mix(in srgb, var(--q-accent) 12%, transparent);
-}
-.q-error-line {
-  background: color-mix(in srgb, var(--q-err) 12%, transparent);
+  background: color-mix(in srgb, var(--q-accent) 5%, transparent);
+  box-shadow: inset 0 1px 0 var(--q-accent), inset 0 -1px 0 var(--q-accent);
 }
 /* What Run would execute, while the pointer or focus is on a Run control; the env color on a prod connection
    (src/editor/runScope.ts). One look in every case: the text itself, as a selection, with a 3 px bar in the gutter on
@@ -1599,11 +1604,16 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
   top: 0;
   bottom: auto;
 }
-.monaco-editor[data-q-run-preview] .selected-text,
-.monaco-editor[data-q-run-preview] .view-overlays .current-line,
-.monaco-editor[data-q-run-preview] .margin-view-overlays .current-line {
+/* The editor's own overlays only: an editor inside it (a peek view) sits under .overlayWidgets and keeps its selection. */
+.monaco-editor[data-q-run-preview] > .overflow-guard > .editor-scrollable > .lines-content > .view-overlays .selected-text,
+.monaco-editor[data-q-run-preview] > .overflow-guard > .editor-scrollable > .lines-content > .view-overlays .current-line,
+.monaco-editor[data-q-run-preview] > .overflow-guard > .margin > .margin-view-overlays .current-line {
   background-color: transparent !important;
   border-color: transparent !important;
+}
+/* Beside Run's 3 px bar, not over it. */
+.monaco-editor[data-q-run-preview] > .overflow-guard > .margin > .margin-view-overlays .cldr.q-qd {
+  margin-left: 5px;
 }
 /* The selection bar (src/editor/selectionBar.ts, two-row top bar S2): Comment │ Run selection beside a mouse selection.
    26 px tall with 2 px of margin (BAR_ROOM_PX = 30). */
@@ -1784,6 +1794,18 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
   }
 }
 
+/* A menu that opens above its trigger: it rises from it. */
+@keyframes q-popover-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @keyframes q-submenu-in {
   from {
     opacity: 0;
@@ -1939,6 +1961,10 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
 .q-popover-in {
   animation: q-popover-in 140ms cubic-bezier(0.16, 1, 0.3, 1);
   transform-origin: top left;
+}
+.q-popover-in[data-up] {
+  animation-name: q-popover-in-up;
+  transform-origin: bottom left;
 }
 .q-submenu-in {
   animation: q-submenu-in 130ms cubic-bezier(0.16, 1, 0.3, 1);

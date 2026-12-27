@@ -5,7 +5,7 @@ import userEvent from "@testing-library/user-event";
 import "./domPolyfills";
 
 const h = vi.hoisted(() => ({
-  a: { cancelQuery: vi.fn(), newQueryTab: vi.fn(), runQuery: vi.fn(), showPlan: vi.fn(), txAction: vi.fn() },
+  a: { cancelQuery: vi.fn(), isRunStarting: vi.fn(() => false), newQueryTab: vi.fn(), runQuery: vi.fn(), showPlan: vi.fn(), txAction: vi.fn() },
   installUpdate: vi.fn(async () => {}),
   saveWorkspaceNow: vi.fn(async () => {}),
 }));
@@ -16,7 +16,7 @@ vi.mock("../navigation", async () => {
   return { goBack: vi.fn(), goForward: vi.fn(), useNav: create(() => ({ canBack: false, canForward: false })) };
 });
 vi.mock("../persistence", () => ({ saveWorkspaceNow: h.saveWorkspaceNow }));
-vi.mock("../../editor/runScope", () => ({ showRunScope: vi.fn(), clearRunScope: vi.fn() }));
+vi.mock("../../editor/runScope", () => ({ showRunScope: vi.fn(), showCommentScope: vi.fn(), clearRunScope: vi.fn() }));
 vi.mock("../../store/updates", async (orig) => ({ ...(await orig<typeof import("../../store/updates")>()), installUpdate: h.installUpdate }));
 
 import { TopBar } from "../TopBar";

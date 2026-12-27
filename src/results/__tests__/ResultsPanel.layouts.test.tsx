@@ -207,6 +207,60 @@ describe("Stacked", () => {
     expect(within(sections()[0]).getByRole("button", { name: "Expand result set 1" })).toBeTruthy();
   });
 
+  it("thousands of sets: only the groups near the view are drawn, the others are boxes of their height; a chosen far set is drawn and shown", async () => {
+    // Every observer of the stack, with what it watches; a report is given by the test.
+    const all: { cb: IntersectionObserverCallback; margin?: string; targets: Set<Element> }[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      o: (typeof all)[number];
+      constructor(cb: IntersectionObserverCallback, opt?: IntersectionObserverInit) { all.push((this.o = { cb, margin: opt?.rootMargin, targets: new Set() })); }
+      observe(t: Element) { this.o.targets.add(t); }
+      unobserve(t: Element) { this.o.targets.delete(t); }
+      disconnect() { this.o.targets.clear(); }
+    });
+    const scrolled = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) { scrolled(this.getAttribute("data-q-stack-key")); };
+    try {
+      setup(2000, "stacked");
+      render(<LivePanel />);
+      await waitFor(() => expect(sections()).toHaveLength(50));
+      const groups = [...document.querySelectorAll<HTMLElement>("[data-q-stack-group]")];
+      expect(groups).toHaveLength(40);
+      // 50 collapsed sets: a caption and the line above it each.
+      expect(groups[1].style.height).toBe("1250px");
+      expect(groups[1].childElementCount).toBe(0);
+      expect(groups[0].style.height).toBe("");
+      const byGroup = () => all.findLast((o) => [...o.targets].some((t) => t.hasAttribute("data-q-stack-group")))!;
+      const report = (seen: Record<number, boolean>, height = 1250) => act(() => byGroup().cb(Object.entries(seen).map(([g, isIntersecting]) => ({ target: groups[Number(g)], isIntersecting, boundingClientRect: { height } })) as never, null as never));
+      expect(byGroup().targets.size).toBe(40);
+      report({ 0: true, 1: true, 2: false });
+      expect(sections()).toHaveLength(100);
+      expect(sections().at(-1)!.dataset.qPaneKey).toBe("e1:99");
+      // Panes that go are no longer watched, and a group that was higher than computed keeps that height as a box.
+      const watched = () => all.reduce((n, o) => n + [...o.targets].filter((t) => t.hasAttribute("data-q-pane-key")).length, 0);
+      expect(watched()).toBe(100);
+      report({ 1: false, 20: true }, 1300);
+      expect(groups[1].childElementCount).toBe(0);
+      expect(groups[1].style.height).toBe("1300px");
+      expect(watched()).toBe(100);
+      // A set chosen far away (its chip, Alt+PageDown): drawn, open, and scrolled to.
+      act(() => useTabs.getState().update("tab1", { resultIndex: 1777 }));
+      await waitFor(() => expect(scrolled).toHaveBeenLastCalledWith("e1:1777"));
+      const pane = sections().find((s) => s.dataset.qPaneKey === "e1:1777")!;
+      expect(pane.hasAttribute("data-q-pane-selected")).toBe(true);
+      expect(pane.querySelector("[aria-label='Collapse result set 1778']")).toBeTruthy();
+      expect(sections()).toHaveLength(150);
+      // The group that holds the focus stays when it is scrolled away.
+      groups[20].querySelector<HTMLElement>("button")!.focus();
+      report({ 0: false, 20: false, 21: true });
+      expect(groups[0].childElementCount).toBe(0);
+      expect(groups[20].childElementCount).toBe(50);
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("the caption's button collapses and expands a set by a real click (pointer then click), the selected one too, without selecting it", async () => {
     setup(3, "stacked");
     render(<LivePanel />);
@@ -310,11 +364,11 @@ describe("Side by side", () => {
     await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(3));
     expect(sections().map((s) => s.dataset.qPaneKey)).toEqual(["e1:0", "e1:1", "e1:2"]);
     fireEvent.click(screen.getByRole("button", { name: /^Result set 1 · / }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Result set 4/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Result set 4/ }));
     expect(useTabs.getState().tabs.tab1).toMatchObject({ sideSets: [3, 1, 2], resultIndex: 3 });
     await waitFor(() => expect(sections().map((s) => s.dataset.qPaneKey)).toEqual(["e1:3", "e1:1", "e1:2"]));
     fireEvent.click(screen.getByRole("button", { name: /^Result set 2 · / }));
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: /Result set 4/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: /Result set 4/ }));
     expect(useTabs.getState().tabs.tab1.sideSets).toEqual([1, 3, 2]);
   });
 
@@ -465,6 +519,33 @@ describe("Export › Selected columns in a layout of several sets (2026-12-22)",
     expect(items()).toContain('Selected column "id": CSV');
   });
 
+  it("a stacked pane whose grid is not on screen: its export button brings the grid back with the selection the entries name", async () => {
+    setup(MAX_MOUNTED + 1, "stacked");
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(MAX_MOUNTED));
+    const last = String(MAX_MOUNTED);
+    const shown = () => screen.getAllByTestId("grid").map((g) => g.dataset.set);
+    expect(shown()).not.toContain(last);
+    selectColumns(executionData.get("e1")!.resultSets[MAX_MOUNTED], 2, 1);
+    fireEvent.click(screen.getByRole("button", { name: `Export result set ${MAX_MOUNTED + 1}` }));
+    expect(shown()).toContain(last);
+    expect(items()).toEqual(["CSV", "Selected 2 columns: CSV"]);
+  });
+
+  // The panel is locked, so the pane is not selected and its grid stays away: no highlight on screen says which columns.
+  it("a stacked pane whose grid stays off the screen offers no selected-columns entries", async () => {
+    setup(MAX_MOUNTED + 1, "stacked", { edits: { 0: editInfo() } });
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(MAX_MOUNTED));
+    act(() => void stagingFor("e1", executionData.get("e1")!.resultSets[0], "mssql")!.addRow());
+    for (const s of executionData.get("e1")!.resultSets) selectColumns(s, 2, 1);
+    fireEvent.click(screen.getByRole("button", { name: `Export result set ${MAX_MOUNTED + 1}` }));
+    expect(items()).toEqual(["CSV"]);
+    close();
+    fireEvent.click(screen.getByRole("button", { name: "Export result set 2" }));
+    expect(items()).toEqual(["CSV", "Selected 2 columns: CSV"]);
+  });
+
   it("a pane shown as a chart offers no selected-columns entries", async () => {
     setup(2, "side");
     useTabs.setState({ tabs: { tab1: tab({ resultLayout: "side", charts: { 1: { view: "chart", spec: null } } }) } });
@@ -559,7 +640,7 @@ describe("the chip list's Show all, stacked (chips overflow S2, D3)", () => {
     render(<LivePanel />);
     await screen.findByTestId("grid");
     fireEvent.click(listButton()!);
-    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(10);
     const menu = screen.getByRole("menu");
     expect([...menu.children].at(-2)?.getAttribute("role")).toBe("separator");
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Show all, stacked, one under another" }));
@@ -572,7 +653,7 @@ describe("the chip list's Show all, stacked (chips overflow S2, D3)", () => {
     const { unmount } = render(<LivePanel />);
     await waitFor(() => expect(screen.getAllByTestId("grid").length).toBeGreaterThan(1));
     fireEvent.click(listButton()!);
-    expect(screen.getAllByRole("menuitemcheckbox")).toHaveLength(10);
+    expect(screen.getAllByRole("menuitemradio")).toHaveLength(10);
     expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
     unmount();
     executionData.clear();
@@ -652,7 +733,7 @@ describe("the error pin with many result sets (chips overflow S2)", () => {
     const list = document.querySelector<HTMLElement>("[data-q-ledger-list]")!;
     expect(list.getAttribute("aria-label")).toBe("8 of 10 result sets and errors out of view, the compared one among them");
     fireEvent.click(list);
-    expect(screen.getByRole("menuitemcheckbox", { name: /^9 · .*, compared$/ })).toBeTruthy();
+    expect(screen.getByRole("menuitemradio", { name: /^9 · .*, compared$/ })).toBeTruthy();
     // The comparison keeps the panel in Tabs: Show all, stacked would seem to do nothing, so it is not offered.
     expect(screen.queryByRole("menuitem", { name: /Show all, stacked/ })).toBeNull();
   });

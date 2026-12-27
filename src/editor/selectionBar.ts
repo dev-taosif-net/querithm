@@ -17,6 +17,7 @@
 //   blank space greys Run with the reason, as the top bar's count says it.
 import type { monaco } from "./monaco";
 import { onEditorCreated, tabIdOfModel } from "./editors";
+import { onPressEnd } from "./pressEnd";
 import { readSelection } from "./selectionScope";
 import { useSettings } from "../store/settings";
 import { useTabs } from "../store/tabs";
@@ -289,6 +290,17 @@ function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone:
     const s = editor.getSelection();
     return s ? `${s.startLineNumber}:${s.startColumn}:${s.endLineNumber}:${s.endColumn}` : "";
   };
+  function released(pressed: { type: number | undefined }) {
+    const sel = editor.getSelection();
+    if (!sel || sel.isEmpty() || !useSettings.getState().selectionActions) return;
+    // A selection made by this press: a drag changed it, or the press was on the text or the line numbers (a double
+    // or Shift+click sets it at the press). A click on a folding chevron, a breakpoint, the find widget or the
+    // scrollbar leaves an older selection (one whose bar Esc hid) without a bar. The press's target decides, not the
+    // release's (a press on a chevron that drifts onto the text).
+    if (selKey() === atPress && !(pressed.type !== undefined && MADE_BY_PRESS.has(pressed.type))) return;
+    arm();
+    timer = timers.set(show, SHOW_DELAY_MS);
+  }
   const always: Disposable[] = [
     editor.onMouseDown((e) => {
       if (inBar(e)) return;
@@ -296,31 +308,24 @@ function attach(editor: monaco.editor.ICodeEditor, host: SelectionBarHost, gone:
       atPress = selKey();
       // The left button only (a right-click's release lands on the context menu).
       press = (e as { event?: { leftButton?: boolean } }).event?.leftButton === false ? null : { type: (e as { target?: { type?: number } }).target?.type };
-      // A press released outside the editor gets no editor mouse-up: the window's release forgets it once this
-      // event has reached the editor (a later release over the editor then shows nothing).
-      if (press) {
-        const win = editor.getDomNode()?.ownerDocument?.defaultView;
-        const pending = press;
-        win?.addEventListener("mouseup", () => timers.set(() => void (press === pending && (press = null)), 0), { capture: true, once: true });
-      }
     }),
     editor.onMouseUp((e) => {
       if (inBar(e)) return;
       hide();
       const pressed = press;
       press = null;
-      if (!pressed) return;
       // The left button only: a right-click opens the context menu.
-      if ((e as { event?: { leftButton?: boolean } }).event?.leftButton === false) return;
-      const sel = editor.getSelection();
-      if (!sel || sel.isEmpty() || !useSettings.getState().selectionActions) return;
-      // A selection made by this press: a drag changed it, or the press was on the text or the line numbers (a double
-      // or Shift+click sets it at the press). A click on a folding chevron, a breakpoint, a quick-diff bar, the find
-      // widget or the scrollbar leaves an older selection (one whose bar Esc hid) without a bar. The press's target
-      // decides, not the release's (a press on a chevron that drifts onto the text).
-      if (selKey() === atPress && !(pressed.type !== undefined && MADE_BY_PRESS.has(pressed.type))) return;
-      arm();
-      timer = timers.set(show, SHOW_DELAY_MS);
+      if (pressed && (e as { event?: { leftButton?: boolean } }).event?.leftButton !== false) released(pressed);
+    }),
+    // A press released outside the editor gets no editor mouse-up: the window's release ends it, once the editor has
+    // had its own chance (a later release over the editor then shows nothing).
+    onPressEnd(editor, () => {
+      const pending = press;
+      if (pending) timers.set(() => {
+        if (press !== pending) return;
+        press = null;
+        released(pending);
+      }, 0);
     }),
   ];
   hiders.add(hide);

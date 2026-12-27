@@ -41,14 +41,38 @@ const CQL_TEXT = new Set(["text", "varchar", "ascii"]);
 /** DuckDB's nested types, as its driver names them. */
 const DUCKDB_NESTED = new Set(["List", "Array", "Struct", "Map"]);
 
+/** PostgreSQL's own types beside the arrays whose text begins and ends as JSON or XML does: its ranges, and a circle (`<(0,0),2>`) and its like. */
+const PG_NESTED = new Set([
+  ...["int4", "int8", "num", "ts", "tstz", "date"].flatMap((t) => [`${t}range`, `${t}multirange`]),
+  "path", "lseg", "line", "circle",
+]);
+/** An array of any type, the user's own among them; json[] and xml[] are arrays too. */
+const pgNested = (t: string) => t.endsWith("[]") || PG_NESTED.has(t);
+
+/** ClickHouse's nested types: `Array(String)`, `Map(String, UInt8)`; the geometry ones are arrays of points under a name of their own. */
+const CLICKHOUSE_NESTED = new Set(["Array", "Map", "Tuple", "Nested", "Dynamic", "Point", "Ring", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "Geometry"]);
 /**
- * True for a column whose text is the engine's own literal of a nested value: `[1, NULL]`, `{'k': 1}` and `{'k'=1}` have
- * the shape of JSON and are none. The column's type decides, never the look of the value. An engine that is not named here
- * keeps the look alone.
+ * `SimpleAggregateFunction(groupArrayArray, Array(String))` holds a value of the type it names last, a Variant one of any
+ * type it names; a Dynamic value's own type is not told, so it is taken for nested.
+ */
+const clickHouseNested = (t: string): boolean => {
+  const base = t.split("(", 1)[0];
+  const comma = t.indexOf(",");
+  if (base === "Variant") return t.split(/\W+/).some((name) => CLICKHOUSE_NESTED.has(name));
+  return base === "SimpleAggregateFunction" && comma > 0 ? clickHouseNested(t.slice(comma + 1).trim()) : CLICKHOUSE_NESTED.has(base);
+};
+
+/**
+ * True for a column whose text is the engine's own literal of a nested value: `{a,b}`, `[1, NULL]`, `{'k': 1}` and `{'k'=1}`
+ * have the shape of JSON and are none. The column's type decides, never the look of the value. An engine that is not named
+ * here has no such type (SQL Server, MySQL / MariaDB, TiDB, Oracle, SQLite) and keeps the look alone.
  */
 const NESTED_LITERAL: Partial<Record<Engine, (typeName: string) => boolean>> = {
   cassandra: (t) => !CQL_TEXT.has(t),
   duckDb: (t) => DUCKDB_NESTED.has(t),
+  pg: pgNested,
+  cockroachDb: pgNested,
+  clickHouse: clickHouseNested,
 };
 
 /**
@@ -143,11 +167,25 @@ export function bytesToBase64(b: Uint8Array): string {
   return btoa(s);
 }
 
-/** "0x48656C…" for Copy: the whole value as one hex literal. */
+const HEX = Array.from({ length: 256 }, (_, b) => b.toString(16).padStart(2, "0").toUpperCase());
+
+/** "0x48656C…": the whole value as one hex literal. */
 export function hexLiteral(b: Uint8Array): string {
-  let s = "0x";
-  for (let i = 0; i < b.length; i++) s += b[i].toString(16).padStart(2, "0").toUpperCase();
-  return s;
+  if (b.length <= 64) {
+    let s = "0x";
+    for (let i = 0; i < b.length; i++) s += HEX[b[i]];
+    return s;
+  }
+  // Longer: one flat text. Joined pair by pair, a 64 KB value is a tree of 65,536 strings.
+  const out = new Uint8Array(2 + 2 * b.length);
+  out[0] = 0x30;
+  out[1] = 0x78;
+  for (let i = 0, j = 2; i < b.length; i++) {
+    const hi = b[i] >> 4, lo = b[i] & 15;
+    out[j++] = hi + (hi < 10 ? 48 : 55);
+    out[j++] = lo + (lo < 10 ? 48 : 55);
+  }
+  return new TextDecoder().decode(out);
 }
 
 /** "1,234 bytes (1.2 KB)". */

@@ -8,7 +8,7 @@ public enum ClientSyntax { None, Psql, MySql, Dot }
 /// <c>source it's.sql</c> (mysql), <c>.print don't</c> (the SQLite and DuckDB shells). An apostrophe there begins no string,
 /// so a string, quoted name or block comment that starts on such a line ends with it: read on, it ended at the next apostrophe,
 /// which may stand in a comment, and the comment's words came out as code (and code as a string). The line's words stay
-/// ordinary tokens.
+/// ordinary tokens. mysql's <c>DELIMITER //</c> (and <c>\d //</c>) says what ends a statement below it, and so where the next such line may begin.
 /// <para>
 /// This hides nothing that runs. The server is sent such a line as it is and refuses the text it stands in (<c>\</c> begins no
 /// token there, and no statement starts with <c>.</c> or one of mysql's words), so nothing behind it in that text runs, and the
@@ -17,18 +17,32 @@ public enum ClientSyntax { None, Psql, MySql, Dot }
 /// The webview reads the lines the same way (<c>src/editor/completion/clientLines.ts</c>), held to it by one fixture both suites
 /// read. Tokens only: a tokenizer passes each one on and asks where the next may end.
 /// </summary>
-public sealed class ClientLines(ClientSyntax syntax)
+/// <param name="delimiter">What ends a statement where the text begins: <c>;</c>, unless it is a part of a script below mysql's <c>DELIMITER //</c>.
+/// Null: the caller cuts the statements and sets <see cref="Fresh"/> at each one's start (<c>MySqlSplitter</c>). A second delimiter kept here
+/// could differ from the caller's, and a line inside a statement that the server runs would count as the client's.</param>
+public sealed class ClientLines(ClientSyntax syntax, string? delimiter = ";")
 {
-    /// <summary>mysql's commands that take free text and are known without a <c>\</c>: the first word where a statement may start.</summary>
+    /// <summary>
+    /// mysql's commands that take free text and are known without a <c>\</c>: the first word where a statement may start. Without HELP
+    /// and USE, which the server takes too: cut at the line's end, <c>help 'x⏎'; delete from t;</c> would hide a DELETE that runs.
+    /// </summary>
     static readonly HashSet<string> MySqlWords = new(StringComparer.OrdinalIgnoreCase) { "SYSTEM", "SOURCE", "PROMPT", "PAGER", "TEE" };
+
+    const string Delimiter = "DELIMITER";
+
+    /// <summary>What ends a statement: <c>;</c>, or what mysql's last <c>DELIMITER</c> or <c>\d</c> line says.</summary>
+    string? _delimiter = delimiter;
 
     /// <summary>The end of the client's line read last.</summary>
     int _end = -1;
 
+    /// <summary>Where the token read last outside such a line starts: the one that began the line, if any did.</summary>
+    int _start = -1;
+
     /// <summary>The line break found last, for the commands before it: a text on one line may hold thousands.</summary>
     int _break = -1;
 
-    /// <summary>A statement may start here. The caller sets it where it starts one itself (<c>MySqlSplitter</c>, whose delimiter is not always ';').</summary>
+    /// <summary>A statement may start here.</summary>
     public bool Fresh { get; set; } = true;
 
     /// <summary>The offset stands on a client's line.</summary>
@@ -55,6 +69,14 @@ public sealed class ClientLines(ClientSyntax syntax)
             if (syntax == ClientSyntax.Psql && single && s[start] == '\\' && At(s, end) == '\\') _end = end + 1;
             return;
         }
+        _start = start;
+        if (syntax == ClientSyntax.MySql && Fresh && end - start == Delimiter.Length && StartsLine(s, start)
+            && s.AsSpan(start, Delimiter.Length).Equals(Delimiter, StringComparison.OrdinalIgnoreCase))
+        {
+            _end = LineEnd(s, start);
+            ReadDelimiter(s, end);
+            return;
+        }
         if (word || syntax == ClientSyntax.Dot && Fresh && single && s[start] == '.' && SqlChars.IsAsciiLetter(At(s, end)) && StartsLine(s, start))
         {
             _end = LineEnd(s, start);
@@ -73,10 +95,35 @@ public sealed class ClientLines(ClientSyntax syntax)
             {
                 if (_break < start) _break = s.IndexOf('\n', start) is >= 0 and var nl ? nl : s.Length;
                 _end = _break > start && _break < s.Length && s[_break - 1] == '\r' ? _break - 1 : _break;
+                if (syntax == ClientSyntax.MySql && s[end] == 'd') ReadDelimiter(s, end + 1);
                 return;
             }
         }
-        Fresh = single && s[start] == ';';
+        // `END$$` is one word with the delimiter `$$`, and mysqldump's `;;` is two tokens.
+        Fresh = _delimiter is { } d && (d == ";" ? single && s[start] == ';'
+            : s[start] is not ('\'' or '"' or '`') && s.AsSpan(0, end).EndsWith(d, StringComparison.Ordinal));
+    }
+
+    /// <summary>The delimiter that the line read last sets, from <paramref name="from"/> on; none stands there: it stays.</summary>
+    void ReadDelimiter(string s, int from)
+    {
+        if (_delimiter != null) _delimiter = DelimiterOf(s.AsSpan(from, Math.Max(0, _end - from))) ?? _delimiter;
+    }
+
+    /// <summary>The delimiter that stands behind <c>DELIMITER</c> or <c>\d</c>; null for none, and for one with a <c>\</c>, which mysql refuses.</summary>
+    public static string? DelimiterOf(ReadOnlySpan<char> rest)
+    {
+        var said = rest.Trim();
+        return said.Length == 0 || said.Contains('\\') ? null : said.ToString();
+    }
+
+    /// <summary>
+    /// The caller's delimiter stands in the token that starts at <paramref name="token"/>: a word such as <c>source</c> begins no client's line
+    /// then. Left to do so, it cut a string of the statement behind it, and hid what the server runs there.
+    /// </summary>
+    public void IsDelimiter(int token)
+    {
+        if (_start == token) _end = -1;
     }
 
     /// <summary>Whether the command that the <c>\</c> at <paramref name="at"/> starts takes the rest of the line.</summary>
@@ -109,7 +156,8 @@ public sealed class ClientLines(ClientSyntax syntax)
         if (syntax == ClientSyntax.Dot) return i + 1 < line.Length && line[i] == '.' && SqlChars.IsAsciiLetter(line[i + 1]);
         var end = i;
         while (end < line.Length && SqlChars.IsAsciiLetter(line[end])) end++;
-        return syntax == ClientSyntax.MySql && end - i is >= 3 and <= 6 && MySqlWords.Contains(line[i..end].ToString());
+        return syntax == ClientSyntax.MySql && (line[i..end].Equals(Delimiter, StringComparison.OrdinalIgnoreCase)
+            || end - i is >= 3 and <= 6 && MySqlWords.Contains(line[i..end].ToString()));
     }
 
     /// <summary>The token may start a command, whichever client's.</summary>

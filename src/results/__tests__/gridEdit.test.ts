@@ -14,15 +14,15 @@ vi.mock("../../store/ui", () => ({ ask: (make: (r: (v: unknown) => void) => unkn
 import { useExecutions } from "../../store/executions";
 import { useProfiles } from "../../store/profiles";
 import { useTabs } from "../../store/tabs";
-import { applyChanges, editInfo as getEditInfo, ensureTokens, resolvePendingEdits, reviewChanges, scheduleTokens, stagingFor } from "../gridEdit";
+import { applyChanges, duplicateRows, editInfo as getEditInfo, ensureTokens, MAX_VALUE_BYTES, resolvePendingEdits, reviewChanges, scheduleTokens, stagingFor } from "../gridEdit";
 import { executionData } from "../model";
-import { stagingKey, stagings } from "../staging";
+import { GridStaging, stagingKey, stagings } from "../staging";
 import { editInfo, ordersSet, registerExecution, view } from "./fixtures";
 
 const EX = "ex1";
 const ex = (row: number) => ({ kind: "existing" as const, row });
 
-function setup(engine: "mssql" | "pg" = "mssql", env = "dev", tokenKind: string | null = "rowversion") {
+function setup(engine: "mssql" | "pg" | "duckDb" = "mssql", env = "dev", tokenKind: string | null = "rowversion") {
   rpc.mockReset();
   ask.mockReset();
   toast.mockReset();
@@ -111,6 +111,48 @@ describe("ensureTokens", () => {
     expect(rpc).toHaveBeenCalledTimes(1);
   });
 
+  it("Duplicate says what it left out: rows past its limits, and values the grid holds only shortened", () => {
+    setup();
+    const refs = Array.from({ length: 1001 }, (_, i) => ex(i));
+    const said = (made: number, over: Partial<GridStaging>) => {
+      toast.mockClear();
+      const staging = { duplicateRows: vi.fn(() => refs.slice(0, made).map((r) => r.row)), duplicateCut: false, notCopied: 0, ...over };
+      expect(duplicateRows(staging as unknown as GridStaging, refs)).toHaveLength(made);
+      expect(staging.duplicateRows).toHaveBeenCalledWith(refs, 48 * 1024 * 1024);
+      return toast.mock.calls;
+    };
+    expect(said(3, {})).toEqual([]); // deleted rows among them: nothing to say
+    expect(said(1000, {})).toEqual([["info", "Duplicated the first 1,000 rows."]]);
+    expect(said(7, { duplicateCut: true })).toEqual([["info", "Duplicated the first 7 rows. More would be too large for one Apply."]]);
+    expect(said(2, { notCopied: 3 })).toEqual([["warn", "Not copied: 3 values that the grid holds only shortened. The new rows have NULL or the column's default there."]]);
+    expect(said(0, { notCopied: 3 })).toEqual([]);
+  });
+
+  it("what Duplicate copies can be applied: its limit counts keys, names and bytes as Apply does", async () => {
+    for (const text of ["x".repeat(60_000), "\u0995".repeat(20_000), "x".repeat(64_000)]) {
+      const { rs } = setup("mssql", "dev", null);
+      const edit = editInfo({ tokenKind: null });
+      edit.columns[0] = { ...edit.columns[0], type: "nvarchar(max)", generated: false, locked: false, lockReason: null }; // a key the user types
+      edit.columns[1] = { ...edit.columns[1], type: "nvarchar(max)" };
+      const staging = new GridStaging(edit, {
+        rowCount: 1000, columns: rs.columns, isTruncatedPhysical: () => false,
+        textPhysical: (r: number, c: number) => (c === 0 ? String(r) : c === 1 ? text : "1"),
+      }, "mssql");
+      stagings.set(stagingKey(EX, 0), staging); // the open result's
+      const made = duplicateRows(staging, Array.from({ length: 1000 }, (_, i) => ex(i)));
+      expect(made.length).toBeGreaterThan(700);
+      expect(made.length).toBeLessThan(1000);
+      expect(toast).toHaveBeenLastCalledWith("info", expect.stringMatching(/^Duplicated the first \d+ rows\. More would be too large/));
+      made.forEach((index) => staging.setCell({ kind: "inserted", index }, 0, { value: "k".repeat(4000) })); // long keys typed in
+      rpc.mockReset();
+      rpc.mockResolvedValue({ ok: true, appliedUpdates: 0, appliedInserts: made.length, appliedDeletes: 0, inserted: [] });
+      toast.mockClear();
+      await applyChanges("tab1", EX, staging).catch(() => undefined);
+      expect(toast.mock.calls.filter((c) => c[0] === "error")).toEqual([]);
+      expect(rpc.mock.calls.some((c) => c[0] === "data.applyPatch")).toBe(true); // sent, not refused as too large
+    }
+  });
+
   it("scheduleTokens debounces and reports failures as a toast", async () => {
     vi.useFakeTimers();
     try {
@@ -125,6 +167,144 @@ describe("ensureTokens", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// OPEN-ITEMS 2026-12-22: the shortened text of a cell is another value than the row's (sidecar LongValueEdit tests), so the
+// check needs the whole one. Row 3's name is shortened here.
+describe("a value the grid holds only shortened", () => {
+  function cut(tokenKind: string | null = null) {
+    const { rs, staging } = setup("mssql", "dev", tokenKind);
+    vi.spyOn(rs, "isTruncatedPhysical").mockImplementation((r, c) => c === 1 && r > 0);
+    return staging;
+  }
+  const answer = (cell: unknown, tokens: (string | null)[] = [""]) =>
+    rpc.mockImplementation(async (m: string) => (m === "query.cell" ? cell : { tokens }));
+  const text = (t: string) => ({ isNull: false, useDefault: false, text: t });
+  const cells = () => rpc.mock.calls.filter((c) => c[0] === "query.cell").map((c) => c[1]);
+
+  it("its whole value is read and compared, by the token read and by the patch", async () => {
+    const staging = cut();
+    expect(staging.setCell(ex(2), 1, { value: null }, true)).toBe(true);
+    answer({ value: "three and all the rest", isBinary: false, unavailable: false });
+    await ensureTokens(EX, staging);
+    expect(cells()).toEqual([{ executionId: EX, resultIndex: 0, row: 2, col: 1 }]);
+    expect(rpc.mock.calls.at(-1)).toEqual(["data.rowTokens", expect.objectContaining({ expect: [{ name: text("three and all the rest") }] })]);
+    expect(staging.buildPatch("s", EX, 0).updates[0]).toMatchObject({ original: { name: text("three and all the rest") }, changes: { name: { isNull: true } } });
+    // Read once; let go of when the edit is.
+    await ensureTokens(EX, staging);
+    expect(cells()).toHaveLength(1);
+    staging.undo();
+    expect(staging.wholeToRead()).toEqual([]);
+    expect(staging.wholeBytes).toBe(0);
+  });
+
+  it("a row to delete is compared by it too, and one with a version token needs no second read", async () => {
+    const staging = cut("rowversion");
+    staging.toggleDelete([ex(1)]);
+    answer({ value: "two in full" }, ["0x01"]);
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.at(-1)![1].expect[0]).toMatchObject({ name: text("two in full"), id: text("2") });
+    expect(staging.wholeToRead()).toEqual([]);
+    await ensureTokens(EX, staging);
+    expect(cells()).toHaveLength(1);
+  });
+
+  it("binary comes as the hex text the check compares", async () => {
+    const staging = cut();
+    staging.setCell(ex(2), 1, { value: null }, true);
+    answer({ value: "q80=", isBinary: true });
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.at(-1)![1].expect[0]).toEqual({ name: text("0xABCD") });
+  });
+
+  it.each([["let go", { unavailable: true }], ["not readable", null]])("a whole value that is gone (%s) stops the apply and says so; nothing is sent", async (_what, cell) => {
+    const staging = cut();
+    staging.setCell(ex(2), 1, { value: "new" }, true);
+    answer(cell);
+    await expect(applyChanges("tab1", EX, staging)).resolves.toBe(false);
+    expect(toast).toHaveBeenCalledWith("error", expect.stringMatching(/^The full value of name in row 3 is no longer available.*re-run the query/));
+    expect(rpc.mock.calls.every((c) => c[0] === "query.cell")).toBe(true);
+    expect(staging.hasChanges).toBe(true);
+  });
+
+  it("more whole values than one request may carry are refused with the way out", async () => {
+    const staging = cut();
+    staging.setCell(ex(1), 1, { value: null }, true);
+    staging.setCell(ex(2), 1, { value: null }, true);
+    answer({ value: "\u20ac".repeat(MAX_VALUE_BYTES / 6 + 1) }); // three bytes each
+    await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 56 MB of values.*Change fewer rows/);
+    // Not on the next try either, when every value is held already.
+    await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 56 MB/);
+    expect(cells()).toHaveLength(2);
+    expect(rpc.mock.calls.every((c) => c[0] === "query.cell")).toBe(true);
+    staging.undo();
+    rpc.mockClear();
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(["data.rowTokens"]);
+  });
+
+  it("binary cells that the grid holds whole count too: they go as hex, two bytes for one", async () => {
+    const { rs, staging } = setup("duckDb", "dev", null);
+    rs.columns[1].kind = "binary";
+    vi.spyOn(rs, "textPhysical").mockReturnValue("0xAB");
+    vi.spyOn(rs, "binaryLengthPhysical").mockReturnValue(MAX_VALUE_BYTES / 4); // two rows fill the request, their "0x" is over
+    staging.toggleDelete([ex(0)]);
+    answer(null);
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(["data.rowTokens"]);
+    staging.toggleDelete([ex(1)]);
+    await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 56 MB/);
+    expect(rpc).toHaveBeenCalledTimes(1);
+  });
+
+  it("long text that the grid holds whole is counted before it is sent, and so are the new values of the patch", async () => {
+    const { rs, staging } = setup("mssql", "dev", null);
+    const text = vi.spyOn(rs, "textPhysical").mockReturnValue("\u20ac".repeat(MAX_VALUE_BYTES / 6));
+    staging.toggleDelete([ex(0), ex(1)]);
+    await expect(ensureTokens(EX, staging)).rejects.toThrow(/more than 56 MB/);
+    expect(rpc).not.toHaveBeenCalled();
+    text.mockRestore();
+    staging.undo();
+    staging.edit.columns[1].type = "nvarchar(max)";
+    // What JSON escapes counts as well: a quote is two bytes there.
+    staging.setCell(ex(0), 1, { value: '"'.repeat(MAX_VALUE_BYTES / 2) });
+    answer(null);
+    await expect(applyChanges("tab1", EX, staging)).resolves.toBe(false);
+    expect(toast).toHaveBeenLastCalledWith("error", expect.stringMatching(/more than 56 MB/));
+    toast.mockClear();
+    staging.undo();
+    staging.setCell(ex(0), 1, { value: "x".repeat(MAX_VALUE_BYTES) });
+    answer(null);
+    await expect(applyChanges("tab1", EX, staging)).resolves.toBe(false);
+    expect(toast).toHaveBeenCalledWith("error", expect.stringMatching(/more than 56 MB/));
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(["data.rowTokens"]);
+    expect(staging.hasChanges).toBe(true);
+  });
+
+  it("an edit made while a whole value is read has its own read before the check", async () => {
+    const staging = cut();
+    staging.setCell(ex(1), 1, { value: null }, true);
+    rpc.mockImplementation(async (m: string, p: { row: number }) => {
+      if (m !== "query.cell") return { tokens: ["", ""] };
+      if (p.row === 1) staging.setCell(ex(2), 1, { value: null }, true);
+      return { value: `whole ${p.row}` };
+    });
+    await ensureTokens(EX, staging);
+    expect(rpc.mock.calls.at(-1)![1].expect).toEqual([{ name: text("whole 1") }, { name: text("whole 2") }]);
+  });
+
+  it("after the apply the cell holds what was written: no longer shortened, and the next check compares with that", async () => {
+    const staging = cut();
+    staging.setCell(ex(2), 1, { value: "short now" }, true);
+    answer({ value: "three in full" });
+    await ensureTokens(EX, staging);
+    staging.commit(staging.buildPatch("s", EX, 0), okResult as never);
+    expect(staging.isTruncated(2, 1)).toBe(false);
+    expect(staging.lockReason(ex(2), 1)).toBeNull();
+    staging.setCell(ex(2), 1, { value: "again" });
+    expect(staging.wholeToRead()).toEqual([]);
+    expect(staging.buildPatch("s", EX, 0).updates[0].original).toEqual({ name: text("short now") });
   });
 });
 

@@ -22,6 +22,8 @@ export type MenuEntry =
       unavailable?: string;
       /** A checkable item (menuitemcheckbox). */
       checked?: boolean;
+      /** One of a list with one pick (menuitemradio): the menu opens on the checked one. */
+      radio?: boolean;
       /** The default action (what a double-click or Enter does), drawn bold. */
       bold?: boolean;
       /** Items of a submenu (one level); the item opens it instead of running. */
@@ -57,7 +59,7 @@ function MenuItems({ items, onClose, subOpen, onSub, itemRefs }: {
         }}
         type="button"
         tabIndex={-1}
-        role={it.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+        role={it.checked === undefined ? "menuitem" : it.radio ? "menuitemradio" : "menuitemcheckbox"}
         aria-checked={it.checked}
         aria-disabled={it.unavailable ? true : undefined}
         aria-haspopup={it.sub ? "menu" : undefined}
@@ -124,6 +126,9 @@ function moveFocus(box: HTMLElement | null, e: KeyboardEvent): boolean {
   return false;
 }
 
+/** The least room beside its trigger a menu is squeezed into (about two items); with less it lies over the trigger instead. */
+const MIN_ROOM = 80;
+
 export function DropMenu({ anchor, at, label, header, items, onClose }: {
   /** The trigger: the menu opens under it, and focus returns to it when the menu is dismissed from the keyboard. */
   anchor: RefObject<HTMLElement | null>;
@@ -138,6 +143,7 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
   const box = useRef<HTMLDivElement>(null);
   const subBox = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  // Held by `bottom` when it opens above its trigger; `data-up` then turns the opening animation round.
   const [pos, setPos] = useState<{ left: number; top?: number; bottom?: number; maxHeight?: number }>({ left: 0, top: 0 });
   const [sub, setSub] = useState<number | null>(null);
   const [subPos, setSubPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
@@ -166,9 +172,11 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
     const width = box.current?.offsetWidth ?? 0;
     const height = box.current?.offsetHeight ?? 0;
     const maxHeight = window.innerHeight - 8;
-    if (at) {
-      setPos({ left: Math.max(4, Math.min(at.x, window.innerWidth - width - 4)), top: Math.max(4, Math.min(at.y, window.innerHeight - Math.min(height, maxHeight) - 4)), maxHeight });
-    } else {
+    /** At this point, moved so that all of it is inside the window. */
+    const inWindow = (x: number, y: number) =>
+      setPos({ left: Math.max(4, Math.min(x, window.innerWidth - width - 4)), top: Math.max(4, Math.min(y, window.innerHeight - Math.min(height, maxHeight) - 4)), maxHeight });
+    if (at) inWindow(at.x, at.y);
+    else {
       const r = anchor.current?.getBoundingClientRect();
       if (!r) return;
       // Below the trigger; above it when it does not fit below and there is more room above (a trigger low in the window,
@@ -178,10 +186,12 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
       const above = r.top - 8;
       const up = height > below && above > below;
       const left = Math.max(4, Math.min(r.left, window.innerWidth - width - 4));
-      const room = Math.max(80, up ? above : below);
-      setPos(up ? { left, bottom: window.innerHeight - r.top + 4, maxHeight: room } : { left, top: r.bottom + 4, maxHeight: room });
+      const room = up ? above : below;
+      // A window too short for both: over the trigger, but whole and inside the window. Esc or a press outside closes it.
+      if (height > room && room < MIN_ROOM) inWindow(r.left, r.bottom + 4);
+      else setPos(up ? { left, bottom: window.innerHeight - r.top + 4, maxHeight: room } : { left, top: r.bottom + 4, maxHeight: room });
     }
-    box.current?.querySelector<HTMLElement>(ITEMS)?.focus();
+    (box.current?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ?? box.current?.querySelector<HTMLElement>(ITEMS))?.focus();
     // The point's coordinates, not the object: a caller re-rendering with a new {x, y} must not refocus the first item.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [anchor, at?.x, at?.y]);
@@ -190,7 +200,7 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
     for (const el of [box.current, subBox.current]) if (el) owners.set(el, anchor);
   }, [anchor, sub]);
 
-  useLayoutEffect(() => {
+  const placeSub = () => {
     if (sub === null) return;
     const r = itemRefs.current[sub]?.getBoundingClientRect();
     const w = subBox.current?.offsetWidth ?? 0;
@@ -200,7 +210,18 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
       const left = r.right + 2 + w > window.innerWidth - 4 ? Math.max(4, r.left - w - 2) : r.right + 2;
       setSubPos({ left, top: Math.max(4, Math.min(r.top - 4, window.innerHeight - h - 4)) });
     }
-  }, [sub]);
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useLayoutEffect(placeSub, [sub]);
+  // The submenu stays beside its item while the menu scrolls, and goes when the item is scrolled out of the menu.
+  const onScroll = () => {
+    if (sub === null) return;
+    const item = itemRefs.current[sub]?.getBoundingClientRect();
+    const menu = box.current?.getBoundingClientRect();
+    if (item && menu && item.bottom > menu.top && item.top < menu.bottom) return placeSub();
+    if (subBox.current?.contains(document.activeElement)) itemRefs.current[sub]?.focus({ preventScroll: true });
+    setSub(null);
+  };
 
   // Whatever the pointer or focus was highlighting is released when the menu goes.
   const latest = useRef(items);
@@ -242,7 +263,9 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
         aria-label={label}
         className="q-popover-in fixed z-50 bg-raised border border-line rounded-lg shadow-2xl p-1 min-w-[260px] text-[12px] flex flex-col overflow-y-auto"
         style={pos}
+        data-up={pos.bottom === undefined ? undefined : ""}
         onKeyDown={onKeyDown}
+        onScroll={onScroll}
         onContextMenu={(e) => e.preventDefault()}
       >
         {header && <div className="h-[26px] px-2.5 flex items-center gap-1.5 text-[11px] text-muted whitespace-nowrap overflow-hidden shrink-0 border-b border-line mb-1">{header}</div>}
@@ -254,8 +277,8 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
           ref={subBox}
           role="menu"
           aria-label={(items[sub!] as Exclude<MenuEntry, "sep">).label}
-          className="q-submenu-in fixed z-50 bg-raised border border-line rounded-lg shadow-2xl p-1 min-w-[200px] text-[12px] flex flex-col"
-          style={subPos}
+          className="q-submenu-in fixed z-50 bg-raised border border-line rounded-lg shadow-2xl p-1 min-w-[200px] text-[12px] flex flex-col overflow-y-auto"
+          style={{ ...subPos, maxHeight: "calc(100vh - 8px)" }}
           onKeyDown={onSubKeyDown}
           onContextMenu={(e) => e.preventDefault()}
         >

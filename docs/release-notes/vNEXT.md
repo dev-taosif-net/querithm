@@ -36,7 +36,7 @@ Running queries
 - **Closing a tab with very large values gives their memory back.** In our test with Cassandra the background service went from 336 MB to 74 MB; before, it kept the 336 MB.
 - **The buttons for transactions and plans are greyed, with the reason, on databases that have none.** Before, some of them sent a request that could only fail.
 - **If the server ends your open transaction while Querithm reads in the background, your next query says so.** Queries that were already waiting are not run outside the transaction.
-- **SQL Server: Querithm tells you when the server skipped a COMMIT**, for example because of a setting that makes it check statements without running them. While such a setting is on, the tab shows "TX state unknown".
+- **SQL Server: Querithm tells you when the server skipped a COMMIT**, for example because of a setting that makes it check statements without running them. While such a setting is on, the tab shows "TX state unknown". You can still open definitions and scripts then.
 - **"Fetch all rows" always runs in the database of the first run.** Before, it could run in another one after a script that switched the database itself.
 - **MariaDB: each warning is shown once.** Before, some were shown twice.
 - **After a network loss, Querithm checks its other connections before it uses them.**
@@ -59,6 +59,23 @@ Editor and results
 - **Expand \* finds a table that has the same name as a type or a function.**
 - **CockroachDB, TiDB and MariaDB: rows of a tab that reads an earlier point in time are read-only.** Before, an edit there was compared with old rows.
 - **SQLite and DuckDB: two tables whose names differ only in the case of an accented letter (`É` and `é`) are no longer mixed up.**
+- **ClickHouse and MySQL: Format keeps the upper and lower case of your table and column names.** Before, a ClickHouse column called `name` could come out as `NAME`, which is another column.
+- **Format now reads more scripts:** text written as `n'…'`, Oracle text such as `q'[…]'` over several lines, and quoted names that go over a line end. Before, it refused them.
+- **Format understands more operators,** such as `//` in DuckDB and `<->` in Oracle and PostgreSQL extensions, and array slices with spaces like `b[lo : hi]`. Before, it could split an operator in two.
+- **MySQL: scripts that change the delimiter with `\d //` now run**, as they do with `DELIMITER //`.
+- **Enter adds a `*` only inside a comment.** Before, it could also add one in a multiplication over two lines.
+- **The comment commands leave comments that the server runs alone** (hints and `/*! … */`).
+- **After an edit, a click on a change bar opens Compare with server at the right change.** Before, it could open at one beside it.
+- **Selecting many lines no longer holds the window when you let go of the mouse.** In our test with 12,000 lines it took 338 to 577 milliseconds, now about 1.
+- **A run with thousands of results shows all of them.** Before, the last ones could be missing. If some never arrive, Querithm now says how many.
+- **The stacked view opens sooner with thousands of results.** In our test with 20,000 it took about 4 seconds, now less than half a second.
+- **CSV and TSV files can be protected against formulas.** A spreadsheet runs a cell that begins with `=` as a formula. With the new option, Querithm writes such text so that it stays text. It is off until you turn it on.
+- **JSON export keeps every column, in the order of the grid.** Before, a column named like a number moved to the front, and one named `__proto__` was missing.
+- **Exports, Copy, Duplicate and the fill handle keep every byte of a long binary value.** Before, files and copies held only the first 64 bytes, and Duplicate and fill did not take such a value whole. If a file or a copy cannot hold a value whole, Querithm tells you.
+- **Grid: cells that you type very quickly are all kept.** Long values can now be set to NULL, Ctrl+0 (set to NULL) also works in an open cell and on whole columns, and Shift+Enter opens the cell viewer.
+- **A paste that fails half-way changes nothing.** Before, the first cells could stay changed.
+- **PostgreSQL, CockroachDB and ClickHouse: the cell viewer no longer calls an array "Not valid JSON".**
+- **The Dependencies dialog shows each dependency's note.**
 
 Connections, import and compare
 

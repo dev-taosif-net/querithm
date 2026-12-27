@@ -140,6 +140,8 @@ export interface Settings {
    * another (as SSMS shows them), or side by side. New tabs use it; each tab can choose its own in the Results tools.
    */
   resultLayout: "tabs" | "stacked" | "side";
+  /** CSV and TSV exports put `'` before a text that a spreadsheet would run as a formula (src/results/formulaGuard.ts), a chart's CSV too. */
+  exportFormulaGuard: boolean;
   /** How every diff dialog (Compare with server, the Apply conflict) shows the two texts: side by side, or inline. */
   diffLayout: "sideBySide" | "inline";
   /** Interface scale in percent (L26): the webview's page zoom, so text, the grid and the editor grow together (src/app/uiScale.ts). */
@@ -262,6 +264,7 @@ export const defaultSettings: Settings = {
   notebookStopOnError: true,
   panelDock: "bottom",
   resultLayout: "tabs",
+  exportFormulaGuard: false,
   diffLayout: "sideBySide",
   uiScale: 100,
   // The shell's default too (chrome.rs): no file kept starts Windows and macOS with the app's title bar.

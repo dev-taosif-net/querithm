@@ -1082,6 +1082,7 @@ public sealed class ExecutionService : IAsyncDisposable
             sw.Stop();
             var stateRead = false;
             var nothingOpen = false; // the server said so: the connection may be closed from then on (its pool retired), and nothing goes with it
+            var lostToRead = false; // a read of Querithm's own ended the transaction this run was sent into: it was rolled back, by nothing in the text
             var lost = false;
             exec.State = cancelled ? ExecState.Cancelled : hadError ? ExecState.Failed : ExecState.Done;
             if (conn != null)
@@ -1123,7 +1124,10 @@ public sealed class ExecutionService : IAsyncDisposable
                         Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Ts = Time.NowMs(),
                             Message = "The transaction that was open before this run has ended on the server: unless this run committed it, its changes were rolled back (a cancel or an error with XACT_ABORT ON does that)." }, server: false);
                     else if (txWasOpen && nothingOpen && session.LostToRead(classification.EndsTransaction || (classification.HasDdl && session.Provider.Transactions.Traits.DdlCommitsImplicitly)))
+                    {
+                        lostToRead = true;
                         Message(exec, LostToRead(exec), server: false);
+                    }
                 }
                 catch (Exception ex) { _log.LogWarning("Post-execution state check failed: {Message}", ex.Message); }
                 // From here on the connection is the pool's or the session's pin — unless the escalation closed it.
@@ -1149,7 +1153,7 @@ public sealed class ExecutionService : IAsyncDisposable
                 // Not pinned after a successful state read = no transaction: straight back to the pool; otherwise the pool
                 // reads the state itself before reusing the connection (Phase D0b).
                 else if (session.Pinned != conn) await _sessions.ReleaseAsync(session, conn, borrowed, stateRead ? TxState.None : null).ConfigureAwait(false);
-                SettleMoves(exec, session, clean: !cancelled && !hadError && !lost);
+                SettleMoves(exec, session, clean: !cancelled && !hadError && !lost && !lostToRead);
             }
             await WriteFrameSafe(FrameKind.EndOfExecution, exec, 0, ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
 

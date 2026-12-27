@@ -93,6 +93,7 @@ public static class MySqlCompletion
         IsReserved = MySqlKeywords.IsReserved, IsPlain = Plain, DollarBodiesAreCode = false,
         Client = ClientSyntax.MySql, Tokenize = s => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1), ToPg), Statements = (text, _) => Statements(text, k.Item1),
         StartState = static st => st is Started s ? s.Delimiter : "", StatementsFrom = (text, _, delimiter) => Statements(text, k.Item1, delimiter),
+        TokenizeFrom = (s, delimiter) => Tier2Cancellation.Map(MySqlTokenizer.Tokenize(s, k.Item1, delimiter), ToPg),
         Unquote = Unquote, Delimit = MySqlTokenizer.Quote, NamedArguments = false, MultiTableUpdate = true, DmlModifiers = Modifiers,
         StringAliases = true, OtherDatabases = OtherDatabaseNames.AreSchemas, AliasHasSchema = true, QueryHasAnySchema = true, AsOfClause = true, // TiDB's stale read; OF is reserved on MySQL
         // Phase 1 item 6: built-in functions (signature help) and information_schema / performance_schema / sys relations.

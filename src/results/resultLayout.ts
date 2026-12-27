@@ -23,6 +23,22 @@ export const MAX_PINS = 2;
 export const MAX_MOUNTED = 8;
 /** Sets after the first 20 start collapsed in Stacked: a run of 500 SELECTs stays a list the user can scan. */
 export const COLLAPSE_AFTER = 20;
+/**
+ * Stacked draws every pane up to this many items; above it, only the groups of STACK_GROUP near the view (the others are
+ * one empty box each, as high as their panes). 500 panes are drawn as one list, as the ledger draws 500 chips.
+ */
+export const STACK_ALL = 500;
+export const STACK_GROUP = 50;
+/** How far outside the view a group is drawn: a wheel notch or a Page Down never reaches an empty box. */
+export const STACK_MARGIN_PX = 1200;
+
+/** Which groups of a long stack are drawn: every one of a short stack, else the ones near the view and those to keep. */
+export function drawnGroups(items: number, near: ReadonlySet<number> | null, keep: readonly number[]): Set<number> {
+  const groups = Math.ceil(items / STACK_GROUP);
+  if (items <= STACK_ALL) return new Set(Array.from({ length: groups }, (_, i) => i));
+  // Before the observer's first report: the top, where the scroll starts.
+  return new Set([...(near ?? [0]), ...keep].filter((g) => g >= 0 && g < groups));
+}
 
 export const SIDE_TOO_NARROW = "Side by side needs a wider panel: showing Stacked until there is room";
 

@@ -87,8 +87,7 @@ async function cursorToColumn(page, grid, name) {
   await page.mouse.click(grid.x + 52, grid.y + 28 + 12);
   const gridFocused = () => page.waitForFunction(() => !!document.activeElement?.closest("[data-q-grid-edit]"), { timeout: 3_000 }).then(() => true, () => false);
   if (!(await gridFocused())) return "the grid did not take focus after the click on its first row";
-  // Glide focuses the clicked cell again in the next frame; Ctrl+G a few ms after the click would lose the box to it.
-  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  // No wait here: Glide focuses the clicked cell again in the next frame, and the box keeps the focus against it.
   await page.keyboard.down("Control"); await page.keyboard.press("g"); await page.keyboard.up("Control");
   // Typed before the box has focus, the letters would start a cell edit in the grid.
   const opened = await page.waitForFunction(() => !!document.activeElement?.matches("[data-q-goto-column-box] [role=combobox]"), { timeout: 3_000 }).then(() => true, () => false);
@@ -1286,10 +1285,13 @@ try {
         console.log(`  ${at}: rows ${layout.rows.join(" + ")}; ≡ "${layout.list}"`);
         // "≡ N" → set 1.
         await page.evaluate(() => document.querySelector("[data-q-results] [data-q-ledger-list]")?.click());
-        const listed = await page.waitForFunction(() => document.querySelectorAll('[role="menu"] [role="menuitemcheckbox"]').length > 0, { timeout: 3_000 }).then(() => true, () => false);
+        const listed = await page.waitForFunction(() => document.querySelectorAll('[role="menu"] [role="menuitemradio"]').length > 0, { timeout: 3_000 }).then(() => true, () => false);
         if (!listed) errors.push(`${at}: ≡ did not open the list of result sets`);
         else {
-          await page.evaluate(() => document.querySelector('[role="menu"] [role="menuitemcheckbox"]')?.click());
+          // It opens on the set that is shown (the last one, chosen with End above), not on the first line.
+          const on = await page.evaluate(() => { const a = document.activeElement; return { checked: a?.getAttribute("aria-checked"), text: a?.textContent?.slice(0, 40) }; });
+          if (on.checked !== "true") errors.push(`${at}: the list of result sets did not open on the chosen one (${JSON.stringify(on)})`);
+          await page.evaluate(() => document.querySelector('[role="menu"] [role="menuitemradio"]')?.click());
           await sleep(300);
           const first = await shown("s0");
           if (!first.selected || !first.inView) errors.push(`${at}: picking set 1 from the list did not select and show it (${JSON.stringify(first)})`);
@@ -1329,17 +1331,18 @@ try {
     }
     return pinSeen;
   };
-  // A synthetic run of 10 result sets with an error after the 9th (no database: runs before the fixture steps, in every
-  // default run); the same checks on 10 real SELECTs run on SQLite in the file engine step.
+  // A synthetic run of 20 result sets with an error after the 9th, more than any of the two windows has room for (no
+  // database: runs before the fixture steps, in every default run); the same checks on 10 real SELECTs run on SQLite in
+  // the file engine step.
   {
     console.log("[step] Many result sets: the chip strip, ≡ N, the error pin and the wide row (synthetic run)");
     NARROW.add("03b-results-ten");
     await closeDialogs();
     try {
-      const exId = await page.evaluate(() => window.__bench.manyResultSets(10, 9));
-      const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s9"]'), { timeout: 10_000 }).then(() => true, () => false);
-      if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 10th chip`);
-      else if (!(await checkManyChips("many result sets", { shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
+      const exId = await page.evaluate(() => window.__bench.manyResultSets(20, 9));
+      const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s19"]'), { timeout: 10_000 }).then(() => true, () => false);
+      if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 20th chip`);
+      else if (!(await checkManyChips("many result sets", { last: "s19", shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
     } catch (e) {
       errors.push(`many result sets: ${e.message}`);
     } finally {
@@ -2182,6 +2185,35 @@ try {
       }
       await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === "Cancel")?.click());
       await sleep(200);
+      // Keys sent without waiting (2026-12-26): 5 Enter 6 Enter on rows 2 and 3. The 6 went to the cell being closed and was lost.
+      at = await cursorToColumn(page, nullGrid, "a");
+      if (at) errors.push(`grid fast edit: ${at}`);
+      else {
+        await page.keyboard.press("ArrowDown");
+        await Promise.all(["5", "Enter", "6", "Enter"].map((k) => page.keyboard.press(k)));
+        await page.waitForFunction(() => document.body.innerText.includes("3 changed"), { timeout: 5_000 }).catch(() => errors.push("grid fast edit: 5 Enter 6 Enter typed at once did not stage both rows"));
+      }
+      await shot("03a5-grid-fast-edit");
+      // Ctrl+0 with the cell editor open closes it and sets NULL; Shift+Enter opens the cell viewer on any cell.
+      at = await cursorToColumn(page, nullGrid, "a");
+      if (at) errors.push(`grid keys: ${at}`);
+      else {
+        const editing = () => page.evaluate(() => !!document.querySelector("#portal textarea, #portal input"));
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("9");
+        await page.waitForFunction(() => !!document.querySelector("#portal textarea, #portal input"), { timeout: 5_000 }).catch(() => errors.push("grid keys: typing did not open the cell editor"));
+        await page.keyboard.down("Control"); await page.keyboard.press("0"); await page.keyboard.up("Control");
+        await sleep(300);
+        if (await editing()) errors.push("grid keys: Ctrl+0 left the cell editor open");
+        await page.keyboard.down("Shift"); await page.keyboard.press("Enter"); await page.keyboard.up("Shift");
+        const viewer = await page.waitForFunction(() => document.querySelector('[role="dialog"]')?.textContent ?? null, { timeout: 5_000 }).then((h) => h.jsonValue(), () => null);
+        if (!viewer) errors.push("grid keys: Shift+Enter did not open the cell viewer");
+        else if (!viewer.startsWith("a (")) errors.push(`grid keys: Shift+Enter opened "${viewer.slice(0, 60)}", not column a in the cell viewer`);
+        // The viewer of a NULL holds no text; the number that was staged, or the 9 typed, would be there.
+        else if (!/\b0 characters/.test(viewer)) errors.push(`grid keys: the cell is not NULL after Ctrl+0 ("${viewer.slice(0, 60)}")`);
+        await page.keyboard.press("Escape");
+        await sleep(300);
+      }
     }
     await page.evaluate(() => document.querySelector("[data-q-edit-cancel]")?.click());
     await sleep(200);
@@ -3201,8 +3233,9 @@ try {
     console.log(`[step] ${key}: Run's mark`);
     const run = 'button[aria-keyshortcuts][aria-label^="Run"]';
     const away = () => page.mouse.move(700, 860);
+    // The tab's own editor (in its editor column), never another one that shows the same text (a dialog, a peek view).
     const read = () => page.evaluate(() => {
-      const ed = [...document.querySelectorAll(".monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("run_mark_probe"));
+      const ed = [...document.querySelectorAll("[data-q-editor-column] .monaco-editor")].find((x) => x.offsetParent && x.querySelector(".view-lines")?.textContent?.includes("run_mark_probe"));
       if (!ed) return null;
       const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; };
       const shown = (s) => [...ed.querySelectorAll(s)].filter((el) => el.getBoundingClientRect().width > 0);
@@ -3247,6 +3280,17 @@ try {
     const left = await read();
     if (!left) missing("after the pointer left Run");
     if (left?.flagged || left?.marks.length) errors.push(`${key}: Run's mark stayed after the pointer left Run: ${JSON.stringify(left)}`);
+    // A selection from line 2 to the end, over the blank line 3: the mark has a box there too, as the selection has.
+    await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.down("Control"); await page.keyboard.down("Shift"); await page.keyboard.press("End"); await page.keyboard.up("Shift"); await page.keyboard.up("Control");
+    await page.hover(run);
+    await sleep(400);
+    const over = await read();
+    if (!over) missing("with a selection over a blank line");
+    else if (over.marks.length !== 3 || over.marks.some((b) => b.w < 2)) errors.push(`${key}: Run's mark over a selection of lines 2 to 4 has no box on the blank line 3: ${JSON.stringify(over.marks)}`);
+    await away();
+    await sleep(300);
     // Without a selection: the whole script, as its text on each line (the empty line 3 holds none), never a full band.
     await page.keyboard.down("Control"); await page.keyboard.press("Home"); await page.keyboard.up("Control");
     await page.hover(run);

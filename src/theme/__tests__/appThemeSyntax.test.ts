@@ -117,6 +117,26 @@ describe.each(APP_THEMES.map((t) => [t.id, t] as const))("%s", (_, theme) => {
     }
     expect(failures).toEqual([]);
   });
+
+  // The debugger's and a trace's line: a decoration's fill, drawn over the current line's when the cursor is there.
+  it("the debug and trace lines: every palette reads on the fill, alone and over the current line; the edges reach 3:1", () => {
+    const failures: string[] = [];
+    for (const [cls, token] of [["q-debug-line", "--q-warn"], ["q-trace-line", "--q-accent"]] as const)
+      for (const [layer, under] of [["the editor", parseHex(v["--q-bg"])], ["the current line", parseHex(v["--q-panel"])]] as const) {
+        const fill = runMarkFill(cls, v, under);
+        for (const [id, p] of palettes)
+          for (const [role, hex] of Object.entries(roles(p))) {
+            if (!hex) continue;
+            const r = contrast(hex, fill);
+            if (r < 4.5) failures.push(`${id}.${role} ${hex} on ${cls} over ${layer}: ${r.toFixed(2)}`);
+          }
+        const edge = contrast(v[token], under);
+        if (edge < 3) failures.push(`${cls}'s edge ${v[token]} on ${layer}: ${edge.toFixed(2)}`);
+      }
+    expect(failures).toEqual([]);
+    for (const [cls, token] of [["q-debug-line", "--q-warn"], ["q-trace-line", "--q-accent"]])
+      expect(css).toMatch(new RegExp(`\\.${cls} \\{[^}]*box-shadow: inset 0 1px 0 var\\(${token}\\), inset 0 -1px 0 var\\(${token}\\);`));
+  });
 });
 
 /** A run-mark class's fill over the editor, read from tokens.css: `var(--q-x)` or `color-mix(… var(--q-x) N%, transparent)`. */
@@ -132,10 +152,13 @@ function runMarkFill(cls: string, v: Record<string, string>, bg: Rgb): Rgb {
 
 describe("Run's mark is never stacked on the selection or the current line", () => {
   it("while it shows, both fills step aside in the editor it is in", () => {
-    const rule = css.slice(css.indexOf(".monaco-editor[data-q-run-preview] .selected-text"));
+    // Child by child from the editor's own element: an editor nested in it (a peek view, under .overlayWidgets) keeps its own.
+    const own = ".monaco-editor[data-q-run-preview] > .overflow-guard", text = `${own} > .editor-scrollable > .lines-content > .view-overlays`;
+    const rule = css.slice(css.indexOf(`${text} .selected-text`));
     const body = rule.slice(0, rule.indexOf("}"));
-    for (const sel of [".monaco-editor[data-q-run-preview] .selected-text", ".monaco-editor[data-q-run-preview] .view-overlays .current-line", ".monaco-editor[data-q-run-preview] .margin-view-overlays .current-line"])
+    for (const sel of [`${text} .selected-text`, `${text} .current-line`, `${own} > .margin > .margin-view-overlays .current-line`])
       expect(body).toContain(sel);
+    for (const line of css.split("\n")) if (line.includes("[data-q-run-preview]")) expect(line.startsWith(`${own} > `)).toBe(true);
     expect(body).toContain("background-color: transparent !important");
   });
 });

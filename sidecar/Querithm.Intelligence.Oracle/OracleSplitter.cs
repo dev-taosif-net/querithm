@@ -174,9 +174,11 @@ public static class OracleSplitter
         if (code.Count == 0) return false;
         if (code[0].Is("DECLARE") || code[0].Is("BEGIN") || code[0].IsP("<<")) return true;
         // WITH FUNCTION / PROCEDURE f … opens a query with PL/SQL declarations, also after DML with the WITH_PLSQL hint
-        // (INSERT /*+ WITH_PLSQL */ INTO t WITH FUNCTION …; fourth round, M14). `WITH function AS (…)` is a CTE named function.
+        // (INSERT /*+ WITH_PLSQL */ INTO t WITH FUNCTION …; fourth round, M14). `WITH function AS (…)` and `WITH function (a) AS (…)`
+        // are CTEs named function.
         for (var k = 0; k + 2 < code.Count; k++)
-            if (code[k].Is("WITH") && (code[k + 1].Is("FUNCTION") || code[k + 1].Is("PROCEDURE")) && !code[k + 2].Is("AS")) return true;
+            if (code[k].Is("WITH") && (code[k + 1].Is("FUNCTION") || code[k + 1].Is("PROCEDURE"))
+                && code[k + 2].Kind is (OracleTokenKind.Word or OracleTokenKind.QuotedIdent) && !code[k + 2].Is("AS")) return true;
         if (code[0].Is("WITH")) return false;
         if (!code[0].Is("CREATE")) return false;
         var i = 1;

@@ -104,12 +104,10 @@ export function cqlLanguage(wordLists: Record<string, string[]>, words: unknown)
 }
 
 /** CQL: `//` also starts a line comment, but the toggle uses `--`; comments do not nest; [ ] are lists, { } sets, maps and types. */
-export function cqlLanguageConfiguration(
-  shared: Monaco.languages.LanguageConfiguration, autoClosingPairs: Monaco.languages.IAutoClosingPairConditional[],
-): Monaco.languages.LanguageConfiguration {
+export function cqlLanguageConfiguration(shared: Monaco.languages.LanguageConfiguration): Monaco.languages.LanguageConfiguration {
   return {
     ...shared,
-    autoClosingPairs: [...autoClosingPairs, { open: "{", close: "}" }],
+    autoClosingPairs: [...(shared.autoClosingPairs ?? []), { open: "{", close: "}" }],
     surroundingPairs: [...(shared.surroundingPairs ?? []), { open: "{", close: "}" }],
     brackets: [["{", "}"], ["[", "]"], ["(", ")"]],
     colorizedBracketPairs: [["(", ")"]],

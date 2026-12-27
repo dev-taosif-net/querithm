@@ -31,6 +31,30 @@ describe("lexer: comments", () => {
   });
 });
 
+describe("lexer: #", () => {
+  it("a \\ escapes a quote in a quoted name on ClickHouse only", () => {
+    const names = (d: Dialect) => tokenize("select \"a\\\"b\", `c\\\\`, \"d\\te\" from t", d).filter((t) => t.kind === "qident").map((t) => t.value);
+    expect(names("clickHouse")).toEqual(['a"b', "c\\", "d\te"]);
+    expect(names("pg")[0]).toBe("a\\");
+  });
+  it("ClickHouse: a comment only before a space or a !, as the server reads it", () => {
+    expect(kt("select 1 # it's\n#! it's\n#x 'a'", "clickHouse")).toEqual(["keyword:select", "number:1", "comment:# it's", "comment:#! it's", "operator:#", "ident:x", "string:'a'"]);
+    for (const t of ["#", "#\n", "#\t'a'", "##"]) expect(tokenize(t, "clickHouse").some((x) => x.kind === "comment"), JSON.stringify(t)).toBe(false);
+  });
+  it("MySQL: always a comment; elsewhere never", () => {
+    for (const t of ["#x", "# x", "#! x", "#"]) expect(kt(t, "mySql")).toEqual([`comment:${t}`]);
+    for (const d of DIALECT_LIST.filter((x) => x !== "mySql" && x !== "clickHouse")) expect(tokenize("# x", d).some((t) => t.kind === "comment"), d).toBe(false);
+  });
+  it("ClickHouse: what is typed behind the # makes it a comment and takes it back", () => {
+    for (const [before, after] of [["select 1;\n#it's a\nselect 'b';", "select 1;\n# it's a\nselect 'b';"], ["#", "#!"], ["a #\n'b'", "a # \n'b'"]]) for (const [from, to] of [[before, after], [after, before]]) {
+      clearTokenCache();
+      getStream(from, "clickHouse");
+      const s = getStream(to, "clickHouse");
+      expect(shape([...s.code, ...s.comments].sort((x, y) => x.start - y.start)), to).toEqual(shape(tokenize(to, "clickHouse")));
+    }
+  });
+});
+
 describe("lexer: CQL", () => {
   it("-- and // both start a line comment; elsewhere // is two operators", () => {
     expect(kt("a // b\n-- c\nd", "cql")).toEqual(["ident:a", "comment:// b", "comment:-- c", "ident:d"]);
@@ -273,11 +297,11 @@ describe("lexer: token stream cache", () => {
   // a `$tag$`'s partner. The texts are full of such lines, and each edit adds or takes a piece of one.
   it.each([
     ["pg", "\\echo it's\nselect 'a\nb';\n", "copy t (a) from stdin;\n1\tit's\n\\.\nselect 1;\n", ["\\", "\\echo ", "\\\\", "\\;", "--", "\n-- ", "copy ", "copy t from stdin;\n", " stdin", "\\copy t from stdin\n", "\\g\n", "\n\\.\n", "\\.", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
-    ["mySql", "\\! echo it's\nselect 'a\nb' \\G\n", "system echo it's\nselect \\N, 'a\nb';\n", ["\\", "\ndelimiter //\n", "//", "\ndelimiter ;\n", "\\G", "\\N", "\\! ", "system ", "\nsource ", ":", ";", "'", "\"", "/*", "*/", "\n", "\r\n", " ", "x"]],
+    ["mySql", "\\! echo it's\nselect 'a\nb' \\G\n", "system echo it's\nselect \\N, 'a\nb';\n", ["\\", "\n\\d //\n", "\n\\d ;\n", "\ndelimiter //\n", "//", "\ndelimiter ;\n", "\\G", "\\N", "\\! ", "system ", "\nsource ", ":", ";", "'", "\"", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["sqlite", ".print it's\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "/*", "*/", "\n", "\r\n", " ", "x"]],
     ["duckDb", ".print it's $$\nselect 'a\nb';\n", ".mode x\n.print /* it's\nselect 1\n.a 'x\ny';\n", [".", ".print ", "\n.x ", ";", "'", "$$", "/*", "*/", "\n", "\r\n", " ", "x"]],
-    ["oracle", "REM it's\nselect 'a\nb' from dual;\nprompt it's -\n it's more\n", "begin\n  execute immediate 'a\nb';\n  exit when x = 'a\nb';\nend;\n/\nset x 'y\n", ["REM ", "\nREM ", "begin ", "create or replace procedure ", "\n/\n", "/", "-", " -\n", "--", ";", "'", "q'[", "/*", "*/", "set ", " role ", "@", "\n", "\r\n", " ", "x"]],
-    ["clickHouse", "insert into t format TSV\n1\tit's; a\n2\n;\nselect $$it's$$;\ninsert into t select * from input('a String') format CSV\nit's\n;\n", "insert into t (a) format JSONEachRow {\"a\": \"it's; b\"}; select 1 format CSV;\n", [" format ", "format", "insert into t ", "TSV", "CSV\n", "CSV 1,\"a;\nb\";", "JSONEachRow ", ";", ";\n", "\n;", "-- x", "$$", "$", "$a$", "a", "'", "\"", "\\", "/*", "*/", "\n", "\r\n", " ", "(", ")", "select "]],
+    ["oracle", "REM it's\nselect 'a\nb' from dual;\nprompt it's -\n it's more\n", "begin\n  execute immediate 'a\nb';\n  exit when x = 'a\nb';\nend;\n/\nset x 'y\n", ["REM ", "\nREM ", "\nwith function f is begin x; end; ", "function ", " as (", "begin ", "create or replace procedure ", "\n/\n", "/", "-", " -\n", "--", ";", "'", "q'[", "/*", "*/", "set ", " role ", "@", "\n", "\r\n", " ", "x"]],
+    ["clickHouse", "insert into t format TSV\n1\tit's; a\n2\n;\nselect $$it's$$;\ninsert into t select * from input('a String') format CSV\nit's\n;\n", "insert into t (a) format JSONEachRow {\"a\": \"it's; b\"}; select 1 format CSV;\n", ["\\", "`", " format ", " format \"CSV\"\n", "format", "insert into t ", "TSV", "CSV\n", "CSV 1,\"a;\nb\";", "JSONEachRow ", ";", ";\n", "\n;", "-- x", "$$", "$", "$a$", "a", "'", "\"", "\\", "/*", "*/", "\n", "\r\n", " ", "(", ")", "select "]],
   ] as const)("incremental re-lex of client lines and rows matches a fresh tokenization (random edits): %s", (d, a, b, pieces) => {
     let seed = 11;
     const rnd = (n: number) => {

@@ -51,6 +51,13 @@ function setup(text = SCRIPT, lang = "sql") {
   return { editor, model, frames, flush, select, mouseUp, uninstall };
 }
 const value = () => selectionScopeOf("t1")(useSelectionScope.getState());
+/** The window the editor is in: only its button-up listeners. */
+function windowOf(editor: FakeEditor) {
+  const ups = new Set<() => void>();
+  const win = { addEventListener: (_: string, cb: () => void, capture: boolean) => capture && ups.add(cb), removeEventListener: (_: string, cb: () => void) => ups.delete(cb) };
+  Object.assign(editor.dom, { ownerDocument: { defaultView: win } });
+  return { ups, buttonUp: () => [...ups].forEach((cb) => cb()) };
+}
 
 beforeEach(() => {
   h.created.length = 0;
@@ -73,6 +80,27 @@ describe("selectedLines", () => {
 });
 
 describe("the selection listener", () => {
+  it.each(ENGINE_LIST)("%s: a drag released outside the editor reads the kind too", (engine) => {
+    const t = setup(SCRIPT, languageOf(engine));
+    const { ups, buttonUp } = windowOf(t.editor);
+    t.editor.mouseDownCbs.forEach((cb) => cb({}));
+    t.select(2, 1, 3, 13);
+    t.flush();
+    expect(value()).toMatchObject({ lines: 2, commentsOnly: false });
+    buttonUp(); // over the results panel: Monaco tells nothing
+    t.flush();
+    expect(value()).toMatchObject({ lines: 2, commentsOnly: true });
+    // One read per press: a later release in the window (another panel's splitter) reads nothing.
+    expect(ups.size).toBe(0);
+    // Never two listeners, and none left behind the editor.
+    t.editor.mouseDownCbs.forEach((cb) => cb({}));
+    t.editor.mouseDownCbs.forEach((cb) => cb({}));
+    expect(ups.size).toBe(1);
+    t.editor.dispose();
+    expect(ups.size).toBe(0);
+    expect(t.editor.liveListeners()).toBe(0);
+  });
+
   it("reads at most once a frame and writes only when the value changes", () => {
     const t = setup();
     const writes = vi.fn();

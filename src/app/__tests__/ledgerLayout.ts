@@ -8,11 +8,12 @@ import { vi } from "vitest";
 
 type Getter = (this: HTMLElement) => number;
 
-export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, tools = 0 } = {}) {
+export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, tools = 0, list = 44 } = {}) {
   const widths = new Map<string, number>();
   let strip = view;
   let rowWidth = row;
   let toolsWidth = tools;
+  let hidden = false;
   const widthOf = (el: Element) => widths.get(el.getAttribute("data-q-chip") ?? "") ?? chip;
   const isChip = (el: Element) => el.hasAttribute("data-q-chip");
   const isScroller = (el: Element) => el.classList.contains("q-ledger-scroller");
@@ -38,13 +39,23 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, too
   patch(HTMLElement.prototype, "offsetLeft", (orig) => function () { return isChip(this) ? leftOf(this) : (orig?.call(this) ?? 0); });
   patch(HTMLElement.prototype, "offsetWidth", (orig) => function () {
     if (isChip(this)) return widthOf(this);
-    if (isTablist(this)) return listWidth(this);
-    if (isTools(this)) return toolsWidth;
-    if (this.hasAttribute("data-q-ledger-list")) return 44;
+    // Whole pixels, as a browser gives them; getBoundingClientRect below keeps the fraction.
+    if (isTablist(this)) return Math.round(listWidth(this));
+    if (isTools(this)) return Math.round(toolsWidth);
+    if (this.hasAttribute("data-q-ledger-list")) return Math.round(list);
     return orig?.call(this) ?? 0;
   });
   patch(Element.prototype, "clientWidth", (orig) => function () { return isScroller(this) ? strip : isPanelBox(this) ? rowWidth : (orig?.call(this) ?? 0); });
-  patch(Element.prototype, "scrollWidth", (orig) => function () { return isScroller(this) ? Math.max(strip, contentOf(this)) : isTools(this) ? toolsWidth : (orig?.call(this) ?? 0); });
+  patch(Element.prototype, "scrollWidth", (orig) => function () { return isScroller(this) ? Math.max(strip, contentOf(this)) : isTools(this) ? Math.round(toolsWidth) : (orig?.call(this) ?? 0); });
+
+  // On screen or not (display: none has no box, an empty strip has one); the row's parts keep their fractions here.
+  const rects = Element.prototype.getClientRects;
+  const rect = Element.prototype.getBoundingClientRect;
+  Element.prototype.getClientRects = function () { return (isScroller(this) ? (hidden ? [] : [{}]) : rects.call(this)) as DOMRectList; };
+  Element.prototype.getBoundingClientRect = function () {
+    const w = isTablist(this) ? listWidth(this) : isTools(this) ? toolsWidth : isPanelBox(this) ? rowWidth : this.hasAttribute("data-q-ledger-list") ? list : 0;
+    return w ? ({ x: 0, y: 0, left: 0, top: 0, right: w, bottom: 0, width: w, height: 0, toJSON: () => ({}) } as DOMRect) : rect.call(this);
+  };
 
   // Frames: queued, run by flush().
   let frames = new Map<number, FrameRequestCallback>();
@@ -94,6 +105,8 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, too
     /** The panel row's width (the panel resized) and the tools' natural width; call `resized` on the box to tell. */
     setRow: (px: number) => void (rowWidth = px),
     setTools: (px: number) => void (toolsWidth = px),
+    /** A background tab or a collapsed panel (display: none): the strip has no box and no width. */
+    setHidden: (on: boolean) => void (hidden = on),
     /** The strip's new width; as a browser does, a strip that grew past its content scrolls back to fit. */
     setView: (px: number) => {
       strip = px;
@@ -126,6 +139,8 @@ export function stubLedgerLayout({ chip = 100, gap = 4, view = 300, row = 0, too
         if (d) Object.defineProperty(proto, prop, d);
         else delete (proto as Record<string, unknown>)[prop];
       }
+      Element.prototype.getClientRects = rects;
+      Element.prototype.getBoundingClientRect = rect;
       vi.unstubAllGlobals();
     },
   };

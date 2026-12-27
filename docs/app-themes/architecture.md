@@ -563,9 +563,9 @@ export function applyMonacoTheme(): boolean {
     info stays ≥ ΔE 10.5 in normal vision and under protan, deutan and tritan (a design-session script; `docs/app-themes/check.mjs` re-measures the marks).
   - Dark keeps `#cca700`, Monaco's current colour, so Querithm Dark's squiggles do not change.
 - **Decoration fills (V6).** Outside the frozen blocks, in `tokens.css:1110-1133`, the fills become:
-  - `.q-debug-line`: warn 12 % (was 18 %);
-  - `.q-trace-line`: accent 12 % (was 18 %);
-  - `.q-error-line`: err 12 % (was 14 %);
+  - `.q-debug-line`: warn 12 % (was 18 %); since 2026-12-26 5 % with edges in the full colour (12 % dropped comments below 4.5:1);
+  - `.q-trace-line`: accent 12 % (was 18 %); since 2026-12-26 as the debug line;
+  - `.q-error-line`: err 12 % (was 14 %); removed 2026-12-26, nothing used it;
   - `.q-pair-match`: accent 12 % (was 22 %);
   - `.q-insert-match`: accent 12 % (was 25 %).
 
