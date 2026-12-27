@@ -646,20 +646,31 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
     /// A module as the script holds it (<see cref="CreateModule"/>): a PL/SQL unit whose own last line is a <c>/</c> with
     /// other text (<c>/ -- x</c>) is no terminator line, so the script's own <c>/</c> follows it and the unit compiles with an
     /// error; refused on tokens (OPEN-ITEMS 2026-12-09). A <c>/</c> starting an earlier line may be a division and is not looked at.
+    /// <para>No part holds a line that SQL*Plus keeps for itself, <c>HOST program</c> among them: behind the end of a statement
+    /// (a <c>;</c>, or a <c>/</c> alone on its line, which an expression can hold), or with its <c>#</c> anywhere.</para>
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
+        // An expression goes on the script's line, behind other words: its own first word begins no command.
+        var lines = part is ExpressionPart.Module or ExpressionPart.Index ? text : "X " + text;
+        if (OracleSplitter.Split(lines).Any(s => s.Kind == OracleStatementKind.ClientCommand)
+            || OracleTokenizer.Tokenize(lines).Any(t => !t.IsTrivia && t.Text[0] == '#' && StartsLine(lines, t.Offset)))
+            return "a command of SQL*Plus";
         if (part != ExpressionPart.Module) return null;
         var code = OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
         if (code.Count < 2 || !code[^1].IsP("/") || !code[^2].IsP("/")) return null;
         var slash = code[^2];
-        var before = slash.Offset - 1;
-        while (before >= 0 && text[before] is ' ' or '\t' or '\r') before--;
         var after = slash.End;
         while (after < text.Length && text[after] is ' ' or '\t' or '\r') after++;
-        var startsLine = before < 0 || text[before] == '\n';
         var aloneOnLine = after >= text.Length || text[after] == '\n';
-        return startsLine && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
+        return StartsLine(text, slash.Offset) && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
+
+        static bool StartsLine(string s, int offset)
+        {
+            var before = offset - 1;
+            while (before >= 0 && s[before] is ' ' or '\t' or '\r') before--;
+            return before < 0 || s[before] == '\n';
+        }
     }
 
     /// <summary>CREATE OR REPLACE works for every kind compared; only a change of kind (a function that became a procedure) drops first.</summary>

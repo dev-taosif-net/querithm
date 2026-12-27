@@ -144,7 +144,8 @@ public static class SchemaFileChecks
     /// <summary>
     /// The text ends with every token closed: no string, quoted name, dollar quote or comment left open to swallow what the
     /// script puts after it (review round 8: two defaults of one CREATE TABLE, each one string alone, made a GRANT between
-    /// them). A ';' put after the text must come out as the last code token: an open token takes it in. A part that goes
+    /// them). A ';' put after the text must come out as one more code token: an open token takes it in (that the last one is a
+    /// ';' says nothing: in "…; /* x" it is the text's own). A part that goes
     /// in the middle of a line (an expression, a name) is probed on its own line, so a trailing line comment fails too; a
     /// whole statement (a module, an index, a table's definition) on the next line, as each engine's script ends a
     /// statement whose text ends in a comment (SQL Server's GO, SQLite's ';' on a line of its own): a module saved with a
@@ -156,7 +157,8 @@ public static class SchemaFileChecks
     /// </param>
     static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, Func<string>? built = null)
     {
-        if (d.CodeTokens(text + (statement ? "\n;" : " ;")) is not { Count: > 0 } probe || probe[^1] != ";") return false;
+        var probe = d.CodeTokens(text + (statement ? "\n;" : " ;"));
+        if (probe.Count == 0 || probe[^1] != ";" || probe.Count != d.CodeTokens(text).Count + 1) return false;
         if (!statement || d.EndsStepsOnOwnLine) return true;
         // A statement as the dialect wrote it must also end in its own terminator: a trailing line comment would take in
         // a ';' put on the same line (review round 10; the dialects now put it on a line of its own). Oracle's PL/SQL '/'

@@ -382,22 +382,29 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     public IReadOnlyList<string> CodeTokens(string text) => MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
 
     /// <summary>
-    /// A client DELIMITER line inside an expression from a saved file would change where every later statement of the
-    /// script ends (the classifier drops it as a client command, so the shared check cannot see it). A module's script
-    /// holds its own DELIMITER lines by design.
+    /// What a part of a saved file must not hold because the client keeps it for itself. A DELIMITER line inside an
+    /// expression would change where every later statement of the script ends (the classifier drops it as a client command,
+    /// so the shared check cannot see it), and so would its short form <c>\d</c>. The mysql client takes a command that
+    /// starts with <c>\</c> anywhere on a line, <c>\! program</c> among them, and no SQL has a <c>\</c> outside strings,
+    /// names and comments but for <c>\N</c>. A module's script holds DELIMITER lines of its own by design: there the
+    /// delimiter must be ';' again behind it.
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
-        if (part is ExpressionPart.Module or ExpressionPart.Index) return null;
         // The text's first line goes on the script's line (after DEFAULT, CHECK …): only a later line can start with it.
         var line = 1;
         foreach (var t in MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia))
         {
-            if (t.Is("DELIMITER") && t.Line > line) return "a DELIMITER line";
+            if (t is { Length: 1, Text: "\\" } && (t.Offset + 1 >= text.Length || text[t.Offset + 1] != 'N')) return "a command of the mysql client";
+            if (part != ExpressionPart.Module && t.Is("DELIMITER") && t.Line > line) return "a DELIMITER line";
             line = t.Line;
         }
-        return null;
+        return part == ExpressionPart.Module && !EndsUnderSemicolon(text) ? "it leaves another DELIMITER behind" : null;
     }
+
+    /// <summary>A statement put behind the script is one of its own, and a ';' ends it.</summary>
+    static bool EndsUnderSemicolon(string script) =>
+        MySqlSplitter.Split(script + "\nSELECT 1;") is [.., var last] && last.Start == script.Length + 1 && last.Delimiter == ";";
 
     public string NormalizeExpression(string expression)
     {
