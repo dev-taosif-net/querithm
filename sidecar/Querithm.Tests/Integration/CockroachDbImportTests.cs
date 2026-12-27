@@ -29,16 +29,7 @@ public class CockroachDbImportTests
         return ((Int64Array)r.Batches[0].Column(0)).GetValue(0)!.Value;
     }
 
-    static async Task<ImportProgressEvent> WaitImportAsync(TestHost h, string jobId)
-    {
-        var sw = Stopwatch.StartNew();
-        while (sw.Elapsed < TimeSpan.FromMinutes(3))
-        {
-            if (h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == jobId && e.Done) is { } done) return done;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException($"import {jobId} did not finish");
-    }
+    static Task<ImportProgressEvent> WaitImportAsync(TestHost h, string jobId) => h.Notifier.WaitImport(jobId, TimeSpan.FromMinutes(3));
 
     static async Task RefreshAsync(TestHost h, Profile p)
     {

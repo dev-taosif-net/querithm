@@ -72,6 +72,8 @@ public sealed class OracleEditImportTests
     static async Task<Opened> OpenAsync(EnvironmentKind environment = EnvironmentKind.Dev)
     {
         var h = new TestHost(TestOracle.Supported(Directory.CreateTempSubdirectory("qora-edit-").FullName));
+        // The product's 30 s are not what these tests are about: beside the parallel suite the catalog read took longer (OPEN-ITEMS 2026-12-27).
+        h.Services.Executions.RecheckLimit = TestTime.Of(TimeSpan.FromMinutes(3));
         var p = await h.Rpc.ProfileSave(ProfileOf(environment));
         var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = FixtureSecrets.Password("oracle") })).SessionId;
         await RefreshAsync(h, p);
@@ -582,16 +584,7 @@ public sealed class OracleEditImportTests
         return await WaitImportAsync(o.H, run.JobId!);
     }
 
-    static async Task<ImportProgressEvent> WaitImportAsync(TestHost h, string jobId, int seconds = 120)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(seconds);
-        while (DateTime.UtcNow < deadline)
-        {
-            if (h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == jobId && e.Done) is { } e) return e;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException("The import did not finish.");
-    }
+    static Task<ImportProgressEvent> WaitImportAsync(TestHost h, string jobId, int seconds = 120) => h.Notifier.WaitImport(jobId, TimeSpan.FromSeconds(seconds));
 
     [IntegrationFact]
     public async Task A_csv_creates_its_table_imports_with_array_binding_and_a_key_violation_leaves_nothing()

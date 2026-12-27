@@ -844,15 +844,7 @@ public sealed class TiDbIntegrationTests
         finally { try { Directory.Delete(dir, true); } catch { /* best effort */ } }
     }
 
-    internal static async Task<ImportProgressEvent> WaitImportAsync(Host h, string jobId)
-    {
-        for (var i = 0; i < 2400; i++)
-        {
-            if (h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == jobId && e.Done) is { } e) return e;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException("The import did not finish.");
-    }
+    internal static Task<ImportProgressEvent> WaitImportAsync(Host h, string jobId) => h.Notifier.WaitImport(jobId);
 }
 
 /// <summary>

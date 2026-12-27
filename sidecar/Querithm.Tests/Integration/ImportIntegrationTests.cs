@@ -68,17 +68,8 @@ public sealed class ImportIntegrationTests : IDisposable
         await h.Services.Metadata.WaitAsync(p.Id, Db);
     }
 
-    static async Task<ImportProgressEvent> WaitImportAsync(TestHost h, string jobId, int timeoutMs = 120_000)
-    {
-        var sw = Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < timeoutMs)
-        {
-            var done = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == jobId && e.Done);
-            if (done != null) return done;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException($"import {jobId} did not finish");
-    }
+    static Task<ImportProgressEvent> WaitImportAsync(TestHost h, string jobId, int timeoutMs = 120_000) =>
+        h.Notifier.WaitImport(jobId, TimeSpan.FromMilliseconds(timeoutMs));
 
     static string Csv(int rows, Func<int, string>? special = null)
     {
@@ -110,7 +101,7 @@ public sealed class ImportIntegrationTests : IDisposable
         var sw = Stopwatch.StartNew();
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = file, FilePath = file, Schema = Schema(engine), Table = "q_import_big" });
         var done = await WaitImportAsync(h, run.JobId!);
-        Console.WriteLine($"[metric 23] {engine}: 100k x 10 CSV in {sw.ElapsedMilliseconds} ms");
+        Console.WriteLine($"[metric 23] {engine}: 100k x 10 CSV in {sw.ElapsedMilliseconds} ms, the end of its run included");
         Assert.Null(done.Error);
         Assert.Equal((100_000L, 0L), (done.RowsLoaded, done.Rejected));
         Assert.Equal(100_000, await CountAsync(h, sid, engine, $"{Schema(engine)}.q_import_big"));

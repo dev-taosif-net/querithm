@@ -508,13 +508,5 @@ public sealed class MySqlEditImportTests
         finally { try { Directory.Delete(dir, true); } catch { /* best effort */ } }
     }
 
-    static async Task<ImportProgressEvent> WaitImportAsync(MyHost h, string jobId)
-    {
-        for (var i = 0; i < 600; i++)
-        {
-            if (h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == jobId && e.Done) is { } e) return e;
-            await Task.Delay(25);
-        }
-        throw new TimeoutException("The import did not finish.");
-    }
+    static Task<ImportProgressEvent> WaitImportAsync(MyHost h, string jobId) => h.Notifier.WaitImport(jobId);
 }

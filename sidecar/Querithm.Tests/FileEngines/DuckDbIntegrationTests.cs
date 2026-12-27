@@ -710,9 +710,7 @@ public class DuckDbIntegrationTests
     {
         var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = "main", Table = table, Options = options });
-        ImportProgressEvent? done = null;
-        for (var i = 0; i < 400 && (done = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == run.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        return done ?? throw new TimeoutException("import did not finish");
+        return await h.Notifier.WaitImport(run.JobId!);
     }
 
     [Fact]
@@ -764,19 +762,16 @@ public class DuckDbIntegrationTests
         Assert.Null((await h.RunAsync(sid, target.CreateTableSql!)).Done.Error);
         await RefreshAsync(h, p, sid, "imp", s => s.Objects.Any(o => o.Name == "items"));
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = "main", Table = "items" });
-        ImportProgressEvent? done = null;
-        for (var i = 0; i < 400 && (done = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == run.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        Assert.NotNull(done);
-        Assert.Null(done!.Error);
+        var done = await h.Notifier.WaitImport(run.JobId!);
+        Assert.Null(done.Error);
         Assert.Equal(2500L, done.RowsLoaded);
         Assert.Equal(2500L, Convert.ToInt64(Scalar(path, "SELECT count(*) FROM items")));
         Assert.Equal("2026-01-08", Convert.ToString(Scalar(path, "SELECT born::VARCHAR FROM items WHERE id = 7")));
 
         var ins2 = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
         var again = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins2.InspectionId, FileToken = csv, FilePath = csv, Schema = "main", Table = "items" });
-        ImportProgressEvent? failed = null;
-        for (var i = 0; i < 400 && (failed = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == again.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        Assert.NotNull(failed?.Error);
+        var failed = await h.Notifier.WaitImport(again.JobId!);
+        Assert.NotNull(failed.Error);
         Assert.Equal(2500L, Convert.ToInt64(Scalar(path, "SELECT count(*) FROM items")));
         Assert.Equal(TxState.None, (await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid })).TxState);
     }

@@ -44,11 +44,12 @@ public class PostgresBulkLoaderTests
         public void Loaded(long totalRows, bool committed) { }
     }
 
-    static async Task<(Exception? Error, TimeSpan Took)> LoadAsync(FakePgServer server, IBulkRows rows, BulkTxMode mode, CancellationToken ct, bool postgres = false)
+    static async Task<(Exception? Error, TimeSpan Took)> LoadAsync(FakePgServer server, IBulkRows rows, BulkTxMode mode, CancellationToken ct, bool postgres = false, Action? opened = null)
     {
         var loader = postgres ? new PostgresBulkLoader() : new PostgresBulkLoader(CockroachDbTransactions.Instance, Limit);
         var conn = new NpgsqlConnection(server.ConnectionString);
         await conn.OpenAsync(ct);
+        opened?.Invoke();
         var sw = Stopwatch.StartNew();
         var error = await Record.ExceptionAsync(() => loader.LoadAsync(conn, Target, rows, new ImportRunOptions(), new BulkTransaction(mode, CommitEvery: 1_000_000), null, ct).WaitAsync(TimeSpan.FromSeconds(20)));
         var took = sw.Elapsed;
@@ -95,8 +96,10 @@ public class PostgresBulkLoaderTests
     public async Task A_cancel_ends_a_write_the_server_does_not_take(bool postgres)
     {
         await using var server = new FakePgServer { StopReadingAfter = 1 };
-        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
-        var (error, took) = await LoadAsync(server, new Rows(cancel, cancelAt: -1, width: 100_000), BulkTxMode.Batches, cancel.Token, postgres);
+        using var cancel = new CancellationTokenSource();
+        // Counted from the open connection: a slow machine took more than 500 ms to open it, and the cancel ended that instead.
+        var (error, took) = await LoadAsync(server, new Rows(cancel, cancelAt: -1, width: 100_000), BulkTxMode.Batches, cancel.Token, postgres,
+            opened: () => cancel.CancelAfter(TimeSpan.FromMilliseconds(500)));
         Assert.IsAssignableFrom<OperationCanceledException>(error);
         Assert.True(took < PostgresBulkLoader.WriteCancelDelay + 3 * Limit + TimeSpan.FromSeconds(4), $"the end took {took}");
     }

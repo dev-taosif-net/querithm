@@ -81,7 +81,7 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
             foreach (var set in host.Notifier.Of<QueryResultSetEvent>().Where(e => e.ExecutionId == r.ExecutionId).OrderBy(e => e.ResultIndex))
             {
                 QueryResultEditEvent? Last() => host.Notifier.Of<QueryResultEditEvent>().LastOrDefault(e => e.ExecutionId == r.ExecutionId && e.ResultIndex == set.ResultIndex);
-                for (var i = 0; i < 600 && set.Edit!.Rechecking && Last() == null; i++) await Task.Delay(50);
+                if (set.Edit!.Rechecking) await host.Notifier.WaitEdit(r.ExecutionId, set.ResultIndex);
                 all.Add((r.ExecutionId, set.ResultIndex, Last()?.Edit ?? set.Edit!));
             }
             return all;
@@ -162,6 +162,8 @@ public sealed class RightRowIntegrationTests(ITestOutputHelper output)
         foreach (var sql in RightRow.Setup(oracle ? "VARCHAR2(50)" : "VARCHAR(50)").Append("CREATE VIEW nv AS SELECT a.id, b.name FROM emp a JOIN emp b ON b.id = a.id + 1").Concat(engine is "mssql" or "oracle" ? ["CREATE SYNONYM emp_syn FOR emp"] : []).Concat(RightRow.More(engine is "pg17" ? "pg" : engine)).Concat(more)) await Exec(connection, sql);
 
         var h = new TestHost(provider);
+        // As in OracleEditImportTests: beside the parallel suite an Oracle catalog read took more than the product's 30 s.
+        h.Services.Executions.RecheckLimit = TestTime.Of(TimeSpan.FromMinutes(3));
         var p = await h.Rpc.ProfileSave(profile with { DatabaseDefault = database, Username = login?.User ?? profile.Username });
         async Task<string> Tab() => (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = login?.Password ?? secret, Database = database })).SessionId;
         var sid = await Tab();

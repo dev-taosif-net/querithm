@@ -482,10 +482,8 @@ public sealed class SqliteEditImportTests
         var keep = new ImportRunOptions { KeepIdentity = true };
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = "main", Table = "items", Options = keep });
         Assert.NotNull(run.JobId);
-        ImportProgressEvent? done = null;
-        for (var i = 0; i < 400 && (done = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == run.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        Assert.NotNull(done);
-        Assert.Null(done!.Error);
+        var done = await h.Notifier.WaitImport(run.JobId!);
+        Assert.Null(done.Error);
         Assert.Equal(2500L, done.RowsLoaded);
         Assert.Equal(2500L, Scalar(path, "SELECT count(*) FROM items"));
         Assert.Equal("integer", Scalar(path, "SELECT typeof(qty) FROM items WHERE id = 7"));
@@ -493,9 +491,8 @@ public sealed class SqliteEditImportTests
         // A second load of the same keys fails on the primary key: one transaction, so not one row of it stays.
         var ins2 = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
         var again = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins2.InspectionId, FileToken = csv, FilePath = csv, Schema = "main", Table = "items", Options = keep });
-        ImportProgressEvent? failed = null;
-        for (var i = 0; i < 400 && (failed = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == again.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        Assert.NotNull(failed?.Error);
+        var failed = await h.Notifier.WaitImport(again.JobId!);
+        Assert.NotNull(failed.Error);
         Assert.Equal(2500L, Scalar(path, "SELECT count(*) FROM items"));
         Assert.Equal(TxState.None, (await h.Rpc.SessionStateGet(new SessionRef { SessionId = sid })).TxState);
     }
@@ -505,9 +502,7 @@ public sealed class SqliteEditImportTests
     {
         var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = "main", Table = "items", Options = options });
-        ImportProgressEvent? done = null;
-        for (var i = 0; i < 400 && (done = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == run.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        return done ?? throw new TimeoutException("The import did not finish.");
+        return await h.Notifier.WaitImport(run.JobId!);
     }
 
     static async Task<string> IdsCsvAsync(SqliteHost h, int rows)
@@ -573,10 +568,9 @@ public sealed class SqliteEditImportTests
         Assert.Null((await h.RunAsync(sid, "CREATE TEMP TABLE scratch (id INTEGER PRIMARY KEY, name TEXT)")).Done.Error);
         var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = csv, FilePath = csv });
         var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = csv, FilePath = csv, Schema = "temp", Table = "scratch", Options = new ImportRunOptions { KeepIdentity = true } });
-        ImportProgressEvent? temp = null;
-        for (var i = 0; i < 400 && (temp = h.Notifier.Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == run.JobId && e.Done)) == null; i++) await Task.Delay(25);
-        Assert.Null(temp?.Error);
-        Assert.Equal(2500L, temp!.RowsLoaded);
+        var temp = await h.Notifier.WaitImport(run.JobId!);
+        Assert.Null(temp.Error);
+        Assert.Equal(2500L, temp.RowsLoaded);
 
         // A table created inside the open transaction is read when it ends (D0d): the import says so instead of "does not exist".
         Assert.Null((await h.RunAsync(sid, "BEGIN; CREATE TABLE later (id INTEGER PRIMARY KEY, name TEXT);")).Done.Error);

@@ -31,10 +31,13 @@ public sealed class OracleTunnelTests : IDisposable
         try { Directory.Delete(_dir, true); } catch { /* best effort */ }
     }
 
+    /// <summary>A slow machine takes more than 5 s to judge a certificate.</summary>
+    static readonly int LimitS = (int)TestTime.Of(TimeSpan.FromSeconds(30)).TotalSeconds;
+
     static Profile P(TlsMode tls = TlsMode.Default, string host = "db.example.test", int? port = null) => new()
     {
         Id = "p", Name = "ora", Engine = Engine.Oracle, Host = host, Port = port, Auth = AuthKind.Password, Username = "app",
-        DatabaseDefault = "ORCLPDB1", TlsMode = tls, TimeoutS = (int)TestTime.Of(TimeSpan.FromSeconds(30)).TotalSeconds, // a slow machine takes more than 5 s to judge a certificate
+        DatabaseDefault = "ORCLPDB1", TlsMode = tls, TimeoutS = LimitS,
         Ssh = new SshSettings { Host = "bastion.example.test", Port = 22, Username = "u", Auth = SshAuthKind.Password },
     };
 
@@ -191,16 +194,16 @@ public sealed class OracleTunnelTests : IDisposable
         using var cert = SelfSigned("CN=db.example.test, OU=Data, O=Querithm Test, C=US", "db.example.test");
         await using var endpoint = new TlsEndpoint(cert);
         var ca = CaFile(cert);
-        var subject = await OracleTunnelTls.ServerSubjectAsync("127.0.0.1", endpoint.Port, "db.example.test", ca, 5, CancellationToken.None);
+        var subject = await OracleTunnelTls.ServerSubjectAsync("127.0.0.1", endpoint.Port, "db.example.test", ca, LimitS, CancellationToken.None);
         Assert.Equal(cert.Subject, subject);
 
         var wrongName = await Assert.ThrowsAsync<OracleTunnelTls.CertificateRefusedException>(() =>
-            OracleTunnelTls.ServerSubjectAsync("127.0.0.1", endpoint.Port, "other.example.test", ca, 5, CancellationToken.None));
+            OracleTunnelTls.ServerSubjectAsync("127.0.0.1", endpoint.Port, "other.example.test", ca, LimitS, CancellationToken.None));
         Assert.Contains("not issued for other.example.test", wrongName.Message);
 
         using var otherCa = SelfSigned("CN=Someone Else", "else.example.test");
         var untrusted = await Assert.ThrowsAsync<OracleTunnelTls.CertificateRefusedException>(() =>
-            OracleTunnelTls.ServerSubjectAsync("127.0.0.1", endpoint.Port, "db.example.test", CaFile(otherCa, "other.pem"), 5, CancellationToken.None));
+            OracleTunnelTls.ServerSubjectAsync("127.0.0.1", endpoint.Port, "db.example.test", CaFile(otherCa, "other.pem"), LimitS, CancellationToken.None));
         Assert.Contains("not signed by a CA this computer trusts", untrusted.Message);
     }
 

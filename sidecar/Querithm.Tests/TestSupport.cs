@@ -30,14 +30,33 @@ public sealed class CapturingNotifier : INotifier
         Done(executionId).Task.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs < 0 ? TestTime.Ms(30_000) : timeoutMs));
 
     /// <summary>
+    /// The last progress of an import, once its run has let go of the session as well: the progress comes a moment before
+    /// that, and a Rollback sent in between is refused ("The session is executing a query").
+    /// </summary>
+    public async Task<ImportProgressEvent> WaitImport(string jobId, TimeSpan? limit = null)
+    {
+        var deadline = DateTime.UtcNow + TestTime.Of(limit ?? TimeSpan.FromMinutes(2));
+        while (DateTime.UtcNow < deadline)
+        {
+            if (Of<ImportProgressEvent>().FirstOrDefault(e => e.JobId == jobId && e.Done) is { } done)
+            {
+                await WaitDone(jobId, TestTime.Ms(120_000)); // the state read after a run may take 60 s (Cleanup.Limit)
+                return done;
+            }
+            await Task.Delay(25);
+        }
+        throw new TimeoutException($"import {jobId} did not finish");
+    }
+
+    /// <summary>
     /// Waits for the final edit verdict of a result set whose first one was <see cref="ResultEditInfo.Rechecking"/>
-    /// (query.resultEdit, sent once the metadata was read again after the run). 40 s, scaled: the verdict comes within the
-    /// recheck's 30 s limit (ExecutionService.RecheckLimit) whatever the read does, and an Oracle catalog read beside the parallel
-    /// suite took more than 15 s.
+    /// (query.resultEdit, sent once the metadata was read again after the run). The verdict comes within the
+    /// recheck's limit (ExecutionService.RecheckLimit) whatever the read does: 30 s, and 3 minutes in the Oracle tests that need the
+    /// read to succeed. This wait is longer than both.
     /// </summary>
     public async Task<ResultEditInfo> WaitEdit(string executionId, int resultIndex = 0)
     {
-        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(40));
+        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromMinutes(4));
         while (DateTime.UtcNow < deadline)
         {
             if (Of<QueryResultEditEvent>().FirstOrDefault(e => e.ExecutionId == executionId && e.ResultIndex == resultIndex) is { } e) return e.Edit;
