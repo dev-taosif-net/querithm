@@ -386,11 +386,24 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     /// expression would change where every later statement of the script ends (the classifier drops it as a client command,
     /// so the shared check cannot see it), and so would its short form <c>\d</c>. The mysql client takes a command that
     /// starts with <c>\</c> anywhere on a line, <c>\! program</c> among them, and no SQL has a <c>\</c> outside strings,
-    /// names and comments but for <c>\N</c>. A module's script holds DELIMITER lines of its own by design: there the
-    /// delimiter must be ';' again behind it.
+    /// names and comments but for <c>\N</c> (the client does not read every hint and comment as the server does, nor does this
+    /// know the server's sql_mode: docs/OPEN-ITEMS.md). A module's script holds DELIMITER lines of its own by design: there the
+    /// delimiter must be ';' again behind it. And a comment for some versions only (<c>/*!99999 … */</c>) must not hold what
+    /// makes the text another part where it is skipped, or be left open: it then ended at a <c>*/</c> further on in the script.
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
+        if (text.Contains("/*", StringComparison.Ordinal))
+        {
+            if (MySqlTokenizer.SplitChangingGates(text, MySqlLexMode.Default).Count > 0) return "a comment for some server versions changes where it ends";
+            // Code on TiDB, a comment to the other checks; no definition TiDB gives holds one (the model is read from its catalog).
+            if (ModelEngine == Engine.TiDb && MySqlTokenizer.Tokenize(text).Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal)))
+                return "a comment that TiDB runs";
+        }
+        // A whole body is read once more only where it can hold either.
+        if (part == ExpressionPart.Module && !text.Contains('\\')
+            && !(text.StartsWith(BodyStart, StringComparison.Ordinal) && text.EndsWith(BodyEnd, StringComparison.Ordinal) ? text[BodyStart.Length..^BodyEnd.Length] : text)
+                .Contains("DELIMITER", StringComparison.OrdinalIgnoreCase)) return null;
         // The text's first line goes on the script's line (after DEFAULT, CHECK …): only a later line can start with it.
         var line = 1;
         foreach (var t in MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia))
@@ -601,8 +614,10 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
             return Terminated(def, ";");
         }
         // The body's end marker on a line of its own after a trailing line comment (the comment would take it in).
-        return $"DELIMITER $$\n{def}{(EndsInLineComment(def) ? "\n" : "")}$$\nDELIMITER ;";
+        return $"{BodyStart}{def}{(EndsInLineComment(def) ? "\n" : "")}{BodyEnd}";
     }
+
+    const string BodyStart = "DELIMITER $$\n", BodyEnd = "$$\nDELIMITER ;";
 
     /// <summary>MySQL has no CREATE OR REPLACE for routines and triggers: those are dropped and created.</summary>
     public bool NeedsDropBeforeCreate(ModelModule? existing, ModelModule wanted, int targetMajor) =>

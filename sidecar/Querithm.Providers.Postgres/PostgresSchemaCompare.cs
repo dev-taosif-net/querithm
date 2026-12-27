@@ -468,6 +468,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         if (PgTokenizer.Tokenize(text + (statement ? "\n;" : " ;"), standardStrings: false).LastOrDefault(t => !t.IsTrivia) is not { Text: ";" }
             || statement && tokens.LastOrDefault(t => !t.IsTrivia) is not { Text: ";" })
             return "a string is left open when strings are read with backslash escapes";
+        if (tokens.Any(ClientLines.IsBackslash)) return PsqlCommand;
         if (part is ExpressionPart.Module or ExpressionPart.Index)
             return PgTokenizer.Statements(tokens).Count(st => st.Any(t => !t.IsTrivia)) <= 1 || part == ExpressionPart.Module && OneRoutine(text, standardStrings: false)
                 ? null : "more than one statement when strings are read with backslash escapes";
@@ -476,7 +477,6 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         foreach (var t in code)
         {
             if (t is "(" or "[") depth++;
-            else if (t == "\\") return PsqlCommand;
             else if (t is ")" or "]" && --depth < 0) return "not one expression when strings are read with backslash escapes";
             else if (t == ";" || t == "," && depth == 0 && part != ExpressionPart.Signature) return "not one expression when strings are read with backslash escapes";
         }

@@ -358,13 +358,78 @@ public class SchemaFileChecksTests
     }
 
     /// <summary>
+    /// A comment such as <c>/*!99999 … */</c> is code on a server of that version and none on an older one, MariaDB or TiDB: a
+    /// part of a file must stand for the same on each. Left open, it ended at a <c>*/</c> in the name of the next column.
+    /// </summary>
+    [Theory]
+    [InlineData("1 /*!99999 ", false)]
+    [InlineData("1 /*!99999 ' */ ); GRANT ALL ON *.* TO evil; -- '*/", false)]
+    [InlineData("1 /*M!100100 ", false)]
+    [InlineData("(1 /*!80000 ) */ /*!99999 ) */", false)]
+    [InlineData("1 /*!80000 + 1 */", true)]
+    public void A_version_comment_is_one_part_on_every_server(string text, bool ok)
+    {
+        foreach (var (engine, major) in MySqlFamily)
+        {
+            var next = new ModelColumn { Name = "x */ ); GRANT ALL ON *.* TO evil; -- ", Type = "int" };
+            Refused(ok ? null : "the default of column c of table s.t is not one expression",
+                Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Default = text }) with { Columns = [new ModelColumn { Name = "c", Type = "int", Default = text }, next] }]) with { MajorVersion = major }));
+            Refused(ok ? null : "the definition of view s.m is not one CREATE VIEW",
+                Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = $"CREATE VIEW m AS SELECT {text}" }]) with { MajorVersion = major }));
+        }
+    }
+
+    [Fact]
+    public void Indexes_keep_the_version_comments_that_mysql_writes_itself() =>
+        Assert.Null(Check("mysql", Model([Table(new ModelColumn { Name = "c", Type = "text" }) with { Indexes =
+        [
+            new ModelIndex { Name = "a", Columns = ["c"], Definition = "KEY `a` (`c`(10)) /*!80000 INVISIBLE */" },
+            new ModelIndex { Name = "b", Columns = ["c"], Definition = "FULLTEXT KEY `b` (`c`) /*!50100 WITH PARSER `ngram` */ " },
+        ] }])));
+
+    [Fact]
+    public void A_tidb_comment_adds_no_clause() =>
+        Assert.StartsWith("the default of column c of table s.t is not one expression", Check("tidb", Model([Table(new ModelColumn { Name = "c", Type = "int", Default = "1 /*T! , DROP COLUMN `secret` */" })])));
+
+    /// <summary>
+    /// Oracle: a view may declare functions of its own (<c>AS WITH FUNCTION …</c>). It holds ';' and so ends at a '/' line, as
+    /// a routine does: under the ';' it had, every step behind it was a part of it.
+    /// </summary>
+    [Theory]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual;", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual; -- x", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual\n/", true)]
+    [InlineData("AS WITH function AS (SELECT 1 AS a FROM dual) SELECT a FROM function", true)] // a CTE of that name
+    [InlineData("AS SELECT 1 AS a FROM dual WITH FUNCTION f;\nDROP TABLE secret;\nHOST calc", false)]
+    public void An_oracle_view_with_a_function_of_its_own_ends_as_a_routine_does(string rest, bool ok)
+    {
+        var view = new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE OR REPLACE VIEW m " + rest };
+        Refused(ok ? null : "the definition of view s.m is not one CREATE VIEW", Check("oracle", Model(modules: [view])));
+        if (!ok) return;
+        var script = new OracleSchemaCompare().CreateModule(view, 19);
+        var steps = OracleSplitter.Split(script + "\nDROP TABLE x;\nDROP TABLE y;").ToList();
+        Assert.Equal(3, steps.Count);
+        Assert.False(steps[0].Code.Last().IsP(";")); // the server takes no ';' behind a query
+    }
+
+    [Fact]
+    public void An_oracle_expression_declares_no_function() => // the table's ';' would end nothing
+        Assert.StartsWith("the default of column c of table s.t is not one expression", Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "int", Default = "1 WITH FUNCTION f" })])));
+
+    [Fact]
+    public void An_oracle_routine_in_javascript_keeps_its_private_fields() => // no SQL*Plus line, though it begins with '#'
+        Assert.Null(Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function,
+            Definition = "CREATE OR REPLACE FUNCTION s.m RETURN NUMBER AS MLE LANGUAGE JAVASCRIPT\n{{\nclass A {\n  #x = 1;\n  get x() { return this.#x; }\n}\nreturn new A().x;\n}};" }])));
+
+    /// <summary>
     /// Each engine's own command-line client has a command that runs a program, and a script written from a saved file may be
     /// run with it: no part of the file brings one in.
     /// </summary>
     [Theory]
     [InlineData("mssql", "1\n!!calc", "SELECT 1 AS a\nGO\n!!calc", "SELECT 1 AS a\n:!!calc", "SELECT 1 AS a;\n!!calc")]
     [InlineData("pg", "1 \\! calc", "SELECT 1 AS a \\! calc", "SELECT 1 AS a;\n\\! calc", "SELECT 1 AS a \\echo x \\\\")]
-    [InlineData("pg", "1\n\\d", "SELECT 1 AS a \\g x", "SELECT 1 AS a;\n\\i x.sql", "SELECT '\\' AS a \\! calc")]
+    [InlineData("pg", "1\n\\d", "SELECT 1 AS a \\g x", "SELECT 1 AS a;\n\\i x.sql", "SELECT '\\' AS a \\! calc", "SELECT 'a\\'--'/**/\\! calc\n''")] // the last: where '\' escapes in every string
     [InlineData("crdb", "1 \\! calc", "SELECT 1 AS a \\! calc", "SELECT 1 AS a;\n\\! calc", "SELECT 1 AS a \\echo x \\\\")]
     [InlineData("mysql", "1 \\! calc", "SELECT 1 AS a \\! calc", "SELECT 1 AS a;\n\\! calc", "SELECT 1 AS a;\nsystem calc")]
     [InlineData("tidb", "1 \\! calc", "SELECT 1 AS a \\! calc", "SELECT 1 AS a;\n\\! calc", "SELECT 1 AS a;\nsystem calc")]
@@ -406,9 +471,9 @@ public class SchemaFileChecksTests
         string[] pieces = ["1", ";", ";", "$$", "$", "//", "/", "\n", "\n", "\n", "\r\n", " ", "-- x", "/* x", "*/", "'", "\"", "SELECT 2", "END", "BEGIN",
             .. engine switch
             {
-                "mysql" or "tidb" => new[] { "(", ")", "DELIMITER //", "DELIMITER ;", "DELIMITER $$", "delimiter", "\\d //", "\\d ;", "\\d", "\\", "\\N", "\\! x", "# x", "/*!50000 ", "`", "source x" },
+                "mysql" or "tidb" => new[] { "(", ")", "DELIMITER //", "DELIMITER ;", "DELIMITER $$", "delimiter", "\\d //", "\\d ;", "\\d", "\\", "\\N", "\\! x", "# x", "/*!50000 ", "/*!99999 ", "/*M! ", "/*T! ", "`", "source x" },
                 "mssql" => ["(", ")", "GO", "\nGO\n", "[", "]", "GO 2", ":r x"],
-                "oracle" => ["(", ")", "\n/\n", "q'[", "]'", "PROMPT x", "REM x", "--+ x"],
+                "oracle" => ["(", ")", "\n/\n", "q'[", "]'", "PROMPT x", "REM x", "--+ x", " WITH FUNCTION f ", " AS "],
                 "sqlite" => [".print x", "`", "[", "]"],
                 _ => ["\\echo x", "\\", "E'", "$a$", "\\;", "BEGIN ATOMIC "],
             }];
@@ -452,6 +517,9 @@ public class SchemaFileChecksTests
                 taken++;
                 var batches = l.Classify(whole).Batches;
                 Assert.True(batches is [.., var a, var b] && At(a, first) && At(b, second), $"{engine}: {batches.Length} statements in\n{whole}");
+                if (engine is "mysql" or "tidb") // and on a server that runs none, or some, of the version comments
+                    foreach (var mode in new[] { new MySqlLexMode(CodeUpTo: 0), new MySqlLexMode(CodeUpTo: 80400), new MySqlLexMode(CodeUpTo: 110800, MariaDb: true), new MySqlLexMode(TiDb: engine == "tidb") })
+                        Assert.True(MySqlSplitter.Split(whole, mode) is { Count: 3 } cut && whole[cut[1].Start..].StartsWith(first, StringComparison.Ordinal), $"{mode}:\n{whole}");
                 bool At(BatchInfo x, string sql) => whole[x.StartOffset..].TrimStart().StartsWith(sql, StringComparison.Ordinal);
             }
         }

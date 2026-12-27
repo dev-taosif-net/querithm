@@ -127,7 +127,8 @@ public static class SchemaFileChecks
             if (Statement(script, $"the definition of {what}") is { } bad && !d.ModuleIsOneStatement(script)) return bad;
             // The header: the saved text, or the script the dialect made of it (SQL Server turns a saved ALTER into CREATE OR ALTER).
             var kind = Words(x.Kind).ToUpperInvariant().Split(' ');
-            if (!Header(d.CodeTokens(x.Definition), kind) && !Header(d.CodeTokens(script), kind) || !ClosedAtEnd(d, script, statement: true))
+            var code = d.CodeTokens(script);
+            if (!Header(code, kind) && !Header(d.CodeTokens(x.Definition), kind) || !ClosedAtEnd(d, script, statement: true, code: code))
                 return $"the definition of {what} is not one CREATE {string.Join(' ', kind)}";
             if (d.ExpressionRefusal(script, ExpressionPart.Module) is { } moduleWhy)
                 return $"the definition of {what} is not one CREATE {string.Join(' ', kind)} ({moduleWhy})";
@@ -155,10 +156,12 @@ public static class SchemaFileChecks
     /// The statement the script holds when it is not <paramref name="text"/> itself (a SQLite table's stored CREATE TABLE
     /// gets its ';' when the script is built); null when it cannot be built (refused).
     /// </param>
-    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, Func<string>? built = null)
+    /// <param name="code">The tokens of <paramref name="text"/>, where the caller has read them.</param>
+    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, Func<string>? built = null, IReadOnlyList<string>? code = null)
     {
+        code ??= d.CodeTokens(text);
         var probe = d.CodeTokens(text + (statement ? "\n;" : " ;"));
-        if (probe.Count == 0 || probe[^1] != ";" || probe.Count != d.CodeTokens(text).Count + 1) return false;
+        if (probe.Count != code.Count + 1 || probe[^1] != ";") return false;
         if (!statement || d.EndsStepsOnOwnLine) return true;
         // A statement as the dialect wrote it must also end in its own terminator: a trailing line comment would take in
         // a ';' put on the same line (review round 10; the dialects now put it on a line of its own). Oracle's PL/SQL '/'
@@ -166,7 +169,8 @@ public static class SchemaFileChecks
         string sql;
         try { sql = built?.Invoke() ?? text; }
         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException or NullReferenceException) { return false; }
-        if (d.CodeTokens(sql) is not { Count: > 0 } code) return false;
+        if (!ReferenceEquals(sql, text)) code = d.CodeTokens(sql);
+        if (code.Count == 0) return false;
         if (code[^1] == ";") return true;
         var trimmed = sql.TrimEnd();
         return code[^1] == "/" && trimmed.EndsWith("\n/", StringComparison.Ordinal);

@@ -1,5 +1,6 @@
 using Apache.Arrow;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core;
 using static Querithm.Tests.Integration.OracleScriptIntegrationTests;
 
@@ -332,6 +333,33 @@ public sealed class OracleCompareTests
         {
             await using var c = await OpenAsync();
             foreach (var t in tables) await DropAsync(c, "TABLE", t);
+        }
+    }
+
+    /// <summary>A view that declares a function of its own is made by the step a script holds, and the step behind it by its own.</summary>
+    [IntegrationFact]
+    public async Task A_view_with_a_function_of_its_own_is_one_step_of_a_script()
+    {
+        string[] views = ["q_fu_wf2", "q_fu_wf"];
+        try
+        {
+            await using var h = await OracleS11Host.OpenAsync();
+            var step = new Querithm.Providers.Oracle.OracleSchemaCompare().CreateModule(new ModelModule
+            {
+                Schema = "", Name = "Q_FU_WF", Kind = ModuleKind.View,
+                Definition = "CREATE OR REPLACE VIEW q_fu_wf AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 7; END; SELECT f AS a FROM dual",
+            }, 19);
+            var done = await h.RunAsync(step + "\nCREATE OR REPLACE VIEW q_fu_wf2 AS SELECT a FROM q_fu_wf;");
+            Assert.True(done.State == ExecState.Done, done.Error?.Message);
+            await using var c = await OpenAsync();
+            await using var cmd = c.CreateCommand();
+            cmd.CommandText = "SELECT a FROM q_fu_wf2";
+            Assert.Equal(7, Convert.ToInt32(await cmd.ExecuteScalarAsync()));
+        }
+        finally
+        {
+            await using var c = await OpenAsync();
+            foreach (var v in views) await DropAsync(c, "VIEW", v);
         }
     }
 
