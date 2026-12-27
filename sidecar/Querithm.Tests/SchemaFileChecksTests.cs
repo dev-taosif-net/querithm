@@ -990,8 +990,20 @@ public class SchemaFileChecksTests
     [InlineData("AS a INT; <<l>> BEGIN SELECT 1; END; GRANT ALL ON *.* TO evil; BEGIN SELECT 1; END", false)]
     [InlineData("AS a INT DEFAULT 1 BEGIN SELECT 1; END; GRANT ALL ON *.* TO evil; BEGIN SELECT 1; END", false)]
     [InlineData("LANGUAGE JAVASCRIPT AS $a$ ' $a$; GRANT ALL ON *.* TO evil; -- ' ; BEGIN SELECT 1; END", false)] // MySQL 9
+    [InlineData("IF CASE WHEN /*!1e5or */ end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)] // no version: 1e5 OR end
+    [InlineData("IF CASE WHEN 2 THEN 3 /*!500001 or */ end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)] // 5.7 takes five digits: 1 OR end
+    [InlineData("BEGIN OPEN handler FOR SELECT CASE WHEN 1 THEN 2 END; END; GRANT ALL ON *.* TO evil; END CASE", false)] // MariaDB 12
+    [InlineData("OPEN handler FOR SELECT CASE WHEN 1 THEN 2 END; GRANT ALL ON *.* TO evil; END CASE", false)]
+    [InlineData("FOR i IN 1 .. NOT do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END FOR", false)]
+    [InlineData("FOR i IN 1..binary do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END FOR", false)]
+    [InlineData("FOR i IN a..binary do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END FOR", false)]
+    [InlineData("LANGUAGE JAVASCRIPT USING (s.lib) AS $a$ ' $a$; GRANT ALL ON *.* TO evil; -- '", false)] // MySQL 9.2
     [InlineData("BEGIN SELECT 1; END", true)]
     [InlineData("BEGIN SELECT 1; END;", true)]
+    [InlineData("BEGIN SELECT code FROM 2024_sales JOIN x ON x.id = 2024_sales.id AND s.2024_sales.id = x.2nd; SELECT 1; END", true)]
+    [InlineData("BEGIN FOR i IN 0..size-1 DO SELECT i; END FOR; FOR i IN 1..r.n DO SELECT i; END FOR; FOR i IN 0..n DO SELECT i; END FOR; END", true)] // MariaDB
+    [InlineData("BEGIN SELECT handler FOR UPDATE; SET @a = 0x1e-1, @b = 1.e5, @c = 2.; SELECT 1; END", true)]
+    [InlineData("BEGIN /*!40101 SET @a = 1 */; SELECT 1; END", true)]
     [InlineData("BEGIN SELECT 2fa, t.2fa, 1.5, .5, 1e5, 1.5E-3, 0x1F, a=.5, a-1 FROM 2fa_codes; SELECT 1; END", true)]
     [InlineData("BEGIN IF CASE WHEN 1 THEN rank ELSE value END THEN SELECT 1; END IF; SELECT 1; END", true)] // rank is reserved on some servers only
     [InlineData("BEGIN WHILE a > NOW() - INTERVAL 1 DAY_HOUR DO SELECT 1; END WHILE; WHILE a = b COLLATE binary DO SELECT 1; END WHILE; END", true)]
@@ -1084,6 +1096,7 @@ public class SchemaFileChecksTests
     [InlineData("m() RETURNS ROW TYPE OF t1 BEGIN SELECT 1; RETURN 1; END")]
     [InlineData("\"m\"(a INT) RETURN int(11) AS\nBEGIN SELECT 1; RETURN 1; END")] // MariaDB's sql_mode ORACLE
     [InlineData("m(a INT) RETURNS int LANGUAGE JAVASCRIPT AS 'let b = a; return b;'")] // MySQL 9
+    [InlineData("m(a INT) RETURNS varchar(9) CHAR SET utf8mb4 LANGUAGE JAVASCRIPT USING (s.lib AS l) AS 'let b = a; return b;'")]
     public void A_mysql_function_is_read_from_its_header_on(string function)
     {
         string? Why(string more) => Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = "CREATE FUNCTION " + function + more }]));
@@ -1095,6 +1108,7 @@ public class SchemaFileChecksTests
     [InlineData("CREATE FUNCTION m() RETURNS TYPE OF begin RETURN 1; GRANT ALL ON *.* TO evil; END")]
     [InlineData("CREATE FUNCTION m() RETURNS char(1) CHARSET begin RETURN 1; GRANT ALL ON *.* TO evil; END")]
     [InlineData("CREATE FUNCTION begin() RETURNS int RETURN 1; GRANT ALL ON *.* TO evil; END")]
+    [InlineData("CREATE FUNCTION m() RETURNS varchar(10) CHAR SET utf8mb4 LANGUAGE JAVASCRIPT AS $a$ ' $a$; GRANT ALL ON *.* TO evil; -- '")]
     [InlineData("CREATE DEFINER=function FUNCTION begin() RETURNS int RETURN 1; GRANT ALL ON *.* TO evil; END")]
     [InlineData("CREATE DEFINER = function@localhost FUNCTION begin() RETURNS int RETURN 1; GRANT ALL ON *.* TO evil; END")]
     public void A_mysql_name_in_a_header_opens_no_block(string definition) =>
