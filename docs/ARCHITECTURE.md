@@ -2068,7 +2068,9 @@ FK path connects are refused (never a cross join). Export draws a pure SVG from 
 (the tab's database as the source). Each side is a live database (optionally one schema; two schemas
 are matched by name and the source is rewritten into the target's schema on the token stream) or a
 saved `.qschema.json` model (picked through the shell; the relay injects `filePath` into the side, as
-for imports). Each provider's `ISchemaCompareDialect` reads an engine-neutral model from its catalog
+for imports). A saved model is untrusted: `SchemaFileChecks` refuses the file where a text is more than the part it
+stands for, leaves a string, a comment or another delimiter open behind it, or holds a command of the engine's own
+command-line client where it is code (`\! x`, `DELIMITER //`, `HOST x`), since a script may be saved and run with that. Each provider's `ISchemaCompareDialect` reads an engine-neutral model from its catalog
 in one batch (tables, columns with defaults/identity/computed/collation, keys, checks, indexes, FKs,
 views, routines, triggers, sequences, types, PostgreSQL enums/domains/extensions) and lists what it
 leaves out. `SchemaComparer` (Core) classes every object Source only / Target only / Different /
