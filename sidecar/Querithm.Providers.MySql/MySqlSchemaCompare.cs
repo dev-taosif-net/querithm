@@ -389,27 +389,33 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     /// names and comments but for <c>\N</c> (the client does not read every hint and comment as the server does, nor does this
     /// know the server's sql_mode: docs/OPEN-ITEMS.md). A module's script holds DELIMITER lines of its own by design: there the
     /// delimiter must be ';' again behind it. And a comment for some versions only (<c>/*!99999 … */</c>) must not hold what
-    /// makes the text another part where it is skipped, or be left open: it then ended at a <c>*/</c> further on in the script.
+    /// makes the text another part where it is skipped, nor any such comment be left open: it then ended at a <c>*/</c> further
+    /// on in the script. An expression is read behind a word, as it stands in the script: its own first one begins no command.
     /// Nor may it hold what MySQL reads another way than the other checks do: a comment that is none, a hint that ends elsewhere.
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
         if (MySqlTokenizer.OpenReal(text) >= 0) return "a number like 1.5e right before --, where MySQL reads no comment";
-        if (text.Contains("/*", StringComparison.Ordinal))
+        if (part is not (ExpressionPart.Module or ExpressionPart.Index)) text = "x " + text;
+        List<MySqlToken>? tokens = null;
+        List<MySqlToken> Tokens() => tokens ??= MySqlTokenizer.Tokenize(text);
+        bool Holds(string mark) => text.Contains(mark, StringComparison.Ordinal);
+        if (Holds("/*+") && HintEndsElsewhere(text, Tokens())) return "an optimizer hint that MySQL may end elsewhere";
+        if (Holds("/*!") || Holds("/*M!"))
         {
-            if (text.Contains("/*+", StringComparison.Ordinal) && HintEndsElsewhere(text)) return "an optimizer hint that MySQL may end elsewhere";
             if (MySqlTokenizer.SplitChangingGates(text, MySqlLexMode.Default).Count > 0) return "a comment for some server versions changes where it ends";
-            // Code on TiDB, a comment to the other checks; no definition TiDB gives holds one (the model is read from its catalog).
-            if (ModelEngine == Engine.TiDb && MySqlTokenizer.Tokenize(text).Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal)))
-                return "a comment that TiDB runs";
+            if (LeavesCommentOpen(Tokens())) return "a comment that the server runs is left open";
         }
+        // Code on TiDB, a comment to the other checks; no definition TiDB gives holds one (the model is read from its catalog).
+        if (ModelEngine == Engine.TiDb && Holds("/*T!") && Tokens().Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal)))
+            return "a comment that TiDB runs";
         // A whole body is read once more only where it can hold either.
         if (part == ExpressionPart.Module && !text.Contains('\\')
-            && !(text.StartsWith(BodyStart, StringComparison.Ordinal) && text.EndsWith(BodyEnd, StringComparison.Ordinal) ? text[BodyStart.Length..^BodyEnd.Length] : text)
+            && !(text.Length >= BodyStart.Length + BodyEnd.Length && text.StartsWith(BodyStart, StringComparison.Ordinal) && text.EndsWith(BodyEnd, StringComparison.Ordinal) ? text[BodyStart.Length..^BodyEnd.Length] : text)
                 .Contains("DELIMITER", StringComparison.OrdinalIgnoreCase)) return null;
         // The text's first line goes on the script's line (after DEFAULT, CHECK …): only a later line can start with it.
         var line = 1;
-        foreach (var t in MySqlTokenizer.Tokenize(text).Where(t => !t.IsTrivia))
+        foreach (var t in Tokens().Where(t => !t.IsTrivia))
         {
             if (t is { Length: 1, Text: "\\" } && (t.Offset + 1 >= text.Length || text[t.Offset + 1] != 'N')) return "a command of the mysql client";
             if (part != ExpressionPart.Module && t.Is("DELIMITER") && t.Line > line) return "a DELIMITER line";
@@ -419,16 +425,25 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     }
 
     /// <summary>MySQL reads a hint only right behind these words. Any other <c>/*+ … */</c> is a comment, which may hold a lone quote.</summary>
-    static bool HintEndsElsewhere(string text)
+    static bool HintEndsElsewhere(string text, List<MySqlToken> tokens)
     {
         MySqlToken? before = null;
-        foreach (var t in MySqlTokenizer.Tokenize(text))
+        foreach (var t in tokens)
         {
             if (t.Kind == MySqlTokenKind.Hint && before is { } b && (b.Is("SELECT") || b.Is("INSERT") || b.Is("REPLACE") || b.Is("UPDATE") || b.Is("DELETE"))
                 && MySqlTokenizer.HintEndsElsewhere(text, t)) return true;
             if (!t.IsTrivia) before = t;
         }
         return false;
+    }
+
+    /// <summary>A <c>/*!</c> or <c>/*M!</c> without its <c>*/</c>, which ends every one that is open.</summary>
+    static bool LeavesCommentOpen(List<MySqlToken> tokens)
+    {
+        var open = false;
+        foreach (var t in tokens.Where(t => t.Kind == MySqlTokenKind.Comment))
+            open = t.Text != "*/" && (open || t.Text.StartsWith("/*!", StringComparison.Ordinal) || t.Text.StartsWith("/*M!", StringComparison.Ordinal));
+        return open;
     }
 
     /// <summary>A statement put behind the script is one of its own, and a ';' ends it.</summary>
