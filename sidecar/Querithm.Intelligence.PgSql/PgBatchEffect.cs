@@ -23,10 +23,14 @@ static class PgBatchEffect
 
     public static void Read(string text, bool cockroach, BatchEffect effect)
     {
-        foreach (var st in PgTokenizer.Statements(PgTokenizer.Script(text), cockroach))
+        var statements = PgTokenizer.Statements(PgTokenizer.Script(text), cockroach).ConvertAll(PgRoutineBody.Code);
+        statements.RemoveAll(words => words.Count == 0);
+        for (var i = 0; i < statements.Count;)
         {
-            var words = st.Where(t => !t.IsTrivia).ToList();
-            if (words.Count > 0 && words[^1] is { Kind: PgTokenKind.Punct, Text: ";" }) words.RemoveAt(words.Count - 1);
+            var words = statements[i];
+            // The body of a routine does not run with it, and its END is no COMMIT.
+            i += cockroach ? 1 : PgRoutineBody.Length(statements, i);
+            if (words[^1] is { Kind: PgTokenKind.Punct, Text: ";" }) words.RemoveAt(words.Count - 1);
             if (words.Count > 0) Statement(words, cockroach, effect);
         }
     }

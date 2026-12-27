@@ -88,6 +88,11 @@ public sealed class RenameOutputColumnTests
     [InlineData("CREATE VIEW v AS SELECT id FROM orders UNION SELECT total FROM orders", "total", "", false)]
     [InlineData("CREATE VIEW v AS SELECT * FROM (SELECT total FROM orders) d", "total", "", false)]
     [InlineData("CREATE VIEW v AS SELECT total + 1 AS x, total AS y FROM orders WHERE total > 0", "", "", false)]
+    // A query used as a value names no output column (OPEN-ITEMS 2026-12-15).
+    [InlineData("CREATE VIEW v AS SELECT id, (SELECT total FROM orders LIMIT 1) AS m FROM orders WHERE id IN (SELECT total FROM orders) AND EXISTS (SELECT total FROM orders)", "", "", false)]
+    [InlineData("CREATE VIEW v AS SELECT (SELECT total FROM orders LIMIT 1) AS m, 1 + (SELECT total FROM orders LIMIT 1) AS n FROM orders WHERE id = (SELECT total FROM (SELECT total FROM orders) d LIMIT 1)", "", "", false)]
+    [InlineData("CREATE VIEW v AS SELECT * FROM (SELECT total, id FROM orders WHERE id > (SELECT total FROM orders LIMIT 1)) d", "total", "", false)]
+    [InlineData("CREATE VIEW v AS SELECT * FROM orders o JOIN (SELECT total FROM orders) d", "total", "", false)]
     public void Mysql_select_list_facts(string sql, string items, string naming, bool columnList)
     {
         var hits = My.Find(sql, MyTotal, MyCtx).Hits.Select(h => h.Offset).ToHashSet();
@@ -103,6 +108,9 @@ public sealed class RenameOutputColumnTests
     [InlineData("CREATE VIEW dbo.v AS SELECT Id FROM dbo.Orders UNION SELECT Total FROM dbo.Orders", 1, 0, false)]
     [InlineData("CREATE VIEW dbo.v AS SELECT * FROM (SELECT Total FROM dbo.Orders) d", 1, 0, false)]
     [InlineData("CREATE VIEW dbo.v AS SELECT Total + 1 AS x, y = Total FROM dbo.Orders", 0, 0, false)]
+    [InlineData("CREATE VIEW dbo.v AS SELECT Id, (SELECT TOP 1 Total FROM dbo.Orders) AS m FROM dbo.Orders WHERE Id IN (SELECT Total FROM dbo.Orders) AND EXISTS (SELECT Total FROM dbo.Orders) OR Id > ALL (SELECT Total FROM dbo.Orders)", 0, 0, false)]
+    [InlineData("CREATE VIEW dbo.v AS SELECT * FROM (SELECT Total, Id FROM dbo.Orders WHERE Id > (SELECT TOP 1 Total FROM dbo.Orders)) d", 1, 0, false)]
+    [InlineData("CREATE VIEW dbo.v AS WITH c AS (SELECT Total FROM dbo.Orders) SELECT * FROM c", 1, 0, false)]
     public void Sql_server_select_list_facts(string sql, int items, int naming, bool columnList)
     {
         var hits = Ts.Find(sql, TsTotal, TsCtx).Hits.Select(h => h.Offset).ToHashSet();

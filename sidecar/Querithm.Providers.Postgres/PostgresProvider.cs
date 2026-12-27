@@ -87,8 +87,7 @@ public sealed class PostgresProvider : IDbProvider
                 // Npgsql allows one source of passwords: a Passfile named in the profile's options stays the only one.
                 if (string.IsNullOrEmpty(identity.Passfile))
                     b.UsePasswordProvider(_ => made.Password ?? "", (_, _) => ValueTask.FromResult(made.Password ?? ""));
-                // Npgsql fills the options (its own validation callback included) before this runs; only the name changes.
-                if (tlsHost != null) b.UseSslClientAuthenticationOptionsCallback(o => o.TargetHost = tlsHost);
+                b.UseSslClientAuthenticationOptionsCallback(o => SetTls(o, tlsHost));
                 made.Source = b.Build();
                 Sources[key] = entry = made;
             }
@@ -98,6 +97,16 @@ public sealed class PostgresProvider : IDbProvider
         }
         foreach (var r in retired) DisposeIfIdle(r);
         return entry;
+    }
+
+    /// <summary>
+    /// What Querithm changes in the handshake's options, which Npgsql has filled before (its own validation callback included):
+    /// the name behind a tunnel, and that no address named in the certificate is dialled.
+    /// </summary>
+    internal static void SetTls(System.Net.Security.SslClientAuthenticationOptions o, string? tlsHost)
+    {
+        if (tlsHost != null) o.TargetHost = tlsHost;
+        o.CertificateChainPolicy = ServerCertificate.HandshakePolicy(o.CertificateRevocationCheckMode);
     }
 
     /// <summary>
@@ -655,6 +664,19 @@ public sealed class PostgresProvider : IDbProvider
         prm.NpgsqlDbType = NpgsqlDbType.Unknown;
         prm.Value = p.IsNull || p.Value == null ? DBNull.Value : p.Value;
         command.Parameters.Add(prm);
+    }
+
+    /// <summary>
+    /// A routine with a SQL-standard body (<see cref="PgRoutineBody"/>) is one statement with ';' in it, and Npgsql cuts the text
+    /// of a command at every ';' unless its parameters go by position. So it gets one that nothing refers to: a CREATE takes no
+    /// parameters, and a <c>$1</c> in the body is the routine's own argument. The server refuses a second statement in such a command.
+    /// </summary>
+    public void PrepareCommand(DbCommand command)
+    {
+        if (!PgRoutineBody.IsOne(command.CommandText)) return;
+        command.Parameters.Clear();
+        // With a type: the server cannot tell the type of a parameter that is not used, and says so.
+        command.Parameters.Add(new NpgsqlParameter { NpgsqlDbType = NpgsqlDbType.Integer, Value = 0 });
     }
 
     public ColumnHint GetColumnHint(DbColumn column)

@@ -43,6 +43,41 @@ public class PostgresIntegrationTests
         Assert.NotNull(batches[^1].Schema.GetFieldByName("relname"));
     }
 
+    /// <summary>A SQL-standard body (PostgreSQL 14): the server gets the routine whole, and no second statement with it.</summary>
+    [IntegrationTheory]
+    [InlineData(54329)]
+    [InlineData(54330)]
+    public async Task A_routine_with_an_atomic_body_is_created(int port)
+    {
+        await using var h = new TestHost();
+        var (first, _) = await h.OpenPgAsync();
+        var p = await h.Rpc.ProfileSave(first with { Id = "", Name = $"atomic {port}", Port = port });
+        var sid = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.PgPassword })).SessionId;
+        var (done, batches, id) = await h.RunAsync(sid, """
+            CREATE TEMP TABLE zz_log (a int);
+            CREATE OR REPLACE FUNCTION pg_temp.zz_next(a int) RETURNS int LANGUAGE sql
+            BEGIN ATOMIC
+              INSERT INTO zz_log VALUES (a); -- one; two
+              SELECT CASE WHEN $1 > 0 THEN a + 1 END;
+            END;
+            CREATE PROCEDURE pg_temp.zz_clear() LANGUAGE sql BEGIN ATOMIC DELETE FROM zz_log WHERE a = 41; END;
+            SELECT pg_temp.zz_next(41) AS n;
+            CALL pg_temp.zz_clear();
+            SELECT count(*)::int AS left_over FROM zz_log;
+            """);
+        Assert.True(done.State == ExecState.Done, string.Join("\n", h.Messages(id)));
+        Assert.Equal(42, ((Int32Array)batches[0].Column("n")).GetValue(0));
+        Assert.Equal(0, ((Int32Array)batches[^1].Column("left_over")).GetValue(0));
+
+        // An error in the body is shown on its line, and what comes after the routine did not run with it. (A table of the
+        // database: a temporary one belongs to a connection, and each run borrows one from the pool.)
+        Assert.Equal(ExecState.Done, (await h.RunAsync(sid, "DROP TABLE IF EXISTS zz_atomic_kept; CREATE TABLE zz_atomic_kept (a int);")).Done.State);
+        var (failed, _, _) = await h.RunAsync(sid, "SELECT 1;\nCREATE FUNCTION pg_temp.zz_bad() RETURNS int\nBEGIN ATOMIC\n  SELECT 1;\n  SELECT nope;\nEND;\nDROP TABLE zz_atomic_kept;");
+        Assert.Equal((ExecState.Failed, 5), (failed.State, failed.Error!.EditorLine));
+        var (kept, _, last) = await h.RunAsync(sid, "DROP TABLE zz_atomic_kept");
+        Assert.True(kept.State == ExecState.Done, string.Join("\n", h.Messages(last)));
+    }
+
     [IntegrationFact]
     public async Task Errors_map_position_to_line()
     {

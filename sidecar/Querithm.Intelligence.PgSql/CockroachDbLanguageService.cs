@@ -140,14 +140,13 @@ public sealed class CockroachDbLanguageService : IDialectService
 
     Classification Classify(string text, int depth)
     {
-        var classification = _pg.Classify(text);
+        List<List<PgToken>> code = [];
+        var classification = _pg.Classify(text, code);
         var findings = new List<DestructiveFinding>();
         string? refusal = null;
         var ddl = false;
-        foreach (var stmt in PgTokenizer.Statements(PgTokenizer.Script(text), cockroach: true))
+        foreach (var outer in code)
         {
-            var outer = stmt.Where(t => !t.IsTrivia).ToList();
-            if (outer.Count == 0) continue;
             // A `[ … ]` statement source runs a statement of its own (`SELECT * FROM [DELETE FROM t RETURNING 1]`): the PostgreSQL
             // rules above never see it as one, so each outermost source is read whole, as a statement, here (QA 2026-12-09).
             var read = StatementSources(outer);

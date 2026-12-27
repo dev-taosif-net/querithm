@@ -30,21 +30,123 @@ static class MySqlBatchEffect
     public static void Read(string text, MySqlLexMode mode, BatchEffect effect)
     {
         effect.AutocommitMayBeOff();
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        var same = MySqlLanguageService.ReadsTheSameInEveryMode(text);
+        var seams = new MySqlSplitter.Seams();
+        foreach (var st in MySqlSplitter.Split(text, mode, seams: seams))
         {
-            if (st.Tokens.Exists(SkippedSomewhere)) effect.NotCertain();
-            foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList()))
-            {
-                if (code.Count == 0) continue;
-                effect.GoesOn();
-                Statement(code, mode.TiDb, effect, 0);
-            }
+            var cut = !seams.Hold(st.Start, st.End - st.Start);
+            var before = same && !cut ? null : effect.Copy();
+            foreach (var code in MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList())) Next(code, mode, effect);
+            if (HintEndsElsewhere(st.Tokens, text)) effect.Call();
+            if (before != null) OtherReadings(text[st.Start..st.End], mode, cut, before, effect);
         }
     }
 
-    /// <summary>The marker of a comment that is code on some servers of today only: <c>/*!80000</c> (MariaDB skips 50700 to 99999, MySQL what is newer than itself) and <c>/*M!</c>.</summary>
-    static bool SkippedSomewhere(MySqlToken t) =>
-        t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*", StringComparison.Ordinal) && MySqlTokenizer.Executable(t.Text, 0) is { } e && (e.Maria || e.Version >= 50700);
+    static void Next(List<MySqlToken> code, MySqlLexMode mode, BatchEffect effect)
+    {
+        if (code.Count == 0) return;
+        effect.GoesOn();
+        Statement(code, mode.TiDb, effect, 0);
+    }
+
+    /// <summary>
+    /// The session's sql_mode, the server's version and its features are not known here, and in <c>SELECT 'a\'; DELETE FROM t; -- '</c> they
+    /// decide whether there is a DELETE. So the batch is also read by itself in the other ways a server of today may
+    /// (<see cref="BatchEffect.Or"/>). Data with a <c>\'</c> in it keeps its precise answer: read so, it is no SQL (<see cref="Refused"/>).
+    /// </summary>
+    /// <param name="cut">In <paramref name="mode"/> too the batch may read otherwise by itself than in its script: something before it is still open there.</param>
+    static void OtherReadings(string batch, MySqlLexMode mode, bool cut, BatchEffect before, BatchEffect effect)
+    {
+        if (!mode.TiDb && (MySqlTokenizer.OpenReal(batch) >= 0 || MoreVersionsThanRead(batch))) effect.Call(); // a server may run what no reading here shows
+        var readings = MySqlLanguageService.ReadsTheSameInEveryMode(batch) ? [mode] : MySqlLanguageService.ModesToRead(batch, mode, everyVersion: true).Select(OfToday).Distinct();
+        foreach (var m in readings)
+        {
+            if (m == mode && !cut) continue; // read in its script
+            var other = before.Copy();
+            var tokens = MySqlSplitter.Split(batch, m, "");
+            var pieces = tokens.SelectMany(st => MySqlLanguageService.ServerStatements(st.Tokens.Where(t => !t.IsTrivia).ToList())).ToList();
+            var lastEnd = pieces.FindLastIndex(code => Is(code, 0, "END"));
+            var refused = false;
+            for (var i = 0; i < pieces.Count; i++)
+            {
+                if (refused = pieces[i].Count > 0 && Refused(pieces[i], m, ends: lastEnd > i)) break; // and nothing behind it runs
+                Next(pieces[i], m, other);
+            }
+            effect.Or(other, refused);
+            if (tokens.Exists(st => HintEndsElsewhere(st.Tokens, batch))) effect.Call();
+        }
+    }
+
+    /// <summary>MySQL ends an optimizer hint at another <c>*/</c> than is read here, and runs what is behind that.</summary>
+    static bool HintEndsElsewhere(List<MySqlToken> tokens, string text) => tokens.Exists(t => MySqlTokenizer.HintEndsElsewhere(text, t));
+
+    static bool MoreVersionsThanRead(string batch) =>
+        MySqlTokenizer.HasGatedComment(batch) && MySqlTokenizer.GateVersions(batch) is var (mysql, maria)
+        && (mysql.Count > MySqlLanguageService.MaxGateVersions || maria.Count > MySqlLanguageService.MaxGateVersions);
+
+    /// <summary>
+    /// Words that start a statement on MySQL, MariaDB or TiDB beside those of <see cref="RowWrites"/>, <see cref="Committing"/> and <see cref="Reads"/>, and are
+    /// followed by anything.
+    /// </summary>
+    static readonly HashSet<string> OtherStarts = Set("START XA SIGNAL RESIGNAL GET BINLOG RESET PURGE STOP SHUTDOWN CLONE RESTART BACKUP ADMIN SPLIT CANCEL CALIBRATE DISTRIBUTE PLAN QUERY REFRESH TRAFFIC PAUSE RESUME RECOMMEND");
+
+    /// <summary>Values that are words: <c>DO NULL</c> runs, "do it" does not.</summary>
+    static readonly HashSet<string> WordValues = Set("NULL TRUE FALSE CASE CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER LOCALTIME LOCALTIMESTAMP UTC_DATE UTC_TIME UTC_TIMESTAMP");
+
+    /// <summary>What English puts behind an apostrophe: <c>it\'s</c>, <c>don\'t</c>.</summary>
+    static readonly HashSet<string> Contractions = Set("s t re ll ve d m");
+
+    /// <summary>
+    /// No server takes the statement: a string in it is not closed, a <c>\</c> stands outside one (<c>\N</c> is NULL), or it does not go on as its first word
+    /// asks. Asked of a reading that is most likely not the server's, where the rest of a string is mostly prose ("don\'t; call me later"). In doubt the
+    /// answer is false.
+    /// </summary>
+    /// <param name="ends">A later piece of the batch starts with END: sql_mode ORACLE of MariaDB has blocks (<c>BEGIN DELETE …; END</c>) that are cut at their semicolons here.</param>
+    static bool Refused(List<MySqlToken> code, MySqlLexMode mode, bool ends)
+    {
+        if (!MySqlTokenizer.IsClosed(code[^1], mode)) return true;
+        for (var i = 0; i < code.Count; i++)
+            if (code[i].IsP("\\") && !(i + 1 < code.Count && code[i + 1].Offset == code[i].Offset + 1 && code[i + 1].Text.StartsWith('N'))) return true;
+        bool Has(string word) => code.Exists(t => t.Is(word));
+        var block = ends || Has("END");
+        if (code.Count > 2 && (code[1].IsP(":") || code[0].IsP("<<") || (code[0].IsP("<") && code[1].IsP("<")))) return !block; // a block's label
+        var first = code.Find(t => !t.IsP("("));
+        if (first is not { Kind: MySqlTokenKind.Word }) return true;
+        if (code[0].IsP("(")) return !(first.Is("SELECT") || first.Is("VALUES") || first.Is("TABLE") || first.Is("WITH"));
+        var word = first.Text.ToUpperInvariant();
+        // The others need something behind them. The first three may have a number that the lexer keeps in a comment's mark: SELECT /*!9999 */.
+        if (code.Count == 1) return word is not ("SELECT" or "DO" or "KILL" or "COMMIT" or "ROLLBACK" or "BEGIN" or "SHUTDOWN" or "RESTART");
+        // A string that is a value has no alias.
+        if (RowWrites.Contains(word) && !Has("SELECT") && !Has("RETURNING"))
+            for (var i = 1; i < code.Count; i++)
+                if (code[i - 1].Kind == MySqlTokenKind.String && code[i].Kind == MySqlTokenKind.Word && code[i].Offset == code[i - 1].Offset + code[i - 1].Length && Contractions.Contains(code[i].Text)) return true;
+        return word switch
+        {
+            "INSERT" or "REPLACE" => !(Has("VALUES") || Has("VALUE") || Has("SET") || Has("SELECT") || Has("TABLE")),
+            "UPDATE" => !Has("SET"),
+            "DELETE" => !(Has("FROM") || Has("WHERE")),
+            "LOAD" => !(Is(code, 1, "DATA") || Is(code, 1, "XML") || Is(code, 1, "INDEX") || Is(code, 1, "STATS")),
+            "CREATE" or "DROP" or "ALTER" or "RENAME" => code.Count < 3,
+            "GRANT" => !Has("TO"),
+            "REVOKE" => !Has("FROM"),
+            "WITH" => !Has("AS"),
+            "CHANGE" => !(Is(code, 1, "MASTER") || Is(code, 1, "REPLICATION") || Is(code, 1, "PUMP") || Is(code, 1, "DRAINER")),
+            "CALL" => code.Count > 2 && !(code[2].IsP("(") || code[2].IsP(".")),
+            "DO" => code[1].Kind == MySqlTokenKind.Word && !WordValues.Contains(code[1].Text) && !code.Exists(t => t.IsP("(") || t.Kind is MySqlTokenKind.Number or MySqlTokenKind.String),
+            "EXECUTE" => code.Count > 2 && !(Is(code, 1, "IMMEDIATE") || Is(code, 2, "USING")),
+            "COMMIT" or "ROLLBACK" => !(Is(code, 1, "WORK") || Is(code, 1, "AND") || Is(code, 1, "TO") || Is(code, 1, "RELEASE") || Is(code, 1, "NO")),
+            "BEGIN" => !(Is(code, 1, "WORK") || Is(code, 1, "PESSIMISTIC") || Is(code, 1, "OPTIMISTIC") || block),
+            "DECLARE" or "IF" or "CASE" or "FOR" or "LOOP" or "WHILE" or "REPEAT" => !block, // MariaDB runs a block without a procedure
+            _ => !(RowWrites.Contains(word) || Committing.Contains(word) || Reads.Contains(word) || OtherStarts.Contains(word)),
+        };
+    }
+
+    /// <summary>Every server of today runs a <c>/*!NNNNN</c> below this version.</summary>
+    const int SkippedFrom = 50700;
+
+    /// <summary>The guard also reads as a server that skips every version. None does: mysqldump's <c>/*!50001 CREATE … */</c> runs, and commits.</summary>
+    static MySqlLexMode OfToday(MySqlLexMode m) => m.AllCode ? m : m.TiDb ? m.TiDbGates
+        : m with { CodeUpTo = Math.Max(m.CodeUpTo, m.MariaDb ? 99_999 : SkippedFrom - 1) }; // MariaDB's own versions have six digits
 
     static bool Is(List<MySqlToken> code, int i, string word) => i < code.Count && code[i].Is(word);
 

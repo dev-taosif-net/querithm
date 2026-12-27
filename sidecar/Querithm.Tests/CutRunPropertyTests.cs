@@ -72,6 +72,11 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     /// <summary>MySQL's completion_type = 1; a statement that commits on MySQL and not on MariaDB; one that writes nothing and commits.</summary>
     sealed record Completion : Node;
     sealed record LoadIndex : Node;
+    /// <summary>A query to a server that reads a backslash as an escape. Under NO_BACKSLASH_ESCAPES its string ends early and holds a statement of its own.</summary>
+    /// <param name="Refused">Behind that statement the string goes on with prose, at which such a server stops.</param>
+    sealed record Elsewhere(Node Does, bool Refused = false) : Node;
+    /// <summary>A row with <c>it\'s</c>, semicolons and prose in its data, which a server under NO_BACKSLASH_ESCAPES refuses.</summary>
+    sealed record Prose(int Id) : Node;
     sealed record Flush : Node;
     /// <summary>Of CockroachDB's restart savepoint, or of the one that began a transaction (SQLite), it commits.</summary>
     sealed record Release(string Name) : Node;
@@ -108,6 +113,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         Autocommit a => family == Family.TSql ? $"SET IMPLICIT_TRANSACTIONS {(a.On ? "OFF" : "ON")}" : $"SET autocommit = {(a.On ? 1 : 0)}",
         Completion => "SET completion_type = 1",
         LoadIndex => "LOAD INDEX INTO CACHE t",
+        Elsewhere e => $"SELECT 'a\\'; {Sql(family, e.Does)}; {(e.Refused ? "so it is'" : "SELECT 1 /* ' /* */")}",
+        Prose p => $"UPDATE t SET a = 'it\\'s &lt;b&gt; so; do it; ok' WHERE b = {p.Id}",
         Release r => $"RELEASE SAVEPOINT {r.Name}",
         If i => $"IF @a = 1 BEGIN {Sql(family, i.Then)} END{(i.Else.Length > 0 ? $" ELSE BEGIN {Sql(family, i.Else)} END" : "")}",
         While w => $"WHILE @a < 3 BEGIN {Sql(family, w.Body)} END",
@@ -169,7 +176,10 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         public readonly HashSet<Row> Partly = [];
         /// <summary>The cut batch's own ROLLBACK ended them: what its text asks for, whether or not it ran.</summary>
         public readonly HashSet<Row> RolledBackByText = [];
-        /// <summary>Some outcome: a row of a transaction the cut batch was in stands; the batch ran to its end without one; none was open when it began; one was open.</summary>
+        /// <summary>
+        /// Some outcome: a row of a transaction the cut batch was in stands; the batch ran without one, to its end or to an error with nothing behind it that may
+        /// begin one; none was open when it began; one was open.
+        /// </summary>
         public bool TransactionKept, EndsWithoutAny, StartsWithoutAny, OneWasOpen;
         /// <summary>Some outcome: the cut batch committed what an earlier one wrote.</summary>
         public bool CommitsEarlier;
@@ -178,7 +188,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     enum Flow { Next, Break, Continue, Leave, Goto, Throw }
 
     /// <summary>One server connection in one outcome. The rules are the documented ones; where servers differ, that is a choice.</summary>
-    sealed class World(Family family, Choices choices, Seen seen)
+    /// <param name="noEscapes">The session's sql_mode has NO_BACKSLASH_ESCAPES: one setting for the whole run, so outcomes under the other one are not compared with these.</param>
+    sealed class World(Family family, Choices choices, Seen seen, bool noEscapes)
     {
         int _count;
         bool _auto = true, _completion, _released, _restart, _noExec, _bySavepoint;
@@ -187,6 +198,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         readonly HashSet<Row> _stands = [], _gone = [], _during = [];
         readonly List<(string Name, int At)> _savepoints = [];
         readonly bool _variant = family is Family.MySql or Family.Cockroach && choices.Next(2) == 1; // MariaDB; autocommit_before_ddl off
+        bool _elsewhere;
         int _run = -1, _jumps, _throwIn = -1, _failIn = -1, _failMode, _depthOfTry;
         bool _cutting, _hadAny, _mayFail, _failed;
         Row[] _earlier = [];
@@ -235,9 +247,11 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             _mayFail = batch.Fails && !cut;
             (_failIn, _failMode) = _mayFail ? (choices.Next(4), choices.Next(3)) : (-1, 0);
             if (cut) Cutting();
+            var refusedAt = batch.Nodes.Length;
             for (var pc = 0; pc < batch.Nodes.Length && !Dead; pc++)
             {
                 var flow = Step(batch.Nodes[pc]);
+                if (_failed && flow == Flow.Leave) refusedAt = pc;
                 if (flow is Flow.Leave or Flow.Throw) break;
                 if (flow != Flow.Goto) continue;
                 if (++_jumps > 2) Dead = true; // a longer run of the same
@@ -245,7 +259,9 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             }
             if (Dead) return;
             if (_mayFail && !_failed) Dead = true; // the run saw an error
-            else if (cut) seen.EndsWithoutAny |= !_hadAny;
+            // "Rolled back" is no wrong word for a BEGIN that the server never came to: nothing the sentence speaks of stands, and an "unless" for each it\'s in a
+            // row's data, which some sql_mode refuses, would be worse.
+            else if (cut) seen.EndsWithoutAny |= !_hadAny && !batch.Nodes.Skip(refusedAt).Any(n => MayOpen(family, n));
         }
 
         /// <summary>The connection goes here.</summary>
@@ -365,7 +381,20 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             if (_released && node is not (Commit or Rollback)) return false;
             switch (node)
             {
-                case Write w: Apply(new Row(w.Id, _run, false)); return true;
+                case Write w: Apply(new Row(w.Id, _run, _elsewhere)); return true;
+                case Prose p:
+                    if (noEscapes) return false;
+                    Apply(new Row(p.Id, _run, false));
+                    return true;
+                case Elsewhere e:
+                    Leaf(R);
+                    if (!noEscapes) return true;
+                    Point(); // cut inside it
+                    _elsewhere = true;
+                    Leaf(e.Does);
+                    _elsewhere = false;
+                    Point();
+                    return !e.Refused && Leaf(R);
                 case Read:
                     if (_count == 0 && !_auto) Open(1);
                     return true;
@@ -373,7 +402,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                     if (LikeMySql(family) || family == Family.Oracle || (family == Family.Cockroach && !_variant))
                     {
                         End(_stands);
-                        _stands.Add(new Row(d.Id, _run, false));
+                        _stands.Add(new Row(d.Id, _run, _elsewhere));
                     }
                     else Apply(new Row(d.Id, _run, false));
                     return true;
@@ -582,7 +611,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                     _ => false,
                 };
                 if (refused && random.Next(20) > 0) continue;
-                if (node is not (Write or Read or Ddl or Begin { Name: null } or Commit { Chain: false } or Rollback { Chain: false }) && !Odd(true)) continue;
+                if (node is not (Write or Prose or Read or Ddl or Begin { Name: null } or Commit { Chain: false } or Rollback { Chain: false }) && !Odd(true)) continue;
                 switch (node)
                 {
                     case Begin: _open = family == Family.TSql ? _open + 1 : 1; break;
@@ -604,6 +633,8 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
 
         Node Draw() => random.Next(14) switch
         {
+            0 when LikeMySql(family) => new Prose(++_id),
+            1 when LikeMySql(family) => new Elsewhere(Pick<Node>(new Write(++_id), new Commit(), new Commit(Chain: true), new Rollback(), new Begin(), new Ddl(++_id)), random.Next(3) == 0),
             < 3 => new Write(++_id),
             3 => R,
             4 or 5 when family != Family.Oracle => new Begin(family == Family.TSql && random.Next(4) == 0 ? Name() : null),
@@ -658,6 +689,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                         Node[] body = random.Next(2) == 0 ? [new Write(++_id)] : [new Write(++_id), R];
                         return Pick<Node>(new If(body, []), new If([R], body), new While(body), open ? new Try([R], body) : new Try(body, [R]));
                     case 7 or 8: return R;
+                    case 9 when LikeMySql(family): return new Prose(++_id);
                     default: return new Write(++_id);
                 }
             }
@@ -684,7 +716,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
     }
 
     /// <summary>Every outcome of the run up to its cut, or a sample where there are more than <see cref="Paths"/>.</summary>
-    static (Seen Seen, bool All) Outcomes(Family family, Batch[] batches, int cut, int rep, bool after, TxState before)
+    static (Seen Seen, bool All) Outcomes(Family family, Batch[] batches, int cut, int rep, bool after, TxState before, bool noEscapes)
     {
         var seen = new Seen();
         var choices = new Choices();
@@ -692,7 +724,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         var all = true;
         do
         {
-            var world = new World(family, choices, seen);
+            var world = new World(family, choices, seen, noEscapes);
             world.StartIn(before);
             for (var i = 0; i <= cut && !world.Dead; i++)
                 for (var r = 0; r < (i < cut ? batches[i].Times : rep + 1) && !world.Dead; r++) world.Batch(batches[i], cut: !after && i == cut && r == rep);
@@ -758,8 +790,11 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         If i => i.Then.Any(c => Any(c, is_)) || i.Else.Any(c => Any(c, is_)),
         While w => w.Body.Any(c => Any(c, is_)),
         Try t => t.Body.Any(c => Any(c, is_)) || t.Catch.Any(c => Any(c, is_)),
+        Elsewhere e => Any(e.Does, is_),
         _ => false,
     };
+
+    static bool ReadsOtherwise(Node n) => Any(n, c => c is Elsewhere or Prose);
 
     static bool HasCommit(Node n) => Any(n, c => c is Commit);
 
@@ -769,6 +804,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
         Ddl => LikeMySql(family) || family is Family.Oracle or Family.Cockroach,
         Begin => LikeMySql(family),
         Flush or Release { Name: "cockroach_restart" } => true,
+        Elsewhere e => Implies(family, e.Does),
         Release => family == Family.Sqlite,
         _ => false,
     };
@@ -813,9 +849,9 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
             var run = 0;
             for (var cut = 0; cut < batches.Length; cut++)
                 for (var rep = 0; rep < batches[cut].Times; rep++, run++)
-                    foreach (var after in new[] { false, true })
+                    foreach (var (after, noEscapes) in batches.Any(b => b.Nodes.Any(ReadsOtherwise)) ? new[] { (false, false), (true, false), (false, true), (true, true) } : [(false, false), (true, false)])
                     {
-                        var (seen, all) = Outcomes(family, batches, cut, rep, after, before);
+                        var (seen, all) = Outcomes(family, batches, cut, rep, after, before, noEscapes);
                         total.cuts++;
                         total.outcomes += seen.Outcomes;
                         if (!all) total.sampled++;
@@ -830,7 +866,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                         {
                             var told = Told(effect, how);
                             var wrong = Wrong(family, told, seen, effect.Certain, how, batches, cut, after ? run + 1 : run, before);
-                            if (settled && wrong == null)
+                            if (settled && wrong == null && !noEscapes)
                             {
                                 var (commits, implied) = (batches[cut].Nodes.Any(HasCommit), batches[cut].Nodes.Any(c => Implies(family, c)));
                                 var exact = how switch
@@ -846,7 +882,7 @@ public sealed class CutRunPropertyTests(ITestOutputHelper output)
                             }
                             if (wrong == null) continue;
                             var failed = string.Join(',', batches.Take(after ? cut + 1 : cut).Select((b, i) => b.Fails ? i + 1 : 0).Where(i => i > 0));
-                            var report = $"{family}, before the run: {before}, {how} in batch {cut + 1}, repetition {rep + 1}, failed: {failed}\n{sql}\ntold '{told}': {wrong}";
+                            var report = $"{family}{(noEscapes ? " with NO_BACKSLASH_ESCAPES" : "")}, before the run: {before}, {how} in batch {cut + 1}, repetition {rep + 1}, failed: {failed}\n{sql}\ntold '{told}': {wrong}";
                             if (worst == null || report.Length < worst.Length) worst = report; // the shortest one is the one to read
                         }
                     }

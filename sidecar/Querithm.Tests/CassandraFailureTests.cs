@@ -399,7 +399,7 @@ public sealed class CassandraFailureTests
 
     /// <summary>§8: a refused certificate names the two ways on, in the run's error and in the editor's dialog.</summary>
     [Theory]
-    [InlineData(TlsCertReason.UntrustedRoot, "the certificate is self-signed or issued by an untrusted authority")]
+    [InlineData(TlsCertReason.UntrustedRoot, "the certificate is self-signed or issued by an untrusted authority, or the server left out its intermediate certificate")]
     [InlineData(TlsCertReason.NameMismatch, "the certificate name does not match the server address")]
     public void A_refused_certificate_names_the_ways_on(TlsCertReason reason, string why)
     {

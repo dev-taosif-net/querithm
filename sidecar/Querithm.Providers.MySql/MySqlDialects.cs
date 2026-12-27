@@ -554,13 +554,16 @@ public class MySqlDataCompare : IDataCompareDialect
 
     public string? QueryRefusal(string sql)
     {
-        var statements = MySqlSplitter.Split(sql).Select(st => st.Tokens.Where(t => !t.IsTrivia).ToList()).Where(c => c.Count > 0 && !(c.Count == 1 && c[0].Text == ";")).ToList();
+        if (MySqlTokenizer.OpenReal(sql) >= 0)
+            return "Servers read a number like 1.5e right before \"--\" differently: to MySQL no comment starts there. Put a space before the comment, or complete the number.";
+        // Each as the server reads it. Under a DELIMITER a statement of the script may hold a ';', which ends it on the server.
+        var statements = MySqlPlans.Statements(sql, MySqlLexMode.Default).Select(st => st.Code).Where(c => c.Exists(t => !t.IsP(";"))).ToList();
         if (statements.Count == 0) return "The query is empty.";
         if (statements.Count > 1) return "A compared query must be exactly one statement.";
         var code = statements[0];
-        while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
+        while (code.Count > 0 && code[^1].IsP(";")) code.RemoveAt(code.Count - 1);
         // Under a DELIMITER of its own a statement may hold others, which the server runs: `select 1 a) q; drop table t; …`.
-        if (code.Count == 0 || code.Any(t => t.IsP(";"))) return "A compared query must be exactly one statement.";
+        if (code.Count == 0 || code.Exists(t => t.IsP(";"))) return "A compared query must be exactly one statement.";
         if (!(code[0].Is("SELECT") || code[0].Is("WITH") || code[0].Is("TABLE") || code[0].Is("VALUES") || code[0].Text == "("))
             return "A compared query must be a SELECT (or TABLE / VALUES).";
         var verb = MySqlLanguageService.Verb(code);
@@ -572,10 +575,15 @@ public class MySqlDataCompare : IDataCompareDialect
     /// <summary>MySQL takes WITH and ORDER BY inside a derived table: only trailing semicolons and comments go.</summary>
     public (string Prefix, string Body) DerivedQuery(string sql)
     {
-        var code = MySqlSplitter.Split(sql).SelectMany(st => st.Tokens).Where(t => !t.IsTrivia).ToList();
-        while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
-        if (code.Count == 0) return ("", sql);
-        return ("", sql[code[0].Offset..(code[^1].Offset + code[^1].Length)]);
+        var query = MySqlSplitter.Split(sql).Find(st => st.Tokens.Exists(t => !t.IsTrivia && t.Text != ";"));
+        if (query == null) return ("", sql);
+        // As a run would send it, with the marks of a versioned comment at its ends. (A ';' of its own: under another DELIMITER.)
+        var last = query.Tokens.FindLast(t => !t.IsTrivia && t.Text != ";");
+        // The closing mark goes with an opening one that is sent: one before query.Start belongs to an earlier statement.
+        var marks = query.Tokens.FindAll(t => t.Offset >= query.Start && t.Kind == MySqlTokenKind.Comment && MySqlTokenizer.IsExecutableMark(sql, t));
+        var next = marks.FindIndex(t => t.Offset > last.Offset);
+        var open = next > 0 && marks[next].Text == "*/" && marks[next - 1].Text != "*/";
+        return ("", sql[query.Start..(last.Offset + last.Length)] + (open ? " */" : ""));
     }
 
     public virtual string IsolationHint =>

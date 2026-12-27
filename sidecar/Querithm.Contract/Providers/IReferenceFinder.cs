@@ -22,7 +22,7 @@ public sealed record RefScan(IReadOnlyList<RefHit> Hits, bool DynamicSql = false
 /// <summary>
 /// What a column rename's review lines read about one view's text (OPEN-ITEMS 2026-12-07), for the given hit offsets.
 /// </summary>
-/// <param name="Items">The hits that are a whole item, with no alias, of any select list (the view's own, a derived table's, a CTE's, a subquery's): where an output column may take the column's name.</param>
+/// <param name="Items">The hits that are a whole item, with no alias, of any select list (the view's own, a derived table's, a CTE's; not a subquery's in an expression, which names no column): where an output column may take the column's name.</param>
 /// <param name="Naming">The hits that are such an item of the first branch of the view's own select list: those name its output columns.</param>
 /// <param name="ColumnList">The view's header lists its columns (<c>CREATE VIEW v (a, b) AS …</c>): they name its output, not the items.</param>
 /// <param name="OrderByAlias">The hits in the ORDER BY of the view's set operation whose name an item of the first branch gives its output column with AS: they name that output column, which the rename leaves as it is.</param>

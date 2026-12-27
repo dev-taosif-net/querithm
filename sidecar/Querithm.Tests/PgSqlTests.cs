@@ -452,6 +452,60 @@ public class PgLanguageServiceTests
         Assert.Contains(open.Destructive, f => f.Rule == "drop");
     }
 
+    const string Atomic = "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql BEGIN ATOMIC INSERT INTO log VALUES (a); SELECT $1 + 1; END";
+
+    // OPEN-ITEMS 2026-12-09: the server takes such a routine only whole, and each of its pieces is still read by itself.
+    [Theory]
+    [InlineData(Atomic + ";", new[] { Atomic })]
+    [InlineData("SELECT 1;\n" + Atomic + ";\nSELECT 2", new[] { "SELECT 1", Atomic, "SELECT 2" })]
+    [InlineData(Atomic + ";" + Atomic, new[] { Atomic, Atomic })]
+    [InlineData("create or replace procedure p() language sql begin atomic /* a ; */ values (1); delete from t where a = 1; end; COMMIT", new[] { "create or replace procedure p() language sql begin atomic /* a ; */ values (1); delete from t where a = 1; end", "COMMIT" })]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC RETURN CASE WHEN 1 = 1 THEN 1 END; END; SELECT 1", new[] { "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC RETURN CASE WHEN 1 = 1 THEN 1 END; END", "SELECT 1" })]
+    // Not put together: no END, another statement in the body, a header that is a whole routine already, no routine at all.
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; SELECT 2", new[] { "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1", "SELECT 2" })]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; DROP TABLE t; END", new[] { "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1", "DROP TABLE t", "END" })]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END WORK; SELECT 1", new[] { "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1", "END WORK", "SELECT 1" })]
+    [InlineData("CREATE FUNCTION f(a int DEFAULT (SELECT begin atomic)) RETURNS int; SELECT 1; END", new[] { "CREATE FUNCTION f(a int DEFAULT (SELECT begin atomic)) RETURNS int", "SELECT 1", "END" })]
+    [InlineData("CREATE VIEW v AS SELECT begin atomic SELECT 1; END", new[] { "CREATE VIEW v AS SELECT begin atomic SELECT 1", "END" })]
+    public void A_routine_with_an_atomic_body_is_sent_whole(string script, string[] sent)
+    {
+        Assert.Equal(sent, Pg.Classify(script).Batches.Select(b => script.Substring(b.StartOffset, b.Length)));
+        Assert.All(sent, s => Assert.Equal(s.Contains("END", StringComparison.OrdinalIgnoreCase) && s.Contains("ATOMIC", StringComparison.OrdinalIgnoreCase), PgRoutineBody.IsOne(s)));
+        // CockroachDB has no such body.
+        Assert.Equal(PgTokenizer.Statements(PgTokenizer.Script(script), cockroach: true).Count, new CockroachDbLanguageService().Classify(script).Batches.Length);
+    }
+
+    [Theory]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC DELETE FROM t; SELECT 1; END; DROP TABLE users", 2, "deleteWithoutWhere", "drop")]
+    [InlineData("CREATE OR REPLACE PROCEDURE p(a int DEFAULT (1)) BEGIN ATOMIC DELETE FROM t; END", 1, "deleteWithoutWhere", null)]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d; END", 1, "deleteWithoutWhere", null)]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC DELETE FROM t", 1, "deleteWithoutWhere", null)]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; DELETE FROM t; END", 1, "deleteWithoutWhere", null)]
+    [InlineData("CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d; END", 1, "deleteWithoutWhere", null)]
+    public void An_atomic_body_is_still_asked_about(string script, int batches, string rule, string? alsoRule)
+    {
+        var c = Pg.Classify(script);
+        Assert.Equal(batches, c.Batches.Length);
+        Assert.Contains(c.Destructive, f => f.Rule == rule);
+        if (alsoRule != null) Assert.Contains(c.Destructive, f => f.Rule == alsoRule);
+    }
+
+    // Npgsql cuts a command at every ';' unless its parameters go by position.
+    [Fact]
+    public void Only_a_routine_with_an_atomic_body_is_sent_with_a_parameter_of_its_own()
+    {
+        var provider = new Querithm.Providers.Postgres.PostgresProvider();
+        using var routine = new Npgsql.NpgsqlCommand(Atomic);
+        provider.AddParameter(routine, new QueryParameter { Name = "$1", Value = "7" }); // the editor may have asked for one
+        provider.PrepareCommand(routine);
+        var only = Assert.Single(routine.Parameters.Cast<Npgsql.NpgsqlParameter>());
+        Assert.Equal(("", NpgsqlTypes.NpgsqlDbType.Integer), (only.ParameterName, only.NpgsqlDbType));
+        using var other = new Npgsql.NpgsqlCommand("SELECT :a, 'BEGIN ATOMIC'");
+        provider.AddParameter(other, new QueryParameter { Name = ":a", Value = "7" });
+        provider.PrepareCommand(other);
+        Assert.Equal("a", Assert.Single(other.Parameters.Cast<Npgsql.NpgsqlParameter>()).ParameterName);
+    }
+
     // OPEN-ITEMS 2026-12-09 (CockroachDB nits (4), pre-existing in the shared splitter): the SELECT of a prepared INSERT is
     // its source, not the next statement.
     [Theory]

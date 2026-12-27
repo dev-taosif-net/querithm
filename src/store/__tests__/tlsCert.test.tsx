@@ -83,7 +83,10 @@ describe("TLS certificate recovery on Connect (TlsCertDialog + connections store
 
   it.each([
     ["cassandra", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
-    ["mySql", null],
+    ["clickHouse", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["mySql", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["tiDb", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["pg", null],
   ] as const)("%s: the dialog that offers Require says who could read the password", async (engine, note) => {
     const cert: TlsCertError = { ...certErr, engine, canTrustCert: false, canSwitchToRequire: true, supportsCaPath: true };
     useProfiles.setState({ profiles: [mssqlProfile({ engine })], groups: [] });

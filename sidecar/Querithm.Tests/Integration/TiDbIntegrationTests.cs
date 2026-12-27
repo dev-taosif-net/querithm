@@ -218,6 +218,20 @@ public sealed class TiDbIntegrationTests
         Assert.Contains(MySqlProvider.TiDbUnderMySqlRefusal, shown);
     }
 
+    /// <summary>As on MySQL (<see cref="MySqlDumpIntegrationTests.A_client_command_in_a_statement_stops_it"/>): the client's <c>\!</c> is no token, and nothing behind it runs.</summary>
+    [IntegrationFact]
+    public async Task A_client_command_in_a_statement_stops_it()
+    {
+        var (h, _, sid) = await OpenAsync();
+        await using var _ = h;
+        await ExecAsync("DROP TABLE IF EXISTS zz_client");
+        await ExecAsync("CREATE TABLE zz_client (id INT)");
+        var (done, _, _) = await Run(h, sid, "SELECT 1 \\! SELECT 'x\n' ; DROP TABLE zz_client; -- '");
+        Assert.Equal(ExecState.Failed, done.State);
+        Assert.Equal(1L, Convert.ToInt64(await ScalarAsync($"SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '{Db}' AND table_name = 'zz_client'")));
+        await ExecAsync("DROP TABLE zz_client");
+    }
+
     [IntegrationFact]
     public async Task Stored_routines_triggers_and_events_are_refused_before_they_run_and_none_are_listed()
     {

@@ -70,6 +70,38 @@ public class ClassifierThirdRoundTests
         Assert.Equal(MySqlPlans.ReadingRefusal, plans.Refusal(text, PlanMode.Estimated));
     }
 
+    /// <summary>
+    /// DELIMITER and its short form <c>\d</c> are one client command: in a comment that some servers skip, both can change where every
+    /// later statement ends, so such a text is read once per version it names.
+    /// </summary>
+    [Theory]
+    [InlineData("/*!80000\nDELIMITER //\n*/ SELECT 1; SELECT 2", 80000, false)]
+    [InlineData("/*!80000\n\\d //\n*/ SELECT 1; SELECT 2", 80000, false)]
+    [InlineData("/*!80000 \\d // */ SELECT 1; SELECT 2", 80000, false)]
+    [InlineData("/*M!100616\nDELIMITER //\n*/ SELECT 1; SELECT 2", 100616, true)]
+    [InlineData("/*M!100616\n\\d //\n*/ SELECT 1; SELECT 2", 100616, true)]
+    [InlineData("/*M!100616 \\d // */ SELECT 1; SELECT 2", 100616, true)]
+    public void A_gated_comment_with_a_delimiter_command_in_either_spelling_changes_the_split(string text, int version, bool maria)
+    {
+        foreach (var tidb in new[] { false, true }) // the MySQL and MariaDB service, and TiDB's
+        {
+            var mode = tidb ? TiDbLanguageService.TiDbMode : MySqlLexMode.Default;
+            Assert.Equal([(maria, (int?)version)], MySqlTokenizer.SplitChangingGates(text, mode));
+            Assert.Contains(MySqlLanguageService.ModesToRead(text, mode), m => m.CodeUpTo == version && m.MariaDb == maria);
+        }
+    }
+
+    /// <summary>Another backslash is no delimiter command. The last one is the first line of a dump of MariaDB, which must not make each version of the dump a reading.</summary>
+    [Theory]
+    [InlineData("/*!80000 + \\N */ SELECT 1")]
+    [InlineData("/*!80000 + '\\d //' */ SELECT 1")]
+    [InlineData("/*M!999999\\- enable the sandbox mode */\nSELECT 1")]
+    public void A_gated_comment_with_another_backslash_changes_no_split(string text)
+    {
+        Assert.Empty(MySqlTokenizer.SplitChangingGates(text, MySqlLexMode.Default));
+        Assert.Empty(MySqlTokenizer.SplitChangingGates(text, TiDbLanguageService.TiDbMode));
+    }
+
     [Fact]
     public void Mysqldump_reads_with_three_readings_only()
     {

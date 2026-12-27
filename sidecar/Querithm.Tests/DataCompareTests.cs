@@ -420,7 +420,7 @@ public class DataCompareTests
     [InlineData("SELECT 1; DROP TABLE t", "one statement")]
     [InlineData("DELIMITER //\nSELECT 1 a) q; COMMIT; DROP TABLE t; SELECT * FROM (SELECT 1 a //", "one statement")]
     [InlineData("\\d //\nSELECT 1 a) q; COMMIT; DROP TABLE t; SELECT * FROM (SELECT 1 a //", "one statement")]
-    [InlineData("DELIMITER //\n; ; //", "one statement")]
+    [InlineData("DELIMITER //\n; ; //", "is empty")]
     public void Mysql_queries_must_be_one_statement(string sql, string? refusal)
     {
         var r = new MySqlDataCompare().QueryRefusal(sql);

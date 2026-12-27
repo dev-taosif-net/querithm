@@ -13,8 +13,13 @@ export const FETCH_ALL_NOTE: Partial<Record<Engine, string>> = { cassandra: "Run
 /**
  * Shown in the connection dialog while the connection is encrypted but the server's certificate is not checked (Phase D8 §8),
  * and beside every button that switches to that after a refused certificate, since most of those connect at once.
- * Cassandra's sign-in sends the password itself, so whoever stands in for the server has it.
+ * Each of these sign-ins gives the password itself to whoever stands in for the server: Cassandra and ClickHouse always send
+ * it, and a MySQL server may ask for it over TLS. PostgreSQL's does not (§13 rule 2: no clear-text password under Require).
  */
+const PASSWORD_IN_THE_MIDDLE = "With Require, the certificate is not checked, so someone in the middle can read the password and every result.";
 export const UNCHECKED_CERTIFICATE_NOTE: Partial<Record<Engine, string>> = {
-  cassandra: "With Require, the certificate is not checked, so someone in the middle can read the password and every result.",
+  cassandra: PASSWORD_IN_THE_MIDDLE,
+  clickHouse: PASSWORD_IN_THE_MIDDLE,
+  mySql: PASSWORD_IN_THE_MIDDLE,
+  tiDb: PASSWORD_IN_THE_MIDDLE,
 };

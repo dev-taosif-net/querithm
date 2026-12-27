@@ -1,5 +1,6 @@
 using Querithm.Contract;
 using Querithm.Intelligence.Cassandra;
+using Querithm.Intelligence.PgSql;
 
 namespace Querithm.Tests;
 
@@ -92,6 +93,45 @@ public class CqlHeadTests
         var edited = script[..half] + "\n" + script[half..];
         Assert.InRange(half - new CqlHead(id, edited, half + 1).From.Offset, 0, CqlHead.Apart + 200);
         Assert.InRange(half - new CqlHead(id, edited, edited.Length).From.Offset, 0, CqlHead.Apart + 200);
+        CqlHead.Forget(id);
+    }
+
+    /// <summary>Read piece by piece, a cut in the middle of a string, a comment, a word or a batch changes nothing.</summary>
+    [Fact]
+    public void A_script_read_in_pieces_is_read_as_a_whole()
+    {
+        var random = new Random(20261226);
+        for (var round = 0; round < 40; round++)
+        {
+            var text = string.Concat(Enumerable.Range(0, 300).Select(_ => random.Next(12) == 0 ? Typed[random.Next(Typed.Length)] : Pieces[random.Next(Pieces.Length)]));
+            foreach (var piece in new[] { random.Next(1, 40), random.Next(40, 6_000) })
+            {
+                var id = "head-" + Guid.NewGuid();
+                foreach (var cursor in new[] { random.Next(text.Length + 1), text.Length })
+                    Assert.Equal(Fresh(text, cursor), Shown(CqlCompletion.Cursor.At(id, text, cursor, piece: piece)));
+                CqlHead.Forget(id);
+            }
+        }
+    }
+
+    /// <summary>OPEN-ITEMS 2026-12-24: a script that takes longer than the time a request has started again with each one.</summary>
+    [Fact]
+    public void What_was_read_when_the_time_ran_out_is_kept()
+    {
+        var script = string.Concat(Enumerable.Range(0, 60_000).Select(i => $"INSERT INTO shop.orders (customer_id, status) VALUES ({i}, 'open');\n")) + "USE logs;\nSELECT ";
+        var id = "head-" + Guid.NewGuid();
+        CqlCompletion.Cursor? read = null;
+        // Twice the time with each request; one of them is long enough for a part of it and too short for all.
+        var kept = false;
+        for (var ms = 1; read == null; ms *= 2)
+        {
+            using var time = new CancellationTokenSource(ms);
+            using var _ = Tier2Cancellation.Use(time.Token);
+            try { read = CqlCompletion.Cursor.At(id, script, script.Length); }
+            catch (OperationCanceledException) { kept |= new CqlHead(id, script, script.Length).From.Offset > 0; }
+        }
+        Assert.True(kept);
+        Assert.Equal(Fresh(script, script.Length), Shown(read));
         CqlHead.Forget(id);
     }
 

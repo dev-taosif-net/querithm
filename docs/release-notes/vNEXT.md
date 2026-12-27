@@ -6,6 +6,7 @@ Please read first
 - **A tab without a database never runs in another tab's database anymore.** Before, a tab with no database chosen could get a connection that another tab had switched to its own database.
 - **What you set in one tab no longer reaches another tab.** This covers a schema, a session option or a temporary table. Before, a tab could get a connection as another tab had left it, and a change could go to a table in the wrong schema. If the connection behind your tab has to be replaced, set such options again.
 - **A grid edit is refused when the table was replaced after its rows were read.** The message says why. Run the query again and make the change there.
+- **Querithm no longer downloads missing certificates while it connects.** On a Windows PC that has never met the root certificate of your cloud server, a connection with *Verify full* can now be refused. If that happens, choose the provider's CA file in the connection. This does not concern MySQL without a CA file, or SQL Server and Oracle without an SSH tunnel.
 
 New database: Apache Cassandra
 
@@ -63,6 +64,8 @@ Editor and results
 - **Format now reads more scripts:** text written as `n'…'`, Oracle text such as `q'[…]'` over several lines, and quoted names that go over a line end. Before, it refused them.
 - **Format understands more operators,** such as `//` in DuckDB and `<->` in Oracle and PostgreSQL extensions, and array slices with spaces like `b[lo : hi]`. Before, it could split an operator in two.
 - **MySQL: scripts that change the delimiter with `\d //` now run**, as they do with `DELIMITER //`.
+- **MySQL, MariaDB and TiDB: a comment that only some server versions run (`/*!80000 … */`) now reaches the server as you wrote it.** A script that ends a statement inside such a comment is refused, and the message says why.
+- **PostgreSQL: you can create routines with a `BEGIN ATOMIC … END` body.**
 - **Enter adds a `*` only inside a comment.** Before, it could also add one in a multiplication over two lines.
 - **The comment commands leave comments that the server runs alone** (hints and `/*! … */`).
 - **After an edit, a click on a change bar opens Compare with server at the right change.** Before, it could open at one beside it.
@@ -97,4 +100,8 @@ Security
 - **A password inside an error message is now hidden in many more cases**, also when it has spaces, quotes or signs in it, or when two passwords stand side by side.
 - **A password written between dollar quotes is hidden in errors and logs too.**
 - **Passwords are now hidden in more places of the query history**, on every database: in an INSERT, in JSON and in a function call, for columns with names such as password, passwd or secret.
+- **Passwords typed in more ways are hidden in the history too**, for example in Oracle's `CONNECT user/password`.
+- **Production safety: Querithm asks about more statements that a comment, a quote, a number or a `DELIMITER` line used to hide**, also in plans and in compared queries. Before, a DROP behind such a text could run without a question.
+- **MySQL and MariaDB: when the connection has a CA file, the server's certificate is checked before your password is sent.**
+- **MySQL, TiDB and ClickHouse: the connection dialog now warns that *Require* does not check who receives your password.**
 - **A server name that holds a user name and password (`user:password@server`) is refused.** Before, the password was saved with the connection as plain text. **If you have such a connection, edit it:** enter the name and the password in their own fields and save. Until then the old password stays in Querithm's local file.

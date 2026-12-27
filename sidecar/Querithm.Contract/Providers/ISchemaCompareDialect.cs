@@ -387,7 +387,7 @@ public interface ISchemaCompareDialect : IRenameScripts
     /// <summary>
     /// A saved module's script that the engine's classifier splits but that is one statement of the engine's own (a
     /// PostgreSQL 14+ SQL-standard body, BEGIN ATOMIC … END, whose ';' the classifier splits at). Only the saved-file check
-    /// asks; the editor and the migration's run still split it, so each piece is classified and guarded on its own.
+    /// asks; in the editor and the migration's run each piece is still classified and guarded on its own.
     /// </summary>
     bool ModuleIsOneStatement(string script) => false;
 

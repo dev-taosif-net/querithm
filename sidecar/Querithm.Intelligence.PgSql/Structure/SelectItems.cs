@@ -69,7 +69,7 @@ public static class SelectItems
 
     /// <summary>
     /// The select-list facts a column rename's review lines read (OPEN-ITEMS 2026-12-07, see
-    /// <c>Querithm.Contract.Providers.SelectListFacts</c>): items of any select list, items that name the output (the first
+    /// <c>Querithm.Contract.Providers.SelectListFacts</c>): items of any select list (but a subquery's in an expression), items that name the output (the first
     /// branch of the statement's own list), a view header's column list, and set operation ORDER BY items whose name the
     /// first branch gives an output column with AS.
     /// </summary>
@@ -87,7 +87,7 @@ public static class SelectItems
             {
                 var first = i;
                 while (first >= 2 && P(toks, first - 1, ".") && IsIdent(toks[first - 2])) first -= 2;
-                if (StartsItem(toks, first - 1))
+                if (StartsItem(toks, first - 1) && !InExpressionSubquery(toks, first))
                 {
                     items.Add(toks[i].Offset);
                     if (InOutputQuery(toks, first) && InFirstBranch(toks, first)) naming.Add(toks[i].Offset);
@@ -100,6 +100,33 @@ public static class SelectItems
             }
         }
         return (items, naming, ViewNamesColumns(toks), orderByAlias);
+    }
+
+    /// <summary>Words before a "(" whose query gives a value: no engine reads a derived table there.</summary>
+    static readonly HashSet<string> BeforeValue = new([
+        "IN", "EXISTS", "ANY", "SOME", "SELECT", "WHERE", "AND", "OR", "NOT", "ON", "HAVING", "CASE", "WHEN", "THEN", "ELSE", "BETWEEN", "LIKE",
+    ], Words);
+
+    /// <summary>
+    /// The item stands in a query used as a value: <c>(SELECT max(x) …)</c> in a select list, <c>IN (SELECT …)</c>,
+    /// <c>= (SELECT …)</c>. Its select list names no column of the query around it. In doubt the answer is no.
+    /// </summary>
+    static bool InExpressionSubquery(IReadOnlyList<PgToken> toks, int at)
+    {
+        var depth = 0;
+        for (var q = at - 1; q >= 0 && !P(toks, q, ";"); q--)
+        {
+            if (P(toks, q, ")")) depth++;
+            else if (P(toks, q, "("))
+            {
+                if (depth > 0) { depth--; continue; }
+                if (q == 0 || !(W(toks, q + 1, "SELECT") || W(toks, q + 1, "WITH"))) continue;
+                var b = toks[q - 1];
+                if (b.Kind == PgTokenKind.Word ? BeforeValue.Contains(b.Text) : b.Text is "=" or "<" or ">" or "<=" or ">=" or "<>" or "!=" or "+" or "-" or "*" or "/" or "||" || (b.Text == "," && StartsItem(toks, q - 1)))
+                    return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>An identifier's name without its quotes (`x`, "x", [x]).</summary>

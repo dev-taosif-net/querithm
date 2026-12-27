@@ -428,15 +428,10 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public IReadOnlyList<string> CodeTokens(string text) => PgTokenizer.Tokenize(text).Where(t => !t.IsTrivia).Select(t => t.Text).ToList();
 
     /// <summary>
-    /// CREATE [OR REPLACE] FUNCTION / PROCEDURE … BEGIN ATOMIC … END [;], as pg_get_functiondef writes a SQL-standard body:
-    /// the header, BEGIN ATOMIC at depth 0 with a statement after it, and END as the last word. Fails closed: anything
-    /// else is the classifier's to split. A statement hidden between BEGIN ATOMIC and the last END is not hidden where it
-    /// matters: the run splits the module at each ';' (PgSplitter, and Npgsql again), so each piece is classified and
-    /// guarded, and the first piece fails before it — a body's statements each end in ';', so a body that is not empty is
-    /// still open in the first piece (a syntax error). An empty body (BEGIN ATOMIC END) would close it there, so it is
-    /// refused: it is one batch anyway, and never needs this. The first piece is read with the splitter itself, which also
-    /// splits before a statement keyword without a ';': BEGIN ATOMIC and a body token must be in it, so a header that is
-    /// already a whole function (RETURN 1, AS '…') with statements after it is refused.
+    /// CREATE [OR REPLACE] FUNCTION / PROCEDURE … BEGIN ATOMIC … END [;], as pg_get_functiondef writes a SQL-standard body, and
+    /// nothing after it. The run asks <see cref="PgRoutineBody"/> too, so what passes here is sent as one command, in which the
+    /// server takes no second statement; on CockroachDB, which has no such body, its first piece fails. An END that is the last
+    /// word is not enough: <c>…; END; GRANT …; END</c> is a routine, a GRANT and a COMMIT (review 2026-12-26).
     /// </summary>
     public bool ModuleIsOneStatement(string script) =>
         OneRoutine(script, standardStrings: true) && (!script.Contains('\\') || OneRoutine(script, standardStrings: false));
@@ -477,25 +472,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         return depth == 0 ? null : "not one expression when strings are read with backslash escapes";
     }
 
-    bool OneRoutine(string script, bool standardStrings)
-    {
-        var code = PgTokenizer.Tokenize(script, standardStrings).Where(t => !t.IsTrivia).ToList();
-        while (code.Count > 0 && code[^1].Text == ";") code.RemoveAt(code.Count - 1);
-        if (code.Count < 6 || !code[0].Is("CREATE") || !code[^1].Is("END")) return false;
-        var at = code[1].Is("OR") && code[2].Is("REPLACE") ? 3 : 1;
-        if (!code[at].Is("FUNCTION") && !code[at].Is("PROCEDURE")) return false;
-        // The first statement as the run will split it: it must hold the body's BEGIN ATOMIC and a token of the body.
-        var first = PgTokenizer.Statements(PgTokenizer.Tokenize(script, standardStrings)).FirstOrDefault()?.Where(t => !t.IsTrivia).ToList() ?? [];
-        var depth = 0;
-        for (var i = 0; i + 1 < first.Count; i++)
-        {
-            if (first[i].Text == "(") depth++;
-            else if (first[i].Text == ")" && --depth < 0) return false;
-            else if (depth == 0 && first[i].Is("BEGIN") && first[i + 1].Is("ATOMIC"))
-                return i + 2 < first.Count && !first[i + 2].Is("END") && first[i + 2].Text != ";";
-        }
-        return false;
-    }
+    static bool OneRoutine(string script, bool standardStrings) => PgRoutineBody.IsOne(PgTokenizer.Tokenize(script, standardStrings));
 
     public string NormalizeExpression(string expression)
     {

@@ -327,6 +327,9 @@ public class SchemaFileChecksTests
 
     [Theory]
     [InlineData("CREATE FUNCTION s.m() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; DROP TABLE users;")] // END is not last
+    [InlineData("CREATE FUNCTION s.m() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; GRANT ALL ON ALL TABLES IN SCHEMA public TO PUBLIC; SELECT 1; END")] // END is last, and the routine's came before it
+    [InlineData("CREATE FUNCTION s.m() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; INSERT INTO t VALUES (1); END;")]
+    [InlineData("CREATE FUNCTION s.m() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; GRANT ALL ON t TO PUBLIC; END")] // no statement of a body
     [InlineData("CREATE FUNCTION s.m() RETURNS int LANGUAGE sql AS 'select 1'; DROP TABLE users; END")] // no BEGIN ATOMIC body
     [InlineData("CREATE VIEW s.m AS SELECT 1; BEGIN ATOMIC; END")] // not a routine
     [InlineData("CREATE FUNCTION s.m() RETURNS int LANGUAGE sql; DROP TABLE users; BEGIN ATOMIC SELECT 1; END")] // a statement before the body

@@ -67,8 +67,43 @@ public sealed class DuckDbLanguageService : IDialectService
 
     public Redaction RedactSecrets(string text) =>
         SecretRedaction.MayContainSecrets(text, SecretSyntax)
-            ? SecretRedaction.Apply(text, PgRedaction.Tokens(DuckDbTokenizer.Tokenize(text)), SecretSyntax)
+            ? SecretRedaction.Apply(text, TypedSecrets(text, PgRedaction.Tokens(DuckDbTokenizer.Tokenize(text))), SecretSyntax)
             : new Redaction(text, []);
+
+    /// <summary>
+    /// The values of a <c>CREATE SECRET</c>'s list that stand in no single quotes, <c>SECRET "x"</c> and <c>KEY_ID x</c>, each as
+    /// one string up to the quote that closes it, the next blank, comma or bracket.
+    /// </summary>
+    static List<RedactToken> TypedSecrets(string text, List<RedactToken> t)
+    {
+        var list = new List<RedactToken>(t.Count);
+        var brackets = -1; // open ones since CREATE SECRET; -1: not in one
+        for (var i = 0; i < t.Count; i++)
+        {
+            list.Add(t[i]);
+            if (t[i].IsP(";")) brackets = -1;
+            else if (t[i].Is("CREATE"))
+            {
+                var j = i + 1;
+                while (j < t.Count && (t[j].Is("OR") || t[j].Is("REPLACE") || t[j].Is("PERSISTENT") || t[j].Is("TEMPORARY") || t[j].Is("TEMP"))) j++;
+                brackets = j < t.Count && t[j].Is("SECRET") ? 0 : -1;
+            }
+            else if (brackets >= 0 && t[i].IsP("(")) brackets++;
+            else if (brackets > 0 && t[i].IsP(")")) brackets--;
+            if (brackets != 1 || !t[i].Named || !(t[i - 1].IsP("(") || t[i - 1].IsP(",")) || !SecretRedaction.NamesSecret(t[i].Name, SecretSyntax)
+                || i + 1 >= t.Count || t[i + 1].Kind is not (RedactTokenKind.QuotedName or RedactTokenKind.Word or RedactTokenKind.Number)
+                || t[i + 1].Is("GETENV") && i + 2 < t.Count && t[i + 2].IsP("(")) continue; // SECRET getenv('X') names no secret
+            int from = t[i + 1].Offset, to = from + t[i + 1].Length, last = i + 1;
+            if (t[last].Kind != RedactTokenKind.QuotedName)
+                while (to < text.Length && !char.IsWhiteSpace(text[to]) && text[to] is not (',' or ')' or ';')) to++;
+            while (last + 1 < t.Count && t[last + 1].Offset < to) last++;
+            to = Math.Max(to, t[last].Offset + t[last].Length); // a string that begins inside it
+            var value = text[from..to];
+            list.Add(new RedactToken(RedactTokenKind.String, from, to - from, value.StartsWith('"') ? value : "\"" + value + "\"", ""));
+            i = last;
+        }
+        return list;
+    }
 
     public Classification Classify(string text)
     {

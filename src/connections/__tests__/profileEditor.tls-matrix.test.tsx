@@ -73,7 +73,7 @@ const OFFERED: Record<"mssql" | "pg" | "mySql" | "cassandra", TlsMode[]> = {
   mySql: ["default", "verifyCa", "require", "prefer", "disable"],
   cassandra: ["default", "verifyCa", "require", "disable"],
 };
-/** Said under Cassandra's Require only (§8 of the plan): its sign-in sends the password itself. */
+/** Said under Require where whoever stands in for the server gets the password itself: not on PostgreSQL. */
 const IN_THE_MIDDLE = "With Require, the certificate is not checked, so someone in the middle can read the password and every result.";
 
 const info = (engine: Engine, locations: EngineInfo["locations"] = ["server"]): EngineInfo => ({
@@ -156,7 +156,7 @@ describe("TLS matrix: the rendered Encryption row (new profile)", () => {
     expectSummary(text, tone);
     expect(!!caBox()).toBe(ca);
     expect(!!screen.queryByText(/cross the network as plain text/)).toBe(text === PLAIN || text === FALLBACK);
-    expect(!!screen.queryByText(IN_THE_MIDDLE)).toBe(engine === "cassandra" && mode === "require");
+    expect(!!screen.queryByText(IN_THE_MIDDLE)).toBe((engine === "cassandra" || engine === "mySql") && mode === "require");
     expect(!!screen.queryByText(/server certificate is not validated/)).toBe(engine === "mssql" && trust);
     // Folded, the row still says it.
     await userEvent.click(row());

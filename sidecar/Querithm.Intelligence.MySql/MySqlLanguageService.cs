@@ -72,9 +72,12 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     /// <summary>
     /// The text reads the same in every reading: it holds no <c>\</c> and no <c>"</c>, the only characters ANSI_QUOTES and
-    /// NO_BACKSLASH_ESCAPES read differently, and no version-gated executable comment (a server may skip it).
+    /// NO_BACKSLASH_ESCAPES read differently, no executable comment that a server may skip (a version-gated one, or
+    /// TiDB's that names a feature), and no number that MySQL reads on into a comment's dashes.
     /// </summary>
-    public static bool ReadsTheSameInEveryMode(string text) => text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text);
+    public static bool ReadsTheSameInEveryMode(string text) =>
+        text.IndexOf('\\') < 0 && text.IndexOf('"') < 0 && !MySqlTokenizer.HasGatedComment(text) && !MySqlTokenizer.NamesTiDbFeature(text)
+        && MySqlTokenizer.OpenReal(text) < 0;
 
     /// <summary>
     /// The readings that can differ from <paramref name="mode"/>'s on this text, <paramref name="mode"/> first: only a
@@ -83,7 +86,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// </summary>
     /// <param name="everyVersion">
     /// Read every version the text's gated comments name, also when none of them changes the split (plans; the classifier
-    /// reads those per statement instead, see <see cref="StatementGateReadings"/>).
+    /// reads those per statement instead, see <see cref="ClassifyAll"/>).
     /// </param>
     public static IEnumerable<MySqlLexMode> ModesToRead(string text, MySqlLexMode mode, bool everyVersion = false)
     {
@@ -96,7 +99,10 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         foreach (var m in AllModes)
             if (!(m.AnsiQuotes == mode.AnsiQuotes && m.NoBackslashEscapes == mode.NoBackslashEscapes)
                 && (backslash || m.NoBackslashEscapes == mode.NoBackslashEscapes) && (doubleQuote || m.AnsiQuotes == mode.AnsiQuotes))
-                bases.Add(m with { TiDb = mode.TiDb }); // Phase D7: a TiDB reading stays one in every sql_mode
+                bases.Add(m with { TiDb = mode.TiDb, TiDbFeatures = mode.TiDbFeatures }); // Phase D7: a TiDB reading stays one in every sql_mode
+        // A TiDB that knows the features the text names, and one that knows none. Asked of each text that is read, so of the one a
+        // PREPARE literal holds too: '/*T!\[x] …' names a feature only once it is unescaped (review 2026-12-26).
+        if (mode.TiDb && mode.TiDbFeatures && MySqlTokenizer.NamesTiDbFeature(text)) bases.AddRange(bases.ConvertAll(m => m with { TiDbFeatures = false }));
         yield return mode;
         foreach (var m in bases)
         {
@@ -119,6 +125,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// </summary>
     static IEnumerable<MySqlLexMode> GateReadings(string text, MySqlLexMode m, bool perVersion)
     {
+        if (m.TiDb && text.Contains("/*M!", StringComparison.Ordinal)) yield return m.TiDbGates;
         yield return m with { CodeUpTo = 0, MariaDb = false };
         yield return m with { CodeUpTo = 0, MariaDb = true };
         if (!perVersion) yield break;
@@ -138,25 +145,6 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     }
 
     /// <summary>
-    /// The statements of <paramref name="text"/> in reading <paramref name="m"/> that hold gated comments, each with the
-    /// gate readings of its own text: one per version it names. With no gated comment that changes the split, every
-    /// reading splits the text the same way, so mixing run and skipped gates can only change a statement from within —
-    /// and a statement is read once per version it holds, not the whole text once per version in it.
-    /// </summary>
-    static IEnumerable<(int Start, int End, IReadOnlyList<MySqlLexMode> Readings)> StatementGateReadings(string text, MySqlLexMode m)
-    {
-        foreach (var st in MySqlSplitter.Split(text, m))
-        {
-            if (st.Tokens.Count == 0) continue;
-            var start = st.Tokens[0].Offset;
-            var end = st.Tokens[^1].Offset + st.Tokens[^1].Length;
-            var part = text[start..end];
-            if (!MySqlTokenizer.HasGatedComment(part)) continue;
-            yield return (start, end, [.. GateReadings(part, m, perVersion: true)]);
-        }
-    }
-
-    /// <summary>
     /// Completion audit 2026-11-25, S1: the session's sql_mode decides whether <c>\</c> escapes a quote and whether
     /// <c>"…"</c> is a string or a name, and the classifier does not know it — the session may have set it, or the server's
     /// default may. Read with backslash escapes, <c>SELECT 'a\'; DROP TABLE t; -- '</c> is one SELECT; a server with
@@ -172,7 +160,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         // One memo per top-level call (the reading is synchronous, so it stays on this thread).
         var outer = t_dynamicMemo == null;
         if (outer) t_dynamicMemo = [];
-        try { return ClassifyAll(text, _mode, 0, false); }
+        try { return ClassifyAll(text, _mode, 0, false, sent: true); }
         finally { if (outer) t_dynamicMemo = null; }
     }
 
@@ -194,21 +182,25 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// or EXECUTE IMMEDIATE literal holds is read this way too, not in its statement's reading only — its unescaped
     /// <c>/\*!99999 WHERE 1 */</c> is a gated comment the outer text never showed.
     /// </summary>
-    static Classification ClassifyAll(string text, MySqlLexMode primaryMode, int depth, bool flagReadingChanges)
+    static Classification ClassifyAll(string text, MySqlLexMode primaryMode, int depth, bool flagReadingChanges, bool sent = false)
     {
         var lineAt = LineIndex(text);
         var mayMisread = !ReadsTheSameInEveryMode(text);
         // A SET of sql_mode matters only where \ or " is (a gated comment alone adds readings, not this finding: every
         // mysqldump file sets SQL_MODE inside /*!40101 … */).
         var modeMatters = flagReadingChanges || SqlModeMatters(text);
-        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth);
-        if (!mayMisread) return primary;
+        // The batches are the primary reading's, and only the text of the call itself is sent in batches (a prepared text is
+        // sent whole). A batch with something of the client's in it reads otherwise to the server, in the primary reading too: a
+        // string that starts on a line of the client's ends with it only in the script.
+        var primarySeams = depth == 0 ? new MySqlSplitter.Seams() : null;
+        var primary = ClassifyIn(text, primaryMode, lineAt, modeMatters, depth, sent, primarySeams);
+        if (!mayMisread && (primarySeams == null || Array.TrueForAll(primary.Batches, b => primarySeams.Hold(b.StartOffset, b.Length)))) return primary;
         var findings = primary.Destructive.ToList();
         var seen = new HashSet<(string, int, string)>(findings.Select(Key));
         var refusal = primary.Refusal;
         var ddl = primary.HasDdl;
         bool begins = primary.BeginsTransaction, ends = primary.EndsTransaction;
-        void Merge(Classification other, MySqlLexMode mode)
+        void Merge(Classification other, MySqlLexMode mode, bool asSent = false)
         {
             refusal ??= other.Refusal;
             ddl |= other.HasDdl;
@@ -217,33 +209,61 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
             ends |= other.EndsTransaction;
             foreach (var f in other.Destructive)
                 if (seen.Add(Key(f)))
-                    findings.Add(f with { Description = f.Description + OtherReading(mode) });
+                    findings.Add(f with { Description = f.Description + (asSent ? SentReading : OtherReading(mode)) });
+        }
+        // The gated comments of one part, read by itself once per version it names.
+        void ReadGates(int start, int end, MySqlLexMode m)
+        {
+            var part = text[start..end];
+            if (!MySqlTokenizer.HasGatedComment(part)) return;
+            int PartLine(int offset) => lineAt(start + offset);
+            foreach (var gate in GateReadings(part, m, perVersion: true)) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth, alone: true), gate);
+            var (mysql, maria) = MySqlTokenizer.GateVersions(part);
+            if ((mysql.Count > MaxGateVersions || maria.Count > MaxGateVersions) && seen.Add(("unparsed", lineAt(start), "")))
+                findings.Add(new DestructiveFinding
+                {
+                    Rule = "unparsed", Statement = "", Line = lineAt(start), Column = 1,
+                    Description = $"A statement holds version-gated comments of more than {MaxGateVersions} versions; Querithm read only the first, so it could not be checked for destructive statements.",
+                });
         }
         var readings = ModesToRead(text, primaryMode).ToList();
+        var alone = new HashSet<(int, MySqlLexMode)>(); // read by itself with its comments as code, and in every version it names
         foreach (var mode in readings)
         {
-            if (mode == primaryMode) continue;
-            Merge(ClassifyIn(text, mode, lineAt, modeMatters, depth), mode);
+            var first = mode == primaryMode; // read above
+            var seams = first ? primarySeams : depth == 0 ? new MySqlSplitter.Seams() : null;
+            if (!first) Merge(ClassifyIn(text, mode, lineAt, modeMatters, depth, seams: seams), mode);
+            // The server gets each batch by itself. In this reading of the whole text a comment or a string before it may run on
+            // into it and hide what the server will run (review 2026-12-26), so it is read as it is sent too.
+            foreach (var b in primary.Batches)
+            {
+                if (seams == null || seams.Hold(b.StartOffset, b.Length) || alone.Contains((b.Index, mode with { CodeUpTo = int.MaxValue, MariaDb = false }))) continue;
+                var part = text.Substring(b.StartOffset, b.Length);
+                if (!first && ReadsTheSameInEveryMode(part)) continue; // as the primary reading, which comes first, reads it
+                Merge(ClassifyIn(part, mode, offset => lineAt(b.StartOffset + offset), modeMatters, depth, alone: true), mode, asSent: first);
+                if (!mode.AllCode) continue;
+                ReadGates(b.StartOffset, b.StartOffset + b.Length, mode);
+                alone.Add((b.Index, mode));
+            }
         }
         // Gates that change no split: each statement that holds some is read once per version it names (C1).
         if (MySqlTokenizer.HasGatedComment(text))
             foreach (var m in readings.Where(r => r.AllCode))
             {
                 if (MySqlTokenizer.SplitChangingGates(text, m).Count > 0) continue; // read per version above
-                foreach (var (start, end, gates) in StatementGateReadings(text, m))
-                {
-                    var part = text[start..end];
-                    int PartLine(int offset) => lineAt(start + offset);
-                    foreach (var gate in gates) Merge(ClassifyIn(part, gate, PartLine, modeMatters, depth), gate);
-                    var (mysql, maria) = MySqlTokenizer.GateVersions(part);
-                    if ((mysql.Count > MaxGateVersions || maria.Count > MaxGateVersions) && seen.Add(("unparsed", lineAt(start), "")))
-                        findings.Add(new DestructiveFinding
-                        {
-                            Rule = "unparsed", Statement = "", Line = lineAt(start), Column = 1,
-                            Description = $"A statement holds version-gated comments of more than {MaxGateVersions} versions; Querithm read only the first, so it could not be checked for destructive statements.",
-                        });
-                }
+                // With no gated comment that changes the split, every reading splits the text the same way, so mixing run and
+                // skipped gates can only change a statement from within: it is read once per version it holds, not the whole
+                // text once per version in it.
+                foreach (var st in MySqlSplitter.Split(text, m))
+                    if (st.Tokens.Count > 0) ReadGates(st.Tokens[0].Offset, st.Tokens[^1].Offset + st.Tokens[^1].Length, m);
             }
+        if (!primaryMode.TiDb && MySqlTokenizer.OpenReal(text) is var open and >= 0 && seen.Add(("unparsed", lineAt(open), "")))
+            findings.Add(new DestructiveFinding
+            {
+                Rule = "unparsed", Statement = "", Line = lineAt(open), Column = 1,
+                Description = "MySQL does not start a comment at \"--\" right behind a number like 1.5e: it reads a minus, and what follows can run. "
+                    + "Querithm could not check this text for destructive statements. Put a space before the comment, or complete the number.",
+            });
         if (TooManyGates(text))
             findings.Add(new DestructiveFinding
             {
@@ -331,6 +351,8 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
 
     static string OtherReading(MySqlLexMode mode) => (mode.AnsiQuotes, mode.NoBackslashEscapes) switch
     {
+        _ when mode.TiDb && !mode.TiDbFeatures => OtherReading(mode with { TiDbFeatures = true }) + " It reads this way on a TiDB without the features that the /*T![feature] … */ comments name: it skips them.",
+        _ when mode.TiDb && mode == mode.TiDbGates => OtherReading(mode with { CodeUpTo = int.MaxValue }) + " It reads this way on TiDB, which runs every /*!NNNNN … */ comment and skips MariaDB's /*M! … */.",
         _ when !mode.AllCode => OtherReading(mode with { CodeUpTo = int.MaxValue, MariaDb = false })
             + (mode.CodeUpTo == 0
                 ? $" It reads this way on {(mode.MariaDb ? "MariaDB" : "MySQL")} when the server skips the version-gated comments (/*!NNNNN … */, /*M! … */)."
@@ -341,8 +363,19 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         _ => " The text reads this way with the server's default sql_mode (no ANSI_QUOTES or NO_BACKSLASH_ESCAPES).",
     };
 
+    const string SentReading = " The server reads it this way: it gets this statement by itself and knows no command of the mysql client (DELIMITER, \\!, source …).";
+
+    const string CutGateRefusal =
+        "A comment that servers run (/*! … */, /*!NNNNN … */, /*M! … */, /*T! … */) holds the end of a statement here, or is never closed. "
+        + "Querithm sends each statement on its own, without the rest of the comment, so a server could run something else than the script says. "
+        + "Give each statement its own comment and put the semicolon after it: /*!80000 DROP TABLE a */;";
+
     /// <param name="flagReadingChanges">Report <c>readingChanged</c>: only when the text has characters the readings differ on.</param>
-    static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth)
+    /// <param name="sent">The batches of this reading are what the server gets.</param>
+    /// <param name="seams">Takes where this reading stands between two statements.</param>
+    /// <param name="alone">The text is one batch, read as the server gets it: without the client's DELIMITER, so a routine is one statement to its end.</param>
+    static Classification ClassifyIn(string text, MySqlLexMode mode, Func<int, int> lineAt, bool flagReadingChanges, int depth, bool sent = false,
+        MySqlSplitter.Seams? seams = null, bool alone = false)
     {
         var nesting = 0; // SET STATEMENT … FOR / ANALYZE / EXPLAIN ANALYZE inside each other
         var destructive = new List<DestructiveFinding>();
@@ -350,10 +383,11 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
         string? refusal = null, use = null;
         bool ddl = false, begins = false, ends = false;
         var prepared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var st in MySqlSplitter.Split(text, mode))
+        foreach (var st in MySqlSplitter.Split(text, mode, alone ? "" : ";", seams))
         {
             var code = st.Tokens.Where(t => !t.IsTrivia).ToList();
             if (code.Count == 0) continue;
+            if (sent && st.CutsGate) refusal ??= CutGateRefusal;
             // Token lines count from where each statement was tokenized: lines are taken from offsets in the whole text.
             var startLine = lineAt(st.Start);
             batches.Add(new BatchInfo

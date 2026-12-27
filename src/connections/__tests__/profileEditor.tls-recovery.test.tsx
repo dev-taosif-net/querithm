@@ -229,7 +229,10 @@ describe("ProfileEditor: TLS certificate recovery on Test and Save & Connect", (
 
   it.each([
     ["cassandra", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
-    ["mySql", null],
+    ["clickHouse", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["mySql", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["tiDb", "With Require, the certificate is not checked, so someone in the middle can read the password and every result."],
+    ["pg", null],
   ] as const)("%s: the offer to switch to Require says who could read the password, before it connects", async (engine, note) => {
     m.rpc.mockResolvedValue({
       ok: false, error: "cert not verified", elapsedMs: 10, notes: [],

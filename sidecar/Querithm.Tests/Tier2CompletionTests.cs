@@ -624,15 +624,20 @@ public class Tier2CompletionTests(ITestOutputHelper output)
     public void Incremental_lexing_matches_a_full_lex()
     {
         var rnd = new Random(7);
-        string[] pieces = ["'", "--", "/*", "*/", "\n", " ", "[", "]", "N'", "x", "@", "#", "(", ")", ";", "GO", "\"", "1.5e", "SELECT ", "END"];
+        string[] pieces = ["'", "--", "/*", "*/", "\n", " ", "[", "]", "N'", "x", "@", "#", "(", ")", ";", "GO", "\"", "1.5e", "SELECT ", "END", "$", ".", "5"];
         var text = BigProc(out _)[..20_000] + "\n-- tail comment\nSELECT 'a''b', [c]]d], N'x' /* nested /* c */ */ FROM t;";
         var lexed = SqlLexer.Lex(text);
+        var typed = 0;
+        foreach (var (before, after) in new[] { ("$.", "$.5"), ("$", "$5"), ("$5", "$5D"), ("$1 DROP", "$1DROP") })
+            Assert.Equal(SqlLexer.Lex(after).Tokens, SqlLexer.LexIncremental(before, SqlLexer.Lex(before), after).Tokens);
         for (var i = 0; i < 400; i++)
         {
-            var at = rnd.Next(text.Length + 1);
+            // Every other edit is made right behind the one before, as somebody types.
+            var at = i % 2 == 0 ? rnd.Next(text.Length + 1) : typed;
             var cut = rnd.Next(4) == 0 ? Math.Min(rnd.Next(1, 40), text.Length - at) : 0;
             var ins = rnd.Next(3) == 0 ? "" : pieces[rnd.Next(pieces.Length)];
             var next = text.Remove(at, cut).Insert(at, ins);
+            typed = at + ins.Length;
             var inc = SqlLexer.LexIncremental(text, lexed, next);
             var full = SqlLexer.Lex(next);
             Assert.Equal(full.Tokens, inc.Tokens);
@@ -640,6 +645,38 @@ public class Tier2CompletionTests(ITestOutputHelper output)
             text = next;
             lexed = inc;
         }
+    }
+
+    // OPEN-ITEMS 2026-12-26: `$1DROP TABLE emp` was one word, so a verdict read again after a run did not see the DROP.
+    [Fact]
+    public void Words_are_the_ones_that_ScriptDom_reads()
+    {
+        static string[] Words(string sql) => SqlLexer.Lex(sql).Tokens.Where(t => t.Kind == TK.Word).Select(t => sql.Substring(t.Start, t.Length)).ToArray();
+        Assert.Equal(["SELECT", "AS", "a", "DROP", "TABLE", "emp"], Words("SELECT 1 AS a, $1DROP TABLE emp"));
+        Assert.Equal(["OUTPUT", "$action", "$identity"], Words("OUTPUT $action, $identity, $1.5, $.5, $1"));
+        // As SQL Server 2022 reads them; ScriptDom takes $1E for a number.
+        Assert.Equal(["CASE", "WHEN", "THEN", "END", "e5"], Words("CASE WHEN 1 = 1 THEN $1END, $1e5"));
+        string[] pieces =
+        [
+            "$1", "$1.5", "$.5", "$12.", "$0", "$action", "1", "1.5", ".5", "1e5", "1.5E-3", "0x1F", "DROP", "TABLE", "emp", "e5", "x", "_a", "#t", "@v",
+            "N'x'", "'s'", "[q]", "\"d\"", ",", "(", ")", "-", "+", "=", ";", " ", " ", " ", "\n",
+        ];
+        var rnd = new Random(11);
+        var failed = new List<string>();
+        for (var i = 0; i < 20_000; i++)
+        {
+            var parts = Enumerable.Range(0, rnd.Next(2, 7)).Select(_ => pieces[rnd.Next(pieces.Length)]).ToList();
+            for (var k = parts.Count - 1; k > 0; k--)
+                if (parts[k - 1] is ['$', '0' or '1' or '.', ..] && parts[k][0] is 'e' or '1' or '0' or '.') parts.Insert(k, " ");
+            var text = string.Concat(parts);
+            var parser = new Microsoft.SqlServer.TransactSql.ScriptDom.TSql170Parser(true);
+            var theirs = parser.GetTokenStream(new StringReader(text), out var errors)
+                .Where(t => t.TokenType == Microsoft.SqlServer.TransactSql.ScriptDom.TSqlTokenType.Identifier || t.IsKeyword()).Select(t => (t.Offset, t.Text)).ToList();
+            // $action and its like are words here, and pseudo columns to ScriptDom.
+            var ours = SqlLexer.Lex(text).Tokens.Where(t => t.Kind == TK.Word && text[t.Start] != '$').Select(t => (t.Start, text.Substring(t.Start, t.Length))).ToList();
+            if (errors.Count == 0 && !theirs.SequenceEqual(ours)) failed.Add($"{text.Replace("\n", "\\n")}   server [{string.Join(" ", theirs.Select(t => t.Text))}] here [{string.Join(" ", ours.Select(t => t.Item2))}]");
+        }
+        Assert.True(failed.Count == 0, $"{failed.Count}:\n" + string.Join("\n", failed.OrderBy(f => f.Length).Take(60)));
     }
 
     // ------------------------------------------------------------------ performance (§14 metrics 5 and 6)

@@ -111,6 +111,9 @@ public sealed class TiDbProvider : MySqlProvider, IDbProvider
 
     protected internal override string? RefuseServer(string serverVersion) => ServerRefusal(serverVersion);
 
+    /// <summary>TiDB has no such proof, so its certificate is always checked before the sign-in.</summary>
+    protected override bool ServerMayProveItsCertificate => false;
+
     public override string? ValidateProfile(Profile p) => base.ValidateProfile(p) ?? SshRefusal(p, OperatingSystem.IsMacOS());
 
     /// <summary>

@@ -1,9 +1,11 @@
 using Querithm.Contract;
 using Querithm.Intelligence.Cassandra;
+using Querithm.Intelligence.PgSql;
 
 namespace Querithm.Tests;
 
 /// <summary>Phase D8, S6: after an edit the live checks read a CQL script again only around it (<see cref="CqlOutline"/>), and know the same.</summary>
+[Collection("lang-caches")] // A script that another test reads meanwhile can push the one that was kept out of the cache.
 public class CqlOutlineTests
 {
     static readonly string[] Pieces =
@@ -75,6 +77,58 @@ public class CqlOutlineTests
         }
         CqlOutline.Forget("goes-on");
         CqlOutline.Forget("goes-on-fresh");
+    }
+
+    /// <summary>Read piece by piece, a cut in the middle of a string, a comment, a word or a batch changes nothing.</summary>
+    [Fact]
+    public void A_script_read_in_pieces_is_read_as_a_whole()
+    {
+        var random = new Random(20261226);
+        for (var round = 0; round < 40; round++)
+        {
+            var text = string.Concat(Enumerable.Range(0, 300).Select(_ => random.Next(12) == 0 ? Typed[random.Next(Typed.Length)] : Pieces[random.Next(Pieces.Length)]));
+            CqlOutline.Forget("whole");
+            var whole = Shown(CqlOutline.Of("whole", text));
+            foreach (var piece in new[] { random.Next(1, 40), random.Next(40, 6_000) })
+            {
+                CqlOutline.Forget("pieces");
+                Assert.Equal(whole, Shown(CqlOutline.Of("pieces", text, piece)));
+            }
+        }
+        CqlOutline.Forget("whole");
+        CqlOutline.Forget("pieces");
+    }
+
+    /// <summary>OPEN-ITEMS 2026-12-24: a script that takes longer than the time a request has started again with each one. Edited in between, in the part that is read or in the rest, it goes on too.</summary>
+    [Fact]
+    public void What_was_read_when_the_time_ran_out_is_kept()
+    {
+        var script = string.Concat(Enumerable.Range(0, 60_000).Select(i => $"INSERT INTO shop.orders (customer_id, status) VALUES ({i}, 'open');\n"));
+        foreach (var edit in new[] { -1, 40, script.Length - 40 })
+        {
+            var id = "outline-" + Guid.NewGuid();
+            var (text, kept, edited) = (script, false, false);
+            CqlOutline? read = null;
+            // Twice the time with each request; one of them is long enough for a part of it and too short for all.
+            for (var ms = 1; read == null; ms *= 2)
+            {
+                using var time = new CancellationTokenSource(ms);
+                using var _ = Tier2Cancellation.Use(time.Token);
+                try { read = CqlOutline.Of(id, text); }
+                catch (OperationCanceledException)
+                {
+                    kept |= CqlOutline.Holds(id);
+                    if (!kept || edited || edit < 0) continue;
+                    (text, edited) = (text[..edit] + "\nUSE logs;\n" + text[edit..], true);
+                }
+            }
+            Assert.True(kept);
+            Assert.Same(read, CqlOutline.Of(id, text)); // asked first: two texts of this size nearly fill the cache, so a third may push it out
+            CqlOutline.Forget("fresh");
+            Assert.Equal(Shown(CqlOutline.Of("fresh", text)), Shown(read));
+            CqlOutline.Forget(id);
+        }
+        CqlOutline.Forget("fresh");
     }
 
     /// <summary>The lexer lists a hundred errors and no more; the statements behind them are still told apart.</summary>

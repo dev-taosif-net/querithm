@@ -80,7 +80,7 @@ public sealed partial class TSqlReferenceFinder
 
     /// <summary>
     /// The select-list facts of a view's text (OPEN-ITEMS 2026-12-07, see <see cref="SelectListFacts"/>), on the ScriptDom AST:
-    /// the hits that are a bare unaliased item of any query's select list, those of the first branch of the view's own query,
+    /// the hits that are a bare unaliased item of any query's select list (but a subquery's in an expression), those of the first branch of the view's own query,
     /// whether the view lists its columns, and the set operation ORDER BY hits whose name the first branch gives with an alias.
     /// </summary>
     public SelectListFacts? SelectList(string text, IReadOnlyCollection<int> offsets) => offsets.Count == 0
@@ -139,6 +139,9 @@ public sealed partial class TSqlReferenceFinder
             Found.Add(node);
             base.ExplicitVisit(node);
         }
+
+        /// <summary>Also IN (…), EXISTS (…) and ANY (…): what it selects is a value, and names no column of the query around it.</summary>
+        public override void ExplicitVisit(ScalarSubquery node) { }
     }
 
     /// <summary>

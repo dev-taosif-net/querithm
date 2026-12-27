@@ -9,6 +9,7 @@ using Microsoft.Data.SqlClient;
 using MySqlConnector;
 using Npgsql;
 using Querithm.Contract;
+using Querithm.Contract.Providers;
 using Querithm.Core.Ssh;
 using Querithm.Providers.MySql;
 using Querithm.Providers.Postgres;
@@ -118,14 +119,16 @@ public sealed class ProviderTlsHardeningTests : IDisposable
     [Theory]
     [InlineData("db.example.test", true)]
     [InlineData("attacker.example", false)]
-    public async Task Postgres_verify_full_through_a_forward_checks_the_real_host_name(string certName, bool accepted)
+    [InlineData("xn--bcher-kva.test", true, "bücher.test")]
+    [InlineData("xn--bcher-kva.test", false, "bucher.test")]
+    public async Task Postgres_verify_full_through_a_forward_checks_the_real_host_name(string certName, bool accepted, string host = "db.example.test")
     {
         var (ca, caPath) = Certificates.Ca(_dir);
         using var _ = ca;
         using var leaf = Certificates.Issued(ca, certName);
         await using var server = FakePg.Start(leaf, auth: 0);
         var pg = new PostgresProvider();
-        var (routed, note) = pg.RouteThrough(P(Engine.Pg, TlsMode.VerifyFull, ca: caPath), "127.0.0.1", server.Port);
+        var (routed, note) = pg.RouteThrough(P(Engine.Pg, TlsMode.VerifyFull, host, caPath), "127.0.0.1", server.Port);
         Assert.Null(note);
         try
         {
@@ -158,18 +161,106 @@ public sealed class ProviderTlsHardeningTests : IDisposable
     [InlineData("db.example.test", true, true)]
     [InlineData("attacker.example", true, false)]
     [InlineData("db.example.test", false, false)] // a private CA without the CA file: not in the system store
-    public async Task Mysql_verify_full_through_a_forward_checks_the_real_host_name(string certName, bool withCaFile, bool accepted)
+    [InlineData("xn--bcher-kva.test", true, true, "bücher.test")]
+    [InlineData("xn--bcher-kva.test", true, false, "bucher.test")]
+    public async Task Mysql_verify_full_through_a_forward_checks_the_real_host_name(string certName, bool withCaFile, bool accepted, string host = "db.example.test")
     {
         var (ca, caPath) = Certificates.Ca(_dir);
         using var _ = ca;
         using var leaf = Certificates.Issued(ca, certName);
         await using var server = FakeMySql.Start(leaf);
         var my = new MySqlProvider();
-        var (routed, note) = my.RouteThrough(P(Engine.MySql, ca: withCaFile ? caPath : null), "127.0.0.1", server.Port);
+        var (routed, note) = my.RouteThrough(P(Engine.MySql, host: host, ca: withCaFile ? caPath : null), "127.0.0.1", server.Port);
         Assert.Null(note);
         Assert.Equal(MySqlSslMode.VerifyFull, new MySqlConnectionStringBuilder(my.BuildConnectionString(routed, "pw", null)).SslMode);
         await Assert.ThrowsAnyAsync<Exception>(() => my.OpenAsync(routed, "pw", null, null, CancellationToken.None)); // the fake ends after the login packet
         Assert.Equal(accepted, server.SawLoginOverTls);
+    }
+
+    /// <summary>
+    /// The driver signs in before it says that a certificate failed, so a server in the middle could ask for the password itself
+    /// (found 2026-12-26). MariaDB's proof by password needs that; a CA file and TiDB do not.
+    /// </summary>
+    [Theory]
+    [InlineData(Engine.MySql, TlsMode.Default, "file", "localhost", null)]
+    [InlineData(Engine.MySql, TlsMode.VerifyCa, "file", "attacker.example", null)]
+    [InlineData(Engine.TiDb, TlsMode.Default, "file", "localhost", null)]
+    [InlineData(Engine.MySql, TlsMode.Default, "file", "attacker.example", TlsCertReason.NameMismatch)]
+    [InlineData(Engine.MySql, TlsMode.Default, "other", "localhost", TlsCertReason.UntrustedRoot)]
+    [InlineData(Engine.MySql, TlsMode.VerifyCa, "other", "localhost", TlsCertReason.UntrustedRoot)]
+    [InlineData(Engine.TiDb, TlsMode.Default, "other", "localhost", TlsCertReason.UntrustedRoot)]
+    [InlineData(Engine.TiDb, TlsMode.Default, "none", "localhost", TlsCertReason.UntrustedRoot)]
+    [InlineData(Engine.TiDb, TlsMode.VerifyCa, "none", "localhost", TlsCertReason.UntrustedRoot)]
+    public async Task A_certificate_that_fails_ends_the_connection_before_the_sign_in(Engine engine, TlsMode mode, string caFile, string certName, TlsCertReason? refused)
+    {
+        var (ca, caPath) = Certificates.Ca(_dir);
+        using var _ = ca;
+        var (other, otherPath) = Certificates.Ca(_dir);
+        using var __ = other;
+        using var leaf = Certificates.Issued(ca, certName);
+        await using var server = FakeMySql.Start(leaf);
+        MySqlProvider provider = engine == Engine.TiDb ? new TiDbProvider() : new MySqlProvider();
+        var profile = P(engine, mode, "localhost", caFile switch { "file" => caPath, "other" => otherPath, _ => null }) with { Port = server.Port };
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(profile, "pw", null, null, CancellationToken.None)); // the fake ends after the login packet
+        Assert.Equal(refused == null, server.SawLoginOverTls);
+        Assert.Equal(refused, provider.ClassifyTlsCertificateError(ex, profile)?.Reason);
+        if (refused != null) Assert.Contains("its TLS certificate could not be verified", Assert.Single(provider.TranslateException(ex)).Message);
+    }
+
+    /// <summary>
+    /// The driver looks at the CA file where the system does not trust the certificate, and where the system does it asks under
+    /// Verify full whether the certificate was revoked. Querithm's check keeps to both. (No CA answers for a test's
+    /// certificate, so "was it revoked" is refused here.)
+    /// </summary>
+    [Theory]
+    [InlineData(TlsMode.Default, "file", SslPolicyErrors.RemoteCertificateChainErrors, true)]
+    [InlineData(TlsMode.Default, "other", SslPolicyErrors.RemoteCertificateChainErrors, false)]
+    [InlineData(TlsMode.Default, "file", SslPolicyErrors.None, false)]
+    [InlineData(TlsMode.VerifyCa, "file", SslPolicyErrors.None, true)]
+    [InlineData(TlsMode.VerifyCa, "other", SslPolicyErrors.None, true)]
+    public void A_ca_file_takes_nothing_from_the_systems_check(TlsMode mode, string caFile, SslPolicyErrors system, bool accepted)
+    {
+        var (ca, caPath) = Certificates.Ca(_dir);
+        using var _ = ca;
+        var (other, otherPath) = Certificates.Ca(_dir);
+        using var __ = other;
+        using var leaf = Certificates.Issued(ca, "localhost");
+        foreach (var (engine, provider) in new[] { (Engine.MySql, new MySqlProvider()), (Engine.TiDb, new TiDbProvider()) })
+            Assert.Equal(accepted, provider.CertificateCheck(P(engine, mode, "localhost", caFile == "file" ? caPath : otherPath), _ => { })!(this, leaf, null, system));
+    }
+
+    /// <summary>What the connection dialog says under Require (<c>engineNotes.ts</c>): the server may ask for the password itself, and gets it.</summary>
+    [Theory]
+    [InlineData(Engine.MySql)]
+    [InlineData(Engine.TiDb)]
+    public async Task Mysql_gives_the_password_to_whoever_answers_under_require(Engine engine)
+    {
+        var (ca, _) = Certificates.Ca(_dir);
+        using var __ = ca;
+        using var leaf = Certificates.Issued(ca, "attacker.example");
+        await using var server = FakeMySql.Start(leaf, asksForPassword: true);
+        MySqlProvider provider = engine == Engine.TiDb ? new TiDbProvider() : new MySqlProvider();
+        await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(P(engine, TlsMode.Require, "localhost") with { Port = server.Port }, "pw-of-the-test", null, null, CancellationToken.None));
+        Assert.Equal("pw-of-the-test\0", server.Password);
+    }
+
+    /// <summary>A certificate holds a name outside ASCII in its xn-- form (ClickHouse, Cassandra, Oracle through a tunnel, and MySQL).</summary>
+    [Theory]
+    [InlineData("xn--bcher-kva.test", "bücher.test", true)]
+    [InlineData("xn--bcher-kva.test", "BÜCHER.test", true)]
+    [InlineData("xn--bcher-kva.test", "xn--bcher-kva.test", true)]
+    [InlineData("*.xn--bcher-kva.test", "db.bücher.test", true)]
+    [InlineData("xn--bcher-kva.test", "bucher.test", false)]
+    [InlineData("xn--bcher-kva.test", "bu\u0308cher.test", true)] // the same letter, written as two
+    [InlineData("xn--bcher-kva.test", "bücher.test.", true)]
+    [InlineData("db.example.test", "ü..test", false)] // no host name at all
+    public void Verify_full_knows_a_name_outside_ascii(string certName, string host, bool accepted)
+    {
+        var (ca, caPath) = Certificates.Ca(_dir);
+        using var _ = ca;
+        using var leaf = Certificates.Issued(ca, certName);
+        Assert.Equal(accepted ? null : TlsCertReason.NameMismatch,
+            ServerCertificate.Problem(leaf, null, SslPolicyErrors.RemoteCertificateNameMismatch, CertificateRule.ChainAndName, host, ServerCertificate.Roots(caPath)));
     }
 
     [Fact]
@@ -179,7 +270,7 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         Assert.Equal("db.example.test", MySqlProvider.TunnelTlsHost(P(Engine.MySql, host: "127.0.0.1") with { Options = opt }));
         Assert.Null(MySqlProvider.TunnelTlsHost(P(Engine.MySql, host: "db.other.example") with { Options = opt }));
         Assert.Null(MySqlProvider.TunnelTlsHost(P(Engine.MySql, TlsMode.Require, host: "127.0.0.1") with { Options = opt }));
-        Assert.Throws<InvalidOperationException>(() => MySqlProvider.VerifyFullFor("db.example.test", Path.Combine(_dir, "missing.pem")));
+        Assert.Throws<InvalidOperationException>(() => new MySqlProvider().CertificateCheck(P(Engine.MySql, ca: Path.Combine(_dir, "missing.pem")), _ => { }));
     }
 
     [Fact]
@@ -428,10 +519,13 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         Task _run = Task.CompletedTask;
         public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
         public volatile bool SawLoginOverTls;
+        /// <summary>What came back when the server asked for the password in clear text.</summary>
+        public volatile string? Password;
+        bool _asksForPassword;
 
-        public static FakeMySql Start(X509Certificate2 cert)
+        public static FakeMySql Start(X509Certificate2 cert, bool asksForPassword = false)
         {
-            var f = new FakeMySql();
+            var f = new FakeMySql { _asksForPassword = asksForPassword };
             f._listener.Start();
             f._run = Task.Run(() => f.Serve(cert));
             return f;
@@ -450,6 +544,9 @@ public sealed class ProviderTlsHardeningTests : IDisposable
                 await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions { ServerCertificate = cert }, ct);
                 await ReadPacket(tls, ct); // HandshakeResponse41, over TLS
                 SawLoginOverTls = true;
+                if (!_asksForPassword) return;
+                await WritePacket(tls, 3, [0xfe, .. "mysql_clear_password\0"u8], ct);
+                Password = Encoding.UTF8.GetString(await ReadPacket(tls, ct));
             }
             catch (Exception) { /* the client hung up, or refused the certificate */ }
         }
@@ -480,11 +577,13 @@ public sealed class ProviderTlsHardeningTests : IDisposable
             await s.FlushAsync(ct);
         }
 
-        static async Task ReadPacket(Stream s, CancellationToken ct)
+        static async Task<byte[]> ReadPacket(Stream s, CancellationToken ct)
         {
             var header = new byte[4];
             await s.ReadExactlyAsync(header, ct);
-            await s.ReadExactlyAsync(new byte[header[0] | (header[1] << 8) | (header[2] << 16)], ct);
+            var body = new byte[header[0] | (header[1] << 8) | (header[2] << 16)];
+            await s.ReadExactlyAsync(body, ct);
+            return body;
         }
 
         public async ValueTask DisposeAsync()

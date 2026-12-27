@@ -3,7 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Security;
 using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
+using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using MySqlConnector;
 using Querithm.Contract;
@@ -96,7 +96,7 @@ public class MySqlProvider : IDbProvider
 
     /// <summary>
     /// The driver dials the forward on 127.0.0.1; VerifyFull still checks the certificate against the real server name
-    /// (PT5-4) through <see cref="VerifyFullFor"/>, set on the connection in <see cref="OpenAsync"/>.
+    /// (PT5-4) through <see cref="CertificateCheck"/>, set on the connection in <see cref="OpenAsync"/>.
     /// </summary>
     public (Profile Profile, string? Note) RouteThrough(Profile p, string host, int port)
     {
@@ -116,51 +116,60 @@ public class MySqlProvider : IDbProvider
         MapSsl(p.TlsMode) == MySqlSslMode.VerifyFull && p.Options?.GetValueOrDefault(TunnelTlsHostOption) is { Length: > 0 } h
             && IPAddress.TryParse(p.Host, out var ip) && IPAddress.IsLoopback(ip) ? h : null;
 
+    /// <summary>MariaDB 11.4 and later proves its own certificate with the password, and the driver is the one that knows how.</summary>
+    protected virtual bool ServerMayProveItsCertificate => true;
+
     /// <summary>
-    /// VerifyFull for a server dialled under another name: the chain must lead to a trusted root (the profile's CA file
-    /// when one is set, else the system's) for a server-auth certificate, and the certificate must be issued for
-    /// <paramref name="host"/>. MySqlConnector calls a connection's callback only in Required mode (it then trusts the
-    /// callback alone), so <see cref="OpenAsync"/> pairs the two.
+    /// The certificate check that Querithm makes in the driver's place, or null where the driver's own has to do. MySqlConnector
+    /// checks a certificate at once only in Required mode, through the connection's callback. Under Verify full and Verify CA it
+    /// signs in first, whatever the certificate, for MariaDB's proof by password: a server in the middle asks for the password
+    /// itself, and gets it (measured with 2.6.2: every mode, with and without a CA file). So Querithm checks wherever that proof
+    /// is not needed: the profile names a CA file, the server is no MariaDB, or the name is another one than the driver dials.
+    /// What is left is in OPEN-ITEMS (2026-12-26).
     /// </summary>
-    internal static RemoteCertificateValidationCallback VerifyFullFor(string host, string? caPath)
+    /// <param name="refused">Hears why the certificate was refused.</param>
+    internal RemoteCertificateValidationCallback? CertificateCheck(Profile p, Action<TlsCertReason> refused)
     {
-        X509Certificate2Collection? roots = null;
-        if (!string.IsNullOrEmpty(caPath))
-        {
-            roots = [];
-            try
-            {
-                roots.ImportFromPemFile(caPath);
-                if (roots.Count == 0) roots.Add(X509CertificateLoader.LoadCertificateFromFile(caPath)); // DER
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
-            {
-                throw new InvalidOperationException($"The CA file {Path.GetFileName(caPath)} could not be read as a certificate: {ex.Message}", ex);
-            }
-        }
+        var mode = MapSsl(p.TlsMode);
+        if (mode is not (MySqlSslMode.VerifyFull or MySqlSslMode.VerifyCA)) return null;
+        var realHost = TunnelTlsHost(p);
+        if (realHost == null && string.IsNullOrEmpty(p.CaPath) && ServerMayProveItsCertificate) return null;
+        var rule = mode == MySqlSslMode.VerifyFull ? CertificateRule.ChainAndName : CertificateRule.Chain;
+        var roots = ServerCertificate.Roots(p.CaPath);
         return (_, certificate, chain, errors) =>
         {
-            if (certificate == null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) return false;
-            using var leaf = new X509Certificate2(certificate);
-            if (roots == null)
-            {
-                // SslStream built the chain against the system store; only the name (127.0.0.1) is expected to mismatch.
-                if ((errors & SslPolicyErrors.RemoteCertificateChainErrors) != 0) return false;
-            }
-            else
-            {
-                using var custom = new X509Chain();
-                custom.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-                custom.ChainPolicy.CustomTrustStore.AddRange(roots);
-                custom.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-                custom.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1")); // server authentication
-                if (chain != null)
-                    foreach (var e in chain.ChainElements) custom.ChainPolicy.ExtraStore.Add(e.Certificate);
-                if (!custom.Build(leaf)) return false;
-            }
-            return leaf.MatchesHostname(host);
+            // The driver's rule: the CA file is for a certificate that the system does not trust, and one that it trusts must not
+            // be revoked under Verify full (which its Required mode does not ask). Through a tunnel only the CA file counts.
+            var bySystem = realHost == null && (errors & SslPolicyErrors.RemoteCertificateChainErrors) == 0;
+            var problem = ServerCertificate.Problem(certificate, chain, errors, rule, realHost, bySystem ? null : roots);
+            if (problem == null && bySystem && rule == CertificateRule.ChainAndName && !IsNotRevoked(certificate!, chain, null)) problem = TlsCertReason.Other;
+            if (problem is { } reason) refused(reason);
+            return problem == null;
         };
     }
+
+    /// <summary>The CA says that the certificate is still good. One it does not answer for is refused, as the driver does.</summary>
+    /// <param name="roots">For the tests: the trusted CAs instead of the system's.</param>
+    internal static bool IsNotRevoked(X509Certificate certificate, X509Chain? handshake, X509Certificate2Collection? roots)
+    {
+        using var leaf = new X509Certificate2(certificate);
+        using var chain = ServerCertificate.ChainFor(handshake, ServerCertificate.HandshakePolicy(X509RevocationMode.Online));
+        if (roots != null)
+        {
+            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+            chain.ChainPolicy.CustomTrustStore.AddRange(roots);
+        }
+        return chain.Build(leaf);
+    }
+
+    /// <summary>A refusal of <see cref="CertificateCheck"/> in the words that <see cref="TlsCertificateClassifier"/> reads.</summary>
+    static AuthenticationException Refused(TlsCertReason reason, Exception inner) => new("The server's certificate was refused before the sign-in: " + reason switch
+    {
+        TlsCertReason.NameMismatch => "RemoteCertificateNameMismatch",
+        TlsCertReason.Expired => "NotTimeValid",
+        TlsCertReason.UntrustedRoot => "RemoteCertificateChainErrors",
+        _ => "certificate could not be verified",
+    }, inner);
 
     static MySqlSslMode MapSsl(TlsMode m) => m switch
     {
@@ -243,7 +252,7 @@ public class MySqlProvider : IDbProvider
         }
         if (k.Has("Server") && FailoverNote(b.Server) is { } failover) notes.Add(failover);
         if (k.Has("SSL CA") && !string.IsNullOrEmpty(b.SslCa))
-            notes.Add($"SslCa={b.SslCa}: the server's certificate is checked against the CA file {b.SslCa} instead of the system's trusted CAs; remove it unless you know that file is your server's CA.");
+            notes.Add($"SslCa={b.SslCa}: the server's certificate may come from the CA file {b.SslCa} as well as from the system's trusted CAs; remove it unless you know that file is your server's CA.");
         int? PortOf() => b.Port == 3306 ? null : (int)b.Port;
         // A field the string does not name keeps the editor's value (as PostgreSQL and SQL Server do); a new server
         // without a port takes the default one.
@@ -450,12 +459,10 @@ public class MySqlProvider : IDbProvider
     public virtual async Task<DbConnection> OpenAsync(Profile profile, string? secret, string? database, FileGrant? file, CancellationToken ct)
     {
         var connectionString = BuildConnectionString(profile, secret, database);
-        RemoteCertificateValidationCallback? verify = null;
-        if (TunnelTlsHost(profile) is { } realHost)
+        TlsCertReason? refused = null;
+        var verify = CertificateCheck(profile, reason => refused = reason);
+        if (verify != null)
         {
-            // Through an SSH forward: VerifyFull against the real name (PT5-4). The callback does the whole check
-            // (VerifyFullFor); MySqlConnector consults it only in Required mode.
-            verify = VerifyFullFor(realHost, profile.CaPath);
             var b = new MySqlConnectionStringBuilder(connectionString) { SslMode = MySqlSslMode.Required };
             b.Remove("SslCa");
             connectionString = b.ConnectionString;
@@ -479,9 +486,10 @@ public class MySqlProvider : IDbProvider
             }
             return c;
         }
-        catch
+        catch (Exception ex)
         {
             await c.DisposeAsync().ConfigureAwait(false);
+            if (refused is { } reason && !ct.IsCancellationRequested) throw Refused(reason, ex);
             throw;
         }
     }

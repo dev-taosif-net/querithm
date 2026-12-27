@@ -397,7 +397,7 @@ public sealed class MySqlPlans : IPlanProvider
 {
     public const string WriteRefusal = "An actual plan runs the statement, and MySQL / MariaDB cannot always undo it (DDL commits, some tables are not transactional): only SELECT and TABLE statements get one. Use the estimated plan.";
 
-    public const string ReadingRefusal = "This text reads differently depending on the server's settings or version (a backslash or double quote under some sql_mode, a version-gated /*!…*/ comment, or an optimizer hint), so the server could split it into statements Querithm did not check, and a plan sends the text to the server. Plan a text without what changes the split.";
+    public const string ReadingRefusal = "This text reads differently depending on the server's settings or version (a backslash or double quote under some sql_mode, a version-gated /*!…*/ comment, an optimizer hint, or a number like 1.5e right before \"--\"), so the server could split it into statements Querithm did not check, and a plan sends the text to the server. Plan a text without what changes the split.";
 
     public const string DelimiterRefusal = "A statement here holds a semicolon under a client DELIMITER. The server knows no DELIMITER: it would run what follows the semicolon as a statement of its own instead of planning it. Plan the statements one at a time, without DELIMITER.";
 
@@ -414,7 +414,7 @@ public sealed class MySqlPlans : IPlanProvider
         var actual = mode == PlanMode.Actual;
         var baseline = Statements(sql, MySqlLexMode.Default);
         if (baseline.Any(st => st.Code.Any(t => t.IsP(";")))) return DelimiterRefusal;
-        if (baseline.Any(st => Hint(sql, st.Tokens))) return ReadingRefusal;
+        if (baseline.Any(st => Hint(sql, st.Tokens)) || MySqlTokenizer.OpenReal(sql) >= 0) return ReadingRefusal;
         // Fourth round (C1): a plan reads the text once per server version its gated comments name, also where none of
         // them changes the split (`/*!99999 SELECT 1 */ /*!80000 DELETE FROM t */` is a DELETE on MySQL 8); past the
         // readings' bound the text gets no plan.
@@ -435,8 +435,23 @@ public sealed class MySqlPlans : IPlanProvider
 
     static bool Hint(string sql, List<MySqlToken> tokens) => tokens.Exists(t => MySqlTokenizer.HintEndsElsewhere(sql, t));
 
-    static List<(int Start, int End, List<MySqlToken> Tokens, List<MySqlToken> Code)> Statements(string sql, MySqlLexMode mode) =>
-        MySqlSplitter.Split(sql, mode).Select(st => (st.Start, st.End, st.Tokens, Code: st.Tokens.Where(t => !t.IsTrivia).ToList())).Where(x => x.Code.Count > 0).ToList();
+    /// <summary>
+    /// The statements of the text, each read as the server gets it: by itself, where something of the client's (a DELIMITER that
+    /// is also a command, a <c>\!</c> line) or a comment before it makes the whole text read otherwise (review 2026-12-26).
+    /// </summary>
+    internal static List<(int Start, int End, List<MySqlToken> Tokens, List<MySqlToken> Code)> Statements(string sql, MySqlLexMode mode)
+    {
+        var seams = new MySqlSplitter.Seams();
+        var result = new List<(int, int, List<MySqlToken>, List<MySqlToken>)>();
+        foreach (var st in MySqlSplitter.Split(sql, mode, seams: seams))
+        {
+            var tokens = seams.Hold(st.Start, st.End - st.Start) ? st.Tokens
+                : MySqlSplitter.Split(sql[st.Start..st.End], mode, delimiter: "").SelectMany(s => s.Tokens).Select(t => t with { Offset = t.Offset + st.Start }).ToList();
+            var code = tokens.Where(t => !t.IsTrivia).ToList();
+            if (code.Count > 0) result.Add((st.Start, st.End, tokens, code));
+        }
+        return result;
+    }
 
     public async Task<PlanResult> GetPlanAsync(DbConnection c, string sql, PlanMode mode, CancellationToken ct)
     {

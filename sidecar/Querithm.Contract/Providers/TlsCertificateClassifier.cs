@@ -74,7 +74,7 @@ public static class TlsCertificateClassifier
     /// <summary>Short plain-English phrase for <paramref name="reason"/>.</summary>
     public static string ReasonPhrase(TlsCertReason reason) => reason switch
     {
-        TlsCertReason.UntrustedRoot => "the certificate is self-signed or issued by an untrusted authority",
+        TlsCertReason.UntrustedRoot => "the certificate is self-signed or issued by an untrusted authority, or the server left out its intermediate certificate",
         TlsCertReason.NameMismatch => "the certificate name does not match the server address",
         TlsCertReason.Expired => "the certificate has expired or is not yet valid",
         _ => "the server's certificate failed validation",
