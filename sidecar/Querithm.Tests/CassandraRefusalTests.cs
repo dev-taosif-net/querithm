@@ -119,6 +119,10 @@ public sealed class CassandraRefusalTests
         var ok = new Profile { Id = "p", Name = "c", Engine = Engine.Cassandra, Host = "db.example.test", Auth = AuthKind.Password, Username = "u" };
         Assert.Null(ProfileRules.Check(ok, p));
         Assert.Null(ProfileRules.Check(ok with { Username = "" }, p)); // D9: a server without sign-in
+        Assert.Null(ProfileRules.Check(ok with { Auth = AuthKind.None }, p));
+        Assert.Equal([AuthKind.Password, AuthKind.None], p.Traits.AuthKinds);
+        foreach (var auth in Enum.GetValues<AuthKind>().Except([AuthKind.Password, AuthKind.Sql, AuthKind.None]))
+            Assert.Equal("Cassandra signs in with a user name and password, or without a sign-in.", ProfileRules.Check(ok with { Auth = auth }, p)?.Message);
         Assert.Null(ProfileRules.Check(ok with { Host = "::1" }, p));
         foreach (var host in new[] { "node1,node2", "node1, node2", "node1 node2", "node1;node2" })
             Assert.Equal("Querithm connects to one node. Enter one address.", ProfileRules.Check(ok with { Host = host }, p)?.Message);

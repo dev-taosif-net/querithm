@@ -17,10 +17,11 @@ import { openDiffEditor } from "../editor/diffEditors";
 import { languageFor } from "../editor/editors";
 import { knownEngine } from "../engines";
 import {
-  buildRows, CLASS_BADGE, exportModelKey, CLASS_FILTERS, counts, defaultSelection, filterItems, itemName, renameKey, sideReady, sideTitle, swapSides, whitespaceOnly,
+  buildRows, CLASS_BADGE, exportModelKey, CLASS_FILTERS, counts, defaultSelection, filterItems, itemName, renameKey, sameSide, sideReady, sideTitle, swapSides, whitespaceOnly,
   type ClassFilter, type CompareTabParams, type GroupBy, type SideState,
 } from "./schemaCompare";
 import { exportSchemaModel, pickSchemaFile, sideParams } from "./compareActions";
+import { databasePrompt, useSideServer } from "./useSideServer";
 import { fontOptions } from "../app/fontEffects";
 
 const ROW = 24;
@@ -30,6 +31,9 @@ export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool:
   const [source, setSource] = useState<SideState>(params.source ?? { kind: "live" });
   const [target, setTarget] = useState<SideState>(params.target ?? { kind: "live" });
   const [result, setResult] = useState<SchemaCompareResult | null>(null);
+  // The sides the shown compare ran on: its script is written in their dialect and opens on that target, never on the sides as
+  // they are picked now.
+  const [compared, setCompared] = useState<{ source: SideState; target: SideState } | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cls, setCls] = useState<ClassFilter>("all");
@@ -46,9 +50,10 @@ export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool:
   const profiles = useProfiles((s) => s.profiles);
   const profileName = (id: string) => profiles.find((p) => p.id === id)?.name;
   const engine = useMemo(() => {
-    const live = [source, target].find((s) => s.kind === "live" && s.profileId) as Extract<SideState, { kind: "live" }> | undefined;
+    const live = (compared ? [compared.source, compared.target] : []).find((s) => s.kind === "live" && s.profileId) as Extract<SideState, { kind: "live" }> | undefined;
     return profiles.find((p) => p.id === live?.profileId)?.engine ?? knownEngine(result?.source.engine);
-  }, [source, target, profiles, result]);
+  }, [compared, profiles, result]);
+  const sidesChanged = !!compared && (!sameSide(compared.source, source) || !sameSide(compared.target, target));
 
   // An engine without schema compare (DuckDB): the sidecar's reason, before anything runs (it refuses a call as well).
   const refusal = useConnections((s) => [source, target].map((x) => (x.kind === "live" ? capabilityRefusal(s.servers, x.profileId, "schemaCompare") : undefined)).find(Boolean));
@@ -63,6 +68,7 @@ export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool:
     try {
       const r = await rpc("schemaCompare.run", { source: await sideParams(source), target: await sideParams(target) });
       setResult(r);
+      setCompared({ source, target });
       setChecked(defaultSelection(r.items));
       setRenames(new Set());
       setFocus(r.items.find((i) => i.class !== "identical")?.key ?? null);
@@ -135,7 +141,7 @@ export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool:
                 <ObjectDiff compareId={result.compareId} item={focused} language={languageFor(engine)} />
               ) : (
                 <Migration result={result} checked={checked} renames={renames} setRenames={setRenames} dataLoss={dataLoss} setDataLoss={setDataLoss}
-                  target={target} language={languageFor(engine)} />
+                  target={compared?.target ?? target} sidesChanged={sidesChanged} language={languageFor(engine)} />
               )}
             </div>
           </div>
@@ -151,8 +157,8 @@ export const SchemaCompareTab = memo(function SchemaCompareTab({ tool }: { tool:
 function SidePicker({ label, side, onChange }: { label: string; side: SideState; onChange: (s: SideState) => void }) {
   const profiles = useProfiles((s) => s.profiles);
   const live = side.kind === "live" ? side : null;
-  const server = useConnections((s) => (live?.profileId ? s.servers[live.profileId] : undefined));
-  const off = useConnections((s) => !!live?.profileId && !!s.disconnected[live.profileId]);
+  const conn = useSideServer(live?.profileId);
+  const { server } = conn;
   const saving = useBusyKey(exportModelKey(side));
   // A session-owned engine's side reads its tab session's view (Phase D0d); a server engine, the shared snapshot.
   const snap = useToolSnapshot(live ?? undefined).entry?.snapshot;
@@ -160,11 +166,6 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
   const databases = (server?.databases ?? []).filter((d) => !d.isSystem).map((d) => d.name);
   // An in-memory database is listed nowhere (each tab has its own): the one this side was opened on stays selectable.
   if (server?.memory && live?.database && !databases.includes(live.database)) databases.push(live.database);
-  // A server the user disconnected is never connected again behind their back (the disconnect empties `server`);
-  // picking it in this side is asking for it, so the pick connects it.
-  useEffect(() => {
-    if (live?.profileId && !server && !off) void useConnections.getState().connect(live.profileId);
-  }, [live?.profileId, server, off]);
 
   return (
     <div className="flex items-center gap-1" role="group" aria-label={label}>
@@ -190,7 +191,7 @@ function SidePicker({ label, side, onChange }: { label: string; side: SideState;
           </select>
           <select className="q-input h-[22px] py-0 max-w-[150px]" value={live.database ?? ""} disabled={!live.profileId} aria-label={`${label} database`}
             onChange={(e) => onChange({ kind: "live", profileId: live.profileId, database: e.target.value || undefined, schema: null, ...sessionParam(ownSessionFor(live.profileId, e.target.value)) })}>
-            <option value="">{server?.status === "connecting" ? "Connecting…" : off ? "Disconnected" : "Database…"}</option>
+            <option value="">{databasePrompt(live.profileId, conn)}</option>
             {databases.map((d) => <option key={d} value={d}>{d}</option>)}
           </select>
           <select className="q-input h-[22px] py-0 max-w-[130px]" value={live.schema ?? ""} disabled={!live.database} aria-label={`${label} schema`}
@@ -342,9 +343,12 @@ function ObjectDiff({ compareId, item, language }: { compareId: string; item: Co
   );
 }
 
-function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss, target, language }: {
+export const SIDES_CHANGED = "The source or target changed since this compare: compare again (or change them back) to open the script.";
+const TARGET_IS_FILE = "The target is a saved schema file: a script needs a database to open on.";
+
+function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss, target, sidesChanged, language }: {
   result: SchemaCompareResult; checked: Set<string>; renames: Set<string>; setRenames: (s: Set<string>) => void;
-  dataLoss: boolean; setDataLoss: (v: boolean) => void; target: SideState; language: string;
+  dataLoss: boolean; setDataLoss: (v: boolean) => void; target: SideState; sidesChanged: boolean; language: string;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
@@ -393,10 +397,11 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
     return () => {
       live = false;
     };
-  }, [result, checked, renames, dataLoss]);
+  }, [result, checked, renames, dataLoss, language]); // a new language makes a new, empty editor
 
   const open = () => {
-    if (!mig || updating || target.kind !== "live" || !target.profileId || !target.database) return;
+    // Production safety: a script written for one target never opens on another one.
+    if (!mig || updating || sidesChanged || target.kind !== "live" || !target.profileId || !target.database) return;
     newQueryTab({ profileId: target.profileId, database: target.database, text: mig.sql, title: "Migration.sql" });
     toast("info", "The migration is in a new tab on the target. Review it, then run it.");
   };
@@ -411,7 +416,9 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
           </label>
           <div className="flex-1" />
           {showUpdating ? <LoadingStatus label="Writing the script…" /> : mig && <span className="text-muted">{mig.statements} statements</span>}
-          <button className="q-btn q-btn-primary h-[22px]" disabled={!mig || updating || mig.statements === 0} onClick={open}>Open in query tab</button>
+          {sidesChanged && <span className="text-warn truncate" role="status">{SIDES_CHANGED}</span>}
+          <button className="q-btn q-btn-primary h-[22px]" disabled={!mig || updating || mig.statements === 0 || sidesChanged || target.kind !== "live"}
+            title={sidesChanged ? SIDES_CHANGED : target.kind !== "live" ? TARGET_IS_FILE : undefined} onClick={open}>Open in query tab</button>
         </div>
         {!result.transactionalDdl && <div className="text-warn">This engine commits DDL as it goes: the script cannot roll back if a step fails.</div>}
         {offered.length > 0 && (

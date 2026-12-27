@@ -294,6 +294,15 @@ describe("password", () => {
     expect(resolve).not.toHaveBeenCalled();
     expect(useUi.getState().toasts[0].text).toMatch(/Could not remember password: no keyring/);
   });
+  it.each([["mssql", undefined, false], ["cassandra", undefined, true], ["cassandra", "Sign-in failed", false]] as const)(
+    "says where to turn the sign-in off, for Cassandra and until a password was refused (%s, %s)", (engine, error, shown) => {
+      const profiles = useProfiles.getState().profiles;
+      useProfiles.setState({ profiles: [...profiles, { ...ms, id: "x1", engine } as typeof ms] });
+      render(<Dialogs />);
+      open({ profileId: "x1", error });
+      expect(!!screen.queryByText(/asks for no sign-in/)).toBe(shown);
+      act(() => useProfiles.setState({ profiles }));
+    });
   it("cancel resolves null; an error banner and token label are shown", async () => {
     render(<Dialogs />);
     const resolve = open({ profileId: "pg1", error: "Login failed" });

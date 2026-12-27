@@ -145,6 +145,8 @@ export const useConnections = create<ConnStore>((set, get) => {
         if (!get().servers[profileId]?.sessionId) set((s) => ({ order: s.order.filter((x) => x !== profileId), servers: omit(s.servers, profileId) }));
         return false;
       }
+      // Disconnected (or deleted) while the prompt was open: the password typed there dials nothing.
+      if (get().disconnected[profileId] || !get().servers[profileId]) return false;
       let openedId: string | undefined;
       try {
         const opened = await rpc("session.open", { profileId, database: profile.databaseDefault ?? null, secret: secret ?? null, sshSecret: sshSecret ?? null });

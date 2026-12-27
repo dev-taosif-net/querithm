@@ -360,6 +360,24 @@ describe("DataSidePicker", () => {
     useConnections.setState({ disconnected: {} });
   });
 
+  it("Cancel in the password prompt does not bring the prompt back", () => {
+    setup({ source: { mode: "table", profileId: "z", database: "d" } });
+    const src = () => within(screen.getByRole("group", { name: "Source" }));
+    expect(useConnections.getState().connect).toHaveBeenCalledTimes(1);
+    // Cancel in the password prompt takes the server out of the list again (`dial`).
+    const servers = useConnections.getState().servers;
+    act(() => useConnections.setState({ servers: { ...servers, z: { profileId: "z", status: "connecting", databases: [] } as never } }));
+    expect(src().getByText("Connecting…")).toBeTruthy();
+    act(() => useConnections.setState({ servers }));
+    expect(src().getByText("Not connected")).toBeTruthy();
+    expect(useConnections.getState().connect).toHaveBeenCalledTimes(1);
+    // Picking it again is asking for it.
+    act(() => useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { id: "z", name: "Old", engine: "mssql" } as never] }));
+    fireEvent.change(src().getByLabelText("Source connection"), { target: { value: "" } });
+    fireEvent.change(src().getByLabelText("Source connection"), { target: { value: "z" } });
+    expect(useConnections.getState().connect).toHaveBeenCalledTimes(2);
+  });
+
   it("types a table name and connects an unconnected profile", () => {
     setup({ source: { mode: "table", profileId: "z", database: "d" } });
     expect(useConnections.getState().connect).toHaveBeenCalledWith("z");

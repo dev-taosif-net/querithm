@@ -42,7 +42,7 @@ public sealed class CassandraProvider : IDbProvider
     public EngineTraits Traits { get; } = new()
     {
         Name = "Cassandra", DefaultDatabase = null, DefaultSchema = null, DefaultPort = CassandraConnections.DefaultPort, DefaultAuth = AuthKind.Password,
-        AuthKinds = [AuthKind.Password], Locations = [LocationKind.Server],
+        AuthKinds = [AuthKind.Password, AuthKind.None], Locations = [LocationKind.Server],
         // An unquoted name is folded to lower case by the server; "Orders" and orders are two tables.
         NameMatch = StringComparer.Ordinal,
         // Rows are asked for page by page: a result that is not read to its end costs no more than the page in hand.

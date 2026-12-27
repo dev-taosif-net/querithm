@@ -203,6 +203,6 @@ function RenameDiff({ before, after, language }: { before: string; after: string
     if (!m) return;
     if (m.original.getValue() !== before) m.original.setValue(before);
     if (m.modified.getValue() !== after) m.modified.setValue(after);
-  }, [before, after]);
+  }, [before, after, language]); // a new language makes new, empty models
   return <div ref={host} className="flex-1 min-w-0 border border-line rounded" />;
 }

@@ -127,6 +127,12 @@ describe("object rename", () => {
     expect(screen.getByText("dbo.usp_a").closest("div")!.className).toContain("q-hl");
     fireEvent.click(screen.getByText("dbo.v1"));
     await waitFor(() => expect(m.diffs[0].model.modified.getValue()).toBe("A2"));
+    // A new language (the profile's engine changed) makes a new pair of models, and they hold the texts again.
+    act(() => useProfiles.setState({ profiles: [{ id: "p", name: "Billing", engine: "pg", environment: "dev" } as never] }));
+    await waitFor(() => expect(m.diffs.length).toBe(2));
+    expect(m.models.at(-1).lang).toBe("pgsql");
+    expect(m.diffs[1].model.original.getValue()).toBe("B2");
+    expect(m.diffs[1].model.modified.getValue()).toBe("A2");
     expect(screen.getByText("dbo.v1").closest("div")!.className).toContain("q-hl");
     expect(screen.getByText("dbo.usp_a").closest("div")!.className).not.toContain("q-hl");
   });
