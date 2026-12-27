@@ -17,6 +17,8 @@ namespace Querithm.Providers.MySql;
 sealed class MySqlRoutineShape
 {
     const int MaxDepth = 200, MaxVersions = 8;
+    /// <summary>MySQL 5.7, the oldest server asked about: a comment for one before it is code everywhere.</summary>
+    const int Oldest = 50700;
 
     static readonly HashSet<string> BlockKinds = Words("IF", "CASE", "LOOP", "WHILE", "REPEAT", "FOR");
     static readonly HashSet<string> Labelled = Words("BEGIN", "LOOP", "WHILE", "REPEAT", "FOR");
@@ -37,7 +39,7 @@ sealed class MySqlRoutineShape
 
     static HashSet<string> Words(params string[] words) => new(words, StringComparer.OrdinalIgnoreCase);
 
-    readonly List<MySqlToken> _code;
+    readonly List<MySqlToken> _code = [];
     /// <summary>Each token is one to the server too.</summary>
     readonly bool _sure = true;
     int _at;
@@ -48,50 +50,97 @@ sealed class MySqlRoutineShape
     /// </summary>
     MySqlRoutineShape(string text, MySqlLexMode mode)
     {
-        _code = MySqlTokenizer.Lex(text, 0, 1, mode, new MySqlTokenizer.LexState(null)).Where(t => !t.IsTrivia).ToList();
+        foreach (var t in MySqlTokenizer.Lex(text, 0, 1, mode, new MySqlTokenizer.LexState(null)))
+            if (t.IsTrivia) _sure &= !IsOddGate(t);
+            else if (t.Kind == MySqlTokenKind.Number) _sure &= AddNumber(t);
+            else _code.Add(t);
         for (var i = 0; i < _code.Count; i++)
         {
             var (t, before, next) = (_code[i], At(i - 1), At(i + 1));
-            if (t.Kind == MySqlTokenKind.Word)
-            {
-                var dotted = next.Offset == t.Offset + t.Length && next.Text is ['.', ..] && next.Text is not ['.', '.', ..]
-                    && (next.Length > 1 ? SqlChars.IsIdentPart(next.Text[1]) : At(i + 2) is { Kind: MySqlTokenKind.Word } part && part.Offset == next.Offset + 1);
-                if (dotted || before is { Kind: MySqlTokenKind.Operator, Text: [.., '.'] }) _code[i] = t with { Kind = MySqlTokenKind.QuotedIdent };
-                else if (before.IsP("\\") && t.Text != "N") _sure = false; // \N is NULL, and what touches it a word of its own
-            }
-            else if (t.Kind == MySqlTokenKind.Number)
-            {
-                var part = t.Text[0] == '.' && before.Kind is MySqlTokenKind.Word or MySqlTokenKind.QuotedIdent && before.Offset + before.Length == t.Offset; // t.2fa
-                if (part) _code[i] = t with { Kind = MySqlTokenKind.QuotedIdent };
-                else if (before is { Kind: MySqlTokenKind.Operator, Text: [.., '.'] }) _sure &= IsNumber("." + t.Text); // a=.5
-                else if (IsDigitName(t.Text)) _code[i] = t with { Kind = MySqlTokenKind.QuotedIdent };
-                else _sure &= IsNumber(t.Text);
-            }
+            if (t.Kind != MySqlTokenKind.Word) continue;
+            if (t.Text[0] == '$' && t.Text.IndexOf('$', 1) > 0) _sure = false; // MySQL 9 begins a string with $js$ or $$
+            var dotted = next.IsP(".") && Touch(t, next) && IsName(At(i + 2)) && Touch(next, At(i + 2));
+            if (dotted || before is { Kind: MySqlTokenKind.Operator, Text: [.., '.'] } && !before.Text.EndsWith("..", StringComparison.Ordinal)) _code[i] = t with { Kind = MySqlTokenKind.QuotedIdent };
+            else if (before.IsP("\\") && t.Text != "N") _sure = false; // \N is NULL, and what touches it a word of its own
         }
     }
 
-    /// <summary>A name that begins with a digit (2fa). With 1e5or the server reads the number first, and with 1.5or.</summary>
-    static bool IsDigitName(string s)
+    static bool Touch(MySqlToken a, MySqlToken b) => a.Offset + a.Length == b.Offset;
+
+    /// <summary>
+    /// <c>/*!1 … */</c>: a version has five digits (behind /*M! six too), and with fewer or more some server reads them, or the rest of
+    /// them, as code; the tokenizer takes all.
+    /// </summary>
+    static bool IsOddGate(MySqlToken t)
     {
-        if (s.Any(c => !SqlChars.IsIdentPart(c)) || s.All(SqlChars.IsDigit) || IsNumber(s)) return false;
-        var letter = s.AsSpan().IndexOfAnyExceptInRange('0', '9');
-        return !(s[letter] is 'e' or 'E' && letter + 1 < s.Length && SqlChars.IsDigit(s[letter + 1]));
+        var maria = t.Text.StartsWith("/*M!", StringComparison.Ordinal);
+        if (!maria && !t.Text.StartsWith("/*!", StringComparison.Ordinal)) return false;
+        var rest = t.Text.AsSpan(maria ? 4 : 3);
+        var digits = rest.IndexOfAnyExceptInRange('0', '9') is >= 0 and var end ? end : rest.Length;
+        return digits != 0 && digits != 5 && !(maria && digits == 6);
     }
 
-    /// <summary>One number to the server, or MariaDB's 1..n. The tokenizer takes the letters that touch a number into it.</summary>
-    static bool IsNumber(string s)
+    /// <summary>
+    /// The tokenizer takes all letters, digits and dots that touch a number into it: 2024_sales.id, 1..n, 1.5or. Here they are what the
+    /// server makes of them. False for a word that touches a number: no routine is written so.
+    /// </summary>
+    bool AddNumber(MySqlToken t)
     {
-        if (s.Length > 2 && s[0] == '0' && s[1] is 'x' or 'X') return s.AsSpan(2).IndexOfAnyExcept("0123456789abcdefABCDEF") < 0;
-        if (s.Length > 2 && s[0] == '0' && s[1] is 'b' or 'B') return s.AsSpan(2).IndexOfAnyExcept("01") < 0;
-        var i = 0;
-        while (i < s.Length && SqlChars.IsDigit(s[i])) i++;
-        if (i > 0 && s.AsSpan(i).StartsWith("..")) return s[(i + 2)..] is var to && (to.Length == 0 || to.All(SqlChars.IsDigit) || !SqlChars.IsDigit(to[0]) && to.All(SqlChars.IsIdentPart));
-        if (i < s.Length && s[i] == '.') i++;
-        while (i < s.Length && SqlChars.IsDigit(s[i])) i++;
-        if (i == s.Length) return true;
-        if (s[i++] is not ('e' or 'E')) return false;
-        if (i < s.Length && s[i] is '+' or '-') i++;
-        return i < s.Length && s.AsSpan(i).IndexOfAnyExceptInRange('0', '9') < 0;
+        var s = t.Text;
+        var last = _code.Count > 0 ? _code[^1] : default;
+        if (last is { Kind: MySqlTokenKind.Operator, Text: [.., '.'] } && !last.Text.EndsWith("..", StringComparison.Ordinal))
+        {
+            _code.Add(t);
+            return NumberEnd("." + s, 0) == s.Length + 1; // a=.5
+        }
+        var name = IsName(last) && Touch(last, t); // a '.' that touches it stands before a part of the name
+        var part = false;
+        for (int i = 0, end; i < s.Length; i = end)
+        {
+            var word = i;
+            while (word < s.Length && SqlChars.IsIdentPart(s[word])) word++;
+            var kind = MySqlTokenKind.Operator;
+            if (s[i] == '.' && i + 1 < s.Length && s[i + 1] == '.') (end, name, part) = (i + 2, false, false);
+            else if (s[i] == '.' && (name || i + 1 == s.Length)) (end, name, part) = (i + 1, false, true);
+            else if (s[i] is '+' or '-') (end, name, part) = (i + 1, false, false);
+            else if (part || word > i && !SqlChars.IsDigit(s[i])) (kind, end, name, part) = (part ? MySqlTokenKind.QuotedIdent : MySqlTokenKind.Word, word, true, false);
+            else
+            {
+                end = NumberEnd(s, i);
+                if (end == i) return false;
+                kind = MySqlTokenKind.Number;
+                if (end < word || end < s.Length && SqlChars.IsIdentPart(s[end]))
+                {
+                    if (!IsDigitName(s.AsSpan(i, word - i))) return false;
+                    (kind, end, name) = (MySqlTokenKind.QuotedIdent, word, true);
+                }
+            }
+            _code.Add(new MySqlToken(kind, t.Offset + i, end - i, t.Line, s[i..end]));
+        }
+        return true;
+    }
+
+    /// <summary>A name that begins with a digit (2fa). Of 1e5or the server reads the number first.</summary>
+    static bool IsDigitName(ReadOnlySpan<char> s)
+    {
+        var letter = s.IndexOfAnyExceptInRange('0', '9');
+        return letter > 0 && !(s[letter] is 'e' or 'E' && letter + 1 < s.Length && SqlChars.IsDigit(s[letter + 1]));
+    }
+
+    /// <summary>The end of the number that begins at <paramref name="i"/>: 0x1F, 0b01, 1, 1.5, .5, 1e5, 1.5e-3; the first of the two dots of 1..n is none of its own.</summary>
+    static int NumberEnd(string s, int i)
+    {
+        int Run(int from, string of) { while (from < s.Length && of.Contains(s[from])) from++; return from; }
+        const string digits = "0123456789";
+        if (s[i] == '0' && i + 2 < s.Length && s[i + 1] is 'x' or 'X' or 'b' or 'B' && Run(i + 2, s[i + 1] is 'x' or 'X' ? "0123456789abcdefABCDEF" : "01") is var coded && coded > i + 2) return coded;
+        var end = Run(i, digits);
+        if (end < s.Length && s[end] == '.' && !(end + 1 < s.Length && s[end + 1] == '.')) end = Run(end + 1, digits);
+        if (end > i && end < s.Length && s[end] is 'e' or 'E')
+        {
+            var from = end + 1 < s.Length && s[end + 1] is '+' or '-' ? end + 2 : end + 1;
+            if (Run(from, digits) is var to && to > from) end = to;
+        }
+        return end;
     }
 
     /// <summary>One statement on every server: with the version comments the text holds as code, and skipped as older and other servers do.</summary>
@@ -101,7 +150,7 @@ sealed class MySqlRoutineShape
         if (!new MySqlRoutineShape(text, MySqlLexMode.Default).IsOne()) return false;
         if (!text.Contains("/*!", StringComparison.Ordinal) && !text.Contains("/*M!", StringComparison.Ordinal)) return true;
         var (mysql, maria) = MySqlTokenizer.GateVersions(text);
-        List<int> versions = [0, .. mysql, .. maria];
+        List<int> versions = [Oldest, .. mysql.Where(v => v > Oldest), .. maria.Where(v => v > Oldest)];
         return versions.Count <= MaxVersions && versions.All(v => new MySqlRoutineShape(text, new MySqlLexMode(CodeUpTo: v)).IsOne() && new MySqlRoutineShape(text, new MySqlLexMode(CodeUpTo: v, MariaDb: true)).IsOne())
             && new MySqlRoutineShape(text, MySqlLexMode.Default.TiDbGates()).IsOne();
     }
@@ -160,10 +209,11 @@ sealed class MySqlRoutineShape
         {
             if (Take("NOT", "DETERMINISTIC") || Take("DETERMINISTIC") || Take("CONTAINS", "SQL") || Take("NO", "SQL") || Take("READS", "SQL", "DATA") || Take("MODIFIES", "SQL", "DATA")) continue;
             if (Take("COMMENT") || Take("LANGUAGE") || Take("SQL", "SECURITY")) { _at++; continue; }
+            if (Take("USING")) { if (!Brackets()) return false; continue; } // MySQL 9's libraries
             break;
         }
         if (!(Take("AS") || Take("IS")) || Now.Kind == MySqlTokenKind.String) return true; // MySQL 9: LANGUAGE JAVASCRIPT AS '…'
-        return Now.Text is not ['$', ..] && Declarations(); // … or AS $js$ … $js$, a string there and a name here
+        return Declarations();
     }
 
     /// <summary>
@@ -187,7 +237,8 @@ sealed class MySqlRoutineShape
     bool Handler()
     {
         var from = Now.Is("DECLARE") ? 1 : 0;
-        if (!At(_at + from + 1).Is("HANDLER") || !At(_at + from + 2).Is("FOR")) return false;
+        var kind = At(_at + from); // any other word before HANDLER FOR: a column or a cursor of that name
+        if (!(kind.Is("CONTINUE") || kind.Is("EXIT") || kind.Is("UNDO")) || !At(_at + from + 1).Is("HANDLER") || !At(_at + from + 2).Is("FOR")) return false;
         _at += from + 3;
         do
             if (Take("SQLSTATE")) { Take("VALUE"); _at++; }
@@ -225,7 +276,7 @@ sealed class MySqlRoutineShape
         while (true)
         {
             if (Now.IsP("(")) { if (!Brackets()) return false; }
-            else if (Take("CHARACTER", "SET") || Take("CHARSET") || Take("COLLATE")) _at++;
+            else if (Take("CHARACTER", "SET") || Take("CHAR", "SET") || Take("CHARSET") || Take("COLLATE")) _at++;
             else if (Now.Kind == MySqlTokenKind.Word && TypeWords.Contains(Now.Text ?? "")) _at++;
             else return true;
         }
@@ -337,7 +388,6 @@ sealed class MySqlRoutineShape
         if (before.Kind == MySqlTokenKind.Punct) return before.Text == ")"; // a '(' or ',' before it
         if (before.Kind == MySqlTokenKind.Operator) return before.Text is "}" ? true : before.Text is ":" or "\\" or [.., '.', '*'] ? null : false;
         if (mark.IsP("{")) return false; // {d end}
-        if (before.Kind == MySqlTokenKind.Number && before.Text.EndsWith("..", StringComparison.Ordinal)) return false; // 1.. end
         if (before.Kind == MySqlTokenKind.Variable && before.Text[^1] == '.') return null; // @@global. end
         if (before.Kind != MySqlTokenKind.Word) return true;
         if (mark.Is("COLLATE")) return true; // COLLATE binary
