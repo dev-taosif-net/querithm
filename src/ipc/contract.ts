@@ -1463,6 +1463,7 @@ export interface QueryDoneEvent {
   startDatabase?: string | null;
   database?: string | null;
   hadDdl: boolean;
+  notices?: string[] | null;
 }
 export interface QueryExecuteParams {
   sessionId: string;

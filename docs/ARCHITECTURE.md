@@ -428,7 +428,8 @@ is unchanged.
 single-message `query.message` stays in the contract and the webview reads both), `query.resultSet` (`{executionId, resultIndex, schema,
 rowCountHint}`), `query.resultEdit` (`{executionId, resultIndex, edit}`: the final grid-edit verdict of a result set whose
 first one was `rechecking`, §7 Grid editing; sent after `query.done`), `query.plan`, `query.done` (`{executionId, affectedRows, elapsedMs,
-serverElapsedMs?, error?}`), `session.stateChanged`, `meta.updated`, `trace.event`,
+serverElapsedMs?, error?, notices?}`; `notices`: what a write of Querithm's own, a grid Apply or an import, has to say of the
+tab's transaction or connection, since no window shows that run's messages: the webview shows them as a warning), `session.stateChanged`, `meta.updated`, `trace.event`,
 `debug.event`, `monitor.snapshot` (full session rows each tick, new texts only), `monitor.stopped`, `monitor.alert` (the profile's
 alerts as they are now, and which of them to announce), `session.blocking`
 (the own-tab blocking banner), `dataPlane.state` (`{connected}`: the data plane lost or regained its reader),
@@ -2302,7 +2303,8 @@ MissingIndex, implicit conversions and spills, and a properties panel.
 target `ring_buffer` (max 4 MB). The sidecar polls `sys.dm_xe_session_targets` every 500 ms and
 emits `trace.event` rows `{ts, procName, line, offsetStart, offsetEnd, durationUs, rowCount,
 error?}`. `trace.stop` drops the session; the sidecar drops any `querithm_trace_*` it owns on
-shutdown. Requires `ALTER ANY EVENT SESSION`; if denied, Trace is disabled with the reason.
+shutdown. The tab's connection is pinned for the trace, so its SPID stays; it is pinned and given back only with the tab's
+execution lock in hand, and a run that has the tab as the trace stops gives the connection back when it ends. Requires `ALTER ANY EVENT SESSION`; if denied, Trace is disabled with the reason.
 Variable values are **not** available in Trace; the context menu offers *Insert PRINT/SELECT for
 @var at cursor*.
 

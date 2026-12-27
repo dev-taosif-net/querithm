@@ -295,4 +295,9 @@ public sealed record QueryDoneEvent
     /// <summary>Session database after the execution (USE inside the batch).</summary>
     public string? Database { get; init; }
     public bool HadDdl { get; init; }
+    /// <summary>
+    /// A write of Querithm's own (grid Apply, import), which no window shows the messages of: what it has to say about the tab's
+    /// transaction or connection. Null when there is nothing, and for a run that is shown (its messages say it).
+    /// </summary>
+    public string[]? Notices { get; init; }
 }

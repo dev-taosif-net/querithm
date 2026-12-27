@@ -1283,6 +1283,247 @@ public class CancelRecoveryTests
         Assert.Equal((0, 1), (stateReads, s.ExecLock.CurrentCount));
     }
 
+    /// <summary>A trace that takes part in nothing: the server has it, and it reports no event.</summary>
+    sealed class QuietTrace : ITraceProvider
+    {
+        public int Dropped;
+        public Task<CapabilityInfo> CheckAsync(System.Data.Common.DbConnection connection, CancellationToken ct) => Task.FromResult(CapabilityInfo.Yes);
+        public Task StartAsync(System.Data.Common.DbConnection control, string sessionName, int spid, CancellationToken ct) => Task.CompletedTask;
+        public Task<IReadOnlyList<TraceEvent>> PollAsync(System.Data.Common.DbConnection control, string sessionName, long afterSeq, CancellationToken ct) => Task.FromResult<IReadOnlyList<TraceEvent>>([]);
+        public Task StopAsync(System.Data.Common.DbConnection control, string sessionName, CancellationToken ct) { Interlocked.Increment(ref Dropped); return Task.CompletedTask; }
+        public Task DropOrphansAsync(System.Data.Common.DbConnection control, string prefix, CancellationToken ct) => Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// A trace stopped while the tab runs a script with no transaction open. Before: the pinned connection went back to the pool at
+    /// once, another tab got it, and the script's next batch ran on it beside that tab's query.
+    /// </summary>
+    [Fact]
+    public async Task A_trace_stopped_in_the_middle_of_a_run_leaves_the_connection_to_the_run()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Trace = new QuietTrace();
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var (s, other) = (rig.Open(), rig.Open());
+        var trace = await traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        var conn = s.Pinned!;
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        System.Data.Common.DbConnection? second = null, others = null;
+        rig.Provider.Handler = async (cmd, _) =>
+        {
+            if (cmd.CommandText.Contains("FIRST")) { rig.Entered.TrySetResult(); await stopped.Task; }
+            else if (cmd.CommandText.Contains("SECOND")) second = cmd.Fake;
+            else if (cmd.CommandText.Contains("OTHER")) others = cmd.Fake;
+            return FakeResult.None;
+        };
+        var run = rig.Run(s, "SELECT 'FIRST'\nGO\nSELECT 'SECOND'");
+        await rig.Entered.Task.WaitAsync(Wait);
+        await traces.StopAsync(trace).WaitAsync(Wait);
+        Assert.Equal((conn, ConnLifecycle.Leased, false), (s.Pinned, conn.State, s.TracePinned));
+        Assert.Equal(ExecState.Done, (await rig.Done(rig.Run(other, "SELECT 'OTHER'"))).State);
+        stopped.TrySetResult();
+        Assert.Equal(ExecState.Done, (await rig.Done(run)).State);
+        Assert.Same(conn.Db, second);
+        Assert.NotSame(conn.Db, others);
+        // The run's end gives it back: nothing stays leased.
+        var pool = rig.Sessions.PoolFor(s);
+        await rig.Until(() => s.Pinned == null && pool.IdleCount == pool.Total);
+        Assert.Equal(1, s.ExecLock.CurrentCount);
+    }
+
+    /// <summary>With the tab at rest, the end of the trace gives the connection back itself; a transaction the user has open keeps it.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_trace_stopped_with_the_tab_at_rest_gives_the_connection_back_unless_a_transaction_is_open(bool open)
+    {
+        await using var rig = new Rig();
+        rig.Provider.Trace = new QuietTrace();
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var s = rig.Open();
+        var trace = await traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        var conn = s.Pinned!;
+        if (open) await rig.Sessions.TxAsync(s.Id, "begin", default);
+        await traces.StopAsync(trace).WaitAsync(Wait);
+        Assert.Equal((open ? conn : null, open ? ConnLifecycle.Leased : ConnLifecycle.Idle, 1), (s.Pinned, conn.State, s.ExecLock.CurrentCount));
+        if (!open) return;
+        await rig.Sessions.TxAsync(s.Id, "commit", default);
+        Assert.Equal((null, ConnLifecycle.Idle), (s.Pinned, conn.State));
+    }
+
+    /// <summary>
+    /// A session that closes and the app's end wait for no tab: the caller of the first may have the tab in hand itself, and the second
+    /// has 2 s in all to take every trace off the server.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_trace_ended_by_its_session_or_by_the_app_waits_for_no_tab(bool app)
+    {
+        await using var rig = new Rig();
+        var provider = new QuietTrace();
+        rig.Provider.Trace = provider;
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null) { TabWait = Timeout.InfiniteTimeSpan };
+        var (s, other) = (rig.Open(), rig.Open());
+        foreach (var x in new[] { s, other })
+        {
+            await traces.StartAsync(new TraceStartParams { SessionId = x.Id }, default);
+            await x.ExecLock.WaitAsync(); // a run that does not stop, or the caller
+        }
+        if (app) await traces.DisposeAsync().AsTask().WaitAsync(Wait);
+        else await traces.StopForSessionAsync(s.Id).WaitAsync(Wait);
+        Assert.Equal((app ? 2 : 1, false, !app), (provider.Dropped, s.TracePinned, other.TracePinned));
+        foreach (var x in new[] { s, other }) x.ExecLock.Release();
+    }
+
+    /// <summary>A trace whose tab closed without a word to it (its start registered it between the close's look for traces and the close) ends by itself.</summary>
+    [Fact]
+    public async Task A_trace_ends_by_itself_once_its_tab_is_gone()
+    {
+        await using var rig = new Rig();
+        var provider = new QuietTrace();
+        rig.Provider.Trace = provider;
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var s = rig.Open();
+        rig.Open(); // the profile stays in use
+        var pool = rig.Sessions.PoolFor(s);
+        await traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        await rig.Sessions.CloseAsync(new SessionCloseParams { SessionId = s.Id }).WaitAsync(Wait);
+        await rig.Until(() => Volatile.Read(ref provider.Dropped) == 1 && pool.IdleCount == pool.Total);
+    }
+
+    /// <summary>
+    /// A tab closed while its trace still signs in, whether the sign-in hears of it or not. Before: the trace began for a tab that was
+    /// gone, and kept its two connections until the app ended.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_tab_closed_while_its_trace_starts_leaves_no_trace_and_no_connection_behind(bool hears)
+    {
+        await using var rig = new Rig();
+        var provider = new QuietTrace();
+        rig.Provider.Trace = provider;
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var s = rig.Open();
+        rig.Open(); // the profile stays in use
+        var pool = rig.Sessions.PoolFor(s);
+        var (signingIn, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        rig.Provider.OnOpen = async ct => { signingIn.TrySetResult(); await go.Task.WaitAsync(hears ? ct : default); };
+        var starting = traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        await signingIn.Task.WaitAsync(Wait);
+        await traces.StopForSessionAsync(s.Id).WaitAsync(Wait);
+        await rig.Sessions.CloseAsync(new SessionCloseParams { SessionId = s.Id }).WaitAsync(Wait);
+        if (!hears) go.TrySetResult();
+        await Assert.ThrowsAnyAsync<Exception>(() => starting.WaitAsync(Wait));
+        await rig.Until(() => pool.IdleCount == pool.Total);
+        Assert.Equal((null, false, 0), (s.Pinned, s.TracePinned, provider.Dropped));
+    }
+
+    /// <summary>
+    /// A write of Querithm's own on a tab that a trace keeps on its connection. The end of the user's transaction is told though the
+    /// connection stays; a connection lost behind the write's own COMMIT is not told as a rollback, and one lost in that COMMIT is left to
+    /// the write's error, which says that the outcome is unknown.
+    /// </summary>
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_write_on_a_traced_tab_tells_what_really_happened(bool transaction, bool fails)
+    {
+        await using var rig = new Rig();
+        rig.Provider.Trace = new QuietTrace();
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var s = rig.Open();
+        await traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        var conn = s.Pinned!;
+        if (transaction) await rig.Sessions.TxAsync(s.Id, "begin", default);
+        string? id = null;
+        var write = rig.Executions.RunToolAsync(s, "grid save", async _ =>
+        {
+            if (transaction) await LostTransaction(conn);
+            else conn.Db.Close();
+            if (fails) throw new QuerithmException("connLost", "Whether the rows were written is unknown.");
+            return 1;
+        }, r => ((long?)r, null), x => id = x);
+        if (fails) await Assert.ThrowsAnyAsync<Exception>(() => write);
+        else await write.WaitAsync(Wait);
+        var done = await rig.Done(id!);
+        if (transaction) Assert.Equal([ExecutionService.EndedMeanwhile], done.Notices!);
+        else if (fails) Assert.Null(done.Notices);
+        else Assert.Equal([ExecutionService.KeptConnectionLost], done.Notices!);
+        Assert.DoesNotContain(rig.Messages(id!), m => m.Message == SessionManager.TransactionGone);
+        Assert.Equal((fails ? ExecState.Failed : ExecState.Done, TxState.None), (done.State, s.TxState));
+        Assert.Equal(transaction ? conn : null, s.Pinned);
+    }
+
+    /// <summary>
+    /// A tab that did not know its transaction's state ("TX ?"): the write asks the server, goes into the open transaction, and the
+    /// connection is lost behind it, before or while the state is read. Before: nothing was said, or that only temporary tables were gone.
+    /// </summary>
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task A_write_that_went_into_a_transaction_the_tab_did_not_know_of_is_told_as_lost_with_it(bool known, bool whileTheStateIsRead)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        if (!known) s.TxState = TxState.Unknown;
+        string? id = null;
+        await rig.Executions.RunToolAsync(s, "grid save", async ctx =>
+        {
+            Assert.True(await ctx.InTransactionAsync("write"));
+            if (!whileTheStateIsRead) conn.Db.Close();
+            else rig.Provider.Handler = (cmd, _) =>
+            {
+                if (!cmd.CommandText.Contains("@@TRANCOUNT")) return Task.FromResult(FakeResult.None);
+                conn.Db.Close();
+                throw new InvalidOperationException("the connection is broken");
+            };
+            return 1;
+        }, r => ((long?)r, null), x => id = x).WaitAsync(Wait);
+        var done = await rig.Done(id!);
+        Assert.Equal([ExecutionService.WrittenAndLost], done.Notices!);
+        Assert.Equal((ExecState.Done, TxState.None, null, 1), (done.State, s.TxState, s.Pinned, s.LostTransactions));
+    }
+
+    /// <summary>
+    /// A run that begins while the trace still signs in. Before: it signed in on a second connection, and with a transaction left open
+    /// there it took the pin: the trace watched a connection that the tab did not use, and nobody gave that one back.
+    /// </summary>
+    [Fact]
+    public async Task A_run_that_begins_while_a_trace_starts_waits_and_runs_on_the_traced_connection()
+    {
+        await using var rig = new Rig();
+        rig.Provider.Trace = new QuietTrace();
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var s = rig.Open();
+        var (signingIn, go) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        rig.Provider.OnOpen = async ct => { signingIn.TrySetResult(); await go.Task.WaitAsync(ct); };
+        System.Data.Common.DbConnection? used = null;
+        rig.Provider.Handler = (cmd, _) =>
+        {
+            if (cmd.CommandText.Contains("BEGIN TRAN")) { used = cmd.Fake; cmd.Fake.TxDepth = 1; }
+            return Task.FromResult(FakeResult.None);
+        };
+        var starting = traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        await signingIn.Task.WaitAsync(Wait);
+        var run = rig.Run(s, "BEGIN TRAN");
+        await Task.Delay(100); // time for the run to sign in on its own, as it did
+        go.TrySetResult();
+        var trace = await starting.WaitAsync(Wait);
+        Assert.Equal(ExecState.Done, (await rig.Done(run)).State);
+        Assert.Same(s.Pinned!.Db, used);
+        Assert.Equal((TxState.Open, 2), (s.TxState, rig.Sessions.PoolFor(s).Total)); // the tab's connection and the trace's own
+        await rig.Sessions.TxAsync(s.Id, "rollback", default);
+        await traces.StopAsync(trace).WaitAsync(Wait);
+        Assert.Null(s.Pinned);
+    }
+
     /// <summary>With the tab in hand the transaction is asked for, whether the read took the tab itself or its caller has it (a lease, the grid's row tokens).</summary>
     [Theory]
     [InlineData(true)]
@@ -1421,7 +1662,26 @@ public class CancelRecoveryTests
         goOn.SetResult();
         var (_, id) = await write.WaitAsync(Wait);
         Assert.Contains(rig.Messages(id), m => m.Severity == Severity.Warning && m.Message.Contains("what this run changed was saved on its own"));
+        Assert.Contains("what this run changed was saved on its own", Assert.Single((await rig.Done(id)).Notices!));
         Assert.Equal((TxState.None, 1), (s.TxState, s.LostTransactions));
+    }
+
+    /// <summary>A write whose statement the server ended the transaction with (a deadlock's victim): its error speaks of the statement, and the work before it is gone too.</summary>
+    [Fact]
+    public async Task A_failed_write_of_Querithms_own_tells_of_the_transaction_that_ended_with_it()
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        string? id = null;
+        await Assert.ThrowsAsync<ReadError>(() => rig.Executions.RunToolAsync(s, "grid save", _ => LostTransaction(s.Pinned!), r => ((long?)r, null), x => id = x));
+        var done = await rig.Done(id!);
+        Assert.Equal(ExecState.Failed, done.State);
+        Assert.Equal([ExecutionService.EndedMeanwhile], done.Notices!);
+        Assert.Equal((TxState.None, null, 1), (s.TxState, s.Pinned, s.LostTransactions));
+        // With no transaction open there is nothing to tell but the error.
+        await Assert.ThrowsAsync<ReadError>(() => rig.Executions.RunToolAsync(s, "grid save", _ => Task.FromException<int>(new ReadError("40001")), r => ((long?)r, null), x => id = x));
+        Assert.Null((await rig.Done(id!)).Notices);
     }
 
     /// <summary>A procedure that ends the transaction: the text does not show it, so only the read's word decides what is said.</summary>
@@ -1830,7 +2090,9 @@ public class CancelRecoveryTests
         Assert.Equal(id, s.ActiveExecutionId); // a run the tab's Cancel reaches
         Assert.True(rig.Executions.Cancel(id).Cancelled);
 
-        Assert.Equal(ExecState.Cancelled, (await rig.Done(id)).State);
+        var done = await rig.Done(id);
+        Assert.Equal(ExecState.Cancelled, done.State);
+        Assert.Null(done.Notices); // a plan has a window of its own: its messages are shown there
         await rig.Until(() => s.ExecLock.CurrentCount == 1); // released just after query.done (ExecutionService)
         Assert.Null(s.ActiveExecutionId);
         // The escalation closed the connection the plan's transaction was on: it is discarded, never pooled again.

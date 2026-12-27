@@ -321,6 +321,9 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
     public Task StopsSettledAsync() => Execution.StopsSettledAsync(stopSettleLimit ?? DriverToken.StopWaitLimit);
     public void Message(Severity severity, string text) => message(severity, text);
 
+    /// <summary>What <see cref="InTransactionAsync"/> has found: the write went into the user's transaction, also where the tab did not know of one.</summary>
+    public bool InUsersTransaction { get; private set; }
+
     /// <summary>
     /// Whether a write runs inside the user's open transaction (under a savepoint) or in one of its own. A tab whose state
     /// is unknown is read on the connection: a BEGIN inside an open transaction would end or nest into the user's work,
@@ -329,7 +332,7 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
     public async Task<bool> InTransactionAsync(string what)
     {
         if (Session.Pinned != Connection || Session.TxState == TxState.None) return false;
-        if (Session.TxState == TxState.Open) return true;
+        if (Session.TxState == TxState.Open) return InUsersTransaction = true;
         TxState state;
         try
         {
@@ -339,7 +342,7 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
         catch (Exception ex) when (ex is not OperationCanceledException && !Ct.IsCancellationRequested) { state = TxState.Unknown; }
         return state switch
         {
-            TxState.Open => true,
+            TxState.Open => InUsersTransaction = true,
             TxState.None => false,
             _ => throw new QuerithmException("txUnknown",
                 $"Querithm cannot tell whether a transaction is open on this tab's connection, so it cannot {what} safely: a transaction of its own would end or nest into yours. Commit or roll back first."),
@@ -2244,6 +2247,12 @@ public sealed class ExecutionService : IAsyncDisposable
         Message = "The transaction that was open on this tab has ended on the server: a read of Querithm's own on the tab's connection failed just before this run, and the server can roll the transaction back with it (a deadlock or a time limit does that). Unless this run ended it, the changes made before this run were rolled back, and what this run changed was saved on its own.",
     };
 
+    /// <summary>A write of Querithm's own went into the open transaction, and the connection broke before its state was read. Exact text (tests).</summary>
+    public const string WrittenAndLost = "The connection was lost right after this write: the server rolled back the open transaction, and this write with it.";
+
+    /// <summary>A write of Querithm's own (or a plan) failed, and the transaction it was sent into is gone with it. Exact text (tests).</summary>
+    public const string EndedMeanwhile = "The transaction that was open on this tab ended on the server meanwhile: the changes made in it were rolled back.";
+
     /// <summary>
     /// The run waited for the tab, and the open transaction it was sent into was lost meanwhile: on a fresh connection its
     /// statements would commit one by one.
@@ -2266,7 +2275,16 @@ public sealed class ExecutionService : IAsyncDisposable
         var lockTaken = false;
         string? error = null;
         long? affected = null;
-        var txWasOpen = false;
+        var txBefore = TxState.None;
+        ToolContext? ctx = null;
+        var tunnelTold = false;
+        // No window shows the messages of such a run but a plan's: what it warns of goes with its end too.
+        var notices = new List<string>();
+        void Say(string text)
+        {
+            Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = text, Ts = Time.NowMs() }, server: false);
+            notices.Add(text);
+        }
         try
         {
             if (!session.ExecLock.Wait(0))
@@ -2282,9 +2300,12 @@ public sealed class ExecutionService : IAsyncDisposable
             _notifier.Notify("session.stateChanged", session.State());
             (conn, borrowed) = await _sessions.AcquireAsync(session, null, ct, exec.Sql).ConfigureAwait(false);
             exec.Hold(conn);
-            txWasOpen = session.TxState == TxState.Open;
-            var ctx = new ToolContext(exec, session, conn, (sev, text) => Message(exec,
-                new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() }), _log, DriverCancelDelay, StopSettleLimit);
+            txBefore = session.TxState;
+            ctx = new ToolContext(exec, session, conn, (sev, text) =>
+            {
+                Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = sev, Message = text, Ts = Time.NowMs() });
+                if (sev == Severity.Warning) notices.Add(text);
+            }, _log, DriverCancelDelay, StopSettleLimit);
             var result = await body(ctx).ConfigureAwait(false);
             (affected, error) = outcome(result);
             exec.State = error == null ? ExecState.Done : ExecState.Failed;
@@ -2297,13 +2318,18 @@ public sealed class ExecutionService : IAsyncDisposable
             conn?.OpenAfter(ex);
             // Whoever asked reads this error, not the Messages pane.
             if (ex is not (QuerithmException or OperationCanceledException) && conn != null && TunnelLost(session, conn.Db) is { } why)
+            {
+                tunnelTold = true;
                 throw new QuerithmException("tunnelClosed", $"{error} {why}");
+            }
             throw;
         }
         finally
         {
             sw.Stop();
             var toolStateRead = false;
+            var undoTold = notices.Count > 0; // the body has said that its undo took the transaction with it
+            var txWasOpen = txBefore == TxState.Open || ctx?.InUsersTransaction == true;
             if (conn != null)
             {
                 if (!exec.Aborting)
@@ -2322,18 +2348,34 @@ public sealed class ExecutionService : IAsyncDisposable
                     catch (Exception ex) { _log.LogWarning("Identifying the connection again after the write failed: {Message}", ex.Message); }
                     if (conn.IsOpen) await _sessions.RefreshTxStateAsync(session, conn, cleanup.Token).ConfigureAwait(false);
                     toolStateRead = conn.IsOpen;
-                    if (TransactionEndedUnder(txWasOpen, error != null, session, conn)) session.TransactionLost();
-                    else if (txWasOpen && session.LostToRead(endedByRun: false)) Message(exec, LostToRead(exec), server: false);
+                    if (TransactionEndedUnder(txWasOpen, error != null, session, conn))
+                    {
+                        session.TransactionLost();
+                        // Nothing below speaks of it: the connection works (a trace may keep it), or the state read has let go of it. The undo may have said it.
+                        if (!undoTold && (conn.IsOpen || session.Pinned != conn)) Say(conn.IsOpen ? EndedMeanwhile : error == null ? WrittenAndLost : SessionManager.TransactionGone);
+                    }
+                    else if (txWasOpen && session.LostToRead(endedByRun: false)) Say(LostToRead(exec).Message);
                 }
                 catch (Exception ex) { _log.LogWarning("Post-write state check failed: {Message}", ex.Message); }
                 if (TunnelLost(session, conn.Db) is { } closed)
-                    Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = closed, Ts = Time.NowMs() }, server: false);
+                {
+                    Say(closed);
+                    if (tunnelTold || error?.Contains(closed, StringComparison.Ordinal) == true) notices.Remove(closed); // whoever asked reads it in the error
+                }
                 var aborted = exec.LetGo();
                 if (aborted) await exec.WaitAbortCloseAsync().ConfigureAwait(false);
                 if ((aborted || !conn.IsOpen) && session.Pinned == conn)
                 {
-                    var lost = await _sessions.ConnectionLostAsync(session, conn).ConfigureAwait(false);
-                    Message(exec, new ServerMessage { ExecutionId = exec.IdText, Severity = Severity.Warning, Message = lost, Ts = Time.NowMs() }, server: false);
+                    string? gone = await _sessions.ConnectionLostAsync(session, conn).ConfigureAwait(false);
+                    if (!session.InMemory)
+                    {
+                        if (txWasOpen) gone = error == null ? WrittenAndLost : gone;
+                        // Kept for a trace or a file's tab, with nothing open: a write that went well has its own COMMIT behind it, and
+                        // what became of one that failed is in its error ("whether they were written is unknown"), which no word of a rollback may deny.
+                        else if (txBefore == TxState.None) gone = error == null ? KeptConnectionLost : null;
+                    }
+                    if (gone != null) Say(gone);
+                    if (gone != null && undoTold && !session.InMemory) notices.Remove(gone);
                 }
                 else if (aborted) await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
                 else if (session.Pinned != conn) await _sessions.ReleaseAsync(session, conn, borrowed, toolStateRead ? TxState.None : null).ConfigureAwait(false);
@@ -2347,6 +2389,7 @@ public sealed class ExecutionService : IAsyncDisposable
             {
                 ExecutionId = exec.IdText, SessionId = session.Id, State = exec.State, AffectedRows = affected, ElapsedMs = sw.Elapsed.TotalMilliseconds,
                 Error = error == null ? null : new ErrorInfo { Message = error }, Database = session.Database,
+                Notices = endFrame || notices.Count == 0 ? null : [.. notices],
             });
             _notifier.Notify("session.stateChanged", session.State());
             if (lockTaken) session.ExecLock.Release();

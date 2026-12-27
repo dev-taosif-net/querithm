@@ -28,6 +28,9 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
 
     readonly ConcurrentDictionary<string, ActiveTrace> _traces = new();
 
+    /// <summary>How long the end of a trace waits for the tab; a run that has it longer gives the connection back itself.</summary>
+    internal TimeSpan TabWait { get; set; } = TimeSpan.FromSeconds(2);
+
     public async Task<TraceRef> StartAsync(TraceStartParams p, CancellationToken ct)
     {
         var s = sessions.Get(p.SessionId);
@@ -35,21 +38,31 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
         if (_traces.Values.FirstOrDefault(t => t.Session.Id == s.Id) is { } existing) return new TraceRef { TraceId = existing.Id };
         if (s.ActiveExecutionId != null) throw new QuerithmException("busy", "The session is executing a query.");
 
-        // Pin the user's connection so subsequent executions keep the traced SPID.
-        if (s.Pinned == null)
-        {
-            var (conn, _) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
-            sessions.Pin(s, conn);
-        }
-        s.TracePinned = true;
+        // A tab that closes ends the wait for it and the sign-ins: nothing is opened for a tab that is gone.
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, s.Closing.Token);
+        ct = linked.Token;
         PhysicalConnection? control = null;
         int spid;
         string name;
         try
         {
-            spid = await s.Provider.GetSpidAsync(s.Pinned!.Db, ct).ConfigureAwait(false)
-                   ?? throw new QuerithmException("noSpid", "Could not determine the session's SPID.");
-            s.Spid = spid;
+            // Pin the user's connection so subsequent executions keep the traced SPID. With the tab in hand (ExecLock): a run that
+            // began meanwhile would sign in on a second connection, and one that leaves a transaction open there takes the pin.
+            await s.ExecLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (s.Pinned == null)
+                {
+                    var (conn, _) = await sessions.AcquireAsync(s, null, ct).ConfigureAwait(false);
+                    sessions.Pin(s, conn);
+                }
+                if (s.Closed) throw QuerithmException.NotFound("Session", s.Id); // closed while this signed in: its close found nothing to end
+                s.TracePinned = true;
+                spid = await s.Provider.GetSpidAsync(s.Pinned!.Db, ct).ConfigureAwait(false)
+                       ?? throw new QuerithmException("noSpid", "Could not determine the session's SPID.");
+                s.Spid = spid;
+            }
+            finally { s.ExecLock.Release(); }
             control = await sessions.PoolFor(s).BorrowAsync(s.Database, null, ct).ConfigureAwait(false);
             var check = await provider.CheckAsync(control.Db, ct).ConfigureAwait(false);
             if (!check.Available) throw new QuerithmException("permission", check.Reason ?? "Trace is not available.");
@@ -61,7 +74,7 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
             // M8: whatever failed (the SPID read, the borrow, the check, the start, or a cancel), the borrowed control
             // goes back and the session is no longer pinned for a trace.
             if (control != null) await control.Pool.ReturnAsync(control).ConfigureAwait(false);
-            await UnpinAsync(s).ConfigureAwait(false);
+            await UnpinAsync(s, TabWait).ConfigureAwait(false);
             throw;
         }
         var trace = new ActiveTrace(Ulid.NewId(), s, control, name);
@@ -76,6 +89,11 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
         var provider = t.Session.Provider.Trace!;
         while (!t.Stop.IsCancellationRequested)
         {
+            if (t.Session.Closed)
+            {
+                _ = StopAsync(t.Id, TimeSpan.Zero); // closed as the trace began: its close found none to stop. This poller ends here, so the stop does not wait for itself.
+                return;
+            }
             try
             {
                 await Task.Delay(500, t.Stop.Token).ConfigureAwait(false);
@@ -91,14 +109,16 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
             {
                 log.LogWarning("Trace poll failed: {Message}", ex.Message);
                 notifier.Notify("trace.event", new TraceEventsEvent { TraceId = t.Id, SessionId = t.Session.Id, Events = [], Error = ex.Message });
-                await Task.Delay(2000).ConfigureAwait(false);
+                await Task.Delay(2000, t.Stop.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
         }
     }
 
-    public async Task StopAsync(TraceRef p)
+    public Task StopAsync(TraceRef p) => StopAsync(p.TraceId, TabWait);
+
+    async Task StopAsync(string id, TimeSpan tabWait)
     {
-        if (!_traces.TryRemove(p.TraceId, out var t)) return;
+        if (!_traces.TryRemove(id, out var t)) return;
         t.Stop.Cancel();
         try { if (t.Poller != null) await t.Poller.ConfigureAwait(false); } catch { /* stopped */ }
         try
@@ -108,27 +128,37 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
         }
         catch (Exception ex) { log.LogWarning("Trace drop failed: {Message}", ex.Message); }
         await t.Control.Pool.ReturnAsync(t.Control).ConfigureAwait(false);
-        await UnpinAsync(t.Session).ConfigureAwait(false);
+        await UnpinAsync(t.Session, tabWait).ConfigureAwait(false);
         notifier.Notify("trace.event", new TraceEventsEvent { TraceId = t.Id, SessionId = t.Session.Id, Events = [], Stopped = true });
         notifier.Notify("session.stateChanged", t.Session.State());
     }
 
+    /// <summary>The session closes. Its connection goes with it, and the caller may have the tab in hand already, so a busy tab is not waited for.</summary>
     public Task StopForSessionAsync(string sessionId) =>
-        Task.WhenAll(_traces.Values.Where(t => t.Session.Id == sessionId).Select(t => StopAsync(new TraceRef { TraceId = t.Id })));
+        Task.WhenAll(_traces.Values.Where(t => t.Session.Id == sessionId).Select(t => StopAsync(t.Id, TimeSpan.Zero)));
 
-    async Task UnpinAsync(Session s)
+    /// <summary>
+    /// The connection is no longer kept for the trace. With no transaction open it goes back to the pool, and only with the tab in
+    /// hand (<see cref="Session.ExecLock"/>): between two batches of a run there may be none, and the run would go on with its next
+    /// batches on a connection that another tab has. A run that keeps the tab longer than <see cref="TabWait"/> reads the state as
+    /// it ends, and gives the connection back itself.
+    /// </summary>
+    async Task UnpinAsync(Session s, TimeSpan tabWait)
     {
         s.TracePinned = false;
-        if (s.Pinned is { } pinned && s.TxState != TxState.Open)
+        if (s.Pinned == null || s.TxState == TxState.Open || !await s.ExecLock.WaitAsync(tabWait).ConfigureAwait(false)) return;
+        try
         {
+            if (s.Pinned is not { } pinned || s.TxState == TxState.Open) return;
             using var cleanup = Cleanup.Start();
-            await sessions.RefreshTxStateAsync(s, pinned, cleanup.Token).ConfigureAwait(false);
+            try { await sessions.RefreshTxStateAsync(s, pinned, cleanup.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { if (s.Pinned == pinned) s.TxState = TxState.Unknown; } // no answer in time: the trace has ended all the same
         }
+        finally { s.ExecLock.Release(); }
     }
 
     /// <summary>Drops any querithm_trace_* sessions this sidecar owns (§11, on shutdown).</summary>
-    public async ValueTask DisposeAsync()
-    {
-        foreach (var id in _traces.Keys.ToList()) await StopAsync(new TraceRef { TraceId = id }).ConfigureAwait(false);
-    }
+    public async ValueTask DisposeAsync() =>
+        // All at once and without a wait for a tab: the shell gives the whole shutdown 2 s, and a trace not dropped by then stays on the server.
+        await Task.WhenAll(_traces.Keys.Select(id => StopAsync(id, TimeSpan.Zero))).ConfigureAwait(false);
 }

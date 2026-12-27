@@ -129,9 +129,13 @@ public sealed class SshTunnelLossTests
         /// <summary>As the activity monitor does, whose window stays when the tabs close.</summary>
         public Task<System.Data.Common.DbConnection> OpenDedicatedAsync() => _sessions.OpenDedicatedAsync(_profile, Provider, null, CancellationToken.None);
 
+        /// <summary>What the last ended run told the window with its end (a write of Querithm's own).</summary>
+        public string[]? Notices { get; private set; }
+
         public async Task<(ExecState State, string[] Warnings)> End(string id)
         {
             var done = await _notifier.WaitDone(id, TestTime.Ms(10_000));
+            Notices = done.Notices;
             return (done.State, [.. _notifier.Of<ServerMessage>().Where(m => m.ExecutionId == id && m.Severity == Severity.Warning).Select(m => m.Message)]);
         }
 
@@ -250,6 +254,7 @@ public sealed class SshTunnelLossTests
         var (id, error) = await rig.Tool(Insert);
         Assert.Equal($"The connection was reset. {ExecutionService.TunnelClosed}", error!.Message);
         Assert.Equal([ExecutionService.TunnelClosed], (await rig.End(id)).Warnings);
+        Assert.Null(rig.Notices); // the error has said it
         rig.EditAndOpenAnotherTab();
         // The tunnel is up: nothing of it is said.
         await using var up = new Rig(engine);

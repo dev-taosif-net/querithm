@@ -139,7 +139,7 @@ public sealed record GridApplyResult
     public string? Error { get; init; }
     /// <summary>Row-key values the server generated for inserted rows, by TempIndex (identity / sequence).</summary>
     public Dictionary<string, GridValue[]>? InsertedKeys { get; init; }
-    /// <summary>The patch execution (it appears in history and the tab's messages).</summary>
+    /// <summary>The patch execution (it appears in history; what it says of the tab's transaction comes with its query.done, <see cref="QueryDoneEvent.Notices"/>).</summary>
     public string? ExecutionId { get; init; }
 }
 

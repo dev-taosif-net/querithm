@@ -16,6 +16,7 @@ import { locationOf } from "../connections/auth";
 import { newTabBinding } from "./tabBinding";
 import { estimatedPlanOnly, planRefusal, txRefusal } from "./runRefusal";
 import { isUntitledTitle, objectLabel, tabTitleText } from "./tabTitle";
+import { escapeForDisplay } from "../monitor/format";
 import { announce } from "../store/announce";
 import { announceQueryDone } from "./announcements";
 import { ensureTabSnapshot, sessionParam, tabScope, tabSnapshot, useSnapshots } from "../store/snapshots";
@@ -1485,6 +1486,12 @@ export function installExecutionListeners() {
     onNotify("query.plan", (e) =>
       whenView(e.executionId, () => receivePlan(e.executionId, { batchIndex: e.batchIndex, plan: e.plan, raw: e.raw })),
     ),
+    // A grid Apply or an import, whose messages no window shows: what became of the tab's transaction or connection.
+    onNotify("query.done", (e) => {
+      if (!e.notices?.length) return;
+      const t = useTabs.getState().bySession(e.sessionId);
+      toast("warn", `${t && t.id !== useTabs.getState().activeId ? `${escapeForDisplay(tabTitleText(t.title))}: ` : ""}${e.notices.join(" ")}`);
+    }),
     onNotify("query.done", (e) =>
       whenView(e.executionId, () => {
         unwatchCancel(e.executionId);

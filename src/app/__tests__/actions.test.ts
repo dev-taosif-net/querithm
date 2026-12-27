@@ -90,6 +90,7 @@ import { ledgerItems } from "../../results/ledger";
 import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
 import { displayKeys } from "../shortcuts";
+import { tabTitleText } from "../tabTitle";
 import * as A from "../actions";
 import { ENGINE_RUN_CAPS } from "../../testing/engineToolCaps";
 import { ENGINE_LIST } from "../../engines";
@@ -1632,6 +1633,20 @@ describe("execution notifications", () => {
     expect(useTabs.getState().tabs[id]).toMatchObject({ txState: "open", txStartedAt: 10, spid: 55, busy: true, database: "newdb" });
     fire("session.stateChanged", { sessionId: "s1", txState: "none", busy: false });
     expect(useTabs.getState().tabs[id]).toMatchObject({ txState: "none", spid: undefined, database: "newdb" });
+  });
+  it("a grid Apply or an import that lost the tab's transaction says so, by the tab's name when another tab is in front", () => {
+    const done = { executionId: "apply1", sessionId: "s1", state: "done", resultSetCount: 0 };
+    fire("query.done", done);
+    fire("query.done", { ...done, notices: [] });
+    expect(toasts()).toEqual([]);
+    useTabs.setState({ activeId: id });
+    fire("query.done", { ...done, notices: ["The SSH tunnel closed.", "The connection was lost."] });
+    expect(useUi.getState().toasts.map((t) => [t.kind, t.text])).toEqual([["warn", "The SSH tunnel closed. The connection was lost."]]);
+    useTabs.setState({ activeId: "another" });
+    fire("query.done", { ...done, notices: ["The connection was lost."] });
+    // An import has a session of its own, which no tab holds.
+    fire("query.done", { ...done, sessionId: "import", notices: ["The connection was lost."] });
+    expect(toasts().slice(1)).toEqual([`${tabTitleText(useTabs.getState().tabs[id].title)}: The connection was lost.`, "The connection was lost."]);
   });
   it("auth.prompt opens the auth dialog, and the disposer unsubscribes", () => {
     fire("auth.prompt", { message: "go", verificationUrl: "http://x", userCode: "ABC" });

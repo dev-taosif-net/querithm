@@ -408,6 +408,38 @@ public class GridApplyRecoveryTests
         Assert.Equal(TxState.Open, s.TxState);
         Assert.NotNull(s.Pinned);
         Assert.True(s.Pinned!.IsOpen);
+        Assert.Null((await rig.Notifier.WaitDone(id)).Notices); // the user's transaction is as it was: nothing to tell
+    }
+
+    /// <summary>
+    /// Every row was written, inside the user's open transaction, and the connection broke while the tab's state was read after it. Before:
+    /// the window said "2 rows written" and nothing else, though the server had rolled them back with the transaction.
+    /// </summary>
+    [Theory, MemberData(nameof(Engines))]
+    public async Task A_connection_lost_right_after_a_write_in_the_users_transaction_is_told_with_the_runs_end(string engine)
+    {
+        await using var rig = new Rig(engine);
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var (edit, patch) = rig.Inserts(s, 2);
+        var written = false;
+        rig.FailTx = sql =>
+        {
+            if (sql.Contains("RELEASE", StringComparison.Ordinal)) written = true; // the patch is done; SQL Server has no RELEASE
+            var asks = sql.Contains("TRANCOUNT", StringComparison.Ordinal) || sql.Contains("pg_current_xact_id", StringComparison.Ordinal)
+                       || sql.Contains("transaction_status", StringComparison.Ordinal) || sql == MySqlTransactions.EventSql || sql == MySqlTransactions.InstrumentedSql.Trim();
+            if (!asks || !(written || engine == "mssql" && rig.Writes == 2)) return null;
+            foreach (var c in rig.Provider.Opened) c.Close();
+            return new InvalidOperationException("the connection is broken");
+        };
+        var (run, id) = await rig.ApplyAsync(s, edit, patch);
+
+        Assert.True((await run.WaitAsync(Wait)).Result.Ok);
+        var done = await rig.Notifier.WaitDone(id);
+        Assert.Equal(ExecState.Done, done.State);
+        Assert.Equal([ExecutionService.WrittenAndLost], done.Notices!);
+        Assert.Contains(rig.Messages(id), m => m.Message == ExecutionService.WrittenAndLost);
+        Assert.Equal((TxState.None, (PhysicalConnection?)null, 1), (s.TxState, s.Pinned, s.LostTransactions));
     }
 
     [Theory, MemberData(nameof(Engines))]
@@ -421,7 +453,7 @@ public class GridApplyRecoveryTests
         var (run, id) = await rig.ApplyAsync(s, edit, patch);
 
         await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait));
-        await rig.Notifier.WaitDone(id);
+        Assert.Contains("could not roll back the grid changes", Assert.Single((await rig.Notifier.WaitDone(id)).Notices!)); // the window shows these, not the messages
         var conn = Assert.Single(rig.Provider.Opened);
         Assert.NotEqual(ConnectionState.Open, conn.State); // closed: the uncommitted rows go with it
         Assert.Contains(rig.Messages(id), m => m.Message.Contains("could not roll back the grid changes", StringComparison.Ordinal));
@@ -440,7 +472,7 @@ public class GridApplyRecoveryTests
         var (run, id) = await rig.ApplyAsync(s, edit, patch);
 
         await Assert.ThrowsAsync<QuerithmException>(() => run.WaitAsync(Wait));
-        await rig.Notifier.WaitDone(id);
+        Assert.Contains("your open transaction with them", Assert.Single((await rig.Notifier.WaitDone(id)).Notices!)); // once: the lost connection says the same
         Assert.Contains(rig.Messages(id), m => m.Message.Contains("your open transaction with them", StringComparison.Ordinal));
         // The lost-connection path: the pin is gone and the tab is told its transaction ended.
         Assert.Equal((TxState.None, (PhysicalConnection?)null), (s.TxState, s.Pinned));
