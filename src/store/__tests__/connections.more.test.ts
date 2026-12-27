@@ -199,9 +199,16 @@ describe("sessions", () => {
   it("refreshDatabases updates the live server", async () => {
     ok();
     await c().connect("p1");
-    rpc.mockImplementation(async (m: string) => (m === "meta.databases" ? [{ name: "B" }] : undefined));
+    await vi.waitFor(() => expect(c().servers.p1.caps).toEqual({ x: 1 }));
+    // What it supports is asked again too: a GRANT SHOWPLAN since the connect turns Plan on.
+    rpc.mockImplementation(async (m: string) => (m === "meta.databases" ? [{ name: "B" }] : m === "session.capabilities" ? { x: 2 } : undefined));
     await c().refreshDatabases("p1");
     expect(c().servers.p1.databases).toEqual([{ name: "B" }]);
+    await vi.waitFor(() => expect(c().servers.p1.caps).toEqual({ x: 2 }));
+    // An answer that fails leaves what is known.
+    rpc.mockImplementation(async (m: string) => { if (m === "session.capabilities") throw new Error("lost"); return []; });
+    await c().refreshDatabases("p1");
+    expect(c().servers.p1.caps).toEqual({ x: 2 });
   });
 
   it("resetSessions clears ids and reconnects every server", async () => {

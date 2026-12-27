@@ -37,6 +37,7 @@ vi.mock("../../app/commands", async () => {
 
 import { SettingsDialog } from "../SettingsDialog";
 import { defaultSettings, useSettings, useSettingsStatus } from "../../store/settings";
+import { useProfiles } from "../../store/profiles";
 import { useUpdates } from "../../store/updates";
 import { useUi } from "../../store/ui";
 import { resetAppInfo } from "../../app/appInfo";
@@ -253,7 +254,7 @@ describe("Settings: rows", () => {
     const row = screen.getByRole("switch", { name: "Reads per table" }).closest("[data-setting]") as HTMLElement;
     expect(within(row).getByText("SQL Server")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Reads per table" })).toHaveAccessibleDescription(/PostgreSQL and Oracle: use Plan ▸ Explain analyze… for reads/);
-    expect(screen.getByRole("switch", { name: "Server CPU and elapsed time" })).toHaveAccessibleDescription(/PostgreSQL, Oracle, CockroachDB, TiDB and DuckDB: use Plan ▸ Explain analyze…/);
+    expect(screen.getByRole("switch", { name: "Server CPU and elapsed time" })).toHaveAccessibleDescription(/PostgreSQL, MySQL \/ MariaDB, Oracle, CockroachDB, TiDB and DuckDB: use Plan ▸ Explain analyze…/);
   });
 
   it("a dependent row stays focusable, says why it is off, and ignores changes", async () => {
@@ -447,6 +448,28 @@ describe("Settings: keyboard shortcuts", () => {
       expect(listed().includes("query.consistency")).toBe(offered);
       await userEvent.setup().type(screen.getByRole("searchbox", { name: "Search shortcuts by command or key" }), "consistency");
       expect(listed()).toEqual(offered ? ["query.consistency"] : []);
+    } finally {
+      h.offered = false;
+    }
+  });
+
+  it("a saved shortcut is listed and found also for a command none of the connections could use, to reset it", async () => {
+    useSettings.setState({ keybindings: { "query.consistency": "Ctrl+Alt+Q" } });
+    await openKeyboard();
+    const listed = () => [...document.querySelectorAll("tr[data-command]")].map((r) => r.getAttribute("data-command"));
+    expect(listed()).toContain("query.consistency");
+    await userEvent.setup().type(screen.getByRole("searchbox", { name: "Search shortcuts by command or key" }), "consistency");
+    expect(listed()).toEqual(["query.consistency"]);
+  });
+
+  it("the list follows a connection made while Settings is open", async () => {
+    await openKeyboard();
+    const listed = () => [...document.querySelectorAll("tr[data-command]")].map((r) => r.getAttribute("data-command"));
+    expect(listed()).not.toContain("query.consistency");
+    try {
+      h.offered = true;
+      act(() => useProfiles.setState({ profiles: [{ id: "c", engine: "cassandra" } as never] }));
+      expect(listed()).toContain("query.consistency");
     } finally {
       h.offered = false;
     }

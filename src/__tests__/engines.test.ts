@@ -82,11 +82,11 @@ describe("engine table", () => {
     });
   });
 
-  it("MySQL / MariaDB: a server engine with procedures; no default schema (the database is the schema), no actual plans yet", () => {
+  it("MySQL / MariaDB: a server engine with procedures; no default schema (the database is the schema), actual plans of what reads", () => {
     expect(ENGINES.mySql).toEqual({
       label: "MySQL / MariaDB", shortLabel: "MySQL", listLabel: "MySQL / MariaDB", badge: "MY", dialect: "mySql", language: "mysql", defaultSchema: null, defaultPort: 3306,
-      defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "none",
-      actualPlanConfirm: null, actualPlanRun: null, trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
+      defaultAuth: "password", defaultUser: "root", defaultDatabase: null, statisticsIo: false, statisticsTime: false, actualPlan: "explainAnalyze",
+      actualPlanConfirm: ENGINES.mySql.actualPlanConfirm, actualPlanRun: "Run for the actual plan", trace: false, debugger: false, synonyms: false, packages: false, foreignServers: false, dbLinks: false, serverObjects: true, linkedServersLabel: "External servers",
       triggerFunctions: false, procedures: true, monitor: true, serverOutput: false, locations: ["server"], hidden: false,
       databaseNoun: "database", consistency: false, queryTracing: false, selectTopRows: 100, countRowsRefusal: null, foreignKeysRefusal: null, typeFields: false, databaseOptional: false,
     });

@@ -28,6 +28,7 @@ vi.mock("../commentMenu", async (orig) => ({ ...(await orig<typeof import("../co
 import { installSelectionScope, NO_SELECTION, refreshSelectionScope, selectedLines, selectionScopeOf, useSelectionScope } from "../selectionScope";
 import * as runnable from "../runnable";
 import { ENGINE_LIST, languageOf } from "../../engines";
+import { useSettings } from "../../store/settings";
 import type { Engine } from "../../ipc/contract";
 
 const SCRIPT = "SELECT 1;\n-- SELECT 2;\n-- SELECT 3;\nSELECT 4;";
@@ -188,6 +189,22 @@ describe("the selection listener", () => {
     t.mouseUp();
     t.flush();
     expect(value()).toEqual({ lines: 2, commentsOnly: true, blank: false, uncomments: true });
+  });
+
+  it("a change of the comment settings reads the selection again, once per change", () => {
+    const { select, mouseUp, flush, uninstall, frames } = setup();
+    select(2, 1, 3, 13);
+    mouseUp();
+    flush();
+    expect(value().uncomments).toBe(true);
+    useSettings.setState({ commentInlineBlock: !useSettings.getState().commentInlineBlock });
+    expect(frames.length).toBe(1);
+    flush();
+    useSettings.setState({ maxRows: 123 }); // another setting: nothing to read
+    expect(frames.length).toBe(0);
+    uninstall();
+    useSettings.setState({ commentInlineBlock: !useSettings.getState().commentInlineBlock });
+    expect(frames.length).toBe(0);
   });
 
   it("a tab moved to another engine reads the same text with that engine's comment rules (MySQL `#`)", () => {

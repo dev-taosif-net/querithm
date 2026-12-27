@@ -293,6 +293,7 @@ export function serverMenu(row: RowOf<"server">): MenuEntry[] {
   const move = item("Move to group…", () => useUi.getState().openDialog({ kind: "moveToGroup", profileIds: [id] }), { detail: profile?.groupName ? `in ${profile.groupName}` : undefined });
   const duplicate = item("Duplicate profile…", () => useUi.getState().openDialog({ kind: "profile", copyOf: id }));
   const off = row.status !== "connected" ? "Not connected" : undefined;
+  const nouns = `${engineTraits(profile?.engine).databaseNoun}s`;
   // A database file (Phase D0c): pick it again, or take Querithm's access to it away.
   const file: MenuEntry[] = isFileProfile(profile)
     ? [
@@ -301,7 +302,7 @@ export function serverMenu(row: RowOf<"server">): MenuEntry[] {
       ]
     : [];
   const tools: MenuEntry[] = [
-    item("Refresh databases", () => void refreshServer(id).catch((e) => toast("error", `Could not refresh databases: ${e instanceof Error ? e.message : String(e)}. Choose Refresh databases to retry.`)), { hint: "F5", unavailable: off ?? (row.memory ? MEMORY_NOTE : undefined) }),
+    item(`Refresh ${nouns}`, () => void refreshServer(id).catch((e) => toast("error", `Could not refresh ${nouns}: ${e instanceof Error ? e.message : String(e)}. Choose Refresh ${nouns} to retry.`)), { hint: "F5", unavailable: off ?? (row.memory ? MEMORY_NOTE : undefined) }),
     item("Activity monitor", () => openActivityMonitor(id), { unavailable: off ?? toolRefused(id, "monitor") }),
   ];
   const sessions = Object.values(useTabs.getState().tabs).filter((t) => t.profileId === id && t.sessionId).length;

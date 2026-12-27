@@ -252,6 +252,7 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
       const kind = runnableKind(sql, dialect);
       if (kind !== "code") {
         store.patchCell(tabId, id, { status: "idle", note: kind === "blank" ? "Not run: the cell is empty." : "Not run: the cell is only comments." });
+        store.patch(tabId, { queue: todo.slice(i + 1) }); // it waits no longer
         continue;
       }
       store.patch(tabId, { running: id, queue: todo.slice(i) });
@@ -374,6 +375,10 @@ notebookHooks.run = async (tabId) => {
   else await runAll(tabId);
 };
 notebookHooks.cancel = cancelNotebook;
+notebookHooks.running = (tabId) => {
+  const doc = notebookOf(tabId);
+  return !!doc && (!!doc.running || doc.queue.length > 0);
+};
 notebookHooks.text = (tabId) => notebookOf(tabId)?.cells.map((c) => cellSource(tabId, c)).join("\n\n") ?? "";
 notebookHooks.serialize = (tabId) => serializeTab(tabId, false) ?? "";
 notebookHooks.dispose = disposeNotebook;

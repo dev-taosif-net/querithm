@@ -134,12 +134,22 @@ function RuleRow({ view, save, snooze }: { view: AlertRuleView; save: (change: A
 /** Saved on Enter or when focus leaves; a value that cannot be saved goes back to the stored one. */
 function NumberField({ label, value, min, max, whole, save }: { label: string; value: number; min: number; max: number; whole?: boolean; save: (v: number) => Promise<boolean> }) {
   const [text, setText] = useState(String(value));
-  useEffect(() => setText(String(value)), [value]);
+  // The value sent last, which may not be the stored one yet: typing the old number again before that is a change too.
+  const sent = useRef(value);
+  useEffect(() => {
+    sent.current = value;
+    setText(String(value));
+  }, [value]);
   const commit = () => {
     const v = whole ? Math.round(Number(text)) : Number(text);
     if (text.trim() === "" || !Number.isFinite(v)) { setText(String(value)); return; }
-    if (v === value) { setText(String(value)); return; }
-    void save(v).then((ok) => { if (!ok) setText(String(value)); });
+    if (v === sent.current) { setText(String(v)); return; }
+    sent.current = v;
+    void save(v).then((ok) => {
+      if (ok) return;
+      sent.current = value;
+      setText(String(value));
+    });
   };
   return (
     <input type="number" className="q-input h-[22px] w-[72px] text-fg" aria-label={label} value={text} min={min} max={max} step={whole ? 1 : "any"}

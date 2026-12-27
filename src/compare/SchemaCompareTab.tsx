@@ -352,7 +352,8 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
 }) {
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<monaco.editor.IStandaloneCodeEditor | null>(null);
-  const [mig, setMig] = useState<SchemaMigrationResult | null>(null);
+  /** The script, and the compare it was written from: a new compare's first render still holds the script of the one before. */
+  const [mig, setMig] = useState<(SchemaMigrationResult & { of: string }) | null>(null);
   const [error, setError] = useState<string | null>(null);
   const offered = result.possibleRenames.filter((r) => checked.has(r.tableKey));
   useEffect(() => {
@@ -369,6 +370,7 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
   // While a new script is written for the changed selection the old one is stale: dimmed, and it cannot be opened.
   const [updating, setUpdating] = useState(false);
   const showUpdating = useShowAfter(updating);
+  const stale = updating || mig?.of !== result.compareId;
   useEffect(() => {
     if (result.migrationRefusal) {
       setUpdating(false);
@@ -382,7 +384,7 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
     })
       .then((m) => {
         if (!live) return;
-        setMig(m);
+        setMig({ ...m, of: result.compareId });
         setError(null);
         editor.current?.setValue(m.sql);
       })
@@ -401,7 +403,7 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
 
   const open = () => {
     // Production safety: a script written for one target never opens on another one.
-    if (!mig || updating || sidesChanged || target.kind !== "live" || !target.profileId || !target.database) return;
+    if (!mig || stale || sidesChanged || target.kind !== "live" || !target.profileId || !target.database) return;
     newQueryTab({ profileId: target.profileId, database: target.database, text: mig.sql, title: "Migration.sql" });
     toast("info", "The migration is in a new tab on the target. Review it, then run it.");
   };
@@ -417,7 +419,7 @@ function Migration({ result, checked, renames, setRenames, dataLoss, setDataLoss
           <div className="flex-1" />
           {showUpdating ? <LoadingStatus label="Writing the script…" /> : mig && <span className="text-muted">{mig.statements} statements</span>}
           {sidesChanged && <span className="text-warn truncate" role="status">{SIDES_CHANGED}</span>}
-          <button className="q-btn q-btn-primary h-[22px]" disabled={!mig || updating || mig.statements === 0 || sidesChanged || target.kind !== "live"}
+          <button className="q-btn q-btn-primary h-[22px]" disabled={!mig || stale || mig.statements === 0 || sidesChanged || target.kind !== "live"}
             title={sidesChanged ? SIDES_CHANGED : target.kind !== "live" ? TARGET_IS_FILE : undefined} onClick={open}>Open in query tab</button>
         </div>
         {!result.transactionalDdl && <div className="text-warn">This engine commits DDL as it goes: the script cannot roll back if a step fails.</div>}

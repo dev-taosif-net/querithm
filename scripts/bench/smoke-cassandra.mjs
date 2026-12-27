@@ -275,15 +275,15 @@ INSERT INTO readings (sensor, at, value) VALUES (123e4567-e89b-42d3-a456-4266141
     return !!row;
   }, timeout, profileName, label, click);
   const tree = () => page.evaluate(() => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].map((x) => x.getAttribute("aria-label")).join(" | ").slice(0, 700));
-  // A keyspace made meanwhile is listed after "Refresh databases", as on every engine.
+  // A keyspace made meanwhile is listed after "Refresh keyspaces", as on every engine.
   await page.evaluate((name) => [...document.querySelectorAll('[data-q-explorer] [role="treeitem"]')].find((x) => x.getAttribute("aria-label")?.includes(`, ${name}, `))
     ?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 60, clientY: 200 })), profileName);
   if (!(await inPage(() => {
-    const i = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((x) => x.textContent?.trim().startsWith("Refresh databases"));
+    const i = [...document.querySelectorAll('[role="menu"] [role="menuitem"]')].find((x) => x.textContent?.trim().startsWith("Refresh keyspaces"));
     i?.click();
     return !!i;
-  }, 5_000))) fail("the server's menu in the explorer has no Refresh databases");
-  for (const [row, below] of [[`Database ${KEYSPACE}`, "Tables, 1"], ["Tables, 1", `table ${KEYSPACE}.readings`], [`table ${KEYSPACE}.readings`, "Columns"]]) {
+  }, 5_000))) fail("the server's menu in the explorer has no Refresh keyspaces");
+  for (const [row, below] of [[`Keyspace ${KEYSPACE}`, "Tables, 1"], ["Tables, 1", `table ${KEYSPACE}.readings`], [`table ${KEYSPACE}.readings`, "Columns"]]) {
     // A row may be open already (the tab's own keyspace): what stands under it decides, not the click.
     if (await explorerRow(below, false, 1_000)) continue;
     if (!(await explorerRow(row, true))) { fail(`the explorer has no row "${row}": ${await tree()}`); break; }

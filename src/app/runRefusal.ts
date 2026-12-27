@@ -28,9 +28,13 @@ const NO_PLANS: Partial<Record<Engine, string>> = {
 /** What an engine with estimated plans only says of itself before its server has said why. */
 export const estimatedPlanOnly = (engine: Engine) => `${engineTraits(engine).shortLabel} shows the estimated plan only`;
 
+/** A notebook's cells have no plan of their own yet: Explain did nothing there, and said nothing. */
+export const NO_NOTEBOOK_PLANS = "Plans work in a query tab, not yet in a notebook";
+
 /** Why the tab gets no estimated or actual plan, or undefined when it does or that is not known yet. */
-export function planRefusal(servers: Servers, engine: Engine | undefined, tab: { profileId?: string; database?: string } | undefined, mode: "estimated" | "actual"): string | undefined {
+export function planRefusal(servers: Servers, engine: Engine | undefined, tab: { profileId?: string; database?: string; notebook?: boolean } | undefined, mode: "estimated" | "actual"): string | undefined {
   if (!engine || !tab?.profileId) return undefined;
+  if (tab.notebook) return NO_PLANS[engine] ?? NO_NOTEBOOK_PLANS;
   const asked = servers[tab.profileId]?.database;
   const elsewhere = PLAN_PERMISSION_PER_DATABASE.includes(engine) && !!tab.database && tab.database.toLowerCase() !== asked?.toLowerCase();
   const told = elsewhere ? undefined : capabilityRefusal(servers, tab.profileId, mode === "estimated" ? "estimatedPlan" : "actualPlan");

@@ -525,9 +525,10 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     defaultDatabase: null,
     statisticsIo: false,
     statisticsTime: false,
-    actualPlan: "none",
-    actualPlanConfirm: null,
-    actualPlanRun: null,
+    actualPlan: "explainAnalyze",
+    actualPlanConfirm:
+      "An actual plan executes the statement and reads every row it returns. Querithm allows it only for SELECT and TABLE statements, runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay. What a function it calls writes to a table without transactions (MyISAM) is not undone.",
+    actualPlanRun: "Run for the actual plan",
     trace: false,
     debugger: false,
     synonyms: false,

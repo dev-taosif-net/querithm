@@ -153,6 +153,31 @@ describe("alerts", () => {
     expect(sent()).toEqual([{ kind: "blockedSession", threshold: 5 }, { kind: "blockedSession", enabled: true }]);
   });
 
+  it("the last value typed is the one stored, also when it is the old one again and the first is not answered yet", async () => {
+    const m = newModel();
+    const stored = ruleView("blockedSession");
+    m.setAlerts(alerts([stored]));
+    const replies: ((r: MonitorAlertsResult) => void)[] = [];
+    rpc.mockImplementation((method: string) => (method === "monitor.setAlertRules" ? new Promise((r) => replies.push(r)) : Promise.resolve(null)));
+    render(<AlertsPane model={m} />);
+    await flush();
+    const field = screen.getByLabelText("Blocked session threshold") as HTMLInputElement;
+    const type = (v: string) => {
+      fireEvent.change(field, { target: { value: v } });
+      fireEvent.keyDown(field, { key: "Enter" });
+    };
+    type("50");
+    type("50"); // Enter twice: sent once
+    type("30");
+    await flush();
+    await act(async () => replies[0](alerts([{ ...stored, rule: { ...stored.rule, threshold: 50 } }])));
+    await flush();
+    await act(async () => replies[1](alerts([stored])));
+    await flush();
+    expect(rpc.mock.calls.filter(([x]) => x === "monitor.setAlertRules").map(([, p]) => p.rules[0].threshold)).toEqual([50, 30]);
+    expect(field.value).toBe("30");
+  });
+
   it("does not send back an older value when another tab changed the rule while this one was saving", async () => {
     const m = newModel();
     const stored = ruleView("blockedSession");

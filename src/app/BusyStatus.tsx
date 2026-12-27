@@ -2,6 +2,9 @@ import { Icon } from "./icons";
 import { Elapsed, useShowAfter } from "./LoadingStatus";
 import { cancelBusy, useBusy } from "./busy";
 
+/** The room a truncated text keeps when its row is squeezed: `px`, or all of it when it is shorter (3ch for an icon before it). */
+export const leastWidth = (text: string, px: number) => `min(${px}px, ${text.length + 3}ch)`;
+
 /**
  * The status bar's "working…" item (ARCHITECTURE §16 "Busy feedback for actions"): the oldest action that waits on the
  * background service — the oldest one Cancel can stop, when any can — its seconds after the first one, and how many
@@ -20,7 +23,7 @@ export function BusyStatus() {
         <span className="flex items-center gap-1 text-fg min-w-0" data-q-busy-status>
           <span className="flex items-center gap-1 min-w-0" aria-hidden="true">
             <Icon name="spinner" size={12} className="q-spin" />
-            <span className="truncate max-w-[320px]" title={first.label}>{first.label}</span>
+            <span className="truncate max-w-[320px]" style={{ minWidth: leastWidth(first.label, 96) }} title={first.label} data-q-busy-label>{first.label}</span>
             <Elapsed key={first.id} startedAt={first.startedAt} from={1} />
             {more > 0 && <span className="text-muted">+{more} more</span>}
           </span>

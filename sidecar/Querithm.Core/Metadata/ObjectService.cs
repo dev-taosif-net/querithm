@@ -269,13 +269,17 @@ public sealed class ObjectService(SessionManager sessions, MetadataService metad
         return res with { Error = Scrub(res.Error) };
     }
 
-    public async Task<Capabilities> CapabilitiesAsync(SessionRef p, CancellationToken ct)
+    /// <summary>
+    /// What the session's server supports. <paramref name="fresh"/> reads it from the server also when it is known: the
+    /// window asks when it connects and when the user refreshes the server, after a GRANT for example.
+    /// </summary>
+    public async Task<Capabilities> CapabilitiesAsync(SessionRef p, CancellationToken ct, bool fresh = false)
     {
         var s = sessions.Get(p.SessionId);
         // Capabilities depend on the product, version, permissions and access mode: a new credential epoch (secret, profile
         // edit, disconnect, a changed file grant) reads them again (Phase D0a).
         var key = $"{s.Profile.Id}|{s.Database}|{sessions.CredentialEpoch(s.Profile.Id)}";
-        if (_caps.TryGetValue(key, out var cached)) return cached;
+        if (!fresh && _caps.TryGetValue(key, out var cached)) return cached;
         var caps = await WithConnectionAsync(s, async (c, dct) =>
         {
             var basic = await s.Provider.GetCapabilitiesAsync(c.Db, dct).ConfigureAwait(false);

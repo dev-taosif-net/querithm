@@ -1580,6 +1580,24 @@ try {
       // Review 2026-12-23: a long session error squeezed the status bar's right group out of the window.
       await win.evaluate((e) => window.__bench.showProdTxUpdate(e), "The server closed the connection while it was opening. ".repeat(8));
       await checkBarWidths(win, "two-row", (what) => fail(`with a long session error: ${what}`), "two-row-error");
+      // A finished run and an action that can be cancelled too: the connection's name and the action's label keep the room
+      // they need to be read (they shrank to about 30 px and to nothing).
+      await win.evaluate((e) => window.__bench.showProdTxUpdate(e, true), "The server closed the connection while it was opening. ".repeat(8));
+      await win.waitForSelector("[data-q-busy-status]", { timeout: 5_000 }).catch(() => fail("no busy item in the status bar"));
+      for (const w of [960, 1100, 1440]) {
+        await win.setViewport({ width: w, height: 560 });
+        await sleep(200);
+        const s = await win.evaluate(() => {
+          const box = (e) => { const b = e?.getBoundingClientRect(); return b ? { l: Math.round(b.left), r: Math.round(b.right), w: Math.round(b.width) } : null; };
+          const busy = document.querySelector("[data-q-busy-status]");
+          const bar = busy?.parentElement?.parentElement;
+          return { vw: innerWidth, name: box(bar?.querySelector("[data-q-connection]")), left: box(bar?.firstElementChild), label: box(busy?.querySelector("[data-q-busy-label]")), busy: box(busy), right: box(bar?.lastElementChild), end: box(bar?.lastElementChild?.lastElementChild) };
+        });
+        if (!s.name || s.name.w < 80) fail(`${w}: the status bar's connection name is cut to ${s.name?.w} px`);
+        if (!s.label || s.label.w < 90) fail(`${w}: the status bar's busy label is cut to ${s.label?.w} px`);
+        if (s.busy && s.right && (s.busy.r > s.right.l || s.left.r > s.busy.l || s.end.r > s.vw)) fail(`${w}: the status bar's groups overlap or leave the window: ${JSON.stringify(s)}`);
+        await win.screenshot({ path: path.join(out, `01w-status-busy-${w}.png`) });
+      }
     } catch (e) {
       fail(`step failed: ${e.message}`);
     } finally {

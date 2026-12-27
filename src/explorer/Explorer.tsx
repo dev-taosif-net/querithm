@@ -1505,7 +1505,7 @@ function ariaLabelOf(r: TreeRow, view: RowView): string {
       return `${p ? ENV_TEXT[p.environment] : ""}, ${p?.name ?? r.profileId}, ${engineTraits(p?.engine).shortLabel}, ${st}`;
     }
     case "db":
-      return `Database ${r.db}${r.active ? ", active in tab" : ""}${r.state === "stale" ? ", refresh failed, cached catalog" : r.state === "offline" ? `, ${(r.dbState ?? "offline").toLowerCase()}` : r.state === "loading" ? ", loading" : ""}`;
+      return `${engineTraits(view.profiles.get(r.profileId)?.engine).databaseNoun === "keyspace" ? "Keyspace" : "Database"} ${r.db}${r.active ? ", active in tab" : ""}${r.state === "stale" ? ", refresh failed, cached catalog" : r.state === "offline" ? `, ${(r.dbState ?? "offline").toLowerCase()}` : r.state === "loading" ? ", loading" : ""}`;
     case "cat": return `${CATEGORIES.find((c) => c.id === r.cat)!.label}, ${r.shown !== undefined ? `${r.shown} of ${r.count}` : r.count}${r.filter ? `, filtered by ${r.filter}` : ""}`;
     case "obj": return `${r.obj.kind === "packageBody" ? "package body" : r.obj.kind} ${r.obj.schema}.${r.obj.name}`;
     case "leaf": return `${r.text}${r.detail ? `, ${r.detail}` : ""}`;

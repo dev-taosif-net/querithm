@@ -591,7 +591,7 @@ describe("TopBar: Explain", () => {
   });
 });
 
-describe.each<[string, string]>([["sqlite", "SQLite"], ["mySql", "MySQL"]])("TopBar: Explain on %s (estimated plan only)", (engine, name) => {
+describe.each<[string, string]>([["sqlite", "SQLite"]])("TopBar: Explain on %s (estimated plan only)", (engine, name) => {
   it("Explain shows the estimated plan; actual plans and the per-run toggle are unavailable with the reason", async () => {
     const user = userEvent.setup();
     useProfiles.setState({ profiles: [ms, pg, { id: "x1", name: "X", engine, environment: "dev", auth: "none" } as any], groups: [] });
@@ -1076,6 +1076,9 @@ describe("StatusBar", () => {
     render(<StatusBar />);
     const conn = screen.getByText(new RegExp(`${label} \\(SPID 55\\)`));
     expect(conn.style.background).toBe("");
+    // A cut name ends in an ellipsis, and the tooltip has it whole.
+    expect(conn).toHaveClass("truncate", "min-w-0");
+    expect(conn.parentElement!.title.split("\n")[0]).toBe(label.replace(/^\w+ - /, ""));
     expect(screen.getByText("DB: Sales")).toBeInTheDocument();
     expect(screen.getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["Selection bar"]);
   });
@@ -1100,7 +1103,7 @@ describe("StatusBar", () => {
     const addr = container.querySelector("[data-q-server-address]") as HTMLElement;
     expect(addr.textContent).toBe(text);
     expect(addr.className).toContain(narrow);
-    expect(screen.getByText(/ - Box/)).toHaveAttribute("title", `Server ${text}`);
+    expect(screen.getByText(/ - Box/).parentElement).toHaveAttribute("title", `Box\nServer ${text}`);
   });
 
   it("an SSH profile marks the address and names the bastion in the tooltip", () => {
@@ -1117,7 +1120,7 @@ describe("StatusBar", () => {
     setTab({ profileId: "x1" });
     const { container } = render(<StatusBar />);
     expect(container.querySelector("[data-q-server-address]")).toBeNull();
-    expect(screen.getByText(/ - Box/)).not.toHaveAttribute("title");
+    expect(screen.getByText(/ - Box/).parentElement).toHaveAttribute("title", "Box");
   });
 
   it.each([["a query tab", true], ["no tab", false]])("the Selection bar button shows on or off and turns the setting over, with %s", async (_what, withTab) => {

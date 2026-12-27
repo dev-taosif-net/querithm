@@ -91,6 +91,9 @@ function isAuthError(e: unknown) {
 }
 
 export const useConnections = create<ConnStore>((set, get) => {
+  /** What the server supports, read from it now: at the connect, and at a refresh (a GRANT may have changed it). */
+  const readCapabilities = (profileId: string, sessionId: string) =>
+    void rpc("session.capabilities", { sessionId }).then((caps) => patchLive(profileId, sessionId, { caps })).catch(() => {});
   const put = (id: string, patch: Partial<ServerConn>) =>
     set((s) => ({
       servers: { ...s.servers, [id]: { ...(s.servers[id] ?? { profileId: id, status: "connecting", databases: [] }), ...patch } },
@@ -159,7 +162,7 @@ export const useConnections = create<ConnStore>((set, get) => {
           return false;
         }
         put(profileId, { sessionId: opened.sessionId, status: "connected", serverVersion: state.serverVersion, database: state.database ?? undefined, databases });
-        void rpc("session.capabilities", { sessionId: opened.sessionId }).then((caps) => patchLive(profileId, opened.sessionId, { caps })).catch(() => {});
+        readCapabilities(profileId, opened.sessionId);
         return true;
       } catch (e) {
         // A session opened but never connected (lazy) is closed before retrying.
@@ -281,6 +284,7 @@ export const useConnections = create<ConnStore>((set, get) => {
         sid = await get().sessionFor(profileId);
         const databases = await rpc("meta.databases", { sessionId: sid });
         patchLive(profileId, sid, { databases });
+        readCapabilities(profileId, sid);
       } finally {
         if (sid) patchLive(profileId, sid, { refreshing: false });
         else if (get().servers[profileId] === server || get().servers[profileId]?.sessionId === server?.sessionId) {

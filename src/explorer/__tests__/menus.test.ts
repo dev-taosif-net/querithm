@@ -366,6 +366,11 @@ describe("server, database, folder and saved menus", () => {
     expect(m.disconnectServer).toHaveBeenCalledWith("p");
   });
 
+  it.each(ENGINE_LIST)("%s: Refresh names what the engine has, databases or keyspaces", (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    expect(labels(serverMenu(server("connected")))[1]).toBe(engine === "cassandra" ? "Refresh keyspaces" : "Refresh databases");
+  });
+
   it("Duplicate profile… opens the profile editor on a copy (the copy never keeps a file grant, see duplicateProfile)", () => {
     find(serverMenu(server("connected")), "Duplicate profile…").run();
     expect(useUi.getState().dialogs.at(-1)).toMatchObject({ kind: "profile", copyOf: "p" });

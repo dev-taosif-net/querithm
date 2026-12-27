@@ -268,7 +268,8 @@ export function DropMenu({ anchor, at, label, header, items, onClose }: {
         onScroll={onScroll}
         onContextMenu={(e) => e.preventDefault()}
       >
-        {header && <div className="h-[26px] px-2.5 flex items-center gap-1.5 text-[11px] text-muted whitespace-nowrap overflow-hidden shrink-0 border-b border-line mb-1">{header}</div>}
+        {/* One that repeats the menu's name is for the eye: a screen reader has just said it. */}
+        {header && <div aria-hidden={header === label || undefined} className="h-[26px] px-2.5 flex items-center gap-1.5 text-[11px] text-muted whitespace-nowrap overflow-hidden shrink-0 border-b border-line mb-1">{header}</div>}
         <MenuItems items={items} onClose={dismiss} subOpen={sub} onSub={(n) => (n === null ? setSub(null) : openSub(n, false))} itemRefs={itemRefs.current} />
       </div>
       {subItems && (

@@ -57,11 +57,14 @@ export function tabName(title: string): TabName {
 
 /**
  * The two parts of a middle cut that keeps the last `keep` characters: the head takes the ellipsis (CSS
- * text-overflow), the tail is never cut, so "reconcile_invoice_payments_2026_10" ends "…2026_10" when narrow.
+ * text-overflow), the tail is never cut, so "reconcile_invoice_payments_2026_10" ends "…2026_10" when narrow. A name with
+ * fewer than MIN_HEAD characters before the tail stays whole: the head's least width, the room of its "…", is wider than they
+ * are, and stood in the name as a gap ("al l_types").
  */
+const MIN_HEAD = 4;
 export function middleCut(text: string, keep: number): [head: string, tail: string] {
   const chars = Array.from(text);
-  if (keep <= 0 || chars.length <= keep) return [text, ""];
+  if (keep <= 0 || chars.length < keep + MIN_HEAD) return [text, ""];
   return [chars.slice(0, -keep).join(""), chars.slice(-keep).join("")];
 }
 

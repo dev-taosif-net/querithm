@@ -9,7 +9,7 @@ import type { Engine, EnvironmentKind, Profile } from "../ipc/contract";
 import type { ToolKind } from "../store/toolTabs";
 import { envColor, envLabel } from "../store/profiles";
 import { EngineLogo } from "../connections/EngineLogo";
-import { markEngine } from "../engines";
+import { engineTraits, markEngine } from "../engines";
 import { serverAddress, serverAddressLine } from "../connections/serverAddress";
 import { Icon, type IconName } from "./icons";
 import { connectionText, TAB_SURFACES, useThemeKey } from "./tabStyle";
@@ -97,8 +97,8 @@ export function spokenName(f: TabFacts): string {
     const tgt = f.target?.profile ? envName(f.target.profile.environment) : undefined;
     if (env) parts.push(tgt ? `${env} to ${tgt}` : env);
     parts.push(f.profile.name + (f.disconnected ? ", server disconnected" : ""));
-    if (f.database) parts.push(`database ${f.database}`);
-    if (f.target?.database) parts.push(`to database ${f.target.database}`);
+    if (f.database) parts.push(`${engineTraits(f.profile.engine).databaseNoun} ${f.database}`);
+    if (f.target?.database) parts.push(`to ${engineTraits((f.target.profile ?? f.profile).engine).databaseNoun} ${f.target.database}`);
     if (f.target?.disconnected) parts.push("target server disconnected");
   } else if (f.kind === "query") parts.push("no connection");
   // A compare tab whose source is a saved file (or not picked yet) still says its target's server is disconnected.

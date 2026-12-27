@@ -1765,7 +1765,7 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                         <Check checked={p.trustCert} onChange={(v) => set({ trustCert: v })} describedBy={p.trustCert ? `${fid}-trust-hint` : undefined}>Trust server certificate</Check>
                       </Row>
                     ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || (fields.caWithDefault && p.tlsMode === "default") || !!p.caPath) && (
-                      <Row label="CA certificate" htmlFor={`${fid}-ca`} hint="Used by Verify CA / Verify full." hintId={`${fid}-ca-hint`}>
+                      <Row label="CA certificate" htmlFor={`${fid}-ca`} hint={`Used by ${fields.caWithDefault ? "Default, " : ""}Verify CA and Verify full.`} hintId={`${fid}-ca-hint`}>
                         <input id={`${fid}-ca`} ref={refs.ca} className={`${INPUT} q-mono`} value={p.caPath ?? ""} onChange={(e) => set({ caPath: e.target.value || null })} placeholder="/etc/ssl/certs/root.crt" aria-describedby={`${fid}-ca-hint`} />
                       </Row>
                     )}

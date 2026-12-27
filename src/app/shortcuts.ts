@@ -4,6 +4,9 @@
 /** Read once at import; tests pin it by stubbing navigator before the import. */
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
+/** Run's own shortcuts, until the user saves others: the command table lists them, and Run's messages name the first. */
+export const RUN_KEYS = ["F5", "Ctrl+Enter"];
+
 /** Shortcuts written with "Ctrl" mean Cmd on macOS. */
 export function displayKeys(k: string) {
   // MacCtrl first: its "Ctrl+" would otherwise read as Cmd ("Mac⌘Tab").

@@ -60,9 +60,10 @@ The data in these pictures is made up.
 - Streaming results (Arrow, 10k-row batches) in a canvas grid: 1M rows, sort, filter, copy, CSV/TSV/JSON export.
 - Stored procedures: Modify (CREATE OR ALTER), Apply with server-side change detection and a diff, Compare,
   Execute with a parameter form, Script as CREATE/ALTER/DROP/EXEC, dependencies.
-- Plans: estimated on every engine but Cassandra, which has none; actual on SQL Server (ShowPlanXML), PostgreSQL and DuckDB (EXPLAIN ANALYZE) and
-  Oracle (run statistics), drawn as a DAG with costs and warnings where the engine reports them. SQL Server adds
-  missing-index suggestions and STATISTICS IO/TIME tables.
+- Plans: estimated on every engine but Cassandra, which has none; actual on SQL Server (ShowPlanXML), PostgreSQL,
+  CockroachDB, TiDB, DuckDB and MySQL 8.0.18+ (EXPLAIN ANALYZE), MariaDB (ANALYZE) and Oracle (run statistics), drawn
+  as a DAG with costs and warnings where the engine reports them. SQL Server adds missing-index suggestions and
+  STATISTICS IO/TIME tables.
 - SQL Server **Trace** (Extended Events timeline). PostgreSQL **step debugger** (pldebugger: breakpoints,
   step over/into, variables, call stack).
 - Safety: environments (Dev/Staging/Prod) with colors; first-run-on-Prod and destructive-statement (AST) guards

@@ -132,6 +132,7 @@ export function Palette() {
       list = commands.filter((c) => c.enabled?.() !== false).map((c) => ({
         id: c.id, label: c.title, detail: c.category, hint: keysFor(c).map(displayKeys).join("  "), run: () => void c.run(),
         alsoMatches: c.keywords ? `${c.title} ${c.keywords.join(" ")}`.toLowerCase() : undefined,
+        alsoWords: c.keywords?.flatMap((k) => k.toLowerCase().split(" ")).filter((w) => w.length < ENGINE_WORD_MIN), // ">no limit"
       }));
     } else if (effective === "objects") {
       const objs = disconnected ? [] : (snap?.snapshot?.objects ?? []);

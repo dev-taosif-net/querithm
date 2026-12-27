@@ -23,7 +23,7 @@ import { findUsagesAtCursor, renameAtCursor } from "../refactor/refactorActions"
 import { goBack, goForward } from "./navigation";
 import { cycleFocus } from "./focusRegions";
 import { checkForUpdates } from "../store/updates";
-import { canonical, eventToShortcut, isChord, isMac, splitBinding } from "./shortcuts";
+import { canonical, eventToShortcut, isChord, isMac, RUN_KEYS, splitBinding } from "./shortcuts";
 import { showResultAs } from "../results/resultViews";
 import { compareNext, stepError, stepOutput } from "../results/panelActions";
 import { pinShown, setResultLayout, toggleResultMaximized } from "../results/resultLayout";
@@ -33,7 +33,9 @@ import { applyReadability, openFontSettings, stepFontSize } from "../settings/fo
 import { openRowLimitMenu, ROW_LIMIT_NOT_SHOWING } from "./rowLimit";
 import { CONSISTENCY_NOT_SHOWING, openConsistencyMenu } from "./consistency";
 import { engineTraits } from "../engines";
+import { useConnections } from "../store/connections";
 import { useProfiles } from "../store/profiles";
+import { toolRefusal, type DbTool } from "./toolRefusal";
 import { toggleActualPlan } from "./runRefusal";
 
 export interface Command {
@@ -61,8 +63,23 @@ function debugging() {
   return d && d.state !== "finished" && d.state !== "error" ? t : undefined;
 }
 
+/** Whether a tool cannot open on the tab in front (else the last one's connection): says why, as the top bar's greyed button does. */
+function refused(tool: DbTool): boolean {
+  const t = activeTabState();
+  const on = t ?? lastBindingTarget();
+  const profile = on?.profileId ? useProfiles.getState().byId(on.profileId) : undefined;
+  const { servers, disconnected } = useConnections.getState();
+  const off = !!profile && !!disconnected[profile.id];
+  const why = toolRefusal({
+    hasTab: !!t, profileId: profile?.id, database: on?.database, engine: profile?.engine, name: profile?.name,
+    disconnected: off, lost: !!profile && !off && servers[profile.id]?.status === "error",
+  }, servers, tool);
+  if (why) toast("info", /[.!?…]$/.test(why) ? why : `${why}.`);
+  return !!why;
+}
+
 export const commands: Command[] = [
-  { id: "query.run", title: "Execute selection or all", keys: ["F5", "Ctrl+Enter"], category: "Query", run: () => { const t = debugging(); if (t) void stepDebug(t.id, "continue"); else withTab((id) => runQuery(id))(); } },
+  { id: "query.run", title: "Execute selection or all", keys: RUN_KEYS, category: "Query", run: () => { const t = debugging(); if (t) void stepDebug(t.id, "continue"); else withTab((id) => runQuery(id))(); } },
   { id: "query.runStatement", title: "Execute current statement", keys: ["Ctrl+Shift+Enter"], category: "Query", run: withTab((id) => runQuery(id, { mode: "statement" })) },
   { id: "query.cancel", title: "Cancel execution", keys: ["Alt+Pause", "Ctrl+Shift+C"], category: "Query", run: withTab(cancelQuery) },
   { id: "query.estimatedPlan", title: "Show estimated plan", keys: ["Ctrl+L"], category: "Query", run: withTab((id) => showPlan(id, "estimated")) },
@@ -73,7 +90,7 @@ export const commands: Command[] = [
   { id: "query.actualPlan", title: "Run with actual plan", category: "Query", run: withTab((id) => showPlan(id, "actual")) },
   // The row limit is set only from the top bar's button (two-row top bar plan S1); this opens its menu.
   {
-    id: "query.rowLimit", title: "Row limit…", category: "Query", keywords: ["max rows", "maximum rows", "unlimited", "rows fetched", "rows read", "fetch", "result size"],
+    id: "query.rowLimit", title: "Row limit…", category: "Query", keywords: ["max rows", "maximum rows", "unlimited", "no limit", "rows fetched", "rows read", "fetch", "result size"],
     // The menu is the toolbar's: with no toolbar showing, say so rather than do nothing.
     run: () => void (openRowLimitMenu() || toast("info", ROW_LIMIT_NOT_SHOWING)),
   },
@@ -187,13 +204,14 @@ export const commands: Command[] = [
   { id: "erd.open", title: "ER diagram (current query's tables, else the database)", keys: ["Ctrl+Shift+E"], category: "View", run: () => openErdFromActiveTab() },
   { id: "compare.schema", title: "Schema compare (the tab's database as the source)", keys: ["Ctrl+Shift+D"], category: "Data", run: () => openSchemaCompare() },
   { id: "compare.data", title: "Data compare (two tables or queries)", keys: [], category: "Data", run: () => openDataCompare() },
-  { id: "monitor.open", title: "Activity monitor (the active tab's server)", keys: [], category: "Server", run: () => openActivityMonitor() },
+  { id: "monitor.open", title: "Activity monitor (the active tab's server)", keys: [], category: "Server", run: () => { if (!refused("monitor")) openActivityMonitor(); } },
   {
     id: "import.open", title: "Import data from a file…", keys: ["Ctrl+Alt+I"], category: "Data",
     run: () => {
+      if (refused("import")) return;
       const t = activeTabState();
       const target = t ?? lastBindingTarget();
-      if (!target?.profileId || !target.database) return void useUi.getState().toast("info", "Pick a connection and database for this tab first.");
+      if (!target?.profileId || !target.database) return;
       // A session-owned engine's tab imports through its own session (its in-memory database, its temporary tables).
       const sessionId = t ? tabScope(t)?.sessionId : ownSessionFor(target.profileId, target.database);
       useUi.getState().openDialog({ kind: "import", profileId: target.profileId, database: target.database, ...sessionParam(sessionId) });

@@ -670,6 +670,26 @@ describe("changeConnection / changeDatabase", () => {
     await A.changeConnection(id, pid, "custom");
     expect(useTabs.getState().tabs[id].database).toBe("custom");
   });
+  // Between two cells of Run all the tab is neither busy nor sending: the cells that wait would run where the tab went.
+  it("a notebook whose cells run or wait keeps its connection and database", async () => {
+    const { notebookHooks } = await import("../../notebook/hooks");
+    const id = A.newQueryTab({ profileId: "ms1", database: "a" });
+    useTabs.getState().update(id, { notebook: true });
+    notebookHooks.running = (tabId) => tabId === id;
+    try {
+      for (const change of [() => A.changeDatabase(id, "b"), () => A.changeConnection(id, "pg1")]) {
+        useUi.setState({ toasts: [] });
+        await change();
+        expect(toasts()).toEqual([expect.stringMatching(/^Cells of this notebook are still running/)]);
+      }
+      expect(useTabs.getState().tabs[id]).toMatchObject({ profileId: "ms1", database: "a" });
+      notebookHooks.running = () => false;
+      await A.changeDatabase(id, "b");
+      expect(useTabs.getState().tabs[id].database).toBe("b");
+    } finally {
+      delete notebookHooks.running;
+    }
+  });
   it("changeDatabase: guards, with and without a session, and error reporting", async () => {
     await A.changeDatabase("zz", "x");
     const id = A.newQueryTab({ profileId: "ms1", database: "a" });
@@ -2440,7 +2460,7 @@ describe("showPlan", () => {
     await p;
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("actual"));
   });
-  it.each([["sqlite", "SQLite"], ["mySql", "MySQL"]] as const)("%s: no actual plans; says so and sends nothing, the estimated plan still works", async (engine, name) => {
+  it.each([["sqlite", "SQLite"], ["clickHouse", "ClickHouse"]] as const)("%s: no actual plans; says so and sends nothing, the estimated plan still works", async (engine, name) => {
     useProfiles.setState({ profiles: [ms, pg, { id: "x1", name: "X", engine, environment: "dev", auth: "none" } as never], groups: [] });
     h.rpc.mockResolvedValue({ executionId: "p4" });
     const id = A.newQueryTab({ profileId: "x1" });
@@ -2605,14 +2625,20 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     useClosedTabs.getState().clear();
   });
 
-  it("Run with actual plan on a SQL Server notebook still runs its focused cell (no comments check on the tab's own text)", async () => {
+  // A cell shows no plan: Explain did nothing and said nothing, an actual plan ran the cell without showing one.
+  it.each(ENGINE_LIST)("%s: a plan on a notebook says that plans work in a query tab, and runs nothing", async (engine) => {
     const nb = await hooks();
     nb.run = vi.fn(async () => {});
-    useTabs.getState().add({ id: "n2", title: "b.sqlbook", notebook: true, profileId: "ms1" });
-    h.exec = { sql: "", lineOffset: 1, isSelection: false }; // a notebook keeps no model under its tab id
-    await A.showPlan("n2", "actual");
-    expect(nb.run).toHaveBeenCalledWith("n2");
-    expect(toasts()).toEqual([]);
+    useProfiles.setState({ profiles: [{ ...ms, id: "x1", engine } as never] });
+    useTabs.getState().add({ id: "n2", title: "b.sqlbook", notebook: true, profileId: "x1" });
+    h.rpc.mockClear();
+    for (const mode of ["estimated", "actual"] as const) {
+      useUi.setState({ toasts: [] });
+      await A.showPlan("n2", mode);
+      expect(toasts()).toEqual([expect.stringMatching(engine === "cassandra" ? /^Cassandra has no EXPLAIN/ : /^Plans work in a query tab, not yet in a notebook$/)]);
+    }
+    expect(nb.run).not.toHaveBeenCalled();
+    expect(h.rpc).not.toHaveBeenCalled();
   });
 
   it("Run on a notebook runs its cells, not an editor's text; Cancel stops its queue too", async () => {
