@@ -6,6 +6,7 @@ import { useActiveTab } from "../store/tabs";
 import { engineBadge, envColor, envLabel, useProfiles } from "../store/profiles";
 import { dialectOf, engineTraits, markEngine, type MarkEngine } from "../engines";
 import { EngineLogo, UNKNOWN_ENGINE_NAME } from "../connections/EngineLogo";
+import { escapeForDisplay } from "../monitor/format";
 import { useConnections } from "../store/connections";
 import { ensureTabSnapshot, tabSnapKey, useSnapshots } from "../store/snapshots";
 import { commands, displayKeys, keysFor } from "./commands";
@@ -211,7 +212,7 @@ export function Palette() {
   if (!palette) return null;
   if (palette.mode === "tabs") return <TabList onClose={close} only={palette.only} />;
   const placeholder =
-    mode === "commands" ? "Type a command…" : mode === "objects" ? `Go to object in ${objTarget?.database ?? "…"} (type > for commands)` : mode === "databases" ? "Switch database…" : mode === "snippets" ? "Insert snippet…" : mode === "surround" ? "Surround the selection with…" : "Switch connection…";
+    mode === "commands" ? "Type a command…" : mode === "objects" ? `Go to object in ${escapeForDisplay(objTarget?.database ?? "…")} (type > for commands)` : mode === "databases" ? "Switch database…" : mode === "snippets" ? "Insert snippet…" : mode === "surround" ? "Surround the selection with…" : "Switch connection…";
   const run = (i: Item | undefined) => {
     if (!i) return;
     close();
@@ -264,8 +265,8 @@ export function Palette() {
                     the label never loses a sliver to it and the detail never shrinks to nothing behind a dangling gap.
                     The share is of the row because the parent fills it (flex-1): sized to its content instead, it would
                     cut labels that have room. */}
-                <span className={`${i.detail ? "shrink-0 max-w-[75%]" : "min-w-0"} truncate text-fg q-mono text-[12px]`} style={i.color ? { color: i.color } : undefined}>{i.label}</span>
-                {i.detail && <span className="min-w-0 truncate text-muted text-[11px]">{i.detail}</span>}
+                <span className={`${i.detail ? "shrink-0 max-w-[75%]" : "min-w-0"} truncate text-fg q-mono text-[12px]`} style={i.color ? { color: i.color } : undefined}>{escapeForDisplay(i.label)}</span>
+                {i.detail && <span className="min-w-0 truncate text-muted text-[11px]">{escapeForDisplay(i.detail)}</span>}
               </span>
               {i.hint && <span className="q-kbd shrink-0">{i.hint}</span>}
             </div>

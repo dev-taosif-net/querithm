@@ -315,8 +315,11 @@ describe.each<Engine>([...ENGINE_LIST])("the Explorer's word for a database (%s)
   it("the search box, the scope line, Reveal and the View menu use it", () => {
     useProfiles.setState({ profiles: [profile("p1", engine)] });
     connect("p1", [orders(1, "AppDb")]);
+    useConnections.setState((s) => ({ servers: { ...s.servers, p1: { ...s.servers.p1, databases: [{ name: "AppDb", isSystem: false }, { name: "sys1", isSystem: true }] } as never } }));
+    useExplorer.setState({ expanded: new Set(["srv:p1"]) });
     useTabs.setState({ activeId: "t1", order: ["t1"], tabs: { t1: { id: "t1", title: "Q", profileId: "p1", database: "AppDb" } } } as never);
     const { unmount } = render(<Explorer />);
+    expect(screen.getByRole("treeitem", { name: `System ${noun}s, 1` }).textContent).toContain(`System ${noun}s`);
     expect(document.getElementById("q-explorer-scope")!.getAttribute("title")).toContain(`Searches the active tab's ${noun}: `);
     expect(screen.getByRole("button", { name: `Reveal the active ${noun} in the tree` })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "View options" }));

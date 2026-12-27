@@ -322,6 +322,17 @@ public class ClickHouseActivityTests
         Assert.Empty(same.Observed.Seen);
     }
 
+    /// <summary>The monitor's stop. Looked for once more after the limit: a computer that stood still for longer than it (asleep, no thread free) has the answer all the same.</summary>
+    async Task<MonitorStoppedEvent> StoppedAsync(Integration.TestClickHouse.Host h, string monitorId)
+    {
+        MonitorStoppedEvent? Find() => h.Notifier.Of<MonitorStoppedEvent>().FirstOrDefault(s => s.MonitorId == monitorId);
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (Find() == null && waited.Elapsed < TestTime.Of(TimeSpan.FromSeconds(60))) await Task.Delay(100, Ct);
+        var stopped = Find();
+        Assert.NotNull(stopped);
+        return stopped;
+    }
+
     [Fact]
     public async Task A_password_rejected_while_the_monitor_runs_stops_it_instead_of_failing_a_sign_in_every_tick()
     {
@@ -334,15 +345,8 @@ public class ClickHouseActivityTests
         var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions] });
         await WaitSnapshotAsync(h, m.MonitorId, s => s.Connection == MonitorConnectionState.Connected && s.Sessions != null);
         server.RejectSignIn = true;
-        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(60));
-        MonitorStoppedEvent? stopped = null;
-        while (stopped == null && DateTime.UtcNow < deadline)
-        {
-            stopped = h.Notifier.Of<MonitorStoppedEvent>().FirstOrDefault(s => s.MonitorId == m.MonitorId);
-            await Task.Delay(100, Ct);
-        }
-        Assert.NotNull(stopped);
-        Assert.Contains("rejected the monitor's sign-in", stopped!.Reason);
+        var stopped = await StoppedAsync(h, m.MonitorId);
+        Assert.Contains("rejected the monitor's sign-in", stopped.Reason);
         var after = server.Requests.Count;
         await Task.Delay(2_500, Ct);
         Assert.Equal(after, server.Requests.Count); // no more sign-ins with the rejected secret
@@ -362,15 +366,8 @@ public class ClickHouseActivityTests
         var p = await h.Rpc.ProfileSave(ProfileOf(server));
         await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = "pw" });
         var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions, MonitorPane.Metrics] });
-        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(60));
-        MonitorStoppedEvent? stopped = null;
-        while (stopped == null && DateTime.UtcNow < deadline)
-        {
-            stopped = h.Notifier.Of<MonitorStoppedEvent>().FirstOrDefault(s => s.MonitorId == m.MonitorId);
-            await Task.Delay(100, Ct);
-        }
-        Assert.NotNull(stopped);
-        Assert.Equal(NoQueryIdReason("21.3.20.1"), stopped!.Reason);
+        var stopped = await StoppedAsync(h, m.MonitorId);
+        Assert.Equal(NoQueryIdReason("21.3.20.1"), stopped.Reason);
         Assert.Contains("queryID()", stopped.Reason);
         Assert.Contains("Query tabs still work", stopped.Reason);
         // Refused, not retried: the request count settles, the probe ran once, and no pane was read.

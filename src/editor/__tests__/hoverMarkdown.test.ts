@@ -9,6 +9,18 @@ describe("hover markdown escaping (L10)", () => {
     expect(mdText("a\nb\r\nc d")).toBe("a b c d");
   });
 
+  it("writes out an invisible or right-to-left character of a name, comment, type or default (S16)", () => {
+    expect(mdText("or\u202eders")).toBe("or\\\\u202eders"); // the backslash escaped: it reads \u202e
+    expect(mdCode("i\u200bnt")).toBe("`i\\u200bnt`");
+    expect(paramText({ name: "@a\u200b", type: "int", output: false, hasDefault: false })).toBe("@a\\u200b int");
+    const col = { name: "I\u200bd", type: "in\u2066t", nullable: false, identity: false, computed: false, pk: false, ordinal: 1, comment: "a\u202eb", default: "'\u200b'" };
+    const all = [objectHeader({ schema: "d\u200bbo", name: "o\u202e", kind: "table", note: "n\u200b" }), ...columnLines("o.I\u200bd", col, "x\u200b.y"), ...commentLine("c\u200b")].join();
+    expect(all).not.toMatch(/[\u200b\u202e\u2066]/);
+    expect(plainText(mdText("a\u202eb"))).toBe("a\\u202eb");
+    // A description in a script that is written with joiners stays readable.
+    expect(commentLine("র\u200d্যাম می\u200cخواهم 👩\u200d💻")).toEqual(["*র\u200d্যাম می\u200cخواهم 👩\u200d💻*"]);
+  });
+
   it("fences inline code longer than any backtick run in it", () => {
     expect(mdCode("int")).toBe("`int`");
     expect(mdCode("a`b")).toBe("``a`b``");

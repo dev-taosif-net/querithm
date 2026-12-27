@@ -17,6 +17,7 @@ import { useTabs } from "../store/tabs";
 import { ask, toast, useUi } from "../store/ui";
 import { reorderList } from "../connections/order";
 import { EngineLogo } from "../connections/EngineLogo";
+import { escapeBlock, escapeForDisplay } from "../monitor/format";
 import { DEFAULT_ENGINE, engineNames, engineTraits, ENGINES, ENGINES_BY_PLACE, LOCAL_ENGINES, markEngine, SERVER_ENGINES } from "../engines";
 import { Icon, type IconName } from "../app/icons";
 import { DropMenu, type MenuEntry } from "../app/ToolbarMenu";
@@ -433,8 +434,8 @@ export function Explorer() {
       let text = "";
       if (r.t === "obj" && e.altKey && detailsPending(r.obj) && !hasFields(r.obj, engine)) {
         // A drag cannot wait: its columns are read now, for the next one.
-        void readDetails(r.profileId, r.db, r.obj)?.then((error) => error !== undefined && toast("error", `The columns of ${r.obj.name} could not be read: ${error}`));
-        toast("info", `Reading the columns of ${r.obj.name}: drag it again in a moment.`);
+        void readDetails(r.profileId, r.db, r.obj)?.then((error) => error !== undefined && toast("error", `The columns of ${escapeForDisplay(r.obj.name)} could not be read: ${error}`));
+        toast("info", `Reading the columns of ${escapeForDisplay(r.obj.name)}: drag it again in a moment.`);
       } else if (r.t === "obj") text = r.obj.kind === "dbLink" ? dbLinkRef(r.obj.name, engine) : e.altKey ? columnList(r.obj, engine) : qualified(r.obj, engine);
       else if (r.t === "linkedTable") text = linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name);
       else if (r.t === "sub" && r.sub === "columns") text = columnList(r.obj, engine);
@@ -857,13 +858,13 @@ function placeholderOf(scope: ReturnType<typeof searchScope>, profiles: Map<stri
   if (scope.state === "noTab") return "Search needs a query tab";
   if (scope.state === "noConn") return "Search needs a connection";
   if (scope.state === "noDb") return `Search needs a ${nounOf(profiles.get(scope.profileId))}`;
-  return `Search ${scope.db} on ${profiles.get(scope.profileId)?.name ?? scope.profileId}…`;
+  return escapeForDisplay(`Search ${scope.db} on ${profiles.get(scope.profileId)?.name ?? scope.profileId}…`);
 }
 
 function scopeName(scope: ReturnType<typeof searchScope>, profiles: Map<string, Profile>) {
   if (!("profileId" in scope)) return "the active tab";
   const server = profiles.get(scope.profileId)?.name ?? scope.profileId;
-  return "db" in scope ? `${server} › ${scope.db}` : server;
+  return escapeForDisplay("db" in scope ? `${server} › ${scope.db}` : server);
 }
 
 /** A session-bound action on a server that is reconnecting or failed says why instead of dialing a second time. */
@@ -905,7 +906,7 @@ function menuTarget(r: TreeRow, rows: readonly TreeRow[], i: number): { header: 
     what = owner ? `${owner.obj.schema}.${owner.obj.name}.${r.text}` : r.text;
   }
   const status = r.t === "server" ? (r.status === "error" ? "connection failed" : r.status === "off" ? "not connected" : r.status === "connecting" ? "connecting" : "") : "";
-  const text = [server, db].filter(Boolean).join(" › ") + (what ? ` · ${what}` : "") + (status ? ` · ${status}` : "");
+  const text = escapeForDisplay([server, db].filter(Boolean).join(" › ") + (what ? ` · ${what}` : "")) + (status ? ` · ${status}` : "");
   const env = p?.environment;
   return { header: { env, profileId, text }, label: `Actions for ${env ? `${ENV_TEXT[env]} ` : ""}${text}` };
 }
@@ -939,7 +940,7 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
   // What the search box searches: the active tab's database (with none in front, the one new queries open in), named
   // "in ENV server › database" so it does not read as the server being browsed below (the sticky path names that one).
   const whose = tabless ? `the ${noun} new queries open in` : `the active tab's ${noun}`;
-  const where = p && "db" in scope ? `Searches ${whose}: ${ENV_TEXT[p.environment]} ${p.name} › ${scope.db}` : undefined;
+  const where = p && "db" in scope ? escapeForDisplay(`Searches ${whose}: ${ENV_TEXT[p.environment]} ${p.name} › ${scope.db}`) : undefined;
   return (
     <div id="q-explorer-scope" aria-live="polite" title={where} className="h-[22px] flex items-center gap-[5px] px-0.5 text-[11px] text-muted whitespace-nowrap overflow-hidden">
       {scope.state === "noTab" ? (
@@ -955,9 +956,9 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
           <span className="shrink-0">in</span>
           {p && <EnvTag env={p.environment} color={envText.get(p.id) ?? `var(--q-env-${p.environment})`} />}
           {p && <span className="shrink-0 text-muted"><EngineLogo engine={markEngine(p)} size={12} mono /></span>}
-          <span className="min-w-[3ch] truncate">{p?.name ?? ("profileId" in scope ? scope.profileId : "")}</span>
+          <span className="min-w-[3ch] truncate">{escapeForDisplay(p?.name ?? ("profileId" in scope ? scope.profileId : ""))}</span>
           {"db" in scope && <span className="shrink-0">›</span>}
-          {"db" in scope && <span className="min-w-[3ch] truncate font-semibold">{scope.db}</span>}
+          {"db" in scope && <span className="min-w-[3ch] truncate font-semibold">{escapeForDisplay(scope.db)}</span>}
         </>
       )}
       {kind !== "all" && (
@@ -1003,13 +1004,13 @@ function Message({ icon, title, sub, action, tone = "muted" }: { icon: IconName;
 }
 
 function SearchMessage({ scope, profiles }: { scope: ReturnType<typeof searchScope>; profiles: Map<string, Profile> }) {
-  const name = "profileId" in scope ? (profiles.get(scope.profileId)?.name ?? scope.profileId) : "";
+  const name = "profileId" in scope ? escapeForDisplay(profiles.get(scope.profileId)?.name ?? scope.profileId) : "";
   switch (scope.state) {
     case "noTab": return <Message icon="search" title="Search works on the active query tab’s database" sub="Open a query tab on a database to search it." />;
     case "noConn": return <Message icon="plug" title="The active tab has no connection" sub="Connect it (Ctrl+Shift+U) to search its catalog." />;
     case "noDb": return <Message icon="database" title={`The active tab has no ${nounOf(profiles.get(scope.profileId))}`} sub="Choose one with Ctrl+U to search it." />;
-    case "loading": return <Message icon="spinner" title={`Reading the catalog of ${scope.db}…`} sub="Results appear as soon as it is loaded." />;
-    case "error": return <Message icon="alert" tone="err" title={`${scope.db}’s catalog could not be read`} sub={scope.error} action={{ label: "Retry", run: () => void useSnapshots.getState().refresh(scope.profileId, scope.db, false, scope.sessionId) }} />;
+    case "loading": return <Message icon="spinner" title={`Reading the catalog of ${escapeForDisplay(scope.db)}…`} sub="Results appear as soon as it is loaded." />;
+    case "error": return <Message icon="alert" tone="err" title={`${escapeForDisplay(scope.db)}’s catalog could not be read`} sub={scope.error} action={{ label: "Retry", run: () => void useSnapshots.getState().refresh(scope.profileId, scope.db, false, scope.sessionId) }} />;
     case "server":
       return (
         <Message
@@ -1193,7 +1194,7 @@ function StickyPath({ rows, chain, view, onJump }: { rows: TreeRow[]; chain: num
             {n > 0 && <span>›</span>}
             <button tabIndex={-1} className="flex items-center gap-1 min-w-0 text-fg hover:underline" onClick={() => onJump(i)}>
               {r.t === "server" && p && <EnvTag env={p.environment} color={view.envText.get(p.id) ?? `var(--q-env-${p.environment})`} />}
-              <span className="truncate">{rowName(r, view.profiles) || (r.t === "sysdbs" ? "System databases" : r.t === "sub" ? r.sub : "")}</span>
+              <span className="truncate">{escapeForDisplay(rowName(r, view.profiles)) || (r.t === "sysdbs" ? `System ${nounOf(p)}s` : r.t === "sub" ? r.sub : "")}</span>
             </button>
           </span>
         );
@@ -1213,7 +1214,7 @@ const Row = memo(function Row({ row: r, index: i, selected, focused, fresh, drag
   row: TreeRow; index: number; selected: boolean; focused: boolean; fresh?: boolean; dragging?: boolean; dropEdge?: DropEdge; view: RowView; handlers: Handlers;
 }) {
   const style: CSSProperties = { top: i * ROW, height: ROW, paddingLeft: 6 + (r.level - 1) * view.indent };
-  const label = ariaLabelOf(r, view);
+  const label = escapeForDisplay(ariaLabelOf(r, view)); // names from the server, S16: an invisible character is written out, never copied so
   const header = r.t === "header";
   const common = {
     id: `qx-row-${i}`,
@@ -1271,7 +1272,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <span aria-hidden className="shrink-0 text-muted"><Icon name="folder" size={13} /></span>
-          <span className="flex-1 min-w-0 truncate font-semibold text-fg">{r.name}</span>
+          <span className="flex-1 min-w-0 truncate font-semibold text-fg">{escapeForDisplay(r.name)}</span>
           {r.prod > 0 && (
             <span className="shrink-0 flex items-center gap-0.5 text-[11px]" style={{ color: "var(--q-env-prod)" }} title={`${r.prod} Production`}>
               <Icon name="shield" size={11} strokeWidth={2.25} />
@@ -1295,7 +1296,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <span aria-hidden className="shrink-0 text-muted"><EngineLogo engine={markEngine(p)} mono /></span>
-          <span className={`flex-1 min-w-0 truncate font-semibold ${r.status === "off" ? "text-muted" : "text-fg"}`}>{p?.name ?? r.profileId}</span>
+          <span className={`flex-1 min-w-0 truncate font-semibold ${r.status === "off" ? "text-muted" : "text-fg"}`}>{escapeForDisplay(p?.name ?? r.profileId)}</span>
           {r.status === "off" && (
             <span aria-hidden className={`shrink-0 h-[18px] px-1.5 rounded border border-line-strong text-fg text-[11px] items-center gap-1 ${view.wide ? "flex" : "hidden group-hover:flex group-aria-selected:flex"}`} onClick={(e) => { e.stopPropagation(); void connectFromExplorer(r.profileId); }}>
               <Icon name="plug" size={11} />
@@ -1310,7 +1311,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
             </span>
           )}
           {r.status === "error" && (
-            <span className="shrink-0 flex items-center gap-1 text-err text-[11px]" title={r.error}>
+            <span className="shrink-0 flex items-center gap-1 text-err text-[11px]" title={r.error && escapeBlock(r.error)}>
               {!view.compact && "Failed"}
               <Icon name="alert" size={13} />
             </span>
@@ -1324,7 +1325,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="database" size={14} className={r.active ? "text-accent" : "text-muted"} />
-          <span className={`flex-1 min-w-0 truncate ${r.active ? "font-bold text-fg" : r.state === "offline" ? "text-muted" : "text-fg"}`}>{r.db}</span>
+          <span className={`flex-1 min-w-0 truncate ${r.active ? "font-bold text-fg" : r.state === "offline" ? "text-muted" : "text-fg"}`}>{escapeForDisplay(r.db)}</span>
           {r.active && !view.narrow && <span className="shrink-0 h-4 px-[5px] rounded text-[10px] font-bold tracking-wide leading-4 text-accent bg-accent/15">ACTIVE</span>}
           {r.state === "offline" && <span className="shrink-0 text-[11px] text-muted">{(r.dbState ?? "offline").toUpperCase()}</span>}
           {(r.state === "loading" || r.state === "refreshing") && (
@@ -1334,7 +1335,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
             </span>
           )}
           {r.state === "stale" && (
-            <span className="shrink-0 flex items-center gap-1 text-[11px] text-warn" title={`Refresh failed: ${r.error ?? "unknown error"}. Showing the cached catalog.`}>
+            <span className="shrink-0 flex items-center gap-1 text-[11px] text-warn" title={`Refresh failed: ${escapeBlock(r.error ?? "unknown error")}. Showing the cached catalog.`}>
               {!view.compact && `cached${r.refreshedAt ? ` ${clock(r.refreshedAt)}` : ""}`}
               <Icon name="alert" size={12} />
             </span>
@@ -1347,7 +1348,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="folder" size={14} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate text-fg">System databases</span>
+          <span className="flex-1 min-w-0 truncate text-fg">System {nounOf(view.profiles.get(r.profileId))}s</span>
           <span className="shrink-0 text-[10px] text-muted q-mono">{r.count}</span>
         </>
       );
@@ -1371,18 +1372,18 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="server" size={14} className="text-obj-synonym" />
-          <span className="flex-1 min-w-0 truncate text-fg" title={r.server.note ? `${r.server.name} · ${r.server.note}` : r.server.name}>{r.server.name}</span>
+          <span className="flex-1 min-w-0 truncate text-fg" title={escapeForDisplay(r.server.note ? `${r.server.name} · ${r.server.note}` : r.server.name)}>{escapeForDisplay(r.server.name)}</span>
           {r.loading && <Icon name="spinner" size={12} className="shrink-0 text-muted animate-spin motion-reduce:animate-none" />}
-          {!r.loading && r.server.note && <span className="shrink-0 max-w-[45%] truncate text-[11px] text-muted">{r.server.note}</span>}
+          {!r.loading && r.server.note && <span className="shrink-0 max-w-[45%] truncate text-[11px] text-muted">{escapeForDisplay(r.server.note)}</span>}
           <RowBusy source={busySource.linkedServer(r.profileId, r.server.name)} compact={view.compact} />
         </>
       );
     case "linkedCatalog": {
-      const catLabel = r.catalog.name || "(default)";
+      const catLabel = escapeForDisplay(r.catalog.name || "(default)");
       return (
         <>
           <Icon name="database" size={14} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate text-fg" title={r.catalog.description ? `${catLabel} · ${r.catalog.description}` : catLabel}>{catLabel}</span>
+          <span className="flex-1 min-w-0 truncate text-fg" title={r.catalog.description ? `${catLabel} · ${escapeForDisplay(r.catalog.description)}` : catLabel}>{catLabel}</span>
           {r.loading && <Icon name="spinner" size={12} className="shrink-0 text-muted animate-spin motion-reduce:animate-none" />}
         </>
       );
@@ -1391,9 +1392,9 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name={r.table.kind === "view" ? "view" : "table"} size={14} className={r.table.kind === "view" ? "text-obj-view" : "text-obj-table"} />
-          <span className="flex-1 min-w-0 truncate text-fg" title={linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name)}>
-            {r.table.schema && <span className="text-muted">{r.table.schema}.</span>}
-            {r.table.name}
+          <span className="flex-1 min-w-0 truncate text-fg" title={escapeForDisplay(linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name))}>
+            {r.table.schema && <span className="text-muted">{escapeForDisplay(r.table.schema)}.</span>}
+            {escapeForDisplay(r.table.name)}
           </span>
         </>
       );
@@ -1401,7 +1402,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name="schema" size={14} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate text-fg">{r.schema}</span>
+          <span className="flex-1 min-w-0 truncate text-fg">{escapeForDisplay(r.schema)}</span>
           <span className="shrink-0 text-[10px] text-muted q-mono">{r.count.toLocaleString("en-US")}</span>
         </>
       );
@@ -1419,7 +1420,7 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <span className="flex-1 min-w-0 h-5 flex items-center gap-[5px] pl-1.5 pr-1 rounded border border-accent bg-bg">
           <Icon name="filter" size={11} className="text-muted" />
-          <span className="flex-1 min-w-0 truncate text-fg">{r.text}</span>
+          <span className="flex-1 min-w-0 truncate text-fg">{escapeForDisplay(r.text)}</span>
           <span className="shrink-0 text-[11px] text-muted">{`${r.shown.toLocaleString("en-US")} of ${r.total.toLocaleString("en-US")}`}</span>
           <span aria-hidden className="shrink-0 text-muted hover:text-fg" title="Clear filter (Esc)" onClick={(e) => { e.stopPropagation(); handlers.clearFilter(r.catKey); }}>
             <Icon name="close" size={10} />
@@ -1430,12 +1431,12 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name={ICON_OF[r.obj.kind] ?? "table"} size={14} className={OBJ_COLOR[r.obj.kind]} />
-          <span className="flex-1 min-w-0 truncate text-fg" title={`${r.obj.schema ? `${r.obj.schema}.` : ""}${r.obj.name} (${r.obj.kind})`}>
-            {!r.bare && r.obj.schema && <span className="text-muted">{r.obj.schema}.</span>}
-            {r.obj.name}
+          <span className="flex-1 min-w-0 truncate text-fg" title={escapeForDisplay(`${r.obj.schema ? `${r.obj.schema}.` : ""}${r.obj.name} (${r.obj.kind})`)}>
+            {!r.bare && r.obj.schema && <span className="text-muted">{escapeForDisplay(r.obj.schema)}.</span>}
+            {escapeForDisplay(r.obj.name)}
           </span>
           {r.obj.kind === "packageBody" && <span className="shrink-0 text-[11px] text-muted">body</span>}
-          {r.obj.note && <span className={`shrink-0 max-w-[45%] truncate text-[11px] ${/\binvalid\b/.test(r.obj.note) ? "text-warn" : "text-muted"}`} title={r.obj.note}>{r.obj.note}</span>}
+          {r.obj.note && <span className={`shrink-0 max-w-[45%] truncate text-[11px] ${/\binvalid\b/.test(r.obj.note) ? "text-warn" : "text-muted"}`} title={escapeForDisplay(r.obj.note)}>{escapeForDisplay(r.obj.note)}</span>}
           <RowBusy source={busySource.object(r.profileId, r.db, r.obj)} compact={view.compact} />
         </>
       );
@@ -1445,15 +1446,15 @@ function RowBody({ r, view, handlers }: { r: TreeRow; view: RowView; handlers: H
       return (
         <>
           <Icon name={r.icon as IconName} size={12} className={TONE[r.tone] ?? "text-muted"} />
-          <span className="shrink-0 max-w-[70%] truncate text-fg" title={`${r.text} ${r.detail ?? ""}`}>{r.text}</span>
-          {r.detail && <span className="min-w-0 truncate q-mono text-[11px] text-muted" title={`${r.text} ${r.detail}`}>{r.detail}</span>}
+          <span className="shrink-0 max-w-[70%] truncate text-fg" title={escapeForDisplay(`${r.text} ${r.detail ?? ""}`)}>{escapeForDisplay(r.text)}</span>
+          {r.detail && <span className="min-w-0 truncate q-mono text-[11px] text-muted" title={escapeForDisplay(`${r.text} ${r.detail}`)}>{escapeForDisplay(r.detail)}</span>}
         </>
       );
     case "note":
       return (
-        <span className={`flex-1 min-w-0 flex items-center gap-1.5 ${r.tone === "err" ? "text-err" : r.tone === "warn" ? "text-warn" : "text-muted"}`} title={r.text}>
+        <span className={`flex-1 min-w-0 flex items-center gap-1.5 ${r.tone === "err" ? "text-err" : r.tone === "warn" ? "text-warn" : "text-muted"}`} title={escapeBlock(r.text)}>
           {r.busy && <Icon name="spinner" size={12} className="animate-spin motion-reduce:animate-none" />}
-          <span className="truncate">{r.text}</span>
+          <span className="truncate">{escapeForDisplay(r.text)}</span>
         </span>
       );
     case "action":
@@ -1516,7 +1517,7 @@ function ariaLabelOf(r: TreeRow, view: RowView): string {
     case "leaf": return `${r.text}${r.detail ? `, ${r.detail}` : ""}`;
     case "filter": return `Filter ${r.text}, ${r.shown} of ${r.total}`;
     case "schema": return `Schema ${r.schema}, ${r.count} objects`;
-    case "sysdbs": return `System databases, ${r.count}`;
+    case "sysdbs": return `System ${nounOf(view.profiles.get(r.profileId))}s, ${r.count}`;
     case "serverObjects": return "Server objects";
     case "linkedFolder": return `${r.label}${r.count !== undefined ? `, ${r.count}` : ""}${r.loading ? ", loading" : ""}`;
     case "linkedServer": return `Linked server ${r.server.name}${r.server.note ? `, ${r.server.note}` : ""}${r.loading ? ", loading" : ""}`;

@@ -1234,7 +1234,8 @@ describe("execProc (both engines)", () => {
     const proc = { id: 9, schema: "dbo", name: "p", kind: "proc", detailCount: 1 } as any;
     const key = "pg1|app";
     useSnapshots.setState({ entries: { [key]: { key, profileId: "pg1", database: "app", status: "fresh", version: 1, snapshot: { objects: [proc] }, index: { byId: new Map([[9, proc]]) } } as any } });
-    h.rpc.mockRejectedValueOnce(new Error("the store is locked"));
+    // By its name, not "the next call": a call that an earlier test left behind took the answer on a slow computer.
+    h.rpc.mockImplementation((asked: string) => (asked === "meta.objects" ? Promise.reject(new Error("the store is locked")) : Promise.resolve(undefined)));
     render(<Dialogs />);
     show({ kind: "execProc", profileId: "pg1", database: "app", objectId: 9 });
     expect(screen.getByText("Reading the parameters…")).toBeInTheDocument();

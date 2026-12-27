@@ -22,6 +22,7 @@ import { queryFacts, toolFacts } from "./tabFacts";
 import { displayTitle, spokenName, TabLine1, TabLine2, type TabFacts } from "./TabIdentity";
 import { OVERLAY_SURFACES } from "./tabStyle";
 import { tabTitleText } from "./tabTitle";
+import { escapeForDisplay } from "../monitor/format";
 import { closedAgo, entryAt, useClosedTabs, type ClosedTabSnapshot } from "../store/closedTabs";
 
 /** Search reads the first 4 KB of a tab's SQL; read again only when the editor's model changes. */
@@ -216,7 +217,7 @@ export function TabList({ onClose, only }: { onClose: () => void; only?: string[
         />
         <div id="q-tablist" role="listbox" aria-label={only ? "Hidden tabs" : "Open tabs"} className="max-h-[56vh] overflow-y-auto py-1">
           {sections.map((s) => (
-            <div key={s.key} role={grouped ? "group" : "presentation"} aria-label={grouped ? (s.profile?.name ?? "No connection") : undefined}>
+            <div key={s.key} role={grouped ? "group" : "presentation"} aria-label={grouped ? escapeForDisplay(s.profile?.name ?? "No connection") : undefined}>
               {grouped && (
                 <div className="px-3 pt-2 pb-1 text-[10px] font-bold text-muted flex items-center gap-1.5" aria-hidden>
                   {s.profile ? <ServerChip profileId={s.profile.id} surface="var(--q-raised)" /> : <span className="uppercase">No connection</span>}

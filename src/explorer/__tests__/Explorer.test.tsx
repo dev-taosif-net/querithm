@@ -522,6 +522,24 @@ describe.each<Engine>(["mssql", "pg"])("Explorer tree (%s)", (engine) => {
     expect(item("Database AppDb").textContent).not.toContain("ACTIVE");
   });
 
+  it("a name's invisible and right-to-left characters are written out where it is shown, not where it is copied (S16)", () => {
+    seed(engine, { dbs: [{ name: "AppDb" }, { name: "App\u200bDb" }], objects: [obj(1, "dbo", "or\u202eders", "table", { columns: [col("I\u200bd")] })] });
+    useExplorer.setState({ expanded: new Set(["s:p1", "db:p1:AppDb", "c:p1:AppDb:tables"]) });
+    render(<Explorer />);
+    expect(item("Database App\\u200bDb").textContent).toContain("App\\u200bDb");
+    expect(item("table dbo.or\\u202eders").textContent).toContain("or\\u202eders");
+    for (const row of ["table dbo.or\\u202eders", "Columns"]) {
+      click(row);
+      key("ArrowRight");
+    }
+    expect(item(/^I\\u200bd, /).textContent).toContain("I\\u200bd");
+    const shown = [tree().textContent, ...names(), ...[...tree().querySelectorAll("[title]")].map((x) => x.getAttribute("title"))].join();
+    expect(shown).not.toMatch(/[\u200b\u202e]/);
+    click("Database App\\u200bDb");
+    key("c", { ctrlKey: true });
+    expect(navigator.clipboard.writeText).toHaveBeenLastCalledWith("App\u200bDb");
+  });
+
   it("system databases fold into one folder", () => {
     seed(engine, { dbs: [{ name: "AppDb" }, { name: "master", isSystem: true }, { name: "msdb", isSystem: true }] });
     render(<Explorer />);

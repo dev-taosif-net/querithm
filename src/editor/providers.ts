@@ -40,6 +40,7 @@ import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguag
 import { lineStart } from "./completion/clientLines";
 import { CHANGED, clientLinesOf, delimitedParts, isLiteral, keptParts, sameLiterals, strayQuote } from "./formatParts";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
+import { escapeBlock, escapeForDisplay } from "../monitor/format";
 import { fkReference, objectPath, sameSchema } from "./completion/schemaIndex";
 import { flushUsage, recordUsage, usageScores } from "./usage";
 import { onRowCounts, rowCountsFor } from "./rowCounts";
@@ -493,18 +494,30 @@ export function setTableColumns(editor: monaco.editor.ICodeEditor | null | undef
   host.style.setProperty("--q-sug-type-w", `${cols.type}ch`);
 }
 
+/** A routine's signature as it is shown: its names as in the list (S16). A parameter's label stays a part of the whole one, by which Monaco marks it. */
+function signatureShown(s: { label: string; documentation?: string | null; parameters: { label: string; documentation?: string | null }[] }): monaco.languages.SignatureInformation {
+  const documentation = (d: string | null | undefined) => (d ? escapeBlock(d) : undefined);
+  return {
+    label: escapeForDisplay(s.label), documentation: documentation(s.documentation),
+    parameters: s.parameters.map((p) => ({ label: escapeForDisplay(p.label), documentation: documentation(p.documentation) })),
+  };
+}
+
 function toMonaco(row: ListRow, range: monaco.IRange | monaco.languages.CompletionItemRanges, usageScope?: [string, string]): monaco.languages.CompletionItem {
+  // Names of the server as they are shown (S16): an invisible or right-to-left character is written out, in the list only.
+  const label = escapeForDisplay(row.label);
+  const detail = row.detail && escapeForDisplay(row.detail);
   const out: monaco.languages.CompletionItem = {
     // labelDetail: a column's type or an object's kind, lined up after the name (tokens.css "Suggestion rows as a table").
     // With the setting off, the whole text at the right as before: Monaco would put the type against the name.
-    label: row.asTable && !useSettings.getState().suggestTable ? { label: row.label, description: row.detail } : { label: row.label, detail: row.labelDetail, description: row.description },
+    label: row.asTable && !useSettings.getState().suggestTable ? { label, description: detail } : { label, detail: row.labelDetail && escapeForDisplay(row.labelDetail), description: row.description && escapeForDisplay(row.description) },
     kind: kindMap[row.kind] ?? monaco.languages.CompletionItemKind.Text,
-    detail: row.detail,
+    detail,
     documentation: row.documentation ? untrusted(row.documentation) : undefined,
     insertText: row.insertText,
     insertTextRules: row.isSnippet ? monaco.languages.CompletionItemInsertTextRule.InsertAsSnippet | (row.keepWhitespace ? monaco.languages.CompletionItemInsertTextRule.KeepWhitespace : 0) : undefined,
     sortText: row.sortText,
-    filterText: row.filterText,
+    filterText: row.filterText ?? (label === row.label ? undefined : row.label), // found by the name as it is
     range,
     command: row.pickColumns
       ? { id: "querithm.pickColumns", title: "Pick columns…" }
@@ -715,7 +728,7 @@ function detailRows({ pending = [], partial }: Pick<CompletionResult, "pending" 
     ? [`Reading the ${what} of ${name}…`, "they appear when they arrive"]
     : [`The ${what} of ${name} could not be read`, `${error.split(/[\r\n]/, 1)[0].slice(0, 160)} · ${gaveUp ? "refresh the database in the Explorer to try again" : "trying again"}`]);
   if (partial) rows.push(["Not every index is listed", "this schema is large: only the indexes of tables used so far are here; type the name of another one"]);
-  return rows.map(([label, detail]) => ({
+  return rows.map((texts) => texts.map(escapeForDisplay)).map(([label, detail]) => ({
     label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
     insertText: "", filterText: label, sortText: "!", range,
   }));
@@ -730,10 +743,10 @@ function otherDatabaseRows(profileId: string, databases: readonly string[], c: {
   const what = ["from", "join", "update", "insertInto", "delete", "exec"].includes(c.clause) ? "Tables" : "Columns";
   const failed = (e: SnapEntry) => e.status !== "loading" && e.status !== "refreshing" && (!!e.failedAt || e.status === "error");
   const entry = (db: string) => useSnapshots.getState().entries[snapKey(profileId, db)];
-  const row = (label: string, detail: string): monaco.languages.CompletionItem => ({
-    label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail,
-    insertText: "", filterText: label, sortText: "!", range,
-  });
+  const row = (...texts: [string, string]): monaco.languages.CompletionItem => {
+    const [label, detail] = texts.map(escapeForDisplay);
+    return { label: { label, description: detail }, kind: monaco.languages.CompletionItemKind.Issue, detail, insertText: "", filterText: label, sortText: "!", range };
+  };
   if (databases.length > OTHER_DATABASE_ROWS) {
     const bad = databases.filter((db) => { const e = entry(db); return !!e && failed(e); }).length;
     const full = databases.filter((db) => otherDatabaseWaits(profileId, db) === "full").length;
@@ -1171,9 +1184,7 @@ export function installProviders() {
             value: {
               signatures: [
                 {
-                  label: t1.label,
-                  documentation: t1.documentation,
-                  parameters: t1.parameters,
+                  ...signatureShown(t1),
                 },
               ],
               activeSignature: 0,
@@ -1193,10 +1204,7 @@ export function installProviders() {
           if (help.signatures?.length) {
             return {
               value: {
-                signatures: help.signatures.map((s) => ({
-                  label: s.label, documentation: s.documentation ?? undefined,
-                  parameters: s.parameters.map((p) => ({ label: p.label, documentation: p.documentation ?? undefined })),
-                })),
+                signatures: help.signatures.map(signatureShown),
                 activeSignature: help.activeSignature,
                 activeParameter: help.activeParameter,
               },

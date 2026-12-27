@@ -257,7 +257,9 @@ public class LargeSchemaModeTests(ITestOutputHelper output)
         Assert.True((await h.Rpc.MetaSnapshot(new SnapshotParams { ProfileId = "big", Database = "shop" })).NamesOnly);
         Assert.True(bytes <= 20_000_000, $"{bytes} bytes");
         Assert.True(kept <= 250_000_000, $"{kept} bytes kept");
-        // §14 #9c's target on a quiet machine; else only that it is no whole order slower (4,022 ms beside other work on 2026-12-27, 1,391 ms alone).
+        // The names alone, and not everything read and most of it thrown away, as before: a share of the whole load, on whatever machine.
+        Assert.True(read.Min() <= load / 2, $"the names took {read.Min():F0} ms, the whole schema {load:F0} ms");
+        // The target (§14 #9e) on a quiet machine; else only that it is no whole order slower (4,022 ms beside other work on 2026-12-27, 1,391 ms alone).
         Assert.True(read.Min() + write.Min() <= (Work.Strict ? 3_000 : TestTime.Budget(12_000)), $"read {read.Min():F0} ms, written {write.Min():F0} ms");
         Assert.Equal(200, details.Length);
 

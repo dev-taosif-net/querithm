@@ -1,6 +1,10 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import { ENGINE_LIST } from "../../engines";
-import { spokenName, tooltipText } from "../TabIdentity";
+import { createElement } from "react";
+import { render } from "@testing-library/react";
+import "./domPolyfills";
+import { spokenName, TabLine1, TabLine2, tooltipText } from "../TabIdentity";
 
 const prof = (extra: any): any => ({ id: "p", name: "Billing", environment: "prod", auth: "sql", ...extra });
 
@@ -32,6 +36,22 @@ describe("tab tooltip: server address", () => {
     expect(t).toContain("Server 10.0.0.1 → 10.0.0.2:5433");
     const fileTarget = tooltipText({ kind: "schemaCompare", title: "Schema compare", profile: prof({ engine: "mssql", host: "sql1" }), target: { file: "model.qschema.json" } });
     expect(fileTarget).toContain("Server sql1 → (none)");
+  });
+});
+
+describe("a name with an invisible or right-to-left character (S16)", () => {
+  const f = { kind: "query" as const, title: "a\u202elqs.exe", profile: prof({ engine: "pg", host: "h", name: "Bil\u200bling" }), database: "sh\u200bop", filePath: "C:\\x\\a\u202elqs.exe" };
+  const compare = { ...f, kind: "dataCompare" as const, title: "Data compare", target: { profile: prof({ engine: "pg", name: "Tar\u2066get" }), database: "o\u200bther" } };
+  it("is written out in the tooltip and in the spoken name", () => {
+    for (const x of [f, compare]) expect(tooltipText(x) + spokenName(x)).not.toMatch(/[\u200b\u202e\u2066]/);
+    expect(tooltipText(f).split("\n").slice(0, 3)).toEqual(["a\\u202elqs.exe", "C:\\x\\a\\u202elqs.exe", "PROD Bil\\u200bling › sh\\u200bop"]);
+    expect(spokenName(f)).toContain("a\\u202elqs.exe, Production, Bil\\u200bling, database sh\\u200bop");
+    expect(spokenName(compare)).toContain("to database o\\u200bther");
+  });
+  it("and on the tab itself", () => {
+    const draw = (x: typeof f | typeof compare) => render(createElement("div", null, createElement(TabLine1, { f: x }), createElement(TabLine2, { f: x, fullDatabase: true }), createElement(TabLine2, { f: x }))).container.innerHTML;
+    for (const x of [f, compare]) expect(draw(x)).not.toMatch(/[\u200b\u202e\u2066]/);
+    expect(draw(f)).toContain("sh\\u200bop</span>");
   });
 });
 

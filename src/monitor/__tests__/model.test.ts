@@ -124,6 +124,19 @@ describe("snapshot model", () => {
     expect(escapeBlock("😀 \u{1F600}\n")).toBe("😀 \u{1F600}\n"); // nothing to escape: the same string back
   });
 
+  it("S4: the joiners that Bengali, Persian and emoji are written with stay; anywhere else they are written out", () => {
+    for (const s of ["র\u200d্যাম", "می\u200cخواهم", "क्\u200dष", "👩\u200d💻", "❤\ufe0f\u200d🔥", "👨\u200d⚕\ufe0f"]) {
+      expect(escapeForDisplay(s)).toBe(s);
+      expect(escapeBlock(`${s}\n\u200b`)).toBe(`${s}\n\\u200b`); // also once the text holds something to write out
+    }
+    // Where nothing is to be seen of it, a second name could hide behind the first.
+    for (const [a, joiner, b] of [["or", "200d", "ders"], ["", "200c", "ক"], ["ক", "200d", ""], ["ক", "200d", "খ"], ["ক", "200d", "্ষ"], ["ক্", "200c", " "], ["د", "200c", "ا"],
+      ["می", "200c", ""], ["می", "200d", "خ"], ["𝐚", "200d", "𝐛"], ["👩", "200c", "💻"], ["👩", "200d", ""], ["", "200d", "💻"]])
+      expect(escapeForDisplay(`${a}${String.fromCharCode(parseInt(joiner, 16))}${b}`)).toBe(`${a}\\u${joiner}${b}`);
+    expect(escapeForDisplay("ক্\u200d\u200dষ")).toBe("ক্\u200d\\u200dষ"); // a second one in a row joins nothing
+    expect(escapeForDisplay("ক\u202eখ\u200bগ")).toBe("ক\\u202eখ\\u200bগ");
+  });
+
   it("S3, S4: nulls show as a dash, control characters and bidi overrides are escaped", () => {
     expect(escapeForDisplay("a‮b\u0007c\nd")).toBe("a\\u202eb\\x07c d");
     const m = new MonitorModel("m", noFetch);

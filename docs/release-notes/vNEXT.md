@@ -41,6 +41,8 @@ Running queries
 - **Closing a tab with very large values gives their memory back.** In our test with Cassandra the background service went from 336 MB to 74 MB; before, it kept the 336 MB.
 - **The buttons for transactions and plans are greyed, with the reason, on databases that have none.** Before, some of them sent a request that could only fail.
 - **If the server ends your open transaction while Querithm reads in the background, your next query says so.** Queries that were already waiting are not run outside the transaction.
+- **When a grid edit or an import loses your open transaction, Querithm now tells you.** Before, it could say "1 row written" although the connection broke right after it and the server took the change back.
+- **SQL Server: you can stop a trace while your script runs.** Before, the rest of the script could end up on a connection that another tab was using.
 - **SQL Server: Querithm tells you when the server skipped a COMMIT**, for example because of a setting that makes it check statements without running them. While such a setting is on, the tab shows "TX state unknown". You can still open definitions and scripts then.
 - **"Fetch all rows" always runs in the database of the first run.** Before, it could run in another one after a script that switched the database itself.
 - **MariaDB: each warning is shown once.** Before, some were shown twice.
@@ -139,5 +141,6 @@ Security
 - **Production safety: Querithm asks about more statements that a comment, a quote, a number or a `DELIMITER` line used to hide**, also in plans and in compared queries. Before, a DROP behind such a text could run without a question.
 - **MySQL and MariaDB: when the connection has a CA file, the server's certificate is checked before your password is sent.**
 - **MySQL, TiDB and ClickHouse: the connection dialog now warns that *Require* does not check who receives your password.**
+- **Hidden characters in a name are now shown.** The Object Explorer, tabs, top bar, command list, suggestions and tooltips write such a character out, for example `\u200b`, so a name with one no longer looks like the name without it. A few rare characters are not covered yet. Copying the name still gives you the real one.
 - **Schema compare refuses more saved schema files that hide another statement**, for example behind a default value or a collation. Before, some ways to hide one on MySQL, MariaDB, TiDB and SQL Server were not noticed, and a few rare ones are still open. Compare only with files you trust, and read a script before you run it.
 - **A server name that holds a user name and password (`user:password@server`) is refused.** Before, the password was saved with the connection as plain text. **If you have such a connection, edit it:** enter the name and the password in their own fields and save. Until then the old password stays in Querithm's local file.

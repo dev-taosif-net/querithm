@@ -68,7 +68,7 @@ function escapeText(s: string, block: boolean): string {
   let i = 0;
   for (; i < s.length; i++) {
     const c = s.charCodeAt(i);
-    if (c === 0xdb40 || (needsEscape(c) && !(block && (c === 0x0a || c === 0x09)))) break;
+    if (c === 0xdb40 || (needsEscape(c) && !(block && (c === 0x0a || c === 0x09)) && !joins(s, i))) break;
   }
   if (i === s.length) return s;
   let out = s.slice(0, i);
@@ -81,7 +81,7 @@ function escapeText(s: string, block: boolean): string {
         out += "\n";
         if (s.charCodeAt(i + 1) === 0x0a) i++;
       } else out += s[i];
-    } else out += needsEscape(c) ? escapeCode(c) : s.slice(i, i + units);
+    } else out += needsEscape(c) && !joins(s, i) ? escapeCode(c) : s.slice(i, i + units);
     i += units;
   }
   return out;
@@ -96,6 +96,36 @@ const needsEscape = (c: number) =>
   c < 0x20 || c === 0x7f || (c >= 0x80 && c < 0xa0) || c === 0xad || c === 0x061c
   || (c >= 0x200b && c <= 0x200f) || c === 0x2028 || c === 0x2029 || (c >= 0x202a && c <= 0x202e)
   || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x2069) || c === 0xfeff || (c >= 0xe0000 && c <= 0xe007f);
+
+/**
+ * A joiner (U+200D) or non-joiner (U+200C) that shapes what is read hides nothing: beside the hasanta of an Indic script (Bengali
+ * র‍্যাম, Hindi क्‍ष), behind a Persian or Arabic letter that would join the next one (می‌خواهم), and in an emoji (👩‍💻).
+ * Anywhere else it cannot be seen, and is written out.
+ */
+function joins(s: string, i: number): boolean {
+  const c = s.charCodeAt(i);
+  if (c !== 0x200c && c !== 0x200d) return false;
+  const before = s.charCodeAt(i - 1), after = s.charCodeAt(i + 1); // NaN at either end of the text: like no letter
+  if (hasanta(before)) return c === 0x200d || (after >= 0x0900 && after <= 0x0dff);
+  if (hasanta(after)) return before === 0x09b0 || before === 0x09f0 || before === 0x0cb0; // only the letter ra changes with it
+  if (c === 0x200c) return joinsLeft(before) && arabic(after);
+  return (symbol(before) || before === 0xfe0f || emojiPair(s.charCodeAt(i - 2))) && (symbol(after) || emojiPair(after));
+}
+
+/** The sign that takes a consonant's vowel, Devanagari to Malayalam (the same place in each block) and Sinhala. */
+const hasanta = (c: number) => (c >= 0x0900 && c <= 0x0d7f && (c & 0x7f) === 0x4d) || c === 0x0dca;
+
+const arabic = (c: number) => (c >= 0x0620 && c <= 0x064a) || (c >= 0x066e && c <= 0x06d3) || (c >= 0x06fa && c <= 0x06ff);
+
+/** Arabic letters that join the one behind them (Unicode's joining type D); behind an alef, dal, reh or waw a non-joiner changes nothing. */
+const joinsLeft = (c: number) =>
+  c === 0x0620 || c === 0x0626 || c === 0x0628 || (c >= 0x062a && c <= 0x062e) || (c >= 0x0633 && c <= 0x063f) || (c >= 0x0641 && c <= 0x0647)
+  || c === 0x0649 || c === 0x064a || (c >= 0x0678 && c <= 0x0687) || (c >= 0x069a && c <= 0x06bf) || c === 0x06c1 || c === 0x06c2 || c === 0x06cc
+  || c === 0x06ce || c === 0x06d0 || c === 0x06d1 || (c >= 0x06fa && c <= 0x06fc);
+
+/** Signs such as ❤ ♀ ⚕ (and the arrows and the square that emoji are made with), and the first half of a pair in U+1F000 to U+1FBFF (emoji, not the letters of mathematics). */
+const symbol = (c: number) => (c >= 0x2600 && c <= 0x27bf) || c === 0x2194 || c === 0x2195 || c === 0x2b1b;
+const emojiPair = (c: number) => c >= 0xd83c && c <= 0xd83e;
 
 /** Wait age bucket for colour (< 5 s, 5–30 s, > 30 s): theme tokens, light and dark (U6). */
 export function waitColorVar(waitMs: number | null | undefined): string {

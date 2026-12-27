@@ -101,6 +101,17 @@ function moveTo(line: number, column: number, selectTo?: [number, number]) {
   editor.selectionCbs.forEach((cb) => cb({}));
 }
 
+describe("the launch strip's names", () => {
+  it("an invisible or right-to-left character is written out, in the text, the tooltip and the name read aloud (S16)", () => {
+    useProfiles.setState({ profiles: [{ id: "ms1", name: "Sa\u200bles", engine: "mssql", environment: "dev", auth: "windows" } as never], groups: [] });
+    useTabs.setState((s) => ({ tabs: { t1: { ...s.tabs.t1, database: "sh\u202eop" } } }));
+    const { container, getByTestId } = render(<TopBar />);
+    expect(getByTestId("strip-server").textContent).toBe("Sa\\u200bles");
+    expect(getByTestId("strip-database").textContent).toBe("sh\\u202eop");
+    expect(container.innerHTML).not.toMatch(/[\u200b\u202e]/);
+  });
+});
+
 describe("TopBar and the editor's cursor", () => {
   it("cursor moves and typing without a selection re-render nothing in the bar", () => {
     const commits = vi.fn();

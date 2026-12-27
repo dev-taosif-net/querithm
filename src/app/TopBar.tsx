@@ -19,6 +19,7 @@ import { guarded, HistoryButton, keyOf, NavButtons, runCommand, SearchButton, Se
 import { Logo } from "./Logo";
 import { UpdateButton } from "./UpdateButton";
 import { EngineLogo } from "../connections/EngineLogo";
+import { escapeForDisplay } from "../monitor/format";
 import { fillForWhite, readableOnSurface, useThemeKey } from "./tabStyle";
 import { Icon } from "./icons";
 import { useLastBinding } from "./lastBinding";
@@ -157,8 +158,10 @@ function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boole
   const color = envColor(profile);
   const env = profile ? envLabel[profile.environment].toUpperCase() : "";
   const prod = profile?.environment === "prod";
-  const database = shown?.database ?? "(default)";
-  const target = profile ? `${env} ${profile.name} › ${database}` : "";
+  // As shown and read out only: an invisible character of a name is written out (S16).
+  const database = escapeForDisplay(shown?.database ?? "(default)");
+  const name = escapeForDisplay(profile?.name ?? "");
+  const target = profile ? `${env} ${name} › ${database}` : "";
   // Nothing is marked while the tab's run starts or runs: a confirmation (Production, destructive) hands focus back to
   // Run before the run is busy, and the mark would cover what is being run (owner report 2026-12-20).
   const scope = (mode: ScopeMode) => (on: boolean) => (on && tab && profile && !running && !isRunStarting(tab.id) ? showRunScope(tab.id, mode) : clearRunScope());
@@ -214,8 +217,8 @@ function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boole
               type="button"
               className="q-tb !h-[22px] !px-1 !gap-1 !min-w-[94px] max-[1100px]:!min-w-[76px] flex-[0_1000_auto]"
               onClick={() => useUi.getState().setPalette({ mode: "connections" })}
-              title={tip(tab ? `Change connection: ${profile.name}` : `New queries open on ${profile.name}. Choose another connection`, "palette.connections")}
-              aria-label={`Change connection, now ${env} ${profile.name}${disconnected ? ", disconnected" : lost ? ", connection lost" : ""}`}
+              title={tip(tab ? `Change connection: ${name}` : `New queries open on ${name}. Choose another connection`, "palette.connections")}
+              aria-label={`Change connection, now ${env} ${name}${disconnected ? ", disconnected" : lost ? ", connection lost" : ""}`}
             >
               {prod ? (
                 <span className={`${ENV_BADGE} text-white`} style={{ background: fillForWhite(color) }}>
@@ -228,7 +231,7 @@ function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boole
               <span className={`flex shrink-0 max-[1100px]:hidden ${lost ? "hidden" : ""}`}>
                 <EngineLogo engine={markEngine(profile)} size={14} />
               </span>
-              <span data-testid="strip-server" className="truncate min-w-[3ch] text-[12px] font-medium text-fg">{profile.name}</span>
+              <span data-testid="strip-server" className="truncate min-w-[3ch] text-[12px] font-medium text-fg">{name}</span>
             </button>
             <span aria-hidden className="text-muted shrink-0 text-[11px]">›</span>
             <button
@@ -236,7 +239,7 @@ function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boole
               className="q-tb !h-[22px] !px-1 !min-w-[52px] flex-[0_1_auto] justify-start font-semibold"
               onClick={() => useUi.getState().setPalette({ mode: "databases" })}
               title={tip(tab ? `Change ${noun}: ${database}${disconnected ? ". Disconnected: running asks before reconnecting" : ""}` : `New queries open in ${database}. Choose another ${noun}`, "palette.databases")}
-              aria-label={`Change ${noun}, now ${database}${switching ? `. ${switching}` : ""}`}
+              aria-label={`Change ${noun}, now ${database}${switching ? `. ${escapeForDisplay(switching)}` : ""}`}
               aria-busy={!!switching || undefined}
             >
               <span className="flex items-center gap-1.5 min-w-0">

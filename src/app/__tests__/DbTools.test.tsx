@@ -122,6 +122,17 @@ describe.each([...ENGINE_LIST.map((e) => [e, ENGINES[e].shortLabel] as const), [
     }
   });
 
+  it("without a database picked, the ER diagram waits for one by the engine's own word for it", () => {
+    const noun = engine === "cassandra" ? "keyspace" : "database";
+    setTab({ database: undefined });
+    render(<TopBar layout="row2" />);
+    unavailable(tool(ERD), `Choose a ${noun} for this tab first`);
+    cleanup();
+    useTabs.setState({ tabs: {}, order: [], activeId: undefined, mru: [], lastBinding: { profileId: "p" } });
+    render(<TopBar layout="row2" />);
+    unavailable(tool(ERD), `Open a query or choose a ${noun} first`);
+  });
+
   it("before the server says what it supports (not connected, in memory) the engine decides, in words the server's reason begins with", async () => {
     connected();
     render(<TopBar layout="row2" />);
@@ -163,7 +174,7 @@ describe("database tools: widths", () => {
     resize(TOOLS_LABEL_PX - 1);
     expect(text()).toBe("");
     expect(within(toolbar()).getAllByRole("button").map((b) => b.getAttribute("aria-label"))).toEqual(["ER diagram (Ctrl+Shift+E)", "Import (Ctrl+Alt+I)", "Compare", "Activity monitor"]);
-    expect(tool(ERD)).toHaveAttribute("title", "ER diagram: the tables of the statement at the cursor, else the whole database (Ctrl+Shift+E)");
+    expect(tool(ERD)).toHaveAttribute("title", "ER diagram: the tables of the statement at the cursor, else every table (Ctrl+Shift+E)");
     resize(TOOLS_FOLD_PX);
     expect(within(toolbar()).getAllByRole("button")).toHaveLength(4);
     resize(TOOLS_FOLD_PX - 1);

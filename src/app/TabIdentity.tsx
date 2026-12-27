@@ -84,7 +84,7 @@ export function envName(env: EnvironmentKind | undefined): string | undefined {
  * description.
  */
 export function spokenName(f: TabFacts): string {
-  const n = tabName(displayTitle(f.kind, f.title));
+  const n = tabName(escapeForDisplay(displayTitle(f.kind, f.title)));
   const parts = [`${n.verb ? `${n.verb} ` : ""}${n.name}`];
   if (f.kind !== "query") parts.push(KIND_NAME[f.kind]);
   if (f.notebook) parts.push("notebook");
@@ -96,9 +96,9 @@ export function spokenName(f: TabFacts): string {
     const env = envName(f.profile.environment);
     const tgt = f.target?.profile ? envName(f.target.profile.environment) : undefined;
     if (env) parts.push(tgt ? `${env} to ${tgt}` : env);
-    parts.push(f.profile.name + (f.disconnected ? ", server disconnected" : ""));
-    if (f.database) parts.push(`${engineTraits(f.profile.engine).databaseNoun} ${f.database}`);
-    if (f.target?.database) parts.push(`to ${engineTraits((f.target.profile ?? f.profile).engine).databaseNoun} ${f.target.database}`);
+    parts.push(escapeForDisplay(f.profile.name ?? "") + (f.disconnected ? ", server disconnected" : ""));
+    if (f.database) parts.push(`${engineTraits(f.profile.engine).databaseNoun} ${escapeForDisplay(f.database)}`);
+    if (f.target?.database) parts.push(`to ${engineTraits((f.target.profile ?? f.profile).engine).databaseNoun} ${escapeForDisplay(f.target.database)}`);
     if (f.target?.disconnected) parts.push("target server disconnected");
   } else if (f.kind === "query") parts.push("no connection");
   // A compare tab whose source is a saved file (or not picked yet) still says its target's server is disconnected.
@@ -113,10 +113,10 @@ export function spokenName(f: TabFacts): string {
 /** The tooltip (also read when the pointer arrives, so the transaction's age is current). */
 export function tooltipText(f: TabFacts, now = Date.now()): string {
   // The stored title in full (".sql" kept), except the debugger marker and an untitled tab's SQLQuery form.
-  const lines = [`${isDebugTitle(f.title) || isUntitledTitle(f.title) ? tabTitleText(f.title) : f.title}${f.dirty ? " · modified" : ""}`];
-  if (f.filePath) lines.push(f.filePath);
+  const lines = [`${escapeForDisplay(isDebugTitle(f.title) || isUntitledTitle(f.title) ? tabTitleText(f.title) : f.title)}${f.dirty ? " · modified" : ""}`];
+  if (f.filePath) lines.push(escapeForDisplay(f.filePath));
   const where = (t: TabTarget) =>
-    t.profile ? `${envLabel[t.profile.environment]?.toUpperCase() ?? ""} ${escapeForDisplay(t.profile.name ?? "")}${t.database ? ` › ${escapeForDisplay(t.database)}` : ""}`.trim() : t.file ?? "";
+    t.profile ? `${envLabel[t.profile.environment]?.toUpperCase() ?? ""} ${escapeForDisplay(t.profile.name ?? "")}${t.database ? ` › ${escapeForDisplay(t.database)}` : ""}`.trim() : escapeForDisplay(t.file ?? "");
   if (f.profile) {
     lines.push(where(f) + (f.disconnected ? " (disconnected)" : "") + (f.target ? ` → ${where(f.target)}${f.target.disconnected ? " (disconnected)" : ""}` : ""));
     // The address the profile points at: its name can say "dev" while it points at production.
@@ -162,7 +162,7 @@ function Cut({ text, keep }: { text: string; keep: number }) {
  * one puts the TX pill after the name, so the name stays where it is when a transaction opens or ends.
  */
 export function TabLine1({ f, layout = "twoLine" }: { f: TabFacts; layout?: TabLayout }) {
-  const n = tabName(displayTitle(f.kind, f.title));
+  const n = tabName(escapeForDisplay(displayTitle(f.kind, f.title)));
   // Mounted after 180 ms: a quick action never squeezes the name for a moment.
   const working = useShowAfter(!f.busy && !!f.working);
   const txAfter = layout !== "twoLine";
@@ -179,7 +179,7 @@ export function TabLine1({ f, layout = "twoLine" }: { f: TabFacts; layout?: TabL
       <span className="q-tab-name" style={f.preview ? { fontStyle: "italic" } : undefined} data-q-tab-title>
         <Cut text={n.name} keep={7} />
       </span>
-      {f.suffix && <span className="q-tab-suffix">{f.suffix}</span>}
+      {f.suffix && <span className="q-tab-suffix">{escapeForDisplay(f.suffix)}</span>}
       {f.preview && <span className="q-tab-preview">Preview</span>}
       {f.txOpen && txAfter && <TxPill startedAt={f.txStartedAt} />}
     </span>
@@ -246,23 +246,23 @@ export function TabLine2({ f, surfaces = TAB_SURFACES, fullDatabase = false, lay
       {engine && !f.disconnected && !tail && <span className="q-tab-mark"><EngineLogo engine={engine} size={10} mono decorative /></span>}
       {f.disconnected && <span className="shrink-0">disconnected</span>}
       {place && fullDatabase && !f.target ? (
-        <span className="q-tab-db q-tab-db-full" style={{ color }} data-q-tab-db-full>{place}</span>
+        <span className="q-tab-db q-tab-db-full" style={{ color }} data-q-tab-db-full>{escapeForDisplay(place)}</span>
       ) : place ? (
-        <span className="q-tab-db" style={{ color }}><Cut text={place} keep={f.disconnected ? 0 : 5} /></span>
+        <span className="q-tab-db" style={{ color }}><Cut text={escapeForDisplay(place)} keep={f.disconnected ? 0 : 5} /></span>
       ) : f.profile && !f.target ? (
-        <span className="q-tab-server" style={{ color }}>{f.profile.name}</span>
+        <span className="q-tab-server" style={{ color }}>{escapeForDisplay(f.profile.name ?? "")}</span>
       ) : null}
       {f.target && (
         <>
           <span className="shrink-0" aria-hidden>→</span>
           {guard && <EnvChip profile={f.target.profile} />}
           <span className="q-tab-db" style={{ color: targetColor }}>
-            <Cut text={placeName(f.target.profile, f.target.database)?.name ?? f.target.file ?? f.target.profile?.name ?? "…"} keep={5} />
+            <Cut text={escapeForDisplay(placeName(f.target.profile, f.target.database)?.name ?? f.target.file ?? f.target.profile?.name ?? "…")} keep={5} />
           </span>
         </>
       )}
       {/* The separator belongs to the server, so it goes when the server is cut away. */}
-      {!f.target && f.profile && place && !db?.isProfile && !tail && <span className="q-tab-server">{`· ${f.profile.name}`}</span>}
+      {!f.target && f.profile && place && !db?.isProfile && !tail && <span className="q-tab-server">{`· ${escapeForDisplay(f.profile.name ?? "")}`}</span>}
     </span>
   );
 }

@@ -20,6 +20,7 @@ const h = vi.hoisted(() => ({
 vi.mock("../../editor/editors", () => ({
   getModel: (id: string) => (id in h.models ? { getValue: () => h.models[id], getVersionId: () => h.models[id].length } : undefined),
   editorForTab: () => undefined,
+  commandEditor: () => undefined,
 }));
 vi.mock("../toolActions", () => ({ closeTool: (id: string) => h.closeTool(id) }));
 vi.mock("../actions", () => ({ ...h.actions, workspaceHooks: {} }));
@@ -319,6 +320,14 @@ describe("Palette", () => {
       expect(screen.getByText("offline")).toBeInTheDocument();
       await user.click(screen.getByText("master"));
       expect(h.actions.changeDatabase).toHaveBeenCalledWith("t1", "master");
+    });
+    it("writes out an invisible or right-to-left character of a name, and switches to the name itself (S16)", async () => {
+      useConnections.setState({ servers: { ms1: { profileId: "ms1", status: "connected", databases: [{ name: "ma\u200bster", isSystem: false }] } as any } });
+      const user = userEvent.setup();
+      render(<Palette />);
+      open({ mode: "databases" });
+      await user.click(screen.getByText("ma\\u200bster"));
+      expect(h.actions.changeDatabase).toHaveBeenCalledWith("t1", "ma\u200bster");
     });
     it("shows a connection error", () => {
       useConnections.setState({ servers: { ms1: { profileId: "ms1", status: "error", error: "login failed", databases: [] } as any } });

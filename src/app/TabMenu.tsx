@@ -12,6 +12,7 @@ import { closeTab, duplicateTab, workspaceHooks } from "./actions";
 import { closeTool } from "./toolActions";
 import { closeTabs, moveTabBy, planClose, reopenClosed, stripOrder, togglePin } from "./tabActions";
 import { closeReport, type ClosePlan } from "./tabNav";
+import { escapeForDisplay } from "../monitor/format";
 
 /**
  * "Close others (28)": the count of a bulk close, or why it is unavailable: none in its scope, or all of them kept
@@ -43,8 +44,8 @@ export function tabMenuItems(tabId: string, onRename?: () => void): MenuEntry[] 
     bulk("Close saved and empty", plan("saved"), run("saved"), "None saved or empty"),
     profile
       ? onConn
-        ? { label: ["Close", onConn, "on", envLabel[profile.environment]?.toUpperCase(), profile.name].filter(Boolean).join(" "), run: run("connection") }
-        : { label: `Close tabs on ${profile.name}`, run: run("connection"), unavailable: "None to close" }
+        ? { label: ["Close", onConn, "on", envLabel[profile.environment]?.toUpperCase(), escapeForDisplay(profile.name)].filter(Boolean).join(" "), run: run("connection") }
+        : { label: `Close tabs on ${escapeForDisplay(profile.name)}`, run: run("connection"), unavailable: "None to close" }
       : { label: "Close tabs on this connection", run: run("connection"), unavailable: "No connection" },
     { label: "Close all", detail: "keeps pinned", run: run("all") },
     "sep",

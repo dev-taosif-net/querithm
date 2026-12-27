@@ -71,7 +71,7 @@ interface Tool {
 }
 
 const TOOLS: Record<DbTool, Tool> = {
-  erd: { id: "erd", label: "ER diagram", item: "ER diagram", icon: "erd", command: "erd.open", what: "ER diagram: the tables of the statement at the cursor, else the whole database" },
+  erd: { id: "erd", label: "ER diagram", item: "ER diagram", icon: "erd", command: "erd.open", what: "ER diagram: the tables of the statement at the cursor, else every table" },
   import: { id: "import", label: "Import", item: "Import data…", icon: "import", command: "import.open", what: "Import data from a file into this database" },
   schemaCompare: { id: "schemaCompare", label: "Schema compare", item: "Schema compare…", icon: "compare", command: "compare.schema", what: "Schema compare: this database as the source" },
   dataCompare: { id: "dataCompare", label: "Data compare", item: "Data compare…", icon: "dataCompare", command: "compare.data", what: "Data compare: two tables or queries" },

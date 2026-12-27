@@ -2,11 +2,15 @@
 // so none of them may add markup — a link, an image, emphasis, a table cell or a code fence of their own. Monaco renders
 // hover markdown untrusted (no command links, no HTML); these helpers keep the names themselves inert as well.
 import { keyRoleText } from "../explorer/keyRole";
+import { escapeForDisplay } from "../monitor/format";
 import type { IndexInfo, SnapColumn, SnapObject, SnapParam } from "../ipc/contract";
 
-/** One line: line breaks (CR, LF, NEL, U+2028/2029) become spaces, so a name cannot start a block of its own. */
+/**
+ * One line: line breaks (CR, LF, NEL, U+2028/2029) become spaces, so a name cannot start a block of its own; another
+ * control, invisible or right-to-left character is written out (`\u202e`), so one name cannot look like another (S16).
+ */
 export function oneLine(s: string): string {
-  return s.replace(/[\r\n\u0085\u2028\u2029]+/g, " ");
+  return escapeForDisplay(s.replace(/[\r\n\u0085\u2028\u2029]+/g, " "));
 }
 
 /**

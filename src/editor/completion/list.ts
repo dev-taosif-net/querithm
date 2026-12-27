@@ -5,6 +5,7 @@
 import type { CompletionItem, CompletionKind, Dialect, Snippet } from "../../ipc/contract";
 import type { AddedTable, CompletionResult, RowCells, RowInfo, SchemaIndex, Tier1Item } from "./types";
 import { DIALECTS } from "../../engines";
+import { escapeForDisplay } from "../../monitor/format";
 import { expressionStartsAt } from "./expressionStart";
 import { cannotStand, closeQuoteOf, IDLE, monacoFilterText, objectForItem, objectRow, openQuoteToken } from "./complete";
 import { getStream, isSpace, type Token } from "./lexer";
@@ -308,9 +309,9 @@ export function tableColumns(rows: Iterable<ListRow>): { name: number; type: num
   for (const r of rows) {
     if (!TABLE_KINDS.has(r.kind)) continue;
     if (r.asTable) any = true;
-    const n = shownWidth(r.label);
+    const n = shownWidth(escapeForDisplay(r.label));
     if (n > name) name = n;
-    const t = r.labelDetail ? shownWidth(r.labelDetail) : 0;
+    const t = r.labelDetail ? shownWidth(escapeForDisplay(r.labelDetail)) : 0;
     if (t > type) type = t;
   }
   if (!any) return undefined;

@@ -890,6 +890,44 @@ describe("hover provider", () => {
     }
   });
 
+  it.each(DIALECT_LIST)("%s: an invisible or right-to-left character of a name is written out in the list; what is found and inserted is the name itself (S16)", (dialect) => {
+    vi.useFakeTimers();
+    rpc.mockResolvedValue([]);
+    const engine = ENGINE_LIST.find((e) => dialectOf(e) === dialect)!;
+    const tabId = `inv-${dialect}-${++seq}`;
+    const N = (s: string) => (dialect === "oracle" ? s.toUpperCase() : s);
+    useProfiles.setState({ profiles: [{ id: "inv", engine, environment: "dev" } as never] });
+    useTabs.setState({ tabs: { ...useTabs.getState().tabs, [tabId]: { id: tabId, title: "q", profileId: "inv", database: "d" } as never } });
+    const col = (name: string, type: string, ordinal: number) => ({ name, type, nullable: true, identity: false, computed: false, pk: false, ordinal });
+    const idx = buildSchemaIndex({ profileId: "inv", database: "d", status: "fresh", fks: [], objects: [
+      { id: 1, schema: N("s"), name: N("orders"), kind: "table", columns: [col("no\u200bte", "te\u202ext", 1), col(N("total"), "int", 2)] },
+      { id: 2, schema: N("s"), name: "or\u202eders", kind: "table", columns: [] }] }, dialect, ["d"]);
+    useSnapshots.setState({ entries: { ...useSnapshots.getState().entries, [snapKey("inv", "d")]: { key: snapKey("inv", "d"), profileId: "inv", database: "d", status: "fresh", index: idx, version: 1 } } });
+    const list = (text: string, at: number) => {
+      const m = new FakeModel(text, DIALECTS[dialect].language, { toString: () => `u://${tabId}` }) as FakeModel & { tabId: string };
+      m.tabId = tabId;
+      return completion(DIALECTS[dialect].language).provideCompletionItems(m, pos(m, at)).suggestions as any[];
+    };
+    try {
+      const alias = dialect !== "cql"; // CQL has none
+      const text = alias ? "select o. from s.orders o" : "select  from s.orders";
+      const columns = list(text, alias ? text.indexOf("o.") + 2 : 7);
+      const tables = list("select * from s.", 16);
+      for (const s of [...columns, ...tables]) expect(JSON.stringify([s.label, s.detail]), dialect).not.toMatch(/[\u200b\u202e]/);
+      const note = columns.find((s) => s.label.label === "no\\u200bte");
+      expect(note.label.detail, dialect).toBe("te\\u202ext");
+      expect(note.insertText, dialect).toContain("no\u200bte");
+      expect(note.filterText, dialect).toContain("no\u200bte");
+      const table = tables.find((s) => s.label.label === "or\\u202eders");
+      expect(table.insertText, dialect).toContain("or\u202eders");
+      expect(table.filterText, dialect).toContain("or\u202eders");
+      // A name with none is given to Monaco as before.
+      expect(columns.find((s) => s.label.label === N("total")).filterText ?? N("total"), dialect).toBe(N("total"));
+    } finally {
+      useProfiles.setState({ profiles: [] });
+    }
+  });
+
   it("the list's name and type column widths go on the editor's overflow host, and an answer without cells takes them away", () => {
     // The host's style alone (this suite runs without a DOM).
     const props = new Map<string, string>();
@@ -1310,6 +1348,13 @@ describe("signature help", () => {
     expect(r.value.signatures[0].parameters[0].documentation).toBe("the id");
     expect(r.value.signatures[0].documentation).toBeUndefined();
     expect(() => r.dispose()).not.toThrow();
+  });
+  it("writes out an invisible character of a name, a parameter's label still a part of the whole one (S16)", async () => {
+    const m = doc("tsql", "exec dbo.uncached_procedure ");
+    rpc.mockResolvedValue({ signatures: [{ label: "p\u200b(@a\u202e int)", documentation: "d\u200b", parameters: [{ label: "@a\u202e int", documentation: null }] }], activeSignature: 0, activeParameter: 0 });
+    const s = (await sig.provideSignatureHelp(m, pos(m, 29))).value.signatures[0];
+    expect(s).toEqual({ label: "p\\u200b(@a\\u202e int)", documentation: "d\\u200b", parameters: [{ label: "@a\\u202e int", documentation: undefined }] });
+    expect(s.label).toContain(s.parameters[0].label);
   });
   it("is null when there are no signatures, when the call fails, or for unmapped models", async () => {
     const m = doc("tsql", "select 1");
