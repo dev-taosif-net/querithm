@@ -17,6 +17,10 @@ public class MySqlVersionedCommentTests
     static string[] Sent(IDialectService language, string text) =>
         language.Classify(text).Batches.Select(b => text.Substring(b.StartOffset, b.Length)).ToArray();
 
+    [Fact]
+    public void A_reading_can_be_written_into_a_message() => // a property that gives a mode again was printed without end
+        Assert.Contains("TiDb = True", new MySqlLexMode(TiDb: true).ToString());
+
     internal static string Dump(string name, [CallerFilePath] string here = "") =>
         File.ReadAllText(Path.Combine(Path.GetDirectoryName(here)!, "..", "MySqlDumps", name)).ReplaceLineEndings("\n");
 

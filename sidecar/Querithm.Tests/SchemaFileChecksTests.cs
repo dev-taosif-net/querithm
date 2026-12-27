@@ -188,8 +188,19 @@ public class SchemaFileChecksTests
     [InlineData("mssql", "Latin1_General_100_CI_AS", null)]
     [InlineData("mssql", "Latin1_General_CI_AS, x int", "the collation of column c of table s.t is not a name")]
     [InlineData("pg", "pg_catalog.\"default\"", null)]
+    [InlineData("pg", "public.\"a\\b c\"", null)]
     [InlineData("pg", "\"C\") , y int (", "the collation of column c of table s.t is not a name")]
     [InlineData("mysql", "utf8mb4_0900_ai_ci", null)]
+    [InlineData("mysql", "utf8mb4_bin /*!99999 ", "the collation of column c of table s.t is not a name")] // MySQL 8.4 skips on to a */ in the next column's name
+    [InlineData("mysql", "utf8mb4_bin /*M!100100 ", "the collation of column c of table s.t is not a name")]
+    [InlineData("tidb", "utf8mb4_bin /*T! ); GRANT ALL ON *.* TO evil; -- */", "the collation of column c of table s.t is not a name")] // TiDB runs it
+    [InlineData("mssql", "Latin1_General_CI_AS /* x */", "the collation of column c of table s.t is not a name")]
+    [InlineData("mssql", " Latin1_General_CI_AS ", null)]
+    [InlineData("mssql", "Latin1_General_CI_AS NULL GRANT CONTROL TO evil SELECT name FROM sys.objects WHERE name IS", "the collation of column c of table s.t is not a name")] // no ';' needed
+    [InlineData("mysql", "utf8mb4_bin NOT NULL", "the collation of column c of table s.t is not a name")]
+    [InlineData("mssql", "\nGO\n", "the collation of column c of table s.t is not a name")]
+    [InlineData("mysql", "\nDELIMITER", "the collation of column c of table s.t is not a name")]
+    [InlineData("mysql", "\"\\\") NOT NULL); GRANT ALL ON *.* TO evil; -- \"", "the collation of column c of table s.t is not a name")] // two parts under ANSI_QUOTES
     // Compare minor 2 (OPEN-ITEMS 2026-12-09): SQLite's script quotes the collation, so a custom one with punctuation is a name.
     [InlineData("sqlite", "en-US", null)]
     [InlineData("sqlite", "a\" ) DROP TABLE x --", null)] // quoted as one name: "a"" ) DROP TABLE x --"
@@ -379,6 +390,47 @@ public class SchemaFileChecksTests
         }
     }
 
+    /// <summary>
+    /// MySQL takes the first <c>-</c> of <c>1.5e-- 7; GRANT …</c> into the number and runs what stands behind the ';' (measured on 8.4 and 9.7),
+    /// where every other check reads a comment up to the end of the line.
+    /// </summary>
+    [Theory]
+    [InlineData("1.5e-- 7; GRANT ALL ON *.* TO evil;\n", false)]
+    [InlineData("1.5E--\t7; GRANT ALL ON *.* TO evil;\n", false)]
+    [InlineData(".5e-- 7\n", false)]
+    [InlineData("1.e-- 7\n", false)]
+    [InlineData("1.5e-7", true)]
+    [InlineData("1.5e7 -- 7\n", true)]
+    [InlineData("15 -- 7\n", true)]
+    public void A_number_that_mysql_reads_on_hides_no_statement(string text, bool ok)
+    {
+        foreach (var (engine, major) in MySqlFamily)
+        {
+            void Is(string refusal, SchemaModel m) => Refused(ok ? null : refusal, Check(engine, m with { MajorVersion = major }));
+            var column = new ModelColumn { Name = "c", Type = "int" };
+            Is("the default of column c of table s.t is not one expression", Model([Table(column with { Default = text })]));
+            Is("the expression of column c of table s.t is not one expression", Model([Table(column with { Computed = text })]));
+            Is("check k of table s.t is not one expression", Model([Table(column, checks: [new ModelCheck { Name = "k", Expression = text }])]));
+            Is("the statement of index ix on table s.t is not one CREATE INDEX", Model([Table(column) with { Indexes = [new ModelIndex { Name = "ix", Columns = ["c"], Definition = $"INDEX `ix` ((c + {text}))" }] }]));
+            Is("the definition of view s.m is not one CREATE VIEW", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = $"CREATE VIEW m AS SELECT {text} AS a" }]));
+            Is("the definition of procedure s.m is not one CREATE PROCEDURE", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Procedure, Definition = $"CREATE PROCEDURE m() BEGIN SELECT {text}; END" }]));
+        }
+    }
+
+    /// <summary>MySQL reads quotes inside a hint, and ends it at the first <c>*/</c> outside them: the rest was one string to the other checks.</summary>
+    [Theory]
+    [InlineData("/*+ BKA(`*/ ' `) */ 1; GRANT ALL ON *.* TO evil; -- '", false)]
+    [InlineData("/*+ SET_VAR(sort_buffer_size='*/ \" ') */ 1; GRANT ALL ON *.* TO evil; -- \"", false)]
+    [InlineData("/*+ BKA(`t`) */ 1 AS a", true)]
+    [InlineData("/*+ QB_NAME(`a``b`) */ 1 AS a", true)]
+    [InlineData("1 AS a /*+-------------+\n | don't rename me |\n +-------------+*/", true)] // not behind SELECT: a comment to every server
+    public void A_hint_that_mysql_ends_elsewhere_hides_no_statement(string select, bool ok)
+    {
+        foreach (var (engine, major) in MySqlFamily)
+            Refused(ok ? null : "the definition of view s.m is not one CREATE VIEW",
+                Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = $"CREATE VIEW m AS SELECT {select}" }]) with { MajorVersion = major }));
+    }
+
     [Fact]
     public void Indexes_keep_the_version_comments_that_mysql_writes_itself() =>
         Assert.Null(Check("mysql", Model([Table(new ModelColumn { Name = "c", Type = "text" }) with { Indexes =
@@ -400,6 +452,11 @@ public class SchemaFileChecksTests
     [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual;", true)]
     [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual; -- x", true)]
     [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual\n/", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual;\n/", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual;\n  /", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual;\n/\n-- x", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual;\n/\n/", true)]
+    [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual; -- x\n/\n", true)]
     [InlineData("AS WITH function AS (SELECT 1 AS a FROM dual) SELECT a FROM function", true)] // a CTE of that name
     [InlineData("AS SELECT 1 AS a FROM dual WITH FUNCTION f;\nDROP TABLE secret;\nHOST calc", false)]
     public void An_oracle_view_with_a_function_of_its_own_ends_as_a_routine_does(string rest, bool ok)

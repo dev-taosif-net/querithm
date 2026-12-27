@@ -145,7 +145,7 @@ static class MySqlBatchEffect
     const int SkippedFrom = 50700;
 
     /// <summary>The guard also reads as a server that skips every version. None does: mysqldump's <c>/*!50001 CREATE … */</c> runs, and commits.</summary>
-    static MySqlLexMode OfToday(MySqlLexMode m) => m.AllCode ? m : m.TiDb ? m.TiDbGates
+    static MySqlLexMode OfToday(MySqlLexMode m) => m.AllCode ? m : m.TiDb ? m.TiDbGates()
         : m with { CodeUpTo = Math.Max(m.CodeUpTo, m.MariaDb ? 99_999 : SkippedFrom - 1) }; // MariaDB's own versions have six digits
 
     static bool Is(List<MySqlToken> code, int i, string word) => i < code.Count && code[i].Is(word);

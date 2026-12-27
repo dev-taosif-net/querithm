@@ -116,4 +116,5 @@ Security
 - **Production safety: Querithm asks about more statements that a comment, a quote, a number or a `DELIMITER` line used to hide**, also in plans and in compared queries. Before, a DROP behind such a text could run without a question.
 - **MySQL and MariaDB: when the connection has a CA file, the server's certificate is checked before your password is sent.**
 - **MySQL, TiDB and ClickHouse: the connection dialog now warns that *Require* does not check who receives your password.**
+- **Schema compare refuses more saved schema files that hide another statement**, for example behind a default value or a collation. Before, some ways to hide one on MySQL, MariaDB, TiDB and SQL Server were not noticed, and a few rare ones are still open. Compare only with files you trust, and read a script before you run it.
 - **A server name that holds a user name and password (`user:password@server`) is refused.** Before, the password was saved with the connection as plain text. **If you have such a connection, edit it:** enter the name and the password in their own fields and save. Until then the old password stays in Querithm's local file.

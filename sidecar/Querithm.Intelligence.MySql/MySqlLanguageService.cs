@@ -125,7 +125,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     /// </summary>
     static IEnumerable<MySqlLexMode> GateReadings(string text, MySqlLexMode m, bool perVersion)
     {
-        if (m.TiDb && text.Contains("/*M!", StringComparison.Ordinal)) yield return m.TiDbGates;
+        if (m.TiDb && text.Contains("/*M!", StringComparison.Ordinal)) yield return m.TiDbGates();
         yield return m with { CodeUpTo = 0, MariaDb = false };
         yield return m with { CodeUpTo = 0, MariaDb = true };
         if (!perVersion) yield break;
@@ -352,7 +352,7 @@ public sealed class MySqlLanguageService(MySqlLexMode? mode = null) : IDialectSe
     static string OtherReading(MySqlLexMode mode) => (mode.AnsiQuotes, mode.NoBackslashEscapes) switch
     {
         _ when mode.TiDb && !mode.TiDbFeatures => OtherReading(mode with { TiDbFeatures = true }) + " It reads this way on a TiDB without the features that the /*T![feature] … */ comments name: it skips them.",
-        _ when mode.TiDb && mode == mode.TiDbGates => OtherReading(mode with { CodeUpTo = int.MaxValue }) + " It reads this way on TiDB, which runs every /*!NNNNN … */ comment and skips MariaDB's /*M! … */.",
+        _ when mode.TiDb && mode == mode.TiDbGates() => OtherReading(mode with { CodeUpTo = int.MaxValue }) + " It reads this way on TiDB, which runs every /*!NNNNN … */ comment and skips MariaDB's /*M! … */.",
         _ when !mode.AllCode => OtherReading(mode with { CodeUpTo = int.MaxValue, MariaDb = false })
             + (mode.CodeUpTo == 0
                 ? $" It reads this way on {(mode.MariaDb ? "MariaDB" : "MySQL")} when the server skips the version-gated comments (/*!NNNNN … */, /*M! … */)."

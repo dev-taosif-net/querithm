@@ -30,8 +30,11 @@ public sealed record MySqlLexMode(bool AnsiQuotes = false, bool NoBackslashEscap
     /// <summary>Every executable comment is code (no server version assumed).</summary>
     public bool AllCode => CodeUpTo == int.MaxValue && !MariaDb;
 
-    /// <summary>TiDB runs <c>/*!NNNNN</c> whatever the version and never <c>/*M!</c>, which no MySQL or MariaDB server does.</summary>
-    public MySqlLexMode TiDbGates => this with { CodeUpTo = int.MaxValue - 1, MariaDb = false };
+    /// <summary>
+    /// TiDB runs <c>/*!NNNNN</c> whatever the version and never <c>/*M!</c>, which no MySQL or MariaDB server does. Not a property:
+    /// a record's ToString prints those, and this one's is a mode again, without end.
+    /// </summary>
+    public MySqlLexMode TiDbGates() => this with { CodeUpTo = int.MaxValue - 1, MariaDb = false };
 
     /// <summary>Whether this reading's server runs the executable comment of this kind and version.</summary>
     public bool Runs(bool mariaMarker, int? version)

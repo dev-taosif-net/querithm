@@ -641,8 +641,11 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var code = tokens.Where(t => !t.IsTrivia).ToList();
         if (OracleSplitter.IsPlSql(code))
         {
-            if (def.EndsWith("\n/", StringComparison.Ordinal)) return def;
-            return (code[^1].IsP(";") ? def.Remove(code[^1].Offset, 1) : def) + "\n/";
+            int at = code.Count - 1, end = def.Length;
+            while (at > 0 && code[at].IsP("/") && def.AsSpan(0, code[at].Offset).TrimEnd(" \t\r").EndsWith("\n")) end = code[at--].Offset; // its own '/' line, written again below
+            def = def[..end].TrimEnd();
+            if (code[at].IsP(";")) def = def.Remove(code[at].Offset, 1);
+            return def + "\n/";
         }
         if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
         var last = tokens.LastOrDefault();

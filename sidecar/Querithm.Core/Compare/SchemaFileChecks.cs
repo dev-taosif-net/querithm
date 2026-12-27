@@ -176,13 +176,20 @@ public static class SchemaFileChecks
         return code[^1] == "/" && trimmed.EndsWith("\n/", StringComparison.Ordinal);
     }
 
-    /// <summary>A collation is a name: words, quoted names and dots only.</summary>
+    /// <summary>
+    /// A collation is one name: words or quoted names with a dot between them. The text goes into the script as it is, and SQL Server needs
+    /// no ';' before the next statement. No comment either: <c>/*!99999</c> and <c>/*T! … */</c>, comments to these checks, are code or
+    /// left open on some servers. No line break (GO, DELIMITER) and no <c>\"</c>, which ends a quoted name in some of MySQL's modes only.
+    /// </summary>
     static string? Name(ISchemaCompareDialect d, string? text, string what)
     {
         if (string.IsNullOrEmpty(text)) return null;
         var code = d.CodeTokens(text);
-        return code.Count > 0 && ClosedAtEnd(d, text) && code.All(t => t == "." || t.Length > 0 && (char.IsLetter(t[0]) || t[0] is '_' or '"' or '`' or '['))
+        return !text.Any(char.IsControl) && !text.Contains("\\\"", StringComparison.Ordinal) && ClosedAtEnd(d, text) && Visible(text).SequenceEqual(code.SelectMany(Visible))
+            && code.Count % 2 == 1 && code.Select((t, i) => i % 2 == 1 ? t == "." : t.Length > 0 && (char.IsLetter(t[0]) || t[0] is '_' or '"' or '`' or '[')).All(ok => ok)
             ? null : $"{what} is not a name";
+
+        static IEnumerable<char> Visible(string s) => s.Where(c => c != ' ');
     }
 
     /// <summary>A name the dialect quotes in the script: any text without control characters, at most 128 characters.</summary>

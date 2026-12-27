@@ -390,11 +390,14 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     /// know the server's sql_mode: docs/OPEN-ITEMS.md). A module's script holds DELIMITER lines of its own by design: there the
     /// delimiter must be ';' again behind it. And a comment for some versions only (<c>/*!99999 … */</c>) must not hold what
     /// makes the text another part where it is skipped, or be left open: it then ended at a <c>*/</c> further on in the script.
+    /// Nor may it hold what MySQL reads another way than the other checks do: a comment that is none, a hint that ends elsewhere.
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
+        if (MySqlTokenizer.OpenReal(text) >= 0) return "a number like 1.5e right before --, where MySQL reads no comment";
         if (text.Contains("/*", StringComparison.Ordinal))
         {
+            if (text.Contains("/*+", StringComparison.Ordinal) && HintEndsElsewhere(text)) return "an optimizer hint that MySQL may end elsewhere";
             if (MySqlTokenizer.SplitChangingGates(text, MySqlLexMode.Default).Count > 0) return "a comment for some server versions changes where it ends";
             // Code on TiDB, a comment to the other checks; no definition TiDB gives holds one (the model is read from its catalog).
             if (ModelEngine == Engine.TiDb && MySqlTokenizer.Tokenize(text).Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal)))
@@ -413,6 +416,19 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
             line = t.Line;
         }
         return part == ExpressionPart.Module && !EndsUnderSemicolon(text) ? "it leaves another DELIMITER behind" : null;
+    }
+
+    /// <summary>MySQL reads a hint only right behind these words. Any other <c>/*+ … */</c> is a comment, which may hold a lone quote.</summary>
+    static bool HintEndsElsewhere(string text)
+    {
+        MySqlToken? before = null;
+        foreach (var t in MySqlTokenizer.Tokenize(text))
+        {
+            if (t.Kind == MySqlTokenKind.Hint && before is { } b && (b.Is("SELECT") || b.Is("INSERT") || b.Is("REPLACE") || b.Is("UPDATE") || b.Is("DELETE"))
+                && MySqlTokenizer.HintEndsElsewhere(text, t)) return true;
+            if (!t.IsTrivia) before = t;
+        }
+        return false;
     }
 
     /// <summary>A statement put behind the script is one of its own, and a ';' ends it.</summary>
