@@ -43,7 +43,7 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
         ct = linked.Token;
         PhysicalConnection? control = null;
         int spid;
-        string name;
+        var name = "";
         try
         {
             // Pin the user's connection so subsequent executions keep the traced SPID. With the tab in hand (ExecLock): a run that
@@ -72,7 +72,14 @@ public sealed class TraceService(SessionManager sessions, INotifier notifier, IL
         catch
         {
             // M8: whatever failed (the SPID read, the borrow, the check, the start, or a cancel), the borrowed control
-            // goes back and the session is no longer pinned for a trace.
+            // goes back and the session is no longer pinned for a trace. A start cut short may have made the trace on the server.
+            if (control != null && name.Length > 0)
+                try
+                {
+                    using var cleanup = Cleanup.Start();
+                    await provider.StopAsync(control.Db, name, cleanup.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) { log.LogWarning("Trace drop after a failed start failed: {Message}", ex.Message); }
             if (control != null) await control.Pool.ReturnAsync(control).ConfigureAwait(false);
             await UnpinAsync(s, TabWait).ConfigureAwait(false);
             throw;

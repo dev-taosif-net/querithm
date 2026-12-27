@@ -525,7 +525,7 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             catch (Exception ex) { log.LogWarning("Rolling back the open transaction failed: {Message}", ex.Message); }
         ctx.AbandonConnection(inTx
             ? "Querithm could not roll back the grid changes, so it closed the connection: the server rolls them back, and your open transaction with them."
-            : "Querithm could not roll back the grid changes, so it closed the connection: the server rolls them back.");
+            : "Querithm could not roll back the grid changes, so it closed the connection: the server rolls back what was not committed.");
     }
 
     /// <summary>

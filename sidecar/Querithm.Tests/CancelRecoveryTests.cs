@@ -1287,8 +1287,9 @@ public class CancelRecoveryTests
     sealed class QuietTrace : ITraceProvider
     {
         public int Dropped;
+        public Func<CancellationToken, Task>? Starting;
         public Task<CapabilityInfo> CheckAsync(System.Data.Common.DbConnection connection, CancellationToken ct) => Task.FromResult(CapabilityInfo.Yes);
-        public Task StartAsync(System.Data.Common.DbConnection control, string sessionName, int spid, CancellationToken ct) => Task.CompletedTask;
+        public Task StartAsync(System.Data.Common.DbConnection control, string sessionName, int spid, CancellationToken ct) => Starting?.Invoke(ct) ?? Task.CompletedTask;
         public Task<IReadOnlyList<TraceEvent>> PollAsync(System.Data.Common.DbConnection control, string sessionName, long afterSeq, CancellationToken ct) => Task.FromResult<IReadOnlyList<TraceEvent>>([]);
         public Task StopAsync(System.Data.Common.DbConnection control, string sessionName, CancellationToken ct) { Interlocked.Increment(ref Dropped); return Task.CompletedTask; }
         public Task DropOrphansAsync(System.Data.Common.DbConnection control, string prefix, CancellationToken ct) => Task.CompletedTask;
@@ -1376,6 +1377,30 @@ public class CancelRecoveryTests
         foreach (var x in new[] { s, other }) x.ExecLock.Release();
     }
 
+    /// <summary>
+    /// A tab closed while the server makes its trace: the statement is cut short, but what it had made by then is taken off the server.
+    /// Nothing else would: the app drops the traces it knows of, and this one never got that far.
+    /// </summary>
+    [Fact]
+    public async Task A_trace_cut_short_as_the_server_makes_it_is_dropped_there()
+    {
+        await using var rig = new Rig();
+        var making = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new QuietTrace { Starting = async ct => { making.TrySetResult(); await Task.Delay(Timeout.Infinite, ct); } };
+        rig.Provider.Trace = provider;
+        await using var traces = new Core.Diagnostics.TraceService(rig.Sessions, rig.Notifier, Log.Null);
+        var s = rig.Open();
+        rig.Open(); // the profile stays in use
+        var pool = rig.Sessions.PoolFor(s);
+        var starting = traces.StartAsync(new TraceStartParams { SessionId = s.Id }, default);
+        await making.Task.WaitAsync(Wait);
+        await traces.StopForSessionAsync(s.Id).WaitAsync(Wait);
+        await rig.Sessions.CloseAsync(new SessionCloseParams { SessionId = s.Id }).WaitAsync(Wait);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => starting.WaitAsync(Wait));
+        await rig.Until(() => pool.IdleCount == pool.Total);
+        Assert.Equal((1, null, false), (provider.Dropped, s.Pinned, s.TracePinned));
+    }
+
     /// <summary>A trace whose tab closed without a word to it (its start registered it between the close's look for traces and the close) ends by itself.</summary>
     [Fact]
     public async Task A_trace_ends_by_itself_once_its_tab_is_gone()
@@ -1455,6 +1480,55 @@ public class CancelRecoveryTests
         Assert.DoesNotContain(rig.Messages(id!), m => m.Message == SessionManager.TransactionGone);
         Assert.Equal((fails ? ExecState.Failed : ExecState.Done, TxState.None), (done.State, s.TxState));
         Assert.Equal(transaction ? conn : null, s.Pinned);
+    }
+
+    /// <summary>
+    /// The same tab, where the server says that no transaction is open: the write has its own COMMIT, so a connection lost behind it takes
+    /// nothing back, and one lost in the COMMIT is left to the write's error.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_write_of_its_own_on_a_tab_that_did_not_know_its_state_is_not_told_as_rolled_back(bool fails)
+    {
+        await using var rig = new Rig();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        ((FakeDbConnection)conn.Db).TxDepth = 0;
+        s.TxState = TxState.Unknown;
+        string? id = null;
+        var write = rig.Executions.RunToolAsync(s, "grid save", async ctx =>
+        {
+            Assert.False(await ctx.InTransactionAsync("write"));
+            conn.Db.Close();
+            if (fails) throw new QuerithmException("outcomeUnknown", "Whether the rows were written is unknown.");
+            return 1;
+        }, r => ((long?)r, null), x => id = x);
+        if (fails) await Assert.ThrowsAsync<QuerithmException>(() => write.WaitAsync(Wait));
+        else await write.WaitAsync(Wait);
+        var done = await rig.Done(id!);
+        if (fails) Assert.Null(done.Notices);
+        else Assert.Equal([ExecutionService.KeptConnectionLost], done.Notices!);
+        Assert.DoesNotContain(rig.Messages(id!), m => m.Message == SessionManager.TransactionGone);
+        Assert.Equal((TxState.None, null), (s.TxState, s.Pinned));
+    }
+
+    /// <summary>A plan runs the same way as such a write, and writes nothing: its connection lost in the user's transaction is told without one.</summary>
+    [Fact]
+    public async Task A_connection_lost_behind_a_plan_is_not_told_as_a_lost_write()
+    {
+        await using var rig = new Rig();
+        rig.Provider.PlansImpl = new CommandPlans();
+        var s = rig.Open();
+        await rig.Sessions.TxAsync(s.Id, "begin", default);
+        var conn = s.Pinned!;
+        rig.Provider.Handler = (cmd, _) => { conn.Db.Close(); return Task.FromResult(FakeResult.None); };
+        var id = rig.Executions.Plan(new PlanParams { SessionId = s.Id, Sql = "SELECT 1", Mode = PlanMode.Estimated }).ExecutionId!;
+        var done = await rig.Done(id);
+        Assert.Equal((ExecState.Done, null), (done.State, done.Notices));
+        Assert.Equal([SessionManager.TransactionGone], rig.Messages(id).Select(m => m.Message));
+        Assert.Equal((TxState.None, null), (s.TxState, s.Pinned));
     }
 
     /// <summary>

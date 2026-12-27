@@ -130,7 +130,7 @@ describe("snapshot model", () => {
       expect(escapeBlock(`${s}\n\u200b`)).toBe(`${s}\n\\u200b`); // also once the text holds something to write out
     }
     // Where nothing is to be seen of it, a second name could hide behind the first.
-    for (const [a, joiner, b] of [["or", "200d", "ders"], ["", "200c", "ক"], ["ক", "200d", ""], ["ক", "200d", "খ"], ["ক", "200d", "্ষ"], ["ক্", "200c", " "], ["د", "200c", "ا"],
+    for (const [a, joiner, b] of [["or", "200d", "ders"], ["", "200c", "ক"], ["ক", "200d", ""], ["ক", "200d", "খ"], ["ক", "200d", "্ষ"], ["ক্", "200c", " "], ["د", "200c", "ا"], ["ی", "200c", "ء"],
       ["می", "200c", ""], ["می", "200d", "خ"], ["𝐚", "200d", "𝐛"], ["👩", "200c", "💻"], ["👩", "200d", ""], ["", "200d", "💻"]])
       expect(escapeForDisplay(`${a}${String.fromCharCode(parseInt(joiner, 16))}${b}`)).toBe(`${a}\\u${joiner}${b}`);
     expect(escapeForDisplay("ক্\u200d\u200dষ")).toBe("ক্\u200d\\u200dষ"); // a second one in a row joins nothing

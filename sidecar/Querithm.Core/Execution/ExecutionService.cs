@@ -321,8 +321,8 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
     public Task StopsSettledAsync() => Execution.StopsSettledAsync(stopSettleLimit ?? DriverToken.StopWaitLimit);
     public void Message(Severity severity, string text) => message(severity, text);
 
-    /// <summary>What <see cref="InTransactionAsync"/> has found: the write went into the user's transaction, also where the tab did not know of one.</summary>
-    public bool InUsersTransaction { get; private set; }
+    /// <summary>What the server said when <see cref="InTransactionAsync"/> asked it, for a tab that did not know: the write went into the user's transaction, or into one of its own.</summary>
+    public TxState? TxFound { get; private set; }
 
     /// <summary>
     /// Whether a write runs inside the user's open transaction (under a savepoint) or in one of its own. A tab whose state
@@ -332,7 +332,7 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
     public async Task<bool> InTransactionAsync(string what)
     {
         if (Session.Pinned != Connection || Session.TxState == TxState.None) return false;
-        if (Session.TxState == TxState.Open) return InUsersTransaction = true;
+        if (Session.TxState == TxState.Open) return true;
         TxState state;
         try
         {
@@ -340,9 +340,10 @@ public sealed class ToolContext(Execution exec, Session session, PhysicalConnect
             state = await driver.Run(Session.Provider.Transactions.StateAsync(Connection.Db, driver.Token)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException && !Ct.IsCancellationRequested) { state = TxState.Unknown; }
+        if (state != TxState.Unknown) TxFound = state;
         return state switch
         {
-            TxState.Open => InUsersTransaction = true,
+            TxState.Open => true,
             TxState.None => false,
             _ => throw new QuerithmException("txUnknown",
                 $"Querithm cannot tell whether a transaction is open on this tab's connection, so it cannot {what} safely: a transaction of its own would end or nest into yours. Commit or roll back first."),
@@ -2329,7 +2330,9 @@ public sealed class ExecutionService : IAsyncDisposable
             sw.Stop();
             var toolStateRead = false;
             var undoTold = notices.Count > 0; // the body has said that its undo took the transaction with it
-            var txWasOpen = txBefore == TxState.Open || ctx?.InUsersTransaction == true;
+            txBefore = ctx?.TxFound ?? txBefore;
+            var txWasOpen = txBefore == TxState.Open;
+            var wroteAndLost = error == null && !endFrame ? WrittenAndLost : SessionManager.TransactionGone; // a plan writes nothing that stays
             if (conn != null)
             {
                 if (!exec.Aborting)
@@ -2352,7 +2355,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     {
                         session.TransactionLost();
                         // Nothing below speaks of it: the connection works (a trace may keep it), or the state read has let go of it. The undo may have said it.
-                        if (!undoTold && (conn.IsOpen || session.Pinned != conn)) Say(conn.IsOpen ? EndedMeanwhile : error == null ? WrittenAndLost : SessionManager.TransactionGone);
+                        if (!undoTold && (conn.IsOpen || session.Pinned != conn)) Say(conn.IsOpen ? EndedMeanwhile : wroteAndLost);
                     }
                     else if (txWasOpen && session.LostToRead(endedByRun: false)) Say(LostToRead(exec).Message);
                 }
@@ -2369,7 +2372,7 @@ public sealed class ExecutionService : IAsyncDisposable
                     string? gone = await _sessions.ConnectionLostAsync(session, conn).ConfigureAwait(false);
                     if (!session.InMemory)
                     {
-                        if (txWasOpen) gone = error == null ? WrittenAndLost : gone;
+                        if (txWasOpen) gone = wroteAndLost;
                         // Kept for a trace or a file's tab, with nothing open: a write that went well has its own COMMIT behind it, and
                         // what became of one that failed is in its error ("whether they were written is unknown"), which no word of a rollback may deny.
                         else if (txBefore == TxState.None) gone = error == null ? KeptConnectionLost : null;

@@ -462,7 +462,7 @@ public sealed class ImportService(SessionManager sessions, ExecutionService exec
             catch (Exception ex) { log.LogWarning("Rolling back the open transaction failed: {Message}", ex.Message); }
         ctx.AbandonConnection(savepoint
             ? "Querithm could not roll back the import, so it closed the connection: the server rolls it back, and your open transaction with it."
-            : "Querithm could not roll back the import, so it closed the connection: the server rolls it back.");
+            : "Querithm could not roll back the import, so it closed the connection: the server rolls back what was not committed.");
     }
 
     string RejectPath(string source)

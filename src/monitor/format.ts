@@ -100,7 +100,7 @@ const needsEscape = (c: number) =>
 /**
  * A joiner (U+200D) or non-joiner (U+200C) that shapes what is read hides nothing: beside the hasanta of an Indic script (Bengali
  * র‍্যাম, Hindi क्‍ष), behind a Persian or Arabic letter that would join the next one (می‌خواهم), and in an emoji (👩‍💻).
- * Anywhere else it cannot be seen, and is written out.
+ * Anywhere else it is written out: there it cannot be seen, or only at a word's end (Persian's short forms).
  */
 function joins(s: string, i: number): boolean {
   const c = s.charCodeAt(i);
@@ -115,7 +115,7 @@ function joins(s: string, i: number): boolean {
 /** The sign that takes a consonant's vowel, Devanagari to Malayalam (the same place in each block) and Sinhala. */
 const hasanta = (c: number) => (c >= 0x0900 && c <= 0x0d7f && (c & 0x7f) === 0x4d) || c === 0x0dca;
 
-const arabic = (c: number) => (c >= 0x0620 && c <= 0x064a) || (c >= 0x066e && c <= 0x06d3) || (c >= 0x06fa && c <= 0x06ff);
+const arabic = (c: number) => (c >= 0x0620 && c !== 0x0621 && c <= 0x064a) || (c >= 0x066e && c <= 0x06d3) || (c >= 0x06fa && c <= 0x06ff);
 
 /** Arabic letters that join the one behind them (Unicode's joining type D); behind an alef, dal, reh or waw a non-joiner changes nothing. */
 const joinsLeft = (c: number) =>
