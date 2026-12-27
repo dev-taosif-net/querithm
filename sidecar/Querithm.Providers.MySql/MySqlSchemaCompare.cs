@@ -391,6 +391,7 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
     /// delimiter must be ';' again behind it. And a comment for some versions only (<c>/*!99999 … */</c>) must not hold what
     /// makes the text another part where it is skipped, nor any such comment be left open: it then ended at a <c>*/</c> further
     /// on in the script. An expression is read behind a word, as it stands in the script: its own first one begins no command.
+    /// A routine is one statement to the server too, which knows no DELIMITER.
     /// Nor may it hold what MySQL reads another way than the other checks do: a comment that is none, a hint that ends elsewhere.
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
@@ -409,10 +410,14 @@ public class MySqlSchemaCompare : ISchemaCompareDialect
         // Code on TiDB, a comment to the other checks; no definition TiDB gives holds one (the model is read from its catalog).
         if (ModelEngine == Engine.TiDb && Holds("/*T!") && Tokens().Any(t => t.Kind == MySqlTokenKind.Comment && t.Text.StartsWith("/*T!", StringComparison.Ordinal)))
             return "a comment that TiDB runs";
-        // A whole body is read once more only where it can hold either.
-        if (part == ExpressionPart.Module && !text.Contains('\\')
-            && !(text.Length >= BodyStart.Length + BodyEnd.Length && text.StartsWith(BodyStart, StringComparison.Ordinal) && text.EndsWith(BodyEnd, StringComparison.Ordinal) ? text[BodyStart.Length..^BodyEnd.Length] : text)
-                .Contains("DELIMITER", StringComparison.OrdinalIgnoreCase)) return null;
+        if (part == ExpressionPart.Module)
+        {
+            var routine = text.Length >= BodyStart.Length + BodyEnd.Length && text.StartsWith(BodyStart, StringComparison.Ordinal) && text.EndsWith(BodyEnd, StringComparison.Ordinal);
+            var own = routine ? text[BodyStart.Length..^BodyEnd.Length] : text;
+            if (routine && !MySqlRoutineShape.IsOneStatement(own)) return "the server may read another statement behind it";
+            // A whole body is read once more only where it can hold either.
+            if (!text.Contains('\\') && !own.Contains("DELIMITER", StringComparison.OrdinalIgnoreCase)) return null;
+        }
         // The text's first line goes on the script's line (after DEFAULT, CHECK …): only a later line can start with it.
         var line = 1;
         foreach (var t in Tokens().Where(t => !t.IsTrivia))
