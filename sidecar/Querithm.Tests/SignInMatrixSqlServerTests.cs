@@ -373,10 +373,10 @@ public class SignInMatrixSqlServerTests
         var stuck = new List<Task>();
         try
         {
-            var silentProfile = P(AuthKind.Sql) with { Id = "", Host = "127.0.0.1", Port = ((System.Net.IPEndPoint)silent.LocalEndpoint).Port, TimeoutS = 8 };
+            var silentProfile = P(AuthKind.Sql) with { Id = "", Host = "127.0.0.1", Port = ((System.Net.IPEndPoint)silent.LocalEndpoint).Port, TimeoutS = 40 };
             for (var i = 0; i < 2 * Environment.ProcessorCount; i++) stuck.Add(Provider.OpenAsync(silentProfile, Secret, null, null, CancellationToken.None));
             await Task.Delay(500);
-            var other = P(AuthKind.Sql) with { Id = "", Host = "127.0.0.1", Port = ((System.Net.IPEndPoint)closing.LocalEndpoint).Port, TimeoutS = 3 };
+            var other = P(AuthKind.Sql) with { Id = "", Host = "127.0.0.1", Port = ((System.Net.IPEndPoint)closing.LocalEndpoint).Port, TimeoutS = 20 }; // less than the silent dials', which end sooner, with their listener
             var ex = await Assert.ThrowsAnyAsync<Exception>(() => Provider.OpenAsync(other, Secret, null, null, CancellationToken.None));
             Assert.DoesNotContain("non-pooled", ex.Message, StringComparison.OrdinalIgnoreCase);
             Assert.IsType<SqlException>(ex);

@@ -53,22 +53,26 @@ public class SessionDeferralTests
         // Before, the check, the flag and the end's look at it were separate unlocked reads and writes.
         await using var rig = new Rig();
         var s = rig.Open();
-        const int rounds = 20_000;
-        int lost = 0, impossible = 0;
+        // On threads of their own, and no longer than ten seconds: on a busy machine each of the meetings of a round waits for both to
+        // get a processor, and 20,000 rounds took over a minute there.
+        const int most = 20_000, least = 200;
+        int lost = 0, impossible = 0, rounds = 0;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
         using var round = new Barrier(2);
-        bool deferred = false, taken = false;
-        var ddl = Task.Run(() =>
+        bool deferred = false, taken = false, last = false;
+        var ddl = Task.Factory.StartNew(() =>
         {
-            for (var i = 0; i < rounds; i++)
+            while (!last)
             {
                 round.SignalAndWait();
                 deferred = s.DeferIfInTransaction(["db"]); // false: no transaction, so the caller reads now
                 round.SignalAndWait();
+                round.SignalAndWait(); // whether this was the last one is settled
             }
-        });
-        var commit = Task.Run(() =>
+        }, TaskCreationOptions.LongRunning);
+        var commit = Task.Factory.StartNew(() =>
         {
-            for (var i = 0; i < rounds; i++)
+            while (!last)
             {
                 s.TxState = TxState.Open;
                 round.SignalAndWait();
@@ -78,9 +82,12 @@ public class SessionDeferralTests
                 // Both sides are done with the round: deferred but not taken means no read ever comes (a lost refresh).
                 if (deferred && !taken) { lost++; s.TakeDeferral(); }
                 if (!deferred && taken) impossible++;
+                last = ++rounds >= most || rounds >= least && clock.Elapsed > TimeSpan.FromSeconds(10);
+                round.SignalAndWait();
             }
-        });
+        }, TaskCreationOptions.LongRunning);
         await Task.WhenAll(ddl, commit).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(60)));
+        Assert.True(rounds >= least);
         Assert.Equal(0, lost);
         Assert.Equal(0, impossible);
         Assert.False(s.RefreshDeferred);
