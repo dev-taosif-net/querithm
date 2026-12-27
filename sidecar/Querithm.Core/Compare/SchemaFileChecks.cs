@@ -127,7 +127,8 @@ public static class SchemaFileChecks
             if (Statement(script, $"the definition of {what}") is { } bad && !d.ModuleIsOneStatement(script)) return bad;
             // The header: the saved text, or the script the dialect made of it (SQL Server turns a saved ALTER into CREATE OR ALTER).
             var kind = Words(x.Kind).ToUpperInvariant().Split(' ');
-            if (!Header(d.CodeTokens(x.Definition), kind) && !Header(d.CodeTokens(script), kind) || !ClosedAtEnd(d, script, statement: true))
+            var code = d.CodeTokens(script);
+            if (!Header(code, kind) && !Header(d.CodeTokens(x.Definition), kind) || !ClosedAtEnd(d, script, statement: true, code: code))
                 return $"the definition of {what} is not one CREATE {string.Join(' ', kind)}";
             if (d.ExpressionRefusal(script, ExpressionPart.Module) is { } moduleWhy)
                 return $"the definition of {what} is not one CREATE {string.Join(' ', kind)} ({moduleWhy})";
@@ -144,7 +145,8 @@ public static class SchemaFileChecks
     /// <summary>
     /// The text ends with every token closed: no string, quoted name, dollar quote or comment left open to swallow what the
     /// script puts after it (review round 8: two defaults of one CREATE TABLE, each one string alone, made a GRANT between
-    /// them). A ';' put after the text must come out as the last code token: an open token takes it in. A part that goes
+    /// them). A ';' put after the text must come out as one more code token: an open token takes it in (that the last one is a
+    /// ';' says nothing: in "…; /* x" it is the text's own). A part that goes
     /// in the middle of a line (an expression, a name) is probed on its own line, so a trailing line comment fails too; a
     /// whole statement (a module, an index, a table's definition) on the next line, as each engine's script ends a
     /// statement whose text ends in a comment (SQL Server's GO, SQLite's ';' on a line of its own): a module saved with a
@@ -154,9 +156,12 @@ public static class SchemaFileChecks
     /// The statement the script holds when it is not <paramref name="text"/> itself (a SQLite table's stored CREATE TABLE
     /// gets its ';' when the script is built); null when it cannot be built (refused).
     /// </param>
-    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, Func<string>? built = null)
+    /// <param name="code">The tokens of <paramref name="text"/>, where the caller has read them.</param>
+    static bool ClosedAtEnd(ISchemaCompareDialect d, string text, bool statement = false, Func<string>? built = null, IReadOnlyList<string>? code = null)
     {
-        if (d.CodeTokens(text + (statement ? "\n;" : " ;")) is not { Count: > 0 } probe || probe[^1] != ";") return false;
+        code ??= d.CodeTokens(text);
+        var probe = d.CodeTokens(text + (statement ? "\n;" : " ;"));
+        if (probe.Count != code.Count + 1 || probe[^1] != ";") return false;
         if (!statement || d.EndsStepsOnOwnLine) return true;
         // A statement as the dialect wrote it must also end in its own terminator: a trailing line comment would take in
         // a ';' put on the same line (review round 10; the dialects now put it on a line of its own). Oracle's PL/SQL '/'
@@ -164,7 +169,8 @@ public static class SchemaFileChecks
         string sql;
         try { sql = built?.Invoke() ?? text; }
         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or ArgumentException or NullReferenceException) { return false; }
-        if (d.CodeTokens(sql) is not { Count: > 0 } code) return false;
+        if (!ReferenceEquals(sql, text)) code = d.CodeTokens(sql);
+        if (code.Count == 0) return false;
         if (code[^1] == ";") return true;
         var trimmed = sql.TrimEnd();
         return code[^1] == "/" && trimmed.EndsWith("\n/", StringComparison.Ordinal);

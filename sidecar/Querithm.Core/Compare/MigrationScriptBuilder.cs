@@ -14,6 +14,8 @@ public sealed class MigrationScriptBuilder
     readonly Comparison _c;
     readonly ISchemaCompareDialect _d;
     readonly StringComparer _names;
+    /// <summary>Column names compare on their own: MySQL never tells them apart by case, its table names it may.</summary>
+    readonly StringComparer _columns;
     readonly NamePairComparer _pairs;
     /// <summary>Tables with a column rename that dependents block (SQL Server): their blocking modules go first, like an alter.</summary>
     readonly HashSet<string> _renameBlocked;
@@ -22,14 +24,18 @@ public sealed class MigrationScriptBuilder
     readonly List<string> _skipped = [];
     /// <summary>Phase D1: tables rebuilt (SQLite), by their target model.</summary>
     readonly List<ModelTable> _rebuilt = [];
+    /// <summary>Chosen tables that stay as they are all the same (a rename the engine refuses, a rebuild that would lose data): the columns they do not get.</summary>
+    readonly Dictionary<string, HashSet<string>> _leftOut;
 
     public MigrationScriptBuilder(Comparison comparison)
     {
         _c = comparison;
         _d = comparison.Dialect;
         _names = _d.Names;
+        _columns = _d.ColumnNames;
         _pairs = new NamePairComparer(_names);
         _renameBlocked = new HashSet<string>(_names);
+        _leftOut = new Dictionary<string, HashSet<string>>(_names);
     }
 
     int Major => _c.Target.MajorVersion;
@@ -117,17 +123,52 @@ public sealed class MigrationScriptBuilder
                     var t = (ModelTable)p.Target!;
                     // (A NOT NULL column without a constant default is never added in place: SQLite refuses it, so it is rebuilt.)
                     var inPlace = new TablePlan((ModelTable)p.Source!, t, diff);
+                    inPlace.After = diff.Added.Concat(t.Columns).Select(c => c.Name).ToHashSet(_columns);
                     for (var k = 0; k < adds.Count; k++) inPlace.Steps.Add((MigrationPhase.Tables, adds[k], $"add column {Name(t.Schema, t.Name)}.{diff.Added[k].Name}"));
                     plans.Add(inPlace);
                     continue;
                 }
                 if (PlanRebuild((ModelTable)p.Source!, (ModelTable)p.Target!, diff, tableRenames, includeDataLoss, touched) is { } rebuild) plans.Add(rebuild);
+                else LeaveOut((ModelTable)p.Source!, (ModelTable)p.Target!);
                 continue;
             }
             if (Plan((ModelTable)p.Source!, (ModelTable)p.Target!, p.Table!, tableRenames, includeDataLoss, touched) is { } plan) plans.Add(plan);
+            else LeaveOut((ModelTable)p.Source!, (ModelTable)p.Target!);
         }
         var planByTable = plans.Where(x => x.Target != null).ToDictionary(x => TableId(x.Target!), _names);
         var created = plans.Where(x => x.Target == null).Select(x => TableId(x.Source)).ToHashSet(_names);
+        var createdTables = plans.Where(x => x.Target == null).ToDictionary(x => TableId(x.Source), x => x.Source, _names);
+        // Not a dictionary: a case-sensitive SQL Server database can have two tables whose names are one to the comparer.
+        var targetTables = _c.Target.Tables.ToLookup(TableId, _names);
+
+        // A table's columns once the script has run; null for one that neither exists nor is made (said where its key is added).
+        HashSet<string>? ColumnsAfter(string id) =>
+            createdTables.TryGetValue(id, out var made) ? made.Columns.Select(c => c.Name).ToHashSet(_columns)
+            : planByTable.TryGetValue(id, out var its) && its.After != null ? its.After
+            : targetTables.Contains(id) ? targetTables[id].SelectMany(x => x.Columns).Select(c => c.Name).ToHashSet(_columns) : null;
+        // The column a foreign key needs in the other table and does not find there: its ADD would fail, outside any transaction on some engines.
+        string? Missing(ModelFk fk) => ColumnsAfter(TableId(fk.RefSchema, fk.RefTable)) is { } there ? fk.RefColumns.FirstOrDefault(c => !there.Contains(c)) : null;
+        string LacksIt(ModelFk fk, string column) => _leftOut.ContainsKey(TableId(fk.RefSchema, fk.RefTable))
+            ? $"{Name(fk.RefSchema, fk.RefTable)}.{column}, and that table is left as it is" : $"{Name(fk.RefSchema, fk.RefTable)}.{column}, which is not there after this script";
+        // An existing key under the names its columns have after the confirmed renames, on both sides.
+        ModelFk Renamed(ModelFk fk, string own)
+        {
+            string[] Now(string table, string[] columns) => planByTable.TryGetValue(table, out var p) ? [.. columns.Select(c => p.NewNames.GetValueOrDefault(c, c))] : columns;
+            return fk with { Columns = Now(own, fk.Columns), RefColumns = Now(TableId(fk.RefSchema, fk.RefTable), fk.RefColumns) };
+        }
+        // Whether an existing key can stand after the script, under those names: its table, both ends' columns.
+        bool Stands(ModelFk fk, string own) => !droppedTables.Contains(TableId(fk.RefSchema, fk.RefTable)) && Renamed(fk, own) is var now
+            && Missing(now) == null && (ColumnsAfter(own) is not { } mine || now.Columns.All(mine.Contains));
+        // Changed keys that cannot have their new form: the old one is neither dropped nor replaced, where it can stay.
+        var kept = new HashSet<ModelFk>(ReferenceEqualityComparer.Instance);
+        foreach (var plan in plans)
+            foreach (var (from, to) in plan.NewFks)
+            {
+                var (t, name) = (plan.Source, Name(plan.Target!.Schema, plan.Target.Name));
+                if (Missing(to) is not { } column) { plan.Steps.Add((MigrationPhase.Fks, _d.AddFk(t, to), $"add foreign key {to.Name} on {name}")); continue; }
+                if (from != null && Stands(from, TableId(plan.Target))) kept.Add(from);
+                _warnings.Add($"Foreign key {to.Name} on {name} is {(from == null ? "not added" : kept.Contains(from) ? "left as it is" : "dropped and not added again")}: it references {LacksIt(to, column)}.");
+            }
 
         // ------------------------------------------------------------------ 1. FKs to drop (and re-add in 6)
         var fkReadd = new List<(ModelTable Table, ModelFk Fk)>();
@@ -152,7 +193,7 @@ public sealed class MigrationScriptBuilder
             foreach (var fk in t.Fks)
             {
                 var refId = TableId(fk.RefSchema, fk.RefTable);
-                var removed = plan != null && (plan.Diff!.Fks.Removed.Contains(fk) || plan.Diff.Fks.Changed.Any(c => c.From == fk));
+                var removed = plan != null && (plan.Diff!.Fks.Removed.Contains(fk) || plan.Diff.Fks.Changed.Any(c => c.From == fk)) && !kept.Contains(fk);
                 var touchesOwn = touched.TryGetValue(id, out var own) && fk.Columns.Any(own.Contains);
                 var touchesRef = touched.TryGetValue(refId, out var other) && fk.RefColumns.Any(other.Contains);
                 var refKeyChanges = planByTable.TryGetValue(refId, out var refPlan) && refPlan.KeysChange;
@@ -166,24 +207,36 @@ public sealed class MigrationScriptBuilder
                 }
                 if (removed) continue;
                 // Still wanted: the source's version when the table is being migrated, else the target's own.
-                var wanted = plan?.Diff!.Fks.Same.FirstOrDefault(x => x.From == fk).To ?? fk;
+                var wanted = plan?.Diff!.Fks.Same.FirstOrDefault(x => x.From == fk).To;
+                if (wanted == null || Missing(wanted) != null) wanted = Renamed(fk, id);
+                if (Missing(wanted) is { } column)
+                {
+                    _warnings.Add($"Foreign key {fk.Name} on {Name(t.Schema, t.Name)} is dropped and not added again: it references {LacksIt(wanted, column)}.");
+                    continue;
+                }
                 fkReadd.Add((plan?.Source ?? t, wanted));
             }
         }
 
         // ------------------------------------------------------------------ 2 / 7. modules
         // Module keys embed names: they compare the way the engine compares names (as the comparison paired them).
-        var targetModules = _c.Target.Modules.ToDictionary(SchemaComparer.ModuleKey, _names);
-        var sourceModules = _c.Source.Modules.ToDictionary(SchemaComparer.ModuleKey, _names);
+        var targetModules = ByKey(_c.Target.Modules);
+        var sourceModules = ByKey(_c.Source.Modules);
         var drop = new Dictionary<string, ModelModule>(_names);   // target modules dropped in 2
         var create = new Dictionary<string, ModelModule>(_names); // versions created in 7
         var removedForGood = new HashSet<string>(_names);
+        var staying = ModulesOfTablesLeftOut(chosen, targetModules, id => ColumnsAfter(id));
         foreach (var i in chosen.Where(i => i.Kind is CompareObjectKind.View or CompareObjectKind.Function or CompareObjectKind.Procedure or CompareObjectKind.Trigger))
         {
             var p = P(i);
             var s = p.Source as ModelModule;
             var t = p.Target as ModelModule;
             if (s == null) { drop[i.Key] = t!; removedForGood.Add(i.Key); continue; }
+            if (staying.TryGetValue(i.Key, out var reason))
+            {
+                _warnings.Add($"{Name(s.Schema, s.Name)} is {(t == null ? "not created" : "left as it is")}: {reason}.");
+                continue;
+            }
             if (s.Definition == null) { _warnings.Add($"{Name(s.Schema, s.Name)} is encrypted on the source: it cannot be scripted."); continue; }
             if (_d.NeedsDropBeforeCreate(t, s, Major)) drop[i.Key] = t!;
             create[i.Key] = s;
@@ -191,6 +244,7 @@ public sealed class MigrationScriptBuilder
         // Dependents: modules that would block (or break with) a dropped or altered table or a dropped module.
         bool RefTable(ModelRef r, Func<string, bool> pred) => pred(TableId(r.Schema, r.Name));
         bool Changing(string id) => droppedTables.Contains(id) || touched.ContainsKey(id) || _renameBlocked.Contains(id);
+        var back = new List<string>(); // those of them that nobody chose, or that stay as they are: dropped and created again
         for (var changed = true; changed;)
         {
             changed = false;
@@ -203,23 +257,14 @@ public sealed class MigrationScriptBuilder
                 if (!onTable && !onModule) continue;
                 drop[key] = m;
                 changed = true;
-                if (removedForGood.Contains(key)) continue;
-                if (create.ContainsKey(key)) continue;
-                var again = sourceModules.GetValueOrDefault(key) ?? m;
-                // A module of a table (or reading one) that is dropped goes with it: created again it would fail on it.
-                if (again.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name))))
-                {
-                    _warnings.Add($"{Name(m.Schema, m.Name)} uses a table that is dropped: it is dropped too.");
-                    continue;
-                }
-                if (again.Definition == null) { _warnings.Add($"{Name(m.Schema, m.Name)} depends on a changed object but is encrypted: it is dropped and cannot be recreated."); continue; }
-                create[key] = again;
-                _warnings.Add($"{Name(m.Schema, m.Name)} depends on a changed object: it is dropped and recreated.");
+                if (!removedForGood.Contains(key) && !create.ContainsKey(key)) back.Add(key);
             }
         }
-        // Modules that do not block a dropped table (not schema-bound on SQL Server) still break with it.
+        BringBack(back, staying.ContainsKey, targetModules, sourceModules, drop, create, droppedTables, id => droppedTables.Contains(id) ? null : ColumnsAfter(id));
+        // Modules that do not block a dropped table (not schema-bound on SQL Server) still break with it, unless a view takes its place.
+        var made = create.Values.Where(m => m.Kind != ModuleKind.Trigger).Select(m => (m.Schema, m.Name)).ToHashSet(_pairs);
         foreach (var (key, m) in targetModules)
-            if (!drop.ContainsKey(key) && m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name))))
+            if (!drop.ContainsKey(key) && m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name)) && !made.Contains((r.Schema, r.Name))))
                 _warnings.Add($"{Name(m.Schema, m.Name)} reads a table that is dropped; it will fail until it is changed or dropped too.");
         foreach (var key in DropOrder(drop))
             Emit(MigrationPhase.DropModules, _d.DropModule(drop[key]), $"drop {drop[key].Kind.ToString().ToLowerInvariant()} {Name(drop[key].Schema, drop[key].Name)}");
@@ -238,6 +283,11 @@ public sealed class MigrationScriptBuilder
                     var refId = TableId(fk.RefSchema, fk.RefTable);
                     if (!created.Contains(refId) && !_c.Target.Tables.Any(x => _names.Equals(TableId(x), refId)))
                         _warnings.Add($"Foreign key {fk.Name} on {name} references {Name(fk.RefSchema, fk.RefTable)}, which is not in the target and not selected.");
+                    if (!_d.RebuildsTables && Missing(fk) is { } column)
+                    {
+                        _warnings.Add($"Foreign key {fk.Name} on {name} is not added: it references {LacksIt(fk, column)}.");
+                        continue;
+                    }
                     if (!_d.RebuildsTables) Emit(MigrationPhase.Fks, _d.AddFk(t, fk), $"add foreign key {fk.Name} on {name}");
                 }
                 continue;
@@ -301,7 +351,236 @@ public sealed class MigrationScriptBuilder
         public List<(MigrationPhase Phase, string? Sql, string Comment)> Steps { get; } = [];
         /// <summary>The primary key or a unique key changes: FKs that reference this table are dropped and re-added around it.</summary>
         public bool KeysChange { get; set; }
+        /// <summary>Confirmed renames, old name → new name.</summary>
+        public Dictionary<string, string> NewNames { get; set; } = [];
+        /// <summary>The table's columns after these steps; null for a new table, which has the source's.</summary>
+        public HashSet<string>? After { get; set; }
+        /// <summary>Foreign keys to add, with the one each replaces: added once every table is planned, when it is known what they can reference.</summary>
+        public List<(ModelFk? From, ModelFk To)> NewFks { get; } = [];
     }
+
+    /// <summary>A chosen table whose steps cannot run: the columns it would have got are remembered for what names them.</summary>
+    void LeaveOut(ModelTable source, ModelTable target) =>
+        _leftOut[TableId(target)] = source.Columns.Select(c => c.Name).Where(n => !target.Columns.Any(c => _columns.Equals(c.Name, n))).ToHashSet(_columns);
+
+    /// <summary>
+    /// Chosen views and routines that read a column which a table left as it is does not get, and those that read one of them that is not
+    /// there: created, they would fail (or, on SQLite, replace one that works). By module key, with the reason. Where another object they
+    /// read may be the one with a column of that name, they are created and the script says so.
+    /// </summary>
+    Dictionary<string, string> ModulesOfTablesLeftOut(List<CompareItem> chosen, Dictionary<string, ModelModule> inTarget, Func<string, HashSet<string>?> columnsAfter)
+    {
+        var staying = new Dictionary<string, string>(_names);
+        if (_leftOut.Count == 0) return staying;
+        var modules = chosen.Where(i => i.Kind is CompareObjectKind.View or CompareObjectKind.Function or CompareObjectKind.Procedure or CompareObjectKind.Trigger)
+            .Select(i => (i.Key, Module: _c.Pairs[i.Key].Source as ModelModule)).Where(x => x.Module?.Definition != null).ToList();
+        foreach (var (key, m) in modules)
+        {
+            if (ReadsGone(m!, _leftOut.GetValueOrDefault, columnsAfter) is not { } lacks) continue;
+            if (lacks.Certain) staying[key] = $"it reads {lacks.Table}.{lacks.Column}, and that table is left as it is";
+            else _warnings.Add($"{Name(m!.Schema, m.Name)} fails if its {lacks.Column} is the one of {lacks.Table}, which is left as it is.");
+        }
+        for (var more = staying.Count > 0; more;)
+        {
+            more = false;
+            foreach (var (key, m) in modules)
+            {
+                if (staying.ContainsKey(key)) continue;
+                var missing = modules.FirstOrDefault(x => staying.ContainsKey(x.Key) && !inTarget.ContainsKey(x.Key)
+                    && m!.References.Any(r => _pairs.Equals((r.Schema, r.Name), (x.Module!.Schema, x.Module.Name)))).Module;
+                if (missing == null) continue;
+                staying[key] = $"it reads {Name(missing.Schema, missing.Name)}, which is not created";
+                more = true;
+            }
+        }
+        foreach (var (key, m) in modules)
+            if (!staying.ContainsKey(key) && modules.FirstOrDefault(x => staying.ContainsKey(x.Key)
+                    && m!.References.Any(r => _pairs.Equals((r.Schema, r.Name), (x.Module!.Schema, x.Module.Name)))).Module is { } old)
+                _warnings.Add($"{Name(m!.Schema, m.Name)} fails if it needs the new form of {Name(old.Schema, old.Name)}, which is left as it is.");
+        return staying;
+    }
+
+    /// <summary>
+    /// Dropped only because something under them changes, these come back: in the source's form, which is what their tables become, or
+    /// in their own where the source's needs more than there is then (a table left as it is or not chosen, a view that comes back as it
+    /// was). One goes back to its own form only where that leaves less that fails, those that read it counted too, and what may still
+    /// fail is said.
+    /// </summary>
+    void BringBack(List<string> back, Func<string, bool> stays, Dictionary<string, ModelModule> inTarget, Dictionary<string, ModelModule> inSource,
+        Dictionary<string, ModelModule> drop, Dictionary<string, ModelModule> create, HashSet<string> droppedTables, Func<string, HashSet<string>?> columnsAfter)
+    {
+        if (back.Count == 0) return;
+        const int fails = 1000, mayFail = 1;
+        var isBack = back.ToHashSet(_names);
+        var asItWas = back.Where(k => stays(k) || inSource.GetValueOrDefault(k)?.Definition == null).ToHashSet(_names);
+        ModelModule Form(string key) => asItWas.Contains(key) ? inTarget[key] : inSource[key];
+        // By name, as a reference has it. Nothing reads a trigger, and PostgreSQL's are often named like the function they call.
+        ILookup<(string, string), string> Names(Dictionary<string, ModelModule> side) => side.Where(x => x.Value.Kind != ModuleKind.Trigger).ToLookup(x => (x.Value.Schema, x.Value.Name), x => x.Key, _pairs);
+        var (ownKeys, sourceKeys) = (Names(inTarget), Names(inSource));
+        bool GoesWithItsTable(ModelModule m) => m.References.Any(r => droppedTables.Contains(TableId(r.Schema, r.Name)) && !sourceKeys[(r.Schema, r.Name)].Any(create.ContainsKey)); // else a view takes its place
+        // What stands under a key once the script has run, null for nothing.
+        ModelModule? There(string key) => create.TryGetValue(key, out var made) ? made
+            : isBack.Contains(key) ? Form(key) is { Definition: not null } m && !GoesWithItsTable(m) ? m : null
+            : drop.ContainsKey(key) ? null : inTarget.GetValueOrDefault(key);
+
+        var texts = new Dictionary<ModelModule, string?>(ReferenceEqualityComparer.Instance);
+        string? Text(ModelModule m) => texts.TryGetValue(m, out var text) ? text : texts[m] = m.Definition == null ? null : _d.NormalizeBody(m.Definition);
+        var tables = new Dictionary<string, HashSet<string>?>(_names);
+        HashSet<string>? ColumnsThen(string id) => tables.TryGetValue(id, out var there) ? there : tables[id] = columnsAfter(id);
+        // What is a table on one side may be a view on the other.
+        bool ModuleThen(ModelRef r) => ownKeys[(r.Schema, r.Name)].Concat(sourceKeys[(r.Schema, r.Name)]).Any(k => There(k) != null);
+        var (ownLacks, sourceLacks) = (Lacks(_c.Target.Tables, ColumnsThen, ModuleThen), Lacks(_c.Source.Tables, ColumnsThen, ModuleThen));
+
+        // How sure a form is to fail (each doubt counts), and the first reason.
+        (int Cost, string? Why) Trouble(ModelModule m, bool own)
+        {
+            var name = Name(m.Schema, m.Name);
+            var lacks = own ? ownLacks(m) : sourceLacks(m);
+            if (lacks is { Certain: true } l) return (fails, $"{name} fails after this script: it reads {l.Table}{(l.Column == null ? "" : "." + l.Column)}, which is not there then.");
+            var (cost, why) = lacks is { } maybe ? (mayFail, $"{name} fails if its {maybe.Column} is the one of {maybe.Table}, which does not have it after this script.") : (0, (string?)null);
+            foreach (var r in m.References)
+            {
+                var read = Read(m, r, own);
+                if (read.Cost == fails) return read;
+                cost += read.Cost;
+                why ??= read.Why;
+            }
+            return (cost, why);
+        }
+        // The same for one module it reads.
+        (int Cost, string? Why) Read(ModelModule m, ModelRef r, bool own)
+        {
+            var (name, reads) = (Name(m.Schema, m.Name), Name(r.Schema, r.Name));
+            var (side, keys) = own ? (inTarget, ownKeys) : (inSource, sourceKeys);
+            var read = keys[(r.Schema, r.Name)].Where(k => !ReferenceEquals(side[k], m)).ToList(); // more than one: a routine's overloads
+            if (read.Count == 0) return (0, null);
+            if (read.TrueForAll(k => There(k) == null)) return ColumnsThen(TableId(r.Schema, r.Name)) != null ? (0, null) : (fails, $"{name} fails after this script: it reads {reads}, which is not there then.");
+            if (!read.Exists(k => There(k) is not { } then || Text(then) != Text(side[k]))) return (0, null);
+            if (read.Exists(k => There(k) == null)) return (mayFail, $"{name} fails if it needs the {reads} that is not there after this script."); // one of its overloads
+            return (mayFail, own ? $"{name} comes back as it was, and fails if it needs the old form of {reads}, which this script changes."
+                : $"{name} fails if it needs the new form of {reads}, which {(read.Exists(isBack.Contains) ? "comes back" : "stays")} as it was.");
+        }
+
+        var readers = new Dictionary<(string, string), HashSet<string>>(_pairs);
+        void AddReader(string key, ModelModule? m)
+        {
+            foreach (var r in m?.References ?? []) (readers.TryGetValue((r.Schema, r.Name), out var by) ? by : readers[(r.Schema, r.Name)] = new HashSet<string>(_names)).Add(key);
+        }
+        foreach (var (key, m) in create) AddReader(key, m);
+        foreach (var key in back) { AddReader(key, inTarget[key]); AddReader(key, inSource.GetValueOrDefault(key)); }
+        IEnumerable<string> ReadersOf(string key) => inTarget[key].Kind != ModuleKind.Trigger && readers.TryGetValue((inTarget[key].Schema, inTarget[key].Name), out var by) ? by : [];
+        // An encrypted module has no form of its own to go back to, nor has one that would go with a dropped table.
+        bool MayGoBack(string key) => isBack.Contains(key) && !asItWas.Contains(key) && inTarget[key] is { Definition: not null } own && !GoesWithItsTable(own);
+        var costs = new Dictionary<string, int>(_names); // of the forms as they are chosen now
+        int Weigh(string key) => (create.TryGetValue(key, out var made) ? Trouble(made, own: false) : Trouble(Form(key), asItWas.Contains(key))).Cost;
+        int Cost(string key) => costs.TryGetValue(key, out var cost) ? cost : costs[key] = Weigh(key);
+        bool Better(IReadOnlyCollection<string> keys)
+        {
+            var counted = keys.Concat(keys.SelectMany(ReadersOf)).ToHashSet(_names); // no other's cost can change
+            var before = counted.Sum(Cost);
+            asItWas.UnionWith(keys);
+            var then = counted.Select(k => (Key: k, Cost: Weigh(k))).ToList();
+            if (then.Sum(x => x.Cost) < before)
+            {
+                foreach (var (key, cost) in then) costs[key] = cost;
+                return true;
+            }
+            asItWas.ExceptWith(keys);
+            return false;
+        }
+        // The view with those that read it, which then need its old form; null for more than `most`.
+        List<string>? WithReaders(string key, int most)
+        {
+            var all = new List<string> { key };
+            var seen = new HashSet<string>(all, _names);
+            for (var i = 0; i < all.Count; i++)
+            {
+                all.AddRange(ReadersOf(all[i]).Where(k => MayGoBack(k) && seen.Add(k)));
+                if (all.Count > most) return null;
+            }
+            return all;
+        }
+        // A view comes before those that read it. A large group that did not help is not tried again without its first view, and then
+        // without its second: that would take the square of a long chain. Ends: each turn that goes on has put one more back in its own form.
+        const int small = 50;
+        var order = ModuleOrder.Create(back.ToDictionary(k => k, k => inTarget[k], _names), _names, _ => { }).ToList();
+        for (var more = true; more;)
+        {
+            more = false;
+            var tried = new HashSet<string>(_names);
+            foreach (var key in order)
+            {
+                if (!MayGoBack(key) || Cost(key) == 0) continue;
+                if (Better([key])) { more = true; continue; }
+                if (WithReaders(key, tried.Contains(key) ? small : int.MaxValue) is not { Count: > 1 } all) continue;
+                if (Better(all)) more = true;
+                else tried.UnionWith(all);
+            }
+        }
+
+        // One that stays as it is was named to those that read it, unless it is gone in the end.
+        foreach (var (_, m) in create)
+            if (m.References.Where(r => sourceKeys[(r.Schema, r.Name)].Any(k => isBack.Contains(k) && (!stays(k) || There(k) == null))).Select(r => Read(m, r, own: false)).DefaultIfEmpty().MaxBy(x => x.Cost).Why is { } reason)
+                _warnings.Add(reason);
+        var again = new List<(string Key, ModelModule Form)>();
+        foreach (var key in back)
+        {
+            var m = Form(key);
+            var name = Name(m.Schema, m.Name);
+            // A module of a table (or reading one) that is dropped goes with it: created again it would fail on it.
+            if (GoesWithItsTable(m)) { _warnings.Add($"{name} uses a table that is dropped: it is dropped too."); continue; }
+            if (m.Definition == null) { _warnings.Add($"{name} depends on a changed object but is encrypted: it is dropped and cannot be recreated."); continue; }
+            again.Add((key, m));
+            _warnings.Add($"{name} depends on a changed object: it is dropped and recreated.");
+            if (Trouble(m, asItWas.Contains(key)).Why is { } why) _warnings.Add(why);
+        }
+        foreach (var (key, m) in again) create[key] = m;
+    }
+
+    /// <summary>What a module reads in these tables that is not there after the script, kept per module; no column where the whole table is not.</summary>
+    Func<ModelModule, (string Table, string? Column, bool Certain)?> Lacks(IEnumerable<ModelTable> tables, Func<string, HashSet<string>?> columnsAfter, Func<ModelRef, bool> moduleThen)
+    {
+        var had = tables.ToLookup(TableId, _names);
+        var gone = new Dictionary<string, string[]>(_names);
+        string[] Gone(string id) => gone.TryGetValue(id, out var columns) ? columns
+            : gone[id] = columnsAfter(id) is { } there ? [.. had[id].SelectMany(t => t.Columns).Select(c => c.Name).Where(c => !there.Contains(c))] : [];
+        var known = new Dictionary<ModelModule, (string, string?, bool)?>(ReferenceEqualityComparer.Instance);
+        return m => known.TryGetValue(m, out var lacks) ? lacks
+            : known[m] = m.References.FirstOrDefault(r => TableId(r.Schema, r.Name) is var id && had.Contains(id) && columnsAfter(id) == null && !moduleThen(r)) is { } absent
+                ? (Name(absent.Schema, absent.Name), null, true) : ReadsGone(m, Gone, columnsAfter);
+    }
+
+    /// <summary>
+    /// The first column that is gone which a module reads, by the table that had it: a certain one where there is one (nothing else the
+    /// module reads can have a column of that name), else one that may be another table's. Null when it reads none.
+    /// </summary>
+    (string Table, string? Column, bool Certain)? ReadsGone(ModelModule m, Func<string, IReadOnlyCollection<string>?> gone, Func<string, HashSet<string>?> columnsAfter)
+    {
+        (string, string?, bool)? maybe = null;
+        foreach (var r in m.References)
+        {
+            var id = TableId(r.Schema, r.Name);
+            foreach (var column in gone(id) ?? [])
+            {
+                if (ColumnReading.Reads(_d, m, r.Name, column, _names) is not { } sure) continue;
+                if (sure && m.References.All(o => _names.Equals(TableId(o.Schema, o.Name), id) || columnsAfter(TableId(o.Schema, o.Name)) is { } others && !others.Contains(column)))
+                    return (Name(r.Schema, r.Name), column, true);
+                maybe ??= (Name(r.Schema, r.Name), column, false);
+            }
+        }
+        return maybe;
+    }
+
+    /// <summary>Not ToDictionary: a case-sensitive SQL Server database can have two views whose names are one to the comparer; the first counts.</summary>
+    Dictionary<string, ModelModule> ByKey(IEnumerable<ModelModule> modules)
+    {
+        var map = new Dictionary<string, ModelModule>(_names);
+        foreach (var m in modules) map.TryAdd(SchemaComparer.ModuleKey(m), m);
+        return map;
+    }
+
+    /// <summary>Whether an expression or a definition names a column, read on the dialect's tokens and never as text.</summary>
+    bool Reads(string? expression, string column) => expression != null && _d.RenameIdentifier(expression, column, column + "_q") != expression;
 
     /// <summary>Null when a confirmed rename cannot run: every later step names the column by its new name, so the whole table is left as it is.</summary>
     TablePlan? Plan(ModelTable s, ModelTable t, TableDiff original, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
@@ -319,22 +598,22 @@ public sealed class MigrationScriptBuilder
         // other computed columns too (3108, 3106, 8200; measured on TiDB 8.5.8): `read` stays exactly as it is.
         var keyStays = _d.KeyChangeRefusal(t.PrimaryKey, s.PrimaryKey) != null;
         var fixedKeys = keyStays && !_d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } fixedKey
-            ? t.Columns.Where(c => c.Computed != null && fixedKey.Columns.Contains(c.Name, _names)).ToList() : [];
-        var read = new HashSet<string>(_names);
+            ? t.Columns.Where(c => c.Computed != null && fixedKey.Columns.Contains(c.Name, _columns)).ToList() : [];
+        var read = new HashSet<string>(_columns);
         for (var open = new Queue<ModelColumn>(fixedKeys); open.TryDequeue(out var c);)
-            foreach (var u in t.Columns.Where(x => (c.Uses ?? []).Contains(x.Name, _names)))
+            foreach (var u in t.Columns.Where(x => (c.Uses ?? []).Contains(x.Name, _columns)))
                 if (read.Add(u.Name)) open.Enqueue(u);
         string StaysFor() => $"the primary key column {string.Join(", ", fixedKeys.Select(k => k.Name))} is computed from it, and that key cannot be changed";
         // Confirmed renames: the target column keeps its data under the new name. The renames run after what blocks
         // them is out of the way, and before anything that names the column by its new name.
         var renameSteps = new List<(string Sql, string Comment)>();
-        var renamedFrom = new HashSet<string>(_names); // target names
-        var renamedTo = new HashSet<string>(_names);
-        var newNames = new Dictionary<string, string>(_names); // old → new name of a renamed column
+        var renamedFrom = new HashSet<string>(_columns); // target names
+        var renamedTo = new HashSet<string>(_columns);
+        var newNames = new Dictionary<string, string>(_columns); // old → new name of a renamed column
         foreach (var r in renames)
         {
-            var oldCol = dropped.FirstOrDefault(c => _names.Equals(c.Name, r.From));
-            var newCol = added.FirstOrDefault(c => _names.Equals(c.Name, r.To));
+            var oldCol = dropped.FirstOrDefault(c => _columns.Equals(c.Name, r.From));
+            var newCol = added.FirstOrDefault(c => _columns.Equals(c.Name, r.To));
             if (oldCol == null || newCol == null) continue;
             if (read.Contains(oldCol.Name))
             {
@@ -370,15 +649,21 @@ public sealed class MigrationScriptBuilder
         // what they read keeps its type and stays; its rename, nullability, default and visibility change under them, and a
         // rename rewrites their expression on the server (measured v26.2.13).
         var computedKeys = _d.ReplacesPrimaryKeyInPlace && t.PrimaryKey is { } held
-            ? t.Columns.Where(c => c.Computed != null && held.Columns.Contains(c.Name, _names)).ToList() : [];
+            ? t.Columns.Where(c => c.Computed != null && held.Columns.Contains(c.Name, _columns)).ToList() : [];
+        // Whether two computed columns have one expression, the confirmed renames aside.
+        bool SameExpression(ModelColumn was, ModelColumn now) => was.Computed != null && now.Computed != null
+            && _d.NormalizeExpression(newNames.Aggregate(was.Computed, (e, r) => _d.RenameIdentifier(e, r.Key, r.Value))) == _d.NormalizeExpression(now.Computed);
         // The computed key column that reads a target column, by the name that column has after the confirmed renames.
-        ModelColumn? KeyReading(string column) => computedKeys.FirstOrDefault(k => (k.Uses ?? []).Any(u => _names.Equals(newNames.GetValueOrDefault(u, u), column)));
+        ModelColumn? KeyReading(string column) => computedKeys.FirstOrDefault(k => (k.Uses ?? []).Any(u => _columns.Equals(newNames.GetValueOrDefault(u, u), column)));
         // One goes only after a new key took over from it (below), with the computed key column that reads it.
-        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _names) && (s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
+        foreach (var c in dropped.Where(c => computedKeys.Any(k => (k.Uses ?? []).Contains(c.Name, _columns) && (s.PrimaryKey == null || !dropped.Contains(k)))).ToList())
         {
             _warnings.Add($"{name}.{c.Name} is not dropped: the primary key column {KeyReading(c.Name)!.Name} is computed from it.");
             dropped.Remove(c);
         }
+        // Computed columns whose own expression stays (CockroachDB): the server rewrites it with a confirmed rename, and changes
+        // nullability and visibility in place, so the column stays too, unless one it reads is dropped, retyped or made again.
+        var following = new List<(ModelColumn From, ModelColumn To)>();
         foreach (var (was, now) in altered)
         {
             if (read.Contains(was.Name))
@@ -386,11 +671,10 @@ public sealed class MigrationScriptBuilder
                 _warnings.Add($"{name}.{now.Name} is not changed: {StaysFor()}.");
                 continue;
             }
-            if (computedKeys.Any(k => _names.Equals(newNames.GetValueOrDefault(k.Name, k.Name), was.Name)))
+            if (computedKeys.Any(k => _columns.Equals(newNames.GetValueOrDefault(k.Name, k.Name), was.Name)))
             {
                 // Only the confirmed renames differ: the server rewrites the expression with them.
-                var expression = newNames.Aggregate(was.Computed!, (e, r) => _d.RenameIdentifier(e, r.Key, r.Value));
-                if (now.Computed != null && _d.NormalizeExpression(expression) == _d.NormalizeExpression(now.Computed) && was with { Computed = now.Computed, Uses = now.Uses } == now) continue;
+                if (SameExpression(was, now) && was with { Computed = now.Computed, Uses = now.Uses } == now) continue;
                 _warnings.Add($"{name}.{now.Name} is computed and part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
                 continue;
             }
@@ -400,11 +684,18 @@ public sealed class MigrationScriptBuilder
                 _warnings.Add($"{name}.{now.Name} is not changed to {now.Type}{(now.Computed != null ? " (computed)" : "")}: the primary key column {reader.Name} is computed from it, and neither can be dropped and added again.");
                 continue;
             }
+            if (_d.AltersComputedInPlace && SameExpression(was, now) && was with { Computed = now.Computed, Uses = now.Uses, Nullable = now.Nullable, Hidden = now.Hidden } == now)
+            {
+                following.Add((was, now));
+                if (was.Nullable != now.Nullable || was.Hidden != now.Hidden) alter.Add((was with { Computed = now.Computed, Uses = now.Uses }, now));
+                if (was.Nullable && !now.Nullable) _warnings.Add($"{name}.{now.Name} becomes NOT NULL: the script fails if it holds NULLs.");
+                continue;
+            }
             if (was.Computed != null || now.Computed != null)
             {
                 // A plain key column that becomes computed (computedKeys holds only those computed already), and any column of
                 // a key the engine cannot drop and add (TiDB's clustered keys): the column cannot go without it.
-                if ((_d.ReplacesPrimaryKeyInPlace || keyStays) && keyed.PrimaryKey?.Columns.Contains(was.Name, _names) == true)
+                if ((_d.ReplacesPrimaryKeyInPlace || keyStays) && keyed.PrimaryKey?.Columns.Contains(was.Name, _columns) == true)
                 {
                     _warnings.Add($"{name}.{now.Name} {(was.Computed == null ? "becomes computed and is" : now.Computed == null ? "is no longer computed and is" : "is computed and")} part of the primary key, so it cannot be dropped and added again: its definition is unchanged.");
                     continue;
@@ -420,7 +711,7 @@ public sealed class MigrationScriptBuilder
         }
 
         // Target columns whose dependents must go first: dropped, replaced, and (where the engine needs it) altered.
-        var touched = new HashSet<string>(_names);
+        var touched = new HashSet<string>(_columns);
         foreach (var c in dropped) touched.Add(c.Name);
         foreach (var (f, _) in replace) touched.Add(f.Name);
         foreach (var (f, to) in alter)
@@ -429,18 +720,27 @@ public sealed class MigrationScriptBuilder
                 touched.Add(f.Name);
         // Renamed columns whose dependents block the rename (SQL Server): computed columns, checks and filtered indexes
         // that use them go and come back, and schema-bound modules on the table are handled like for an alter.
-        var renameBlocks = _d.RenameColumnNeedsDependentsDropped ? renamedFrom : new HashSet<string>(_names);
+        var renameBlocks = _d.RenameColumnNeedsDependentsDropped ? renamedFrom : new HashSet<string>(_columns);
         if (renameBlocks.Count > 0) _renameBlocked.Add(TableId(t));
         // Computed columns that read a touched column block its change on both engines: drop and re-add them too.
         for (var more = true; more;)
         {
             more = false;
+            foreach (var f in following.Where(f => (f.From.Uses ?? []).Any(u => touched.Contains(u) || touched.Contains(newNames.GetValueOrDefault(u, u)))).ToList())
+            {
+                following.Remove(f);
+                alter.RemoveAll(a => ReferenceEquals(a.To, f.To));
+                replace.Add(f);
+                touched.Add(f.From.Name);
+                more = true;
+            }
             foreach (var c in t.Columns)
             {
+                if (following.Any(f => _columns.Equals(f.From.Name, newNames.GetValueOrDefault(c.Name, c.Name)))) continue; // above
                 if (c.Computed == null || touched.Contains(c.Name) || computedKeys.Contains(c) || !(c.Uses ?? []).Any(u => touched.Contains(u) || renameBlocks.Contains(u))) continue;
-                var wanted = s.Columns.FirstOrDefault(x => _names.Equals(x.Name, c.Name));
+                var wanted = s.Columns.FirstOrDefault(x => _columns.Equals(x.Name, c.Name));
                 if (wanted == null) continue; // dropped anyway
-                replace.RemoveAll(r => _names.Equals(r.From.Name, c.Name));
+                replace.RemoveAll(r => _columns.Equals(r.From.Name, c.Name));
                 replace.Add((c, wanted));
                 touched.Add(c.Name);
                 more = true;
@@ -448,12 +748,10 @@ public sealed class MigrationScriptBuilder
         }
         if (touched.Count > 0) touchedByTable[TableId(t)] = touched;
         // Dropping a column takes its indexes and checks with it on every engine; retyping one needs them out of the way on SQL Server.
-        var rebuilt = new HashSet<string>(dropped.Select(c => c.Name).Concat(replace.Select(r => r.From.Name)), _names);
+        var rebuilt = new HashSet<string>(dropped.Select(c => c.Name).Concat(replace.Select(r => r.From.Name)), _columns);
         bool Touches(IEnumerable<string>? cols) =>
             cols != null && cols.Any(c => rebuilt.Contains(c) || (_d.AlterTypeNeedsDependentsDropped && touched.Contains(c)));
-        // Expressions (check bodies, index filters) are read on the dialect's tokens, never as text.
-        bool Reads(string? expression, string column) => expression != null && _d.RenameIdentifier(expression, column, column + "_q") != expression;
-        var blockers = rebuilt.Concat(_d.AlterTypeNeedsDependentsDropped ? touched : []).Concat(renameBlocks).ToHashSet(_names);
+        var blockers = rebuilt.Concat(_d.AlterTypeNeedsDependentsDropped ? touched : []).Concat(renameBlocks).ToHashSet(_columns);
         bool CheckTouches(ModelCheck c) => Touches(c.Columns) || (c.Columns ?? []).Any(renameBlocks.Contains) || blockers.Any(col => Reads(c.Expression, col));
 
         // Keys, checks and indexes: the removed and changed ones, plus (SQL Server) those on touched columns.
@@ -468,7 +766,7 @@ public sealed class MigrationScriptBuilder
             if (_d.KeyChangeRefusal(dropPk, addPk) is { } why)
             {
                 _warnings.Add($"{name}: {why}.");
-                foreach (var c in dropped.Where(c => t.PrimaryKey?.Columns.Contains(c.Name, _names) == true).ToList())
+                foreach (var c in dropped.Where(c => t.PrimaryKey?.Columns.Contains(c.Name, _columns) == true).ToList())
                 {
                     _warnings.Add($"{name}.{c.Name} is not dropped: it is part of that primary key.");
                     dropped.Remove(c);
@@ -476,7 +774,7 @@ public sealed class MigrationScriptBuilder
                 dropPk = addPk = null;
             }
             else if (_d.ReplacesPrimaryKeyInPlace && dropPk != null && addPk != null
-                     && keyed.PrimaryKey!.Columns.SequenceEqual(addPk.Columns, _names))
+                     && keyed.PrimaryKey!.Columns.SequenceEqual(addPk.Columns, _columns))
             {
                 // The same columns, retyped or renamed: the key follows them. Its own name cannot change this way.
                 if (!_names.Equals(dropPk.Name, addPk.Name)) _warnings.Add($"{name}: the primary key keeps its name {dropPk.Name} (the source's is {addPk.Name}).");
@@ -486,7 +784,7 @@ public sealed class MigrationScriptBuilder
         (string Sql, string OldKeyNote)? replacePk = addPk != null && _d.ReplacesPrimaryKeyInPlace ? _d.ReplacePrimaryKey(t, addPk) : null;
         if (replacePk != null && dropPk != null)
             // Computed ones first: what they read goes after them.
-            foreach (var c in dropped.Where(c => dropPk.Columns.Contains(c.Name, _names) || KeyReading(c.Name) != null).OrderBy(c => c.Computed == null).ToList())
+            foreach (var c in dropped.Where(c => dropPk.Columns.Contains(c.Name, _columns) || KeyReading(c.Name) != null).OrderBy(c => c.Computed == null).ToList())
             {
                 keyColumnsDropped.Add(c);
                 dropped.Remove(c);
@@ -500,7 +798,7 @@ public sealed class MigrationScriptBuilder
         var indexesOut = d.Indexes.Removed.Concat(d.Indexes.Changed.Select(x => x.From)).Concat(d.Indexes.Same.Where(x => IndexTouches(x.From)).Select(x => x.From)).ToList();
         var indexesIn = d.Indexes.Added.Concat(d.Indexes.Changed.Select(x => x.To)).Concat(d.Indexes.Same.Where(x => IndexTouches(x.From)).Select(x => x.To)).ToList();
         // Columns dropped for good take their indexes and checks with them; nothing to recreate on them.
-        var gone = new HashSet<string>(dropped.Select(c => c.Name), _names);
+        var gone = new HashSet<string>(dropped.Select(c => c.Name), _columns);
         indexesIn.RemoveAll(i => i.Columns.Concat(i.Include ?? []).Any(gone.Contains) || gone.Any(col => Reads(i.Filter, col)));
         checksIn.RemoveAll(c => (c.Columns ?? []).Any(gone.Contains) || gone.Any(col => Reads(c.Expression, col)));
         uniquesIn.RemoveAll(u => u.Columns.Any(gone.Contains));
@@ -558,8 +856,10 @@ public sealed class MigrationScriptBuilder
         foreach (var u in uniquesIn) Step(MigrationPhase.Keys, _d.AddKey(s, u, false), $"add unique key {u.Name} on {name}");
         foreach (var c in checksIn) Step(MigrationPhase.Keys, _d.AddCheck(s, c), $"add check {c.Name} on {name}");
         foreach (var i in indexesIn) Step(MigrationPhase.Keys, _d.CreateIndex(s, i), $"create index {i.Name} on {name}");
-        foreach (var f in d.Fks.Added.Concat(d.Fks.Changed.Select(x => x.To)))
-            Step(MigrationPhase.Fks, _d.AddFk(s, f), $"add foreign key {f.Name} on {name}");
+        plan.NewFks.AddRange([.. d.Fks.Added.Select(f => ((ModelFk?)null, f)), .. d.Fks.Changed.Select(x => ((ModelFk?)x.From, x.To))]);
+        plan.NewNames = newNames;
+        plan.After = t.Columns.Select(c => c.Name).Except(dropped.Concat(keyColumnsDropped).Select(c => c.Name), _columns).Except(renamedFrom, _columns)
+            .Concat(renamedTo).Concat(added.Select(c => c.Name)).ToHashSet(_columns);
         return plan;
     }
 
@@ -583,12 +883,12 @@ public sealed class MigrationScriptBuilder
     TablePlan? PlanRebuild(ModelTable s, ModelTable t, TableDiff d, List<PossibleRename> renames, bool includeDataLoss, Dictionary<string, HashSet<string>> touchedByTable)
     {
         var name = Name(t.Schema, t.Name);
-        var map = new Dictionary<string, string>(_names); // source column → target column it is copied from
+        var map = new Dictionary<string, string>(_columns); // source column → target column it is copied from
         foreach (var c in s.Columns)
-            if (t.Columns.FirstOrDefault(x => _names.Equals(x.Name, c.Name)) is { } same) map[c.Name] = same.Name;
+            if (t.Columns.FirstOrDefault(x => _columns.Equals(x.Name, c.Name)) is { } same) map[c.Name] = same.Name;
         foreach (var r in renames)
-            if (d.Dropped.Any(c => _names.Equals(c.Name, r.From)) && d.Added.Any(c => _names.Equals(c.Name, r.To))) map[r.To] = r.From;
-        var copiedFrom = new HashSet<string>(map.Values, _names);
+            if (d.Dropped.Any(c => _columns.Equals(c.Name, r.From)) && d.Added.Any(c => _columns.Equals(c.Name, r.To))) map[r.To] = r.From;
+        var copiedFrom = new HashSet<string>(map.Values, _columns);
         var losses = new List<string>();
         foreach (var c in t.Columns.Where(c => c.Computed == null && !copiedFrom.Contains(c.Name))) losses.Add($"drops column {c.Name}");
         foreach (var (was, now) in d.Altered)
@@ -611,12 +911,12 @@ public sealed class MigrationScriptBuilder
         var taken = new HashSet<string>(_c.Target.Tables.Concat(_c.Source.Tables).Select(x => x.Name).Concat(_c.Target.Modules.Concat(_c.Source.Modules).Select(m => m.Name)), _names);
         foreach (var ix in _c.Target.Tables.Concat(_c.Source.Tables).SelectMany(x => x.Indexes)) taken.Add(ix.Name);
 
-        var plan = new TablePlan(s, t, d);
+        var plan = new TablePlan(s, t, d) { After = s.Columns.Select(c => c.Name).ToHashSet(_columns) };
         var steps = _d.RebuildTable(t, s, copy, taken);
         for (var i = 0; i < steps.Count; i++) plan.Steps.Add((MigrationPhase.Tables, steps[i], i == 0 ? $"rebuild table {name}{(losses.Count > 0 ? $" (data loss: {string.Join("; ", losses)})" : "")}" : $"rebuild table {name}, step {i + 1}"));
         foreach (var ix in s.Indexes) plan.Steps.Add((MigrationPhase.Keys, _d.CreateIndex(s, ix), $"create index {ix.Name} on {name} (after the rebuild)"));
         // Every column counts as touched: whatever names the table is dropped before and created again after.
-        touchedByTable[TableId(t)] = new HashSet<string>(t.Columns.Select(c => c.Name), _names);
+        touchedByTable[TableId(t)] = new HashSet<string>(t.Columns.Select(c => c.Name), _columns);
         _rebuilt.Add(t);
         return plan;
     }
@@ -647,7 +947,7 @@ public sealed class MigrationScriptBuilder
         }
         bool UniqueOn(ModelTable p, string[] cols)
         {
-            bool Same(string[] keyCols) => keyCols.Length == cols.Length && keyCols.All(k => cols.Contains(k, _names));
+            bool Same(string[] keyCols) => keyCols.Length == cols.Length && keyCols.All(k => cols.Contains(k, _columns));
             return (p.PrimaryKey != null && Same(p.PrimaryKey.Columns)) || p.Uniques.Any(u => Same(u.Columns))
                    || p.Indexes.Any(i => i.Unique && i.Filter == null && Same(i.Columns));
         }

@@ -87,6 +87,17 @@ Connections, import and compare
 - **Deleting a connection says at once what still uses it.**
 - **Import: a column of the file goes to the table column with exactly the same name first**, when two names differ only in upper and lower case.
 - **MySQL, MariaDB and TiDB: data compare refuses a temporary table that hides the real one.** Before, it compared the temporary table.
+- **PostgreSQL and CockroachDB: Cancel now ends an import that is waiting for the server**, about 2 seconds after you click it.
+- **Schema compare: foreign keys and views around a table that the script leaves as it is are no longer dropped or broken.** A key to a column that will not be there is left out, and the script says so.
+- **Schema compare: a view that you did not choose keeps its old form where the new one could not work.** The script also names more of the views that may fail after it.
+- **Schema compare, MySQL and TiDB: two column names that differ only in upper and lower case are one column now.**
+- **Schema compare, SQL Server: two views whose names differ only in upper and lower case no longer stop the script.**
+- **Schema compare, CockroachDB: a computed column stays when a column it reads is renamed.**
+- **Data compare between two Oracle databases: dates around October 1582 now line up.**
+- **Data compare: columns with unusual names such as `id__class` keep their name and their values**, and Cancel closes only the connection that is stuck.
+- **Rename, DuckDB: macros that use the old name are updated too**, with their default values.
+- **Rename, PostgreSQL: you can rename materialized views.**
+- **Rename, ClickHouse: a rename that cannot work is refused before anything changes**, for example of a column in the partition key. Tables that you must check by hand are named.
 
 Object Explorer and status bar
 
@@ -94,6 +105,7 @@ Object Explorer and status bar
 - **A new button in the status bar turns the selection bar on and off**, left of "Engine ready". It is the same setting as Settings › Editor › Show selection actions.
 - **In a narrow window the connection's name stays readable longer**: the server address is shortened first.
 - **SQL Server: opening the CREATE script of a table that was deleted says so.** Before, the script was empty.
+- **MySQL, MariaDB, TiDB, DuckDB and SQLite: keys and indexes no longer go missing when a table was replaced while Querithm read the schema.**
 
 Security
 

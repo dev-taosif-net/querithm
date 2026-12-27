@@ -215,6 +215,56 @@ public class CockroachDbSchemaCompareRulesTests
         }
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-15: a computed column outside the key was dropped and added again (every row written) for a change the
+    /// server takes as it is. A type change of what it reads still needs that (2BP01), and so does another expression.
+    /// </summary>
+    [Theory]
+    [InlineData("rename what it reads", true)]
+    [InlineData("rename it", true)]
+    [InlineData("not null", true)]
+    [InlineData("not visible", true)]
+    [InlineData("rename both, nullable", true)]
+    [InlineData("rename and retype what it reads", false)]
+    [InlineData("rename it, retype what it reads", false)]
+    [InlineData("retype what it reads", false)]
+    [InlineData("another expression", false)]
+    public void A_computed_column_outside_the_key_stays_where_its_expression_does(string change, bool stays)
+    {
+        ModelColumn V(string name, string reads, bool nullable = true, string add = "1") => C(name, "bigint", nullable) with { Computed = $"{reads} + {add}", Persisted = true, Uses = [reads] };
+        ModelTable T(ModelColumn a, ModelColumn v) => new()
+            { Schema = "public", Name = "t", Columns = [C("id", "bigint", false), a, v], PrimaryKey = new ModelKey { Name = "t_pkey", Columns = ["id"] } };
+        var (a, v) = (C("a", "bigint"), V("v", "a"));
+        (ModelTable source, (string From, string To)[] renames) = change switch
+        {
+            "rename what it reads" => (T(C("a2", "bigint"), V("v", "a2")), [("a", "a2")]),
+            "rename it" => (T(a, V("w", "a")), [("v", "w")]),
+            "not null" => (T(a, V("v", "a", false)), []),
+            "not visible" => (T(a, v with { Hidden = true }), []),
+            "rename both, nullable" => (T(C("a2", "bigint"), V("w", "a2", false)), [("a", "a2"), ("v", "w")]),
+            "rename and retype what it reads" => (T(C("a2", "text"), V("v", "a2")), [("a", "a2")]),
+            "rename it, retype what it reads" => (T(C("a", "text"), V("w", "a")), [("v", "w")]),
+            "retype what it reads" => (T(C("a", "text"), v), Array.Empty<(string, string)>()),
+            _ => (T(a, V("v", "a", add: "2")), []),
+        };
+        var cmp = SchemaComparer.Compare(M(source), M(T(a, v)), D);
+        var item = cmp.Items.Single(i => i.Name == "t");
+        var r = new MigrationScriptBuilder(cmp).Build([item.Key], [.. renames.Select(x => new PossibleRename { TableKey = item.Key, From = x.From, To = x.To, Type = "bigint" })], includeDataLoss: true, "-- h");
+        var now = source.Columns[2].Name;
+        Assert.Equal(!stays, r.Sql.Contains("DROP COLUMN", StringComparison.Ordinal));
+        Assert.Equal(!stays, r.Sql.Contains($"ADD COLUMN \"{now}\"", StringComparison.Ordinal));
+        foreach (var (from, to) in renames) Assert.Contains($"RENAME COLUMN \"{from}\" TO \"{to}\"", r.Sql);
+        Assert.Equal(stays && !source.Columns[2].Nullable, r.Sql.Contains($"ALTER COLUMN \"{now}\" SET NOT NULL", StringComparison.Ordinal));
+        Assert.Equal(change == "not visible", r.Sql.Contains("ALTER COLUMN \"v\" SET NOT VISIBLE", StringComparison.Ordinal));
+        // Dropped before what it reads changes, and under the name it has at that point; added after.
+        if (!stays && change.EndsWith("retype what it reads", StringComparison.Ordinal))
+        {
+            int At(string part) => r.Sql.IndexOf(part, StringComparison.Ordinal);
+            Assert.True(At("DROP COLUMN") < At("TYPE text") && At("TYPE text") < At("ADD COLUMN"), r.Sql);
+            if (now == "w") Assert.True(At("RENAME COLUMN \"v\"") < At("DROP COLUMN \"w\""), r.Sql);
+        }
+    }
+
     [Theory]
     [InlineData("k")]
     [InlineData("a", "k")] // both in the key: still the computed one first

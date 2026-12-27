@@ -229,7 +229,7 @@ public sealed partial class StatementStructure
     static readonly HashSet<string> IsWords = Words("NULL TRUE FALSE UNKNOWN JSON NORMALIZED DOCUMENT NAN EMPTY INFINITE PRESENT DANGLING NFC NFD NFKC NFKD");
 
     /// <summary>DuckDB functions that take <c>x -&gt; …</c>; anywhere else <c>c -&gt; '$.a'</c> reads JSON.</summary>
-    static readonly HashSet<string> DuckDbLambdas = Words("""
+    internal static readonly HashSet<string> DuckDbLambdas = Words("""
         LIST_TRANSFORM ARRAY_TRANSFORM LIST_APPLY ARRAY_APPLY APPLY LIST_FILTER ARRAY_FILTER FILTER LIST_REDUCE ARRAY_REDUCE REDUCE COLUMNS
         """);
 

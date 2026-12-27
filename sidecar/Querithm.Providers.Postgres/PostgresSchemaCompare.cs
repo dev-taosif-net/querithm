@@ -436,6 +436,8 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     public bool ModuleIsOneStatement(string script) =>
         OneRoutine(script, standardStrings: true) && (!script.Contains('\\') || OneRoutine(script, standardStrings: false));
 
+    const string PsqlCommand = "a command of psql";
+
     /// <summary>
     /// A server (or role, or database) with standard_conforming_strings = off reads '\' as an open string, and Npgsql splits
     /// a command the way the server reads it: text from a saved file that holds a backslash must also pass in that reading
@@ -443,10 +445,13 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
     /// reading, a function and an INSERT in the other). A module is one statement there too (or one SQL-standard body);
     /// an expression has no ';' token, closes only the brackets it opened and has no ',' outside them (an argument list
     /// excepted), as the shared check asks of the standard reading.
+    /// <para>In neither reading does a '\' stand outside strings, names and comments: psql takes it for a command of its own
+    /// wherever it stands on a line, <c>\! program</c> among them, and no SQL has one there.</para>
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
         if (!text.Contains('\\')) return null;
+        if (PgTokenizer.Tokenize(text).Any(ClientLines.IsBackslash)) return PsqlCommand;
         // The parts the script writes through EscapeStrings are checked as it writes them; every other part as it is.
         if (part is ExpressionPart.Expression or ExpressionPart.Check or ExpressionPart.TypeDefinition or ExpressionPart.Module or ExpressionPart.Index)
             text = EscapeStrings(text);
@@ -458,6 +463,7 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
         if (PgTokenizer.Tokenize(text + (statement ? "\n;" : " ;"), standardStrings: false).LastOrDefault(t => !t.IsTrivia) is not { Text: ";" }
             || statement && tokens.LastOrDefault(t => !t.IsTrivia) is not { Text: ";" })
             return "a string is left open when strings are read with backslash escapes";
+        if (tokens.Any(ClientLines.IsBackslash)) return PsqlCommand;
         if (part is ExpressionPart.Module or ExpressionPart.Index)
             return PgTokenizer.Statements(tokens).Count(st => st.Any(t => !t.IsTrivia)) <= 1 || part == ExpressionPart.Module && OneRoutine(text, standardStrings: false)
                 ? null : "more than one statement when strings are read with backslash escapes";
@@ -740,6 +746,11 @@ public sealed class PostgresSchemaCompare : ISchemaCompareDialect
 
     /// <summary>Views store parsed queries and follow table changes themselves.</summary>
     public string? RefreshModule(ModelModule m) => null;
+
+    /// <summary>PostgreSQL refuses ALTER VIEW for a materialized view (42809, "is not a view"): its row in the snapshot notes that it is one.</summary>
+    public string RenameObject(RefKind kind, string schema, string name, string newName, string? note) =>
+        kind == RefKind.View && note == PostgresMetadata.MaterializedViewNote
+            ? $"ALTER MATERIALIZED VIEW {N(schema, name)} RENAME TO {Q(newName)};" : RenameObject(kind, schema, name, newName);
 
     public string RenameObject(RefKind kind, string schema, string name, string newName)
     {

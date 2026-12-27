@@ -153,8 +153,7 @@ public class DataCompareTests
         Assert.Equal(19_800, KeyComparers.OffsetSeconds("+0530"));
         Assert.Equal(-3_208, KeyComparers.OffsetSeconds("-00:53:28"));
         // Across the 1582 switch an offset is plain label arithmetic, as SQL Server and PostgreSQL order their proleptic
-        // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Oracle, whose day after 1582-10-04 is
-        // 1582-10-15, orders such a key differently; that compare stops as out of order: OPEN-ITEMS.)
+        // dates: 1582-10-15 02:00 +05:00 is 1582-10-14 21:00 UTC, after 1582-10-10. (Between two Oracle sides: the next test.)
         Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-14 21:00:00 +00:00"));
         Assert.True(K("1582-10-15 02:00:00 +05:00") > K("1582-10-10 00:00:00 +00:00"));
         // An "end of time" 9999-12-31 23:59:59.999999999 rounds to the last tick there is, not to a year 10000 nobody can read.
@@ -174,6 +173,40 @@ public class DataCompareTests
         Assert.Equal("compareKey", region.Code);
         Assert.Contains("its time zone is a region (EUROPE/PARIS)", region.Message);
         Assert.Contains("SYS_EXTRACT_UTC", region.Message);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: Oracle's day after 1582-10-04 is 1582-10-15, so its server puts 1582-10-15 02:00 +05:00 (1582-10-04
+    /// 21:00 UTC) before 1582-10-04 22:00 UTC. The merge did not, and the compare stopped as out of order.
+    /// </summary>
+    [Fact]
+    public async Task Offset_keys_around_the_1582_switch_line_up_between_two_Oracle_sides()
+    {
+        long K(string t) => (long)KeyComparers.Normalize(ValueKind.DateTimeOffset, t, false, "ts", julian: true);
+        Assert.Equal(K("1582-10-15 02:00:00 +05:00"), K("1582-10-04 21:00:00 +00:00"));
+        // The same of a value that is no key.
+        bool Same(bool julian) => KeyComparers.ValuesEqual(ValueKind.DateTimeOffset, ValueKind.DateTimeOffset, "1582-10-15 02:00:00 +05:00", "1582-10-04 21:00:00 +00:00", O, julian);
+        Assert.True(Same(julian: true));
+        Assert.False(Same(julian: false));
+        Assert.Equal(K("1582-10-04 23:00:00 -05:00"), K("1582-10-15 04:00:00 +00:00"));
+        Assert.Equal(K("1582-10-15 02:00:00+05:00"), K("1582-10-04 21:00:00Z")); // no space before the offset
+        // Away from the switch, and on either side of it, nothing changes.
+        foreach (var t in new[] { "1582-10-15 05:00:00 +05:00", "1582-10-04 18:59:59 -05:00", "1500-02-29 10:00:00 +02:00", "2026-10-21 12:00:00 +02:00", "-0100-03-04 05:06:07 +05:00" })
+            Assert.Equal((long)KeyComparers.Normalize(ValueKind.DateTimeOffset, t, false, "ts"), K(t));
+
+        Assert.True(new Querithm.Providers.Oracle.OracleDataCompare().JulianBefore1582);
+        Assert.False(((IDataCompareDialect)new SqlServerDataCompare()).JulianBefore1582);
+        Assert.False(((IDataCompareDialect)new PostgresDataCompare()).JulianBefore1582);
+
+        // In the order Oracle returns them.
+        string?[][] rows = [["1582-10-04 20:00:00 +00:00", "a"], ["1582-10-15 02:00:00 +05:00", "b"], ["1582-10-04 22:00:00 +00:00", "c"], ["1582-10-04 23:00:00 -05:00", "d"], ["1582-10-15 05:00:00 +00:00", "e"]];
+        ComparePlan Of(bool julian) => new(["t"], [ValueKind.DateTimeOffset], [ValueKind.DateTimeOffset], ["v"], [ValueKind.Text], [ValueKind.Text], false, O, JulianBefore1582: julian);
+        var counts = new CompareCounts();
+        await DataComparer.MergeAsync(Rows(rows).GetAsyncEnumerator(), Rows(rows).GetAsyncEnumerator(), Of(true), counts, _ => ValueTask.CompletedTask, CancellationToken.None);
+        Assert.Equal((5L, 0L, 0L, 0L), (counts.Identical, counts.Different, counts.SourceOnly, counts.TargetOnly));
+        var mixed = await Assert.ThrowsAsync<QuerithmException>(() => DataComparer.MergeAsync(Rows(rows).GetAsyncEnumerator(), Rows(rows).GetAsyncEnumerator(), Of(false),
+            new CompareCounts(), _ => ValueTask.CompletedTask, CancellationToken.None));
+        Assert.Equal("compareOrder", mixed.Code); // against another engine: stopped, never paired wrongly
     }
 
     /// <summary>
@@ -531,14 +564,14 @@ public class DataCompareTests
     /// side's ORDER BY read (the source's text names [s]).
     /// </summary>
     static async Task<(Querithm.Host.Services Services, CapturingNotifier Notifier, Fakes.FakeDbProvider Provider, DataCompareStart Start, string Sid)> StartFakeCompare(
-        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read, Action<Fakes.FakeDbProvider>? setup = null)
+        Func<Fakes.FakeDbCommand, bool, CancellationToken, Task<Fakes.FakeResult>> read, Action<Fakes.FakeDbProvider>? setup = null, Microsoft.Extensions.Logging.ILoggerFactory? logs = null)
     {
         var provider = new Fakes.FakeDbProvider { DataCompareImpl = new SqlServerDataCompare(), DataEditImpl = new SqlServerDataEdit(), CloseAbortsCommand = true };
         provider.Handler = (cmd, ct) => cmd.CommandText.Contains("ORDER BY") ? read(cmd, cmd.CommandText.Contains("[s]"), ct) : Task.FromResult(Fakes.FakeResult.None);
         setup?.Invoke(provider);
         var notifier = new CapturingNotifier();
         var services = Querithm.Host.Services.Create(Querithm.Core.Store.LocalStore.InMemory(), new StalledBatches(), notifier,
-            Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
+            logs ?? Microsoft.Extensions.Logging.Abstractions.NullLoggerFactory.Instance, new Querithm.Core.Sessions.ProviderRegistry([provider]));
         services.DataCompare.StopGrace = TimeSpan.FromMilliseconds(100);
         var profile = services.Profiles.Save(new Profile { Id = "", Name = "fake", Engine = Engine.Mssql, Host = "h", Auth = AuthKind.Sql, Username = "u" });
         services.Metadata.Store.ApplyRefresh(profile.Id, "db", true,
@@ -687,6 +720,89 @@ public class DataCompareTests
         await Task.Delay(300); // past the grace
         Assert.All(provider.Opened, c => Assert.Equal(ConnectionState.Open, c.State));
         Assert.Equal(ExecState.Cancelled, services.Executions.Find(start.ExecutionId)!.State);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: the source's reader has given its row and waits for a target the server never stops. Closing the
+    /// target's connection ends both reads, so the source's stays open and goes back to the pool (it was closed as well);
+    /// where the source's own end then hangs on the server, the second look closes it.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, 0)] // read to its end, it waits too
+    public async Task A_read_that_waits_for_the_stuck_other_side_keeps_its_connection(bool rollbackHangs, int rows = 2)
+    {
+        var (sourceRead, targetStuck) = (new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        Fakes.FakeDbConnection? mine = null, stuck = null;
+        var (services, notifier, provider, start, sid) = await StartFakeCompare(async (cmd, source, _) =>
+        {
+            if (source)
+            {
+                mine = cmd.Fake;
+                sourceRead.TrySetResult();
+                return Table([.. new[] { "1", "2" }.Take(rows).Select(k => new[] { k, "v" })]);
+            }
+            stuck = cmd.Fake;
+            targetStuck.TrySetResult();
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10); // the token is ignored
+            throw new InvalidOperationException("The connection was closed.");
+        }, p => { if (rollbackHangs) p.Transactions = new Fakes.FakePgTransactions(); });
+        await using var _ = services;
+        services.DataCompare.StopGrace = TimeSpan.FromMilliseconds(TestTime.Ms(600)); // the healthy side has to be done between the two looks
+        await Task.WhenAll(sourceRead.Task, targetStuck.Task).WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        await Task.Delay(TestTime.Ms(300)); // the merge has the source's first row
+        var inner = provider.Handler;
+        provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText != "ROLLBACK" || cmd.Fake != mine) return await inner(cmd, ct);
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10);
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        await Task.Delay(services.DataCompare.StopGrace * 2.5); // past both looks
+        Assert.NotEqual(ConnectionState.Open, stuck!.State);
+        Assert.Equal(!rollbackHangs, mine!.State == ConnectionState.Open);
+        var pool = services.Sessions.PoolFor(services.Sessions.Get(sid));
+        Assert.Equal(rollbackHangs ? 0 : 1, pool.IdleCount);
+        Assert.Equal(pool.Total, pool.IdleCount); // no slot is held
+    }
+
+    /// <summary>A side whose own read the cancel ended, and whose rollback then hangs, waits for nobody: the first look closes it.</summary>
+    [Fact]
+    public async Task A_read_the_cancel_ended_whose_rollback_hangs_is_closed_at_the_first_look()
+    {
+        var reading = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Fakes.FakeDbConnection? mine = null;
+        var logs = new CapturingLoggerFactory();
+        var (services, notifier, provider, start, _) = await StartFakeCompare((cmd, source, _) =>
+        {
+            if (!source) return Task.FromResult(Table([["1", "v"]]));
+            mine = cmd.Fake;
+            return Task.FromResult(Table([["1", "v"]]) with
+            {
+                WrapReader = (_, inner) => new Fakes.HookedReader(inner, _ => Task.FromResult(false), async (_, ct) =>
+                {
+                    reading.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return false;
+                }),
+            });
+        }, p => p.Transactions = new Fakes.FakePgTransactions(), logs);
+        await using var _ = services;
+        services.DataCompare.StopGrace = TimeSpan.FromSeconds(1);
+        await reading.Task.WaitAsync(TestTime.Of(TimeSpan.FromSeconds(10)));
+        var inner = provider.Handler;
+        provider.Handler = async (cmd, ct) =>
+        {
+            if (cmd.CommandText != "ROLLBACK" || cmd.Fake != mine) return await inner(cmd, ct);
+            while (cmd.Fake.State == ConnectionState.Open) await Task.Delay(10);
+            throw new InvalidOperationException("The connection was closed.");
+        };
+        services.DataCompare.Cancel(new DataCompareRef { CompareId = start.CompareId });
+        Assert.True((await CompareDone(notifier, start.CompareId, TimeSpan.FromSeconds(10))).Cancelled);
+        Assert.Contains("did not stop within 1 s of the cancel", Assert.Single(logs.Logger.Lines, l => l.Contains("did not stop within", StringComparison.Ordinal)));
     }
 
     [Fact]

@@ -86,7 +86,37 @@ public sealed class SqliteMetadata : IMetadataProvider
         return stamps;
     }
 
+    /// <summary>How often the details are read again at once when the schema changed under them, before the next refresh has to.</summary>
+    internal const int Rereads = 2;
+
+    /// <summary>
+    /// The columns, the indexes and the foreign keys are separate statements: a table that another connection renamed away and created again
+    /// in between came back without its indexes or foreign keys, and its marker (its SQL) was the same, so nothing read it again. SQLite
+    /// counts every change of the schema in the file, so the details are read again when that number moved. No transaction around the reads:
+    /// it would hold a shared lock on the file all the while, and a writer of a file without WAL would wait for it.
+    /// </summary>
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
+    {
+        var before = await SchemaVersionAsync(connection, ct).ConfigureAwait(false);
+        for (var reads = 0; ; reads++)
+        {
+            var details = await ReadDetailsAsync(connection, objectIds, ct).ConfigureAwait(false);
+            var after = await SchemaVersionAsync(connection, ct).ConfigureAwait(false);
+            if (after == before) return details;
+            if (reads == Rereads) return details with { ReadAgain = [.. details.Columns.Select(c => c.ObjectId).Distinct()] };
+            before = after;
+        }
+    }
+
+    /// <summary>The file's schema cookie: every CREATE, ALTER and DROP of any connection adds one (temp objects are this connection's own).</summary>
+    static async Task<long> SchemaVersionAsync(DbConnection connection, CancellationToken ct)
+    {
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "PRAGMA main.schema_version";
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
+    }
+
+    static async Task<MetadataBundle> ReadDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var wanted = objectIds.ToHashSet();
         var entries = (await ReadSchemaAsync(connection, ct).ConfigureAwait(false)).Where(e => e.Type is "table" or "view").ToList();

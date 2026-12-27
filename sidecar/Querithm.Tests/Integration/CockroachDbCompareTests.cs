@@ -106,6 +106,98 @@ public class CockroachDbCompareTests
         }
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-09: a schema saved to a file (its text is checked as untrusted) against a database that has changed: the script brings the saved one back.</summary>
+    [IntegrationFact]
+    public async Task A_saved_schema_file_compares_with_a_changed_database_and_the_script_restores_it()
+    {
+        await using var h = TestCockroach.NewHost();
+        var (_, admin) = await TestCockroach.OpenAsync(h);
+        var db = $"q_cmp_file_{Guid.NewGuid().ToString("N")[..8]}";
+        await Ok(h, admin, $"CREATE DATABASE {db}");
+        try
+        {
+            var (_, s) = await TestCockroach.OpenAsync(h, database: db);
+            // Without the table with column families: a script does not write them, so it would differ on.
+            await Ok(h, s, string.Join('\n', Source.Split('\n').Where(l => !l.Contains("CREATE TABLE fam", StringComparison.Ordinal))));
+            var file = await h.Rpc.SchemaCompareExportModel(new SchemaExportParams { SessionId = s, Database = db });
+            var path = Path.Combine(h.DataDir, file.FileName);
+            await using (var to = File.Create(path))
+                for (long offset = 0; ;)
+                {
+                    var part = await h.Rpc.ExportReadChunk(new ExportChunkParams { Path = file.Path, Offset = offset });
+                    await to.WriteAsync(Convert.FromBase64String(part.Data));
+                    offset = part.Next;
+                    if (part.Done) break;
+                }
+            async Task<SchemaCompareResult> Compare() => await h.Rpc.SchemaCompareRun(new SchemaCompareParams
+            {
+                Source = new CompareSide { FileToken = "t", FilePath = path }, Target = new CompareSide { SessionId = s, Database = db },
+            });
+            Assert.All((await Compare()).Items, i => Assert.True(i.Class == CompareClass.Identical, $"{i.Name}: {string.Join("; ", i.Changes)}"));
+            await Ok(h, s, """
+                DROP VIEW v_big2; DROP FUNCTION f_double; DROP INDEX orders@orders_total_idx;
+                ALTER TABLE customer ADD COLUMN extra STRING; ALTER TABLE orders ALTER COLUMN customer_id DROP NOT NULL;
+                CREATE TABLE added (id INT8 PRIMARY KEY);
+                """);
+            var cmp = await Compare();
+            Assert.Null(cmp.MigrationRefusal);
+            Assert.Equal(["added", "customer", "f_double", "orders", "v_big2"], cmp.Items.Where(i => i.Class != CompareClass.Identical).Select(i => i.Name).Order());
+            var migration = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = cmp.CompareId, Keys = cmp.Items.Select(i => i.Key).ToArray(), IncludeDataLoss = true });
+            var run = await RunLongAsync(h, s, migration.Sql);
+            Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{migration.Sql}");
+            Assert.All((await Compare()).Items, i => Assert.True(i.Class == CompareClass.Identical, $"{i.Name}: {string.Join("; ", i.Changes)}\n{migration.Sql}"));
+        }
+        finally { await Ok(h, admin, $"DROP DATABASE IF EXISTS {db} CASCADE"); }
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-15 (schema compare leftovers): a UNIQUE constraint over other columns, NOT NULL and NOT VISIBLE on a
+    /// computed column, and the type of a column in a hash-sharded key, each as the script writes it.
+    /// </summary>
+    [IntegrationTheory]
+    [InlineData("a INT8, b INT8, CONSTRAINT u UNIQUE (a, b)", "a INT8, b INT8, CONSTRAINT u UNIQUE (a)")]
+    [InlineData("a INT8, k INT8 NOT NULL AS (a + 1) STORED", "a INT8, k INT8 AS (a + 1) STORED")]
+    [InlineData("a INT8, k INT8 NOT VISIBLE AS (a + 1) STORED", "a INT8, k INT8 AS (a + 1) STORED")]
+    [InlineData("h INT8 NOT NULL, INDEX h_idx (h) USING HASH", "h INT4 NOT NULL, INDEX h_idx (h) USING HASH")]
+    [InlineData("h INT8 NOT NULL, PRIMARY KEY (h) USING HASH", "h INT4 NOT NULL, PRIMARY KEY (h) USING HASH")]
+    public async Task Changes_CockroachDB_may_word_its_own_way_run(string source, string target)
+    {
+        await using var h = TestCockroach.NewHost();
+        var (_, admin) = await TestCockroach.OpenAsync(h);
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        string src = $"q_cmp_own_src_{suffix}", tgt = $"q_cmp_own_tgt_{suffix}";
+        await Ok(h, admin, $"CREATE DATABASE {src}; CREATE DATABASE {tgt}");
+        try
+        {
+            var (_, s) = await TestCockroach.OpenAsync(h, database: src);
+            var (_, t) = await TestCockroach.OpenAsync(h, database: tgt);
+            string Table(string body) => body.Contains("PRIMARY KEY", StringComparison.Ordinal) ? $"CREATE TABLE t ({body})" : $"CREATE TABLE t (id INT8 PRIMARY KEY, {body})";
+            await Ok(h, s, Table(source));
+            await Ok(h, t, Table(target));
+            async Task<CompareItem> Compare(bool migrate)
+            {
+                var cmp = await h.Rpc.SchemaCompareRun(new SchemaCompareParams
+                {
+                    Source = new CompareSide { SessionId = s, Database = src, Schema = "public" }, Target = new CompareSide { SessionId = t, Database = tgt, Schema = "public" },
+                });
+                var item = cmp.Items.Single(i => i.Name == "t");
+                if (!migrate) return item;
+                Assert.Equal(CompareClass.Different, item.Class);
+                var m = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = cmp.CompareId, Keys = [item.Key], IncludeDataLoss = true });
+                var run = await RunLongAsync(h, t, m.Sql);
+                Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{m.Sql}");
+                return item;
+            }
+            await Compare(migrate: true);
+            var after = await Compare(migrate: false);
+            Assert.True(after.Class == CompareClass.Identical, string.Join("; ", after.Changes));
+        }
+        finally
+        {
+            await Ok(h, admin, $"DROP DATABASE IF EXISTS {src} CASCADE; DROP DATABASE IF EXISTS {tgt} CASCADE");
+        }
+    }
+
     /// <summary>
     /// OPEN-ITEMS 2026-12-09: a user's NOT VISIBLE column is compared and created with its marker, and a table with only the
     /// implicit rowid key gets the source's explicit key through ALTER PRIMARY KEY (a lone ADD PRIMARY KEY was refused); the

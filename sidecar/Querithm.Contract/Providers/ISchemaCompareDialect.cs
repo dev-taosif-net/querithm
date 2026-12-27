@@ -221,6 +221,14 @@ public interface IRenameScripts
     bool NeedsDropBeforeCreate(ModelModule? existing, ModelModule wanted, int targetMajor);
     string DropModule(ModelModule m);
 
+    /// <summary>
+    /// Whether a routine's text is all of it, so a script may create the routine again from it. DuckDB: not where a macro's
+    /// parameter defaults could not be read; such a macro is left out of the script, with a warning.
+    /// </summary>
+    bool IsWhole(string definition) => true;
+    /// <summary>What to check about a routine that is created again from its text, or null. DuckDB: a macro whose parameters have defaults.</summary>
+    string? CreateAgainNote(string definition) => null;
+
     /// <summary>Renames a table, view, routine, type or sequence; <see cref="NotSupportedException"/> with the reason where the engine cannot.</summary>
     string RenameObject(RefKind kind, string schema, string name, string newName);
 
@@ -243,6 +251,9 @@ public interface ISchemaCompareDialect : IRenameScripts
 
     /// <summary>How the engine compares unquoted names (SQL Server: case-insensitive; PostgreSQL: exact).</summary>
     StringComparer Names { get; }
+
+    /// <summary>How the engine compares column names, where that is not as it compares the others (MySQL: never by case).</summary>
+    StringComparer ColumnNames => Names;
 
     /// <summary>
     /// Phase D2: a database is one schema (MySQL / MariaDB), so two models of different databases compare object by object
@@ -318,6 +329,12 @@ public interface ISchemaCompareDialect : IRenameScripts
     /// </summary>
     bool ReplacesPrimaryKeyInPlace => false;
 
+    /// <summary>
+    /// A computed column whose expression stays takes a rename (its own, or of a column it reads: the server rewrites the
+    /// expression), a nullability and a visibility change in place, so it is not dropped and added again for one. CockroachDB.
+    /// </summary>
+    bool AltersComputedInPlace => false;
+
     /// <summary>The statement that makes <paramref name="to"/> the primary key of <paramref name="t"/>, and what it leaves behind of an explicit old key.</summary>
     (string Sql, string OldKeyNote) ReplacePrimaryKey(ModelTable t, ModelKey to) => throw new NotSupportedException("This engine drops and adds a primary key.");
 
@@ -383,6 +400,13 @@ public interface ISchemaCompareDialect : IRenameScripts
     /// quotes, so it never reads as punctuation), on this engine's own lexer: the saved-file checks read these.
     /// </summary>
     IReadOnlyList<string> CodeTokens(string text);
+
+    /// <summary>
+    /// Whether this argument of a function (counted from 0) is a unit or a type, never a column: DATEPART(year, x) and CONVERT(date, x) on
+    /// SQL Server, CONVERT(x, date) and TIMESTAMPDIFF(DAY, x, y) on MySQL, where INTERVAL x DAY counts as INTERVAL(x, DAY) too.
+    /// EXTRACT(year FROM x) is known without it.
+    /// </summary>
+    bool IsWordArgument(string function, int argument) => false;
 
     /// <summary>
     /// A saved module's script that the engine's classifier splits but that is one statement of the engine's own (a

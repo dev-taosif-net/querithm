@@ -14,8 +14,8 @@ namespace Querithm.Providers.DuckDb;
 /// of the session's database and of its temp catalog; each marker hashes the object's own SQL — a table's with its indexes'
 /// (foreign keys and checks are in the table's SQL), a sequence's without its START (which moves as values are drawn).
 /// Temp objects exist only on the reading connection and are stamped session-local under the schema "temp" (DuckDB resolves
-/// <c>temp.name</c> to its temp catalog). Object ids are stable hashes of (schema, kind, name). Details come from
-/// duckdb_columns and duckdb_constraints in one query each.
+/// <c>temp.name</c> to its temp catalog). Object ids are stable hashes of (schema, kind, name). The columns, constraints and
+/// indexes of the details come from one query (<see cref="PartsQuery"/>).
 /// </summary>
 public sealed class DuckDbMetadata : IMetadataProvider
 {
@@ -23,7 +23,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
     /// <param name="ParamNames">A macro overload's parameter names, in order (<see cref="Params"/> is them as one text).</param>
     /// <param name="ParamTypes">A macro overload's parameter types, null where a parameter has none (DuckDB 1.5: <c>m(a INTEGER, b)</c>).</param>
     internal sealed record Entry(string Schema, string Type, string Name, string? Parent, string? Sql, string? Params, long? Rows, string? Comment = null, string? ColumnComments = null,
-        string[]? ParamNames = null, string?[]? ParamTypes = null);
+        string[]? ParamNames = null, string?[]? ParamTypes = null, string?[]? Defaults = null);
 
     /// <summary>The database (catalog) each connection opened on, read once at open: <c>USE</c> never changes what a snapshot lists.</summary>
     static readonly ConditionalWeakTable<DbConnection, string> Databases = new();
@@ -126,87 +126,70 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return stamps;
     }
 
+    // One statement for all three, because one statement sees one state of the catalog: read one after the other, a table that another tab
+    // renamed away and created again in between came back without its primary key, and nothing read it again, since its marker (its SQL)
+    // was the same. A transaction around three statements would do it too, but makes a CHECKPOINT of another tab fail meanwhile (1.5.6).
+    const string PartsQuery = """
+        SELECT part, schema_, table_, is_view, ord, name_, type_, length_, precision_, scale_, nullable_, default_, comment_, cols, ref_table, ref_cols, unique_, expressions
+          FROM (
+            SELECT 1 AS part, CASE WHEN c.database_name = 'temp' THEN 'temp' ELSE c.schema_name END AS schema_, c.table_name AS table_, v.view_name IS NOT NULL AS is_view,
+                   c.column_index::INTEGER AS ord, c.column_name AS name_, c.data_type AS type_, c.character_maximum_length AS length_, c.numeric_precision AS precision_,
+                   c.numeric_scale AS scale_, c.is_nullable AS nullable_, c.column_default AS default_, c.comment AS comment_
+              FROM duckdb_columns() c
+              LEFT JOIN duckdb_views() v ON v.database_name = c.database_name AND v.schema_name = c.schema_name AND v.view_name = c.table_name
+             WHERE c.database_name IN ($db, 'temp') AND NOT c.internal
+            UNION ALL BY NAME
+            SELECT 2 AS part, CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END AS schema_, table_name AS table_, constraint_index::INTEGER AS ord,
+                   constraint_name AS name_, constraint_type AS type_, constraint_column_names AS cols, referenced_table AS ref_table, referenced_column_names AS ref_cols
+              FROM duckdb_constraints() WHERE database_name IN ($db, 'temp') AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
+            UNION ALL BY NAME
+            SELECT 3 AS part, CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END AS schema_, table_name AS table_, index_name AS name_, is_unique AS unique_, expressions
+              FROM duckdb_indexes() WHERE database_name IN ($db, 'temp'))
+         ORDER BY part, schema_, table_, ord, name_
+        """;
+
     public async Task<MetadataBundle> GetDetailsAsync(DbConnection connection, IReadOnlyList<long> objectIds, CancellationToken ct)
     {
         var wanted = objectIds.ToHashSet();
-        var db = DatabaseOf(connection);
         var columns = new List<ColumnRow>();
-        await using (var cmd = connection.CreateCommand())
-        {
-            cmd.CommandText = $"""
-                SELECT CASE WHEN c.database_name = 'temp' THEN 'temp' ELSE c.schema_name END, c.table_name, v.view_name IS NOT NULL, c.column_index, c.column_name,
-                       c.data_type, c.character_maximum_length, c.numeric_precision, c.numeric_scale, c.is_nullable, c.column_default, c.comment
-                  FROM duckdb_columns() c
-                  LEFT JOIN duckdb_views() v ON v.database_name = c.database_name AND v.schema_name = c.schema_name AND v.view_name = c.table_name
-                 WHERE c.database_name IN ($db, 'temp') AND NOT c.internal
-                 ORDER BY 1, 2, 4
-                """;
-            cmd.Parameters.Add(new DuckDBParameter("db", db));
-            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await r.ReadAsync(ct).ConfigureAwait(false))
-            {
-                var id = IdOf(r.GetString(0), r.GetBoolean(2) ? "view" : "table", r.GetString(1));
-                if (!wanted.Contains(id)) continue;
-                var type = r.GetString(5);
-                // DECIMAL's precision and scale are in its type text; the binary precision of integers is not shown.
-                var isDecimal = type.StartsWith("DECIMAL", StringComparison.OrdinalIgnoreCase);
-                columns.Add(new ColumnRow(id, r.GetInt32(3), r.GetString(4), type, r.IsDBNull(6) ? null : r.GetInt32(6),
-                    isDecimal && !r.IsDBNull(7) ? r.GetInt32(7) : null, isDecimal && !r.IsDBNull(8) ? r.GetInt32(8) : null,
-                    Nullable: r.GetBoolean(9), Identity: false, Computed: false, Default: r.IsDBNull(10) ? null : r.GetString(10),
-                    Comment: r.IsDBNull(11) ? null : r.GetString(11)));
-            }
-        }
-
         var indexes = new List<IndexRow>();
         var fks = new List<FkRow>();
         await using (var cmd = connection.CreateCommand())
         {
-            cmd.CommandText = """
-                SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, table_name, constraint_type, constraint_name, constraint_column_names,
-                       referenced_table, referenced_column_names
-                  FROM duckdb_constraints() WHERE database_name IN ($db, 'temp') AND constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY')
-                 ORDER BY 1, 2, constraint_index
-                """;
-            cmd.Parameters.Add(new DuckDBParameter("db", db));
+            cmd.CommandText = PartsQuery;
+            cmd.Parameters.Add(new DuckDBParameter("db", DatabaseOf(connection)));
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
-                var schema = r.GetString(0);
-                var id = IdOf(schema, "table", r.GetString(1));
+                var (part, schema) = (r.GetInt32(0), r.GetString(1));
+                var id = IdOf(schema, part == 1 && r.GetBoolean(3) ? "view" : "table", r.GetString(2));
                 if (!wanted.Contains(id)) continue;
-                var cols = Strings(r.GetValue(4));
-                switch (r.GetString(2))
+                switch (part)
                 {
-                    case "PRIMARY KEY":
-                        indexes.Add(new IndexRow(id, r.GetString(3), true, true, cols, Constraint: true));
+                    case 1:
+                        var type = r.GetString(6);
+                        // DECIMAL's precision and scale are in its type text; the binary precision of integers is not shown.
+                        var isDecimal = type.StartsWith("DECIMAL", StringComparison.OrdinalIgnoreCase);
+                        columns.Add(new ColumnRow(id, r.GetInt32(4), r.GetString(5), type, r.IsDBNull(7) ? null : r.GetInt32(7),
+                            isDecimal && !r.IsDBNull(8) ? r.GetInt32(8) : null, isDecimal && !r.IsDBNull(9) ? r.GetInt32(9) : null,
+                            Nullable: r.GetBoolean(10), Identity: false, Computed: false, Default: r.IsDBNull(11) ? null : r.GetString(11),
+                            Comment: r.IsDBNull(12) ? null : r.GetString(12)));
                         break;
-                    case "UNIQUE":
-                        indexes.Add(new IndexRow(id, r.GetString(3), true, false, cols, Constraint: true));
+                    case 2 when r.GetString(6) is "PRIMARY KEY" or "UNIQUE":
+                        indexes.Add(new IndexRow(id, r.GetString(5), true, r.GetString(6) == "PRIMARY KEY", Strings(r.GetValue(13)), Constraint: true));
                         break;
-                    case "FOREIGN KEY" when !r.IsDBNull(5):
+                    case 2 when !r.IsDBNull(14):
                         // DuckDB keeps a foreign key inside one schema.
-                        var refs = Strings(r.GetValue(6));
-                        fks.Add(new FkRow(r.GetString(3), id, IdOf(schema, "table", r.GetString(5)),
-                            cols.Select((c, i) => new FkColumnPair { Parent = c, Referenced = i < refs.Length ? refs[i] : "" }).ToArray()));
+                        var refs = Strings(r.GetValue(15));
+                        fks.Add(new FkRow(r.GetString(5), id, IdOf(schema, "table", r.GetString(14)),
+                            Strings(r.GetValue(13)).Select((c, i) => new FkColumnPair { Parent = c, Referenced = i < refs.Length ? refs[i] : "" }).ToArray()));
+                        break;
+                    case 3:
+                        var cols = IndexColumns(r.IsDBNull(17) ? "" : r.GetString(17));
+                        // An expression key part (lower(x)) is never a grid row key.
+                        indexes.Add(new IndexRow(id, r.GetString(5), r.GetBoolean(16), false, cols, NotAKey: cols.Contains("(expression)")));
                         break;
                 }
-            }
-        }
-        await using (var cmd = connection.CreateCommand())
-        {
-            cmd.CommandText = """
-                SELECT CASE WHEN database_name = 'temp' THEN 'temp' ELSE schema_name END, table_name, index_name, is_unique, expressions
-                  FROM duckdb_indexes() WHERE database_name IN ($db, 'temp') ORDER BY 1, 2, 3
-                """;
-            cmd.Parameters.Add(new DuckDBParameter("db", db));
-            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
-            while (await r.ReadAsync(ct).ConfigureAwait(false))
-            {
-                var id = IdOf(r.GetString(0), "table", r.GetString(1));
-                if (!wanted.Contains(id)) continue;
-                var cols = IndexColumns(r.IsDBNull(4) ? "" : r.GetString(4));
-                // An expression key part (lower(x)) is never a grid row key.
-                indexes.Add(new IndexRow(id, r.GetString(2), r.GetBoolean(3), false, cols, NotAKey: cols.Contains("(expression)")));
             }
         }
 
@@ -257,10 +240,11 @@ public sealed class DuckDbMetadata : IMetadataProvider
     /// <summary>
     /// A macro's CREATE statement from every overload's parameters (with their types where the overload has them) and body:
     /// DuckDB stores only the bodies, one catalog row per overload. Parameter defaults are not in the catalog (DuckDB 1.5.6:
-    /// <c>m(a, b := 5)</c> lists <c>a, b</c>), so they cannot be written back: see docs/OPEN-ITEMS.md.
+    /// <c>m(a, b := 5)</c> lists <c>a, b</c>): <see cref="WithDefaultsAsync"/> reads them, and where it could not the text says so.
     /// </summary>
     static string MacroSql(IReadOnlyList<Entry> overloads)
     {
+        var unknown = overloads.Any(o => o.Defaults == null && o.ParamNames is not { Length: 0 }) ? DefaultsUnknown + "\n" : "";
         var e = overloads[0];
         var table = e.Type == "table_macro" ? "TABLE " : "";
         // Several overloads: each body in parentheses, or a table macro's SELECT would run on into the next overload (1.5.6: a parser error).
@@ -268,7 +252,81 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var bodies = overloads.Select(o => $"({Parameters(o)}) AS {table}{(several ? $"({o.Sql})" : o.Sql)}");
         // A temp macro: DuckDB takes the "temp" catalog only with TEMP ("Only TEMPORARY table names can use the \"temp\" catalog").
         var name = e.Schema == "temp" ? $"TEMP MACRO {DuckDbTokenizer.Quote(e.Name)}" : $"MACRO {DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}";
-        return $"CREATE {name}{string.Join(", ", bodies)};";
+        return $"{unknown}CREATE {name}{string.Join(", ", bodies)};";
+    }
+
+    /// <summary>The first line of a macro's text whose parameter defaults could not be read; without it the text is the whole macro.</summary>
+    internal const string DefaultsUnknown = "-- DuckDB did not say whether this macro's parameters have defaults (b := 5): add them before you create it again.";
+
+    /// <summary>
+    /// The overloads with their parameter defaults. No catalog view of DuckDB 1.5.6 has them, but the binder names every
+    /// overload in the error of a call that fits none ("Candidate macros: m(a, b := 5)"), so such a call is bound here, by EXPLAIN,
+    /// which runs nothing. A bind error does not end an open transaction (measured). A default is a constant by then, written as
+    /// EXPORT DATABASE writes it: the value is exact, a type given by hand is not (<c>5::BIGINT</c> comes back as <c>5</c>).
+    /// </summary>
+    static async Task<IReadOnlyList<Entry>> WithDefaultsAsync(DbConnection c, IReadOnlyList<Entry> overloads, CancellationToken ct)
+    {
+        if (overloads.Any(o => o.ParamNames == null) || overloads.All(o => o.ParamNames!.Length == 0)) return overloads;
+        var e = overloads[0];
+        var call = $"{DuckDbTokenizer.Quote(e.Schema)}.{DuckDbTokenizer.Quote(e.Name)}(\"querithm: no such parameter\" := NULL)";
+        await using var cmd = c.CreateCommand();
+        cmd.CommandText = e.Type == "table_macro" ? $"EXPLAIN SELECT * FROM {call}" : $"EXPLAIN SELECT {call}";
+        string message;
+        try
+        {
+            await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            return overloads;
+        }
+        catch (DuckDBException ex)
+        {
+            ct.ThrowIfCancellationRequested();
+            message = ex.Message;
+        }
+        return Defaults(message, overloads) is { } read ? [.. overloads.Select((o, i) => o with { Defaults = read[i] })] : overloads;
+    }
+
+    /// <summary>
+    /// Each overload's defaults (null for a parameter without one) from the binder's error: one line per overload, in the
+    /// catalog's order, its names and types as the catalog has them, a default's end found on tokens. Null when anything is not as
+    /// expected: then nothing is known, rather than half.
+    /// </summary>
+    internal static string?[][]? Defaults(string message, IReadOnlyList<Entry> overloads)
+    {
+        const string head = "\nCandidate macros:";
+        var at = message.IndexOf(head, StringComparison.Ordinal);
+        if (at < 0) return null;
+        at += head.Length;
+        bool Take(string text)
+        {
+            if (string.CompareOrdinal(message, at, text, 0, text.Length) != 0) return false;
+            at += text.Length;
+            return true;
+        }
+        var all = new string?[overloads.Count][];
+        for (var o = 0; o < all.Length; o++)
+        {
+            var (names, types) = (overloads[o].ParamNames ?? [], overloads[o].ParamTypes);
+            all[o] = new string?[names.Length];
+            if (!Take($"\n\t{overloads[o].Name}(")) return null;
+            for (var i = 0; i < names.Length; i++)
+            {
+                if ((i > 0 && !Take(", ")) || !Take(names[i])) return null;
+                if (types != null && i < types.Length && !string.IsNullOrEmpty(types[i]) && !Take($" {types[i]}")) return null;
+                if (!Take(" := ")) continue;
+                var (depth, end) = (0, -1);
+                foreach (var t in DuckDbTokenizer.Tokenize(message[at..]))
+                {
+                    if (depth == 0 && t.Text is "," or ")") { end = t.Offset; break; }
+                    if (t.Text is "(" or "[" or "{") depth++;
+                    else if (t.Text is ")" or "]" or "}") depth--;
+                }
+                if (end <= 0) return null;
+                all[o][i] = message.Substring(at, end).Trim();
+                at += end;
+            }
+            if (!Take(")")) return null;
+        }
+        return at == message.Length || message[at] == '\n' ? all : null;
     }
 
     /// <summary>One overload's parameter list: each name (quoted where it is not a plain lower-case word) and its type, if any.</summary>
@@ -279,7 +337,8 @@ public sealed class DuckDbMetadata : IMetadataProvider
         {
             // Lower case and not reserved (a parameter named "order" must be quoted); anything else quoted.
             var name = n.All(c => !char.IsAsciiLetterUpper(c)) && DuckDbLanguageService.IsPlainName(n) ? n : DuckDbTokenizer.Quote(n);
-            return o.ParamTypes is { } types && i < types.Length && !string.IsNullOrEmpty(types[i]) ? $"{name} {types[i]}" : name;
+            var typed = o.ParamTypes is { } types && i < types.Length && !string.IsNullOrEmpty(types[i]) ? $"{name} {types[i]}" : name;
+            return o.Defaults?[i] is { } value ? $"{typed} := {value}" : typed;
         }));
     }
 
@@ -291,9 +350,6 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var all = entries.Where(x => x.Type == e.Type && IdOf(x.Schema, x.Type, x.Name) == id).ToList();
         return all.Count > 0 ? all : [e];
     }
-
-    internal static string? SqlOf(Entry e, IEnumerable<Entry> entries) =>
-        e.Type switch { "macro" or "table_macro" => MacroSql(OverloadsOf(e, entries)), "type" => null, _ => e.Sql };
 
     /// <summary>
     /// A user type's CREATE statement: an ENUM from its labels; any other type from the logical type DuckDB resolves it to
@@ -322,8 +378,12 @@ public sealed class DuckDbMetadata : IMetadataProvider
         return $"CREATE TYPE {name} AS {Convert.ToString(await t.ExecuteScalarAsync(ct).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture)};";
     }
 
-    internal static async Task<string?> DefinitionOf(DbConnection c, Entry e, IEnumerable<Entry> entries, CancellationToken ct) =>
-        e.Type == "type" ? await TypeSqlAsync(c, e, ct).ConfigureAwait(false) : SqlOf(e, entries);
+    internal static async Task<string?> DefinitionOf(DbConnection c, Entry e, IEnumerable<Entry> entries, CancellationToken ct) => e.Type switch
+    {
+        "type" => await TypeSqlAsync(c, e, ct).ConfigureAwait(false),
+        "macro" or "table_macro" => MacroSql(await WithDefaultsAsync(c, OverloadsOf(e, entries), ct).ConfigureAwait(false)),
+        _ => e.Sql,
+    };
 
     public async Task<string?> GetDefinitionAsync(DbConnection connection, ObjectRef obj, CancellationToken ct)
     {
@@ -338,7 +398,7 @@ public sealed class DuckDbMetadata : IMetadataProvider
         var wanted = objectIds.ToHashSet();
         var list = new List<(long Id, string? Definition)>();
         var entries = await ReadSchemaAsync(connection, ct).ConfigureAwait(false);
-        // One definition per object: a macro's covers every overload (SqlOf), not only the first row's. Grouped once, so
+        // One definition per object: a macro's covers every overload (MacroSql), not only the first row's. Grouped once, so
         // each macro's overloads are looked up in its own group, not in every row.
         foreach (var g in entries.Where(e => e.Type != "index").GroupBy(e => IdOf(e.Schema, e.Type, e.Name)))
             if (wanted.Contains(g.Key)) list.Add((g.Key, await DefinitionOf(connection, g.First(), g, ct).ConfigureAwait(false)));

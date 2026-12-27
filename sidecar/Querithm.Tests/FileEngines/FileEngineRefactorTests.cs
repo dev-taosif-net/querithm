@@ -32,6 +32,7 @@ public class FileEngineRefactorTests
         INSERT INTO customers VALUES (1, 'a');
         """;
 
+    static string Str(RecordBatch b) => ((StringArray)b.Column(0)).GetString(0);
     static long Long(RecordBatch b, int column = 0) => b.Column(column) switch
     {
         Int64Array i => i.GetValue(0)!.Value,
@@ -194,7 +195,7 @@ public class FileEngineRefactorTests
     }
 
     [Fact]
-    public async Task Duckdb_renames_a_table_recreates_its_views_and_leaves_its_macros_with_a_warning()
+    public async Task Duckdb_renames_a_table_and_creates_its_views_and_macros_again()
     {
         var (h, sid) = await DuckDbAsync();
         await using var _ = h;
@@ -204,14 +205,10 @@ public class FileEngineRefactorTests
         });
         Assert.Contains("ALTER TABLE \"main\".\"orders\" RENAME TO \"sales\";", preview.Sql);
         Assert.Contains("CREATE OR REPLACE VIEW", preview.Sql);
-        // Review of slice 1b: DuckDB gives no parameter defaults back, so a macro is not rebuilt; the preview names it.
-        Assert.DoesNotContain("MACRO", preview.Sql);
-        Assert.Contains(preview.Warnings, w => w.Contains("main.big_count reads the old name") && w.Contains("parameter defaults"));
-        var macro = Assert.Single(preview.Objects, o => o.Object.Name == "big_count");
-        Assert.Contains("FROM sales", macro.After);
-        // Review of slice 1b: the dialog shows a left-out macro without hit checkboxes (they would change nothing).
-        Assert.True(macro.NotInScript);
-        Assert.All(preview.Objects.Where(o => o.Object.Kind == ObjectKind.View), o => Assert.False(o.NotInScript));
+        Assert.Contains("CREATE OR REPLACE MACRO \"main\".\"big_count\"(lim)", preview.Sql);
+        Assert.Contains("FROM sales", Assert.Single(preview.Objects, o => o.Object.Name == "big_count").After);
+        Assert.All(preview.Objects, o => Assert.False(o.NotInScript));
+        Assert.DoesNotContain(preview.Warnings, w => w.Contains("big_count", StringComparison.Ordinal)); // no defaults: nothing to check
         // A primary key alone does not block the rename: no index line (review of slice 1b).
         Assert.DoesNotContain(preview.Warnings, w => w.Contains("index"));
         var (done, _, id) = await h.RunAsync(sid, preview.Sql);
@@ -220,27 +217,120 @@ public class FileEngineRefactorTests
         Assert.True(check.Error == null, check.Error?.Message);
         Assert.Equal(1, Long(batches[0]));
         Assert.Equal(20, Long(batches[1]));
-        // As the warning says, the macro fails until the user creates it again.
-        Assert.NotNull((await h.RunAsync(sid, "SELECT big_count(1)")).Item1.Error);
+        var (calls, counted, _) = await h.RunAsync(sid, "SELECT big_count(1)");
+        Assert.True(calls.Error == null, calls.Error?.Message);
+        Assert.Equal(2, Long(counted[0]));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-06: a rename left every macro that names the old name broken, because the catalog has no parameter
+    /// defaults. The binder's error names them, so the script creates the macros again: before the views that call them (DuckDB
+    /// checks a macro when such a view is created), every overload with its defaults.
+    /// </summary>
     [Fact]
-    public async Task Duckdb_refuses_a_rename_where_a_recreated_view_calls_a_left_out_macro()
+    public async Task Duckdb_a_renamed_tables_macros_keep_their_overloads_and_defaults()
     {
-        // Review 1b rounds 2–3: DuckDB checks the macros a view calls when the view is created again, so the view would
-        // fail; rebuilding the macro could drop its defaults or other overloads. The preview refuses with the reason.
-        var (h, sid) = await DuckDbAsync("CREATE VIEW v_calls AS SELECT big_count(1) AS n, id FROM orders;");
+        var (h, sid) = await DuckDbAsync("""
+            CREATE MACRO order_sum(lim := 1) AS (SELECT sum(amount) FROM orders WHERE amount > lim),
+                                  (lim, "Cap", tag := 'a, b := (1)', day := DATE '2026-01-02') AS (SELECT sum(amount) || tag || day FROM orders WHERE amount BETWEEN lim AND "Cap");
+            CREATE MACRO big_rows(lim := 5) AS TABLE SELECT id, amount FROM orders WHERE amount > lim;
+            CREATE MACRO outer_sum(x := 2) AS order_sum(x) + 0 * (SELECT count(*) FROM orders);
+            CREATE VIEW v_calls AS SELECT big_count(1) AS n, order_sum() AS s, outer_sum() AS o, id FROM orders;
+            """);
         await using var _ = h;
-        var ex = await Assert.ThrowsAsync<QuerithmException>(() => h.Rpc.RefactorPreviewRename(new RenameParams
+        const string ask = "SELECT concat_ws('/', order_sum(), order_sum(0, 100), order_sum(0, 100, tag := '!'), outer_sum(), (SELECT count(*) FROM big_rows()), (SELECT max(n + s + o) FROM v_calls))";
+        var (first, before, _) = await h.RunAsync(sid, ask);
+        Assert.True(first.Error == null, first.Error?.Message);
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
         {
             SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = "main", Name = "orders" }, NewName = "sales",
-        }));
-        Assert.Equal("refactorUnsupported", ex.Code);
-        Assert.Contains("main.v_calls calls the macro main.big_count", ex.Message);
-        // Nothing changed.
-        var (check, batches, _) = await h.RunAsync(sid, "SELECT max(n) FROM v_calls");
-        Assert.True(check.Error == null, check.Error?.Message);
-        Assert.Equal(2, Long(batches[0]));
+        });
+        Assert.All(preview.Objects, o => Assert.False(o.NotInScript));
+        Assert.Contains("\"order_sum\"(lim := 1) AS", preview.Sql);
+        Assert.Contains("(lim, \"Cap\", tag := 'a, b := (1)', day := '2026-01-02'::DATE) AS", preview.Sql);
+        // Each default is shown to the user, with what DuckDB cannot say about it.
+        Assert.Contains(preview.Warnings, w => w.StartsWith("main.order_sum is created again: its defaults are the values DuckDB gives (lim := 1, tag := 'a, b := (1)', day := '2026-01-02'::DATE);", StringComparison.Ordinal));
+        Assert.Contains(preview.Warnings, w => w.StartsWith("main.big_rows is created again: its defaults are the values DuckDB gives (lim := 5);", StringComparison.Ordinal));
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+        var (last, after, _) = await h.RunAsync(sid, ask);
+        Assert.True(last.Error == null, last.Error?.Message);
+        Assert.Equal(Str(before[0]), Str(after[0]));
+        Assert.NotNull((await h.RunAsync(sid, "SELECT count(*) FROM orders")).Item1.Error); // the old name is gone
+    }
+
+    /// <summary>A default that alone changed moves no marker (no catalog view has it), so the cached text still has the old one.</summary>
+    [Fact]
+    public async Task Duckdb_a_rename_never_brings_an_old_default_back()
+    {
+        var (h, sid) = await DuckDbAsync("CREATE MACRO over_lim(lim := 5) AS (SELECT count(*) FROM orders WHERE amount > lim);");
+        await using var _ = h;
+        Task<RenamePreviewResult> Preview() => h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = "main", Name = "orders" }, NewName = "sales",
+        });
+        Assert.Contains("(lim := 5) AS", (await Preview()).Sql);
+        Assert.Null((await h.RunAsync(sid, "CREATE OR REPLACE MACRO over_lim(lim := 6) AS (SELECT count(*) FROM orders WHERE amount > lim)")).Item1.Error);
+        var now = await Preview();
+        Assert.Contains("(lim := 6) AS", now.Sql);
+        Assert.DoesNotContain("lim := 5", now.Sql);
+        // One that is gone is not created again, whatever the snapshot still lists.
+        Assert.Null((await h.RunAsync(sid, "DROP MACRO over_lim")).Item1.Error);
+        Assert.DoesNotContain("over_lim", (await Preview()).Sql);
+    }
+
+    /// <summary>A table macro is a view with parameters: what reads it names its output columns, so they keep their names.</summary>
+    [Fact]
+    public async Task Duckdb_a_table_macro_keeps_its_output_column_through_a_column_rename()
+    {
+        var (h, sid) = await DuckDbAsync("CREATE MACRO big_rows(lim := 5) AS TABLE SELECT id, amount FROM orders WHERE amount > lim;");
+        await using var _ = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = "orders", Column = "amount" }, NewName = "total",
+        });
+        var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+        Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+        var (check, batches, _) = await h.RunAsync(sid, "SELECT count(amount) FROM big_rows()");
+        Assert.True(check.Error == null, $"{check.Error?.Message}\n{preview.Sql}");
+        Assert.Equal(1, Long(batches[0]));
+    }
+
+    /// <summary>
+    /// The catalog writes a lambda in brackets of its own. Its parameter was taken for the column there: renamed to the name of the
+    /// inner one, the view ran on and answered something else. An arrow that reads JSON names the column, whatever is right of it.
+    /// </summary>
+    [Fact]
+    public async Task Duckdb_a_column_rename_leaves_lambda_parameters_and_follows_json_arrows()
+    {
+        var (h, sid) = await DuckDbAsync("""
+            CREATE TABLE lam (x INTEGER, l INTEGER[], k VARCHAR);
+            INSERT INTO lam VALUES (7, [1, 2, 3], 'a');
+            CREATE VIEW v_nested AS SELECT CAST(list_transform(l, x -> list_transform(l, y -> x * 10 + y)) AS VARCHAR) AS r FROM lam;
+            CREATE VIEW v_two AS SELECT CAST(list_reduce(l, (x, y) -> x - y) AS VARCHAR) AS r FROM lam;
+            CREATE TABLE docs (doc JSON, k VARCHAR);
+            INSERT INTO docs VALUES ('{"a": 5}', 'a');
+            CREATE VIEW v_json AS SELECT CAST(doc -> k AS VARCHAR) AS r, coalesce(doc -> k, '0') AS c FROM docs;
+            """);
+        await using var _ = h;
+        async Task<string[]> Answers()
+        {
+            var (run, batches, _) = await h.RunAsync(sid, "SELECT r FROM v_nested UNION ALL SELECT r FROM v_two UNION ALL SELECT r FROM v_json");
+            Assert.True(run.Error == null, run.Error?.Message);
+            return [.. batches.SelectMany(b => Enumerable.Range(0, b.Length).Select(i => ((Apache.Arrow.StringArray)b.Column(0)).GetString(i)))];
+        }
+        var before = await Answers();
+        Assert.Equal(["[[11, 12, 13], [21, 22, 23], [31, 32, 33]]", "-4", "5"], before);
+        async Task<RenamePreviewResult> Rename(string table, string column, string to)
+        {
+            var preview = await h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Column, Schema = "main", Name = table, Column = column }, NewName = to });
+            var (done, _, id) = await h.RunAsync(sid, preview.Sql);
+            Assert.True(done.Error == null, $"{done.Error?.Message}\n{string.Join("\n", h.Messages(id))}\n{preview.Sql}");
+            Assert.Equal(before, await Answers());
+            return preview;
+        }
+        Assert.DoesNotContain((await Rename("lam", "x", "y")).Objects, o => o.Object.Name is "v_nested" or "v_two");
+        Assert.Contains((await Rename("docs", "doc", "body")).Objects, o => o.Object.Name == "v_json");
     }
 
     [Fact]
@@ -336,7 +426,7 @@ public class FileEngineRefactorTests
     }
 
     [Fact]
-    public async Task Duckdb_a_preview_shows_every_overload_of_a_left_out_macro()
+    public async Task Duckdb_a_preview_shows_every_overload_of_a_macro()
     {
         // Review of slice 1b: the definition held one overload only (GetDefinitionsAsync's DistinctBy).
         var (h, sid) = await DuckDbAsync("""
@@ -349,17 +439,15 @@ public class FileEngineRefactorTests
             SessionId = sid, Target = new RefactorTarget { Kind = RefactorKind.Table, Schema = "main", Name = "orders" }, NewName = "sales",
         });
         var macro = Assert.Single(preview.Objects, o => o.Object.Name == "order_sum");
-        Assert.True(macro.NotInScript);
+        Assert.False(macro.NotInScript);
         Assert.Contains("(lim) AS ((SELECT sum(amount) FROM sales", macro.After);
         Assert.Contains("(lim, cap) AS ((SELECT sum(amount) FROM sales", macro.After);
         Assert.Equal(2, macro.Hits.Length);
     }
 
     [Fact]
-    public async Task Duckdb_a_macro_with_only_possible_hits_is_left_out_and_not_counted_for_ticking()
+    public async Task Duckdb_a_macro_with_only_possible_hits_is_in_the_script_only_when_they_are_ticked()
     {
-        // Review of 2026-12-07: "not in the script" follows the kind, not the ticks; its possible hits have no checkbox, so
-        // the line that asks to tick possible references does not count them.
         var (h, sid) = await DuckDbAsync("CREATE MACRO poss() AS TABLE (WITH c AS (SELECT * FROM range(3)) SELECT amount FROM orders, c);"); // c's columns are unknown: possible
         await using var _ = h;
         var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
@@ -368,9 +456,9 @@ public class FileEngineRefactorTests
         });
         var macro = Assert.Single(preview.Objects, o => o.Object.Name == "poss");
         Assert.All(macro.Hits, x => Assert.Equal(UsageConfidence.Possible, x.Confidence));
-        Assert.True(macro.NotInScript);
-        Assert.DoesNotContain(preview.Warnings, w => w.Contains("possible reference(s) are left"));
-        Assert.Contains(preview.Warnings, w => w.StartsWith("main.poss may read the old name"));
+        Assert.False(macro.NotInScript);
+        Assert.DoesNotContain("\"poss\"", preview.Sql);
+        Assert.Contains(preview.Warnings, w => w.Contains("possible reference(s) are left"));
     }
 
     [Fact]

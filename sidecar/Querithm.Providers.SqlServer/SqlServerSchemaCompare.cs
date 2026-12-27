@@ -314,6 +314,11 @@ public sealed class SqlServerSchemaCompare : ISchemaCompareDialect
         };
     }
 
+    static readonly HashSet<string> WordFirst = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "DATEPART", "DATENAME", "DATEADD", "DATEDIFF", "DATEDIFF_BIG", "DATETRUNC", "DATE_BUCKET", "CONVERT", "TRY_CONVERT",
+    };
+    public bool IsWordArgument(string function, int argument) => argument == 0 && WordFirst.Contains(function);
     public IReadOnlyList<string> CodeTokens(string text) => Tokens(text).Where(t => !Trivia(t)).Select(t => t.Text).ToList();
 
     /// <summary>Wrap ends every step with GO on a line of its own.</summary>

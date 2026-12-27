@@ -117,6 +117,16 @@ public sealed class RenamedObjectDefinitionTests
             await Ok(h, sid, $"ALTER FUNCTION {s}.f(INT8) RENAME TO f_old");
             var e = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => Read(h, sid, s, "f", ObjectKind.Func, first));
             Assert.Equal("noDefinition", e.Code);
+
+            // OPEN-ITEMS 2026-12-15: dropped and made again beside the other overload, as Apply on a tab with a DROP and a CREATE
+            // does. The next snapshot has one id more of that name, and it reads the new text: what the tab is bound to then.
+            var second = routines.Single(id => id != first);
+            await Ok(h, sid, $"DROP FUNCTION {s}.f_old(INT8)");
+            await Ok(h, sid, $"CREATE FUNCTION {s}.f(a INT8) RETURNS INT8 LANGUAGE SQL AS 'SELECT 3'");
+            var now = (await Objects(h, p, database)).Where(o => o.Schema == s && o.Name == "f").Select(o => o.Id).ToArray();
+            Assert.Contains(second, now);
+            Assert.DoesNotContain(first, now);
+            Assert.Contains("SELECT 3", (await Read(h, sid, s, "f", ObjectKind.Func, Assert.Single(now, id => id != second))).Sql);
         }
         finally { await Ok(h, sid, $"DROP SCHEMA {s} CASCADE"); }
     }

@@ -227,7 +227,8 @@ public static class KeyComparers
     /// (PostgreSQL), "Z", "UTC" or "GMT". Without an offset the label is taken as UTC. Null with the reason when the text
     /// names a time zone region (Oracle's "Europe/Paris"): its offset on that day is not in the text.
     /// </summary>
-    internal static bool TryInstantTicks(string s, out long ticks, out string? why)
+    /// <param name="julian">Both sides count days as Oracle does (<see cref="Shift"/>).</param>
+    internal static bool TryInstantTicks(string s, out long ticks, out string? why, bool julian = false)
     {
         ticks = 0;
         why = null;
@@ -237,14 +238,14 @@ public static class KeyComparers
         {
             // "label time tail": the tail is an offset or a region.
             var (label, tail) = (t[..space], t[(space + 1)..]);
-            if (OffsetSeconds(tail) is { } m) return TryTicks(label, out var local) && Shift(local, m, out ticks);
+            if (OffsetSeconds(tail) is { } m) return TryTicks(label, out var local) && Shift(local, m, julian, out ticks);
             if (tail.Any(char.IsAsciiLetter) && tail is not ("BC" or "AD") && TryTicks(label, out _))
             {
                 why = $"its time zone is a region ({(tail.Length > 40 ? tail[..40] + "…" : tail)}), whose offset on that day the text does not give: key on SYS_EXTRACT_UTC(column) in a custom query";
                 return false;
             }
         }
-        if (TryShifted(t, out ticks)) return true;
+        if (TryShifted(t, out ticks, julian)) return true;
         if (TryTicks(t, out var utc)) { ticks = utc; return true; }
         if (TryOffset(t, out var o)) return FromLabel(o.UtcDateTime.Year, o.UtcDateTime.Month, o.UtcDateTime.Day, o.UtcDateTime.TimeOfDay.Ticks, out ticks);
         return false;
@@ -255,27 +256,32 @@ public static class KeyComparers
     /// <see cref="DateTime"/> range: the first and last days of the calendar shift like any other). One offset after a plain
     /// label: text with more of them is no date.
     /// </summary>
-    static bool TryShifted(string t, out long ticks)
+    static bool TryShifted(string t, out long ticks, bool julian = false)
     {
         ticks = 0;
         var space = t.LastIndexOf(' ');
         if (space > 0 && t.IndexOf(' ') != space && OffsetSeconds(t[(space + 1)..]) is { } m && TryLabelTicks(t[..space], out var local))
-            return Shift(local, m, out ticks);
+            return Shift(local, m, julian, out ticks);
         var sign = Math.Max(t.LastIndexOf('+'), t.LastIndexOf('-'));
-        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryLabelTicks(t[..sign], out var pl)) return Shift(pl, pm, out ticks);
+        if (sign > 10 && OffsetSeconds(t[sign..]) is { } pm && TryLabelTicks(t[..sign], out var pl)) return Shift(pl, pm, julian, out ticks);
         if (t.Length > 1 && t.EndsWith('Z') && TryLabelTicks(t[..^1], out var z)) { ticks = z; return true; }
         return false;
     }
 
     /// <summary>
     /// The label's instant: the label's number minus the offset. Across the 1582 switch this is the proleptic arithmetic
-    /// SQL Server and PostgreSQL use (labels 1582-10-05…14 are days of their own); Oracle, whose day after 1582-10-04 is
-    /// 1582-10-15, orders an offset key within hours of the switch differently, and such a compare stops as out of order
-    /// rather than pair rows wrongly (Core cannot tell the engines' calendars apart here; OPEN-ITEMS).
+    /// SQL Server and PostgreSQL use (labels 1582-10-05…14 are days of their own). With <paramref name="julian"/>, Oracle on
+    /// both sides, the day after 1582-10-04 is 1582-10-15: an offset that crosses the switch steps over the ten days between,
+    /// so 1582-10-15 02:00 +05:00 is 1582-10-04 21:00 UTC, as the server orders it. Between Oracle and another engine such keys
+    /// have two orders, and the compare stops as out of order rather than pair rows wrongly.
     /// </summary>
-    static bool Shift(long local, int offsetSeconds, out long ticks)
+    static bool Shift(long local, int offsetSeconds, bool julian, out long ticks)
     {
         ticks = local - offsetSeconds * TimeSpan.TicksPerSecond;
+        if (!julian) return true;
+        const long skipped = 10 * TimeSpan.TicksPerDay; // the labels 1582-10-05…14, which have numbers here
+        if (local >= GregorianStartTicks && ticks < GregorianStartTicks) ticks -= skipped;
+        else if (local < GregorianStartTicks - skipped && ticks >= GregorianStartTicks - skipped) ticks += skipped;
         return true;
     }
 
@@ -390,7 +396,7 @@ public static class KeyComparers
     /// A key part normalised once per row, so the merge compares values, not text. <paramref name="partner"/> is the other
     /// side's kind of this key column: a <see cref="ValueKind.Dynamic"/> value meets a typed partner as that type.
     /// </summary>
-    public static IComparable Normalize(ValueKind kind, string text, bool padded, string column, ValueKind partner = ValueKind.Dynamic)
+    public static IComparable Normalize(ValueKind kind, string text, bool padded, string column, ValueKind partner = ValueKind.Dynamic, bool julian = false)
     {
         switch (kind)
         {
@@ -409,7 +415,7 @@ public static class KeyComparers
             case ValueKind.Date or ValueKind.DateTime:
                 return TryTicks(text, out var dt) ? dt : throw Bad(column, text, "a date/time");
             case ValueKind.DateTimeOffset:
-                return TryInstantTicks(text, out var o, out var why) ? o
+                return TryInstantTicks(text, out var o, out var why, julian) ? o
                     : why != null ? throw new QuerithmException("compareKey", $"Key column {column} cannot be compared: {why}.")
                     : throw Bad(column, text, "a date/time with offset");
             case ValueKind.Time:
@@ -497,7 +503,8 @@ public static class KeyComparers
     }
 
     /// <summary>Non-key values: equal after normalising the type's text form (scale, case of hex, padding, tolerance).</summary>
-    public static bool ValuesEqual(ValueKind ks, ValueKind kt, string? a, string? b, DataCompareOptions o)
+    /// <param name="julian">Both sides count days as Oracle does (<see cref="Shift"/>).</param>
+    public static bool ValuesEqual(ValueKind ks, ValueKind kt, string? a, string? b, DataCompareOptions o, bool julian = false)
     {
         if (a == null || b == null) return a == null && b == null;
         // A dynamic (SQLite) value carries its class tag: its text equals a typed value's only once decoded.
@@ -522,7 +529,7 @@ public static class KeyComparers
             return Guid.TryParse(a, out var p) && Guid.TryParse(b, out var q) ? p == q : string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
         if (ks == ValueKind.Binary || kt == ValueKind.Binary) return Hex(a) == Hex(b);
         if (ks == ValueKind.DateTimeOffset || kt == ValueKind.DateTimeOffset)
-            return TryInstantTicks(a, out var p, out _) && TryInstantTicks(b, out var q, out _) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
+            return TryInstantTicks(a, out var p, out _, julian) && TryInstantTicks(b, out var q, out _, julian) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (fs == "datetime" && ft == "datetime")
             return TryTicks(a, out var p) && TryTicks(b, out var q) && Math.Abs(TimeSpan.FromTicks(p - q).TotalMilliseconds) <= o.TimeToleranceMs;
         if (ks == ValueKind.Time && kt == ValueKind.Time)

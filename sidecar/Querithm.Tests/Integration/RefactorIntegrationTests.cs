@@ -220,6 +220,23 @@ public class RefactorIntegrationTests
         }
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-15: ALTER VIEW was written for a materialized view, which PostgreSQL refuses.</summary>
+    [IntegrationFact]
+    public async Task A_materialized_view_is_renamed_on_PostgreSQL()
+    {
+        var (h, _, sid) = await SetupAsync("pg", "DROP MATERIALIZED VIEW IF EXISTS q_rf_mv; DROP MATERIALIZED VIEW IF EXISTS q_rf_mv2; CREATE MATERIALIZED VIEW q_rf_mv AS SELECT id FROM q_rf;");
+        await using var _h = h;
+        var (refused, _, _) = await h.RunAsync(sid, "ALTER VIEW q_rf_mv RENAME TO q_rf_mv2;");
+        Assert.Contains("is not a view", refused.Error?.Message);
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams
+        {
+            SessionId = sid, Database = Db, Target = new RefactorTarget { Kind = RefactorKind.View, Schema = "public", Name = "q_rf_mv" }, NewName = "q_rf_mv2",
+        });
+        await Ok(h, sid, preview.Sql);
+        Assert.Equal(1, await Scalar(h, sid, "SELECT count(*)::int FROM q_rf_mv2"));
+        await Ok(h, sid, "DROP MATERIALIZED VIEW q_rf_mv2;");
+    }
+
     [IntegrationTheory, MemberData(nameof(Engines))]
     public async Task Dependent_modules_are_dropped_and_recreated_in_dependency_order(string engine)
     {
@@ -253,6 +270,24 @@ public class RefactorIntegrationTests
         // Every engine keeps a view's output name (SQL Server writes `placed_on AS order_date`), so readers keep working.
         var probe = engine == "mssql" ? "SELECT order_date, d2 FROM dbo.q_rf_zvw; SELECT order_date FROM dbo.q_rf_avw;" : "SELECT order_date, d2 FROM q_rf_zvw; SELECT order_date FROM q_rf_avw;";
         await Ok(h, sid, probe);
+    }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-07: a view that reads the renamed column of another view. SQL Server creates the inner view again with
+    /// `placed_on AS order_date`, so the outer one, which the script does not touch, answers as before.
+    /// </summary>
+    [IntegrationTheory, MemberData(nameof(Engines))]
+    public async Task A_view_on_a_view_that_reads_the_renamed_column_answers_as_before(string engine)
+    {
+        var dbo = engine == "mssql" ? "dbo." : "";
+        var go = engine == "mssql" ? "\nGO" : ";";
+        var (h, _, sid) = await SetupAsync(engine, $"CREATE VIEW {dbo}q_rf_zvw AS SELECT id, order_date FROM {dbo}q_rf WHERE id > 0{go}\nCREATE VIEW {dbo}q_rf_avw AS SELECT z.order_date, z.id FROM {dbo}q_rf_zvw z{go}\n");
+        await using var _h = h;
+        var preview = await h.Rpc.RefactorPreviewRename(new RenameParams { SessionId = sid, Database = Db, Target = Column(engine), NewName = "placed_on" });
+        if (engine == "mssql") Assert.Contains("placed_on AS order_date FROM dbo.q_rf WHERE", preview.Objects.Single(o => o.Object.Name == "q_rf_zvw").After);
+        await Ok(h, sid, preview.Sql);
+        Assert.Equal(1, await Scalar(h, sid, engine == "mssql"
+            ? "SELECT COUNT(*) FROM dbo.q_rf_avw WHERE order_date = '2026-10-21'" : "SELECT count(*)::int FROM q_rf_avw WHERE order_date = '2026-10-21'"));
     }
 
     /// <summary>

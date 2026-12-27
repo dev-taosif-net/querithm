@@ -14,10 +14,11 @@ namespace Querithm.Intelligence.PgSql.Structure;
 /// <para>
 /// SQLite's triggers (<c>CREATE TRIGGER … ON t … BEGIN …; END</c>) reference their table, the UPDATE OF columns, and
 /// NEW.col / OLD.col of their table in WHEN and the body. A DuckDB macro's parameters are bare names in its body, so a
-/// column of the same name there is only "possible".
+/// column of the same name there is only "possible". A lambda's parameter (<c>list_transform(l, x -> x + 1)</c>) hides a
+/// column of its name in the lambda.
 /// </para>
 /// </summary>
-public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked) : IReferenceFinder
+public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, Func<string, ObjectKind, bool> serverTracked, LambdaSyntax lambdas = LambdaSyntax.None) : IReferenceFinder
 {
     readonly StringComparer N = rules.Names;
 
@@ -153,24 +154,57 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
         return i < end && IsIdent(d[i]) ? (Chain(d, i, end)[^1], kind) : (-1, RefKind.Table);
     }
 
-    /// <summary>A macro's parameter names: <c>CREATE MACRO m(a, b := 1) AS …</c>.</summary>
-    HashSet<string> Parameters(Doc d, int start, int end)
+    /// <summary>A macro overload's parameter names and its tokens [From, To), its parameter list first.</summary>
+    readonly record struct Overload(int From, int To, HashSet<string> Names);
+
+    /// <summary>Each overload of <c>CREATE MACRO m(a, b := 1) AS …, (a, b, c) AS …</c>; none when the statement creates no macro.</summary>
+    List<Overload> Overloads(Doc d, int start, int end)
     {
-        var set = new HashSet<string>(N);
+        var list = new List<Overload>();
         var (header, kind) = Header(d, start, end);
-        if (header < 0 || kind != RefKind.Function || !d.P(header + 1, "(")) return set;
-        var depth = 0;
-        var expectName = true;
-        for (var j = header + 1; j < end; j++)
+        if (header < 0 || kind != RefKind.Function) return list;
+        for (var from = header + 1; from >= 0 && d.P(from, "(");)
         {
-            if (d.P(j, "(")) { depth++; if (depth == 1) continue; }
-            if (d.P(j, ")") && --depth == 0) break;
-            if (depth != 1) continue;
-            if (d.P(j, ",")) { expectName = true; continue; }
-            if (expectName && IsIdent(d[j])) { set.Add(d.Name(j)); expectName = false; }
+            var names = new HashSet<string>(N);
+            var close = CloseOf(d, from, end);
+            var depth = 0;
+            for (var (j, first) = (from + 1, true); j < close; j++)
+            {
+                if (Opens(d, j)) depth++;
+                else if (Closes(d, j)) depth--;
+                else if (depth == 0 && d.P(j, ",")) first = true;
+                else if (first && IsIdent(d[j])) { names.Add(d.Name(j)); first = false; }
+            }
+            // The next one follows a comma outside every bracket: "(…) AS", and "(…) AS TABLE" where the body is a query, whose
+            // own select list may hold "(a) AS b".
+            var table = close + 2 < end && d[close + 2].Is("TABLE");
+            var next = -1;
+            depth = 0;
+            for (var j = close + 1; j < end && next < 0; j++)
+            {
+                if (Opens(d, j)) depth++;
+                else if (Closes(d, j)) depth--;
+                else if (depth == 0 && d.P(j, ",") && d.P(j + 1, "(") && CloseOf(d, j + 1, end) + 1 is var k && k < end && d[k].Is("AS") && (!table || (k + 1 < end && d[k + 1].Is("TABLE")))) next = j + 1;
+            }
+            list.Add(new Overload(from, next < 0 ? end : next, names));
+            from = next;
         }
-        return set;
+        return list;
     }
+
+    /// <summary>The bracket that closes the one at <paramref name="open"/>, or <paramref name="end"/>.</summary>
+    static int CloseOf(Doc d, int open, int end)
+    {
+        var depth = 0;
+        for (var i = open; i < end; i++)
+            if (Opens(d, i)) depth++;
+            else if (Closes(d, i) && --depth == 0) return i;
+        return end;
+    }
+
+    /// <summary>name := value, name => value: a call's or a macro's parameter, a struct's key.</summary>
+    static bool IsArgumentName(Doc d, int i, int end) => i + 1 < end && d[i + 1].Kind is PgTokenKind.Operator or PgTokenKind.Punct
+        && (d[i + 1].Text.StartsWith(":=", StringComparison.Ordinal) || d[i + 1].Text.StartsWith("=>", StringComparison.Ordinal) || (d.P(i + 1, ":") && d.P(i + 2, "=")));
 
     /// <summary>The parts of a SQLite CREATE TRIGGER statement, as token indices.</summary>
     sealed record TriggerParts(List<int> UpdateOf, List<int> Table, int Begin);
@@ -259,9 +293,10 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
                         if (N.Equals(d.Name(c), target.Column)) Hit(c, RefConfidence.Exact);
             }
             if (start >= end) continue;
-            var parameters = Parameters(d, start, end);
+            var overloads = Overloads(d, start, end);
             StatementScope? scope = null;
             StatementScope Scope() => scope ??= ScopeOf(d, start, end);
+            List<Lambda>? inside = null;
             var (objectWord, headerKind) = Header(d, start, end);
             for (var i = start; i < end; i++)
             {
@@ -312,16 +347,19 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
                         break;
                     case RefKind.Column:
                         if (!N.Equals(last, target.Column) || call || cast || Scope().IsSourceName(lastAt) || Scope().Declares(lastAt)) break;
+                        var hiding = (inside ??= Lambdas(d, start, end, ctx)).FindAll(l => l.From <= i && i < l.To && l.Names.Contains(d.Name(i)));
+                        if (hiding.Exists(l => l.Sure)) break;
                         if (chain.Count == 1)
                         {
-                            if (i > start && d[i - 1].Is("AS")) break; // an output alias
+                            if ((i > start && d[i - 1].Is("AS")) || IsArgumentName(d, i, end)) break; // an output alias, a named argument
                             if (Scope().InsertColumnListAt(i) is { } insertTable)
                             {
                                 if (IsTarget(insertTable)) Hit(lastAt, RefConfidence.Exact);
                                 break;
                             }
                             if (Scope().Unqualified(i, target.Column!, IsTarget, Has(target.Column!, ctx, Scope()), lonelyTarget: true) is not var (confidence, reason)) break;
-                            if (parameters.Contains(last)) Hit(lastAt, RefConfidence.Possible, "macro: an unqualified name may also be one of its parameters");
+                            if (overloads.Exists(o => o.From <= i && i < o.To && o.Names.Contains(last))) Hit(lastAt, RefConfidence.Possible, "macro: an unqualified name may also be one of its parameters");
+                            else if (hiding.Count > 0) Hit(lastAt, RefConfidence.Possible, "a macro's argument: the arrow may be a lambda's, and this its parameter");
                             else Hit(lastAt, confidence, reason);
                         }
                         else if (chain.Count == 2)
@@ -404,10 +442,11 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
             return pos == chain.Count - 1 && scope.ItemAt(chain[^1]) is var item && item?.Kind != ScopeItemKind.CteReference
                 ? new RefTarget(RefKind.Table, item is { } given ? Resolve(given.Schema, d.Name(at), ctx) : Schema(), d.Name(at)) : null;
         if (scope.Declares(at)) return null; // a column alias list or a CTE's column list
+        if (Lambdas(d, start, end, ctx).Exists(l => l.Sure && l.From <= first && first < l.To && l.Names.Contains(d.Name(first)))) return null;
         if (call && pos == chain.Count - 1) return new RefTarget(RefKind.Function, Schema(), d.Name(at));
         if (pos == chain.Count - 1)
         {
-            if (Parameters(d, start, end).Contains(d.Name(at)) && chain.Count == 1) return null; // a macro parameter
+            if (chain.Count == 1 && (IsArgumentName(d, at, end) || Overloads(d, start, end).Exists(o => o.From <= at && at < o.To && o.Names.Contains(d.Name(at))))) return null; // a macro parameter
             string? schema, table;
             if (chain.Count >= 3) (schema, table) = (d.Name(chain[^3]), d.Name(chain[^2]));
             else if (chain.Count == 2 && trig != null && (d[chain[0]].Is("NEW") || d[chain[0]].Is("OLD")))
@@ -449,10 +488,15 @@ public sealed partial class FileEngineReferenceFinder(PgCompletionRules rules, F
         if (at < 0 || UnitAt(d, at) is not var (start, end, _) || at < start) return null;
         List<(int, int)> Spans(IEnumerable<int> idx) => idx.Distinct().Order().Select(i => (d[i].Offset, d[i].Length)).ToList();
         if (ScopeOf(d, start, end).LocalOccurrences(at) is { } local) return Spans(local);
-        // A macro parameter: its declaration and every bare use in the statement.
+        // A macro parameter: its declaration and every bare use in its overload.
         var name = d.Name(at);
-        if (Parameters(d, start, end).Contains(name))
-            return Spans(Enumerable.Range(start, end - start).Where(i => IsIdent(d[i]) && N.Equals(d.Name(i), name) && !d.P(i - 1, ".") && !d.P(i + 1, "(") && !d.P(i + 1, ".")));
+        foreach (var o in Overloads(d, start, end))
+        {
+            if (at < o.From || at >= o.To || !o.Names.Contains(name)) continue;
+            var body = CloseOf(d, o.From, end);
+            return Spans(Enumerable.Range(o.From, o.To - o.From).Where(i => IsIdent(d[i]) && N.Equals(d.Name(i), name) && !d.P(i - 1, ".") && !d.P(i + 1, "(") && !d.P(i + 1, ".")
+                && (i < body || !IsArgumentName(d, i, end))));
+        }
         return null;
     }
 

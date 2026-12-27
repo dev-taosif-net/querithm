@@ -59,10 +59,10 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     /// catalog only: the view's text keeps the old name and gives it back when the view is refreshed or altered (documented:
     /// sp_rename does not change the text of modules, and sp_refreshview reads the view's columns from its text again).
     /// </param>
-    /// <param name="RoutinesLeftAsTheyAre">
-    /// Review of slice 1b (DuckDB 1.5.6, measured): duckdb_functions() gives a macro's parameters without their defaults
-    /// (<c>m(a, b := 5)</c> reads as <c>m(a, b)</c>), so a macro rebuilt from the catalog loses them; the script leaves
-    /// macros out and the preview names them, with their rewritten text, for the user to create again.
+    /// <param name="RoutinesReadAgain">
+    /// DuckDB 1.5.6: a macro's parameter defaults are in no catalog view, so a macro whose default alone changed keeps its marker
+    /// and its cached text. The rename reads the macros it may write again, so an old default never comes back with the script. One
+    /// whose defaults could not be read (<see cref="IRenameScripts.IsWhole"/>) is left out, and the preview names it.
     /// </param>
     /// <param name="CaseOnlyRename">False where the engine refuses a new name that differs from the old one in case only (SQLite 3.53, measured).</param>
     /// <param name="KeyColumnsBlockRename">
@@ -94,7 +94,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         bool ModuleNamesResolveInOwnSchema, bool ServerRenamesOwnHeader, bool SchemaBinding, bool ColumnRenameNeedsModel, bool RoutineOverloads, bool RelationsShareNamespace,
         bool RecreateDropsFirst = false, bool RenameRecreates = false, bool OneNamespace = false, bool CreateOrderFromText = false,
         bool ForeignKeysBlockRename = false, bool ViewsRenameOutputColumn = false, bool TableColumnsOnly = false,
-        bool RoutinesLeftAsTheyAre = false, bool CaseOnlyRename = true, bool KeyColumnsBlockRename = false, bool DictionariesUnchecked = false,
+        bool RoutinesReadAgain = false, bool CaseOnlyRename = true, bool KeyColumnsBlockRename = false, bool DictionariesUnchecked = false,
         bool MaterializedViewDependents = false, bool DependentsBlockRename = false, bool DependenciesFromText = false);
 
     static RenameRules RulesFor(Engine e) => e switch
@@ -121,7 +121,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // DuckDB (slice 1b): a view's bare names resolve in its own schema first; views and macros are stored as text and
         // break on a rename, so they are created again (CREATE OR REPLACE) in dependency order; macros overload.
         Engine.DuckDb => new(ModuleNamesResolveInOwnSchema: true, ServerRenamesOwnHeader: true, SchemaBinding: false, ColumnRenameNeedsModel: false,
-            RoutineOverloads: true, RelationsShareNamespace: true, CreateOrderFromText: true, ForeignKeysBlockRename: true, TableColumnsOnly: true, RoutinesLeftAsTheyAre: true),
+            RoutineOverloads: true, RelationsShareNamespace: true, CreateOrderFromText: true, ForeignKeysBlockRename: true, TableColumnsOnly: true, RoutinesReadAgain: true),
         // ClickHouse (D5, measured on 26.8): RENAME TABLE renames tables, views, materialized views and dictionaries in one name
         // space per database and rewrites the object's own header; views and materialized views keep the old name in their
         // stored query (the server qualifies bare names with the database when they are created), so views are created again
@@ -255,7 +255,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         ProfileId = r.Session.Profile.Id, Database = r.Database, Schema = o.Schema, Name = o.Name, Kind = o.Kind, ObjectId = o.Id,
     };
 
-    async Task<ScanResult> ScanAsync(string sessionId, string? database, RefactorTarget target, OpenTabText[]? tabs, CancellationToken ct)
+    /// <param name="forRename">The definitions found are written back: those a cached text cannot be trusted for are read again (<see cref="RenameRules.RoutinesReadAgain"/>).</param>
+    async Task<ScanResult> ScanAsync(string sessionId, string? database, RefactorTarget target, OpenTabText[]? tabs, CancellationToken ct, bool forRename = false)
     {
         var s = sessions.Get(sessionId);
         var f = Finder(s.Provider);
@@ -273,6 +274,14 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // rows are read, so only the definitions that pass stay in memory (not every module of the database at once).
         bool Candidate(string def) => RefText.ContainsWord(def, needle) && (resolved.Column == null || RefText.ContainsWord(def, resolved.Name));
         var defs = metadata.Store.DefinitionsContaining(s.Profile.Id, db, needle, Candidate);
+        if (forRename && RulesFor(s.Provider.Engine).RoutinesReadAgain
+            && snap.Objects.Where(o => o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc && defs.GetValueOrDefault(o.Id) != null).Select(o => o.Id).ToArray() is { Length: > 0 } routines)
+        {
+            var now = await objects.OnConnectionAsync(s.Id, db, (c, dct) => s.Provider.Metadata.GetDefinitionsAsync(c, routines, dct), ct).ConfigureAwait(false);
+            metadata.Store.CacheDefinitions(s.Profile.Id, db, now);
+            foreach (var id in routines) defs.Remove(id); // one that is gone is not created again
+            foreach (var (id, text) in now) if (text == null || Candidate(text)) defs[id] = text;
+        }
         var found = new ConcurrentBag<Found>();
         // Packages too (Oracle, D4 S11): a body that reads the target breaks with it like any routine.
         var modules = snap.Objects.Where(o => o.Kind is ObjectKind.View or ObjectKind.Proc or ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Trigger
@@ -660,6 +669,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
 
     /// <summary>The note a provider gives a materialized view dependent (ClickHouse's <c>ClickHouseMetadata.MaterializedViewNote</c>).</summary>
     const string MaterializedViewNote = "materialized view";
+    /// <summary>The notes of tables whose engine names one other table (<c>ClickHouseMetadata.DistributedNote</c>, <c>BufferNote</c>).</summary>
+    const string DistributedNote = "external table (Distributed)", BufferNote = "buffer table";
 
     /// <summary>
     /// ClickHouse (D5): the views and dictionaries that use the renamed table (see <see cref="RenameRules.MaterializedViewDependents"/>):
@@ -706,6 +717,20 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             throw new QuerithmException("refactorUnsupported",
                 $"The server lists {string.Join(", ", unseen)} as {(one ? "a materialized view that uses" : "materialized views that use")} {t.Schema}.{t.Name}, but Querithm's copy of {r.Database}'s objects does not hold {(one ? "it" : "them")} yet (created since the last refresh, or not visible to this user), so the script could not change {(one ? "it" : "them")}. Refresh the database in the explorer and preview the rename again.");
         }
+        // A Buffer table keeps inserted rows in memory and writes them later, under the names it was created with. The server's
+        // documentation: with the table gone the rows are dropped (an error in its log only), and a column that only one of the
+        // two has is left out. Nobody who inserts sees either, so it is refused as a materialized view elsewhere is.
+        // One the snapshot shows without the renamed column never writes it. (Another database's columns are not known here.)
+        bool Concerned(ObjectRef o) => t.Kind != RefactorKind.Column
+            || r.Snapshot.Objects.FirstOrDefault(s => s.Kind == ObjectKind.Table && r.Names.Equals(s.Schema, o.Schema) && r.Names.Equals(s.Name, o.Name)) is not { Columns: { Length: > 0 } own }
+            || own.Any(c => r.Names.Equals(c.Name, t.Column));
+        var buffers = users.Where(x => x.Note == BufferNote && Concerned(x.Object)).Select(x => $"{x.Object.Schema}.{x.Object.Name}").Distinct().ToList();
+        if (buffers.Count > 0)
+        {
+            var one = buffers.Count == 1;
+            throw new QuerithmException("refactorUnsupported",
+                $"{(one ? "The Buffer table" : "The Buffer tables")} {string.Join(", ", buffers)} {(one ? "writes the rows it holds" : "write the rows they hold")} into {t.Schema}.{t.Name} later and {(one ? "keeps" : "keep")} the old name: after the rename {(t.Kind == RefactorKind.Column ? $"{t.Column} would be left out of those rows" : "those rows would be lost")}, without an error for whoever inserts them. Rename by hand: write out what {(one ? "it holds (OPTIMIZE TABLE on it), drop it, rename, and create it again" : "they hold (OPTIMIZE TABLE on each), drop them, rename, and create them again")} for the new name.");
+        }
         // Lead review 2: dictionaries are checked, not only mentioned. A table (or view) a dictionary loads from cannot be
         // renamed (ClickHouse refuses, HAVE_DEPENDENT_OBJECTS); a column a dictionary reads fails its next load, and a dictionary
         // attribute cannot be renamed in place, so both are refused with what to do instead.
@@ -745,11 +770,15 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // What the definitions cannot show (review rounds 2–3): a view this user cannot see, or one whose text names the table
         // in a way the token reader does not follow (a table function, a string).
         list.Add($"Views in other databases are found from their definitions; one this user cannot see, or one that names {t.Schema}.{t.Name} in a way the reader does not follow, keeps the old name, so check them.");
-        // Tables whose engine names another table: Distributed, Merge, Buffer (ClickHouseMetadata notes them).
-        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note is "external table (Distributed)" or "external table (Merge)" or "buffer table"
+        foreach (var d in users.Where(x => x.Note == DistributedNote && Concerned(x.Object)))
+            list.Add(t.Kind == RefactorKind.Column
+                ? $"The Distributed table {d.Object.Schema}.{d.Object.Name} reads {t.Schema}.{t.Name} through columns of its own, which the script does not rename: queries that read {t.Column} there fail until it is renamed too, so change it."
+                : $"The Distributed table {d.Object.Schema}.{d.Object.Name} sends its queries and inserts to {t.Schema}.{t.Name}, and the script does not change it: they fail until it is created again with the new name, so change it.");
+        // A Merge table finds its tables by a pattern over their names (ClickHouseMetadata notes it).
+        var engines = r.Snapshot.Objects.Where(o => o.Kind == ObjectKind.Table && o.Note == "external table (Merge)"
             && !(r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name))).ToList();
         if (engines.Count > 0)
-            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a table whose engine names another table (Distributed, Merge, Buffer) is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
+            list.Add($"{string.Join(", ", engines.Take(5).Select(o => $"{o.Schema}.{o.Name}"))}{(engines.Count > 5 ? $" and {engines.Count - 5} more" : "")}: a Merge table reads every table whose name fits its pattern, which is not checked, so check {(engines.Count == 1 ? "it" : "them")}.");
         if (t.Kind != RefactorKind.Column) return list;
         var named = r.Found.Where(f => f.Object != null).Select(f => (f.Object!.Schema, f.Object.Name)).ToHashSet(new NamePairComparer(r.Names));
         foreach (var o in readers.Where(o => r.Names.Equals(o.Schema, t.Schema) && !named.Contains((o.Schema, o.Name))))
@@ -762,7 +791,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
     public async Task<RenamePreviewResult> PreviewRenameAsync(RenameParams p, CancellationToken ct)
     {
         var typed = CheckedName(p.NewName);
-        var r = await ScanAsync(p.SessionId, p.Database, p.Target, p.Tabs, ct).ConfigureAwait(false);
+        var r = await ScanAsync(p.SessionId, p.Database, p.Target, p.Tabs, ct, forRename: true).ConfigureAwait(false);
         // The catalog's spelling of what was typed (Oracle folds an unquoted name to upper case).
         var newName = r.Finder.CatalogName(typed);
         if (newName.Length == 0) throw QuerithmException.Invalid("Enter the new name.");
@@ -781,9 +810,9 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             throw new QuerithmException("refactorUnsupported", $"{ProfileRules.EngineName(engine)} cannot rename an attribute of a dictionary: create the dictionary again with the new name (Script as → Create).");
         if (rules.KeyColumnsBlockRename && t.Kind == RefactorKind.Column
             && r.Snapshot.Objects.FirstOrDefault(o => o.Kind == ObjectKind.Table && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name)) is { } keyed
-            && (keyed.Indexes ?? []).FirstOrDefault(i => i.NotAKey && i.Name is "PRIMARY KEY" or "ORDER BY" && i.Columns.Contains(t.Column, r.Names)) is { } key)
+            && (keyed.Indexes ?? []).FirstOrDefault(i => i.NotAKey && i.Name is "PRIMARY KEY" or "ORDER BY" or "PARTITION BY" && i.Columns.Contains(t.Column, r.Names)) is { } key)
             throw new QuerithmException("refactorUnsupported",
-                $"{t.Column} is in the {(key.Name == "ORDER BY" ? "sorting" : "primary")} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting or primary key (nor of its partition key, which the server refuses when the script runs, before it changes anything).");
+                $"{t.Column} is in the {key.Name switch { "ORDER BY" => "sorting", "PARTITION BY" => "partition", _ => "primary" }} key of {t.Schema}.{t.Name}: {ProfileRules.EngineName(engine)} cannot rename a column of a table's sorting, primary or partition key.");
         if (!rules.CaseOnlyRename && t.Kind == RefactorKind.Table && r.Names.Equals(oldName, newName))
             throw new QuerithmException("refactorConflict", $"{ProfileRules.EngineName(engine)} compares names without case, so it refuses a new name that differs only in case: rename to another name and back.");
         if (Conflict(r, t, oldName, newName, engine) is { } clash) throw new QuerithmException("refactorConflict", clash);
@@ -797,10 +826,11 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         // A hit the finder lists but never rewrites (a dictionary's source query): ticking it refuses the rename with why.
         if (accepted.FirstOrDefault(f => f.Hit.NotRenamed) is { } notRenamed)
             throw QuerithmException.Invalid(notRenamed.Hit.Reason ?? "This reference is not rewritten by a rename: change it by hand.");
-        // A routine the script leaves out (DuckDB macros): shown with its rewritten text, its hits not tickable, so its
+        // A routine the script leaves out (a DuckDB macro whose defaults could not be read): shown with its rewritten text, its hits not tickable, so its
         // possible hits are not counted as left for the user to tick (review of 2026-12-07).
         var serverUpdated = r.ServerUpdated.Select(o => o.Id).ToHashSet();
-        bool LeftOut(SnapObject? o) => o != null && rules.RoutinesLeftAsTheyAre && o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc && !serverUpdated.Contains(o.Id);
+        bool LeftOut(SnapObject? o) => o != null && o.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc && !serverUpdated.Contains(o.Id)
+            && r.Definitions.TryGetValue(o.Id, out var text) && !d.IsWhole(text);
         var possibleLeft = r.Found.Count(f => f.Hit.Confidence == RefConfidence.Possible && !f.Hit.NotRenamed && !include.Contains(HitId(f)) && !LeftOut(f.Object));
         if (possibleLeft > 0) warnings.Add($"{possibleLeft} possible reference(s) are left as they are: check them and tick the ones to rename.");
         if (!r.Unchecked.IsEmpty) warnings.Add($"{r.Unchecked.Count} object(s) cannot be checked (dynamic SQL or encrypted): review them by hand.");
@@ -832,6 +862,8 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             return result;
         }
 
+        // A view, and a DuckDB table macro, which is one with parameters: whatever reads it names its output columns.
+        bool HasOutput(SnapObject o) => o.Kind == ObjectKind.View || (rules.RoutinesReadAgain && o.Kind == ObjectKind.Tvf);
         var isSelf = (SnapObject o) => t.Kind != RefactorKind.Column && r.Names.Equals(o.Schema, t.Schema) && r.Names.Equals(o.Name, t.Name);
         if (rules.DependentsBlockRename) Blockers(r, t, engine, Accepted, serverUpdated, isSelf, warnings);
         var previews = new List<RenameObjectPreview>();
@@ -851,7 +883,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             if (rules.ServerRenamesOwnHeader && isSelf(o)) mine.RemoveAll(f => f.Hit.Definition);
             var before = r.Definitions[o.Id];
             var byServer = serverUpdated.Contains(o.Id);
-            var after = Apply(before, mine, keepOutputNames: t.Kind == RefactorKind.Column && o.Kind == ObjectKind.View && !byServer);
+            var after = Apply(before, mine, keepOutputNames: t.Kind == RefactorKind.Column && HasOutput(o) && !byServer);
             // By kind, not by the ticks: a macro with only possible hits is left out too, and ticking one must not hide the box.
             var notInScript = LeftOut(o);
             previews.Add(new RenameObjectPreview
@@ -872,15 +904,15 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         }
 
         // DuckDB binds a view when it is created, macros it calls included: a recreated view (or macro) that calls a
-        // left-out macro would fail, and a macro cannot be recreated faithfully (the catalog gives every overload with its
-        // types, but no parameter defaults). Review of slice 1b, rounds 2–3: refuse with the reason before any script.
+        // left-out macro (its parameter defaults could not be read) would fail. Review of slice 1b, rounds 2–3: refuse with the
+        // reason before any script.
         foreach (var m in leftAlone)
         {
             var caller = rewritten.FirstOrDefault(x => RefText.ContainsWord(r.Definitions[x.Obj.Id], m.Obj.Name)
                 && r.Finder.Find(r.Definitions[x.Obj.Id], new RefTarget(RefKind.Function, m.Obj.Schema, m.Obj.Name), Context(r.Snapshot, x.Obj.Schema, r.Names, r.Database)).Hits.Any(h => !h.Definition));
             if (caller.Obj != null)
                 throw new QuerithmException("refactorUnsupported",
-                    $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and Querithm cannot create a macro again without risk of losing its parameter defaults (DuckDB does not give them back). Rename by hand: create the macro again for the new name, then the rest.");
+                    $"{caller.Obj.Schema}.{caller.Obj.Name} calls the macro {m.Obj.Schema}.{m.Obj.Name}, which reads the old name: DuckDB checks the macro when the view is created again, and DuckDB did not say whether the macro's parameters have defaults, so creating it again could lose them. Rename by hand: create the macro again for the new name, then the rest.");
         }
 
         // The script: blockers out, the rename, blockers back with the new name, then every rewritten module.
@@ -984,10 +1016,12 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
             var old = r.Snapshot.Objects.First(o => isSelf(o) && KindOf(o.Kind) == t.Kind);
             Step(MigrationPhase.Modules, d.DropModule(new ModelModule { Schema = old.Schema, Name = old.Name, Kind = ModuleKindOf(old.Kind) }), $"drop the old {old.Schema}.{old.Name}");
         }
+        foreach (var x in rewritten.Where(x => x.Obj.Kind is ObjectKind.Func or ObjectKind.Tvf or ObjectKind.Proc))
+            if (d.CreateAgainNote(x.After) is { } note) warnings.Add($"{x.Obj.Schema}.{x.Obj.Name} is created again: {note}.");
         if (leftAlone.Count > 0)
         {
             var one = leftAlone.Count == 1;
-            warnings.Add($"{string.Join(", ", leftAlone.Select(x => $"{x.Obj.Schema}.{x.Obj.Name}"))} {(one ? "reads" : "read")} the old name but {(one ? "is" : "are")} left out of the script: DuckDB does not give back a macro's parameter defaults, so creating {(one ? "it" : "them")} again from the catalog could drop them. After the rename {(one ? "it fails" : "each fails")} until you create it again; {(one ? "its" : "their")} rewritten text is in the preview.");
+            warnings.Add($"{string.Join(", ", leftAlone.Select(x => $"{x.Obj.Schema}.{x.Obj.Name}"))} {(one ? "reads" : "read")} the old name but {(one ? "is" : "are")} left out of the script: DuckDB did not say whether {(one ? "its" : "their")} parameters have defaults, so creating {(one ? "it" : "them")} again could lose them. After the rename {(one ? "it fails" : "each fails")} until you create it again; {(one ? "its" : "their")} rewritten text is in the preview.");
         }
         if (maybeLeftAlone.Count > 0)
         {
@@ -1007,7 +1041,7 @@ public sealed class RefactorService(SessionManager sessions, MetadataService met
         var keptViews = rewritten.Select(x => x.Obj).Where(o => aliased.Contains(o.Id)).ToList();
         if (t.Kind == RefactorKind.Column && keptViews.Count > 0)
             warnings.Add($"{Names(keptViews)} {(keptViews.Count == 1 ? "selects" : "select")} {t.Column} without an alias: the script writes {newName} AS {t.Column} there, so the output column keeps the name {t.Column} and whatever reads it from the view keeps working.");
-        var checkViews = rewritten.Select(x => x.Obj).Where(o => o.Kind == ObjectKind.View && partly.Contains(o.Id)).ToList();
+        var checkViews = rewritten.Select(x => x.Obj).Where(o => HasOutput(o) && partly.Contains(o.Id)).ToList();
         if (t.Kind == RefactorKind.Column && checkViews.Count > 0)
             warnings.Add($"{Names(checkViews)} {(checkViews.Count == 1 ? "is" : "are")} created again from the rewritten text: where an output column still comes from {t.Column} under its own name (through * over a subquery, for example), it is now named {newName}, so check what reads {t.Column} from {(checkViews.Count == 1 ? "it" : "them")}.");
         var header = string.Join("\n",

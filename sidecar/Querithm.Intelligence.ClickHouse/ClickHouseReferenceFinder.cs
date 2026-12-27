@@ -22,7 +22,7 @@ namespace Querithm.Intelligence.ClickHouse;
 /// <item><c>dictGet('db.dict', …)</c> and the other <c>dict*</c> / <c>joinGet</c> functions name a dictionary (or Join
 /// table) in their first argument: a string is read as the name — qualified, or in the current database like an unqualified
 /// table name (the server qualifies it in a stored view: measured) — so it is an exact hit, and a rename writes the new name
-/// into the string. An identifier there is the dictionary's name too.</item>
+/// into the string. An identifier there is the dictionary's name too. joinGet's second argument is the Join table's column.</item>
 /// </list>
 /// Strings other than those, and comments, are never matched.
 /// </summary>
@@ -31,7 +31,7 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
     public static readonly ClickHouseReferenceFinder Instance = new();
 
     static readonly StringComparer N = StringComparer.Ordinal;
-    readonly FileEngineReferenceFinder _base = new(ClickHouseLanguageService.RulesFor("default"), static (_, _) => false);
+    readonly FileEngineReferenceFinder _base = new(ClickHouseLanguageService.RulesFor("default"), static (_, _) => false, LambdaSyntax.Arrow);
 
     /// <summary>Functions whose first argument names a dictionary (or, for joinGet, a Join table).</summary>
     static readonly HashSet<string> NamingFunctions = new(StringComparer.Ordinal)
@@ -244,6 +244,10 @@ public sealed class ClickHouseReferenceFinder : IReferenceFinder
                 var (schema, name) = Split(ClickHouseTokenizer.UnquoteText(c[arg].Text));
                 if (target.Kind is RefKind.Table or RefKind.View && name.Length > 0 && N.Equals(name, target.Name) && N.Equals(Resolve(schema, name, ctx), target.Schema))
                     Hit(arg, RefConfidence.Exact);
+                // A column with a dot (a Nested part) is not written into the string: Rename reads what stands before the dot as a database.
+                if (target.Kind == RefKind.Column && c[i].Text is "joinGet" or "joinGetOrNull" && P(c, arg + 1, ",") && arg + 2 < c.Count && c[arg + 2].Kind == PgTokenKind.String
+                    && IsTable(target, Resolve(schema, name, ctx), name) && N.Equals(ClickHouseTokenizer.UnquoteText(c[arg + 2].Text), target.Column) && !target.Column!.Contains('.'))
+                    Hit(arg + 2, RefConfidence.Exact);
                 continue;
             }
             var chain = ClickHouseCreateHeader.Chain(c, arg, c.Count);

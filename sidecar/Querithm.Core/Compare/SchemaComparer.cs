@@ -278,7 +278,7 @@ public static class SchemaComparer
         var tags = new HashSet<DiffTag>();
         string? Norm(string? e) => e == null ? null : d.NormalizeExpression(e);
 
-        foreach (var (sc, tc) in Join(s.Columns, t.Columns, c => c.Name, names))
+        foreach (var (sc, tc) in Join(s.Columns, t.Columns, c => c.Name, d.ColumnNames))
         {
             if (tc == null) { diff.Added.Add(sc!); changes.Add($"+ column {sc!.Name} {Describe(sc)}"); continue; }
             if (sc == null) { diff.Dropped.Add(tc); changes.Add($"− column {tc.Name} (its data is lost)"); continue; }

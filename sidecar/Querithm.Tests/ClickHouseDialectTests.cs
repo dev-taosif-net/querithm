@@ -490,6 +490,14 @@ public class ClickHouseDialectTests
     [InlineData("CREATE DICTIONARY d.dict (k UInt64) PRIMARY KEY k SOURCE(CLICKHOUSE(HOST 'other.example' TABLE 'src')) LAYOUT(FLAT()) LIFETIME(0)", "")]
     [InlineData("CREATE VIEW d.v AS SELECT 'FROM d.not_a_table' AS s /* FROM d.nor_this */ FROM d.t", "R:d.t")]
     [InlineData("CREATE TABLE d.t (a UInt64) ENGINE = MergeTree ORDER BY a", "")]
+    // OPEN-ITEMS 2026-12-09: the table behind a Distributed or Buffer table, and a Join table read by joinGet.
+    [InlineData("CREATE TABLE d.x (`a` UInt64 DEFAULT f('ENGINE', 1)) ENGINE = Distributed('c', 'o', 'src', cityHash64(a, 1), 'policy') SETTINGS fsync_after_insert = 0", "R:o.src")]
+    [InlineData("CREATE TABLE d.x (`a` UInt64) ENGINE = Distributed(c, currentDatabase(), `T x`)", "R:d.T x")]
+    [InlineData("CREATE TABLE d.x (`a` UInt64) ENGINE = Buffer('', 'src', 16, 10, 100, 10000, 1000000, 10000000, 100000000)", "W:d.src")]
+    [InlineData("CREATE TABLE d.x (`a` UInt64) ENGINE = Merge('o', '^src')", "")]
+    [InlineData("CREATE TABLE d.x (`a` UInt64) ENGINE = Distributed('c', 'o'", "")]
+    [InlineData("CREATE TABLE d.x (`a` UInt64) ENGINE", "")]
+    [InlineData("CREATE VIEW d.v AS SELECT joinGet('o.j', 'x', 1), joinGetOrNull('j2', 'x', 1) FROM d.t", "R:d.j2|R:d.t|R:o.j")]
     public void A_definitions_reads_and_writes_are_found_on_tokens(string definition, string expected)
     {
         var refs = Querithm.Providers.ClickHouse.ClickHouseDefinitions.References(definition, "d")

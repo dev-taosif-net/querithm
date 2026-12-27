@@ -60,6 +60,83 @@ public class FileEngineReferenceTests
         Assert.Equal([(At(Trigger, "WHERE id", 0, 6), RefConfidence.Exact)], Hits(Sqlite, Trigger, Column("customers", "id")));
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-09 (written down for ClickHouse, the same in DuckDB): a lambda's parameter hides a column of its name.</summary>
+    [Fact]
+    public void A_duckdb_lambdas_parameter_is_not_a_column_and_a_json_arrow_reads_one()
+    {
+        const string sql = "SELECT list_transform(l, id -> id + customer_id), list_filter(l, lambda id, i: id > i), coalesce(id -> '$.x', id ->> 'y'), [list_reduce(l, (id, y) -> id + y), id] FROM orders";
+        Assert.Equal([(At(sql, "id -> '"), RefConfidence.Exact), (At(sql, "id ->>"), RefConfidence.Exact), (At(sql, ", id]", 0, 2), RefConfidence.Exact)],
+            Hits(DuckDb, sql, Column("orders", "id")));
+        Assert.Equal([(At(sql, "customer_id"), RefConfidence.Exact)], Hits(DuckDb, sql, Column("orders", "customer_id")));
+        Assert.Null(DuckDb.TargetAt(sql, At(sql, "id + customer_id"), Ctx()));
+        // SQLite has no lambdas: its arrow always reads JSON.
+        const string json = "SELECT coalesce(id -> customer_id, id) FROM orders";
+        Assert.Equal(2, Hits(Sqlite, json, Column("orders", "id")).Count);
+        // Anywhere else the arrow is JSON's, whatever is right of it: hidden, the view that reads the column was not created again.
+        foreach (var text in new[]
+        {
+            "SELECT (id -> k)::VARCHAR AS x FROM orders", "SELECT CAST(id -> k AS VARCHAR) FROM orders", "SELECT coalesce(id -> k, '') FROM orders", "SELECT (id -> $1) FROM orders",
+            "SELECT (coalesce(id, k) -> k) FROM orders", "SELECT id -> k FROM orders", "SELECT list_transform(l, x -> (id -> k)) FROM orders", "SELECT list_transform(l, (x -> (id -> k))) FROM orders",
+            "SELECT list_transform(CAST((id -> k) AS VARCHAR[]), (x -> x)) FROM orders", "SELECT list_transform((id -> k), (x -> x)) FROM orders", "SELECT list_filter(l, ((id -> k) = x)) FROM orders",
+        })
+            Assert.Equal([(At(text, "id"), RefConfidence.Exact)], Hits(DuckDb, text, Column("orders", "id")));
+        // As the catalog writes a lambda: in brackets of its own. Taken for JSON, a rename wrote `y -> list_transform(l, y -> y * 10 + y)`.
+        foreach (var text in new[]
+        {
+            "SELECT list_transform(l, (id -> (id + 1))) FROM orders", "SELECT list_reduce(l, (main.\"row\"(id, y) -> (id + y))) FROM orders", "SELECT list_reduce(l, ((id, y) -> (id + y)), 0) FROM orders",
+            "SELECT list_transform(l, (id -> list_transform(l, (y -> ((id * 10) + y))))) FROM orders", "SELECT l.list_transform(id -> id + 1) FROM orders", "SELECT list_transform(l, ((id -> (id)))) FROM orders",
+            "SELECT COLUMNS(id -> id LIKE 'n%') FROM orders", // its first argument, over the names of the columns
+        })
+            Assert.Empty(Hits(DuckDb, text, Column("orders", "id")));
+        // Text still being typed.
+        foreach (var part in new[] { "SELECT f(-> id FROM orders", "SELECT list_transform(l, ) -> id", "SELECT list_filter(l, lambda", "SELECT list_filter(l, lambda id", "-> id" })
+            Assert.All(Hits(DuckDb, part, Column("orders", "id")), h => Assert.InRange(h.Offset, 0, part.Length));
+    }
+
+    /// <summary>A macro may hand its argument to a function that takes a lambda, or read JSON with it: nothing in the text says which.</summary>
+    [Fact]
+    public void An_arrow_in_a_macros_argument_is_only_possibly_a_columns()
+    {
+        const string sql = "SELECT m(l, (id -> (id + 1))), m(id -> '$.a'), id FROM orders";
+        var hits = Hits(DuckDb, sql, Column("orders", "id"));
+        Assert.Equal([RefConfidence.Possible, RefConfidence.Possible, RefConfidence.Exact, RefConfidence.Exact], hits.Select(h => h.Confidence));
+    }
+
+    /// <summary>Only the first overload's parameters were known: in a later one the parameter was taken for the column, and the macro then counted something else.</summary>
+    [Theory]
+    [InlineData("CREATE MACRO m(x) AS (SELECT count(*) FROM orders WHERE id > x), (lim, id) AS (SELECT count(*) FROM orders WHERE customer_id > id + lim)")]
+    [InlineData("CREATE MACRO m(x) AS TABLE (SELECT id FROM orders WHERE id > x), (lim, id) AS TABLE (SELECT customer_id FROM orders WHERE customer_id > id)")]
+    [InlineData("CREATE MACRO m(x, y := (1 + 2)) AS (SELECT id + 1 FROM orders), (id INTEGER, y := [1, 2]) AS (SELECT id FROM orders)")]
+    public void A_name_that_is_a_parameter_of_its_own_overload_is_only_possibly_the_column(string sql)
+    {
+        var second = sql.IndexOf("), (", StringComparison.Ordinal);
+        var hits = Hits(DuckDb, sql, Column("orders", "id"));
+        Assert.Contains(hits, h => h.Offset < second);
+        Assert.Contains(hits, h => h.Offset > second);
+        Assert.All(hits, h => Assert.Equal(h.Offset < second ? RefConfidence.Exact : RefConfidence.Possible, h.Confidence));
+        Assert.Null(DuckDb.TargetAt(sql, sql.LastIndexOf("id", StringComparison.Ordinal), Ctx()));
+        // Renamed as a name of the script's own, it stays within its overload.
+        Assert.Equal(hits.Where(h => h.Offset > second).Select(h => h.Offset), DuckDb.LocalOccurrences(sql, sql.LastIndexOf("id", StringComparison.Ordinal))!.Select(o => o.Offset).Where(o => o > sql.IndexOf(") AS", second + 4, StringComparison.Ordinal)));
+        Assert.All(DuckDb.LocalOccurrences(sql, sql.LastIndexOf("id", StringComparison.Ordinal))!, o => Assert.True(o.Offset > second));
+    }
+
+    /// <summary>A table macro's select list may hold "(a) AS b" after a comma: no overload begins there.</summary>
+    [Fact]
+    public void A_bracketed_column_in_a_table_macro_is_no_parameter_list()
+    {
+        const string sql = "CREATE MACRO m(x) AS TABLE SELECT customer_id, (id) AS n FROM orders WHERE id > x";
+        Assert.Equal([RefConfidence.Exact, RefConfidence.Exact], Hits(DuckDb, sql, Column("orders", "id")).Select(h => h.Confidence));
+    }
+
+    [Theory]
+    [InlineData("SELECT m(id := 3, y => id) FROM orders", "id) FROM")]
+    [InlineData("SELECT {'a': id}, struct_pack(id := customer_id) FROM orders", "id}")]
+    public void The_name_of_a_named_argument_is_no_column(string sql, string only)
+    {
+        Assert.Equal([(At(sql, only), RefConfidence.Exact)], Hits(DuckDb, sql, Column("orders", "id")));
+        Assert.Null(DuckDb.TargetAt(sql, At(sql, "id :="), Ctx()));
+    }
+
     [Fact]
     public void A_sqlite_trigger_header_and_new_old_resolve_under_the_cursor()
     {

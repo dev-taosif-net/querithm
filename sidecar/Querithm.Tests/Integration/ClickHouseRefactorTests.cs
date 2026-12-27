@@ -144,6 +144,32 @@ public sealed class ClickHouseRefactorTests
         Assert.Equal(1, await CountAsync($"SELECT count() FROM system.tables WHERE database = '{r.Db}' AND name = 'tgt'"));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a partition key's column, a Buffer table on the renamed one, and a Distributed table. What the
+    /// refusals say is measured here: the server refuses the first, and the second loses the rows it holds.
+    /// </summary>
+    [IntegrationFact]
+    public async Task Partition_keys_Buffer_and_Distributed_tables_are_checked()
+    {
+        await using var r = await SetupAsync(
+            "CREATE TABLE {db}.pt (d Date, a UInt64) ENGINE = MergeTree PARTITION BY toYYYYMM(d) ORDER BY tuple()",
+            "CREATE TABLE {db}.pt_buf AS {db}.pt ENGINE = Buffer({db}, pt, 1, 600, 600, 1000000, 1000000, 100000000, 100000000)",
+            "CREATE TABLE {db}.pt_dist AS {db}.pt ENGINE = Distributed('default', '{db}', 'pt')");
+        var key = await Assert.ThrowsAsync<QuerithmException>(() => r.PreviewAsync(r.Column("pt", "d"), "d2"));
+        Assert.Contains("d is in the partition key", key.Message);
+        await Assert.ThrowsAnyAsync<Exception>(() => TestClickHouse.ExecAsync($"ALTER TABLE {r.Db}.pt RENAME COLUMN d TO d2"));
+        var buffer = await Assert.ThrowsAsync<QuerithmException>(() => r.PreviewAsync(r.Table("pt"), "pt2"));
+        Assert.Contains($"{r.Db}.pt_buf", buffer.Message);
+        await TestClickHouse.ExecAsync($"INSERT INTO {r.Db}.pt_buf VALUES ('2026-01-01', 1)");
+        await TestClickHouse.ExecAsync($"RENAME TABLE {r.Db}.pt TO {r.Db}.pt2");
+        try { await TestClickHouse.ExecAsync($"OPTIMIZE TABLE {r.Db}.pt_buf"); } catch { /* the flush may report it */ }
+        await TestClickHouse.ExecAsync($"RENAME TABLE {r.Db}.pt2 TO {r.Db}.pt");
+        Assert.Equal(0, await CountAsync($"SELECT count() FROM {r.Db}.pt"));
+        await TestClickHouse.ExecAsync($"DROP TABLE {r.Db}.pt_buf");
+        var preview = await r.PreviewAsync(r.Table("pt"), "pt2");
+        Assert.Contains(preview.Warnings, w => w.StartsWith($"The Distributed table {r.Db}.pt_dist sends", StringComparison.Ordinal));
+    }
+
     /// <summary>Review round 1: materialized views the catalog lists as readers, in another database or without a hit.</summary>
     [IntegrationFact]
     public async Task Materialized_views_the_catalog_lists_as_readers_are_never_left_behind_silently()

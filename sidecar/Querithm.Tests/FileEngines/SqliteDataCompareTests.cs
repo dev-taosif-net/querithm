@@ -100,6 +100,31 @@ public sealed class SqliteDataCompareTests
         Assert.Equal((0L, 0L, 0L), (done.Different, done.SourceOnly, done.TargetOnly));
     }
 
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-09: a table that has columns named as the compare names its own (a class sibling, a target column, the
+    /// kind) gave two fields one name, and the grid could take one for the other. The table's columns keep their names.
+    /// </summary>
+    [Fact]
+    public async Task Columns_named_like_the_compares_own_keep_their_names_and_values()
+    {
+        const string table = "CREATE TABLE t (k, k__class TEXT, v, v__target TEXT, diff TEXT, _diff_kind TEXT, PRIMARY KEY (k)) WITHOUT ROWID;";
+        await using var p = await OpenAsync(table + "INSERT INTO t VALUES (1, 'own', 7, 'mine', 'd', 'x');", table + "INSERT INTO t VALUES (1, 'other', '7', 'theirs', 'd', 'x');");
+        var (start, done) = await CompareAsync(p);
+        Assert.Null(done.Error);
+        Assert.Equal(1L, done.Different);
+        var batch = p.H.Frames.For(start.ExecutionId).Where(f => f.Kind == 0x02).Select(f => TestHost.ReadBatch(f.Payload)).First();
+        var fields = batch.Schema.FieldsList;
+        Assert.Equal(fields.Count, fields.Select(f => f.Name).Distinct(StringComparer.Ordinal).Count());
+        Assert.Equal(["diff", "_diff_kind", "_diff_mask"], fields.Take(3).Select(f => f.Name));
+        string? Text(Field f) => ((StringArray)batch.Column(fields.ToList().IndexOf(f))).GetString(0);
+        Field Side(string name, string side) => fields.Single(f => f.Name == name && f.Metadata.GetValueOrDefault("q:diffSide") == side);
+        Assert.Equal(("own", "mine"), (Text(Side("k__class", "source")), Text(Side("v__target", "source"))));
+        // Every hidden class names its column, and that column is there once.
+        foreach (var c in fields.Where(f => f.Metadata.GetValueOrDefault("q:hidden") == "class"))
+            Assert.Equal("1", fields.Single(f => f.Name == c.Metadata["q:of"]).Metadata["q:dynamic"]);
+        Assert.Equal("k__class_1", fields.Single(f => f.Metadata.GetValueOrDefault("q:of") == "k").Name);
+    }
+
     [Fact]
     public async Task Rowid_alias_keys_compare_by_storage_class_and_the_sync_makes_the_target_equal()
     {

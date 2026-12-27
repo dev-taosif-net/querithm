@@ -232,6 +232,31 @@ public class ClickHouseReferenceTests
         Assert.Empty(Hits(sql, Column("src", "d")));
     }
 
+    /// <summary>OPEN-ITEMS 2026-12-09: a lambda's parameter hides a column of its name; it was found, and renamed, as the column.</summary>
+    [Fact]
+    public void A_lambdas_parameter_is_not_a_column()
+    {
+        const string sql = "SELECT a, arrayMap(a -> a + b, arr), arrayMap((x, a) -> arrayFilter(b -> b > a, x), l1, l2), arrayMap(x -> -a, arr), a, src.a FROM db.src";
+        Assert.Equal([(At(sql, "a,"), RefConfidence.Exact), (At(sql, "-a", 0, 1), RefConfidence.Exact), (At(sql, "a, src"), RefConfidence.Exact), (At(sql, "src.a", 0, 4), RefConfidence.Exact)],
+            Hits(sql, Column("src", "a")));
+        Assert.Equal([(At(sql, "+ b", 0, 2), RefConfidence.Exact)], Hits(sql, Column("src", "b")));
+        Assert.Null(F.TargetAt(sql, At(sql, "a + b"), Ctx()));
+        Assert.Equal(Column("src", "b"), F.TargetAt(sql, At(sql, "+ b", 0, 2), Ctx()));
+        // Named before the query: its parameters end at the alias.
+        const string named = "WITH (a, b) -> a + b AS f SELECT f(a, b) FROM db.src";
+        Assert.Equal([(At(named, "f(a", 0, 2), RefConfidence.Exact)], Hits(named, Column("src", "a")));
+    }
+
+    /// <summary>OPEN-ITEMS 2026-12-09: joinGet names the Join table's column in a string.</summary>
+    [Fact]
+    public void JoinGet_names_its_tables_column_in_a_string()
+    {
+        const string sql = "SELECT joinGet('db.tgt', 'a', id), joinGetOrNull('tgt', 'a', id), joinGet('db.src', 'a', id), dictGet('db.tgt', 'a', id), 'a' FROM db.t";
+        Assert.Equal([(At(sql, "'a'"), RefConfidence.Exact), (At(sql, "'a'", 1), RefConfidence.Exact)], Hits(sql, Column("tgt", "a")));
+        Assert.Equal(2, Hits(sql, Table("tgt")).Count(h => h.Offset < At(sql, "dictGet")));
+        Assert.Equal("'a2'", F.Rename("'a'", "a2"));
+    }
+
     // ---------------------------------------------------------------------------------------------- target at cursor
 
     [Fact]

@@ -282,6 +282,8 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     {
         public Session Session { get; } = session;
         public int State;
+        /// <summary>The merge has this side's row and waits for the other side: nothing of this read is in the driver.</summary>
+        public volatile bool Waiting;
 
         /// <summary>
         /// The read's end: true when the read may release its connection (state 1); false when the escalation took it
@@ -301,26 +303,32 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     /// <see cref="StopGrace"/> later has that connection closed where closing aborts the driver's command, so the read fails
     /// and the pool discards the connection. It runs on its own timer, not on the read's token: SqlClient's cancel, which
     /// runs first on that token, blocked for over a minute on a sorting read on the fixture (Phase D1 review). Never a
-    /// tab's own connection (session-owned: SQLite stops by sqlite3_interrupt).
+    /// tab's own connection (session-owned: SQLite stops by sqlite3_interrupt). A read that only waits for the stuck other
+    /// side is not stuck itself: closing that one ends it too, so its connection is closed only if it is still held a
+    /// second <see cref="StopGrace"/> later (its rollback may wait on the server as well).
     /// </summary>
     void Escalate(State st)
     {
         var grace = StopGrace;
         _ = Task.Run(async () =>
         {
-            await Task.Delay(grace).ConfigureAwait(false);
-            foreach (var (conn, e) in st.Reads)
+            for (var pass = 1; pass <= 2; pass++)
             {
-                if (e.Session.SessionOwned || !e.Session.Provider.CloseAbortsCommand) continue;
-                if (Interlocked.CompareExchange(ref e.State, 2, 0) != 0) continue; // released meanwhile: it may be someone else's now
-                log.LogInformation("Data compare {Id}: a read did not stop within {Seconds:0} s of the cancel; its connection is closed", st.Id, grace.TotalSeconds);
-                // Each on its own task: one Close that blocks (SqlClient drains) does not hold the others. The escalation
-                // owns the connection now: it discards it (frees its pool slot) once the Close has returned.
-                _ = Task.Run(async () =>
+                await Task.Delay(grace).ConfigureAwait(false);
+                foreach (var (conn, e) in st.Reads)
                 {
-                    try { conn.Db.Close(); } catch { /* the read fails either way */ }
-                    await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
-                });
+                    if (e.Session.SessionOwned || !e.Session.Provider.CloseAbortsCommand) continue;
+                    if (pass == 1 && e.Waiting) continue;
+                    if (Interlocked.CompareExchange(ref e.State, 2, 0) != 0) continue; // released meanwhile: it may be someone else's now
+                    log.LogInformation("Data compare {Id}: a read did not stop within {Seconds:0} s of the cancel; its connection is closed", st.Id, grace.TotalSeconds * pass);
+                    // Each on its own task: one Close that blocks (SqlClient drains) does not hold the others. The escalation
+                    // owns the connection now: it discards it (frees its pool slot) once the Close has returned.
+                    _ = Task.Run(async () =>
+                    {
+                        try { conn.Db.Close(); } catch { /* the read fails either way */ }
+                        await conn.Pool.DiscardAsync(conn).ConfigureAwait(false);
+                    });
+                }
             }
         });
     }
@@ -499,7 +507,9 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         notes.Add(src.Compare.IsolationHint);
 
         var plan = new ComparePlan(keyPairs.Select(x => x.Source).ToArray(), sk, tk, valuePairs.Select(x => x.Source).ToArray(), sv, tv,
-            src.Compare.PadsTrailingSpaces || tgt.Compare.PadsTrailingSpaces, options, src.Compare.EmptyTextIsNull || tgt.Compare.EmptyTextIsNull);
+            src.Compare.PadsTrailingSpaces || tgt.Compare.PadsTrailingSpaces, options, src.Compare.EmptyTextIsNull || tgt.Compare.EmptyTextIsNull,
+            // Only where both servers count days so: against another engine a key near the switch has no order both give.
+            src.Compare.JulianBefore1582 && tgt.Compare.JulianBefore1582);
         if (plan.EmptyIsNull) notes.Add("An empty string and NULL count as one value: Oracle stores '' as NULL.");
         var exec = executions.OpenStream("-- data compare");
         var state = new State(Ulid.New().ToString(), src, tgt, keyPairs, valuePairs, plan, exec);
@@ -587,7 +597,8 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
             await ReadAsync(st.Source.Session, st.Source.Database, st.Source.Compare, Select(st.Source, true), async (r, c) =>
             {
                 await using var tgt = targetRows.GetAsyncEnumerator(c);
-                await using var src = Rows(r, st.Source.Session.SessionOwned, c).GetAsyncEnumerator(c);
+                var entry = sourceConn != null && st.Reads.TryGetValue(sourceConn, out var e) ? e : null;
+                await using var src = Rows(r, st.Source.Session.SessionOwned, c, entry).GetAsyncEnumerator(c);
                 await DataComparer.MergeAsync(src, tgt, st.Plan, st.Counts, async d =>
                 {
                     var size = KeptFootprint(d);
@@ -762,7 +773,7 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
     /// checked synchronously (IsDBNullAsync per value was a fifth of the read's CPU in the #22.sqlite profile). A server's
     /// reader is asked asynchronously: with SequentialAccess a value may still be on the network.
     /// </param>
-    static async IAsyncEnumerable<string?[]> Rows(DbDataReader r, bool inProcess, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    static async IAsyncEnumerable<string?[]> Rows(DbDataReader r, bool inProcess, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct, ReadEntry? entry = null)
     {
         var n = r.FieldCount;
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -772,8 +783,11 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
                 for (var i = 0; i < n; i++) row[i] = r.IsDBNull(i) ? null : r.GetString(i);
             else
                 for (var i = 0; i < n; i++) row[i] = await r.IsDBNullAsync(i, ct).ConfigureAwait(false) ? null : r.GetString(i);
+            if (entry != null) entry.Waiting = true;
             yield return row;
+            if (entry != null) entry.Waiting = false; // not in a finally: after a failed read, what is left is this side's own end
         }
+        if (entry != null) entry.Waiting = true; // read to its end, or empty: the merge asks the other side now
     }
 
     /// <summary>
@@ -816,9 +830,18 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
 
     static Dictionary<string, string> Meta(params (string Key, string Value)[] items) => items.ToDictionary(x => x.Key, x => x.Value);
 
-    /// <summary>diff (≠ + −), hidden _diff_kind (u8) and _diff_mask (bitmap over compared columns), keys, then each column as source / target.</summary>
+    /// <summary>
+    /// diff (≠ + −), hidden _diff_kind (u8) and _diff_mask (bitmap over compared columns), keys, then each column as source / target.
+    /// Every name is given once: the tables' own columns keep theirs, and a name made here (a target column, a hidden class
+    /// sibling) gets a number when a table has a column of that name ("k" and "k__class").
+    /// </summary>
     static Schema DiffSchema(State st)
     {
+        var names = new ResultSetEncoder.UniqueNames();
+        foreach (var fixedName in (string[])["diff", "_diff_kind", "_diff_mask"]) names.Take(fixedName); // the grid finds these by name
+        var keyNames = st.Key.Select(k => names.Take(k.Source)).ToArray();
+        var sourceNames = st.Columns.Select(c => names.Take(c.Source)).ToArray();
+        var targetNames = st.Columns.Select(c => names.Take($"{c.Source}__target")).ToArray();
         string TypeOf(Resolved r, string name) => r.Columns.First(c => string.Equals(c.Name, name, StringComparison.Ordinal)).Type;
         var fields = new List<Field>
         {
@@ -832,17 +855,17 @@ public sealed class DataCompareService(SessionManager sessions, MetadataService 
         void Add(string name, bool dynamic, params (string Key, string Value)[] meta)
         {
             fields.Add(new Field(name, StringType.Default, true, Meta(dynamic ? [.. meta, ("q:dynamic", "1")] : meta)));
-            if (dynamic) fields.Add(new Field($"{name}__class", UInt8Type.Default, false, Meta(("q:hidden", "class"), ("q:of", name))));
+            if (dynamic) fields.Add(new Field(names.Take($"{name}__class"), UInt8Type.Default, false, Meta(("q:hidden", "class"), ("q:of", name))));
         }
         var p = st.Plan;
         for (var k = 0; k < st.Key.Length; k++)
-            Add(st.Key[k].Source, p.SourceKeyKinds[k] == ValueKind.Dynamic || p.TargetKeyKinds[k] == ValueKind.Dynamic,
+            Add(keyNames[k], p.SourceKeyKinds[k] == ValueKind.Dynamic || p.TargetKeyKinds[k] == ValueKind.Dynamic,
                 ("q:typeName", TypeOf(st.Source, st.Key[k].Source)), ("q:ordinal", (ordinal++).ToString()), ("q:pk", "1"), ("q:diffKey", "1"));
         for (var i = 0; i < st.Columns.Length; i++)
         {
             var c = st.Columns[i];
-            Add(c.Source, p.SourceKinds[i] == ValueKind.Dynamic, ("q:typeName", TypeOf(st.Source, c.Source)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "source"));
-            Add($"{c.Source}__target", p.TargetKinds[i] == ValueKind.Dynamic, ("q:typeName", TypeOf(st.Target, c.Target)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "target"));
+            Add(sourceNames[i], p.SourceKinds[i] == ValueKind.Dynamic, ("q:typeName", TypeOf(st.Source, c.Source)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "source"));
+            Add(targetNames[i], p.TargetKinds[i] == ValueKind.Dynamic, ("q:typeName", TypeOf(st.Target, c.Target)), ("q:ordinal", (ordinal++).ToString()), ("q:diffBit", i.ToString()), ("q:diffSide", "target"));
         }
         return new Schema(fields, null);
     }

@@ -15,7 +15,7 @@ public sealed record DiffRow(DiffKind Kind, string?[]? Source, string?[]? Target
 public sealed record ComparePlan(
     string[] KeyNames, ValueKind[] SourceKeyKinds, ValueKind[] TargetKeyKinds,
     string[] ValueNames, ValueKind[] SourceKinds, ValueKind[] TargetKinds,
-    bool PaddedKeys, DataCompareOptions Options, bool EmptyIsNull = false)
+    bool PaddedKeys, DataCompareOptions Options, bool EmptyIsNull = false, bool JulianBefore1582 = false)
 {
     public int KeyCount => KeyNames.Length;
 }
@@ -52,7 +52,7 @@ public static class DataComparer
             {
                 var text = row[i] ?? throw new QuerithmException("compareKey",
                     $"Key column {plan.KeyNames[i]} is NULL in a {role} row: rows with a NULL key cannot be matched. Pick other key columns.");
-                key[i] = KeyComparers.Normalize(kinds[i], text, plan.PaddedKeys, plan.KeyNames[i], partner[i]);
+                key[i] = KeyComparers.Normalize(kinds[i], text, plan.PaddedKeys, plan.KeyNames[i], partner[i], plan.JulianBefore1582);
             }
             if (_last != null)
             {
@@ -116,7 +116,7 @@ public static class DataComparer
                     if (a == "" || (a == "t" && plan.SourceKinds[i] == ValueKind.Dynamic)) a = null;
                     if (b == "" || (b == "t" && plan.TargetKinds[i] == ValueKind.Dynamic)) b = null;
                 }
-                if (KeyComparers.ValuesEqual(plan.SourceKinds[i], plan.TargetKinds[i], a, b, plan.Options)) continue;
+                if (KeyComparers.ValuesEqual(plan.SourceKinds[i], plan.TargetKinds[i], a, b, plan.Options, plan.JulianBefore1582)) continue;
                 mask ??= new byte[maskBytes];
                 mask[i >> 3] |= (byte)(1 << (i & 7));
             }

@@ -636,6 +636,14 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         if (plsql) return def;
         // A view's ';' on a line of its own after a trailing line comment (the comment would take it in).
         var tokens = OracleTokenizer.Tokenize(def);
+        // A view that declares functions of its own (AS WITH FUNCTION …) holds ';' and ends at a '/' line, as a unit does. Its
+        // query takes no ';', which would go to the server here.
+        var code = tokens.Where(t => !t.IsTrivia).ToList();
+        if (OracleSplitter.IsPlSql(code))
+        {
+            if (def.EndsWith("\n/", StringComparison.Ordinal)) return def;
+            return (code[^1].IsP(";") ? def.Remove(code[^1].Offset, 1) : def) + "\n/";
+        }
         if (tokens.LastOrDefault(t => !t.IsTrivia).Text == ";") return def;
         var last = tokens.LastOrDefault();
         // A '--+' hint is a line comment too (review round 12).
@@ -646,20 +654,37 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
     /// A module as the script holds it (<see cref="CreateModule"/>): a PL/SQL unit whose own last line is a <c>/</c> with
     /// other text (<c>/ -- x</c>) is no terminator line, so the script's own <c>/</c> follows it and the unit compiles with an
     /// error; refused on tokens (OPEN-ITEMS 2026-12-09). A <c>/</c> starting an earlier line may be a division and is not looked at.
+    /// <para>No part holds a line of SQL*Plus's own, <c>HOST program</c> among them, where it is code to the splitter: behind
+    /// the end of a statement (a <c>;</c>, or a <c>/</c> alone on its line, which an expression can hold), or with its <c>#</c>.
+    /// SQL*Plus itself reads line by line and finds more of them (docs/OPEN-ITEMS.md).</para>
     /// </summary>
     public string? ExpressionRefusal(string text, ExpressionPart part)
     {
-        if (part != ExpressionPart.Module) return null;
-        var code = OracleTokenizer.Tokenize(text).Where(t => !t.IsTrivia).ToList();
+        // An expression goes on the script's line, behind other words: its own first word begins no command.
+        var lines = part is ExpressionPart.Module or ExpressionPart.Index ? text : "X " + text;
+        var (tokens, statements) = OracleSplitter.Read(lines);
+        var code = tokens.Where(t => !t.IsTrivia).ToList();
+        // A routine in JavaScript (AS MLE LANGUAGE JAVASCRIPT) may begin a line with a private field, #x.
+        if (statements.Any(s => s.Kind == OracleStatementKind.ClientCommand)
+            || code.Any(t => t.Text[0] == '#' && StartsLine(lines, t.Offset)) && !(part == ExpressionPart.Module && code.Any(t => t.Is("MLE"))))
+            return "a command of SQL*Plus";
+        if (part != ExpressionPart.Module) return OracleSplitter.IsPlSql(code) ? "it declares a function" : null;
+        // Where a view may declare functions: right behind its AS. Elsewhere the words would have its ';' end nothing.
+        if (OracleSplitter.IsPlSql(code) && code.TakeWhile(t => !t.Is("AS")).Any(t => t.Is("VIEW")) && !(code.FindIndex(t => t.Is("AS")) is var at && at + 1 < code.Count && code[at + 1].Is("WITH")))
+            return "it declares a function inside its query";
         if (code.Count < 2 || !code[^1].IsP("/") || !code[^2].IsP("/")) return null;
         var slash = code[^2];
-        var before = slash.Offset - 1;
-        while (before >= 0 && text[before] is ' ' or '\t' or '\r') before--;
         var after = slash.End;
         while (after < text.Length && text[after] is ' ' or '\t' or '\r') after++;
-        var startsLine = before < 0 || text[before] == '\n';
         var aloneOnLine = after >= text.Length || text[after] == '\n';
-        return startsLine && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
+        return StartsLine(text, slash.Offset) && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
+
+        static bool StartsLine(string s, int offset)
+        {
+            var before = offset - 1;
+            while (before >= 0 && s[before] is ' ' or '\t' or '\r') before--;
+            return before < 0 || s[before] == '\n';
+        }
     }
 
     /// <summary>CREATE OR REPLACE works for every kind compared; only a change of kind (a function that became a procedure) drops first.</summary>

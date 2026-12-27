@@ -121,7 +121,8 @@ public sealed record FkRow(string Name, long Parent, long Referenced, FkColumnPa
 /// the object's <see cref="SnapObject.Note"/> until it is read again, unless its stamp carries a note of its own.
 /// </param>
 /// <param name="ReadAgain">
-/// Tables whose parts do not fit together: replaced between two of the reads. The next refresh reads them once more, though their stamp is the same.
+/// Tables whose parts still do not fit together after the provider's own second look: replaced between two of the reads, each time. The next
+/// refresh reads them again, though their stamp is the same.
 /// </param>
 public sealed record MetadataBundle(
     IReadOnlyList<ColumnRow> Columns,

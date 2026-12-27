@@ -226,6 +226,36 @@ public sealed class ImportIntegrationTests : IDisposable
         _ = p;
     }
 
+    /// <summary>
+    /// The COPY waits for another tab's uncommitted row and stops reading, so the import's write waits as well: Cancel ends it
+    /// (PostgresBulkLoaderTests has the same against a fake server; before, the write ran on until the lock was gone).
+    /// </summary>
+    [IntegrationFact]
+    public async Task Cancel_ends_an_import_that_waits_for_a_lock_on_PostgreSQL()
+    {
+        var (h, p, sid) = await OpenAsync("pg");
+        await using var _h = h;
+        await Ok(h, sid, "DROP TABLE IF EXISTS public.q_import_lock; CREATE TABLE public.q_import_lock (id int PRIMARY KEY, name text)");
+        await RefreshAsync(h, p);
+        var other = (await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = TestHost.PgPassword, Database = Db })).SessionId;
+        await h.Rpc.TxBegin(new SessionRef { SessionId = other });
+        await Ok(h, other, "INSERT INTO public.q_import_lock VALUES (2, 'theirs')");
+        var name = new string('n', 200);
+        var file = Write("lock.csv", "id,name\n" + string.Concat(Enumerable.Range(1, 200_000).Select(i => $"{i},{name}\n")));
+        var ins = await h.Rpc.ImportInspect(new ImportInspectParams { FileToken = file, FilePath = file });
+        var run = await h.Rpc.ImportRun(new ImportRunParams { SessionId = sid, InspectionId = ins.InspectionId, FileToken = file, FilePath = file, Schema = "public", Table = "q_import_lock" });
+        await Task.Delay(1500); // 40 MB: the buffers between are full by now
+        Assert.DoesNotContain(h.Notifier.Of<ImportProgressEvent>(), e => e.JobId == run.JobId && e.Done);
+        var sw = Stopwatch.StartNew();
+        Assert.True((await h.Rpc.ImportCancel(new ImportJobRef { JobId = run.JobId! })).Cancelled);
+        var done = await WaitImportAsync(h, run.JobId!);
+        Assert.True(done.Cancelled, done.Error);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(9), $"the cancel took {sw.Elapsed}"); // before the run is given up at 10 s
+        await h.Rpc.TxCommit(new SessionRef { SessionId = other });
+        Assert.Equal(1, await CountAsync(h, sid, "pg", "public.q_import_lock")); // theirs only
+        await Ok(h, sid, "DROP TABLE public.q_import_lock");
+    }
+
     [IntegrationTheory, MemberData(nameof(Engines))]
     public async Task Imports_on_prod_are_confirmed_every_time(string engine)
     {

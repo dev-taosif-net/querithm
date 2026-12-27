@@ -589,8 +589,8 @@ public class ClickHouseFailureTests
                     [[FakeClickHouseServer.Str("db"), FakeClickHouseServer.Str("t"), FakeClickHouseServer.Str("MergeTree"), FakeClickHouseServer.I64(7)]], ct: ct);
             else if (sql.Contains("FROM system.columns", StringComparison.Ordinal))
                 await FakeClickHouseServer.WriteRowsAsync(s,
-                    [("table", "String"), ("position", "UInt64"), ("name", "String"), ("type", "String"), ("default_kind", "String"), ("default_expression", "String"), ("comment", "String"), ("is_in_sorting_key", "UInt8"), ("is_in_primary_key", "UInt8")],
-                    [[FakeClickHouseServer.Str("t"), FakeClickHouseServer.U64(1), FakeClickHouseServer.Str("a"), FakeClickHouseServer.Str("UInt64"), FakeClickHouseServer.Str(""), FakeClickHouseServer.Str(""), FakeClickHouseServer.Str(""), [0], [0]]], ct: ct);
+                    [("table", "String"), ("position", "UInt64"), ("name", "String"), ("type", "String"), ("default_kind", "String"), ("default_expression", "String"), ("comment", "String"), ("is_in_sorting_key", "UInt8"), ("is_in_primary_key", "UInt8"), ("is_in_partition_key", "UInt8")],
+                    [[FakeClickHouseServer.Str("t"), FakeClickHouseServer.U64(1), FakeClickHouseServer.Str("a"), FakeClickHouseServer.Str("UInt64"), FakeClickHouseServer.Str(""), FakeClickHouseServer.Str(""), FakeClickHouseServer.Str(""), [0], [0], [0]]], ct: ct);
             else
                 await FakeClickHouseServer.WriteRowsAsync(s, [("x", "String")], [], ct: ct);
         };

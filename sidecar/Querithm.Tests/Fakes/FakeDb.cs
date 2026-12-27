@@ -159,6 +159,8 @@ public sealed class FakeDbCommand(FakeDbConnection connection) : DbCommand
     protected override DbParameterCollection DbParameterCollection => _parameters;
     protected override DbTransaction? DbTransaction { get; set; }
     public bool CancelCalled { get; private set; }
+    /// <summary>The caller reads rows: not a scalar or an affected-row count.</summary>
+    public bool AsksForReader { get; private set; }
 
     public IReadOnlyList<DbParameter> Params => _parameters.Items;
     public object? Param(string name) => _parameters.Items.FirstOrDefault(p => p.ParameterName.TrimStart('@', '$', ':') == name.TrimStart('@', '$', ':'))?.Value;
@@ -183,6 +185,7 @@ public sealed class FakeDbCommand(FakeDbConnection connection) : DbCommand
 
     protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(CommandBehavior behavior, CancellationToken ct)
     {
+        AsksForReader = true;
         var r = await connection.RunAsync(this, ct).ConfigureAwait(false);
         var reader = new DataTableReader(r.Tables is { Length: > 0 } ts ? ts : [new DataTable()]);
         DbDataReader result = r.FailAfterTables is { } fail ? new FailingReader(reader, fail) : reader;

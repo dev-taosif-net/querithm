@@ -774,4 +774,31 @@ public class SchemaCompareTests
         const string def = "CREATE OR REPLACE VIEW public.v AS\n SELECT 1;";
         Assert.Equal(def, d.CreateModule(new ModelModule { Schema = "public", Name = "v", Kind = ModuleKind.View, Definition = def }, 16));
     }
+
+    /// <summary>
+    /// OPEN-ITEMS 2026-12-15: a rename of a materialized view was written as ALTER VIEW, which PostgreSQL refuses for one. Its
+    /// row in the snapshot now says that it is one, as on CockroachDB, Oracle and ClickHouse.
+    /// </summary>
+    [Fact]
+    public void Postgres_renames_a_materialized_view_with_its_own_statement()
+    {
+        IRenameScripts d = new PostgresSchemaCompare();
+        Assert.Equal("ALTER MATERIALIZED VIEW \"app\".\"mv\" RENAME TO \"mv2\";", d.RenameObject(RefKind.View, "app", "mv", "mv2", "materialized view"));
+        Assert.Equal("ALTER VIEW \"app\".\"v\" RENAME TO \"v2\";", d.RenameObject(RefKind.View, "app", "v", "v2", null));
+        Assert.Equal("ALTER TABLE \"app\".\"t\" RENAME TO \"t2\";", d.RenameObject(RefKind.Table, "app", "t", "t2", "materialized view"));
+    }
+
+    /// <summary>
+    /// A snapshot an older version stored has no such note, and one is stored only with an object whose marker changed: that of a
+    /// materialized view (and of a partitioned ClickHouse table, whose partition key is new too) differs once, and no other does.
+    /// </summary>
+    [Fact]
+    public async Task What_an_older_version_did_not_store_is_read_with_the_next_refresh()
+    {
+        var sql = "";
+        await using var c = new Querithm.Tests.Fakes.FakeDbConnection((cmd, _) => { sql = cmd.CommandText; return Task.FromResult(Querithm.Tests.Fakes.FakeResult.Rows([.. Enumerable.Range(0, 9).Select(i => ($"c{i}", typeof(object)))])); });
+        await new PostgresMetadata().GetStampsAsync(c, default);
+        Assert.Contains("COALESCE(fs.srvname, ''), CASE WHEN c.relkind = 'm' THEN 'm' END)", sql); // concat_ws leaves a NULL out
+        Assert.Contains("+ (partition_key != '')", Querithm.Providers.ClickHouse.ClickHouseMetadata.StampQuery);
+    }
 }
