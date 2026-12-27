@@ -7,12 +7,25 @@ import { capabilityRefusal, type ServerConn } from "../store/connections";
 
 export type DbTool = "erd" | "import" | "schemaCompare" | "dataCompare" | "monitor";
 
+/** The tools an engine lacks whatever the server is, for a connection whose capabilities are not known. The providers' refusals say the same (DbTools.test.tsx compares). */
+const LACKS: Partial<Record<Engine, Partial<Record<"import" | "schemaCompare" | "dataCompare", string>>>> = {
+  duckDb: { schemaCompare: "Schema compare is not available for DuckDB yet.", dataCompare: "Data compare is not available for DuckDB yet." },
+  clickHouse: {
+    import: "Import into ClickHouse is not available yet.", schemaCompare: "Schema compare is not available for ClickHouse yet.",
+    dataCompare: "Data compare is not available for ClickHouse yet.",
+  },
+  cassandra: {
+    import: "Import into Cassandra is not available yet.", schemaCompare: "Schema compare is not available for Cassandra yet.",
+    dataCompare: "Data compare is not available for Cassandra yet.",
+  },
+};
+
 /**
  * Why the engine has no such tool, or undefined when it has it or that is not known yet. The sidecar's capabilities of
  * the connected server decide (SQLite, DuckDB and Cassandra: no activity monitor; DuckDB, ClickHouse and Cassandra: no
  * compare; ClickHouse and Cassandra: no import); the sidecar refuses a crafted call with the same reason. Before the server
- * reports them (not connected yet, an in-memory profile with no explorer session) the monitor falls back to the engine's
- * traits; the other tools open and their tab shows the sidecar's refusal. Every engine has the ER diagram.
+ * reports them (not connected yet, an in-memory profile with no explorer session) the engine alone decides (`LACKS`, the
+ * monitor by its trait). Every engine has the ER diagram.
  */
 export function engineToolRefusal(servers: Record<string, ServerConn>, profileId: string | undefined, engine: Engine | undefined, tool: DbTool): string | undefined {
   switch (tool) {
@@ -21,7 +34,7 @@ export function engineToolRefusal(servers: Record<string, ServerConn>, profileId
     case "import":
     case "schemaCompare":
     case "dataCompare":
-      return capabilityRefusal(servers, profileId, tool);
+      return profileId && servers[profileId]?.caps ? capabilityRefusal(servers, profileId, tool) : engine && LACKS[engine]?.[tool];
     case "monitor": {
       const caps = profileId ? servers[profileId]?.caps?.monitor : undefined;
       if (caps) return caps.available ? undefined : (caps.reason ?? "Not available on this engine.");

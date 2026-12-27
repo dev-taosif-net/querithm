@@ -136,8 +136,10 @@ function NumberField({ label, value, min, max, whole, save }: { label: string; v
   const [text, setText] = useState(String(value));
   // The value sent last, which may not be the stored one yet: typing the old number again before that is a change too.
   const sent = useRef(value);
+  // The stored one now: a save that fails goes back to it, also when an earlier save was stored meanwhile.
+  const stored = useRef(value);
   useEffect(() => {
-    sent.current = value;
+    sent.current = stored.current = value;
     setText(String(value));
   }, [value]);
   const commit = () => {
@@ -147,8 +149,8 @@ function NumberField({ label, value, min, max, whole, save }: { label: string; v
     sent.current = v;
     void save(v).then((ok) => {
       if (ok) return;
-      sent.current = value;
-      setText(String(value));
+      sent.current = stored.current;
+      setText(String(stored.current));
     });
   };
   return (

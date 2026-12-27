@@ -563,7 +563,7 @@ export function Explorer() {
     }
     if (e.key === "F5") {
       e.preventDefault();
-      if (r.t === "server" && r.status === "connected") void refreshServer(r.profileId).catch((e) => toast("error", `Could not refresh databases: ${e instanceof Error ? e.message : String(e)}. Press F5 to retry.`));
+      if (r.t === "server" && r.status === "connected") void refreshServer(r.profileId).catch((e) => toast("error", `Could not refresh ${engineTraits(useProfiles.getState().byId(r.profileId)?.engine).databaseNoun}s: ${e instanceof Error ? e.message : String(e)}. Press F5 to retry.`));
       else if (r.t === "linkedFolder" && whenConnected(r.profileId)) void useLinkedServers.getState().loadServers(r.profileId, true);
       else if (r.t === "linkedServer" && r.server.canBrowse && whenConnected(r.profileId)) void useLinkedServers.getState().loadCatalogs(r.profileId, r.server.name, true);
       else if (r.t === "linkedCatalog" && whenConnected(r.profileId)) void useLinkedServers.getState().loadTables(r.profileId, r.serverName, r.catalog.name, true);

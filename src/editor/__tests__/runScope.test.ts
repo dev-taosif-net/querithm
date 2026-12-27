@@ -5,7 +5,7 @@ import { useProfiles } from "../../store/profiles";
 
 const h = vi.hoisted(() => ({ editor: undefined as unknown, model: undefined as unknown }));
 vi.mock("../monaco", async () => ({ monaco: (await import("./fakeMonaco")).fake.monaco }));
-vi.mock("../editors", () => ({ editorForTab: () => h.editor, getModel: () => h.model, focusedEditor: () => undefined }));
+vi.mock("../editors", () => ({ editorForTab: () => h.editor, getModel: () => h.model, commandEditor: () => h.editor }));
 const refresh = vi.hoisted(() => vi.fn());
 vi.mock("../selectionScope", () => ({ refreshSelectionScope: refresh }));
 

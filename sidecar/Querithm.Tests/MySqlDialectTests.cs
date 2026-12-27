@@ -215,6 +215,14 @@ public sealed class MySqlPlanTests
     [InlineData("9.7.4", true)]
     [InlineData("5.7.44-log", false)]
     public void Explain_analyze_needs_mysql_8_0_18(string version, bool supported) => Assert.Equal(supported, MySqlPlans.SupportsExplainAnalyze(version));
+
+    [Theory]
+    [InlineData("8.0.18", "EXPLAIN ANALYZE ")]
+    [InlineData("8.0.20-log", "EXPLAIN ANALYZE ")]
+    [InlineData("8.0.21", "EXPLAIN ANALYZE FORMAT=TREE ")]
+    [InlineData("8.4.13", "EXPLAIN ANALYZE FORMAT=TREE ")]
+    [InlineData("9.7.4", "EXPLAIN ANALYZE FORMAT=TREE ")]
+    public void The_plans_format_is_named_where_mysql_takes_its_name(string version, string prefix) => Assert.Equal(prefix, MySqlPlans.TreePrefix(version));
 }
 
 public sealed class MySqlSignInReasonTests

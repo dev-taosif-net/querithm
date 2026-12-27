@@ -637,6 +637,13 @@ describe("TopBar: Plan and Tx follow what the server reports", () => {
     }
   });
 
+  it.each(ENGINE_LIST)("%s: the database button says what the engine calls it", (engine) => {
+    onEngine(engine, ENGINE_RUN_CAPS[engine]);
+    render(<TopBar />);
+    const noun = engine === "cassandra" ? "keyspace" : "database";
+    expect(btn(`Change ${noun}, now Sales`)).toHaveAttribute("title", `Change ${noun}: Sales (Ctrl+U)`);
+  });
+
   it("ClickHouse and Cassandra are the engines whose Tx is greyed; the reason stays while a query runs", () => {
     expect(ENGINE_LIST.filter((e) => !ENGINE_RUN_CAPS[e].transactions.available)).toEqual(["clickHouse", "cassandra"]);
     onEngine("clickHouse", ENGINE_RUN_CAPS.clickHouse);
@@ -858,11 +865,12 @@ describe("TopBar: row 2 order, Format and Comment, Run's scope count", () => {
     expect(h.cmd["query.format"]).toHaveBeenCalledTimes(1);
   });
 
-  it("Format on a notebook tab is unavailable and says why (its cells have their own editors)", () => {
+  it("Format works on a notebook tab too: the command formats the cell in front", async () => {
     setTab({ notebook: true });
     render(<TopBar />);
-    unavailable(btn("Format document (Ctrl+Shift+F)"));
-    expect(btn("Format document (Ctrl+Shift+F)")).toHaveAttribute("title", "Format works in a query tab, not yet in a notebook");
+    expect(btn("Format document (Ctrl+Shift+F)")).not.toHaveAttribute("aria-disabled");
+    await userEvent.setup().click(btn("Format document (Ctrl+Shift+F)"));
+    expect(h.cmd["query.format"]).toHaveBeenCalledTimes(1);
   });
 
   it("Format waits for a query tab and does not change a read-only one, and says why", async () => {

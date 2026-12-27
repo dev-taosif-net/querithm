@@ -223,7 +223,8 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
   const byId = new Map(doc.cells.map((c) => [c.id, c]));
   const dialect = dialectOf(profile.engine);
   const store = useNotebooks.getState();
-  // S0: a cell of notes only (comments, from the engine's lexer tokens) is not sent; it says why and the queue goes on.
+  // S0: a cell of notes only (comments, from the engine's lexer tokens) is not sent; it says why and the queue goes on. A
+  // blank cell is passed over without a word: that it holds nothing is plain to see.
   const todo = ids.filter((id) => {
     const c = byId.get(id);
     if (c?.kind !== "sql") return false;

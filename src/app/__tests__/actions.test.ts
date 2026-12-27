@@ -74,6 +74,7 @@ vi.mock("../../editor/editors", () => ({
   setModelLanguage: (id: string, lang: string) => { const m = h.models.get(id); if (m) m.lang = lang; },
   disposeModel: (id: string) => h.models.delete(id),
   editorForTab: () => h.editor,
+  commandEditor: () => h.editor,
   executableText: () => h.exec,
 }));
 
@@ -2446,8 +2447,11 @@ describe("showPlan", () => {
     await p;
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("actual"));
   });
-  it("Oracle (D4 S09): the actual plan asks first, naming the rollback and the DDL refusal, then sends plan.get", async () => {
-    useProfiles.setState({ profiles: [ms, pg, { id: "or1", name: "Ora", engine: "oracle", environment: "dev", auth: "password", username: "app" } as never], groups: [] });
+  it.each([
+    ["oracle", "DDL is refused"],
+    ["mySql", "only for SELECT and TABLE statements"],
+  ] as const)("%s: the actual plan asks first, naming the rollback and what is refused, then sends plan.get", async (engine, refused) => {
+    useProfiles.setState({ profiles: [ms, pg, { id: "or1", name: "Ora", engine, environment: "dev", auth: "password", username: "app" } as never], groups: [] });
     h.rpc.mockResolvedValue({ executionId: "p5" });
     const id = A.newQueryTab({ profileId: "or1" });
     useTabs.getState().update(id, { sessionId: "s1" });
@@ -2455,7 +2459,7 @@ describe("showPlan", () => {
     await tick();
     expect(dialogOf("confirm").ok).toBe("Run for the actual plan");
     expect(dialogOf("confirm").body).toContain("rolls it back");
-    expect(dialogOf("confirm").body).toContain("DDL is refused");
+    expect(dialogOf("confirm").body).toContain(refused);
     answer("confirm", true);
     await p;
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("actual"));
@@ -2523,6 +2527,12 @@ describe("misc tab actions", () => {
     await A.formatTab("t");
     h.editor = { getAction: () => null };
     await A.formatTab("t");
+    expect(toasts()).toEqual([]);
+    // A notebook with a text cell in front: no cell's text to format.
+    h.editor = undefined;
+    useTabs.getState().add({ id: "nf", title: "a.sqlbook", notebook: true, profileId: "ms1" });
+    await A.formatTab("nf");
+    expect(toasts()).toEqual(["Click a SQL cell first"]);
   });
   it("toggleTrace starts and stops a trace", async () => {
     await A.toggleTrace("zz");

@@ -5,7 +5,7 @@ import { useTabs } from "../store/tabs";
 import { lastBindingTarget } from "../app/lastBinding";
 import { profileDialect } from "../store/profiles";
 import type { monaco } from "../editor/monaco";
-import { editorForTab, focusedEditor } from "../editor/editors";
+import { commandEditor } from "../editor/editors";
 import { runCommentInEditor } from "../editor/commentMenu";
 import { escapeSnippetText, surround, takesSelection, withoutSelection } from "../editor/completion/surround";
 import { dialectForLanguage } from "../engines";
@@ -22,12 +22,17 @@ export function activeDialect(): Dialect {
 
 type Editor = monaco.editor.IStandaloneCodeEditor;
 
+const activeTab = () => {
+  const s = useTabs.getState();
+  return s.activeId ? s.tabs[s.activeId] : undefined;
+};
+
 /** Inserts the snippet at the active tab's cursor, placeholders and all; one that takes a selection goes around it. */
 export function insertSnippet(s: Snippet): boolean {
-  const id = useTabs.getState().activeId;
-  const editor = id ? editorForTab(id) : undefined;
+  const tab = activeTab();
+  const editor = commandEditor(tab?.id);
   if (!editor) {
-    toast("info", "Open a query tab to insert a snippet.");
+    toast("info", tab?.notebook ? "Click a SQL cell first, then insert the snippet." : "Open a query tab to insert a snippet.");
     return false;
   }
   insertInto(editor, s);
@@ -65,8 +70,7 @@ function several(editor: Editor): boolean {
 
 /** "Surround with…" (Ctrl+K Ctrl+S): the list of what the focused editor's selection can be put in. */
 export async function surroundWith(editor?: Editor) {
-  const id = useTabs.getState().activeId;
-  const ed = editor ?? focusedEditor() ?? (id ? editorForTab(id) : undefined);
+  const ed = editor ?? commandEditor(activeTab()?.id);
   const sel = ed?.getSelection();
   if (!ed?.getModel()) return void toast("info", "Open a query tab and select the SQL to surround.");
   if (ed.getRawOptions().readOnly) return void toast("info", "This text is read-only.");
@@ -93,8 +97,7 @@ export function surroundChoices(ed: Editor, snippets: Snippet[]): PaletteChoice[
 
 /** "Save selection as snippet": the editor dialog with the selection (or the whole text) as the body. */
 export function saveSelectionAsSnippet() {
-  const id = useTabs.getState().activeId;
-  const editor = id ? editorForTab(id) : undefined;
+  const editor = commandEditor(activeTab()?.id);
   const model = editor?.getModel();
   const sel = editor?.getSelection();
   const text = model ? (sel && !sel.isEmpty() ? model.getValueInRange(sel) : model.getValue()) : "";

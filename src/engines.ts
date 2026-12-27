@@ -527,7 +527,7 @@ export const ENGINES: Record<Engine, EngineTraits> = {
     statisticsTime: false,
     actualPlan: "explainAnalyze",
     actualPlanConfirm:
-      "An actual plan executes the statement and reads every row it returns. Querithm allows it only for SELECT and TABLE statements, runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay. What a function it calls writes to a table without transactions (MyISAM) is not undone.",
+      "An actual plan executes the statement and reads every row it returns. Querithm allows it only for SELECT and TABLE statements, runs it inside a transaction and rolls it back; inside your open transaction it goes back to a savepoint, so your own changes stay. What a function it calls writes to a table without transactions (MyISAM) is not undone, nor are the values it takes from a MariaDB sequence.",
     actualPlanRun: "Run for the actual plan",
     trace: false,
     debugger: false,

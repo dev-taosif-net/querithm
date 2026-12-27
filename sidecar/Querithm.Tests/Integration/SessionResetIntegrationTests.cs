@@ -105,6 +105,9 @@ public sealed class SessionResetIntegrationTests(ITestOutputHelper output)
             var (profile, secret, _) = Target(engine);
             var host = new TestClickHouse.Host(); // every engine's provider
             host.Services.Sessions.MaxPerProfile = connections;
+            // Without metadata yet, the first rows have the catalog read for their edit verdict: on the only connection of this pool, where that
+            // read came between a tab's SET and its next run (TiDB in CI, 2026-12-27).
+            host.Services.Executions.RefreshMetadata = null;
             var rig = new Rig(host, await host.Rpc.ProfileSave(profile), secret);
             var first = await rig.OpenAsync();
             rig.Pool = host.Services.Sessions.PoolFor(rig.Saved, host.Services.Sessions.Get(first).Provider, profile.Engine is Engine.Pg or Engine.CockroachDb ? profile.DatabaseDefault : null);

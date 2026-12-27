@@ -20,10 +20,15 @@ export function BusyStatus() {
     <>
       <span role="status" className="sr-only">{shown && first ? first.label : ""}</span>
       {shown && first && (
-        <span className="flex items-center gap-1 text-fg min-w-0" data-q-busy-status>
-          <span className="flex items-center gap-1 min-w-0" aria-hidden="true">
+        // No `min-w-0` from here to the bar: each box ends where its content does. The label's own column gives way, from its
+        // whole text (320 px at most) down to its least width, and nothing else does.
+        <span className="flex items-center gap-1 text-fg" data-q-busy-status>
+          <span
+            className="grid grid-flow-col items-center gap-1" aria-hidden="true"
+            style={{ gridTemplateColumns: `auto minmax(${leastWidth(first.label, 96)}, max-content)` }}
+          >
             <Icon name="spinner" size={12} className="q-spin" />
-            <span className="truncate max-w-[320px]" style={{ minWidth: leastWidth(first.label, 96) }} title={first.label} data-q-busy-label>{first.label}</span>
+            <span className="truncate max-w-[320px]" title={first.label} data-q-busy-label>{first.label}</span>
             <Elapsed key={first.id} startedAt={first.startedAt} from={1} />
             {more > 0 && <span className="text-muted">+{more} more</span>}
           </span>

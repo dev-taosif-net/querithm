@@ -3,7 +3,7 @@
 // database pickers, Run and Cancel act on it.
 import { useRef, useState } from "react";
 import { busyKey, busySource, trackBusy, useBusyKey } from "../app/busy";
-import { useTabs } from "../store/tabs";
+import { useTabs, type TabState } from "../store/tabs";
 import { useProfiles } from "../store/profiles";
 import { useSettings } from "../store/settings";
 import { useUi, toast } from "../store/ui";
@@ -11,6 +11,7 @@ import { DropMenu } from "../app/ToolbarMenu";
 import { eventToShortcut } from "../app/shortcuts";
 import { Icon } from "../app/icons";
 import { cancelQuery } from "../app/actions";
+import { ServerOutputToggle, TracingToggle } from "../results/RunToggles";
 import { Cell } from "./Cell";
 import { addCell, runAll, runCell, setSaveOutputs } from "./runtime";
 import { saveNotebook } from "./files";
@@ -41,7 +42,7 @@ export function NotebookTab({ tabId, groupId, visible }: { tabId: string; groupI
   const runningAt = doc.running ? doc.cells.findIndex((c) => c.id === doc.running) + 1 : 0;
   return (
     <div ref={root} className="h-full flex flex-col bg-bg overflow-hidden" data-q-notebook onKeyDownCapture={onKeyDownCapture}>
-      <Toolbar tabId={tabId} running={!!doc.running} runningAt={runningAt} saveOutputs={doc.saveOutputs} />
+      <Toolbar tab={tab} running={!!doc.running} runningAt={runningAt} saveOutputs={doc.saveOutputs} />
       <Notices tabId={tabId} notices={doc.notices} connected={!!tab.profileId} saveOutputs={doc.saveOutputs} />
       <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3" data-focus-region="editor">
         <div className="max-w-[1400px] mx-auto space-y-2">
@@ -61,7 +62,8 @@ export function NotebookTab({ tabId, groupId, visible }: { tabId: string; groupI
   );
 }
 
-function Toolbar({ tabId, running, runningAt, saveOutputs }: { tabId: string; running: boolean; runningAt: number; saveOutputs: boolean }) {
+function Toolbar({ tab, running, runningAt, saveOutputs }: { tab: TabState; running: boolean; runningAt: number; saveOutputs: boolean }) {
+  const tabId = tab.id;
   const stop = useSettings((s) => s.notebookStopOnError);
   return (
     <div className="min-h-[34px] py-1 px-3 border-b border-line bg-panel flex flex-wrap items-center gap-x-2 gap-y-1 shrink-0 text-[11px]" role="toolbar" aria-label="Notebook" data-q-notebook-toolbar>
@@ -79,6 +81,8 @@ function Toolbar({ tabId, running, runningAt, saveOutputs }: { tabId: string; ru
       <button className="q-btn h-[24px]" onClick={() => addCell(tabId, "sql")} title="Add a SQL cell below the focused cell">+ SQL</button>
       <button className="q-btn h-[24px]" onClick={() => addCell(tabId, "markdown")} title="Add a text (markdown) cell below the focused cell">+ Text</button>
       <div className="ml-auto flex items-center gap-2">
+        <ServerOutputToggle tab={tab} />
+        <TracingToggle tab={tab} />
         <label className="flex items-center gap-1.5 cursor-pointer" title="Write each SQL cell's result (first 1,000 rows × 50 columns, as text) into the file. Results are your data: share such a file with care.">
           <input type="checkbox" role="switch" checked={saveOutputs} onChange={(e) => setSaveOutputs(tabId, e.target.checked)} />
           <span>Save results in file</span>

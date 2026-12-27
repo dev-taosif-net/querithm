@@ -119,8 +119,9 @@ export function StatusBar() {
             {address}{profile?.ssh ? " · SSH" : ""}
           </span>
         )}
-        {tab?.txState === "open" && <span className="text-warn font-semibold whitespace-nowrap shrink-0">TX · connection pinned</span>}
-        {tab?.txState === "unknown" && <span className="text-warn whitespace-nowrap shrink-0">TX state unknown</span>}
+        {/* Squeezed at 960 px (a finished run and a busy action on the right), it ends in an ellipsis after "TX". */}
+        {tab?.txState === "open" && <span className="text-warn font-semibold truncate min-w-[32px]" title="A transaction is open: its connection stays with this tab" data-q-tx>TX · connection pinned</span>}
+        {tab?.txState === "unknown" && <span className="text-warn truncate min-w-[32px]" title="Whether a transaction is open is not known">TX state unknown</span>}
         {tab?.traceId && <span className="text-ok whitespace-nowrap shrink-0">● Trace</span>}
         {tab?.memoryLost && (
           <span className="text-warn truncate" data-q-memory-lost title="The tab's in-memory database was lost; the next run starts a new, empty one.">
@@ -132,9 +133,9 @@ export function StatusBar() {
           <button type="button" className="q-btn h-[18px] px-1.5 text-[11px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
         )}
       </div>
-      {/* A long error on the left or a long busy label gives way; the right group never does, or its end (the Selection bar
-          button, the engine's state) would leave the window. */}
-      <div className="flex items-center text-muted whitespace-nowrap min-w-0 ml-auto"><BusyStatus /></div>
+      {/* A long busy label gives way first (to its least width, BusyStatus), then the left group; the right group never does, or
+          its end (the Selection bar button, the engine's state) would leave the window. */}
+      <div className="flex items-center text-muted whitespace-nowrap shrink-[10000] ml-auto"><BusyStatus /></div>
       <div className="flex items-center gap-4 text-muted whitespace-nowrap shrink-0">
         {view && (
           <>

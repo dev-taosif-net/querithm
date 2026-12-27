@@ -171,6 +171,27 @@ describe("shared group editors", () => {
     expect(() => ed.disposeGroupEditor("g1")).not.toThrow();
   });
 
+  it("a command acts on the tab's editor, or on the cell a notebook shows it in; on none while no cell is on screen", () => {
+    const nb = tid(), other = tid(), cell = `${nb}::c1`;
+    ed.createModel(cell, "select 1", "tsql", nb);
+    ed.createModel(other, "select 2", "tsql");
+    const box = document.createElement("div");
+    document.body.append(box);
+    const e = ed.attachEditor("gc", box, cell, false, true) as any;
+    expect(ed.editorForTab(nb)).toBeUndefined(); // the cell's model is not the tab's own
+    expect(ed.commandEditor(nb)).toBe(e);
+    expect(ed.commandEditor(other)).toBeUndefined();
+    expect(ed.commandEditor(undefined)).toBeUndefined();
+    box.remove(); // a text cell is in front, or the notebook is hidden
+    expect(ed.commandEditor(nb)).toBeUndefined();
+    document.body.append(box);
+    ed.attachEditor("gc", box, other, false);
+    expect(ed.commandEditor(nb)).toBeUndefined();
+    expect(ed.commandEditor(other)).toBe(e);
+    box.remove();
+    ed.disposeGroupEditor("gc");
+  });
+
   it("moves the host between containers and tolerates a tab without a model", () => {
     const c1 = document.createElement("div"), c2 = document.createElement("div");
     const e = ed.attachEditor("g2", c1, "nomodel", false) as any;

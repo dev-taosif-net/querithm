@@ -64,7 +64,13 @@ public sealed class DataEditorService(SessionManager sessions, ExecutionService 
             throw new QuerithmException("databaseChanged", $"The tab switched to database {session.Database} after this result was read from {rec.Database}. Re-run the query.");
         var current = EditabilityAnalyzer.Analyze(session.Provider.DataEdit, rec.Columns, rec.Origins, cache.Get(rec.ProfileId, rec.Database, session.Id),
             id => Indexes(cache.Get(rec.ProfileId, rec.Database, session.Id)!, id));
-        if (!current.Editable) throw QuerithmException.Invalid(current.Reason ?? "This result set is read-only.");
+        if (!current.Editable)
+        {
+            // The metadata was read again since, perhaps between another tab's two renames (a table that has no columns yet): what that tab did
+            // says why, "not loaded yet" does not.
+            if (recorded.ObjectId != null) executions.RowsTableOf(session, rec, recorded);
+            throw QuerithmException.Invalid(current.Reason ?? "This result set is read-only.");
+        }
         if (current.ObjectId != recorded.ObjectId || !current.KeyColumns.SequenceEqual(recorded.KeyColumns, StringComparer.Ordinal))
             throw new QuerithmException("schemaChanged", $"The table {recorded.Schema}.{recorded.Table} changed since the query ran. Re-run the query.");
         return new Target(session, current, rec);

@@ -24,7 +24,7 @@ import { tabRunOptions } from "./consistency";
 import { WRITE_NOTE } from "./engineNotes";
 import { useSettings } from "../store/settings";
 import { ask, toast, useUi } from "../store/ui";
-import { createModel, disposeModel, editorForTab, executableText, getModel, languageFor, setModelLanguage } from "../editor/editors";
+import { commandEditor, createModel, disposeModel, editorForTab, executableText, getModel, languageFor, setModelLanguage } from "../editor/editors";
 import { setBaseline } from "../editor/quickDiff";
 import { statementBoundsAt, statementTitle, undeclaredParameters, unsetUserVariables } from "../editor/completion";
 import { monaco } from "../editor/monaco";
@@ -2183,9 +2183,11 @@ async function planNow(tabId: string, sql: string, lineOffset: number, mode: "es
 /** plan.get refusals whose message is why the plan did not run (shown in the tab's Messages as well as a toast). */
 export const PLAN_REFUSALS: readonly string[] = ["refused", "unsupported", "memoryLost"];
 
+/** Format document: the query tab's text, or the notebook's cell in front. */
 export async function formatTab(tabId: string) {
-  const editor = editorForTab(tabId);
+  const editor = commandEditor(tabId);
   if (editor) await editor.getAction("editor.action.formatDocument")?.run();
+  else if (tab(tabId)?.notebook) toast("info", "Click a SQL cell first");
 }
 
 export function toggleTrace(tabId: string): Promise<void> {

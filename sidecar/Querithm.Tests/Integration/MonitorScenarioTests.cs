@@ -246,8 +246,9 @@ public class MonitorScenarioTests
             Assert.Contains(Ms ? "sys.dm_exec_sessions" : "pg_stat_activity", why);
 
             // A monitor on the same server (a login that can read its own row): every kill is refused with the reason.
-            var m = await StartAsync(MonitorPane.Sessions);
+            // The victim first: the server hands out the id of a session that just ended again, and the monitor's first read may still list that one.
             var victim = await OpenForeignAsync("noident-victim");
+            var m = await StartAsync(MonitorPane.Sessions);
             var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(r => r.Key.Id == Spid(victim)) == true);
             var key = s.Sessions!.Single(r => r.Key.Id == Spid(victim)).Key;
             var kill = new MonitorKillParams { MonitorId = m.MonitorId, Target = key, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true };
@@ -499,9 +500,9 @@ public class MonitorScenarioTests
         [IntegrationFact]
         public async Task P8_a_read_only_transaction_is_low_risk_however_old()
         {
-            var m = await StartAsync(MonitorPane.Sessions);
             var ro = await OpenForeignAsync("ro-tx");
             await ExecAsync(ro, "BEGIN; SELECT count(*) FROM pg_class;");
+            var m = await StartAsync(MonitorPane.Sessions);
             var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(r => r.Key.Id == Spid(ro)) == true);
             var p = await Host.Rpc.MonitorKillPreview(new MonitorSessionParams { MonitorId = m.MonitorId, Key = s.Sessions!.Single(r => r.Key.Id == Spid(ro)).Key });
             Assert.Equal(false, p.HasWrites);

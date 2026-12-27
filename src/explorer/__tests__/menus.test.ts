@@ -577,12 +577,14 @@ describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the 
     }
   });
 
-  it("before the server reports its capabilities the monitor follows the engine's traits; the others open", () => {
+  it("before the server reports its capabilities the engine decides", () => {
     useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [] } } } as never);
     const traits = ENGINES[engine];
     expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(traits.monitor ? undefined : `${traits.shortLabel} has no activity monitor`);
     expect(!!traits.monitor).toBe(caps.monitor.available);
-    expect(find(dbMenu(dbRow as never), "Import data…").unavailable).toBeUndefined();
+    const item = find(dbMenu(dbRow as never), "Import data…").unavailable;
+    if (caps.import.available) expect(item).toBeUndefined();
+    else expect(caps.import.reason).toContain(item!.replace(/\.$/, "")); // the same words, without the why
   });
 });
 
