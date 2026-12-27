@@ -41,7 +41,9 @@ public static class SchemaFileChecks
     /// <summary>Why the model cannot be used (the first part that fails, and where), or null.</summary>
     public static string? Refusal(SchemaModel m, ISchemaCompareDialect d, IDialectService language)
     {
-        string? Expression(string? text, ExpressionPart part, string what)
+        // bracketed: every dialect writes the part inside round brackets (a computed column, a routine's argument list), where a
+        // word opens no statement: PostgreSQL's argument "release text" and a column named "begin" are what they look like.
+        string? Expression(string? text, ExpressionPart part, string what, bool bracketed = false)
         {
             if (string.IsNullOrEmpty(text)) return null;
             // Read behind a word, as the script holds it. Alone, a first word like MySQL's source, SQLite's '.x' or a '/' line made
@@ -51,7 +53,7 @@ public static class SchemaFileChecks
             // A top-level ',' would add a clause to the statement it goes into (ALTER TABLE … SET DEFAULT 1, DROP COLUMN x);
             // a routine's argument list is the one part made of comma-separated items.
             if (code.Contains(";") || !Balanced(code) || part != ExpressionPart.Signature && TopLevelComma(code) || !ClosedAtEnd(d, placed, code: code)
-                || language.Classify(placed).Batches.Length > 1)
+                || language.Classify(bracketed ? $"x ({text})" : placed).Batches.Length > 1)
                 return $"{what} is not one {(part == ExpressionPart.Kind ? "kind" : "expression")}";
             return d.ExpressionRefusal(text, part) is { } why ? $"{what} is not one {(part == ExpressionPart.Kind ? "kind" : "expression")} ({why})" : null;
         }
@@ -91,7 +93,7 @@ public static class SchemaFileChecks
                 var col = $"column {c.Name} of {at}";
                 if (c.Hidden && m.Engine != Engine.CockroachDb) return $"{col} is NOT VISIBLE, which only CockroachDB has";
                 if ((Expression(c.Type, ExpressionPart.Type, $"the type of {col}") ?? Expression(c.Default, ExpressionPart.Expression, $"the default of {col}")
-                    ?? Expression(c.Computed, ExpressionPart.Expression, $"the expression of {col}") ?? (d.QuotesCollationName ? QuotedName(c.Collation, $"the collation of {col}") : Name(d, c.Collation, $"the collation of {col}"))
+                    ?? Expression(c.Computed, ExpressionPart.Expression, $"the expression of {col}", bracketed: true) ?? (d.QuotesCollationName ? QuotedName(c.Collation, $"the collation of {col}") : Name(d, c.Collation, $"the collation of {col}"))
                     ?? Identity(c.Identity, $"the identity of {col}")) is { } bad) return bad;
             }
             foreach (var k in t.PrimaryKey is { } pk ? [pk, .. t.Uniques] : t.Uniques)
@@ -122,7 +124,7 @@ public static class SchemaFileChecks
         foreach (var x in m.Modules)
         {
             var what = $"{Words(x.Kind)} {x.Schema}.{x.Name}";
-            if (Expression(x.Signature, ExpressionPart.Signature, $"the arguments of {what}") is { } args) return args;
+            if (Expression(x.Signature, ExpressionPart.Signature, $"the arguments of {what}", bracketed: true) is { } args) return args;
             if (x.Definition == null) continue;
             string script;
             try { script = d.CreateModule(x, m.MajorVersion); }

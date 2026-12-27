@@ -845,6 +845,63 @@ public class SchemaFileChecksTests
     public void A_column_named_like_a_command_of_the_client_is_a_column(string engine, string expression) =>
         Assert.Null(Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Computed = expression })])));
 
+    /// <summary>
+    /// pg_get_function_identity_arguments keeps the arguments' names, and a word that can open a statement is written without
+    /// quotes when it is not reserved. The arguments, and a computed column, stand in brackets, where none opens a statement.
+    /// </summary>
+    [Theory]
+    [InlineData("release text")]
+    [InlineData("close numeric, a integer")]
+    [InlineData("a integer, OUT close numeric")]
+    [InlineData("update boolean, copy boolean, lock text, notify boolean")]
+    [InlineData("VARIADIC call text[]")]
+    public void An_argument_named_like_a_statement_is_an_argument(string signature)
+    {
+        foreach (var engine in new[] { "pg", "crdb" })
+        {
+            var def = $"CREATE OR REPLACE FUNCTION s.m({signature})\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT 1 $function$";
+            Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = def, Signature = signature }])));
+            Assert.StartsWith("the arguments of function s.m is not one expression", Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = def, Signature = signature + "); DROP TABLE secret; --" }])));
+            Assert.StartsWith("the arguments of function s.m is not one expression", Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = def, Signature = signature + ") DROP TABLE secret (" }])));
+        }
+    }
+
+    [Theory]
+    [InlineData("pg", "begin")]
+    [InlineData("pg", "commit")]
+    [InlineData("crdb", "vacuum")]
+    [InlineData("mysql", "`commit`")]
+    [InlineData("tidb", "`commit`")]
+    [InlineData("mssql", "([commit])")]
+    [InlineData("oracle", "\"COMMIT\"")]
+    [InlineData("sqlite", "\"commit\"")]
+    public void A_computed_column_may_copy_a_column_named_like_a_statement(string engine, string expression) =>
+        Assert.Null(Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Computed = expression })])));
+
+    /// <summary>
+    /// SQL*Plus skips lines it does not know one by one, so behind the first column's '/' the second one's GRANT stood at a fresh
+    /// prompt; each of the two parts alone looks like one unfinished statement.
+    /// </summary>
+    [Theory]
+    [InlineData("1\n/\n")]
+    [InlineData("1\n / \r\n")]
+    [InlineData("1\nGRANT DBA TO evil\n/")]
+    [InlineData("1\n/\n2")]
+    public void No_oracle_part_holds_a_slash_alone_on_its_line(string text)
+    {
+        Assert.StartsWith("the default of column c of table s.t is not one expression", Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "NUMBER", Default = text })])));
+        Assert.StartsWith("the expression of column c of table s.t is not one expression", Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "NUMBER", Computed = text })])));
+        Assert.Null(Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "NUMBER", Default = "4\n/ 2" })])));
+    }
+
+    [Fact]
+    public void An_oracle_view_holds_a_semicolon_only_in_a_function_it_declares()
+    {
+        string? View(string query) => Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = $"CREATE OR REPLACE VIEW \"s\".\"m\" {query}\n/" }]));
+        Assert.StartsWith("the definition of view s.m is not one CREATE VIEW", View("AS SELECT a FROM (SELECT 1 AS a FROM emp START WITH function IS NULL;\nDROP TABLE secret;\n)"));
+        Assert.Null(View("AS SELECT a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)"));
+    }
+
     [Theory]
     [InlineData("1 /*! ")]
     [InlineData("1 /*! + 1 */ /*M! ")]
