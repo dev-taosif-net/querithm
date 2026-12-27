@@ -222,6 +222,21 @@ describe("TLS matrix: the rendered Encryption row (new profile)", () => {
   });
 });
 
+describe("TLS matrix: the CA certificate field with the default mode", () => {
+  // Written out for every engine: a new one does not compile until it is here, and says so in FIELDS.
+  const SHOWN: Record<Engine, boolean> = {
+    mssql: false, pg: false, cockroachDb: false, sqlite: false, duckDb: false, mySql: true, tiDb: true, clickHouse: true, cassandra: true, oracle: true,
+  };
+  it.each(Object.entries(SHOWN) as [Engine, boolean][])("%s: %s", (engine, shown) => {
+    m.engines = [info(engine)];
+    useProfiles.setState({ profiles: [base("p1", engine)] });
+    render(<ProfileEditor profileId="p1" onClose={() => {}} />);
+    const enc = screen.queryByRole("button", { name: /^Encryption/ });
+    if (enc && enc.getAttribute("aria-expanded") !== "true") fireEvent.click(enc);
+    expect(!!screen.queryByLabelText("CA certificate")).toBe(shown);
+  });
+});
+
 describe("TLS matrix: Production acknowledgement", () => {
   it.each(RISKY.map((r) => [label(r), r] as const))("%s: a new Prod profile needs the tick; Save waits for it", async (_l, [engine, mode, trust, text, , risk]) => {
     render(<ProfileEditor preset={engine} onClose={() => {}} />);

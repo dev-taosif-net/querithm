@@ -237,6 +237,30 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
     expect(lay.scroller().scrollLeft).toBe(700);
   });
 
+  it("a strip that shrank is a resize also for the frame that runs before its observer tells", () => {
+    render(<Ledger items={many(10)} start="s0" />);
+    lay.flush();
+    fireEvent.keyDown(screen.getByRole("tab", { name: "Result set 1" }), { key: "End" });
+    expect(lay.inView()).toContain("s9");
+    lay.scroller().dispatchEvent(new Event("scroll")); // the reveal's own scroll: its frame is asked for
+    lay.setView(260); // the last set's tools are wider: the strip shows less at its right edge
+    expect(lay.inView()).not.toContain("s9");
+    lay.flush();
+    lay.resized(lay.scroller());
+    lay.flush();
+    expect(lay.inView()).toContain("s9");
+    // The user scrolled in the same frame: theirs.
+    lay.setView(300);
+    lay.scrollTo(200);
+    fireEvent.click(screen.getByRole("tab", { name: "Result set 3" }));
+    lay.flush();
+    lay.setView(280);
+    lay.scrollTo(700);
+    lay.resized(lay.scroller());
+    lay.flush();
+    expect(lay.scroller().scrollLeft).toBe(700);
+  });
+
   it("a strip the tools left no room for a moment still brings the selected chip back into view", () => {
     render(<Ledger items={many(10)} start="s2" />);
     expect(lay.inView()).toContain("s2");

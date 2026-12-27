@@ -621,6 +621,16 @@ public sealed class CassandraConnectionTests
         Assert.DoesNotContain("secret", CassandraConnections.ConnectionString(Profile(), null, "ks"));
         var back = CassandraConnections.ParseConnectionString(CassandraConnections.ConnectionString(Profile(p => p with { Port = 1 }), "se;cret", "k s"), Profile(p => p with { Host = null, Username = null }));
         Assert.Equal(("db.example.com", 1, "u", "k s", "se;cret"), (back.Profile.Host, back.Profile.Port, back.Profile.Username, back.Profile.DatabaseDefault, back.Secret));
+        // A connection without a sign-in comes back as one, and says so.
+        var unsigned = CassandraConnections.ConnectionString(Profile(p => p with { Auth = AuthKind.None }), null, "ks");
+        var none = CassandraConnections.ParseConnectionString(unsigned, Profile(p => p with { Id = "" }));
+        Assert.Equal(AuthKind.None, none.Profile.Auth);
+        Assert.Contains("the sign-in is set to None", Assert.Single(none.Notes));
+        // A saved connection keeps its own: a new host pasted into it must not have the next save delete its password.
+        var kept = CassandraConnections.ParseConnectionString(unsigned, Profile(p => p with { Id = "p1", Username = "ann" }));
+        Assert.Equal((AuthKind.Password, "ann"), (kept.Profile.Auth, kept.Profile.Username));
+        Assert.Empty(kept.Notes);
+        Assert.Equal(AuthKind.Password, back.Profile.Auth);
     }
 
     [Fact]

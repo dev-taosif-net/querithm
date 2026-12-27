@@ -132,8 +132,9 @@ session shared by tabs, which D1 and the fallback both avoid.
 
 **D8. Write timestamps come from the server.** A client clock that runs behind makes a write lose without an error.
 
-**D9. No sign-in is an empty user name** under `AuthKind.Password`, as PostgreSQL does for trust. `AuthKind.None` stays for file
-engines. A server that then asks for a password gets the normal sign-in error.
+**D9. No sign-in is an empty user name** under `AuthKind.Password`, as PostgreSQL does for trust. A server that then asks for a
+password gets the normal sign-in error. Since 2026-12-27 the dialog also offers `AuthKind.None` ("None"): under `Password` such a
+server's profile was asked for a password that was then not sent.
 
 ## 5. Sidecar
 

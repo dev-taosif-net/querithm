@@ -98,6 +98,20 @@ describe("connect", () => {
     expect(c().order).toEqual([]);
   });
 
+  it("a password typed after the user disconnected dials nothing", async () => {
+    shell.secretExists.mockResolvedValue(false);
+    let answer!: (v: unknown) => void;
+    ask.mockImplementation((_d, resolve) => (answer = resolve));
+    const p = c().connect("p1");
+    await vi.waitFor(() => expect(ask).toHaveBeenCalled());
+    await c().disconnect("p1");
+    answer("typed");
+    expect(await p).toBe(false);
+    expect(rpc).not.toHaveBeenCalledWith("session.open", expect.anything());
+    expect(c().servers.p1).toBeUndefined();
+    expect(c().disconnected.p1).toBe(true);
+  });
+
   it("a non-auth error is recorded and closes the half-open session", async () => {
     rpc.mockImplementation(async (m: string) => {
       if (m === "session.open") return { sessionId: "s9" };

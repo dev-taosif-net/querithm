@@ -98,6 +98,8 @@ public sealed class SqlServerDataEdit : IDataEditDialect
     {
         var s = text.Trim();
         var inv = CultureInfo.InvariantCulture;
+        // Said as it is: "not a valid varbinary value" would read as if the value itself were wrong.
+        if (t.Name is "binary" or "varbinary" or "image" && s.EndsWith('…')) throw new FormatException("The binary value is shortened in the grid.");
         try
         {
             return t.Name switch
@@ -135,7 +137,6 @@ public sealed class SqlServerDataEdit : IDataEditDialect
 
     static byte[] Hex(string s)
     {
-        if (s.EndsWith('…')) throw new FormatException("The binary value is shortened in the grid.");
         var h = s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s[2..] : s;
         return System.Convert.FromHexString(h.Length % 2 == 1 ? "0" + h : h);
     }

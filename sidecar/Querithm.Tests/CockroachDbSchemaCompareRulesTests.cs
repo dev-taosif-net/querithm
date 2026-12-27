@@ -95,6 +95,25 @@ public class CockroachDbSchemaCompareRulesTests
         Assert.Contains(r.Warnings, w => w.Contains("keeps the old primary key (id) as a unique index", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void A_type_change_in_a_hash_sharded_key_is_refused_also_when_it_rewrites_nothing()
+    {
+        ModelTable Read(string type, bool sharded) => Assert.Single(CockroachDbSchemaCompare.Adapt(M(new ModelTable
+        {
+            Schema = "public", Name = "t", Columns = [C("h", type, false), C("v", type)],
+            PrimaryKey = new ModelKey { Name = "t_pkey", Columns = sharded ? ["crdb_internal_h_shard_16", "h"] : ["h"] },
+        }), []).Tables);
+        Assert.Equal((true, false), (Read("bigint", true).PrimaryKey!.HashSharded, Read("bigint", false).PrimaryKey!.HashSharded));
+        // Sharded on one side only is no difference of its own: the key is compared by its columns.
+        Assert.All(SchemaComparer.Compare(M(Read("bigint", true)), M(Read("bigint", false)), D).Items, i => Assert.Equal(CompareClass.Identical, i.Class));
+
+        var r = Migrate(M(Read("bigint", true)), M(Read("integer", true)));
+        Assert.Contains("CockroachDB cannot change h from integer to bigint: it is part of a hash-sharded primary key", Assert.Single(r.Warnings, w => w.Contains("cannot change", StringComparison.Ordinal)));
+        Assert.DoesNotContain("ALTER COLUMN \"h\"", r.Sql);
+        Assert.Contains("ALTER COLUMN \"v\" TYPE bigint;", r.Sql); // the column beside it still changes
+        Assert.Contains("ALTER COLUMN \"h\" TYPE bigint;", Migrate(M(Read("bigint", false)), M(Read("integer", false))).Sql);
+    }
+
     // CockroachDB v26.2's own classification (docs "Alter column data types"; ClassifyConversion): what rewrites the column.
     [Theory]
     [InlineData("character varying(10)", "character varying(20)", false)]

@@ -98,7 +98,8 @@ public sealed record WaitCounter(string WaitType, string Category, long WaitMs, 
 /// One overview counter. Cumulative counters are turned into rates by the sidecar's delta tracker; point values pass
 /// through. A null value means unavailable (<paramref name="Note"/> says why).
 /// </summary>
-public sealed record MetricCounter(string Key, double? Value, bool Cumulative, string Unit, string? Note = null);
+/// <param name="Part">What this cumulative counter was read of (a database), when the metric is the sum over several: each part has its own delta, so one that goes away takes nothing from the sum.</param>
+public sealed record MetricCounter(string Key, double? Value, bool Cumulative, string Unit, string? Note = null, string? Part = null);
 
 /// <summary>A cumulative I/O counter. Scope "file" (SQL Server) or "cluster" (PG pg_stat_io).</summary>
 public sealed record IoCounter(string Scope, string? Database, string? File, string? BackendType, string? Object, string? Context,

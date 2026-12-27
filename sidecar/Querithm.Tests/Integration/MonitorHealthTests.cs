@@ -46,7 +46,7 @@ public class MonitorHealthTests
         {
             // Only the Deadlocks pane is on: the rule makes the monitor read the sessions itself.
             var m = await StartAsync(MonitorPane.Deadlocks);
-            await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 5 }] });
+            await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRuleChange { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 5, ForSeconds = 0 }] });
             var (holder, victim, done) = await BlockingPairAsync();
             var fired = await WaitAlert(e => e.Notify.Length > 0);
             var alert = Assert.Single(fired.Notify);
@@ -130,7 +130,7 @@ public class MonitorHealthTests
                 await ExecAsync(filler, "USE MonitorSmallLog; BEGIN TRAN; DECLARE @i int = 0; WHILE @i < 900 BEGIN INSERT dbo.fill VALUES ('x'); SET @i += 1; END; CHECKPOINT;"); // the checkpoint refreshes why the log cannot be reused
                 // Start sampling after CHECKPOINT so a mid-fill snapshot cannot precede the reuse reason.
                 var m = await StartAsync(MonitorPane.Health);
-                await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 60 }] });
+                await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRuleChange { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 60, ForSeconds = 0 }] });
                 var cards = await HealthAsync(m.MonitorId, h => h.Any(c => c.Subject == "MonitorSmallLog" && c.Value > 60));
                 var log = One(cards, HealthKind.LogSpace, "MonitorSmallLog");
                 Assert.Contains("cannot grow", log.Note);

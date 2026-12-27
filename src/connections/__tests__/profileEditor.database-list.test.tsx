@@ -28,7 +28,7 @@ vi.mock("../engineInfo", async (orig) => ({ ...(await orig<typeof import("../eng
 vi.mock("../fileGrants", () => ({ pickDatabaseFile: m.pick, requestWriteAccess: m.allowWrites, needsRepick: () => false }));
 
 import { ProfileEditor } from "../ProfileEditor";
-import { databaseMatches } from "../DatabasePicker";
+import { databaseMatches, listedName } from "../DatabasePicker";
 import { useConnections } from "../../store/connections";
 import { useProfiles } from "../../store/profiles";
 import { useUi } from "../../store/ui";
@@ -79,6 +79,22 @@ beforeEach(() => {
   useUi.setState({ dialogs: [], toasts: [] });
 });
 afterEach(cleanup);
+
+describe("the name in the field, in the list", () => {
+  const items = ["Sales", "archive", "Twin", "twin"].map((name) => ({ name, isSystem: false }) as DatabaseInfo);
+  it.each([
+    ["Sales", false, "Sales"], ["sales", false, undefined], ["sales", true, "Sales"], ["", true, undefined], ["gone", true, undefined],
+    ["twin", true, "twin"], ["TWIN", true, undefined], // two such names: neither is sure to be meant
+  ])("%s (case ignored: %s) is %s", (value, ignoreCase, expected) => expect(listedName(items, value, ignoreCase)).toBe(expected));
+
+  it.each([["mssql", true], ["tiDb", true], ["mySql", false], ["pg", false]] as const)("%s marks a name typed in another case: %s", async (engine, marked) => {
+    render(<ProfileEditor preset={engine} onClose={() => {}} />);
+    await userEvent.type(dbField(), "SALES");
+    await testAndWait();
+    await userEvent.click(dbField());
+    expect(options()).toContain(marked ? "sales✓" : "sales");
+  });
+});
 
 describe.each(LISTED)("Database list on %s", (engine) => {
   it("Test connection loads the list without opening it; a click in the field opens it to pick from", async () => {

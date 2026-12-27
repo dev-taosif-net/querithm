@@ -1,7 +1,7 @@
 // Local alerts (B9): the profile's rules and its newest alerts. The sidecar judges; this only shows and edits. Alerts run
 // while an Activity tab of the server is open, and say so.
 import { useEffect, useRef, useState } from "react";
-import type { AlertRuleKind, AlertRuleView, MonitorAlert } from "../ipc/contract";
+import type { AlertRuleChange, AlertRuleKind, AlertRuleView, MonitorAlert } from "../ipc/contract";
 import { rpc } from "../ipc/client";
 import { toast } from "../store/ui";
 import type { MonitorModel } from "./model";
@@ -41,7 +41,7 @@ export function AlertsPane({ model }: { model: MonitorModel }) {
   if (!a) return <PaneStateBody view={error ? { kind: "error", message: error } : { kind: "loading" }} />;
   // The new state comes as monitor.alert, in order with the other changes: the answer itself may be older by now.
   const call = (p: Promise<unknown>) => p.then(() => true, (e) => { toast("error", String(e?.message ?? e)); return false; });
-  const save = (rule: AlertRuleView["rule"]) => call(rpc("monitor.setAlertRules", { monitorId: model.monitorId, rules: [rule] }));
+  const save = (change: AlertRuleChange) => call(rpc("monitor.setAlertRules", { monitorId: model.monitorId, rules: [change] }));
   const snooze = (kind: AlertRuleKind, minutes: number) => void call(rpc("monitor.snoozeAlert", { monitorId: model.monitorId, kind, minutes }));
   const here = a.rules.filter((r) => !r.unavailable);
   const not = a.rules.filter((r) => r.unavailable);
@@ -60,7 +60,7 @@ export function AlertsPane({ model }: { model: MonitorModel }) {
         {a.error && <div className="text-err mb-1 select-text">{a.error}</div>}
         {model.paused && <div className="text-warn mb-1">Paused: nothing is checked until you resume.</div>}
         <div className="border border-line rounded divide-y divide-line/50">
-          {here.map((r) => <RuleRow key={r.rule.kind} view={r} latest={() => model.alerts?.rules.find((x) => x.rule.kind === r.rule.kind)?.rule} save={save} snooze={snooze} />)}
+          {here.map((r) => <RuleRow key={r.rule.kind} view={r} save={save} snooze={snooze} />)}
         </div>
         <div className="text-muted text-[11px] mt-1">Rules are checked while an Activity tab of this server is open. You are told once each time one fires, with a message in Querithm; alerts never contain query text.</div>
       </section>
@@ -83,31 +83,16 @@ function AlertRow({ alert: x }: { alert: MonitorAlert }) {
   );
 }
 
-function RuleRow({ view, latest, save, snooze }: { view: AlertRuleView; latest: () => AlertRuleView["rule"] | undefined; save: (r: AlertRuleView["rule"]) => Promise<boolean>; snooze: (kind: AlertRuleKind, minutes: number) => void }) {
+function RuleRow({ view, save, snooze }: { view: AlertRuleView; save: (change: AlertRuleChange) => Promise<boolean>; snooze: (kind: AlertRuleKind, minutes: number) => void }) {
   const { rule } = view;
   const t = RULES[rule.kind];
   const scale = t.scale ?? 1;
   const st = STATE[view.state];
-  // Changes are saved one after another, each on top of what was stored by then: a checkbox clicked right after typing a
-  // threshold must not send the old threshold back, and a refused change takes nothing else with it.
-  // Another Activity tab may change the rule meanwhile: what the sidecar sent since the request went out (its event comes
-  // before its answer, so this tab's own change is in it) is what is stored, not what this tab last sent.
-  const stored = useRef(rule);
+  // One after another, so that the last value typed is the last one stored. Only the changed field is sent: the sidecar puts
+  // it on top of what is stored by then, which another Activity tab may have changed.
   const queue = useRef<Promise<unknown>>(Promise.resolve());
-  const waiting = useRef(0);
-  useEffect(() => { if (waiting.current === 0) stored.current = rule; }, [rule]);
-  const change = (patch: Partial<AlertRuleView["rule"]>): Promise<boolean> => {
-    waiting.current++;
-    const done = queue.current.then(async () => {
-      const next = { ...stored.current, ...patch };
-      const before = latest();
-      const ok = await save(next);
-      const now = latest();
-      if (now && now !== before) stored.current = now;
-      else if (ok) stored.current = next;
-      waiting.current--;
-      return ok;
-    });
+  const change = (patch: Omit<AlertRuleChange, "kind">): Promise<boolean> => {
+    const done = queue.current.then(() => save({ kind: rule.kind, ...patch }));
     queue.current = done;
     return done;
   };

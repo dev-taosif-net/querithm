@@ -86,7 +86,8 @@ internal static class CassandraConnections
                 Host = real?.Host ?? dial.Host, Port = real?.Port ?? dial.Port, Dial = real != null ? dial : null,
                 Tls = tls, Rule = rule, Roots = rule == CertificateRule.None ? null : ServerCertificate.Roots(p.CaPath),
             },
-            ProfileId = p.Id, Username = p.Username, Password = secret,
+            // None: a server that asks for a sign-in after all is told of; nothing left in the profile is sent to it.
+            ProfileId = p.Id, Username = p.Auth == AuthKind.None ? null : p.Username, Password = p.Auth == AuthKind.None ? null : secret,
             Keyspace = string.IsNullOrEmpty(keyspace) ? p.DatabaseDefault : keyspace,
             ConnectTimeout = TimeSpan.FromSeconds(p.TimeoutS is > 0 and var s ? s : 15),
             Consistency = string.IsNullOrEmpty(level) ? CqlConsistency.LocalOne
@@ -101,7 +102,7 @@ internal static class CassandraConnections
     public static string? Validate(Profile p)
     {
         if ((p.Location ?? LocationKind.Server) != LocationKind.Server) return "A Cassandra profile connects to a server.";
-        if (p.Auth is not (AuthKind.Password or AuthKind.Sql)) return "Cassandra signs in with a user name and password.";
+        if (p.Auth is not (AuthKind.Password or AuthKind.Sql or AuthKind.None)) return "Cassandra signs in with a user name and password, or without a sign-in.";
         if (p.TlsMode == TlsMode.Mandatory || p.TrustCert)
             return "For Cassandra, encryption without checking the certificate is the Require mode: choose it under Encryption (Mandatory and Trust server certificate are SQL Server settings).";
         if (p.TlsMode is TlsMode.Prefer or TlsMode.Optional) return NoPreferTls;
@@ -135,6 +136,7 @@ internal static class CassandraConnections
         var (host, port, _) = Tunnelled(p) is { } real ? (real.Host, real.Port, null) : TunnelTarget(p);
         var b = new DbConnectionStringBuilder { [ContactPoints] = host, [PortKey] = port };
         if ((string.IsNullOrEmpty(keyspace) ? p.DatabaseDefault : keyspace) is { Length: > 0 } ks) b[KeyspaceKey] = ks;
+        if (p.Auth == AuthKind.None) return b.ConnectionString;
         if (!string.IsNullOrEmpty(p.Username)) b[UserKey] = p.Username;
         if (!string.IsNullOrEmpty(secret)) b[PasswordKey] = secret;
         return b.ConnectionString;
@@ -179,11 +181,15 @@ internal static class CassandraConnections
             if (int.TryParse(text, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) && n is > 0 and <= 65535) port = n;
             else unknown.Add(PortKey + " (invalid value)");
         }
+        // Neither a name nor a password: the driver signs in with none, and the string of a connection without a sign-in reads so.
+        // A saved connection keeps the sign-in it has, as every setting the string does not name: a save would delete its password.
+        var signsIn = k.Has(UserKey) || k.Has(PasswordKey) || more || basis is { Id.Length: > 0, Auth: AuthKind.Password, Username.Length: > 0 };
+        if (!signsIn) notes.Add("The connection string has no user name: the sign-in is set to None. Choose user name and password if the server asks for them.");
         return new ParseConnectionStringResult
         {
             Profile = basis with
             {
-                Auth = AuthKind.Password, Host = points.Length > 0 ? points[0] : basis.Host, Port = port,
+                Auth = signsIn ? AuthKind.Password : AuthKind.None, Host = points.Length > 0 ? points[0] : basis.Host, Port = port,
                 Username = Of(UserKey) ?? basis.Username, DatabaseDefault = Of(KeyspaceKey) ?? basis.DatabaseDefault,
             },
             // The password as it was written, blanks included.

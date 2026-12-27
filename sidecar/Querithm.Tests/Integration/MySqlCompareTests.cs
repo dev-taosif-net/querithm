@@ -43,7 +43,10 @@ public sealed class MySqlCompareTests
 
     static DataCompareSide Side(string sid, string product, string table) => new() { SessionId = sid, Database = Db(product), Schema = Db(product), Table = table };
 
-    /// <summary>A temporary table that a run left on the connection the compare is given stands before the table, also under its full name: its rows were compared.</summary>
+    /// <summary>
+    /// A temporary table stands before the table on its connection, also under its full name: a compare that was given that
+    /// connection compared its rows. The tab keeps the connection now; one that is given it all the same refuses.
+    /// </summary>
     [IntegrationTheory]
     [MemberData(nameof(Products), MemberType = typeof(MySqlIntegrationTests))]
     public async Task A_temporary_table_is_never_compared_in_the_place_of_the_table_it_hides(string product)
@@ -58,16 +61,13 @@ public sealed class MySqlCompareTests
             return await WaitAsync(h, start.CompareId);
         }
         Assert.Null((await Compare("h_src", "h_tgt")).Error);
-        // The pool gives its one idle connection back to whoever asks next.
         Assert.Null((await Run(h, sid, $"CREATE TEMPORARY TABLE `{Db(product)}`.h_tgt (id INT PRIMARY KEY, name VARCHAR(50));\nINSERT INTO h_tgt VALUES (7, 'seven')")).Done.Error);
-        var refused = 0;
         foreach (var (source, target) in new[] { ("h_src", "h_tgt"), ("h_tgt", "h_src") })
         {
             var done = await Compare(source, target);
-            if (done.Error?.Contains($"a TEMPORARY table hides {Db(product)}.h_tgt on this connection") == true) refused++;
-            else Assert.Equal((null, 1L, 0L, 0L), (done.Error, done.Identical, done.SourceOnly, done.TargetOnly)); // the other side was read on that connection
+            if (done.Error?.Contains($"a TEMPORARY table hides {Db(product)}.h_tgt on this connection") == true) continue;
+            Assert.Equal((null, 1L, 0L, 0L), (done.Error, done.Identical, done.SourceOnly, done.TargetOnly));
         }
-        Assert.InRange(refused, 1, 2);
     }
 
     static string Table(string name) => $"""

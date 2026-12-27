@@ -181,14 +181,18 @@ public sealed class SessionResetIntegrationTests(ITestOutputHelper output)
     static async Task RoleAsync(Rig r, string engine, bool create)
     {
         if (engine is not ("mysql" or "mariadb" or "tidb")) return;
-        var tab = await r.OpenAsync();
-        if (create)
+        // Past Querithm: after a DDL statement of a tab it reads the catalog, on the only connection of this pool, and that read
+        // came between a tab's SET and its next run (MariaDB in CI, 2026-12-27).
+        var (profile, secret, _) = Target(engine);
+        Querithm.Providers.MySql.MySqlProvider provider = engine == "tidb" ? new Querithm.Providers.MySql.TiDbProvider() : new Querithm.Providers.MySql.MySqlProvider();
+        await using var c = new MySqlConnector.MySqlConnection(provider.BuildConnectionString(profile, secret, null));
+        await c.OpenAsync();
+        foreach (var sql in create ? ["CREATE ROLE IF NOT EXISTS q_reset_role", engine == "mariadb" ? "GRANT q_reset_role TO 'root'@'%'" : "GRANT q_reset_role TO CURRENT_USER()"]
+            : new[] { "DROP ROLE IF EXISTS q_reset_role" })
         {
-            await r.Ok(tab, "CREATE ROLE IF NOT EXISTS q_reset_role");
-            await r.Ok(tab, engine == "mariadb" ? "GRANT q_reset_role TO 'root'@'%'" : "GRANT q_reset_role TO CURRENT_USER()");
+            await using var cmd = new MySqlConnector.MySqlCommand(sql, c);
+            await cmd.ExecuteNonQueryAsync();
         }
-        else await r.Host.RunAsync(tab, "DROP ROLE IF EXISTS q_reset_role", confirmed: true);
-        await r.CloseAsync(tab);
     }
 
     [IntegrationTheory]

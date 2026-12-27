@@ -22,7 +22,7 @@ New database: Apache Cassandra
 - **Cassandra itself has no transactions that can be rolled back and no query plans**, so Querithm offers none.
 - **Not available for Cassandra yet, each with its reason in the app:** editing rows in the grid, import, schema and data compare, find usages and rename, and the Activity monitor.
 - Querithm uses only the server you name in the connection. If that server goes down, connect to another one yourself.
-- Sign-in is with a user name and password. If your server asks for no sign-in, they are not sent. Client certificates and Kerberos are not available yet.
+- Sign-in is with a user name and password. If your server asks for no sign-in, choose *None* in the connection dialog, and Querithm asks for no password. Client certificates and Kerberos are not available yet.
 
 Running queries
 
@@ -78,6 +78,8 @@ Editor and results
 - **Grid: cells that you type very quickly are all kept.** Long values can now be set to NULL, Ctrl+0 (set to NULL) also works in an open cell and on whole columns, and Shift+Enter opens the cell viewer.
 - **A paste that fails half-way changes nothing.** Before, the first cells could stay changed.
 - **PostgreSQL, CockroachDB and ClickHouse: the cell viewer no longer calls an array "Not valid JSON".**
+- **SQL Server: an edit with a binary value that the grid shows shortened now says so.** Before, the message called the value itself not valid.
+- **With many result sets, the chosen one stays in view.** Before, it could end up just outside the row of results.
 - **The Dependencies dialog shows each dependency's note.**
 
 Connections, import and compare
@@ -85,19 +87,32 @@ Connections, import and compare
 - **PostgreSQL and CockroachDB: Test connection lists the databases even when your login may not open the one you typed.**
 - **SSH: when the SSH server cannot reach the database's address, every database now gives the same clear message.** An SSH tunnel closes by itself once no tab uses it, and one SSH server that does not answer no longer holds up the others.
 - **Deleting a connection says at once what still uses it.**
+- **A server that you disconnect while Querithm asks for its password is no longer connected afterwards.**
+- **Schema and data compare: Cancel in the password question now ends it.** Before, the question came back at once.
+- **SQL Server and TiDB: the list of databases marks the one you typed also when its upper and lower case differ.**
 - **Import: a column of the file goes to the table column with exactly the same name first**, when two names differ only in upper and lower case.
-- **MySQL, MariaDB and TiDB: data compare refuses a temporary table that hides the real one.** Before, it compared the temporary table.
+- **MySQL, MariaDB and TiDB: data compare never reads a temporary table in place of the real one.** Before, it could compare the temporary table of a script you ran.
 - **PostgreSQL and CockroachDB: Cancel now ends an import that is waiting for the server**, about 2 seconds after you click it.
+- **Production safety: a migration script opens only on the database it was written for.** Before, picking another target after the compare opened the old script on the new target. The button now says to compare again.
 - **Schema compare: foreign keys and views around a table that the script leaves as it is are no longer dropped or broken.** A key to a column that will not be there is left out, and the script says so.
 - **Schema compare: a view that you did not choose keeps its old form where the new one could not work.** The script also names more of the views that may fail after it.
 - **Schema compare, MySQL and TiDB: two column names that differ only in upper and lower case are one column now.**
 - **Schema compare, SQL Server: two views whose names differ only in upper and lower case no longer stop the script.**
 - **Schema compare, CockroachDB: a computed column stays when a column it reads is renamed.**
+- **Schema compare, CockroachDB: a new type for a column in a hash-sharded primary key is refused, with what to do instead.** Before, the script failed on the server.
 - **Data compare between two Oracle databases: dates around October 1582 now line up.**
 - **Data compare: columns with unusual names such as `id__class` keep their name and their values**, and Cancel closes only the connection that is stuck.
 - **Rename, DuckDB: macros that use the old name are updated too**, with their default values.
 - **Rename, PostgreSQL: you can rename materialized views.**
 - **Rename, ClickHouse: a rename that cannot work is refused before anything changes**, for example of a column in the partition key. Tables that you must check by hand are named.
+
+Activity monitor
+
+- **SQL Server: deadlocks that the server reports together are now counted one by one**, and the message names their databases.
+- **SQL Server: when there is no query plan, the monitor says why**: the query may still be being prepared, the server refused to show the plan, or the plan is not there any more.
+- **PostgreSQL: deleting a database no longer leaves a gap in the charts.**
+- **Restart asks first when you had disconnected from that server**, as a query tab does.
+- **Alerts: when two Activity tabs change the same rule at the same moment, both changes are kept.** Before, one of them could take the other back.
 
 Object Explorer and status bar
 

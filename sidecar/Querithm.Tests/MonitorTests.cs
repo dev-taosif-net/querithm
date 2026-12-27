@@ -192,6 +192,32 @@ public class MonitorTests
         Assert.Equal("n/a (ring buffer format)", cpu.Note);
     }
 
+    /// <summary>PostgreSQL counts per database: one that is dropped takes nothing off the others' changes, and a new one counts from zero.</summary>
+    [Fact]
+    public void Metrics_of_several_databases_are_summed_by_their_changes()
+    {
+        MetricCounter[] Of(params (string Db, double Hit, double Read, double Deadlocks)[] dbs) =>
+        [
+            .. dbs.SelectMany(d => new MetricCounter[] { new("blksHit", d.Hit, true, "count", Part: d.Db), new("blksRead", d.Read, true, "count", Part: d.Db), new("deadlocks", d.Deadlocks, true, "count", Part: d.Db) }),
+            new("checkpoints", 7, true, "perMin"),
+        ];
+        double? V(MetricSample s, string key) => Assert.Single(s.Values, v => v.Key == key).Value;
+        var b = new MetricsBuilder();
+        b.Build(Of(("1", 121_000, 500, 4), ("2", 1_000, 100, 2)), 0, 0, "r");
+        var (dropped, state) = b.Build(Of(("2", 1_090, 110, 3)), 2_000, 2_000, "r");
+        Assert.Equal(PaneState.Ok, state);
+        Assert.Equal((1, 90, 0), (V(dropped, "deadlocks"), V(dropped, "cacheHit"), V(dropped, "checkpoints")));
+        var (created, _) = b.Build(Of(("2", 1_090, 110, 4), ("3", 30, 10, 2)), 4_000, 4_000, "r");
+        Assert.Equal((3, 75), (V(created, "deadlocks"), V(created, "cacheHit")));
+        // The counters of a database that is still there went down: they were reset.
+        var (reset, resetState) = b.Build(Of(("2", 5, 1, 0), ("3", 40, 10, 2)), 6_000, 6_000, "r");
+        Assert.Equal((PaneState.ResetDetected, null), (resetState, V(reset, "deadlocks")));
+        // The one database shown is gone.
+        var gone = new MetricsBuilder();
+        gone.Build(Of(("1", 1, 1, 1)), 0, 0, null);
+        Assert.Null(V(gone.Build([new("deadlocks", null, true, "count")], 2_000, 2_000, null).Sample, "deadlocks"));
+    }
+
     // ------------------------------------------------------------------ blocking graph
 
     [Fact]
@@ -585,9 +611,34 @@ public class MonitorTests
         Assert.Equal([55L, 57L], ev.Processes.Where(p => p.Victim).Select(p => p.Spid!.Value));
         Assert.Equal(4, ev.Processes.Length);
         Assert.Equal("UPDATE u SET v = 3 WHERE id = 4", ev.Processes.Single(p => p.Spid == 57).Text);
+        Assert.Equal(2, ev.Count);
         var second = Assert.Single(ev.Resources, r => r.Database == "HrDB");
         Assert.Equal(["process4", "process3"], second.Owners.Select(o => o.ProcessId));
         Assert.False(ev.Partial);
+    }
+
+    /// <summary>One deadlock however many threads of a parallel statement its victim list names, or when a cut-off report names none.</summary>
+    [Theory]
+    [InlineData("""<victimProcess id="process1"/><victimProcess id="process3"/>""", 1)]
+    [InlineData("""<victimProcess id="process1"/><victimProcess id="process2"/>""", 2)]
+    [InlineData("""<victimProcess id="process1"/><victimProcess id="notInTheList"/>""", 2)]
+    [InlineData("", 1)]
+    public void Deadlocks_of_a_report_are_counted_by_the_sessions_that_lost(string victims, int count)
+    {
+        var ev = Assert.Single(SqlServerDeadlocks.Parse(Deadlock.Replace("""<victimProcess id="process1"/>""", victims)
+            .Replace("</process-list>", """<process id="process3" spid="55" currentdb="5" currentdbname="SalesDB"/></process-list>"""), "ring buffer"));
+        Assert.Equal(count, ev.Count);
+    }
+
+    /// <summary>The server writes "unknown" for a frame whose text it no longer has: the first one with a text is shown, else what the client sent.</summary>
+    [Theory]
+    [InlineData("<frame procname=\"unknown\">unknown</frame>", "BEGIN TRAN")]
+    [InlineData("<frame>unknown     </frame><frame procname=\"Sales.dbo.p\">UPDATE t SET v = 9</frame>", "UPDATE t SET v = 9")]
+    [InlineData("<frame>EXEC unknown</frame>", "EXEC unknown")]
+    public void A_frame_the_server_has_no_text_for_does_not_hide_the_statement(string frames, string text)
+    {
+        var ev = Assert.Single(SqlServerDeadlocks.Parse(Deadlock.Replace("""<frame procname="adhoc">UPDATE t SET v = 1 WHERE id = 2</frame>""", frames), "ring buffer"));
+        Assert.Equal(text, ev.Processes.Single(p => p.Id == "process1").Text);
     }
 
     [Fact]

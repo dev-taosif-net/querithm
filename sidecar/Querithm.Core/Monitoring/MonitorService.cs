@@ -154,9 +154,12 @@ public sealed class MonitorService : IAsyncDisposable
     {
         if (p?.Rules == null || p.Rules.Length is 0 or > 32) throw QuerithmException.Invalid("Give 1–32 alert rules.");
         var profile = Get(p.MonitorId).Profile;
-        var r = AlertsOf(profile).SetRules(p.Rules);
-        foreach (var m in _monitors.Values.Where(m => m.Profile.Id == profile.Id)) m.AlertRulesChanged();
-        return r;
+        try { return AlertsOf(profile).ChangeRules(p.Rules); }
+        finally
+        {
+            // Also after a refused change: it may have read the stored rules at last, and what they need is read from here on.
+            foreach (var m in _monitors.Values.Where(m => m.Profile.Id == profile.Id)) m.AlertRulesChanged();
+        }
     }
 
     public MonitorAlertsResult SnoozeAlert(MonitorAlertSnoozeParams p) => AlertsOf(Get(p?.MonitorId).Profile).Snooze(p!.Kind, p.Minutes);

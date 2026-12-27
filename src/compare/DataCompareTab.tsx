@@ -14,6 +14,7 @@ import { busyKey, busySource, isBusy, trackBusy, useBusy, useBusyKey } from "../
 import { BusyButtonContent, LoadingStatus } from "../app/LoadingStatus";
 import { useExecutionStream } from "../results/useExecutionStream";
 import { useExecutions } from "../store/executions";
+import { databasePrompt, useSideServer } from "./useSideServer";
 import { classMark, count, dataSideReady, DIFF_FILTERS, diffTone, parseKey, sideToParams, type DataCompareTabParams, type DataSideState, type DiffFilter } from "./dataCompare";
 
 const ResultGrid = lazy(() => import("../results/ResultGrid").then((m) => ({ default: m.ResultGrid })));
@@ -281,8 +282,8 @@ export const DataCompareTab = memo(function DataCompareTab({ tool }: { tool: Too
 
 function DataSidePicker({ label, side, onChange }: { label: string; side: DataSideState; onChange: (s: DataSideState) => void }) {
   const profiles = useProfiles((s) => s.profiles);
-  const server = useConnections((s) => (side.profileId ? s.servers[side.profileId] : undefined));
-  const off = useConnections((s) => !!side.profileId && !!s.disconnected[side.profileId]);
+  const conn = useSideServer(side.profileId);
+  const { server } = conn;
   // A session-owned engine's side reads its tab session's view (Phase D0d); a server engine, the shared snapshot.
   const snap = useToolSnapshot(side).entry?.snapshot;
   const databases = (server?.databases ?? []).filter((d) => !d.isSystem).map((d) => d.name);
@@ -292,11 +293,6 @@ function DataSidePicker({ label, side, onChange }: { label: string; side: DataSi
     () => (snap ? snap.objects.filter((o) => o.kind === "table" || o.kind === "view").map((o) => `${o.schema}.${o.name}`).sort((a, b) => a.localeCompare(b)) : []),
     [snap],
   );
-  // A server the user disconnected is never connected again behind their back (the disconnect empties `server`);
-  // picking it in this side is asking for it, so the pick connects it.
-  useEffect(() => {
-    if (side.profileId && !server && !off) void useConnections.getState().connect(side.profileId);
-  }, [side.profileId, server, off]);
   const listId = `dc-tables-${label}`;
   return (
     <div className="flex flex-col gap-1" role="group" aria-label={label}>
@@ -316,7 +312,7 @@ function DataSidePicker({ label, side, onChange }: { label: string; side: DataSi
             const { sessionId: _, ...rest } = side;
             onChange({ ...rest, database: e.target.value || undefined, table: undefined, ...sessionParam(ownSessionFor(side.profileId, e.target.value)) });
           }}>
-          <option value="">{server?.status === "connecting" ? "Connecting…" : off ? "Disconnected" : "Database…"}</option>
+          <option value="">{databasePrompt(side.profileId, conn)}</option>
           {databases.map((d) => <option key={d} value={d}>{d}</option>)}
         </select>
         <select className="q-input h-[22px] py-0" value={side.mode} aria-label={`${label} kind`} onChange={(e) => onChange({ ...side, mode: e.target.value as "table" | "query" })}>

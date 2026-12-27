@@ -7,8 +7,8 @@ import { knownEngine } from "../engines";
 import type { ToolTab } from "../store/toolTabs";
 import { rpc } from "../ipc/client";
 import { useProfiles } from "../store/profiles";
-import { useConnections } from "../store/connections";
-import { toast } from "../store/ui";
+import { isDisconnected, useConnections } from "../store/connections";
+import { ask, toast } from "../store/ui";
 import { newQueryTab } from "../app/actions";
 import { MonitorModel, COLUMNS, DEFAULT_COLUMNS, columnTitle } from "./model";
 import { useTopics } from "./useModel";
@@ -16,7 +16,7 @@ import { registerModel, goToSession } from "./monitorActions";
 import { SessionsPane } from "./SessionsPane";
 import { BlockingTree } from "./BlockingTree";
 import { LocksPane, WaitsPane, IoPane, TopQueriesPane } from "./Tables";
-import { DeadlocksPane } from "./DeadlocksPane";
+import { DeadlocksPane, deadlockCount, deadlockDatabases } from "./DeadlocksPane";
 import { HistoryPane } from "./HistoryPane";
 import { QueryStorePane } from "./QueryStorePane";
 import { HealthPane } from "./HealthPane";
@@ -26,7 +26,7 @@ import { KillDialog } from "./KillDialog";
 import { SidePanel, type SideView } from "./SidePanel";
 import { PaneNotice, PaneStateBody, paneView } from "./PaneStateView";
 import { killAvailability } from "./killRules";
-import { escapeForDisplay, ms } from "./format";
+import { ms } from "./format";
 
 /** Render counter for the "no tab-level re-render per snapshot" test (U1). */
 export const activityTabRenders = { count: 0 };
@@ -59,6 +59,17 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
     (async () => {
       try {
         // The monitor uses the connection's remembered credentials: connect the server first if needed.
+        if (isDisconnected(profileId)) {
+          // As a query tab does: a server the user disconnected is connected again only on their word.
+          await Promise.resolve(); // StrictMode's first mount is over by then: one question, not two
+          if (cancelled) return;
+          const ok = await ask<boolean>((resolve) => ({
+            kind: "confirm", title: `Reconnect to “${useProfiles.getState().profiles.find((p) => p.id === profileId)?.name ?? "the server"}”?`,
+            body: "You disconnected from this server. Connect again to watch its activity?", ok: "Connect", resolve,
+          }));
+          if (cancelled) return;
+          if (!ok) throw new Error("You disconnected from this server.");
+        }
         if (!useConnections.getState().servers[profileId]) await useConnections.getState().connect(profileId);
         const started = await rpc("monitor.start", { profileId, intervalMs: 2_000 });
         if (cancelled) { void rpc("monitor.stop", { monitorId: started.monitorId }).catch(() => {}); return; }
@@ -66,7 +77,10 @@ export function ActivityTab({ tool }: { tool: ToolTab }) {
         const m = new MonitorModel(started.monitorId, (ids) => rpc("monitor.texts", { monitorId: started.monitorId, ids }),
           // A live notification for deadlocks that happened while this monitor ran (X16), once each: the model leaves out
           // the first read's history without comparing the server's clock with this machine's.
-          (fresh) => toast("warn", `Deadlock in ${fresh[0].database != null ? escapeForDisplay(fresh[0].database) : "the server"} — see the Deadlocks pane.`));
+          (fresh) => {
+            const n = deadlockCount(fresh);
+            toast("warn", `${n > 1 ? `${n} deadlocks` : "Deadlock"} in ${deadlockDatabases(fresh) ?? "the server"} — see the Deadlocks pane.`);
+          });
         unregister = registerModel(m, profileId);
         // The rules decide whether a deadlock is announced here or by its alert, and the tab shows what is firing.
         rpc("monitor.alerts", { monitorId: started.monitorId }).then((a) => { if (a && !m.alerts) m.setAlerts(a); }, () => {});

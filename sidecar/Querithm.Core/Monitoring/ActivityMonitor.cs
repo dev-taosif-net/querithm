@@ -1006,7 +1006,7 @@ public sealed class ActivityMonitor : IAsyncDisposable
                 // Each event is sent once (X16). The first poll also sends what it primed from (SQL Server: the last 24 h of the
                 // file being written); the webview treats that first batch as history and never toasts it.
                 foreach (var e in events.OrderBy(e => e.At))
-                    if (_deadlocksSeen.Add(e.Id)) { (_pendingDeadlocks ??= []).Add(e); fresh++; }
+                    if (_deadlocksSeen.Add(e.Id)) { (_pendingDeadlocks ??= []).Add(e); fresh += e.Count; }
                 if (_deadlocksSeen.Count > 10_000) _deadlocksSeen.Clear();
                 if (!_deadlocksPrimed) (_deadlocksPrimed, fresh) = (true, 0); // the history that was there: no alert
             }

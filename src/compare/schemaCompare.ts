@@ -49,6 +49,12 @@ export function sideReady(s: SideState | undefined): boolean {
   return !!s && (s.kind === "file" ? !!s.token : !!s.profileId && !!s.database);
 }
 
+/** Same server, database and schema, or same file: what a compare's differences, and so its migration, depend on. */
+export function sameSide(a: SideState, b: SideState): boolean {
+  if (a.kind === "file" || b.kind === "file") return a.kind === "file" && b.kind === "file" && a.token === b.token;
+  return a.profileId === b.profileId && a.database === b.database && (a.schema ?? null) === (b.schema ?? null);
+}
+
 export function sideTitle(s: SideState | undefined, profileName: (id: string) => string | undefined): string {
   if (!s) return "?";
   if (s.kind === "file") return s.name;

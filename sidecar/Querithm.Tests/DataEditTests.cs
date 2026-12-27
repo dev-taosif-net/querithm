@@ -375,7 +375,8 @@ public class DataEditTests
     [InlineData("int", "abc", "'abc' is not a valid int value.")]
     [InlineData("tinyint", "300", "'300' is not a valid tinyint value.")]
     [InlineData("date", "21/10/2026", "'21/10/2026' is not a valid date value.")]
-    [InlineData("varbinary(max)", "0xABCD…", "'0xABCD…' is not a valid varbinary value.")]
+    [InlineData("varbinary(max)", "0xABCD…", "The binary value is shortened in the grid.")]
+    [InlineData("varbinary(max)", "0xABCZ", "'0xABCZ' is not a valid varbinary value.")]
     public void Sql_server_bad_values_fail_with_a_readable_message(string type, string text, string message) =>
         Assert.Equal(message, Assert.Throws<FormatException>(() => SqlServerDataEdit.Convert(SqlServerDataEdit.TypeSpec.Parse(type), text)).Message);
 

@@ -185,6 +185,46 @@ describe("ProfileEditor: Cassandra", () => {
     expect(secret).toBe("s3cret-pw");
   });
 
+  it("a server without sign-in is a choice: no user name, no password, nothing to remember", async () => {
+    m.engines = CASSANDRA();
+    render(<ProfileEditor preset="cassandra" onClose={() => {}} />);
+    await fill();
+    const method = screen.getByLabelText("Sign in") as HTMLSelectElement;
+    expect([...method.options].map((o) => o.value)).toEqual(["password", "none"]);
+    expect((screen.getByLabelText("User name") as HTMLInputElement).value).toBe("cassandra");
+    await userEvent.type(screen.getByLabelText("Password"), "s3cret-pw");
+    await userEvent.selectOptions(method, "none");
+    expect(screen.getByText("Connects without a user name and password.")).toBeTruthy();
+    for (const label of ["User name", "Password", "Remember"]) expect(screen.queryByLabelText(label), label).toBeNull();
+    await userEvent.click(saveBtn());
+    await waitFor(() => expect(saveSpy).toHaveBeenCalled());
+    const [profile, secret] = saveSpy.mock.calls[0];
+    expect(profile).toMatchObject({ auth: "none", username: null });
+    expect(secret).toBeNull();
+  });
+
+  it("without sign-in, a Save & Connect that fails is told as this connection's own, and offers to save it anyway", async () => {
+    m.engines = CASSANDRA();
+    m.rpc.mockImplementation(async (method) => (method === "profile.test" ? { ok: false, error: "The server asks for a sign-in." } : undefined));
+    render(<ProfileEditor preset="cassandra" onClose={() => {}} />);
+    await fill();
+    await userEvent.selectOptions(screen.getByLabelText("Sign in"), "none");
+    await userEvent.click(screen.getByRole("button", { name: "Save & Connect" }));
+    expect(await screen.findByRole("button", { name: "Save without connecting" })).toBeTruthy();
+    expect(screen.queryByText(/Settings changed since this test/)).toBeNull();
+  });
+
+  it("changing a saved profile to no sign-in removes its password from the keyring", async () => {
+    m.engines = CASSANDRA();
+    useProfiles.setState({ profiles: [base("c1", "cassandra", { auth: "password", username: "ann" })] });
+    render(<ProfileEditor profileId="c1" onClose={() => {}} />);
+    await userEvent.selectOptions(screen.getByLabelText("Sign in"), "none");
+    await waitFor(() => expect(screen.getByText(/The saved password is removed when you save/)).toBeTruthy());
+    await userEvent.click(saveBtn());
+    await waitFor(() => expect(saveSpy).toHaveBeenCalled());
+    expect(saveSpy.mock.calls[0][1]).toBe("");
+  });
+
   it("shows the client certificate and the Astra bundle as unavailable, with the reason", () => {
     m.engines = CASSANDRA();
     const { container } = render(<ProfileEditor preset="cassandra" onClose={() => {}} />);

@@ -342,7 +342,7 @@ describe("deadlock history read (B7)", () => {
 });
 
 describe("deadlock notifications (X16)", () => {
-  const dl = (id: string, at: number) => ({ id, at, victims: [], processes: [], resources: [], partial: false });
+  const dl = (id: string, at: number) => ({ id, at, victims: [], processes: [], resources: [], count: 1, partial: false });
   const status = (state: "collecting" | "ok" | "error") => [{ pane: "sessions" as const, state: "ok" as const }, { pane: "deadlocks" as const, state }];
 
   it("the first successful read is history and the rest is news, whatever the server's clock says", () => {
