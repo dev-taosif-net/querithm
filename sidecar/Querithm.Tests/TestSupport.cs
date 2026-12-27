@@ -31,11 +31,13 @@ public sealed class CapturingNotifier : INotifier
 
     /// <summary>
     /// Waits for the final edit verdict of a result set whose first one was <see cref="ResultEditInfo.Rechecking"/>
-    /// (query.resultEdit, sent once the metadata was read again after the run). 15 s unless given, scaled.
+    /// (query.resultEdit, sent once the metadata was read again after the run). 40 s, scaled: the verdict comes within the
+    /// recheck's 30 s limit (ExecutionService.RecheckLimit) whatever the read does, and an Oracle catalog read beside the parallel
+    /// suite took more than 15 s.
     /// </summary>
-    public async Task<ResultEditInfo> WaitEdit(string executionId, int resultIndex = 0, TimeSpan? limit = null)
+    public async Task<ResultEditInfo> WaitEdit(string executionId, int resultIndex = 0)
     {
-        var deadline = DateTime.UtcNow + TestTime.Of(limit ?? TimeSpan.FromSeconds(15));
+        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(40));
         while (DateTime.UtcNow < deadline)
         {
             if (Of<QueryResultEditEvent>().FirstOrDefault(e => e.ExecutionId == executionId && e.ResultIndex == resultIndex) is { } e) return e.Edit;
@@ -47,14 +49,12 @@ public sealed class CapturingNotifier : INotifier
     /// <summary>
     /// Waits until the run's edit verdicts are final. A result set first marked <see cref="ResultEditInfo.Rechecking"/> (no
     /// metadata loaded for its database yet, say) reads the metadata again after the run on a pool connection: a test that
-    /// expects the next run to get the pool's one idle connection lets that read end first. The verdict comes within the
-    /// recheck's 30 s limit (ExecutionService.RecheckLimit) whatever the read does: an Oracle catalog read under the
-    /// parallel suite took more than WaitEdit's 15 s.
+    /// expects the next run to get the pool's one idle connection lets that read end first.
     /// </summary>
     public async Task SettledAsync(string executionId)
     {
         foreach (var set in Of<QueryResultSetEvent>().Where(e => e.ExecutionId == executionId && e.Edit is { Rechecking: true }).ToList())
-            await WaitEdit(executionId, set.ResultIndex, TimeSpan.FromSeconds(40));
+            await WaitEdit(executionId, set.ResultIndex);
     }
 
     /// <summary>Payloads of one type; <c>Of&lt;ServerMessage&gt;()</c> reads the messages inside each query.messages batch (M13).</summary>

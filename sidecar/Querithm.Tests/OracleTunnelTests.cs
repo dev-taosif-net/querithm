@@ -34,7 +34,7 @@ public sealed class OracleTunnelTests : IDisposable
     static Profile P(TlsMode tls = TlsMode.Default, string host = "db.example.test", int? port = null) => new()
     {
         Id = "p", Name = "ora", Engine = Engine.Oracle, Host = host, Port = port, Auth = AuthKind.Password, Username = "app",
-        DatabaseDefault = "ORCLPDB1", TlsMode = tls, TimeoutS = 5,
+        DatabaseDefault = "ORCLPDB1", TlsMode = tls, TimeoutS = (int)TestTime.Of(TimeSpan.FromSeconds(30)).TotalSeconds, // a slow machine takes more than 5 s to judge a certificate
         Ssh = new SshSettings { Host = "bastion.example.test", Port = 22, Username = "u", Auth = SshAuthKind.Password },
     };
 

@@ -37,8 +37,16 @@ public sealed class ProviderTlsHardeningTests : IDisposable
     static Profile P(Engine engine, TlsMode tls = TlsMode.Default, string host = "db.example.test", string? ca = null) => new()
     {
         Id = "tls-" + engine, Name = "tls", Engine = engine, Host = host, Auth = engine == Engine.Mssql ? AuthKind.Sql : AuthKind.Password,
-        Username = "u", Environment = EnvironmentKind.Dev, TlsMode = tls, CaPath = ca, TimeoutS = 5,
+        Username = "u", Environment = EnvironmentKind.Dev, TlsMode = tls, CaPath = ca, TimeoutS = Seconds(5),
     };
+
+    static int Seconds(int limit) => (int)TestTime.Of(TimeSpan.FromSeconds(limit)).TotalSeconds;
+
+    /// <summary>
+    /// For a sign-in to the MySQL fake, which hangs up by itself, so no test waits for it. With 5 s a CI Mac with an Intel processor,
+    /// slow to judge a certificate, ended one as timed out and not as refused.
+    /// </summary>
+    static readonly int MySqlLimitS = Seconds(30);
 
     // ------------------------------------------------------------------ PT5-1 PostgreSQL: no cleartext password without a checked certificate
 
@@ -170,7 +178,7 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         using var leaf = Certificates.Issued(ca, certName);
         await using var server = FakeMySql.Start(leaf);
         var my = new MySqlProvider();
-        var (routed, note) = my.RouteThrough(P(Engine.MySql, host: host, ca: withCaFile ? caPath : null), "127.0.0.1", server.Port);
+        var (routed, note) = my.RouteThrough(P(Engine.MySql, host: host, ca: withCaFile ? caPath : null) with { TimeoutS = MySqlLimitS }, "127.0.0.1", server.Port);
         Assert.Null(note);
         Assert.Equal(MySqlSslMode.VerifyFull, new MySqlConnectionStringBuilder(my.BuildConnectionString(routed, "pw", null)).SslMode);
         await Assert.ThrowsAnyAsync<Exception>(() => my.OpenAsync(routed, "pw", null, null, CancellationToken.None)); // the fake ends after the login packet
@@ -200,7 +208,7 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         using var leaf = Certificates.Issued(ca, certName);
         await using var server = FakeMySql.Start(leaf);
         MySqlProvider provider = engine == Engine.TiDb ? new TiDbProvider() : new MySqlProvider();
-        var profile = P(engine, mode, "localhost", caFile switch { "file" => caPath, "other" => otherPath, _ => null }) with { Port = server.Port };
+        var profile = P(engine, mode, "localhost", caFile switch { "file" => caPath, "other" => otherPath, _ => null }) with { Port = server.Port, TimeoutS = MySqlLimitS };
         var ex = await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(profile, "pw", null, null, CancellationToken.None)); // the fake ends after the login packet
         Assert.Equal(refused == null, server.SawLoginOverTls);
         Assert.Equal(refused, provider.ClassifyTlsCertificateError(ex, profile)?.Reason);
@@ -240,7 +248,7 @@ public sealed class ProviderTlsHardeningTests : IDisposable
         using var leaf = Certificates.Issued(ca, "attacker.example");
         await using var server = FakeMySql.Start(leaf, asksForPassword: true);
         MySqlProvider provider = engine == Engine.TiDb ? new TiDbProvider() : new MySqlProvider();
-        await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(P(engine, TlsMode.Require, "localhost") with { Port = server.Port }, "pw-of-the-test", null, null, CancellationToken.None));
+        await Assert.ThrowsAnyAsync<Exception>(() => provider.OpenAsync(P(engine, TlsMode.Require, "localhost") with { Port = server.Port, TimeoutS = MySqlLimitS }, "pw-of-the-test", null, null, CancellationToken.None));
         Assert.Equal("pw-of-the-test\0", server.Password);
     }
 
