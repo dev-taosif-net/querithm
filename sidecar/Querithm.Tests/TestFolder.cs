@@ -27,13 +27,15 @@ public class TestFolderTests
 {
     /// <summary>A full run failed on it (2026-12-25): every assertion held, and the store file was still open elsewhere for a moment.</summary>
     [Fact]
-    public async Task A_file_that_is_open_for_a_moment_does_not_fail_the_clean_up()
+    public void A_file_that_is_open_for_a_moment_does_not_fail_the_clean_up()
     {
         var dir = Directory.CreateTempSubdirectory("qfold-").FullName;
         var held = new FileStream(Path.Combine(dir, "v3.db"), FileMode.Create, FileAccess.ReadWrite, FileShare.None);
-        var released = Task.Run(async () => { await Task.Delay(120); held.Dispose(); });
+        // A thread of its own: on a CI machine with two cores the pool, busy with the tests beside this one, did not get to it within the three seconds.
+        var release = new Thread(() => { Thread.Sleep(120); held.Dispose(); }) { IsBackground = true };
+        release.Start();
         Assert.True(TestFolder.Delete(dir));
-        await released;
+        release.Join();
         Assert.False(Directory.Exists(dir));
     }
 
