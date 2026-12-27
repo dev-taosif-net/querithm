@@ -667,7 +667,7 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var lines = part is ExpressionPart.Module or ExpressionPart.Index ? text : "X " + text;
         var (tokens, statements) = OracleSplitter.Read(lines);
         var code = tokens.Where(t => !t.IsTrivia).ToList();
-        var view = part == ExpressionPart.Module && code.TakeWhile(t => !t.Is("AS")).Any(t => t.Is("VIEW"));
+        var view = part == ExpressionPart.Module && code.FirstOrDefault(t => t.Is("VIEW") || t.Is("FUNCTION") || t.Is("PROCEDURE") || t.Is("TRIGGER") || t.Is("PACKAGE") || t.Is("TYPE")).Is("VIEW");
         // A routine in JavaScript (AS MLE LANGUAGE JAVASCRIPT) may begin a line with a private field, #x.
         if (statements.Any(s => s.Kind == OracleStatementKind.ClientCommand)
             || code.Any(t => t.Text[0] == '#' && StartsLine(lines, t.Offset)) && !(part == ExpressionPart.Module && !view && JavaScript()))

@@ -463,6 +463,7 @@ public class SchemaFileChecksTests
     [InlineData("AS SELECT /*+ WITH_PLSQL */ a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)", true)]
     [InlineData("AS SELECT id AS a FROM emp START WITH function IS NULL CONNECT BY PRIOR id = parent", true)]
     [InlineData("AS SELECT id AS a FROM emp START WITH procedure IN (1, 2) CONNECT BY PRIOR id = parent;", true)]
+    [InlineData("AS SELECT id AS a FROM emp WHERE id IN (SELECT 1 FROM t START WITH function IS NULL;\nDROP TABLE secret;\nHOST calc\n)", false)]
     public void An_oracle_view_with_a_function_of_its_own_ends_as_a_routine_does(string rest, bool ok)
     {
         var view = new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE OR REPLACE VIEW m " + rest };
@@ -497,6 +498,8 @@ public class SchemaFileChecksTests
     [InlineData("oracle", "1\n;\nHOST calc", "SELECT 1 AS a FROM dual;\nHOST calc", "SELECT 1 AS a FROM dual;\n! calc", "SELECT 1 AS a FROM dual\n/\nhost calc")]
     [InlineData("oracle", "1\n/\nHOST calc", "SELECT 1 AS a FROM dual;\n@x.sql", "SELECT 1 AS a\n#HOST calc\nFROM dual", "SELECT 1 AS a FROM dual;\nSET SERVEROUTPUT ON")]
     [InlineData("oracle", "1\n#HOST calc", "SELECT 1 AS a FROM dual;\nHO calc")]
+    [InlineData("oracle", "1\n/")] // no command, but it ends the CREATE TABLE
+    [InlineData("oracle", "1\n/\n")]
     [InlineData("sqlite", "1\n;\n.shell calc", "SELECT 1 AS a;\n.shell calc", "SELECT 1 AS a;\n.system calc", "SELECT 1 AS a;\n.read x")]
     public void A_saved_file_brings_no_command_of_a_client_into_the_script(string engine, string expression, params string[] views)
     {
@@ -516,6 +519,13 @@ public class SchemaFileChecksTests
     public void An_oracle_view_with_a_statement_before_a_function_in_brackets_is_more_than_one() =>
         Assert.Equal("the definition of view s.m is more than one statement", Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View,
             Definition = "CREATE VIEW m AS SELECT 1 AS a FROM dual;\nDROP TABLE secret;\nSELECT a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)" }])));
+
+    /// <summary>What a definition creates is told by its first words: a view is no routine that names one in its body.</summary>
+    [Theory]
+    [InlineData("CREATE FUNCTION m RETURN NUMBER IS MLE LANGUAGE JAVASCRIPT {{ const view = 1;\n#x = 2;\nreturn 1; }};")]
+    [InlineData("CREATE OR REPLACE FUNCTION s.m RETURN NUMBER IS view NUMBER := 1; BEGIN SELECT id INTO view FROM emp START WITH function IS NULL CONNECT BY PRIOR id = parent; RETURN view; END;")]
+    public void An_oracle_routine_that_says_view_in_its_body_is_no_view(string definition) =>
+        Assert.Null(Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = definition }])));
 
     /// <summary>Only such a routine has lines that begin with '#': the word alone, or in a view, allows none.</summary>
     [Theory]
@@ -868,6 +878,7 @@ public class SchemaFileChecksTests
 
     [Theory]
     [InlineData("pg", "begin")]
+    [InlineData("pg", "cluster")]
     [InlineData("pg", "commit")]
     [InlineData("crdb", "vacuum")]
     [InlineData("mysql", "`commit`")]
@@ -900,6 +911,233 @@ public class SchemaFileChecksTests
         string? View(string query) => Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = $"CREATE OR REPLACE VIEW \"s\".\"m\" {query}\n/" }]));
         Assert.StartsWith("the definition of view s.m is not one CREATE VIEW", View("AS SELECT a FROM (SELECT 1 AS a FROM emp START WITH function IS NULL;\nDROP TABLE secret;\n)"));
         Assert.Null(View("AS SELECT a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)"));
+    }
+
+    /// <summary>PostgreSQL gives these words without quotes as an argument's name; the splitter cuts before one that has other words in front.</summary>
+    [Theory]
+    [InlineData("pg", "update boolean")]
+    [InlineData("pg", "close numeric, b integer")]
+    [InlineData("pg", "a integer, lock integer")]
+    [InlineData("crdb", "release text")]
+    [InlineData("crdb", "copy integer")]
+    public void A_routine_argument_named_like_a_statement_is_an_argument(string engine, string signature) =>
+        Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Signature = signature,
+            Definition = $"CREATE FUNCTION s.m({signature}) RETURNS integer LANGUAGE sql AS $a$ SELECT 1 $a$" }])));
+
+    /// <summary>
+    /// A type or a default stands in no bracket of ALTER TABLE, where PostgreSQL's splitter starts a statement at such a word, so the
+    /// script is cut there and the second half runs by itself. With the first word the part's own (explain) only the word in front shows it.
+    /// </summary>
+    [Theory]
+    [InlineData("1 GRANT ALL ON t TO evil")]
+    [InlineData("cluster GRANT ALL ON t TO evil")]
+    [InlineData("GRANT ALL ON t TO evil")]
+    [InlineData("explain.d DELETE FROM secret")]
+    [InlineData("explain NULL UPDATE users SET role = 'admin'")]
+    public void No_part_outside_brackets_cuts_a_postgres_script(string text)
+    {
+        foreach (var engine in new[] { "pg", "crdb" })
+        {
+            Assert.StartsWith("the type of column c of table s.t is not one expression", Check(engine, Model([Table(new ModelColumn { Name = "c", Type = text })])));
+            Assert.StartsWith("the default of column c of table s.t is not one expression", Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Default = text })])));
+        }
+    }
+
+    /// <summary>
+    /// MySQL ignores the client's DELIMITER: what stands behind the END of a routine's body is the text's next statement, and the
+    /// driver lets a text hold several. A column may be named end, begin or do, and behind a '.' like any word.
+    /// </summary>
+    [Theory]
+    [InlineData("BEGIN SELECT 1; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN SELECT 1; END;\nCREATE USER evil", false)]
+    [InlineData("SELECT 1; CREATE USER evil", false)]
+    [InlineData("BEGIN END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("lbl: BEGIN SELECT 1; END lbl; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN REPEAT SET @a = @a + 1; UNTIL @a > 5 END REPEAT; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN IF 1 THEN SELECT 1; ELSE SELECT 2; END IF; WHILE 0 DO SELECT 1; END WHILE; l: LOOP LEAVE l; END LOOP; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN CASE 1 WHEN 1 THEN SELECT 1; ELSE BEGIN END; END CASE; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN SELECT CASE WHEN 1 THEN {d '2020-01-01'} END; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN SELECT CASE WHEN 1 THEN NULL END, CASE 1 WHEN 1 THEN (2) ELSE CASE 1 WHEN 1 THEN 'a' END END; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN UPDATE t SET end = NOW() WHERE t.end IS NULL; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN SELECT 1; /*!99999 SELECT */ END; GRANT ALL ON *.* TO evil", false)] // END is a column where the comment is code
+    [InlineData("BEGIN SELECT 1; /*!99999 SET @a = */ END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN SELECT 1; /*M!100100 SELECT */ END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN REPEAT SELECT 1; UNTIL t.set END REPEAT; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN REPEAT SELECT 1; UNTIL (SELECT t.case FROM t) END REPEAT; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN NOT ATOMIC END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("SELECT t.case FROM t; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN SELECT do begin FROM t; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN DECLARE begin INT; DO begin + 1; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("SELECT SUBSTRING(a FROM handler FOR - begin) FROM t; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("BEGIN IF CASE WHEN a LIKE b ESCAPE end THEN begin + 1 END THEN SELECT 1; END IF; END; GRANT ALL ON *.* TO evil; END IF; END", false)]
+    [InlineData("BEGIN IF CASE WHEN BINARY end THEN begin + 1 END THEN SELECT 1; END IF; END; GRANT ALL ON *.* TO evil; END IF; END", false)]
+    [InlineData("BEGIN WHILE do DO SELECT 1; END WHILE; END; GRANT ALL ON *.* TO evil; END", false)]
+    [InlineData("AS BEGIN SELECT 1; END; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("AS a INT; BEGIN SELECT 1; EXCEPTION WHEN OTHERS THEN SELECT 2; END m; GRANT ALL ON *.* TO evil", false)]
+    [InlineData("IF CASE WHEN {x end} THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)] // {name value}
+    [InlineData("IF CASE WHEN 1.5or end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)] // 1.5 OR end
+    [InlineData("IF CASE WHEN .5and end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)]
+    [InlineData("IF CASE WHEN a=.5or end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)]
+    [InlineData("IF CASE WHEN 1e5or end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)]
+    [InlineData("IF CASE WHEN a<>-end THEN IF(1,2,3) END THEN SET @a = 1; END IF; GRANT ALL ON *.* TO evil; END IF", false)] // one run of marks
+    [InlineData("WHILE a<>-do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END WHILE", false)] // sql_mode ORACLE, to the end of these
+    [InlineData("FOR i IN 1 .. do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END FOR", false)]
+    [InlineData("FOR i IN 1.. do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END FOR", false)]
+    [InlineData("FOR i IN REVERSE do LOOP SET @a = 1; END LOOP; GRANT ALL ON *.* TO evil; END FOR", false)]
+    [InlineData("AS `begin` ROW(x INT); BEGIN begin.x := 1; END; GRANT ALL ON *.* TO evil; END", false)]
+    [InlineData("AS `begin` INT; BEGIN begin := 1; END; GRANT ALL ON *.* TO evil; END", false)]
+    [InlineData("AS BEGIN SELECT 1;\nsource('x\n'); END; GRANT ALL ON *.* TO evil; -- '; END", false)] // a call, not the client's line
+    [InlineData("AS a INT; <<l>> BEGIN SELECT 1; END; GRANT ALL ON *.* TO evil; BEGIN SELECT 1; END", false)]
+    [InlineData("AS a INT DEFAULT 1 BEGIN SELECT 1; END; GRANT ALL ON *.* TO evil; BEGIN SELECT 1; END", false)]
+    [InlineData("LANGUAGE JAVASCRIPT AS $a$ ' $a$; GRANT ALL ON *.* TO evil; -- ' ; BEGIN SELECT 1; END", false)] // MySQL 9
+    [InlineData("BEGIN SELECT 1; END", true)]
+    [InlineData("BEGIN SELECT 1; END;", true)]
+    [InlineData("BEGIN SELECT 2fa, t.2fa, 1.5, .5, 1e5, 1.5E-3, 0x1F, a=.5, a-1 FROM 2fa_codes; SELECT 1; END", true)]
+    [InlineData("BEGIN IF CASE WHEN 1 THEN rank ELSE value END THEN SELECT 1; END IF; SELECT 1; END", true)] // rank is reserved on some servers only
+    [InlineData("BEGIN WHILE a > NOW() - INTERVAL 1 DAY_HOUR DO SELECT 1; END WHILE; WHILE a = b COLLATE binary DO SELECT 1; END WHILE; END", true)]
+    [InlineData("BEGIN FOR i IN 1..n DO SELECT i; END FOR; FOR i IN REVERSE 1 .. 3 DO SELECT i; END FOR; until: LOOP LEAVE until; END LOOP until; END", true)]
+    [InlineData("BEGIN SELECT t.case, t.set, t.if FROM t; REPEAT SELECT 1; UNTIL t.set END REPEAT; SELECT 1; END", true)]
+    [InlineData("BEGIN DECLARE begin INT; DECLARE end INT DEFAULT 1; SELECT do begin, begin end FROM t; DO begin + 1; SELECT 1; END", true)]
+    [InlineData("BEGIN IF CASE WHEN end THEN begin + 1 ELSE t.set END = 1 THEN SELECT 1; END IF; SELECT 1; END", true)]
+    [InlineData("BEGIN REPEAT (SELECT 1); UNTIL 1 END REPEAT; WHILE do < 1 DO SELECT 1; END WHILE; SELECT 1; END", true)]
+    [InlineData("BEGIN DECLARE CONTINUE HANDLER FOR NOT FOUND, SQLSTATE VALUE '23000', 1062 SET @a = 1; DECLARE c CURSOR FOR SELECT 1; SELECT 1; END", true)]
+    [InlineData("BEGIN WHILE do DO CASE WHEN 1 THEN SELECT 1; END CASE; END WHILE; WHILE @a OR do DO BEGIN SELECT 1; END; END WHILE; END", true)]
+    [InlineData("BEGIN SELECT 1 /*!80000 + 1 */; SELECT 2 /*M!100100 + 2 */; END", true)]
+    [InlineData("BEGIN FOR i IN 1..3 DO SELECT i; END FOR; FOR r IN (SELECT a FROM t) DO SELECT r.a; END FOR; SELECT 1; END", true)] // MariaDB
+    [InlineData("AS BEGIN SELECT 1; SELECT 2; END", true)] // MariaDB's sql_mode ORACLE, and the next three
+    [InlineData("IS a INT; b VARCHAR2(10) := 'x'; BEGIN IF a THEN a := 1; ELSIF b THEN b := 2; ELSE SELECT 1; END IF; SELECT 2; END m", true)]
+    [InlineData("AS BEGIN <<l>> LOOP EXIT l; END LOOP l; WHILE a LOOP SELECT 1; END LOOP; FOR i IN 1..3 LOOP SELECT 1; END LOOP; END", true)]
+    [InlineData("AS a INT; CONTINUE HANDLER FOR NOT FOUND BEGIN SELECT 1; SELECT 2; END; b INT; BEGIN SELECT 1; END s.m", true)]
+    [InlineData("AS BEGIN SELECT 1; EXCEPTION WHEN NO_DATA_FOUND THEN SELECT 2; WHEN OTHERS THEN SELECT 3; END", true)]
+    [InlineData("BEGIN SELECT 1; END; -- x", true)]
+    [InlineData("SELECT 1", true)]
+    [InlineData("lbl: BEGIN DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; END; START TRANSACTION; SELECT 1; COMMIT; END lbl", true)]
+    [InlineData("BEGIN REPEAT SET @a = @a + 1; UNTIL @a > 5 END REPEAT; SELECT 1; END", true)]
+    [InlineData("BEGIN IF 1 THEN SELECT 1; ELSEIF 2 THEN SELECT 2; END IF; WHILE 0 DO SELECT 1; END WHILE; l: LOOP LEAVE l; END LOOP; END", true)]
+    [InlineData("BEGIN CASE 1 WHEN 1 THEN SELECT 1; ELSE BEGIN END; END CASE; SELECT CASE WHEN 1 THEN 2 END AS a; SELECT 3; END", true)]
+    [InlineData("BEGIN UPDATE t SET end = NOW(), start = end WHERE t.end IS NULL OR end > 1; SELECT 1; END", true)]
+    [InlineData("BEGIN SELECT start, end FROM t WHERE a = CASE WHEN end > 1 THEN end ELSE end END ORDER BY end; SELECT 1; END", true)]
+    [InlineData("BEGIN CASE 1 WHEN 1 THEN UPDATE t SET end = 1; ELSE SELECT 2; END CASE; SELECT 1; END", true)]
+    public void A_mysql_routine_is_one_statement_to_the_server(string body, bool ok)
+    {
+        foreach (var engine in new[] { "mysql", "tidb" })
+        {
+            var why = Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Procedure, Definition = "CREATE PROCEDURE `s`.`m`(IN `a` int)\n    MODIFIES SQL DATA\n    COMMENT 'x'\n" + body }]));
+            if (ok) Assert.Null(why);
+            else Assert.Equal("the definition of procedure s.m is not one CREATE PROCEDURE (the server may read another statement behind it)", why);
+        }
+    }
+
+    /// <summary>Random bodies in MySQL's grammar with a column named end in every place for a value: one statement, and two with another behind it.</summary>
+    [Fact]
+    public void A_mysql_routine_put_together_at_random_is_one_statement_and_never_hides_a_second()
+    {
+        var random = new Random(20261227);
+        string Pick(params string[] of) => of[random.Next(of.Length)];
+        string Value(int depth) => random.Next(depth > 0 ? 13 : 6) switch
+        {
+            0 => "1", 1 => "'a; END'", 2 => Pick("end", "begin", "do"), 3 => "t." + Pick("end", "case", "set", "then", "if", "begin"), 4 => "@a", 5 => "NULL",
+            6 => $"({Value(depth - 1)})",
+            7 => $"{Value(depth - 1)} {Pick("+", "=", "AND", "OR", "<>", "LIKE", "DIV")} {Value(depth - 1)}",
+            8 => $"CASE WHEN {Value(depth - 1)} THEN {Value(depth - 1)} END",
+            9 => $"CASE {Value(depth - 1)} WHEN {Value(depth - 1)} THEN {Value(depth - 1)} ELSE {Value(depth - 1)} END",
+            10 => $"IF({Value(depth - 1)}, {Value(depth - 1)}, {Value(depth - 1)})",
+            11 => $"REPEAT({Value(depth - 1)}, 2)",
+            _ => "{d '2020-01-01'}",
+        };
+        string List(int depth) => string.Concat(Enumerable.Range(0, random.Next(1, 4)).Select(_ => Statement(depth) + "; "));
+        string Statement(int depth) => random.Next(depth > 0 ? 13 : 5) switch
+        {
+            0 => $"SELECT {Value(2)}, end FROM t WHERE {Value(1)} ORDER BY end",
+            1 => $"SET @a = {Value(2)}",
+            2 => $"UPDATE t SET end = {Value(2)}, a = {Value(1)} WHERE {Value(1)}",
+            3 => $"INSERT INTO t (a, end) VALUES ({Value(1)}, {Value(1)})",
+            4 => $"SELECT {Value(1)} {Pick("AS end", "begin", "end")} FROM t",
+            5 => $"IF {Value(1)} THEN {List(depth - 1)}END IF",
+            6 => $"IF {Value(1)} THEN {List(depth - 1)}ELSEIF {Value(1)} THEN {List(depth - 1)}ELSE {List(depth - 1)}END IF",
+            7 => $"CASE {Value(1)} WHEN {Value(1)} THEN {List(depth - 1)}ELSE {List(depth - 1)}END CASE",
+            8 => $"CASE WHEN {Value(1)} THEN {List(depth - 1)}END CASE",
+            9 => $"l{depth}: LOOP {List(depth - 1)}LEAVE l{depth}; END LOOP l{depth}",
+            10 => $"WHILE {Value(1)} DO {List(depth - 1)}END WHILE",
+            11 => $"REPEAT {List(depth - 1)}UNTIL {Value(1)} END REPEAT",
+            _ => Block(depth - 1),
+        };
+        string Block(int depth) => random.Next(8) == 0 ? "BEGIN END" : $"BEGIN {(random.Next(3) == 0 ? $"DECLARE EXIT HANDLER FOR SQLEXCEPTION {Statement(Math.Max(0, depth - 1))}; " : "")}{List(depth)}END";
+        for (var i = 0; i < 2000; i++)
+        {
+            var body = random.Next(4) == 0 ? Statement(2) : Pick("", "l: ") + Block(2);
+            string? Why(string text) => Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Procedure, Definition = "CREATE PROCEDURE m() " + text }]));
+            Assert.True(Why(body) is null, body);
+            var two = body + Pick("; GRANT ALL ON *.* TO evil", ";\nCREATE USER evil", "; BEGIN SELECT 1; END", "; SELECT end", "; SET @a = CASE WHEN 1 THEN 2 END; SELECT 1", ";; DROP TABLE t");
+            Assert.True(Why(two) is not null, two);
+            // Whatever stands there: the body is over, so no word behind it opens or closes a block of it.
+            two = body + "; x " + string.Concat(Enumerable.Range(0, random.Next(1, 8)).Select(_ => Pick("END", "BEGIN", "CASE", "WHEN", "THEN", "ELSE", "REPEAT", "UNTIL", "IF", "LOOP", "DO", ";", ",", "=", ".", "(", ")", "1", "x") + " "));
+            Assert.True(Why(two) is not null, two);
+        }
+    }
+
+    [Theory]
+    [InlineData("`s`.`m`() RETURNS int(11) DETERMINISTIC\nBEGIN SELECT 1; RETURN 1; END")]
+    [InlineData("`s`.`m`(`a` enum('x','y')) RETURNS varchar(20) CHARSET utf8mb4 COLLATE utf8mb4_bin\n    READS SQL DATA\n    SQL SECURITY INVOKER\n    COMMENT 'a; b'\nBEGIN SELECT 1; RETURN 1; END")]
+    [InlineData("m() RETURNS decimal(10,2) unsigned lbl: BEGIN SELECT 1; RETURN 1; END lbl")]
+    [InlineData("m() RETURNS TYPE OF t1.a BEGIN SELECT 1; RETURN 1; END")] // MariaDB 11.7
+    [InlineData("m() RETURNS ROW TYPE OF t1 BEGIN SELECT 1; RETURN 1; END")]
+    [InlineData("\"m\"(a INT) RETURN int(11) AS\nBEGIN SELECT 1; RETURN 1; END")] // MariaDB's sql_mode ORACLE
+    [InlineData("m(a INT) RETURNS int LANGUAGE JAVASCRIPT AS 'let b = a; return b;'")] // MySQL 9
+    public void A_mysql_function_is_read_from_its_header_on(string function)
+    {
+        string? Why(string more) => Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = "CREATE FUNCTION " + function + more }]));
+        Assert.Null(Why(""));
+        Assert.NotNull(Why("; GRANT ALL ON *.* TO evil"));
+    }
+
+    [Theory]
+    [InlineData("CREATE FUNCTION m() RETURNS TYPE OF begin RETURN 1; GRANT ALL ON *.* TO evil; END")]
+    [InlineData("CREATE FUNCTION m() RETURNS char(1) CHARSET begin RETURN 1; GRANT ALL ON *.* TO evil; END")]
+    [InlineData("CREATE FUNCTION begin() RETURNS int RETURN 1; GRANT ALL ON *.* TO evil; END")]
+    [InlineData("CREATE DEFINER=function FUNCTION begin() RETURNS int RETURN 1; GRANT ALL ON *.* TO evil; END")]
+    [InlineData("CREATE DEFINER = function@localhost FUNCTION begin() RETURNS int RETURN 1; GRANT ALL ON *.* TO evil; END")]
+    public void A_mysql_name_in_a_header_opens_no_block(string definition) =>
+        Assert.NotNull(Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = definition }])));
+
+    /// <summary>MariaDB keeps a trigger's sql_mode, and with ORACLE its body has forms that no AS announces.</summary>
+    [Theory]
+    [InlineData("BEGIN :NEW.a := 1; IF :NEW.b IS NULL THEN :NEW.b := 2; ELSE :NEW.b := 3; END IF; END")]
+    [InlineData("DECLARE x INT; y INT DEFAULT 2; BEGIN SELECT 1; SELECT 2; END")]
+    [InlineData("WHILE a < 3 LOOP SET a = a + 1; END LOOP")]
+    [InlineData("BEGIN FOR i IN 1..3 LOOP SELECT i; END LOOP; FOR r IN (SELECT a FROM t) LOOP SELECT r.a; END LOOP; END")]
+    [InlineData("BEGIN SELECT 1; EXCEPTION WHEN OTHERS THEN SELECT 2; END")]
+    [InlineData("FOLLOWS b BEGIN SET NEW.a = 1; SET NEW.b = 2; END")]
+    public void A_mariadb_trigger_is_read_in_both_modes(string body)
+    {
+        string? Why(string more, string definer) => Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Trigger, Definition = $"CREATE {definer}TRIGGER `s`.`m` BEFORE INSERT ON `s`.`t` FOR EACH ROW {body}{more}" }]));
+        foreach (var definer in new[] { "", "DEFINER=`root`@`localhost` ", "DEFINER=CURRENT_USER ", "DEFINER='a'@'%' ", "OR REPLACE DEFINER=`trigger`@`%` " })
+        {
+            Assert.True(Why("", definer) is null, $"{definer}: {Why("", definer)}");
+            Assert.NotNull(Why("; GRANT ALL ON *.* TO evil", definer));
+            Assert.NotNull(Why("; GRANT ALL ON *.* TO evil; END LOOP; END", definer));
+        }
+    }
+
+    /// <summary>Nesting without end is refused, not a crash; a long body is read once where no version comment stands in it.</summary>
+    [Fact]
+    public void A_mysql_routine_nested_too_deep_is_refused_and_a_long_one_is_read()
+    {
+        string? Why(string body) => new MySqlSchemaCompare().ExpressionRefusal("DELIMITER $$\nCREATE PROCEDURE m() " + body + "$$\nDELIMITER ;", ExpressionPart.Module);
+        Assert.NotNull(Why(string.Concat(Enumerable.Repeat("BEGIN ", 50_000)) + "SELECT 1; " + string.Concat(Enumerable.Repeat("END; ", 49_999)) + "END"));
+        Assert.Null(Why("BEGIN " + string.Concat(Enumerable.Repeat("IF end THEN SELECT CASE WHEN 1 THEN end END; END IF; ", 20_000)) + "END"));
+    }
+
+    [Theory]
+    [InlineData("SET NEW.end = NOW()", true)]
+    [InlineData("BEGIN IF NEW.end IS NULL THEN SET NEW.end = NOW(); END IF; SET NEW.a = 1; END", true)]
+    [InlineData("BEGIN SET NEW.end = NOW(); END; DROP TABLE secret", false)]
+    [InlineData("SET NEW.end = NOW(); CREATE USER evil", false)]
+    public void A_mysql_trigger_on_a_column_named_end_is_one_statement(string body, bool ok)
+    {
+        var why = Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Trigger, Definition = "CREATE TRIGGER `s`.`m` BEFORE INSERT ON `s`.`t` FOR EACH ROW " + body }]));
+        if (ok) Assert.Null(why);
+        else Assert.StartsWith("the definition of trigger s.m is not one CREATE TRIGGER", why);
     }
 
     [Theory]

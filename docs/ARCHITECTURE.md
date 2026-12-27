@@ -2076,7 +2076,8 @@ for imports). A saved model is untrusted: `SchemaFileChecks` refuses the file wh
 stands for, leaves a string, a comment or another delimiter open behind it, or holds a command of the engine's own
 command-line client where it is code (`\! x`, `DELIMITER //`, `HOST x`), since a script may be saved and run with that. On
 MySQL it also refuses what that server's lexer reads in another way than these checks do (`1.5e` right before `--`, a hint with a
-quote left open or a quoted `*/`). A collation is one name, without a comment, on every engine that writes it as it is. Each provider's `ISchemaCompareDialect` reads an engine-neutral model from its catalog
+quote left open or a quoted `*/`), and a routine with another statement behind its body, which the server would run as well.
+Each part is read as it stands in the script, behind other words, and in brackets where the script has them. A collation is one name, without a comment, on every engine that writes it as it is. Each provider's `ISchemaCompareDialect` reads an engine-neutral model from its catalog
 in one batch (tables, columns with defaults/identity/computed/collation, keys, checks, indexes, FKs,
 views, routines, triggers, sequences, types, PostgreSQL enums/domains/extensions) and lists what it
 leaves out. `SchemaComparer` (Core) classes every object Source only / Target only / Different /
