@@ -1,6 +1,6 @@
 // Editor commands that need the schema: go to definition (F12), and the Trace helper that inserts a PRINT for a
 // variable (§11: variable values are not available in Trace; this is the supported way to inspect state).
-import { editorForTab, focusedEditor, getModel } from "./editors";
+import { commandEditor, editorForTab, getModel } from "./editors";
 import type { monaco } from "./monaco";
 import { columnsInsertion, identifierAt, resolveObjectAt } from "./completion";
 import { docContext, schemaAtOffset, useSchemaAt, type DocContext } from "./providers";
@@ -80,17 +80,23 @@ export function insertPrintForVariable(tabId: string) {
   if (tab?.boundObject) toast("info", "Inserted. Apply the procedure to see the value in Messages; remove the line afterwards (search for querithm:trace).");
 }
 
-/** Comment/uncomment using the token-aware SQL comment engine. Prefers the focused editor so notebook cells work too. */
+/** What a command that needs a cell's text says on a notebook where none is open for editing (a text cell in front). */
+export const PICK_A_CELL = "Click a SQL cell first";
+
+/** Comment/uncomment using the token-aware SQL comment engine, in a notebook's cell too (commandEditor). */
 export function commentLines(tabId: string, mode: CommentMode) {
-  const ed = focusedEditor() ?? editorForTab(tabId);
-  if (!ed) return;
+  const ed = commandEditor(tabId);
+  if (!ed) {
+    if (useTabs.getState().tabs[tabId]?.notebook) toast("info", PICK_A_CELL);
+    return;
+  }
   ed.focus();
   runCommentInEditor(ed, mode);
 }
 
-/** Duplicates the cursor line (or selected lines) directly below. Uses the focused editor first so notebook cells work too. */
+/** Duplicates the cursor line (or selected lines) directly below, in a notebook's cell too (commandEditor). */
 export function duplicateLine(tabId?: string) {
-  const ed = focusedEditor() ?? (tabId ? editorForTab(tabId) : undefined);
+  const ed = commandEditor(tabId);
   if (!ed) return;
   ed.focus();
   ed.trigger("querithm", "editor.action.copyLinesDownAction", null);
@@ -160,7 +166,7 @@ const NO_JOINS = "A query reads one table here: there are no joins to remember."
 
 /** "Remember this join": the ON condition at the caret, kept for the database its names are read in. */
 export async function rememberJoinAtCursor(tabId: string) {
-  const ed = focusedEditor() ?? editorForTab(tabId);
+  const ed = commandEditor(tabId);
   const model = ed?.getModel(), pos = ed?.getPosition(), ctx = model && docContext(model);
   if (!model || !pos || !ctx) return;
   if (DIALECTS[ctx.dialect].singleTableQueries) return toast("info", NO_JOINS);
@@ -183,7 +189,7 @@ export function openRememberedJoins(tabId: string) {
 }
 
 export function pickColumns(tabId: string) {
-  void pickColumnsIn(focusedEditor() ?? editorForTab(tabId));
+  void pickColumnsIn(commandEditor(tabId));
 }
 
 /**

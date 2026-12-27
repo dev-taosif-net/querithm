@@ -429,6 +429,17 @@ export function focusedEditor(): monaco.editor.IStandaloneCodeEditor | undefined
   return undefined;
 }
 
+/**
+ * The editor a command acts on: the focused one, else the tab's own, else the one a notebook's cell in front borrows (a
+ * click on a toolbar button takes the focus off the cell). A cell that is not on screen has none.
+ */
+export function commandEditor(tabId: string | undefined): monaco.editor.IStandaloneCodeEditor | undefined {
+  const own = focusedEditor() ?? (tabId ? editorForTab(tabId) : undefined);
+  if (own || !tabId) return own;
+  for (const e of editors.values()) if (e.tabId && e.host.isConnected && modelOwner(e.tabId) === tabId) return e.editor;
+  return undefined;
+}
+
 export function disposeGroupEditor(groupId: string) {
   const e = editors.get(groupId);
   if (!e) return;

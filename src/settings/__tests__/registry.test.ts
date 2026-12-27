@@ -80,7 +80,7 @@ describe("settings registry", () => {
     const analyze = ENGINE_LIST.filter((e) => !ENGINES[e].hidden && ENGINES[e].actualPlan === "explainAnalyze");
     expect(analyze).toEqual(expect.arrayContaining(["pg", "duckDb", "oracle", "cockroachDb", "tiDb"]));
     for (const e of analyze) expect(defOf("statisticsTime").engine!.other).toContain(ENGINES[e].listLabel);
-    expect(defOf("statisticsTime").engine!.other).toBe("PostgreSQL, Oracle, CockroachDB, TiDB and DuckDB: use Plan ▸ Explain analyze… for server timings.");
+    expect(defOf("statisticsTime").engine!.other).toBe("PostgreSQL, MySQL / MariaDB, Oracle, CockroachDB, TiDB and DuckDB: use Plan ▸ Explain analyze… for server timings.");
     expect(defOf("statisticsIo").engine!.other).toBe("PostgreSQL and Oracle: use Plan ▸ Explain analyze… for reads.");
   });
 

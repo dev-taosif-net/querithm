@@ -159,8 +159,8 @@ public class CockroachDbCompareTests
     [InlineData("a INT8, k INT8 NOT NULL AS (a + 1) STORED", "a INT8, k INT8 AS (a + 1) STORED")]
     [InlineData("a INT8, k INT8 NOT VISIBLE AS (a + 1) STORED", "a INT8, k INT8 AS (a + 1) STORED")]
     [InlineData("h INT8 NOT NULL, INDEX h_idx (h) USING HASH", "h INT4 NOT NULL, INDEX h_idx (h) USING HASH")]
-    [InlineData("h INT8 NOT NULL, PRIMARY KEY (h) USING HASH", "h INT4 NOT NULL, PRIMARY KEY (h) USING HASH")]
-    public async Task Changes_CockroachDB_may_word_its_own_way_run(string source, string target)
+    [InlineData("h INT8 NOT NULL, PRIMARY KEY (h) USING HASH", "h INT4 NOT NULL, PRIMARY KEY (h) USING HASH", "it is part of a hash-sharded primary key")]
+    public async Task Changes_CockroachDB_may_word_its_own_way_run(string source, string target, string? refused = null)
     {
         await using var h = TestCockroach.NewHost();
         var (_, admin) = await TestCockroach.OpenAsync(h);
@@ -184,13 +184,21 @@ public class CockroachDbCompareTests
                 if (!migrate) return item;
                 Assert.Equal(CompareClass.Different, item.Class);
                 var m = await h.Rpc.SchemaCompareMigrationSql(new SchemaMigrationParams { CompareId = cmp.CompareId, Keys = [item.Key], IncludeDataLoss = true });
+                if (refused != null)
+                {
+                    Assert.Contains(refused, Assert.Single(m.Warnings, w => w.Contains("cannot change", StringComparison.Ordinal)));
+                    Assert.DoesNotContain("ALTER COLUMN", m.Sql);
+                    // The server says the same, whatever the version: the refusal is no stricter than it has to be.
+                    Assert.Contains("depends on it", (await RunLongAsync(h, t, "ALTER TABLE public.t ALTER COLUMN h TYPE bigint")).Done.Error?.Message);
+                    return item;
+                }
                 var run = await RunLongAsync(h, t, m.Sql);
                 Assert.True(run.Done.State == ExecState.Done, $"{run.Done.Error?.Message}\n{string.Join("\n", h.Messages(run.ExecutionId))}\n{m.Sql}");
                 return item;
             }
             await Compare(migrate: true);
             var after = await Compare(migrate: false);
-            Assert.True(after.Class == CompareClass.Identical, string.Join("; ", after.Changes));
+            Assert.True(after.Class == (refused == null ? CompareClass.Identical : CompareClass.Different), string.Join("; ", after.Changes));
         }
         finally
         {

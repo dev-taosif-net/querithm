@@ -180,6 +180,7 @@ function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boole
   };
 
   const tone = running ? "text-err hover:bg-err/(--q-stop-tint-hover)" : "text-ok hover:bg-ok/(--q-run-tint-hover)";
+  const noun = engineTraits(profile?.engine).databaseNoun;
 
   return (
     <div className={`flex items-stretch h-[28px] rounded-md border bg-bg ${!profile ? "border-dashed border-line-strong" : lost ? "border-err" : "border-line-strong"}`}>
@@ -234,8 +235,8 @@ function LaunchStrip({ tab, oneRow }: { tab: TabState | undefined; oneRow: boole
               type="button"
               className="q-tb !h-[22px] !px-1 !min-w-[52px] flex-[0_1_auto] justify-start font-semibold"
               onClick={() => useUi.getState().setPalette({ mode: "databases" })}
-              title={tip(tab ? `Change database: ${database}${disconnected ? ". Disconnected: running asks before reconnecting" : ""}` : `New queries open in ${database}. Choose another database`, "palette.databases")}
-              aria-label={`Change database, now ${database}${switching ? `. ${switching}` : ""}`}
+              title={tip(tab ? `Change ${noun}: ${database}${disconnected ? ". Disconnected: running asks before reconnecting" : ""}` : `New queries open in ${database}. Choose another ${noun}`, "palette.databases")}
+              aria-label={`Change ${noun}, now ${database}${switching ? `. ${switching}` : ""}`}
               aria-busy={!!switching || undefined}
             >
               <span className="flex items-center gap-1.5 min-w-0">
@@ -569,12 +570,9 @@ function LiveStatus({ tab }: { tab: TabState | undefined }) {
 /** Why Format and Comment can't act on the tab, or undefined. */
 const editBlocked = (tab: TabState | undefined) => (!tab ? "Open a query first" : tab.readOnly ? "This tab is read-only" : undefined);
 
-/** Format works on a query tab's editor; a notebook has one per cell, which the toolbar's Format does not reach yet. */
-const formatBlocked = (tab: TabState | undefined) => editBlocked(tab) ?? (tab?.notebook ? "Format works in a query tab, not yet in a notebook" : undefined);
-
 /** Format document (Ctrl+Shift+F): an icon-only 30 px button (owner 2026-12-21); its name and shortcut are in the tooltip. */
 function FormatButton({ tab }: { tab: TabState | undefined }) {
-  const why = formatBlocked(tab);
+  const why = editBlocked(tab);
   const name = tip("Format document", "query.format");
   return (
     <button

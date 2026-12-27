@@ -238,7 +238,7 @@ describe("MessagesPanel", () => {
     const name = ENGINES[engine].shortLabel;
     const instead: Partial<Record<Engine, string>> = {
       cassandra: `; on ${name}, Tracing shows the steps a statement needed.`,
-      sqlite: ".", mySql: ".", clickHouse: ".",
+      sqlite: ".", clickHouse: ".",
     };
     expect(document.querySelector("[data-q-capability='statistics']")?.textContent)
       .toBe(`Read statistics are SQL Server only (STATISTICS IO / TIME)${instead[engine] ?? `; on ${name}, Plan › Actual shows the work per operator.`}`);

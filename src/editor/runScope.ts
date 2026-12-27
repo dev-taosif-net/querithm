@@ -7,7 +7,7 @@
 // covers the text itself, as a selection does, with a bar in the gutter on each line it covers; while it shows, the
 // selection and current-line fills step aside (data-q-run-preview, tokens.css), so it is never stacked on them.
 import { monaco } from "./monaco";
-import { editorForTab, focusedEditor, getModel } from "./editors";
+import { commandEditor, editorForTab, getModel } from "./editors";
 import { statementBoundsAt } from "./completion";
 import { statementCommentScope } from "./smartComment";
 import { runnableKind, type RunnableKind } from "./runnable";
@@ -111,7 +111,7 @@ export function showRunScope(tabId: string, mode: ScopeMode) {
 /** What "Toggle current statement" comments, in the same look (never the prod color: it changes text, runs nothing). */
 export function showCommentScope(tabId: string) {
   clearRunScope();
-  const editor = focusedEditor() ?? editorForTab(tabId);
+  const editor = commandEditor(tabId);
   const model = editor?.getModel() ?? getModel(tabId);
   if (!editor || !model || model.isDisposed?.()) return;
   // The selection's start, as the command takes it (computeCommentEdits): the cursor can be at its end, in another statement.

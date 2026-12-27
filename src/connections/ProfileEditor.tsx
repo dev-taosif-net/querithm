@@ -40,6 +40,8 @@ interface EngineFields {
   instanceNames: boolean;
   /** "Trust server certificate"; otherwise a CA certificate file for the verify modes. */
   trustServerCertificate: boolean;
+  /** TLS "Default" checks the certificate against a CA file too, so the field shows with it. */
+  caWithDefault: boolean;
   multiSubnetFailover: boolean;
   /** Read-only application intent. */
   applicationIntent: boolean;
@@ -54,59 +56,59 @@ interface EngineFields {
 const FIELDS: Record<Engine, EngineFields> = {
   mssql: {
     connectionStringExample: "Server=localhost,1433;Database=master;User ID=sa;Password=…;Encrypt=True",
-    instanceNames: true, trustServerCertificate: true, multiSubnetFailover: true, applicationIntent: true, oneNode: false, certNotChecked: [],
+    instanceNames: true, trustServerCertificate: true, caWithDefault: false, multiSubnetFailover: true, applicationIntent: true, oneNode: false, certNotChecked: [],
     aliases: "mssql sqlserver sql server azure tsql t-sql",
   },
   pg: {
     connectionStringExample: "Host=localhost;Port=5432;Database=postgres;Username=postgres;Password=…  or  postgres://…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "postgres postgresql pg psql",
   },
   // A file is only ever picked through the shell's dialog (§13 rule 6): no connection string names one.
   sqlite: {
     connectionStringExample: "",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "sqlite sqlite3 file",
   },
   mySql: {
     connectionStringExample: "Server=localhost;Port=3306;User ID=root;Password=…;Database=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: true, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
     aliases: "mysql mariadb",
   },
   duckDb: {
     connectionStringExample: "",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "duckdb duck file parquet",
   },
   // Phase D4 (hidden engine). Easy Connect or a descriptor in Data Source; the driver always checks the certificate over
   // TCPS, so no mode encrypts without checking it.
   oracle: {
     connectionStringExample: "Data Source=//localhost:2484/FREEPDB1;User Id=app;Password=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: true, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "oracle ora plsql pl/sql",
   },
   // Phase D7: MySqlConnector's keywords; TiDB listens on 4000.
   tiDb: {
     connectionStringExample: "Server=localhost;Port=4000;User ID=root;Password=…;Database=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: true, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
     aliases: "tidb ti db pingcap",
   },
   // Phase D5: the driver's keywords; HTTPS checks the certificate by default, Require skips the check.
   clickHouse: {
     connectionStringExample: "Host=localhost;Port=8443;Protocol=https;Username=default;Password=…;Database=default",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: true, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: ["require"],
     aliases: "clickhouse click house olap analytics",
   },
   // Phase D6: libpq keywords and postgresql:// URIs, read by the PostgreSQL rules in the sidecar.
   cockroachDb: {
     connectionStringExample: "Host=localhost;Port=26257;Database=defaultdb;Username=app;Password=…  or  postgresql://…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: false, multiSubnetFailover: false, applicationIntent: false, oneNode: false, certNotChecked: [],
     aliases: "cockroachdb cockroach crdb",
   },
   // Phase D8: the keywords of DataStax's C# driver, read by the sidecar's CassandraConnections.
   cassandra: {
     connectionStringExample: "Contact Points=localhost;Port=9042;Default Keyspace=…;Username=cassandra;Password=…",
-    instanceNames: false, trustServerCertificate: false, multiSubnetFailover: false, applicationIntent: false, oneNode: true, certNotChecked: ["require"],
+    instanceNames: false, trustServerCertificate: false, caWithDefault: true, multiSubnetFailover: false, applicationIntent: false, oneNode: true, certNotChecked: ["require"],
     aliases: "cassandra apache cql",
   },
 };
@@ -171,7 +173,7 @@ const AUTH: Record<Engine, { id: AuthKind; label: string }[]> = {
   tiDb: [{ id: "password", label: "Password" }],
   clickHouse: [{ id: "password", label: "Password" }],
   cockroachDb: [{ id: "password", label: "Password / SCRAM" }],
-  cassandra: [{ id: "password", label: "Password" }],
+  cassandra: [{ id: "password", label: "Password" }, { id: "none", label: "None (a server that asks for no sign-in)" }],
 };
 
 const TLS: Record<Engine, { id: TlsMode; label: string }[]> = {
@@ -416,7 +418,7 @@ function secretKind(a: AuthKind): "token" | "password" {
  * environment), and whether a saved secret is marked Forget (Test then runs without it, as the saved profile will).
  */
 function testKey(p: Profile, secret: string, sshSecret: string, forgot: readonly [boolean, boolean]): string {
-  return JSON.stringify([{ ...withDefaultHost(p), name: "", groupName: null, environment: null, color: null, passwordRetention: null, passwordRetentionMinutes: null }, secret, sshSecret, forgot]);
+  return JSON.stringify([{ ...withDefaultHost(p), username: p.auth === "none" ? null : p.username, name: "", groupName: null, environment: null, color: null, passwordRetention: null, passwordRetentionMinutes: null }, secret, sshSecret, forgot]);
 }
 
 /**
@@ -841,7 +843,9 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
   const prepareForSave = (d: Draft, ackOverride: string | null): Profile | null => {
     // G1: a Group field the user never touched takes the profile's group as it is now (a rename while the editor was
     // open must not write the old name back and split the group).
-    const next = groupTouched || !existing ? d.p : { ...d.p, groupName: useProfiles.getState().byId(existing.id)?.groupName ?? null };
+    const draft = groupTouched || !existing ? d.p : { ...d.p, groupName: useProfiles.getState().byId(existing.id)?.groupName ?? null };
+    // A name typed (or filled in) for another sign-in is not kept: the connection list would show it.
+    const next = draft.auth === "none" && draft.username ? { ...draft, username: null } : draft;
     const list = problems(next, ackOverride);
     if (list.length) {
       setShowSummary(true);
@@ -1574,6 +1578,8 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                   <DatabaseField
                     inputProps={{ id: `${fid}-db`, className: `${INPUT} q-mono`, placeholder: traits.defaultDatabase ?? (noun === "keyspace" ? "(none)" : "(login default)"), "aria-describedby": dbHint ? `${fid}-db-hint` : undefined }}
                     value={p.databaseDefault ?? ""} onType={(v) => set({ databaseDefault: v || null })}
+                    // MySQL's depends on the server's system (lower_case_table_names), so there only the exact name is marked.
+                    ignoreCase={p.engine === "mssql" || p.engine === "tiDb"}
                     noun={noun} choices={dbList} loading={busyAction === "test"} open={dbOpen && !!dbList} onOpenChange={setDbOpen}
                     onLoad={() => void runTest(undefined, { openList: true })} onPick={(name) => set({ databaseDefault: name })}
                   />
@@ -1600,12 +1606,12 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                   ))}
                 </ul>
               )}
-              {p.auth !== "windows" && p.auth !== "entraDeviceCode" ? (
+              {p.auth !== "windows" && p.auth !== "entraDeviceCode" && p.auth !== "none" ? (
                 <Row label={p.auth === "entraInteractive" ? "User (optional hint)" : "User name"} htmlFor={`${fid}-user`}>
                   <input id={`${fid}-user`} className={`${INPUT} q-mono max-w-[320px]`} value={p.username ?? ""} onChange={(e) => set({ username: e.target.value })} autoComplete="off" spellCheck={false} />
                 </Row>
               ) : (
-                <p className="pl-[148px] text-[12px] text-muted">{p.auth === "windows" ? "Signs in as your Windows account." : "Signs in with a code shown when connecting."}</p>
+                <p className="pl-[148px] text-[12px] text-muted">{p.auth === "windows" ? "Signs in as your Windows account." : p.auth === "none" ? "Connects without a user name and password." : "Signs in with a code shown when connecting."}</p>
               )}
               {needsSecret && (
                 <Row label={secretLabel} htmlFor={secretSaved ? undefined : `${fid}-secret`}>
@@ -1758,8 +1764,8 @@ export function ProfileEditor({ profileId, preset, copyOf, openEncryption, onClo
                       <Row label="Certificate" hint={p.trustCert ? <span className="q-profile-reveal text-warn">The server certificate is not validated: anyone on the network path could pose as this server. Use only for development servers.</span> : undefined} hintId={`${fid}-trust-hint`}>
                         <Check checked={p.trustCert} onChange={(v) => set({ trustCert: v })} describedBy={p.trustCert ? `${fid}-trust-hint` : undefined}>Trust server certificate</Check>
                       </Row>
-                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || ((knownEngine(p.engine) === "mySql" || knownEngine(p.engine) === "tiDb" || knownEngine(p.engine) === "clickHouse" || knownEngine(p.engine) === "cassandra" || oracle) && p.tlsMode === "default") || !!p.caPath) && (
-                      <Row label="CA certificate" htmlFor={`${fid}-ca`} hint="Used by Verify CA / Verify full." hintId={`${fid}-ca-hint`}>
+                    ) : (p.tlsMode === "verifyCa" || p.tlsMode === "verifyFull" || (fields.caWithDefault && p.tlsMode === "default") || !!p.caPath) && (
+                      <Row label="CA certificate" htmlFor={`${fid}-ca`} hint={`Used by ${fields.caWithDefault ? "Default, " : ""}Verify CA and Verify full.`} hintId={`${fid}-ca-hint`}>
                         <input id={`${fid}-ca`} ref={refs.ca} className={`${INPUT} q-mono`} value={p.caPath ?? ""} onChange={(e) => set({ caPath: e.target.value || null })} placeholder="/etc/ssl/certs/root.crt" aria-describedby={`${fid}-ca-hint`} />
                       </Row>
                     )}

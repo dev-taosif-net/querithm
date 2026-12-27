@@ -24,13 +24,13 @@ import { tabRunOptions } from "./consistency";
 import { WRITE_NOTE } from "./engineNotes";
 import { useSettings } from "../store/settings";
 import { ask, toast, useUi } from "../store/ui";
-import { createModel, disposeModel, editorForTab, executableText, getModel, languageFor, setModelLanguage } from "../editor/editors";
+import { commandEditor, createModel, disposeModel, editorForTab, executableText, getModel, languageFor, setModelLanguage } from "../editor/editors";
 import { setBaseline } from "../editor/quickDiff";
 import { statementBoundsAt, statementTitle, undeclaredParameters, unsetUserVariables } from "../editor/completion";
 import { monaco } from "../editor/monaco";
 import { runnableKind } from "../editor/runnable";
 import { hideSelectionBars } from "../editor/selectionBar";
-import { displayKeys, splitBinding } from "./shortcuts";
+import { displayKeys, RUN_KEYS, splitBinding } from "./shortcuts";
 import { dropStagings, pendingIn } from "../results/staging";
 import { engineGone } from "../store/engine";
 import { resolvePendingEdits } from "../results/gridEdit";
@@ -489,12 +489,13 @@ export async function changeConnection(tabId: string, profileId: string, databas
   // A run still being sent (its session opening, a prompt, the execute's round trip) carries its text and any
   // confirmation it was given for this connection: it is not moved under it (asked before and after the confirm).
   const starting = () => runStarting(tabId) && (toast("info", STILL_STARTING_SWITCH), true);
-  if (starting()) return;
+  if (starting() || cellsRunning(t)) return;
   if (t.txState !== "none" && !(await confirmTxSwitch(tabId))) return;
   if (t.busy) {
     toast("warn", "Cancel the running query before switching connection.");
     return;
   }
+  if (cellsRunning(t)) return;
   if (starting()) return;
   // Database switches still queued for the old session are void: none is sent on it while it closes, nor on the new one.
   dropDatabaseSwitches(tabId);
@@ -516,6 +517,13 @@ async function confirmTxSwitch(tabId: string) {
   return ask<boolean>((resolve) => ({ kind: "txSwitch", tabId, resolve }));
 }
 
+/** Run all in a notebook: the cells still waiting were started for the database the tab is on. Says so when it refuses. */
+function cellsRunning(t: TabState): boolean {
+  if (!t.notebook || !notebookHooks.running?.(t.id)) return false;
+  toast("warn", "Cells of this notebook are still running. Cancel them, or let them end, before you switch.");
+  return true;
+}
+
 /**
  * Changing a tab's database is explicit and visible (§6). SQL Server: one USE roundtrip; PostgreSQL: new pooled connection.
  * A tab's switches run one at a time, in order: the
@@ -532,6 +540,7 @@ export async function changeDatabase(tabId: string, database: string) {
     toast("warn", "Cancel the running query before switching database.");
     return;
   }
+  if (cellsRunning(t)) return;
   // The switch would change the database of the session in place, under a run still being sent (and any Prod or
   // destructive confirmation it carries): no notFound would ever say it moved.
   if (runStarting(tabId)) {
@@ -640,7 +649,7 @@ type RunText = "selection" | "statement" | "script" | "given";
 /** Run's first shortcut now (saved bindings included); undefined when the user unbound it. */
 function runKey(): string | undefined {
   const saved = useSettings.getState().keybindings["query.run"];
-  const k = saved ? splitBinding(saved)[0] : "F5";
+  const k = saved ? splitBinding(saved)[0] : RUN_KEYS[0];
   return k ? displayKeys(k) : undefined;
 }
 
@@ -2094,12 +2103,9 @@ export async function showPlan(tabId: string, mode: "estimated" | "actual") {
     toast("info", why === estimatedPlanOnly(profile.engine) ? `${why}. Use Explain.` : why);
     return;
   }
-  // Before the actual plan's confirmation: a comments-only selection is said at once, not after "Run the query?". A
-  // notebook keeps no text under its tab (its cells have their own models): left to the paths below, as before.
-  if (!t.notebook) {
-    const first = executableText(tabId);
-    if (!hasCodeToSend(first.sql, profile.engine, first.isSelection ? "selection" : "script", "plan")) return;
-  }
+  // Before the actual plan's confirmation: a comments-only selection is said at once, not after "Run the query?".
+  const first = executableText(tabId);
+  if (!hasCodeToSend(first.sql, profile.engine, first.isSelection ? "selection" : "script", "plan")) return;
   if (mode === "actual") {
     const traits = engineTraits(profile.engine);
     const how = traits.actualPlan;
@@ -2177,9 +2183,11 @@ async function planNow(tabId: string, sql: string, lineOffset: number, mode: "es
 /** plan.get refusals whose message is why the plan did not run (shown in the tab's Messages as well as a toast). */
 export const PLAN_REFUSALS: readonly string[] = ["refused", "unsupported", "memoryLost"];
 
+/** Format document: the query tab's text, or the notebook's cell in front. */
 export async function formatTab(tabId: string) {
-  const editor = editorForTab(tabId);
+  const editor = commandEditor(tabId);
   if (editor) await editor.getAction("editor.action.formatDocument")?.run();
+  else if (tab(tabId)?.notebook) toast("info", "Click a SQL cell first");
 }
 
 export function toggleTrace(tabId: string): Promise<void> {

@@ -152,6 +152,8 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
 
   // The selected chip was entirely in view at the last measure (or was revealed since): a resize keeps it in view.
   const keep = useRef(true);
+  // The strip's width at the last measure, and where it stood then or after a reveal since.
+  const seen = useRef({ width: -1, left: 0 });
   // Schedules a measure without a reveal, while the strip is set up.
   const remeasure = useRef<(() => void) | null>(null);
   const chipAt = (i: number) => latest.current.tablist.current?.children[i - (latest.current.from ?? 0)] as HTMLElement | undefined;
@@ -164,6 +166,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     if (!s || !el || s.clientWidth <= 0) return;
     const to = revealLeft(el.offsetLeft, el.offsetWidth, s.scrollLeft, s.clientWidth, s.scrollWidth - s.clientWidth);
     if (Math.abs(to - s.scrollLeft) >= 1) s.scrollLeft = to;
+    seen.current.left = s.scrollLeft;
     // The next measure says both exactly; chips may arrive, and the drawn part may move, before it.
     if (latest.current.inView) latest.current.inView.current = i;
     anchor.current = { index: i, x: el.offsetLeft - s.scrollLeft };
@@ -194,6 +197,7 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
         return { left: el.offsetLeft, width: el.offsetWidth };
       };
       const sl = s.scrollLeft;
+      seen.current = { width: view, left: sl };
       const range = visibleRange(n, box, sl, view);
       const lead = Math.min(range.first, n - 1);
       if (lead >= 0) {
@@ -234,7 +238,10 @@ export function useLedgerStrip(input: LedgerStripInput): { fit: LedgerFit; revea
     };
     const run = () => {
       raf = 0;
-      if (revealPending) {
+      // The observer tells of a new width only after the frame's callbacks: one that ran before it (for the scroll of a
+      // reveal) would measure the narrower strip, take the selected chip for one the user scrolled away, and never bring it
+      // back. A strip that moved since is the user's.
+      if (revealPending || (s.clientWidth !== seen.current.width && Math.abs(s.scrollLeft - seen.current.left) < 1)) {
         revealPending = false;
         if (keep.current) reveal(latest.current.selectedIndex);
       }

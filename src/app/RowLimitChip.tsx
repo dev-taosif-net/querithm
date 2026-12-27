@@ -16,10 +16,9 @@ const fmt = (n: number) => n.toLocaleString("en-US");
 const setLimit = (maxRows: number) => useSettings.getState().set({ maxRows });
 
 /** The number field behind Custom…: 1 to 10,000,000 rows, warns above 1,000,000; Enter or Set applies, Esc closes. */
-function CustomLimit({ anchor, initial, onClose }: { anchor: RefObject<HTMLElement | null>; initial: number; onClose: (focusBack: boolean) => void }) {
+function CustomLimit({ id, anchor, initial, onClose }: { id: string; anchor: RefObject<HTMLElement | null>; initial: number; onClose: (focusBack: boolean) => void }) {
   const box = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  const id = useId();
   const [draft, setDraft] = useState(String(initial));
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const n = parseRowLimit(draft);
@@ -45,6 +44,7 @@ function CustomLimit({ anchor, initial, onClose }: { anchor: RefObject<HTMLEleme
   return createPortal(
     <div
       ref={box}
+      id={id}
       role="dialog"
       aria-label="Custom row limit"
       className="q-popover-in fixed z-50 bg-raised border border-line rounded-lg shadow-2xl p-3 w-[280px] text-[12px] flex flex-col gap-2"
@@ -101,6 +101,7 @@ export function RowLimitChip() {
   const [open, setOpen] = useState(false);
   const [custom, setCustom] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
+  const customId = useId();
   // The palette's "Row limit…" and Settings search open this menu.
   // With Custom… already open, it stays (a number being typed is kept) and takes the focus.
   const customOpen = useRef(false);
@@ -113,11 +114,11 @@ export function RowLimitChip() {
   const preset = (ROW_LIMIT_PRESETS as readonly number[]).includes(maxRows);
   const items = (): MenuEntry[] => [
     ...ROW_LIMIT_PRESETS.map((n): MenuEntry => ({
-      label: `${fmt(n)} rows`, detail: n === defaultSettings.maxRows ? "default" : undefined, checked: maxRows === n, run: () => setLimit(n),
+      label: `${fmt(n)} rows`, detail: n === defaultSettings.maxRows ? "default" : undefined, checked: maxRows === n, radio: true, run: () => setLimit(n),
     })),
     "sep",
-    { label: "Custom…", detail: maxRows > 0 && !preset ? `${fmt(maxRows)} rows` : undefined, checked: maxRows > 0 && !preset, run: () => setCustom(true) },
-    { label: "No limit", checked: maxRows === 0, note: ROW_LIMIT_MEMORY_WARNING, run: () => setLimit(0) },
+    { label: "Custom…", detail: maxRows > 0 && !preset ? `${fmt(maxRows)} rows` : undefined, checked: maxRows > 0 && !preset, radio: true, run: () => setCustom(true) },
+    { label: "No limit", checked: maxRows === 0, radio: true, note: ROW_LIMIT_MEMORY_WARNING, run: () => setLimit(0) },
   ];
   return (
     <>
@@ -129,7 +130,8 @@ export function RowLimitChip() {
         title={label}
         aria-label={label}
         aria-haspopup="menu"
-        aria-expanded={open}
+        aria-expanded={open || custom}
+        aria-controls={custom ? customId : undefined}
         // A press while Custom… is open closes it (the button counts as inside it), never opens the menu over it.
         onClick={() => (custom ? setCustom(false) : setOpen((o) => !o))}
         onKeyDown={(e) => {
@@ -146,6 +148,7 @@ export function RowLimitChip() {
       {open && <DropMenu anchor={button} label="Rows read per result set" header="Rows read per result set" items={items()} onClose={() => setOpen(false)} />}
       {custom && (
         <CustomLimit
+          id={customId}
           anchor={button}
           initial={maxRows > 0 ? maxRows : defaultSettings.maxRows}
           onClose={(focusBack) => {

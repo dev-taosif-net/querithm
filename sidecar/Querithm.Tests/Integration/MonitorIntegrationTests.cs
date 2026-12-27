@@ -135,18 +135,17 @@ public class MonitorIntegrationTests
             scan.CommandTimeout = 60;
             using var stop = new CancellationTokenSource();
             var running = Busy[c] = scan.ExecuteNonQueryAsync(stop.Token);
-            try
-            {
-                await inspect();
-            }
-            finally
-            {
-                // A failed assertion must not leave a four-worker scan running into the next test.
-                stop.Cancel();
-                try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
-                catch (OperationCanceledException) when (running.IsCanceled) { }
-                catch (DbException ex) when (Ms && new Querithm.Providers.SqlServer.SqlServerProvider().IsCancelError(ex)) { /* TDS Attention */ }
-            }
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo? failed = null;
+            try { await inspect(); }
+            catch (Exception ex) { failed = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); }
+            // A failed assertion must not leave a four-worker scan running into the next test, and is what the test reports
+            // however the scan ends.
+            stop.Cancel();
+            try { await running.WaitAsync(TimeSpan.FromSeconds(15)); }
+            catch (OperationCanceledException) when (running.IsCanceled) { }
+            catch (DbException ex) when (Ms && new Querithm.Providers.SqlServer.SqlServerProvider().IsCancelError(ex)) { /* TDS Attention */ }
+            catch (Exception ex) when (failed != null) { Console.Error.WriteLine($"The statement did not end after the test failed: {ex.Message}"); }
+            failed?.Throw();
         }
 
         protected async Task<MonitorSnapshot> WaitSnapshot(string monitorId, Func<MonitorSnapshot, bool> until, int timeoutMs = 20_000)
@@ -485,10 +484,9 @@ public class MonitorIntegrationTests
                 {
                     // A request still compiling has neither a live nor a cached plan yet. The scan runs far longer than
                     // this: a plan must come once it executes. Only that answer is asked again; any other fails at once.
-                    const string NoPlanYet = "The server has no plan for this request (not cached, or too large to return).";
                     var asked = System.Diagnostics.Stopwatch.StartNew();
                     var tries = 1;
-                    while (d.Plan == null && d.PlanReason == NoPlanYet && asked.Elapsed < TimeSpan.FromSeconds(15))
+                    while (d.Plan == null && d.PlanReason!.Contains("still") && d.PlanReason.Contains("compiling") && asked.Elapsed < TimeSpan.FromSeconds(15))
                     {
                         await Task.Delay(250);
                         d = await Host.Rpc.MonitorRequestDetail(new MonitorSessionParams { MonitorId = m.MonitorId, Key = key });

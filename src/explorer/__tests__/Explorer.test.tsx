@@ -198,8 +198,9 @@ describe("Explorer: first run and empty states", () => {
 // Collapse all: the header button, Ctrl+← in the tree, for every engine (same seeded objects).
 describe.each(ENGINE_LIST)("Explorer collapse all (%s)", (engine) => {
   const server = /^DEV, Srv-p1,/;
+  const db = engine === "cassandra" ? /^Keyspace AppDb/ : /^Database AppDb/;
   const openDeep = async () => {
-    click(/^Database AppDb/);
+    click(db);
     click("Tables, 2");
     click(/^table \w+\.Orders$/);
     await act(async () => void click("Keys"));
@@ -222,7 +223,7 @@ describe.each(ENGINE_LIST)("Explorer collapse all (%s)", (engine) => {
     // Reopening reads nothing again: the catalog and details stay cached.
     const reads = m.rpc.mock.calls.length;
     click(server);
-    expect(item(/^Database AppDb/)).toBeTruthy();
+    expect(item(db)).toBeTruthy();
     expect(m.rpc.mock.calls.length).toBe(reads);
     expect(header().getByRole("button", { name: "Collapse all" }).getAttribute("aria-disabled")).toBeNull();
   });
@@ -251,7 +252,7 @@ describe.each(ENGINE_LIST)("Explorer collapse all (%s)", (engine) => {
     key("ArrowLeft", { ctrlKey: true, altKey: true });
     expect(ex().expanded.size).toBeGreaterThan(1);
     expect(names()).toHaveLength(open); // not even one row folded (review 2026-12-03: only a bare ← folds)
-    expect(maybe(/^Database AppDb/)).toBeTruthy();
+    expect(maybe(db)).toBeTruthy();
   });
 });
 
@@ -1026,7 +1027,7 @@ it("a Cassandra type whose fields were not read yet gives its name at once, by A
   useTabs.setState({ activeId: "t", tabs: { t: { id: "t" } }, order: ["t"] } as never);
   seed("cassandra", { objects: [{ id: 1, schema: "AppDb", name: "addr", kind: "type", detailCount: 2 } as never] });
   render(<Explorer />);
-  click("Database AppDb");
+  click("Keyspace AppDb");
   click(/types, 1/i);
   const data = new Map<string, string>();
   const ev = createEvent.dragStart(item(/addr/), { dataTransfer: { setData: (t: string, v: string) => data.set(t, v) } });

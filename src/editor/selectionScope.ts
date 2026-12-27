@@ -14,6 +14,7 @@ import { onPressEnd } from "./pressEnd";
 import { commentOptions, isApplyingCommentEdit } from "./commentMenu";
 import { computeCommentEdits } from "./smartComment";
 import { dialectForLanguage } from "../engines";
+import { useSettings } from "../store/settings";
 import { NO_SELECTION, useSelectionScope, type SelectionScope } from "./selectionScopeStore";
 
 export { NO_SELECTION, selectionScopeOf, useSelectionScope, type SelectionScope } from "./selectionScopeStore";
@@ -107,6 +108,8 @@ const cancelFrame = (id: unknown) => (typeof cancelAnimationFrame === "function"
 export function installSelectionScope(frame: (f: () => void) => unknown = nextFrame, cancel: (id: unknown) => void = cancelFrame): () => void {
   /** Each live editor's listeners, dropped with the editor (a closed split group) or by the uninstaller. */
   const subs = new Map<monaco.editor.ICodeEditor, { dispose(): void }[]>();
+  /** Each live editor's own read, for a change that no editor event tells. */
+  const reads = new Map<monaco.editor.ICodeEditor, () => void>();
   const offEditors = onEditorCreated((editor) => {
     let pending: unknown = null;
     let withKind = false;
@@ -125,6 +128,7 @@ export function installSelectionScope(frame: (f: () => void) => unknown = nextFr
       pending = null;
     };
     subs.get(editor)?.forEach((s) => s.dispose()); // never two sets on one editor
+    reads.set(editor, () => schedule(true));
     subs.set(editor, [
       editor.onDidChangeCursorSelection(() => schedule()),
       editor.onDidChangeModel(() => schedule()),
@@ -142,6 +146,7 @@ export function installSelectionScope(frame: (f: () => void) => unknown = nextFr
         stop();
         subs.get(editor)?.forEach((s) => s.dispose());
         subs.delete(editor);
+        reads.delete(editor);
       }),
       { dispose: stop },
     ]);
@@ -154,9 +159,19 @@ export function installSelectionScope(frame: (f: () => void) => unknown = nextFr
       return { byTab };
     });
   });
+  // The comment settings decide whether Ctrl+/ would uncomment the selection: Comment's face follows them at once.
+  let options = Object.values(commentOptions()).join(",");
+  const offSettings = useSettings.subscribe(() => {
+    const now = Object.values(commentOptions()).join(",");
+    if (now === options) return;
+    options = now;
+    for (const read of reads.values()) read();
+  });
   return () => {
     offEditors();
     offModels();
+    offSettings();
+    reads.clear();
     for (const list of subs.values()) list.forEach((s) => s.dispose());
     subs.clear();
   };

@@ -27,6 +27,8 @@ import { notebookOf, useNotebooks } from "../store";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
 import { useUi } from "../../store/ui";
+import { ENGINE_LIST } from "../../engines";
+import { commandEditor } from "../../editor/editors";
 
 let id: string;
 beforeEach(() => {
@@ -83,6 +85,31 @@ describe("NotebookTab", () => {
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
     expect(document.activeElement).toBe(button);
+  });
+
+  it.each(ENGINE_LIST)("%s: the toolbar has the switch for what a run collects, where the engine has one", (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });
+    render(<NotebookTab tabId={id} groupId="g1" visible />);
+    const bar = within(screen.getByRole("toolbar", { name: "Notebook" }));
+    const tracing = bar.queryByRole("button", { name: /^Tracing/ }), output = bar.queryByRole("button", { name: /^DBMS_OUTPUT/ });
+    expect([!!tracing, !!output]).toEqual([engine === "cassandra", engine === "oracle"]);
+    if (tracing) {
+      fireEvent.click(tracing);
+      expect(useTabs.getState().tabs[id].tracing).toBe(true);
+      expect(bar.getByRole("button", { name: "Tracing on" }).getAttribute("aria-pressed")).toBe("true");
+    }
+    if (output) {
+      fireEvent.click(output);
+      expect(useTabs.getState().tabs[id].serverOutput).toBe(false);
+    }
+  });
+
+  it("Comment and Format from the toolbar act on the cell in front, also when the button has the focus", async () => {
+    render(<NotebookTab tabId={id} groupId="g1" visible />);
+    const cell = fake.created.at(-1)!;
+    expect(commandEditor(id)).toBe(cell);
+    fireEvent.click(screen.getByRole("button", { name: "Export ▾" }));
+    expect(commandEditor(id)).toBe(cell);
   });
 
   it("markdown renders escaped; a link is copied, never followed", async () => {

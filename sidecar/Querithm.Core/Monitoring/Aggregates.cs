@@ -39,8 +39,15 @@ public sealed class MetricsBuilder
 
     public (MetricSample Sample, PaneState State) Build(IReadOnlyList<MetricCounter> counters, long atMs, long wallMs, string? marker)
     {
-        var cum = counters.Where(c => c.Cumulative && c.Value != null).Select(c => (c.Key, c.Value!.Value)).ToList();
-        var r = _cumulative.Update(cum, atMs, marker);
+        var r = _cumulative.Update(counters.Where(c => c.Cumulative && c.Value != null).Select(c => (c.Key + "\0" + c.Part, c.Value!.Value)), atMs, marker);
+        // The parts of a metric (its databases) are followed one by one and shown as one value.
+        var deltas = new Dictionary<string, double>(StringComparer.Ordinal);
+        foreach (var (key, delta) in r.Deltas)
+        {
+            var metric = key[..key.IndexOf('\0')];
+            deltas[metric] = deltas.GetValueOrDefault(metric) + delta;
+        }
+        counters = [.. counters.DistinctBy(c => c.Key)];
         var values = new List<MetricValue>();
         string Pending() => r.First ? "collecting…" : "reset detected";
         foreach (var c in counters)
@@ -51,7 +58,7 @@ public sealed class MetricsBuilder
                 values.Add(new MetricValue { Key = c.Key, Value = c.Value, Unit = c.Unit, Note = c.Note });
                 continue;
             }
-            if (!r.HasDeltas || r.ElapsedMs <= 0 || !r.Deltas.TryGetValue(c.Key, out var d))
+            if (!r.HasDeltas || r.ElapsedMs <= 0 || !deltas.TryGetValue(c.Key, out var d))
             {
                 values.Add(new MetricValue { Key = c.Key, Value = null, Unit = c.Unit, Note = Pending() });
                 continue;
@@ -69,7 +76,7 @@ public sealed class MetricsBuilder
             double? hit = null;
             string? note = null;
             if (!r.HasDeltas) note = Pending();
-            else if (r.Deltas.TryGetValue("blksHit", out var h) && r.Deltas.TryGetValue("blksRead", out var rd))
+            else if (deltas.TryGetValue("blksHit", out var h) && deltas.TryGetValue("blksRead", out var rd))
             {
                 if (h + rd > 0) hit = h * 100.0 / (h + rd);
                 else note = "no block reads this interval";

@@ -606,6 +606,21 @@ public class DataCompareTests
 
     static Fakes.FakeResult Table(IEnumerable<object?[]> rows) => new([Fakes.FakeResult.Table([("c0", typeof(string)), ("c1", typeof(string))], rows.ToArray())]);
 
+    /// <summary>A read whose connection has something else under the table's name compares nothing, on either side.</summary>
+    [Theory, InlineData("s"), InlineData("t")]
+    public async Task A_side_that_another_table_hides_on_its_connection_is_refused(string hidden)
+    {
+        var (services, notifier, _, first, sid) = await StartFakeCompare((_, _, _) => Task.FromResult(Table([["1", "a"]])),
+            p => p.Hidden = (table, _) => table == hidden ? $"a TEMPORARY table hides {table}" : null);
+        await using var _ = services;
+        Assert.Null((await CompareDone(notifier, first.CompareId, TimeSpan.FromSeconds(10))).Error); // nothing ran that could have made one: not asked
+        services.Sessions.Get(sid).NamesChanged = true;
+        var (_, done) = await CompareAsync(services, notifier, sid, expectError: true);
+        Assert.Contains($"a TEMPORARY table hides {hidden}", done.Error);
+        Assert.Contains("Nothing was compared", done.Error);
+        Assert.Equal((0L, 0L, 0L, 0L), (done.Identical, done.Different, done.SourceOnly, done.TargetOnly));
+    }
+
     [Fact]
     public async Task A_cancelled_read_the_server_never_stops_has_its_connection_closed_after_the_grace_and_ends_cancelled()
     {

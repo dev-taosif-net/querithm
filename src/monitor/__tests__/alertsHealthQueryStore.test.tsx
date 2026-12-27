@@ -94,7 +94,7 @@ describe("alerts", () => {
 
   it("does not announce a deadlock twice when the Deadlocks rule is on", () => {
     const announced = vi.fn();
-    const event = (id: string) => ({ id, at: 5, victims: [], processes: [], resources: [], partial: false });
+    const event = (id: string) => ({ id, at: 5, victims: [], processes: [], resources: [], count: 1, partial: false });
     const ok = { status: [{ pane: "deadlocks" as const, state: "ok" as const }] };
     const m = newModel(ok, announced);
     m.apply(snap({ ...ok, newDeadlocks: [event("d1")] }));
@@ -123,7 +123,7 @@ describe("alerts", () => {
     fireEvent.change(field, { target: { value: "2.5" } });
     fireEvent.keyDown(field, { key: "Enter" });
     await flush();
-    expect(rpc).toHaveBeenLastCalledWith("monitor.setAlertRules", { monitorId: "m", rules: [{ kind: "replicationSlot", enabled: true, threshold: 2.5 * 1024 ** 3, forSeconds: 0 }] });
+    expect(rpc).toHaveBeenLastCalledWith("monitor.setAlertRules", { monitorId: "m", rules: [{ kind: "replicationSlot", threshold: 2.5 * 1024 ** 3 }] });
     await flush();
     rpc.mockRejectedValueOnce(new Error("The threshold must be 1–2."));
     fireEvent.change(field, { target: { value: "-1" } });
@@ -133,7 +133,7 @@ describe("alerts", () => {
     expect(field.value).toBe("10");
   });
 
-  it("sends a threshold and a checkbox changed right after it one after the other, the second with both changes", async () => {
+  it("sends a threshold and a checkbox changed right after it one after the other, each alone", async () => {
     const m = newModel();
     const stored = ruleView("blockedSession");
     m.setAlerts(alerts([stored]));
@@ -150,7 +150,77 @@ describe("alerts", () => {
     expect(sent()).toHaveLength(1); // the second waits for the first
     await act(async () => replies[0](alerts([{ ...stored, rule: { ...stored.rule, threshold: 5 } }])));
     await flush();
-    expect(sent()[1]).toEqual({ kind: "blockedSession", enabled: true, threshold: 5, forSeconds: 0 });
+    expect(sent()).toEqual([{ kind: "blockedSession", threshold: 5 }, { kind: "blockedSession", enabled: true }]);
+  });
+
+  it("the last value typed is the one stored, also when it is the old one again and the first is not answered yet", async () => {
+    const m = newModel();
+    const stored = ruleView("blockedSession");
+    m.setAlerts(alerts([stored]));
+    const replies: ((r: MonitorAlertsResult) => void)[] = [];
+    rpc.mockImplementation((method: string) => (method === "monitor.setAlertRules" ? new Promise((r) => replies.push(r)) : Promise.resolve(null)));
+    render(<AlertsPane model={m} />);
+    await flush();
+    const field = screen.getByLabelText("Blocked session threshold") as HTMLInputElement;
+    const type = (v: string) => {
+      fireEvent.change(field, { target: { value: v } });
+      fireEvent.keyDown(field, { key: "Enter" });
+    };
+    type("50");
+    type("50"); // Enter twice: sent once
+    type("30");
+    await flush();
+    await act(async () => replies[0](alerts([{ ...stored, rule: { ...stored.rule, threshold: 50 } }])));
+    await flush();
+    await act(async () => replies[1](alerts([stored])));
+    await flush();
+    expect(rpc.mock.calls.filter(([x]) => x === "monitor.setAlertRules").map(([, p]) => p.rules[0].threshold)).toEqual([50, 30]);
+    expect(field.value).toBe("30");
+  });
+
+  it("a field cleared while its value is being saved shows that value again and sends nothing", async () => {
+    const m = newModel();
+    m.setAlerts(alerts([ruleView("blockedSession")]));
+    rpc.mockImplementation((method: string) => (method === "monitor.setAlertRules" ? new Promise(() => {}) : Promise.resolve(null)));
+    render(<AlertsPane model={m} />);
+    await flush();
+    const field = screen.getByLabelText("Blocked session threshold") as HTMLInputElement;
+    for (const v of ["50", ""]) {
+      fireEvent.change(field, { target: { value: v } });
+      fireEvent.keyDown(field, { key: "Enter" });
+    }
+    expect(field.value).toBe("50");
+    fireEvent.blur(field);
+    await flush();
+    expect(rpc.mock.calls.filter(([x]) => x === "monitor.setAlertRules").map(([, p]) => p.rules[0].threshold)).toEqual([50]);
+  });
+
+  it("a second value that is refused after the first was stored leaves the first in the field, and can be typed again", async () => {
+    const m = newModel();
+    const stored = ruleView("blockedSession");
+    m.setAlerts(alerts([stored]));
+    const replies: { ok: (r: MonitorAlertsResult) => void; no: (e: Error) => void }[] = [];
+    rpc.mockImplementation((method: string) => (method === "monitor.setAlertRules" ? new Promise((ok, no) => replies.push({ ok, no })) : Promise.resolve(null)));
+    render(<AlertsPane model={m} />);
+    await flush();
+    const field = screen.getByLabelText("Blocked session threshold") as HTMLInputElement;
+    const type = (v: string) => {
+      fireEvent.change(field, { target: { value: v } });
+      fireEvent.keyDown(field, { key: "Enter" });
+    };
+    type("50");
+    type("30");
+    await flush();
+    // The new state comes as an event, in order with other changes, not with the answer.
+    const now = alerts([{ ...stored, rule: { ...stored.rule, threshold: 50 } }]);
+    await act(async () => { m.setAlerts(now); replies[0].ok(now); });
+    await flush();
+    await act(async () => replies[1].no(new Error("The connection is gone.")));
+    await flush();
+    expect(field.value).toBe("50");
+    type("30");
+    await flush();
+    expect(rpc.mock.calls.filter(([x]) => x === "monitor.setAlertRules").map(([, p]) => p.rules[0].threshold)).toEqual([50, 30, 30]);
   });
 
   it("does not send back an older value when another tab changed the rule while this one was saving", async () => {
@@ -170,9 +240,9 @@ describe("alerts", () => {
     event({ enabled: true, threshold: 77 }); // the other tab's, stored right after it, before this tab has its answer
     await act(async () => replies[0]());
     await flush();
-    fireEvent.click(box()); // off again: with the other tab's threshold, not the one this tab sent before
+    fireEvent.click(box()); // off again: nothing is said of the threshold
     await flush();
-    expect(sent()[1]).toEqual({ ...stored.rule, enabled: false, threshold: 77 });
+    expect(sent()[1]).toEqual({ kind: "blockedSession", enabled: false });
   });
 
   it("shows why a rule has no data, what this engine lacks, and offers snooze only while a rule is on", async () => {

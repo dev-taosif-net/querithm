@@ -35,7 +35,7 @@ vi.mock("../../editor/monaco", () => {
   };
 });
 
-const { SchemaCompareTab, schemaCompareBench } = await import("../SchemaCompareTab");
+const { SchemaCompareTab, SIDES_CHANGED, schemaCompareBench } = await import("../SchemaCompareTab");
 
 const item = (o: Partial<CompareItem>): CompareItem => ({ key: "k", kind: "table", schema: "dbo", name: "T", detail: null, class: "different", tags: [], changes: [], dataLoss: false, note: null, ...o });
 const ITEMS: CompareItem[] = [
@@ -245,6 +245,30 @@ describe("SchemaCompareTab", () => {
       expect(m.newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ text: "DROP TABLE x" }));
     });
 
+    it("after another compare the script of the one before cannot be opened, not even before the new one is asked for", async () => {
+      setup();
+      await compare();
+      fireEvent.click(screen.getByText("Migration"));
+      await waitFor(() => expect(screen.getByText("2 statements")).toBeTruthy());
+      const open = () => screen.getByText("Open in query tab") as HTMLButtonElement;
+      expect(open().disabled).toBe(false);
+      // What the page shows as the new script is asked for: the new compare's first rendering.
+      const shown: boolean[] = [];
+      m.rpc.mockImplementation(async (method: string) => {
+        if (method === "schemaCompare.run") return { ...RESULT, compareId: "cmp2" };
+        if (method === "schemaCompare.objectSql") return { source: "SRC", target: "TGT" };
+        shown.push(open().disabled);
+        return { sql: "ALTER TABLE cmp2", statements: 3, warnings: [], skipped: [], transactional: true };
+      });
+      fireEvent.click(screen.getByText("Compare again"));
+      await waitFor(() => expect(screen.getByText("3 statements")).toBeTruthy());
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown).not.toContain(false);
+      await waitFor(() => expect(open().disabled).toBe(false));
+      fireEvent.click(open());
+      expect(m.newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ text: "ALTER TABLE cmp2" }));
+    });
+
     it("offers possible renames for checked tables, and includes the chosen ones; data-loss toggle re-requests", async () => {
       setup();
       await compare();
@@ -286,8 +310,40 @@ describe("SchemaCompareTab", () => {
       await compare();
       fireEvent.click(screen.getByText("Migration"));
       await waitFor(() => expect(m.editors[0].value).toBe("ALTER TABLE ..."));
-      fireEvent.click(screen.getByText("Open in query tab"));
+      const open = screen.getByText("Open in query tab") as HTMLButtonElement;
+      expect([open.disabled, open.title]).toEqual([true, "The target is a saved schema file: a script needs a database to open on."]);
+      fireEvent.click(open);
       expect(m.newQueryTab).not.toHaveBeenCalled();
+    });
+
+    it("a new target after the compare: the script is not opened there, and says why; changing back offers it (production safety)", async () => {
+      setup();
+      await compare();
+      fireEvent.click(screen.getByText("Migration"));
+      await waitFor(() => expect(m.editors[0].value).toBe("ALTER TABLE ..."));
+      const open = () => screen.getByText("Open in query tab") as HTMLButtonElement;
+      expect([open().disabled, screen.queryByText(SIDES_CHANGED)]).toEqual([false, null]);
+      fireEvent.change(screen.getByLabelText("Target database"), { target: { value: "" } });
+      expect([open().disabled, open().title]).toEqual([true, SIDES_CHANGED]);
+      expect(screen.getByText(SIDES_CHANGED)).toBeTruthy();
+      fireEvent.click(open());
+      expect(m.newQueryTab).not.toHaveBeenCalled();
+      fireEvent.change(screen.getByLabelText("Target database"), { target: { value: "Sales" } });
+      expect(open().disabled).toBe(false);
+      fireEvent.click(open());
+      expect(m.newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ profileId: "p", database: "Sales" }));
+    });
+
+    it("picking a connection of another engine keeps the script on screen, in the dialect it was written in", async () => {
+      setup();
+      useProfiles.setState({ profiles: [{ id: "p", name: "Prod", engine: "mssql" } as never, { id: "q", name: "Dev", engine: "pg" } as never] });
+      await compare();
+      fireEvent.click(screen.getByText("Migration"));
+      await waitFor(() => expect(m.editors[0].value).toBe("ALTER TABLE ..."));
+      const before = m.langs.length;
+      fireEvent.change(screen.getByLabelText("Source connection"), { target: { value: "q" } });
+      expect(m.langs.slice(before)).toEqual([]);
+      expect(m.editors.at(-1).value).toBe("ALTER TABLE ...");
     });
 
     it("uses the PostgreSQL language for the editors", async () => {
@@ -347,6 +403,34 @@ describe("SchemaCompareTab", () => {
       fireEvent.change(src.getByLabelText("Source connection"), { target: { value: "z" } });
       expect(useConnections.getState().connect).toHaveBeenCalledWith("z");
       useConnections.setState({ disconnected: {} });
+    });
+
+    it("Cancel in the password prompt does not bring the prompt back", () => {
+      setup({ source: { kind: "live", profileId: "z", database: "d" }, target: { kind: "live" } });
+      const src = () => within(screen.getByRole("group", { name: "Source" }));
+      expect(useConnections.getState().connect).toHaveBeenCalledTimes(1);
+      // Cancel in the password prompt takes the server out of the list again (`dial`).
+      const servers = useConnections.getState().servers;
+      act(() => useConnections.setState({ servers: { ...servers, z: { profileId: "z", status: "connecting", databases: [] } as never } }));
+      expect(src().getByText("Connecting…")).toBeTruthy();
+      act(() => useConnections.setState({ servers }));
+      expect(src().getByText("Not connected")).toBeTruthy();
+      expect(useConnections.getState().connect).toHaveBeenCalledTimes(1);
+      // Picking it again is asking for it.
+      act(() => useProfiles.setState({ profiles: [...useProfiles.getState().profiles, { id: "z", name: "Old", engine: "mssql" } as never] }));
+      fireEvent.change(src().getByLabelText("Source connection"), { target: { value: "" } });
+      fireEvent.change(src().getByLabelText("Source connection"), { target: { value: "z" } });
+      expect(useConnections.getState().connect).toHaveBeenCalledTimes(2);
+    });
+
+    it("two sides on one server connect it once", () => {
+      setup({ source: { kind: "live" }, target: { kind: "live" } });
+      cleanup();
+      const connect = vi.fn(async (id: string) => { useConnections.setState((s) => ({ servers: { ...s.servers, [id]: { profileId: id, status: "connecting", databases: [] } as never } })); return true; });
+      useConnections.setState({ connect });
+      const side = { kind: "live", profileId: "z", database: "d" };
+      render(<SchemaCompareTab tool={{ id: "tool1", kind: "schemaCompare", title: "Schema compare", profileId: "z", database: "d", params: { source: side, target: { ...side } } }} />);
+      expect(connect).toHaveBeenCalledTimes(1);
     });
 
     it("picks a database, then resets the schema", () => {

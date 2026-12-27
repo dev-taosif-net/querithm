@@ -19,6 +19,14 @@ export function databaseMatches(items: DatabaseInfo[], query: string): DatabaseI
   return [...hit.filter((d) => !d.isSystem), ...hit.filter((d) => d.isSystem)];
 }
 
+/** The listed name that the field's text means: itself, or on a server that ignores case the only one that differs in case. */
+export function listedName(items: DatabaseInfo[], value: string, ignoreCase = false): string | undefined {
+  if (!value) return undefined;
+  if (items.some((d) => d.name === value)) return value;
+  const same = ignoreCase ? items.filter((d) => d.name.toLowerCase() === value.toLowerCase()) : [];
+  return same.length === 1 ? same[0].name : undefined;
+}
+
 /**
  * The profile editor's Database field: a text box (a combobox once a test listed the server's databases) with a button at
  * its end. Test connection only loads the list; it opens when the user clicks the field (or presses ↓ in it), or from
@@ -26,13 +34,15 @@ export function databaseMatches(items: DatabaseInfo[], query: string): DatabaseI
  * and is the name, ↑↓ and Enter pick one, Escape closes the list. A name that is not listed (no permission to see it,
  * made later) can always be typed. Escape and Enter are left to the list while it is open (see Modal).
  */
-export function DatabaseField({ inputProps, value, onType, noun = "database", choices, loading, unavailable, open, onOpenChange, onLoad, onPick }: {
+export function DatabaseField({ inputProps, value, onType, noun = "database", ignoreCase, choices, loading, unavailable, open, onOpenChange, onLoad, onPick }: {
   /** The text box's own attributes (id, ref, class, placeholder, aria-describedby, …); value and onChange come from here. */
   inputProps: InputHTMLAttributes<HTMLInputElement> & { ref?: Ref<HTMLInputElement> };
   value: string;
   onType: (value: string) => void;
   /** What the engine calls it (EngineTraits.databaseNoun). */
   noun?: "database" | "keyspace";
+  /** The server takes a database name in any case. */
+  ignoreCase?: boolean;
   /** The list from the last test of this server, sign-in and encryption; null before one. */
   choices: DatabaseChoices | null;
   /** A test is running. */
@@ -59,6 +69,7 @@ export function DatabaseField({ inputProps, value, onType, noun = "database", ch
   const shown = combobox && open && !!choices;
   // Filtered only while open (the editor renders on every keystroke in any field).
   const list = shown ? databaseMatches(items, query ?? "") : [];
+  const current = shown ? listedName(items, value, ignoreCase) : undefined;
   // Each name's place in the list (names are unique), for its option id and the active row.
   const indexOf = new Map(list.map((d, i) => [d, i]));
   const optionId = (i: number) => `${id}-opt-${i}`;
@@ -76,7 +87,7 @@ export function DatabaseField({ inputProps, value, onType, noun = "database", ch
       setPos(above ? { left: r.left, width: r.width, bottom: window.innerHeight - r.top + 4, maxHeight } : { left: r.left, width: r.width, top: r.bottom + 4, maxHeight });
     }
     setQuery(null);
-    setActive(Math.max(0, databaseMatches(items, "").findIndex((d) => d.name === value)));
+    setActive(Math.max(0, databaseMatches(items, "").findIndex((d) => d.name === current)));
     if (document.activeElement !== field.current) field.current?.focus();
   }, [shown]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -249,7 +260,7 @@ export function DatabaseField({ inputProps, value, onType, noun = "database", ch
                         >
                           <span className="flex-1 min-w-0 truncate q-mono" title={d.name}>{d.name}</span>
                           {state && <span className="shrink-0 text-[11px] text-muted">{state.toLowerCase()}</span>}
-                          {d.name === value && <span className="shrink-0 text-accent" aria-hidden>✓</span>}
+                          {d.name === current && <span className="shrink-0 text-accent" aria-hidden>✓</span>}
                         </li>
                       );
                     })}

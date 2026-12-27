@@ -22,6 +22,7 @@ vi.mock("../../compare/compareActions", () => ({ openDataCompare: vi.fn(), openS
 vi.mock("../../refactor/refactorActions", () => ({ findUsagesOf: vi.fn(), renameOf: vi.fn() }));
 
 import { Explorer } from "../Explorer";
+import { ENGINE_LIST } from "../../engines";
 import { useConnections } from "../../store/connections";
 import { useProfiles } from "../../store/profiles";
 import { useSettings } from "../../store/settings";
@@ -304,5 +305,31 @@ describe.each<Engine>(["mssql", "pg"])("Explorer regressions (%s)", (engine) => 
     openUntil("Tables", /^(dbo\.|public\.)?Orders$/);
     fireEvent.contextMenu(textEl(/^(dbo\.|public\.)?Orders$/)!);
     expect(within(screen.getByRole("menu")).getByText(/Refresh.*AppDb/)).toBeTruthy();
+  });
+});
+
+/** Each engine's own word, wherever the Explorer names the database it searches or reveals. */
+describe.each<Engine>([...ENGINE_LIST])("the Explorer's word for a database (%s)", (engine) => {
+  const noun = engine === "cassandra" ? "keyspace" : "database";
+
+  it("the search box, the scope line, Reveal and the View menu use it", () => {
+    useProfiles.setState({ profiles: [profile("p1", engine)] });
+    connect("p1", [orders(1, "AppDb")]);
+    useTabs.setState({ activeId: "t1", order: ["t1"], tabs: { t1: { id: "t1", title: "Q", profileId: "p1", database: "AppDb" } } } as never);
+    const { unmount } = render(<Explorer />);
+    expect(document.getElementById("q-explorer-scope")!.getAttribute("title")).toContain(`Searches the active tab's ${noun}: `);
+    expect(screen.getByRole("button", { name: `Reveal the active ${noun} in the tree` })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "View options" }));
+    const view = within(screen.getByRole("menu", { name: "View options" }));
+    expect(view.getByRole("menuitemcheckbox", { name: `Group active ${noun} by schema` })).toBeTruthy();
+    expect(view.getByRole("menuitem", { name: `Reveal active ${noun}` })).toBeTruthy();
+    unmount();
+
+    useTabs.setState({ tabs: { t1: { id: "t1", title: "Q", profileId: "p1" } } } as never);
+    render(<Explorer />);
+    expect(searchBox().getAttribute("placeholder")).toBe(`Search needs a ${noun}`);
+    typeSearch("Ord");
+    expect(screen.getByText(`The active tab has no ${noun} (Ctrl+U)`)).toBeTruthy();
+    expect(screen.getByText(`The active tab has no ${noun}`)).toBeTruthy();
   });
 });

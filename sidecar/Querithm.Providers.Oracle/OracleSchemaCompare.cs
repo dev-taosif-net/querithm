@@ -672,15 +672,16 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         if (statements.Any(s => s.Kind == OracleStatementKind.ClientCommand)
             || code.Any(t => t.Text[0] == '#' && StartsLine(lines, t.Offset)) && !(part == ExpressionPart.Module && !view && JavaScript()))
             return "a command of SQL*Plus";
+        // A '/' alone on its line ends the statement it stands in, there and in SQL*Plus: what a later part holds behind another one
+        // would stand at a fresh prompt.
+        if (part is not (ExpressionPart.Module or ExpressionPart.Index) && code.Any(t => t.IsP("/") && StartsLine(lines, t.Offset) && EndsLine(lines, t.End)))
+            return "a / alone on its line";
         if (part != ExpressionPart.Module) return OracleSplitter.IsPlSql(code) ? "it declares a function" : null;
         // The words WITH FUNCTION f anywhere in a view (START WITH function IS NULL too) have its ';' end nothing.
         if (view && OracleSplitter.IsPlSql(code) && StraySemicolon()) return "it has a ; outside the functions it declares";
         if (code.Count < 2 || !code[^1].IsP("/") || !code[^2].IsP("/")) return null;
         var slash = code[^2];
-        var after = slash.End;
-        while (after < text.Length && text[after] is ' ' or '\t' or '\r') after++;
-        var aloneOnLine = after >= text.Length || text[after] == '\n';
-        return StartsLine(text, slash.Offset) && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
+        return StartsLine(text, slash.Offset) && !EndsLine(text, slash.End) ? "its last line holds a / with other text, so it does not end the unit" : null;
 
         bool JavaScript()
         {
@@ -701,7 +702,7 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
                 else if (code[i].Is("WITH") && i + 2 < code.Count && OracleSplitter.IsPlSql(code.GetRange(i, 3)))
                 {
                     own |= i == query;
-                    inBrackets |= depth > 0;
+                    inBrackets |= depth > 0 && code[i - 1].IsP("("); // a query in brackets begins with it: (SELECT … START WITH function …) does not
                 }
                 else if (code[i].IsP(";") && !own && !inBrackets) return true;
             }
@@ -713,6 +714,12 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
             var before = offset - 1;
             while (before >= 0 && s[before] is ' ' or '\t' or '\r') before--;
             return before < 0 || s[before] == '\n';
+        }
+
+        static bool EndsLine(string s, int end)
+        {
+            while (end < s.Length && s[end] is ' ' or '\t' or '\r') end++;
+            return end >= s.Length || s[end] == '\n';
         }
     }
 

@@ -51,7 +51,7 @@ public class MonitorExtraTests
             var ok = Lag(await WaitSnapshot(m.MonitorId, x => Lag(x, "it_standby") != null, 40_000), "it_standby")!;
             Assert.Contains("streaming, async", ok.Note);
             Assert.True(ok.Value < 5_000, $"lag {ok.Value}");
-            await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.ReplicaLag, Enabled = true, Threshold = 5 }] });
+            await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRuleChange { Kind = AlertRuleKind.ReplicaLag, Enabled = true, Threshold = 5, ForSeconds = 0 }] });
             await ExecAsync(standby, "SELECT pg_wal_replay_pause();");
             try
             {
@@ -169,7 +169,7 @@ public class MonitorExtraTests
             // Health is read at the start and every 30 s.
             var healthy = Lag(await WaitSnapshot(m.MonitorId, x => Lag(x) is { } c && c.Level != HealthLevel.Critical, 60_000))!;
             Assert.DoesNotContain("suspended", healthy.Note);
-            await _host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.ReplicaLag, Enabled = true, Threshold = 5 }] });
+            await _host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRuleChange { Kind = AlertRuleKind.ReplicaLag, Enabled = true, Threshold = 5, ForSeconds = 0 }] });
             await ExecAsync(SecondaryPort, "ALTER DATABASE qag_db SET HADR SUSPEND;");
             try
             {
@@ -229,7 +229,7 @@ public class MonitorExtraTests
                 : "CREATE TABLE IF NOT EXISTS monitor_s11(id int PRIMARY KEY, v int); INSERT INTO monitor_s11 VALUES (1,1) ON CONFLICT DO NOTHING;");
             var table = Ms ? "dbo.monitor_s11" : "monitor_s11";
             var m = await Host.Rpc.MonitorStart(new MonitorStartParams { ProfileId = profile.Id, IntervalMs = 1_000 });
-            await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 8 }] });
+            await Host.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRuleChange { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 8, ForSeconds = 0 }] });
             var sw = Stopwatch.StartNew(); // monotonic: true elapsed time on either clock
             await ExecAsync(holder, $"{(Ms ? "BEGIN TRAN" : "BEGIN")}; UPDATE {table} SET v = v WHERE id = 1;");
             var idleFrom = sw.ElapsedMilliseconds;

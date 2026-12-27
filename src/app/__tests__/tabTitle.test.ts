@@ -56,6 +56,9 @@ describe("middle cut", () => {
     expect(middleCut("short", 7)).toEqual(["short", ""]);
     expect(middleCut("inventory", 0)).toEqual(["inventory", ""]);
     expect(middleCut("Bericht für Größe😀", 3)).toEqual(["Bericht für Grö", "ße😀"]);
+    // A head of one to three letters is narrower than its least width: whole, without a gap inside.
+    for (const name of ["payments", "all_types", "categories"]) expect(middleCut(name, 7)).toEqual([name, ""]);
+    expect(middleCut("departments", 7)).toEqual(["depa", "rtments"]);
   });
 });
 

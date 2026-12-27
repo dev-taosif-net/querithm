@@ -745,7 +745,7 @@ public sealed class RpcServer(Services s, Action shutdown) : IQuerithmRpc
 
     public Task<ChangeDatabaseResult> SessionChangeDatabase(ChangeDatabaseParams p) => Interactive("Switching the database", ct => s.Sessions.ChangeDatabaseAsync(p, ct), p?.SessionId);
     public Task<SessionState> SessionStateGet(SessionRef p) => Interactive("Reading the session state", ct => s.Sessions.StateAsync(p.SessionId, ct), p?.SessionId);
-    public Task<Capabilities> SessionCapabilities(SessionRef p) => Interactive("Reading what the server supports", ct => s.Objects.CapabilitiesAsync(p, ct), p?.SessionId);
+    public Task<Capabilities> SessionCapabilities(SessionRef p) => Interactive("Reading what the server supports", ct => s.Objects.CapabilitiesAsync(p, ct, fresh: true), p?.SessionId);
 
     // ---- queries ----
     public Task<QueryExecuteResult> QueryExecute(QueryExecuteParams p) => Task.FromResult(s.Executions.Execute(p));

@@ -27,7 +27,7 @@ afterEach(() => {
 
 const chip = () => screen.getByRole("button", { name: /^Row limit:/ });
 const menu = () => screen.getByRole("menu", { name: "Rows read per result set" });
-const item = (name: RegExp) => within(menu()).getByRole("menuitemcheckbox", { name });
+const item = (name: RegExp) => within(menu()).getByRole("menuitemradio", { name });
 
 describe("rowLimitFace / rowLimitLabel / parseRowLimit", () => {
   it("a short number on the face, the words in the label", () => {
@@ -192,7 +192,8 @@ describe("RowLimitChip", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     act(() => void openRowLimitMenu());
     expect(menu()).toBeInTheDocument();
-    expect(document.activeElement).toBe(item(/^1,000 rows/));
+    expect(document.activeElement).toBe(item(/^50,000 rows/)); // on the limit in use
+    expect(chip()).toHaveAttribute("aria-expanded", "true");
     fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
     fireEvent.keyDown(chip(), { key: "ArrowDown" });

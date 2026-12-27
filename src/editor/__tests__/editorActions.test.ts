@@ -14,7 +14,7 @@ const scriptObject = vi.hoisted(() => vi.fn());
 const openDialog = vi.hoisted(() => vi.fn());
 const columnChoices = vi.hoisted(() => vi.fn());
 
-vi.mock("../editors", () => ({ editorForTab: () => state.editor, focusedEditor: () => state.focused, getModel: () => state.model }));
+vi.mock("../editors", () => ({ editorForTab: () => state.editor, commandEditor: () => state.focused ?? state.editor, getModel: () => state.model }));
 vi.mock("../providers", () => ({
   docContext: () => state.ctx,
   useSchemaAt: () => state.used,
@@ -399,6 +399,14 @@ describe("the commands for remembered joins", () => {
 
 describe("commentLines", () => {
   it("does nothing without an editor", () => expect(() => commentLines("t", "toggle")).not.toThrow());
+  it("asks for a SQL cell on a notebook where none is open for editing", () => {
+    useTabs.setState({ tabs: { n: { id: "n", notebook: true }, t: { id: "t" } } } as never);
+    commentLines("t", "toggle");
+    expect(toast).not.toHaveBeenCalled();
+    commentLines("n", "toggle");
+    expect(toast).toHaveBeenCalledWith("info", "Click a SQL cell first");
+    useTabs.setState({ tabs: {} });
+  });
 
   it.each(["tsql", "pgsql"] as const)("%s: refocuses the editor and applies token-aware comment edits", (lang) => {
     const { ed, model } = setup("select 1", 0, lang, null);

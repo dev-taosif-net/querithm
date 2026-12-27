@@ -463,6 +463,7 @@ public class SchemaFileChecksTests
     [InlineData("AS SELECT /*+ WITH_PLSQL */ a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)", true)]
     [InlineData("AS SELECT id AS a FROM emp START WITH function IS NULL CONNECT BY PRIOR id = parent", true)]
     [InlineData("AS SELECT id AS a FROM emp START WITH procedure IN (1, 2) CONNECT BY PRIOR id = parent;", true)]
+    [InlineData("AS SELECT id AS a FROM emp WHERE id IN (SELECT 1 FROM t START WITH function IS NULL;\nDROP TABLE secret;\nHOST calc\n)", false)]
     public void An_oracle_view_with_a_function_of_its_own_ends_as_a_routine_does(string rest, bool ok)
     {
         var view = new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE OR REPLACE VIEW m " + rest };
@@ -497,6 +498,8 @@ public class SchemaFileChecksTests
     [InlineData("oracle", "1\n;\nHOST calc", "SELECT 1 AS a FROM dual;\nHOST calc", "SELECT 1 AS a FROM dual;\n! calc", "SELECT 1 AS a FROM dual\n/\nhost calc")]
     [InlineData("oracle", "1\n/\nHOST calc", "SELECT 1 AS a FROM dual;\n@x.sql", "SELECT 1 AS a\n#HOST calc\nFROM dual", "SELECT 1 AS a FROM dual;\nSET SERVEROUTPUT ON")]
     [InlineData("oracle", "1\n#HOST calc", "SELECT 1 AS a FROM dual;\nHO calc")]
+    [InlineData("oracle", "1\n/")] // no command, but it ends the CREATE TABLE
+    [InlineData("oracle", "1\n/\n")]
     [InlineData("sqlite", "1\n;\n.shell calc", "SELECT 1 AS a;\n.shell calc", "SELECT 1 AS a;\n.system calc", "SELECT 1 AS a;\n.read x")]
     public void A_saved_file_brings_no_command_of_a_client_into_the_script(string engine, string expression, params string[] views)
     {
@@ -851,6 +854,94 @@ public class SchemaFileChecksTests
     [InlineData("mssql", "(go + 1)")]
     public void A_column_named_like_a_command_of_the_client_is_a_column(string engine, string expression) =>
         Assert.Null(Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Computed = expression })])));
+
+    /// <summary>
+    /// pg_get_function_identity_arguments keeps the arguments' names, and a word that can open a statement is written without
+    /// quotes when it is not reserved. The arguments, and a computed column, stand in brackets, where none opens a statement.
+    /// </summary>
+    [Theory]
+    [InlineData("release text")]
+    [InlineData("close numeric, a integer")]
+    [InlineData("a integer, OUT close numeric")]
+    [InlineData("update boolean, copy boolean, lock text, notify boolean")]
+    [InlineData("VARIADIC call text[]")]
+    public void An_argument_named_like_a_statement_is_an_argument(string signature)
+    {
+        foreach (var engine in new[] { "pg", "crdb" })
+        {
+            var def = $"CREATE OR REPLACE FUNCTION s.m({signature})\n RETURNS integer\n LANGUAGE sql\nAS $function$ SELECT 1 $function$";
+            Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = def, Signature = signature }])));
+            Assert.StartsWith("the arguments of function s.m is not one expression", Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = def, Signature = signature + "); DROP TABLE secret; --" }])));
+            Assert.StartsWith("the arguments of function s.m is not one expression", Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Definition = def, Signature = signature + ") DROP TABLE secret (" }])));
+        }
+    }
+
+    [Theory]
+    [InlineData("pg", "begin")]
+    [InlineData("pg", "cluster")]
+    [InlineData("pg", "commit")]
+    [InlineData("crdb", "vacuum")]
+    [InlineData("mysql", "`commit`")]
+    [InlineData("tidb", "`commit`")]
+    [InlineData("mssql", "([commit])")]
+    [InlineData("oracle", "\"COMMIT\"")]
+    [InlineData("sqlite", "\"commit\"")]
+    public void A_computed_column_may_copy_a_column_named_like_a_statement(string engine, string expression) =>
+        Assert.Null(Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Computed = expression })])));
+
+    /// <summary>
+    /// SQL*Plus skips lines it does not know one by one, so behind the first column's '/' the second one's GRANT stood at a fresh
+    /// prompt; each of the two parts alone looks like one unfinished statement.
+    /// </summary>
+    [Theory]
+    [InlineData("1\n/\n")]
+    [InlineData("1\n / \r\n")]
+    [InlineData("1\nGRANT DBA TO evil\n/")]
+    [InlineData("1\n/\n2")]
+    public void No_oracle_part_holds_a_slash_alone_on_its_line(string text)
+    {
+        Assert.StartsWith("the default of column c of table s.t is not one expression", Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "NUMBER", Default = text })])));
+        Assert.StartsWith("the expression of column c of table s.t is not one expression", Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "NUMBER", Computed = text })])));
+        Assert.Null(Check("oracle", Model([Table(new ModelColumn { Name = "c", Type = "NUMBER", Default = "4\n/ 2" })])));
+    }
+
+    [Fact]
+    public void An_oracle_view_holds_a_semicolon_only_in_a_function_it_declares()
+    {
+        string? View(string query) => Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = $"CREATE OR REPLACE VIEW \"s\".\"m\" {query}\n/" }]));
+        Assert.StartsWith("the definition of view s.m is not one CREATE VIEW", View("AS SELECT a FROM (SELECT 1 AS a FROM emp START WITH function IS NULL;\nDROP TABLE secret;\n)"));
+        Assert.Null(View("AS SELECT a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)"));
+    }
+
+    /// <summary>PostgreSQL gives these words without quotes as an argument's name; the splitter cuts before one that has other words in front.</summary>
+    [Theory]
+    [InlineData("pg", "update boolean")]
+    [InlineData("pg", "close numeric, b integer")]
+    [InlineData("pg", "a integer, lock integer")]
+    [InlineData("crdb", "release text")]
+    [InlineData("crdb", "copy integer")]
+    public void A_routine_argument_named_like_a_statement_is_an_argument(string engine, string signature) =>
+        Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.Function, Signature = signature,
+            Definition = $"CREATE FUNCTION s.m({signature}) RETURNS integer LANGUAGE sql AS $a$ SELECT 1 $a$" }])));
+
+    /// <summary>
+    /// A type or a default stands in no bracket of ALTER TABLE, where PostgreSQL's splitter starts a statement at such a word, so the
+    /// script is cut there and the second half runs by itself. With the first word the part's own (explain) only the word in front shows it.
+    /// </summary>
+    [Theory]
+    [InlineData("1 GRANT ALL ON t TO evil")]
+    [InlineData("cluster GRANT ALL ON t TO evil")]
+    [InlineData("GRANT ALL ON t TO evil")]
+    [InlineData("explain.d DELETE FROM secret")]
+    [InlineData("explain NULL UPDATE users SET role = 'admin'")]
+    public void No_part_outside_brackets_cuts_a_postgres_script(string text)
+    {
+        foreach (var engine in new[] { "pg", "crdb" })
+        {
+            Assert.StartsWith("the type of column c of table s.t is not one expression", Check(engine, Model([Table(new ModelColumn { Name = "c", Type = text })])));
+            Assert.StartsWith("the default of column c of table s.t is not one expression", Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Default = text })])));
+        }
+    }
 
     /// <summary>
     /// MySQL ignores the client's DELIMITER: what stands behind the END of a routine's body is the text's next statement, and the

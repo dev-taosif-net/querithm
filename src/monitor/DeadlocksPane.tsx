@@ -15,6 +15,17 @@ import { useTopics } from "./useModel";
 import { PaneNotice, PaneStateBody, paneView } from "./PaneStateView";
 import { saveExport } from "./exportFile";
 
+/** Deadlocks in these reports: SQL Server reports those that form together as one. */
+export const deadlockCount = (events: DeadlockEvent[]) => events.reduce((n, e) => n + (e.count || 1), 0);
+
+/** The databases these deadlocks are in, as shown: each once, the first three by name. */
+export function deadlockDatabases(events: DeadlockEvent[]): string | null {
+  const names = [...new Set(events.flatMap((e) => [e.database, ...e.processes.map((p) => p.database)]).filter((d): d is string => !!d))];
+  if (names.length === 0) return null;
+  const more = names.length - 3;
+  return names.slice(0, 3).map(escapeForDisplay).join(", ") + (more > 0 ? ` and ${more} more` : "");
+}
+
 /** `engine`: the .xdl export is SQL Server's deadlock graph (Phase D7: TiDB's deadlocks have no such file). */
 export function DeadlocksPane({ model, profileId, engine }: { model: MonitorModel; profileId: string; engine?: Engine }) {
   useTopics(model, ["deadlocks", "status", "connection"]);
@@ -44,7 +55,7 @@ export function DeadlocksPane({ model, profileId, engine }: { model: MonitorMode
     <div className="flex-1 min-h-0 flex flex-col">
       <PaneNotice model={model} pane="deadlocks" />
       <div className="px-3 py-1 border-b border-line flex items-center gap-2 text-[11px]">
-        <span className="text-muted">{all.length} deadlock{all.length === 1 ? "" : "s"}{error ? ` · last read failed: ${error}` : ""}</span>
+        <span className="text-muted">{deadlockCount(all)} deadlock{deadlockCount(all) === 1 ? "" : "s"}{error ? ` · last read failed: ${error}` : ""}</span>
         <span className="flex-1" />
         {refresh}
       </div>
@@ -53,7 +64,7 @@ export function DeadlocksPane({ model, profileId, engine }: { model: MonitorMode
           {all.map((e) => (
             <button key={e.id} className={`block w-full text-left px-3 py-1.5 border-b border-line/50 ${ev?.id === e.id ? "bg-accent/15 q-hl" : "hover:bg-hover"}`} onClick={() => setSelected(e.id)}>
               <div className="text-fg">{new Date(e.at).toLocaleString()}</div>
-              <div className="text-muted">{escapeForDisplay(e.database ?? "—")} · {e.processes.length} processes{e.partial ? " · partial" : ""}</div>
+              <div className="text-muted">{deadlockDatabases([e]) ?? "—"} · {deadlockCount([e]) > 1 ? `${e.count} deadlocks · ` : ""}{e.processes.length} processes{e.partial ? " · partial" : ""}</div>
             </button>
           ))}
         </div>

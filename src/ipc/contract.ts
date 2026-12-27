@@ -145,6 +145,12 @@ export interface AlertRule {
   threshold: number;
   forSeconds: number;
 }
+export interface AlertRuleChange {
+  kind: AlertRuleKind;
+  enabled?: boolean | null;
+  threshold?: number | null;
+  forSeconds?: number | null;
+}
 export interface AlertRuleView {
   rule: AlertRule;
   unit?: string | null;
@@ -420,6 +426,7 @@ export interface DeadlockEvent {
   processes: DeadlockProcess[];
   resources: DeadlockResource[];
   database?: string | null;
+  count: number;
   partial: boolean;
   source?: string | null;
 }
@@ -1132,7 +1139,7 @@ export interface MonitorAlertEvent {
 }
 export interface MonitorAlertRulesParams {
   monitorId: string;
-  rules: AlertRule[];
+  rules: AlertRuleChange[];
 }
 export interface MonitorAlertSnoozeParams {
   monitorId: string;

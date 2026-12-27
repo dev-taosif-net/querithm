@@ -177,15 +177,13 @@ public sealed class ClickHouseRefactorTests
         await using var r = await SetupAsync(
             "CREATE TABLE {db}.tgt2 (id UInt64, a String) ENGINE = MergeTree ORDER BY id",
             "CREATE TABLE {db}.wide (id UInt64, a String, b Int32) ENGINE = MergeTree ORDER BY id",
-            "CREATE MATERIALIZED VIEW {db}.smv TO {db}.wide AS SELECT * FROM {db}.src",
-            "CREATE TABLE {db}.buf AS {db}.src ENGINE = Buffer({db}, src, 1, 10, 100, 10000, 1000000, 10000000, 100000000)");
+            "CREATE MATERIALIZED VIEW {db}.smv TO {db}.wide AS SELECT * FROM {db}.src");
         // A view that selects * names no column: the column rename says so.
         var preview = await r.PreviewAsync(r.Column("src", "a"), "a2");
         Assert.Contains(preview.Warnings, w => w.Contains($"{r.Db}.smv", StringComparison.Ordinal) && w.Contains("selects *", StringComparison.Ordinal));
         Assert.DoesNotContain(preview.Warnings, w => w.Contains($"{r.Db}.mv ", StringComparison.Ordinal)); // mv names a: it is rewritten
-        // Review round 2: what is not checked is said (other databases' views, tables whose engine names another table).
+        // Review round 2: what is not checked is said (other databases' views). A Buffer table refuses the rename: Partition_keys_….
         Assert.Contains(preview.Warnings, w => w.StartsWith("Views in other databases are found from their definitions", StringComparison.Ordinal));
-        Assert.Contains(preview.Warnings, w => w.Contains($"{r.Db}.buf", StringComparison.Ordinal) && w.Contains("Buffer", StringComparison.Ordinal));
 
         // One in another database is never scanned: refused, nothing changes.
         var other = r.Db + "_x";

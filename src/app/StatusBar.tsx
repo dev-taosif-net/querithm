@@ -12,7 +12,7 @@ import { executionData } from "../results/model";
 import { fmtMs } from "../results/MessagesPanel";
 import { useEngineStatus } from "./engineStatus";
 import { useLastBinding } from "./lastBinding";
-import { BusyStatus } from "./BusyStatus";
+import { BusyStatus, leastWidth } from "./BusyStatus";
 import { Icon } from "./icons";
 import { useSettings } from "../store/settings";
 
@@ -76,16 +76,24 @@ export function StatusBar() {
   const rows = data?.totalRows ?? 0;
   const address = serverAddress(profile);
   const addressLine = serverAddressLine(profile);
+  const connection = profile ? `${envLabel[profile.environment].toUpperCase()} - ${escapeForDisplay(profile.name ?? "")}${tab?.spid ? ` (SPID ${tab.spid})` : ""}` : "";
   const risky = profile?.environment === "prod" || profile?.environment === "staging";
 
   return (
     <div className="h-[24px] bg-panel border-t border-line px-3 flex items-center justify-between text-[11px] shrink-0 gap-3" style={profile ? { borderTop: `4px solid ${color}` } : undefined}>
-      <div className="flex items-center gap-3 min-w-0">
+      {/* Where even the least widths do not fit, the left group's end is cut at its own edge, not drawn over the next group. */}
+      <div className="flex items-center gap-3 min-w-0 overflow-x-clip">
         {profile ? (
-          // The name truncates (the environment word before it never does), so a long name cannot push the indicators off.
-          <span className="font-semibold flex items-center gap-1 text-fg whitespace-nowrap min-w-0 max-w-[45%] shrink-[10000] truncate" title={addressLine}>
-            <EngineLogo engine={markEngine(profile)} size={12} /> {envLabel[profile.environment].toUpperCase()} - {escapeForDisplay(profile.name ?? "")}
-            {tab?.spid ? ` (SPID ${tab.spid})` : ""}
+          // A long name ends in an ellipsis (the tooltip has it whole), so it cannot push the indicators off; squeezed, it
+          // keeps the environment and a few letters, or all of a short name.
+          <span
+            className="font-semibold flex items-center gap-1 text-fg whitespace-nowrap max-w-[320px] shrink-[10000]"
+            style={{ minWidth: leastWidth(connection, 88) }}
+            data-q-connection
+            title={[escapeForDisplay(profile.name ?? ""), addressLine].filter(Boolean).join("\n") || undefined}
+          >
+            <EngineLogo engine={markEngine(profile)} size={12} />
+            <span className="min-w-0 truncate">{connection}</span>
           </span>
         ) : (
           <span className="text-muted">No connection</span>
@@ -111,9 +119,10 @@ export function StatusBar() {
             {address}{profile?.ssh ? " · SSH" : ""}
           </span>
         )}
-        {tab?.txState === "open" && <span className="text-warn font-semibold whitespace-nowrap">TX · connection pinned</span>}
-        {tab?.txState === "unknown" && <span className="text-warn">TX state unknown</span>}
-        {tab?.traceId && <span className="text-ok">● Trace</span>}
+        {/* Squeezed at 960 px (a finished run and a busy action on the right), it ends in an ellipsis after "TX". */}
+        {tab?.txState === "open" && <span className="text-warn font-semibold truncate min-w-[32px]" title="A transaction is open: its connection stays with this tab" data-q-tx>TX · connection pinned</span>}
+        {tab?.txState === "unknown" && <span className="text-warn truncate min-w-[32px]" title="Whether a transaction is open is not known">TX state unknown</span>}
+        {tab?.traceId && <span className="text-ok whitespace-nowrap shrink-0">● Trace</span>}
         {tab?.memoryLost && (
           <span className="text-warn truncate" data-q-memory-lost title="The tab's in-memory database was lost; the next run starts a new, empty one.">
             In-memory database lost
@@ -124,9 +133,9 @@ export function StatusBar() {
           <button type="button" className="q-btn h-[18px] px-1.5 text-[11px] shrink-0" onClick={() => void repickFile(tab.profileId!)}>Re-pick file…</button>
         )}
       </div>
-      {/* A long error on the left or a long busy label gives way; the right group never does, or its end (the Selection bar
-          button, the engine's state) would leave the window. */}
-      <div className="flex items-center text-muted whitespace-nowrap min-w-0 ml-auto"><BusyStatus /></div>
+      {/* A long busy label gives way first (to its least width, BusyStatus), then the left group; the right group never does, or
+          its end (the Selection bar button, the engine's state) would leave the window. */}
+      <div className="flex items-center text-muted whitespace-nowrap shrink-[10000] ml-auto"><BusyStatus /></div>
       <div className="flex items-center gap-4 text-muted whitespace-nowrap shrink-0">
         {view && (
           <>

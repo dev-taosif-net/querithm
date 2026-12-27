@@ -541,17 +541,25 @@ public sealed class MySqlPlans : IPlanProvider
             cmd.CommandText = "SELECT @@explain_json_format_version";
             if (Convert.ToString(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) == "2") return "EXPLAIN ANALYZE FORMAT=JSON ";
         }
-        return "EXPLAIN ANALYZE FORMAT=TREE ";
+        return TreePrefix(c.ServerVersion);
     }
+
+    /// <summary>
+    /// MySQL takes the format's name in EXPLAIN ANALYZE from 8.0.21 (a syntax error before). It is named where it can be:
+    /// from 8.0.32 @@explain_format may ask for another one.
+    /// </summary>
+    internal static string TreePrefix(string version) => AtLeast(version, 8, 0, 21) ? "EXPLAIN ANALYZE FORMAT=TREE " : "EXPLAIN ANALYZE ";
 
     static int MajorOf(string version) => int.TryParse(version.Split('.')[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var m) ? m : 0;
 
     /// <summary>MySQL 8.0.18+ (any MariaDB has ANALYZE).</summary>
-    public static bool SupportsExplainAnalyze(string version)
+    public static bool SupportsExplainAnalyze(string version) => AtLeast(version, 8, 0, 18);
+
+    static bool AtLeast(string version, int major, int minor, int patch)
     {
         var parts = version.Split('.', '-');
         int At(int i) => i < parts.Length && int.TryParse(parts[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? n : 0;
-        return At(0) > 8 || At(0) == 8 && (At(1) > 0 || At(2) >= 18);
+        return (At(0), At(1), At(2)).CompareTo((major, minor, patch)) >= 0;
     }
 
     public PlanTree Parse(string raw)

@@ -287,6 +287,25 @@ public sealed class CassandraSecurityTests : IDisposable
         Assert.DoesNotContain(nameless.Requests, q => q.Opcode == AuthResponse);
     }
 
+    /// <summary>Sign-in "None" opens a server that asks for none; one that does ask gets neither the name nor a secret left over from another sign-in.</summary>
+    [Fact]
+    public async Task Without_a_sign_in_nothing_of_one_is_sent()
+    {
+        Profile None(FakeCassandraServer s) => Profile(s, p => p with { TlsMode = TlsMode.Disable, Auth = AuthKind.None });
+        await using var open = new FakeCassandraServer();
+        Assert.Null(await Open(None(open)));
+        await using var asking = new FakeCassandraServer { Authenticator = PasswordAuthenticator };
+        Assert.Equal(CassandraErrors.NoUserName, Assert.IsType<CassandraSignInException>(await Open(None(asking))).Message);
+        foreach (var q in open.Requests.Concat(asking.Requests))
+        {
+            Assert.NotEqual(AuthResponse, q.Opcode);
+            Assert.DoesNotContain("tester", Encoding.UTF8.GetString(q.Body));
+        }
+        var copied = CassandraConnections.ConnectionString(None(asking), FakeCassandraServer.Password, null);
+        Assert.DoesNotContain("tester", copied);
+        Assert.DoesNotContain(FakeCassandraServer.Password, copied);
+    }
+
     [Fact]
     public async Task No_error_or_text_of_the_client_repeats_a_secret_a_value_or_a_statement()
     {

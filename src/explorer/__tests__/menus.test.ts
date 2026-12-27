@@ -366,6 +366,11 @@ describe("server, database, folder and saved menus", () => {
     expect(m.disconnectServer).toHaveBeenCalledWith("p");
   });
 
+  it.each(ENGINE_LIST)("%s: Refresh names what the engine has, databases or keyspaces", (engine) => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine, environment: "dev" } as never] });
+    expect(labels(serverMenu(server("connected")))[1]).toBe(engine === "cassandra" ? "Refresh keyspaces" : "Refresh databases");
+  });
+
   it("Duplicate profile… opens the profile editor on a copy (the copy never keeps a file grant, see duplicateProfile)", () => {
     find(serverMenu(server("connected")), "Duplicate profile…").run();
     expect(useUi.getState().dialogs.at(-1)).toMatchObject({ kind: "profile", copyOf: "p" });
@@ -572,12 +577,14 @@ describe.each(ENGINE_LIST)("database tools on %s: available, or greyed with the 
     }
   });
 
-  it("before the server reports its capabilities the monitor follows the engine's traits; the others open", () => {
+  it("before the server reports its capabilities the engine decides", () => {
     useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [] } } } as never);
     const traits = ENGINES[engine];
     expect(find(serverMenu(server("connected")), "Activity monitor").unavailable).toBe(traits.monitor ? undefined : `${traits.shortLabel} has no activity monitor`);
     expect(!!traits.monitor).toBe(caps.monitor.available);
-    expect(find(dbMenu(dbRow as never), "Import data…").unavailable).toBeUndefined();
+    const item = find(dbMenu(dbRow as never), "Import data…").unavailable;
+    if (caps.import.available) expect(item).toBeUndefined();
+    else expect(caps.import.reason).toContain(item!.replace(/\.$/, "")); // the same words, without the why
   });
 });
 

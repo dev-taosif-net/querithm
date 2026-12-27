@@ -700,12 +700,12 @@ describe("Format below a line that is no SQL", () => {
   ] as [string, (n: number) => string][])("looks at each string once: %s", async (_, make) => {
     const { strayQuote } = await import("../formatParts"), { getStream } = await import("../completion/lexer");
     const timeOf = (text: string, dialect: Dialect) => { getStream(text, dialect); const from = performance.now(); strayQuote(text, dialect); return performance.now() - from; };
-    // Eight times the text takes about eight times as long, with a loop over all of it for each string about 64 times. The least of a few runs counts: others use the computer too.
+    // Sixteen times the text takes about 16 times as long, with a loop over all of it for each string about 256 times. The limit is four times off either. The least of a few runs counts: others use the computer too.
     for (const dialect of ["pg", "mySql", "oracle"] as const) {
-      const small = make(2_500), large = make(20_000);
+      const small = make(1_250), large = make(20_000);
       let least = Infinity, most = Infinity;
-      for (let i = 0; i < 4 && (!i || most > 24 * Math.max(least, 2)); i++) [least, most] = [Math.min(least, timeOf(small, dialect), timeOf(small, dialect)), Math.min(most, timeOf(large, dialect))];
-      expect(most, dialect).toBeLessThan(24 * Math.max(least, 2));
+      for (let i = 0; i < 6 && (!i || most > 64 * Math.max(least, 2)); i++) [least, most] = [Math.min(least, timeOf(small, dialect), timeOf(small, dialect)), Math.min(most, timeOf(large, dialect))];
+      expect(most, dialect).toBeLessThan(64 * Math.max(least, 2));
     }
   }, 60_000);
 

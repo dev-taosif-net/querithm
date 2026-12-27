@@ -74,6 +74,7 @@ vi.mock("../../editor/editors", () => ({
   setModelLanguage: (id: string, lang: string) => { const m = h.models.get(id); if (m) m.lang = lang; },
   disposeModel: (id: string) => h.models.delete(id),
   editorForTab: () => h.editor,
+  commandEditor: () => h.editor,
   executableText: () => h.exec,
 }));
 
@@ -669,6 +670,26 @@ describe("changeConnection / changeDatabase", () => {
     expect(useTabs.getState().tabs[id]).toMatchObject({ profileId: pid, database: db, sessionId: undefined });
     await A.changeConnection(id, pid, "custom");
     expect(useTabs.getState().tabs[id].database).toBe("custom");
+  });
+  // Between two cells of Run all the tab is neither busy nor sending: the cells that wait would run where the tab went.
+  it("a notebook whose cells run or wait keeps its connection and database", async () => {
+    const { notebookHooks } = await import("../../notebook/hooks");
+    const id = A.newQueryTab({ profileId: "ms1", database: "a" });
+    useTabs.getState().update(id, { notebook: true });
+    notebookHooks.running = (tabId) => tabId === id;
+    try {
+      for (const change of [() => A.changeDatabase(id, "b"), () => A.changeConnection(id, "pg1")]) {
+        useUi.setState({ toasts: [] });
+        await change();
+        expect(toasts()).toEqual([expect.stringMatching(/^Cells of this notebook are still running/)]);
+      }
+      expect(useTabs.getState().tabs[id]).toMatchObject({ profileId: "ms1", database: "a" });
+      notebookHooks.running = () => false;
+      await A.changeDatabase(id, "b");
+      expect(useTabs.getState().tabs[id].database).toBe("b");
+    } finally {
+      delete notebookHooks.running;
+    }
   });
   it("changeDatabase: guards, with and without a session, and error reporting", async () => {
     await A.changeDatabase("zz", "x");
@@ -2426,8 +2447,11 @@ describe("showPlan", () => {
     await p;
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("actual"));
   });
-  it("Oracle (D4 S09): the actual plan asks first, naming the rollback and the DDL refusal, then sends plan.get", async () => {
-    useProfiles.setState({ profiles: [ms, pg, { id: "or1", name: "Ora", engine: "oracle", environment: "dev", auth: "password", username: "app" } as never], groups: [] });
+  it.each([
+    ["oracle", "DDL is refused"],
+    ["mySql", "only for SELECT and TABLE statements"],
+  ] as const)("%s: the actual plan asks first, naming the rollback and what is refused, then sends plan.get", async (engine, refused) => {
+    useProfiles.setState({ profiles: [ms, pg, { id: "or1", name: "Ora", engine, environment: "dev", auth: "password", username: "app" } as never], groups: [] });
     h.rpc.mockResolvedValue({ executionId: "p5" });
     const id = A.newQueryTab({ profileId: "or1" });
     useTabs.getState().update(id, { sessionId: "s1" });
@@ -2435,12 +2459,12 @@ describe("showPlan", () => {
     await tick();
     expect(dialogOf("confirm").ok).toBe("Run for the actual plan");
     expect(dialogOf("confirm").body).toContain("rolls it back");
-    expect(dialogOf("confirm").body).toContain("DDL is refused");
+    expect(dialogOf("confirm").body).toContain(refused);
     answer("confirm", true);
     await p;
     expect(h.rpc).toHaveBeenCalledWith("plan.get", planParams("actual"));
   });
-  it.each([["sqlite", "SQLite"], ["mySql", "MySQL"]] as const)("%s: no actual plans; says so and sends nothing, the estimated plan still works", async (engine, name) => {
+  it.each([["sqlite", "SQLite"], ["clickHouse", "ClickHouse"]] as const)("%s: no actual plans; says so and sends nothing, the estimated plan still works", async (engine, name) => {
     useProfiles.setState({ profiles: [ms, pg, { id: "x1", name: "X", engine, environment: "dev", auth: "none" } as never], groups: [] });
     h.rpc.mockResolvedValue({ executionId: "p4" });
     const id = A.newQueryTab({ profileId: "x1" });
@@ -2503,6 +2527,12 @@ describe("misc tab actions", () => {
     await A.formatTab("t");
     h.editor = { getAction: () => null };
     await A.formatTab("t");
+    expect(toasts()).toEqual([]);
+    // A notebook with a text cell in front: no cell's text to format.
+    h.editor = undefined;
+    useTabs.getState().add({ id: "nf", title: "a.sqlbook", notebook: true, profileId: "ms1" });
+    await A.formatTab("nf");
+    expect(toasts()).toEqual(["Click a SQL cell first"]);
   });
   it("toggleTrace starts and stops a trace", async () => {
     await A.toggleTrace("zz");
@@ -2605,14 +2635,20 @@ describe("notebook tabs in the shell (Phase C3)", () => {
     useClosedTabs.getState().clear();
   });
 
-  it("Run with actual plan on a SQL Server notebook still runs its focused cell (no comments check on the tab's own text)", async () => {
+  // A cell shows no plan: Explain did nothing and said nothing, an actual plan ran the cell without showing one.
+  it.each(ENGINE_LIST)("%s: a plan on a notebook says that plans work in a query tab, and runs nothing", async (engine) => {
     const nb = await hooks();
     nb.run = vi.fn(async () => {});
-    useTabs.getState().add({ id: "n2", title: "b.sqlbook", notebook: true, profileId: "ms1" });
-    h.exec = { sql: "", lineOffset: 1, isSelection: false }; // a notebook keeps no model under its tab id
-    await A.showPlan("n2", "actual");
-    expect(nb.run).toHaveBeenCalledWith("n2");
-    expect(toasts()).toEqual([]);
+    useProfiles.setState({ profiles: [{ ...ms, id: "x1", engine } as never] });
+    useTabs.getState().add({ id: "n2", title: "b.sqlbook", notebook: true, profileId: "x1" });
+    h.rpc.mockClear();
+    for (const mode of ["estimated", "actual"] as const) {
+      useUi.setState({ toasts: [] });
+      await A.showPlan("n2", mode);
+      expect(toasts()).toEqual([expect.stringMatching(engine === "cassandra" ? /^Cassandra has no EXPLAIN/ : /^Plans work in a query tab, not yet in a notebook$/)]);
+    }
+    expect(nb.run).not.toHaveBeenCalled();
+    expect(h.rpc).not.toHaveBeenCalled();
   });
 
   it("Run on a notebook runs its cells, not an editor's text; Cancel stops its queue too", async () => {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { tooltipText } from "../TabIdentity";
+import { ENGINE_LIST } from "../../engines";
+import { spokenName, tooltipText } from "../TabIdentity";
 
 const prof = (extra: any): any => ({ id: "p", name: "Billing", environment: "prod", auth: "sql", ...extra });
 
@@ -31,5 +32,13 @@ describe("tab tooltip: server address", () => {
     expect(t).toContain("Server 10.0.0.1 → 10.0.0.2:5433");
     const fileTarget = tooltipText({ kind: "schemaCompare", title: "Schema compare", profile: prof({ engine: "mssql", host: "sql1" }), target: { file: "model.qschema.json" } });
     expect(fileTarget).toContain("Server sql1 → (none)");
+  });
+});
+
+describe("a tab's spoken name", () => {
+  it.each(ENGINE_LIST)("%s: names the database, or the keyspace, as the engine does", (engine) => {
+    const noun = engine === "cassandra" ? "keyspace" : "database";
+    expect(spokenName({ kind: "query", title: "a.sql", profile: prof({ engine }), database: "shop" })).toContain(`, ${noun} shop`);
+    expect(spokenName({ kind: "dataCompare", title: "Data compare", profile: prof({ engine: "pg" }), database: "a", target: { profile: prof({ engine }), database: "b" } })).toContain(`, to ${noun} b`);
   });
 });

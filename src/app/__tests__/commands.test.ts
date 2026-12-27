@@ -8,6 +8,8 @@ import { useExplorer } from "../../explorer/explorerState";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
 import { useConnections } from "../../store/connections";
+import { ENGINE_LIST, ENGINES } from "../../engines";
+import { ENGINE_TOOL_CAPS } from "../../testing/engineToolCaps";
 
 // isMac is read once at import, and Node's navigator.platform reports the host OS (e.g. "MacIntel" on macOS CI),
 // so pin a non-mac platform before commands.ts loads. commands.mac.test.ts covers the macOS mapping.
@@ -50,6 +52,9 @@ const { rowLimit } = vi.hoisted(() => ({ rowLimit: { openRowLimitMenu: vi.fn(() 
 vi.mock("../rowLimit", () => rowLimit);
 const { consistency } = vi.hoisted(() => ({ consistency: { openConsistencyMenu: vi.fn(() => true), CONSISTENCY_NOT_SHOWING: "no consistency button" } }));
 vi.mock("../consistency", () => consistency);
+
+const { openMonitor } = vi.hoisted(() => ({ openMonitor: vi.fn() }));
+vi.mock("../../monitor/monitorActions", () => ({ openActivityMonitor: openMonitor }));
 
 type KeyInit = Partial<Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey" | "isComposing">> & { target?: unknown };
 const key = (o: KeyInit) => ({
@@ -607,6 +612,49 @@ describe("commands: catalogue", () => {
   });
 });
 
+// The top bar greys these with the reason: the shortcut and the palette say the same instead of opening a tool that refuses.
+describe("commands: a database tool the engine lacks", () => {
+  const on = (engine: string, database?: string) => {
+    useProfiles.setState({ profiles: [{ id: "x", name: "Box", engine } as never] });
+    useConnections.setState({ servers: {}, disconnected: {} } as never);
+    useTabs.setState({ tabs: { t1: { id: "t1", profileId: "x", database } }, order: ["t1"], activeId: "t1" } as never);
+    useUi.setState({ dialogs: [], toasts: [] });
+    openMonitor.mockClear();
+    actions.activeTabState.mockReturnValue({ id: "t1", profileId: "x", database } as never);
+  };
+  const said = () => useUi.getState().toasts.map((t) => t.text);
+  afterEach(() => void actions.activeTabState.mockReturnValue({ id: "t1" }));
+
+  it.each(ENGINE_LIST)("Activity monitor on %s: opens, or says why not", (engine) => {
+    on(engine, "db");
+    cmd("monitor.open").run();
+    const has = ENGINES[engine].monitor;
+    expect(said()).toEqual(has ? [] : [`${ENGINES[engine].shortLabel} has no activity monitor.`]);
+    expect(openMonitor).toHaveBeenCalledTimes(has ? 1 : 0);
+  });
+
+  it.each(ENGINE_LIST)("Import on %s: opens, or says the server's reason", (engine) => {
+    on(engine, "db");
+    const caps = ENGINE_TOOL_CAPS[engine];
+    useConnections.setState({ servers: { x: { status: "connected", databases: [], caps } } } as never);
+    cmd("import.open").run();
+    expect(useUi.getState().dialogs.map((d) => d.kind)).toEqual(caps.import.available ? ["import"] : []);
+    expect(said()).toEqual(caps.import.available ? [] : [caps.import.reason]);
+  });
+
+  it("no connection, no database, a disconnected server: said, nothing opens", () => {
+    on("mssql");
+    cmd("import.open").run();
+    useConnections.setState({ disconnected: { x: true } } as never);
+    cmd("monitor.open").run();
+    actions.activeTabState.mockReturnValue({ id: "t1" });
+    cmd("monitor.open").run();
+    expect(said()).toEqual(["Choose a database for this tab first.", "Box is disconnected. Connect to it again first.", "Choose a connection for this tab first."]);
+    expect(useUi.getState().dialogs).toEqual([]);
+    expect(openMonitor).not.toHaveBeenCalled();
+  });
+});
+
 describe("commands: import data (Phase D0d)", () => {
   it("an in-memory SQLite tab imports through its own session; a server engine's tab names none", async () => {
     const { useProfiles } = await import("../../store/profiles");
@@ -636,7 +684,7 @@ describe("commands: import data (Phase D0d)", () => {
     useConnections.setState({ disconnected: { ms: true } } as never);
     cmd("import.open").run();
     expect(useUi.getState().dialogs).toEqual([]);
-    expect(useUi.getState().toasts.at(-1)?.text).toContain("Pick a connection and database");
+    expect(useUi.getState().toasts.at(-1)?.text).toContain("Open a query or choose a connection first.");
     useConnections.setState({ disconnected: {} } as never);
     useTabs.setState({ lastBinding: undefined } as never);
     actions.activeTabState.mockReturnValue({ id: "t1" });

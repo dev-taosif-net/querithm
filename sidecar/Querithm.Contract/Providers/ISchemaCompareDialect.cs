@@ -40,6 +40,8 @@ public sealed record ModelKey
     public bool[]? Descending { get; init; }
     /// <summary>SQL Server CLUSTERED / NONCLUSTERED.</summary>
     public string? Kind { get; init; }
+    /// <summary>CockroachDB: USING HASH. Not compared; a computed column of the key's own depends on its columns.</summary>
+    public bool HashSharded { get; init; }
 }
 
 public sealed record ModelCheck

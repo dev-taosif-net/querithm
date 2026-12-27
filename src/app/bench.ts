@@ -4,6 +4,7 @@ import { rpc, ipcTimings } from "../ipc/client";
 import { streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData } from "../results/model";
 import { useExecutions } from "../store/executions";
+import { trackBusy } from "./busy";
 import { useTabs } from "../store/tabs";
 import { ask, useUi } from "../store/ui";
 import { complete } from "../editor/completion";
@@ -1017,14 +1018,24 @@ function editorPosition(): { lineNumber: number; column: number } | null {
 /**
  * UI smoke (two-row top bar S4): the active tab shown on a Production connection with a transaction open, and an update
  * waiting, from the stores alone (nothing connects, nothing runs), for a layout audit of both rows at the narrowest window.
+ * `busy`: a finished run and an action that can be cancelled as well, for the status bar at its fullest.
  */
-function showProdTxUpdate(sessionError?: string): boolean {
+function showProdTxUpdate(sessionError?: string, busy = false): boolean {
   const id = useTabs.getState().activeId;
   if (!id) return false;
   const profile = { id: "smoke-prod-layout", name: "Primary Billing", engine: "mssql", environment: "prod", host: "db-prod-01", port: 1433, auth: "sql", username: "app", databaseDefault: "SalesDB" } as unknown as Profile;
   useProfiles.setState((s) => ({ profiles: [...s.profiles.filter((p) => p.id !== profile.id), profile] }));
   useTabs.setState((s) => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], profileId: profile.id, database: "SalesDB", txState: "open", txStartedAt: Date.now(), sessionError } } }));
   useUpdates.setState({ phase: "available", info: { version: "9.9.9", currentVersion: "0.1.9" } });
+  if (busy) {
+    const run = "smoke-full-status-bar";
+    useExecutions.getState().put({
+      id: run, tabId: id, sessionId: "", state: "done", startedAt: Date.now(), elapsedMs: 12_345, serverElapsedMs: 12_000, affectedRows: 1_234_567,
+      resultSetCount: 0, truncated: false, messages: [], statistics: [], plans: [], sql: "", lineOffset: 1,
+    });
+    useTabs.getState().update(id, { activeExecutionId: run });
+    void trackBusy(run, "Scripting CREATE Production.TransactionHistoryArchive_2026_Quarter_4…", () => new Promise<void>(() => {}), { cancellable: true });
+  }
   return true;
 }
 

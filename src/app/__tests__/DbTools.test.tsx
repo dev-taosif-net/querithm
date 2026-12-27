@@ -122,6 +122,21 @@ describe.each([...ENGINE_LIST.map((e) => [e, ENGINES[e].shortLabel] as const), [
     }
   });
 
+  it("before the server says what it supports (not connected, in memory) the engine decides, in words the server's reason begins with", async () => {
+    connected();
+    render(<TopBar layout="row2" />);
+    const same = (el: HTMLElement, c: { available: boolean; reason?: string | null }) => {
+      if (c.available) return available(el);
+      expect(el).toHaveAttribute("aria-disabled", "true");
+      expect(c.reason).toContain(el.getAttribute("title")!.replace(/\.$/, ""));
+    };
+    same(tool(IMPORT), caps.import);
+    if (caps.monitor.available) available(tool(MONITOR));
+    else expect(tool(MONITOR)).toHaveAttribute("aria-disabled", "true");
+    if (caps.schemaCompare.available || caps.dataCompare.available) available(tool(COMPARE));
+    else unavailable(tool(COMPARE), `Schema compare is not available for ${name} yet. Data compare is not available for ${name} yet.`);
+  });
+
   it("below 1280 px the folded Tools ▾ menu gives every tool with the same reasons", async () => {
     resize(1100);
     render(<TopBar layout="row2" />);
@@ -274,11 +289,12 @@ describe("database tools: what they act on", () => {
     for (const re of [ERD, IMPORT, COMPARE]) unavailable(tool(re), "App's file must be picked again first: Edit profile ▸ Re-pick file…");
   });
 
-  it("an in-memory DuckDB (no explorer session, so no capabilities yet): Monitor greyed from the engine's traits; the others open", () => {
+  it("an in-memory DuckDB (no explorer session, so no capabilities yet): what DuckDB lacks is greyed; the others open", () => {
     useProfiles.setState({ profiles: [profile("duckDb", "Scratch") as never], groups: [] });
     useConnections.setState({ disconnected: {}, servers: { p: { profileId: "p", status: "connected", databases: [], memory: true } } } as never);
     render(<TopBar layout="row2" />);
     unavailable(tool(MONITOR), "DuckDB has no activity monitor");
-    for (const re of [ERD, IMPORT, COMPARE]) available(tool(re));
+    unavailable(tool(COMPARE), "Schema compare is not available for DuckDB yet. Data compare is not available for DuckDB yet.");
+    for (const re of [ERD, IMPORT]) available(tool(re));
   });
 });

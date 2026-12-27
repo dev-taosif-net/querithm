@@ -489,6 +489,20 @@ public class ProfileModelTests
         Assert.Equal(NamespaceModel.Schemas, caps.Namespaces);
     }
 
+    // After GRANT SHOWPLAN, Refresh on the server asks again: the Plan button stayed grey until the next connect.
+    [Fact]
+    public async Task Capabilities_the_window_asks_for_come_from_the_server()
+    {
+        await using var rig = new CapsRig();
+        var p = new SessionRef { SessionId = rig.Open() };
+        var first = await rig.Objects.CapabilitiesAsync(p, CancellationToken.None);
+        rig.Provider.Refused[Feature.Transactions] = "No transactions here.";
+        var again = await rig.Objects.CapabilitiesAsync(p, CancellationToken.None, fresh: true);
+        Assert.True(first.Transactions.Available);
+        Assert.False(again.Transactions.Available);
+        Assert.Same(again, await rig.Objects.CapabilitiesAsync(p, CancellationToken.None)); // and stays for what asks later
+    }
+
     [Fact]
     public async Task Capabilities_are_read_again_after_the_credential_epoch_changes()
     {

@@ -18,8 +18,7 @@ const { FakeRpcError } = vi.hoisted(() => ({
 vi.mock("../../ipc/client", () => ({ rpc: (...a: unknown[]) => h.rpc(...a), onNotify: () => () => {}, shell: {}, RpcError: FakeRpcError }));
 vi.mock("../../editor/editors", () => ({
   languageFor: (e?: string) => (e === "pg" ? "pgsql" : "tsql"),
-  editorForTab: () => h.editor,
-  focusedEditor: () => undefined,
+  commandEditor: () => h.editor,
   borrowEditor: (container: HTMLElement, text: string, language: string) => {
     Object.assign(h.borrowed, { container, value: text, language });
     return { editor: {}, getValue: () => h.borrowed.value, release: h.borrowed.release };

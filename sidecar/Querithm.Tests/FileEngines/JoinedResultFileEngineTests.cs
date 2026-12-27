@@ -499,6 +499,29 @@ public sealed class JoinedResultFileEngineTests
     }
 
     /// <summary>
+    /// The metadata was read between the other tab's two renames, so it has no such table (or one without columns): the edit was refused with
+    /// what the metadata lacks, not with what the other tab did (MySQL in CI, 2026-12-27).
+    /// </summary>
+    [Theory]
+    [InlineData("sqlite")]
+    [InlineData("duckdb")]
+    public async Task A_table_that_another_tab_took_away_is_named_as_such_also_after_the_metadata_was_read_again(string engine)
+    {
+        await using var tab = await Open(engine);
+        await tab.Do(MakeStaff);
+        await tab.ReadMetadata();
+        var other = await tab.OpenAnother();
+        var (id, edit) = await tab.Run("SELECT id, name FROM staff ORDER BY id");
+        Assert.True(edit.Editable, edit.Reason);
+        await other("ALTER TABLE staff RENAME TO staff_old");
+        await tab.ReadMetadata();
+        var refused = await Assert.ThrowsAsync<Querithm.Core.QuerithmException>(() => tab.Update(id, 0, "1", "name", "boss", "x"));
+        Assert.Equal("schemaChanged", refused.Code);
+        Assert.Equal("Another tab may have renamed or replaced main.staff since these rows were read, so nothing was written. Run the query again.", refused.Message);
+        Assert.Equal("boss", tab.Scalar("SELECT name FROM staff_old WHERE id = 1"));
+    }
+
+    /// <summary>
     /// The other tab's transaction is open while the rows are read, so they are of the table from before it, which goes with its COMMIT. That
     /// the other tab moved the name was noted before the rows came.
     /// </summary>

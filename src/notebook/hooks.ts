@@ -5,6 +5,8 @@ export const notebookHooks: {
   run?: (tabId: string) => Promise<void>;
   /** Cancel: the running cell and the queue behind it. */
   cancel?: (tabId: string) => void;
+  /** Whether cells run or wait to run: between two cells the tab itself is neither busy nor sending. */
+  running?: (tabId: string) => boolean;
   /** The cells' text (open-tabs search, "is this tab empty?"). */
   text?: (tabId: string) => string;
   /** The notebook as a .sqlbook document (closed-tab snapshots). */

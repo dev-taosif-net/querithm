@@ -25,6 +25,7 @@ vi.mock("../../store/ui", async (orig) => ({ ...(await orig<typeof import("../..
 
 const { fake } = await import("../../editor/__tests__/fakeMonaco");
 import { attachEditor, getModel, modelOwner } from "../../editor/editors";
+import { ENGINE_LIST } from "../../engines";
 import { useExecutions } from "../../store/executions";
 import { useProfiles } from "../../store/profiles";
 import { useSettings } from "../../store/settings";
@@ -159,7 +160,7 @@ describe("running cells", () => {
     expect(notebookOf(id)!.running).toBeUndefined();
   });
 
-  it.each(["mssql", "pg", "cockroachDb", "sqlite", "mySql", "tiDb", "oracle", "duckDb", "clickHouse", "cassandra"])(
+  it.each(ENGINE_LIST)(
     "%s: a cell of comments only is not sent; it says why and the queue goes on (S0)",
     async (engine) => {
       useProfiles.setState({ profiles: [{ id: "p1", engine, environment: "dev" } as never] });

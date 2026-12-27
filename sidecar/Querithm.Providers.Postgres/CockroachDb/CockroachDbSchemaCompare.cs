@@ -72,8 +72,9 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
             if (pk != null && pk.Columns.Any(c => !visible.Contains(c) && CockroachOwnColumn(c)))
             {
                 var kept = pk.Columns.Where(c => visible.Contains(c) || !CockroachOwnColumn(c)).ToArray();
-                if (pk.Columns.Any(c => !visible.Contains(c) && c.StartsWith("crdb_internal_", StringComparison.Ordinal))) shardedKeys.Add($"{t.Schema}.{t.Name}");
-                pk = kept.Length == 0 ? null : pk with { Columns = kept };
+                var sharded = pk.Columns.Any(c => !visible.Contains(c) && c.StartsWith("crdb_internal_", StringComparison.Ordinal));
+                if (sharded) shardedKeys.Add($"{t.Schema}.{t.Name}");
+                pk = kept.Length == 0 ? null : pk with { Columns = kept, HashSharded = sharded };
             }
             return t with
             {
@@ -322,6 +323,9 @@ public sealed class CockroachDbSchemaCompare : ISchemaCompareDialect
     public string? AlterColumnRefusal(ModelTable target, ModelColumn from, ModelColumn to)
     {
         if (AlterColumnRefusal(from, to) is { } pg) return pg;
+        // Measured (v26.2): refused for int4 → int8 too, which rewrites nothing. A hash-sharded index is dropped first, and its shard column with it.
+        if (target.PrimaryKey is { HashSharded: true } sharded && sharded.Columns.Contains(from.Name, StringComparer.Ordinal) && !string.Equals(from.Type, to.Type, StringComparison.OrdinalIgnoreCase))
+            return $"CockroachDB cannot change {to.Name} from {from.Type} to {to.Type}: it is part of a hash-sharded primary key, and a column CockroachDB computes for that key depends on it; add a new column and copy the values";
         if (!Rewrites(from, to)) return null;
         string? why = target.PrimaryKey?.Columns.Contains(from.Name, StringComparer.Ordinal) == true ? "is part of the primary key"
             : from.Identity != null ? "is an identity column, which owns a sequence" : null;

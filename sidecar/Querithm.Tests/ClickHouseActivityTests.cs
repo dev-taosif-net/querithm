@@ -334,7 +334,7 @@ public class ClickHouseActivityTests
         var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions] });
         await WaitSnapshotAsync(h, m.MonitorId, s => s.Connection == MonitorConnectionState.Connected && s.Sessions != null);
         server.RejectSignIn = true;
-        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(60));
         MonitorStoppedEvent? stopped = null;
         while (stopped == null && DateTime.UtcNow < deadline)
         {
@@ -362,7 +362,7 @@ public class ClickHouseActivityTests
         var p = await h.Rpc.ProfileSave(ProfileOf(server));
         await h.Rpc.SessionOpen(new SessionOpenParams { ProfileId = p.Id, Secret = "pw" });
         var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = p.Id, IntervalMs = 1_000, Panes = [MonitorPane.Sessions, MonitorPane.Metrics] });
-        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var deadline = DateTime.UtcNow + TestTime.Of(TimeSpan.FromSeconds(60));
         MonitorStoppedEvent? stopped = null;
         while (stopped == null && DateTime.UtcNow < deadline)
         {

@@ -223,7 +223,8 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
   const byId = new Map(doc.cells.map((c) => [c.id, c]));
   const dialect = dialectOf(profile.engine);
   const store = useNotebooks.getState();
-  // S0: a cell of notes only (comments, from the engine's lexer tokens) is not sent; it says why and the queue goes on.
+  // S0: a cell of notes only (comments, from the engine's lexer tokens) is not sent; it says why and the queue goes on. A
+  // blank cell is passed over without a word: that it holds nothing is plain to see.
   const todo = ids.filter((id) => {
     const c = byId.get(id);
     if (c?.kind !== "sql") return false;
@@ -252,6 +253,7 @@ export async function runCells(tabId: string, ids: string[]): Promise<void> {
       const kind = runnableKind(sql, dialect);
       if (kind !== "code") {
         store.patchCell(tabId, id, { status: "idle", note: kind === "blank" ? "Not run: the cell is empty." : "Not run: the cell is only comments." });
+        store.patch(tabId, { queue: todo.slice(i + 1) }); // it waits no longer
         continue;
       }
       store.patch(tabId, { running: id, queue: todo.slice(i) });
@@ -374,6 +376,10 @@ notebookHooks.run = async (tabId) => {
   else await runAll(tabId);
 };
 notebookHooks.cancel = cancelNotebook;
+notebookHooks.running = (tabId) => {
+  const doc = notebookOf(tabId);
+  return !!doc && (!!doc.running || doc.queue.length > 0);
+};
 notebookHooks.text = (tabId) => notebookOf(tabId)?.cells.map((c) => cellSource(tabId, c)).join("\n\n") ?? "";
 notebookHooks.serialize = (tabId) => serializeTab(tabId, false) ?? "";
 notebookHooks.dispose = disposeNotebook;

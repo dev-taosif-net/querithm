@@ -223,6 +223,7 @@ function PasswordDialog({ d }: { d: Extract<Dialog, { kind: "password" }> }) {
           what={d.ssh ? (profile?.ssh?.auth === "privateKey" ? "passphrase" : "password") : profile?.auth === "entraToken" ? "token" : "password"}
         />
       </Field>
+      {!d.ssh && profile?.engine === "cassandra" && !d.error && <p className="mt-2 text-[11px] text-muted">A server that asks for no sign-in: cancel, edit the connection and choose None under Sign in.</p>}
       {d.ssh ? <label className="flex items-center gap-2 mt-3 text-fg">
         <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> Save in the OS keyring
       </label> : profile && <div className="mt-3"><PasswordRetention profile={{ ...profile, ...retention }} onChange={(patch) => setRetention((r) => ({ ...r, ...patch }) as typeof r)} /></div>}

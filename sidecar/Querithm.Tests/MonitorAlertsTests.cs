@@ -255,6 +255,49 @@ public class MonitorAlertsTests
         Assert.Empty(a.P.Enabled);                                // and nothing half-applied runs
     }
 
+    [Fact]
+    public void AL53_a_change_of_one_field_keeps_what_another_tab_stored_in_the_others()
+    {
+        var store = new AlertRuleStore(LocalStore.InMemory());
+        var a = new Alerts(store: store);
+        a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, Enabled = true }]);
+        a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, Threshold = 77 }]);
+        var after = a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, ForSeconds = 9 }]);
+        Assert.Equal(new AlertRule { Kind = AlertRuleKind.Cpu, Enabled = true, Threshold = 77, ForSeconds = 9 }, after.Rules.Single(r => r.Rule.Kind == AlertRuleKind.Cpu).Rule);
+        Assert.Equal(after.Rules.Single(r => r.Rule.Kind == AlertRuleKind.Cpu).Rule, store.Load("p").Single(r => r.Kind == AlertRuleKind.Cpu));
+        // One request may name a rule twice: both of its changes count.
+        a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, Threshold = 66 }, new AlertRuleChange { Kind = AlertRuleKind.Cpu, ForSeconds = 4 }]);
+        Assert.Equal((66.0, 4), (a.View(AlertRuleKind.Cpu).Rule.Threshold, a.View(AlertRuleKind.Cpu).Rule.ForSeconds));
+        // Many at once, from both: every field ends as its own last change left it.
+        Parallel.For(0, 40, i => a.P.ChangeRules([i % 2 == 0 ? new AlertRuleChange { Kind = AlertRuleKind.Cpu, Threshold = 55 } : new AlertRuleChange { Kind = AlertRuleKind.Cpu, ForSeconds = 3 }]));
+        Assert.Equal((true, 55.0, 3), (a.View(AlertRuleKind.Cpu).Rule.Enabled, a.View(AlertRuleKind.Cpu).Rule.Threshold, a.View(AlertRuleKind.Cpu).Rule.ForSeconds));
+        Assert.Throws<QuerithmException>(() => a.P.ChangeRules([new AlertRuleChange { Kind = (AlertRuleKind)99, Enabled = true }]));
+        Assert.Throws<QuerithmException>(() => a.P.ChangeRules([null!]));
+    }
+
+    [Fact]
+    public void AL54_a_change_is_not_saved_over_rules_that_could_not_be_read()
+    {
+        var db = LocalStore.InMemory();
+        using (var c = db.Open()) c.Cmd("ALTER TABLE monitor_alert_rule RENAME TO away").ExecuteNonQuery();
+        var a = new Alerts(store: new AlertRuleStore(db));
+        using (var c = db.Open()) c.Cmd("CREATE TABLE monitor_alert_rule (x INT)").ExecuteNonQuery();
+        var e = Assert.Throws<QuerithmException>(() => a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, Enabled = true }]));
+        Assert.Equal("storeUnavailable", e.Code);
+        Assert.Empty(a.P.Enabled);
+        // The store answers again: the change goes on top of what it held.
+        using (var c = db.Open()) c.Cmd("DROP TABLE monitor_alert_rule; ALTER TABLE away RENAME TO monitor_alert_rule").ExecuteNonQuery();
+        new AlertRuleStore(db).Save("p", [Cpu(threshold: 80, forS: 5)]);
+        // A refused change says that the stored rules run now.
+        var events = a.Notifier.Of<MonitorAlertEvent>().Count();
+        Assert.Throws<QuerithmException>(() => a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, Threshold = -5 }]));
+        Assert.True(a.Notifier.Of<MonitorAlertEvent>().Count() > events);
+        Assert.Contains(AlertRuleKind.Cpu, a.P.Enabled);
+        Assert.Null(a.P.Current().Error);
+        a.P.ChangeRules([new AlertRuleChange { Kind = AlertRuleKind.Cpu, ForSeconds = 7 }]);
+        Assert.Equal((true, 80.0, 7), (a.View(AlertRuleKind.Cpu).Rule.Enabled, a.View(AlertRuleKind.Cpu).Rule.Threshold, a.View(AlertRuleKind.Cpu).Rule.ForSeconds));
+    }
+
     // ---- rules per engine ----
 
     [Fact]
@@ -415,7 +458,7 @@ public class MonitorAlertsTests
     static Task Sim(Func<Task> body) => Task.Run(body);
 
     static void Rule(MonitorServiceTests.Rig rig, string id, AlertRuleKind kind, double threshold = 0, int forS = 0) =>
-        rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = id, Rules = [new AlertRule { Kind = kind, Enabled = true, Threshold = threshold, ForSeconds = forS }] });
+        rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = id, Rules = [new AlertRuleChange { Kind = kind, Enabled = true, Threshold = threshold, ForSeconds = forS }] });
 
     static MonitorAlert[] Told(MonitorServiceTests.Rig rig) => [.. rig.Notifier.Of<MonitorAlertEvent>().SelectMany(e => e.Notify)];
 
@@ -450,7 +493,7 @@ public class MonitorAlertsTests
         rig.Clock.Run(31_000);
         Assert.Equal("The transaction log of app is 96% full.", Assert.Single(Told(rig)).Message);
         Assert.All(rig.Snapshots(id), s => Assert.Null(s.Health)); // the pane is off: nothing is sent for it
-        rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = id, Rules = [AlertRules.Default(AlertRuleKind.LogSpace)] });
+        rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = id, Rules = [new AlertRuleChange { Kind = AlertRuleKind.LogSpace, Enabled = false }] });
         var reads = rig.Activity.Calls.Count(c => c == "health");
         rig.Clock.Run(120_000);
         Assert.Equal(reads, rig.Activity.Calls.Count(c => c == "health"));
@@ -463,7 +506,7 @@ public class MonitorAlertsTests
         rig.Activity.NewSession = () => { var s = new FakeActivitySession(); s.Rows.AddRange([Row(51), Row(52, 40_000, [51])]); return s; };
         var id = rig.Start().MonitorId;
         rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = id, Rules =
-            [new AlertRule { Kind = AlertRuleKind.ConnectionLost, Enabled = true, ForSeconds = 20 }, new AlertRule { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 30 }] });
+            [new AlertRuleChange { Kind = AlertRuleKind.ConnectionLost, Enabled = true, ForSeconds = 20 }, new AlertRuleChange { Kind = AlertRuleKind.BlockedSession, Enabled = true, Threshold = 30, ForSeconds = 0 }] });
         rig.Clock.Run(3_000);
         Assert.Equal(AlertRuleKind.BlockedSession, Assert.Single(Told(rig)).Kind);
         rig.Provider.OnOpen = _ => throw new InvalidOperationException("unreachable");
@@ -579,6 +622,21 @@ public class MonitorAlertsTests
         rig.Activity.Session!.DeadlockEvents.Add(D("new"));
         rig.Clock.Run(31_000);
         Assert.Equal("1 new deadlock.", Assert.Single(Told(rig)).Message);
+    });
+
+    [Fact]
+    public Task AL33_a_report_of_two_deadlocks_counts_as_two() => Sim(async () =>
+    {
+        await using var rig = new MonitorServiceTests.Rig();
+        var id = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
+        Rule(rig, id, AlertRuleKind.Deadlock, 2);
+        rig.Clock.Run(35_000);
+        rig.Activity.Session!.DeadlockEvents.Add(new DeadlockEvent { Id = "one", At = Time.NowMs(), Victims = [], Processes = [], Resources = [] });
+        rig.Clock.Run(31_000);
+        Assert.Empty(Told(rig));
+        rig.Activity.Session!.DeadlockEvents.Add(new DeadlockEvent { Id = "two", At = Time.NowMs(), Victims = [], Processes = [], Resources = [], Count = 2 });
+        rig.Clock.Run(31_000);
+        Assert.Equal("2 new deadlocks.", Assert.Single(Told(rig)).Message);
     });
 
     [Fact]
@@ -919,7 +977,7 @@ public class MonitorAlertsTests
         rig.Clock.Run(1_000);
         var b = rig.Start(panes: [MonitorPane.Sessions]).MonitorId;
         rig.Monitors.SetAlertRules(new MonitorAlertRulesParams { MonitorId = a, Rules =
-            [new AlertRule { Kind = AlertRuleKind.QueryStoreReadOnly, Enabled = true }, new AlertRule { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 90 }] });
+            [new AlertRuleChange { Kind = AlertRuleKind.QueryStoreReadOnly, Enabled = true, ForSeconds = 0 }, new AlertRuleChange { Kind = AlertRuleKind.LogSpace, Enabled = true, Threshold = 90, ForSeconds = 0 }] });
         rig.Clock.Run(65_000);
         Assert.Equal((1, 0), (stores[0].StateReads, stores[1].StateReads));
         Assert.Equal(3, rig.Activity.Calls.Count(c => c == "health")); // every 30 s by one monitor, not by both

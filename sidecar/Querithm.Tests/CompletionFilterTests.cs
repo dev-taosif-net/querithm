@@ -58,7 +58,8 @@ public class CompletionFilterTests(ITestOutputHelper output)
         var sw = Stopwatch.StartNew();
         var kept = CompletionFilter.Apply(items, text, text.Length, CancellationToken.None);
         Assert.Empty(kept);
-        Assert.True(sw.ElapsedMilliseconds < 2_000, $"{sw.ElapsedMilliseconds} ms");
+        // 131 ms alone and 2,715 ms beside a busy machine's other work (2026-12-22); the matcher before took 6.8 s for a tenth of these names.
+        Assert.True(sw.Elapsed < TestTime.Of(TimeSpan.FromSeconds(10)), $"{sw.ElapsedMilliseconds} ms");
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
         Assert.Throws<OperationCanceledException>(() => CompletionFilter.Apply(items, text, text.Length, cancelled.Token));

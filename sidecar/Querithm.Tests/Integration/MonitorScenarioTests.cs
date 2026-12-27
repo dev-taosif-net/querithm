@@ -246,8 +246,9 @@ public class MonitorScenarioTests
             Assert.Contains(Ms ? "sys.dm_exec_sessions" : "pg_stat_activity", why);
 
             // A monitor on the same server (a login that can read its own row): every kill is refused with the reason.
-            var m = await StartAsync(MonitorPane.Sessions);
+            // The victim first: the server hands out the id of a session that just ended again, and the monitor's first read may still list that one.
             var victim = await OpenForeignAsync("noident-victim");
+            var m = await StartAsync(MonitorPane.Sessions);
             var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(r => r.Key.Id == Spid(victim)) == true);
             var key = s.Sessions!.Single(r => r.Key.Id == Spid(victim)).Key;
             var kill = new MonitorKillParams { MonitorId = m.MonitorId, Target = key, Mode = KillMode.TerminateSession, ConfirmedKill = true, ConfirmedLongRollback = true };
@@ -499,9 +500,9 @@ public class MonitorScenarioTests
         [IntegrationFact]
         public async Task P8_a_read_only_transaction_is_low_risk_however_old()
         {
-            var m = await StartAsync(MonitorPane.Sessions);
             var ro = await OpenForeignAsync("ro-tx");
             await ExecAsync(ro, "BEGIN; SELECT count(*) FROM pg_class;");
+            var m = await StartAsync(MonitorPane.Sessions);
             var s = await WaitSnapshot(m.MonitorId, x => x.Sessions?.Any(r => r.Key.Id == Spid(ro)) == true);
             var p = await Host.Rpc.MonitorKillPreview(new MonitorSessionParams { MonitorId = m.MonitorId, Key = s.Sessions!.Single(r => r.Key.Id == Spid(ro)).Key });
             Assert.Equal(false, p.HasWrites);
@@ -512,31 +513,40 @@ public class MonitorScenarioTests
         public async Task X11_a_real_postgresql_deadlock_shows_in_the_deadlocks_counter()
         {
             await EnsureTable2Async();
-            // This database only: the counters are summed over the databases shown, so another suite dropping one makes the sum
-            // fall, which reads as a counter reset, and the deadlock in that tick is never counted (failed in CI 2026-12-22).
-            var m = await Host.Rpc.MonitorStart(new MonitorStartParams { ProfileId = Profile.Id, IntervalMs = 1_000, Panes = [MonitorPane.Metrics, MonitorPane.Sessions], DatabaseFilter = "postgres" });
-            await WaitSnapshot(m.MonitorId, x => x.Metrics?.Values.Any(v => v.Key == "deadlocks" && v.Value != null) == true);
-            var a = await OpenForeignAsync("dl-a");
-            var b = await OpenForeignAsync("dl-b");
-            await ExecAsync(a, "BEGIN; UPDATE monitor_it2 SET v = v WHERE id = 1;");
-            await ExecAsync(b, "BEGIN; UPDATE monitor_it2 SET v = v WHERE id = 2;");
-            string? state = null;
-            var ta = Task.Run(async () => { try { await ExecAsync(a, "UPDATE monitor_it2 SET v = v WHERE id = 2"); } catch (Npgsql.PostgresException e) { state ??= e.SqlState; } });
-            await Task.Delay(200);
-            var tb = Task.Run(async () => { try { await ExecAsync(b, "UPDATE monitor_it2 SET v = v WHERE id = 1"); } catch (Npgsql.PostgresException e) { state ??= e.SqlState; } });
-            await Task.WhenAll(ta, tb).WaitAsync(TimeSpan.FromSeconds(20));
-            Assert.Equal("40P01", state); // a real deadlock
-            // B0: a backend flushes its statistics (the deadlock count too) only once it is idle outside a transaction
-            // block, so the counter moves when the victim's transaction ends, not when the deadlock is detected.
-            var seq = Host.Notifier.Of<MonitorSnapshot>().Last(x => x.MonitorId == m.MonitorId).Seq;
-            await ExecAsync(a, "ROLLBACK");
-            await ExecAsync(b, "ROLLBACK");
-            // A per-tick delta: look at every snapshot since, not only the latest one (the stats flush can take up to 10 s).
-            double Counted() => Host.Notifier.Of<MonitorSnapshot>().Where(x => x.MonitorId == m.MonitorId && x.Seq > seq && x.Metrics != null)
-                .Sum(x => x.Metrics!.Values.Where(v => v.Key == "deadlocks").Sum(v => v.Value ?? 0));
-            var deadline = DateTime.UtcNow.AddSeconds(30);
-            while (Counted() < 1 && DateTime.UtcNow < deadline) await Task.Delay(200);
-            Assert.True(Counted() >= 1, "the deadlocks counter did not move within 30 s");
+            // Every database, and one with counters of its own is dropped below: its counters leaving must not read as a reset of
+            // them all, or the deadlock of that tick is never counted (failed in CI 2026-12-22 while other suites dropped theirs).
+            var other = $"monitor_drop_{Guid.NewGuid():N}";
+            var admin = await OpenForeignAsync("dl-admin");
+            await ExecAsync(admin, $"CREATE DATABASE {other}");
+            try
+            {
+                await using (var used = await OpenForeignAsync("dl-other", pgDb: other)) await ExecAsync(used, "SELECT count(*) FROM pg_class, pg_attribute"); // counters to lose
+                var m = await Host.Rpc.MonitorStart(new MonitorStartParams { ProfileId = Profile.Id, IntervalMs = 1_000, Panes = [MonitorPane.Metrics, MonitorPane.Sessions] });
+                await WaitSnapshot(m.MonitorId, x => x.Metrics?.Values.Any(v => v.Key == "deadlocks" && v.Value != null) == true);
+                var a = await OpenForeignAsync("dl-a");
+                var b = await OpenForeignAsync("dl-b");
+                await ExecAsync(a, "BEGIN; UPDATE monitor_it2 SET v = v WHERE id = 1;");
+                await ExecAsync(b, "BEGIN; UPDATE monitor_it2 SET v = v WHERE id = 2;");
+                string? state = null;
+                var ta = Task.Run(async () => { try { await ExecAsync(a, "UPDATE monitor_it2 SET v = v WHERE id = 2"); } catch (Npgsql.PostgresException e) { state ??= e.SqlState; } });
+                await Task.Delay(200);
+                var tb = Task.Run(async () => { try { await ExecAsync(b, "UPDATE monitor_it2 SET v = v WHERE id = 1"); } catch (Npgsql.PostgresException e) { state ??= e.SqlState; } });
+                await Task.WhenAll(ta, tb).WaitAsync(TimeSpan.FromSeconds(20));
+                Assert.Equal("40P01", state); // a real deadlock
+                // B0: a backend flushes its statistics (the deadlock count too) only once it is idle outside a transaction
+                // block, so the counter moves when the victim's transaction ends, not when the deadlock is detected.
+                var seq = Host.Notifier.Of<MonitorSnapshot>().Last(x => x.MonitorId == m.MonitorId).Seq;
+                await ExecAsync(a, "ROLLBACK");
+                await ExecAsync(b, "ROLLBACK");
+                await ExecAsync(admin, $"DROP DATABASE {other} WITH (FORCE)");
+                // A per-tick delta: look at every snapshot since, not only the latest one (the stats flush can take up to 10 s).
+                double Counted() => Host.Notifier.Of<MonitorSnapshot>().Where(x => x.MonitorId == m.MonitorId && x.Seq > seq && x.Metrics != null)
+                    .Sum(x => x.Metrics!.Values.Where(v => v.Key == "deadlocks").Sum(v => v.Value ?? 0));
+                var deadline = DateTime.UtcNow.AddSeconds(30);
+                while (Counted() < 1 && DateTime.UtcNow < deadline) await Task.Delay(200);
+                Assert.True(Counted() >= 1, "the deadlocks counter did not move within 30 s");
+            }
+            finally { await ExecAsync(admin, $"DROP DATABASE IF EXISTS {other} WITH (FORCE)"); }
         }
 
         [IntegrationFact]

@@ -460,16 +460,24 @@ public class ClickHouseFailureTests
         };
         var provider = new ClickHouseProvider();
         await using var c = (ClickHouseHttpConnection)await provider.OpenAsync(ProfileOf(server), "pw", null, null, CancellationToken.None);
-        var cmd = ((System.Data.Common.DbConnection)c).CreateCommand();
-        cmd.CommandText = "SELECT t FROM x";
-        cmd.CommandTimeout = 1;
-        provider.PrepareCommand(cmd);
-        var sw = Stopwatch.StartNew();
-        var ex = await Assert.ThrowsAnyAsync<Exception>(() => cmd.ExecuteReaderAsync().WaitAsync(TimeSpan.FromSeconds(15)));
-        Assert.NotNull(FindTimeout(ex));
-        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(6), $"the timeout took {sw.Elapsed}");
+        System.Data.Common.DbCommand cmd;
+        // Both runs have the one timeout together: where the machine is so busy that it passed before the second was sent, again with a longer one.
+        for (var timeout = 1; ; timeout *= 4)
+        {
+            first = second = null;
+            cmd = ((System.Data.Common.DbConnection)c).CreateCommand();
+            cmd.CommandText = "SELECT t FROM x";
+            cmd.CommandTimeout = timeout;
+            provider.PrepareCommand(cmd);
+            var sw = Stopwatch.StartNew();
+            var ex = await Assert.ThrowsAnyAsync<Exception>(() => cmd.ExecuteReaderAsync().WaitAsync(TimeSpan.FromSeconds(timeout + 14)));
+            Assert.NotNull(FindTimeout(ex));
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(timeout) + TestTime.Of(TimeSpan.FromSeconds(5)), $"the timeout took {sw.Elapsed}");
+            if (second != null || timeout > 4) break;
+            cmd.Dispose();
+        }
         var deadline = Stopwatch.StartNew();
-        while (!(kills.Contains(first) && kills.Contains(second)) && deadline.Elapsed < TimeSpan.FromSeconds(10)) await Task.Delay(20);
+        while (!(kills.Contains(first) && kills.Contains(second)) && deadline.Elapsed < TestTime.Of(TimeSpan.FromSeconds(10))) await Task.Delay(20);
         Assert.Contains(first, kills);
         Assert.Contains(second, kills);
         // Disposing the timed-out command clears the connection's timeout: the next statement runs. It is the driver's own

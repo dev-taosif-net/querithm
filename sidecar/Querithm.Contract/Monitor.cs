@@ -285,6 +285,8 @@ public sealed record DeadlockEvent
     public required DeadlockProcess[] Processes { get; init; }
     public required DeadlockResource[] Resources { get; init; }
     public string? Database { get; init; }
+    /// <summary>How many deadlocks the report holds: SQL Server reports those that form together as one, with a victim each.</summary>
+    public int Count { get; init; } = 1;
     /// <summary>The XML was cut off or malformed; what could be read is shown.</summary>
     public bool Partial { get; init; }
     /// <summary>ring buffer | event file</summary>
@@ -810,11 +812,20 @@ public sealed record MonitorAlertsResult
     public string? Error { get; init; }
 }
 
+/// <summary>What to change in a rule. A field left out keeps what is stored, whichever tab stored it.</summary>
+public sealed record AlertRuleChange
+{
+    public AlertRuleKind Kind { get; init; }
+    public bool? Enabled { get; init; }
+    public double? Threshold { get; init; }
+    public int? ForSeconds { get; init; }
+}
+
 public sealed record MonitorAlertRulesParams
 {
     public required string MonitorId { get; init; }
-    /// <summary>The rules to store; kinds left out keep what they have.</summary>
-    public required AlertRule[] Rules { get; init; }
+    /// <summary>The changes to store; kinds left out keep what they have.</summary>
+    public required AlertRuleChange[] Rules { get; init; }
 }
 
 public sealed record MonitorAlertSnoozeParams
