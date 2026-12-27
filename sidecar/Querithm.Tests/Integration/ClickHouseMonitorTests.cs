@@ -76,7 +76,7 @@ public sealed class ClickHouseMonitorTests
         var (h, profileId) = await HostAsync(TestClickHouse.Http());
         await using var owned = h;
         var m = await h.Rpc.MonitorStart(new MonitorStartParams { ProfileId = profileId, IntervalMs = 1_000 });
-        await h.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRule { Kind = AlertRuleKind.ConnectionLost, Enabled = true, ForSeconds = 10 }] });
+        await h.Rpc.MonitorSetAlertRules(new MonitorAlertRulesParams { MonitorId = m.MonitorId, Rules = [new AlertRuleChange { Kind = AlertRuleKind.ConnectionLost, Enabled = true, ForSeconds = 10 }] });
         await SnapshotAsync(h, m.MonitorId, s => s.Sessions != null);
         async Task AlertAsync(AlertState state, int seconds)
         {

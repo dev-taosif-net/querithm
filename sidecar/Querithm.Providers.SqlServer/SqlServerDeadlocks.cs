@@ -258,8 +258,10 @@ public static class SqlServerDeadlocks
             var owners = new List<DeadlockResourceOwner>();
             var depth = -1;
             var section = "";
-            while (x.Read())
+            var stands = false; // reading an element's text already moved past its end tag, onto the next node: reading on would skip that one
+            while (stands || x.Read())
             {
+                stands = false;
                 if (x.NodeType == XmlNodeType.EndElement)
                 {
                     if (section == "resource-list" && x.Depth == depth && resKind != null)
@@ -287,10 +289,12 @@ public static class SqlServerDeadlocks
                         };
                         procs.Add(current);
                         continue;
-                    case "inputbuf" when current != null: current.Text = Preview(x.ReadElementContentAsString()); continue;
+                    case "inputbuf" when current != null: current.Text = Preview(x.ReadElementContentAsString()); stands = true; continue;
                     case "frame" when current != null && current.Frame == null:
                         var f = x.ReadElementContentAsString();
-                        if (!string.IsNullOrWhiteSpace(f)) current.Frame = Preview(f.Trim());
+                        stands = true;
+                        // "unknown" is what the server writes for a frame whose text it no longer has: the next frame or the input buffer says more.
+                        if (f.Trim() is { Length: > 0 } frame && frame != "unknown") current.Frame = Preview(frame);
                         continue;
                 }
                 if (section == "resource-list")
@@ -325,6 +329,8 @@ public static class SqlServerDeadlocks
             Id = GraphId(at, victims, processes.Select(p => p.Id), resources.Select(r => r.Id)),
             At = at, Victims = victims.Select(v => new DeadlockVictim { ProcessId = v }).ToArray(), Processes = processes, Resources = [.. resources],
             Database = processes.FirstOrDefault(p => p.Database != null)?.Database, Partial = partial, Source = source,
+            // A victim per deadlock, counted by session: the threads of one parallel statement are victims of their own.
+            Count = Math.Max(1, victims.Select(v => procs.FirstOrDefault(p => p.Id == v)?.Spid?.ToString(CultureInfo.InvariantCulture) ?? v).Distinct(StringComparer.Ordinal).Count()),
         };
     }
 

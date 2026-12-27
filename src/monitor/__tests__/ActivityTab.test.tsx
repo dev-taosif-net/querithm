@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { forwardRef, useImperativeHandle } from "react";
+import { forwardRef, StrictMode, useImperativeHandle } from "react";
 import type { ActivityRow, DeadlockEvent, DeadlockProcess, MonitorSnapshot, KillPreview } from "../../ipc/contract";
 
 const { rpc, handlers, gridProps, updateCells, saveExport } = vi.hoisted(() => ({
@@ -35,7 +35,7 @@ import { KillDialog } from "../KillDialog";
 import { BlockingTree } from "../BlockingTree";
 import { BlockingBanner } from "../BlockingBanner";
 import { SidePanel } from "../SidePanel";
-import { DeadlockGraph, DeadlocksPane, processLabel } from "../DeadlocksPane";
+import { DeadlockGraph, DeadlocksPane, deadlockDatabases, processLabel } from "../DeadlocksPane";
 import { HistoryPane } from "../HistoryPane";
 import { resetBusy, useBusy } from "../../app/busy";
 import { COLUMNS, MonitorModel, SESSIONS_DESIGN_ADVANCE } from "../model";
@@ -131,6 +131,35 @@ describe("ActivityTab", () => {
     const go = await screen.findByText("Go to tab");
     expect(screen.queryByTestId("btn-kill")).toBeNull();
     expect(go.getAttribute("title")).toContain("Querithm connection");
+  });
+});
+
+describe("ActivityTab on a server the user disconnected", () => {
+  const question = () => useUi.getState().dialogs.find((d) => d.kind === "confirm") as Extract<ReturnType<typeof useUi.getState>["dialogs"][number], { kind: "confirm" }> | undefined;
+  const answer = (d: NonNullable<ReturnType<typeof question>>, ok: boolean) => act(async () => { useUi.getState().closeDialog(d); d.resolve(ok); });
+  const connect = vi.fn(async () => true);
+  beforeEach(() => {
+    connect.mockClear();
+    useUi.setState({ dialogs: [] });
+    useConnections.setState({ servers: {}, disconnected: { p1: true }, connect } as never);
+  });
+  afterEach(() => { useUi.setState({ dialogs: [] }); useConnections.setState({ disconnected: {} }); });
+
+  it("asks before it connects again, and says why it is stopped when the answer is no", async () => {
+    render(<StrictMode><ActivityTab tool={tool} /></StrictMode>);
+    await vi.waitFor(() => expect(question()).toBeTruthy());
+    expect(useUi.getState().dialogs).toHaveLength(1);
+    expect(question()!.title).toBe("Reconnect to “Prod Billing”?");
+    await answer(question()!, false);
+    expect(document.querySelector('[data-pane-state="stopped"]')?.textContent).toContain("You disconnected from this server.");
+    expect(connect).not.toHaveBeenCalled();
+    expect(rpc).not.toHaveBeenCalledWith("monitor.start", expect.anything());
+    // Restart asks again; yes connects and starts.
+    fireEvent.click(screen.getByRole("button", { name: /restart/i }));
+    await vi.waitFor(() => expect(question()).toBeTruthy());
+    await answer(question()!, true);
+    expect(connect).toHaveBeenCalledWith("p1");
+    await screen.findByTestId("activity-tab");
   });
 });
 
@@ -287,7 +316,7 @@ describe("BlockingBanner (O8)", () => {
 });
 
 const deadlock = (id: string, at: number, text = "UPDATE dbo.t SET v = 1") => ({
-  id, at, database: "SalesDB", partial: false, source: "system_health", victims: [{ processId: "p0" }],
+  id, at, database: "SalesDB", count: 1, partial: false, source: "system_health", victims: [{ processId: "p0" }],
   processes: [{ id: "p0", spid: 51, victim: true, login: "app", text }, { id: "p1", spid: 52, victim: false, login: "app", text: "SELECT 1" }],
   resources: [{ id: "r0", kind: "keylock", object: "SalesDB.dbo.t", owners: [{ processId: "p0", mode: "X", role: "owner" }, { processId: "p1", mode: "S", role: "waiter" }] }],
 });
@@ -354,7 +383,7 @@ describe("Deadlocks pane (B7)", () => {
   it("D7: a TiDB deadlock without sessions names its transactions in the rendered card and graph", async () => {
     // TiDB records no session for a deadlock: the pane renders each process by its transaction id (OPEN-ITEMS 2026-12-09 (c)).
     const tidb: DeadlockEvent = {
-      id: "10.0.0.1:10080#7", at: 1_000, database: "shop", partial: false, source: "CLUSTER_DEADLOCKS", victims: [],
+      id: "10.0.0.1:10080#7", at: 1_000, count: 1, database: "shop", partial: false, source: "CLUSTER_DEADLOCKS", victims: [],
       processes: [
         { id: "471011833050038272", victim: false, text: "UPDATE dl SET v = v + 1 WHERE id = 2" },
         { id: "471011833050038999", victim: false, text: "UPDATE dl SET v = v + 1 WHERE id = 1" },
@@ -397,6 +426,30 @@ describe("Deadlocks pane (B7)", () => {
     expect(toasts()).toBe(1);
     push(withDeadlocks({ newDeadlocks: [{ ...deadlock("named", 0), database: "Sales\u202EBD" }] }));
     expect(useUi.getState().toasts.at(-1)?.text).toBe(`Deadlock in Sales${String.fromCharCode(92)}u202eBD — see the Deadlocks pane.`);
+  });
+
+  it("a report of two deadlocks counts as two and names both databases, in the list and in the notice", async () => {
+    const [x, y] = deadlock("two", 1_000).processes;
+    const two: DeadlockEvent = { ...deadlock("two", 1_000), database: "SalesDB", count: 2, processes: [{ ...x, database: "SalesDB" }, { ...y, database: "Hr\u202EDB" }] };
+    rpc.mockImplementation(async (method: string) =>
+      method === "monitor.deadlocks" ? { events: [two, deadlock("one", 900)], status: { pane: "deadlocks", state: "ok" }, truncated: false } : null);
+    const m = new MonitorModel("mon1", async () => ({ texts: {}, missing: [] }));
+    act(() => { m.apply(withDeadlocks()); });
+    render(<DeadlocksPane model={m} profileId="p1" />);
+    const both = `SalesDB, Hr${String.fromCharCode(92)}u202eDB`;
+    expect(await screen.findByText("3 deadlocks")).toBeTruthy();
+    expect(screen.getByText(`${both} · 2 deadlocks · 2 processes`)).toBeTruthy();
+    expect(deadlockDatabases([1, 2, 3, 4, 5].map((n) => ({ ...two, database: `D${n}`, processes: [] })))).toBe("D1, D2, D3 and 2 more");
+    expect(deadlockDatabases([{ ...two, database: null, processes: [] }])).toBeNull();
+  });
+
+  it("the notice says how many deadlocks came and where", async () => {
+    useUi.setState({ toasts: [] });
+    render(<ActivityTab tool={tool} />);
+    await ready();
+    push(withDeadlocks({ newDeadlocks: [] })); // the first read
+    push(withDeadlocks({ newDeadlocks: [{ ...deadlock("a", 1), database: "SalesDB", count: 2, processes: [] }, { ...deadlock("b", 2), database: "HrDB", processes: [] }] }));
+    expect(useUi.getState().toasts.at(-1)?.text).toBe("3 deadlocks in SalesDB, HrDB — see the Deadlocks pane.");
   });
 
   it("a history read that failed shows its reason, not an empty list", async () => {

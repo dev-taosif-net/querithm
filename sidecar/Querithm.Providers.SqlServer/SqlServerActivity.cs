@@ -985,7 +985,7 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
                    CONVERT(varchar(130), r.plan_handle, 1), s.open_transaction_count, s.transaction_isolation_level,
                    (SELECT DATEDIFF_BIG(millisecond, MIN(at.transaction_begin_time), SYSDATETIME()) FROM sys.dm_tran_session_transactions st
                     JOIN sys.dm_tran_active_transactions at ON at.transaction_id = st.transaction_id WHERE @rb = 0 AND st.session_id = s.session_id),
-                   CASE WHEN DATALENGTH(t.text) > 2097152 THEN 1 ELSE 0 END
+                   CASE WHEN DATALENGTH(t.text) > 2097152 THEN 1 ELSE 0 END, CASE WHEN r.session_id IS NULL THEN 0 ELSE 1 END
             FROM sys.dm_exec_sessions s
             LEFT JOIN sys.dm_exec_requests r ON r.session_id = s.session_id
             LEFT JOIN sys.dm_exec_connections c ON c.session_id = s.session_id AND c.parent_connection_id IS NULL
@@ -997,7 +997,7 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
         string? text = null, planHandle = null;
         int? start = null, end = null, openTx = null, iso = null;
         long? txMs = null;
-        bool encrypted, truncated;
+        bool encrypted, truncated, running;
         await using (var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
         {
             if (!await r.ReadAsync(ct).ConfigureAwait(false))
@@ -1015,26 +1015,40 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
             iso = r.IsDBNull(6) ? null : Convert.ToInt32(r.GetValue(6), CultureInfo.InvariantCulture);
             txMs = r.IsDBNull(7) ? null : r.GetInt64(7);
             truncated = r.GetInt32(8) == 1;
+            running = r.GetInt32(9) == 1;
         }
         // Plan: live (lightweight profiling) → cached → reason.
         string? raw = null, source = null, reason = null;
-        if (planHandle == null) reason = "The session is not running a request.";
+        if (planHandle == null) reason = running ? "The server has no plan for this request: it may still be compiling (open it again in a moment), or be a task of the server itself." : "The session is not running a request.";
         else if (!Full) reason = "Plans require VIEW SERVER STATE.";
         else
         {
-            if (caps.LivePlans && caps.LivePlanReason == null)
+            string? failed = null;
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(PlanReadLimit);
+            try
             {
-                raw = await ScalarStringAsync(connection, "SELECT CAST(query_plan AS nvarchar(max)) FROM sys.dm_exec_query_statistics_xml(@id);",
-                    [new SqlParameter("@id", SqlDbType.Int) { Value = (int)key.Id }], ct).ConfigureAwait(false);
-                if (raw != null) source = "live";
+                if (caps.LivePlans && caps.LivePlanReason == null)
+                {
+                    (raw, failed) = await PlanXmlAsync(connection, "SELECT CAST(query_plan AS nvarchar(max)) FROM sys.dm_exec_query_statistics_xml(@id);",
+                        [new SqlParameter("@id", SqlDbType.Int) { Value = (int)key.Id }], limit.Token).ConfigureAwait(false);
+                    if (raw != null) source = "live";
+                }
+                if (raw == null && TryHex(planHandle, out var ph))
+                {
+                    (raw, var error) = await PlanXmlAsync(connection, "SELECT CAST(query_plan AS nvarchar(max)) FROM sys.dm_exec_query_plan(@ph);",
+                        [new SqlParameter("@ph", SqlDbType.VarBinary, 64) { Value = ph }], limit.Token).ConfigureAwait(false);
+                    if (raw != null) source = "cached";
+                    failed ??= error;
+                }
             }
-            if (raw == null && TryHex(planHandle, out var ph))
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                raw = await ScalarStringAsync(connection, "SELECT CAST(query_plan AS nvarchar(max)) FROM sys.dm_exec_query_plan(@ph);",
-                    [new SqlParameter("@ph", SqlDbType.VarBinary, 64) { Value = ph }], ct).ConfigureAwait(false);
-                if (raw != null) source = "cached";
+                failed ??= "the server did not send it in time. Open it again in a moment."; // the text and the transaction are still worth showing
             }
-            if (raw == null) reason = "The server has no plan for this request (not cached, or too large to return).";
+            if (raw == null)
+                reason = failed != null ? $"The plan could not be read: {failed}"
+                    : "The server has no plan for this request: it may still be compiling (open it again in a moment), or its plan is not cached or too large to return.";
         }
         PlanResult? plan = null;
         if (raw != null)
@@ -1051,12 +1065,17 @@ sealed class SqlServerActivitySession(SqlServerActivity.Probe probe, MonitorCapa
         };
     }
 
-    static async Task<string?> ScalarStringAsync(DbConnection connection, string sql, SqlParameter[] ps, CancellationToken ct)
+    /// <summary>How long both reads of a plan may take together. The detail as a whole has 5 s, and past those the statement's text is lost with the plan: the 2 s left are for its first read.</summary>
+    internal TimeSpan PlanReadLimit { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>The plan, or null and what the server said. A read cut short and a lost connection are the caller's to tell.</summary>
+    static async Task<(string? Xml, string? Error)> PlanXmlAsync(DbConnection connection, string sql, SqlParameter[] ps, CancellationToken ct)
     {
         await using var cmd = connection.CreateCommand();
         cmd.CommandText = sql;
         cmd.Parameters.AddRange(ps);
-        try { return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string; }
-        catch (SqlException) { return null; }
+        try { return (await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string, null); }
+        catch (SqlException ex) when (ct.IsCancellationRequested) { throw new OperationCanceledException(ex.Message, ex, ct); }
+        catch (SqlException ex) when (connection.State == ConnectionState.Open) { return (null, Describe(ex)); }
     }
 }

@@ -116,6 +116,40 @@ public sealed class ProfileAlerts
 
     void Recompute() => _enabled = [.. _rules.Values.Where(r => r.Set.Enabled && AlertRules.Unavailable(_engine, r.Set.Kind) == null).Select(r => r.Set.Kind)];
 
+    /// <summary>
+    /// Changes the fields given, on top of what is stored by then: two Activity tabs may change one rule at the same time, and
+    /// neither takes the other's field back.
+    /// </summary>
+    public MonitorAlertsResult ChangeRules(IReadOnlyList<AlertRuleChange> changes)
+    {
+        foreach (var c in changes)
+            if (c == null || !_rules.ContainsKey(c.Kind)) throw QuerithmException.Invalid(c == null ? "An alert rule is missing." : "Unknown alert rule.");
+        lock (_saving) // re-entered by SetRules: no other save comes between the read and the write
+        {
+            bool unread;
+            lock (_gate) unread = _storeError != null;
+            if (unread)
+            {
+                Reload();
+                // The rules it held run from here, also where the change is refused below: the tabs still say that none does.
+                lock (_gate) if (_storeError == null) SendLocked([]);
+            }
+            var rules = new Dictionary<AlertRuleKind, AlertRule>();
+            lock (_gate)
+            {
+                // What the store holds is not known: the fields left out would be written over it as defaults.
+                if (_storeError != null && changes.Any(c => c.Enabled == null || c.Threshold == null || c.ForSeconds == null))
+                    throw new QuerithmException("storeUnavailable", "The alert rules could not be read from the local store, so the change was not saved. Try again in a moment.");
+                foreach (var c in changes)
+                {
+                    var now = rules.GetValueOrDefault(c.Kind) ?? _rules[c.Kind].Set;
+                    rules[c.Kind] = now with { Enabled = c.Enabled ?? now.Enabled, Threshold = c.Threshold ?? now.Threshold, ForSeconds = c.ForSeconds ?? now.ForSeconds };
+                }
+            }
+            return SetRules([.. rules.Values]);
+        }
+    }
+
     /// <summary>Stores the rules, then applies them. A rule switched off ends its alerts.</summary>
     public MonitorAlertsResult SetRules(IReadOnlyList<AlertRule> rules)
     {

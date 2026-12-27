@@ -455,7 +455,7 @@ public class MonitorCoverageTests
     }
 
     static FakeResult PgMetrics() => new([
-        FakeResult.Table([("tps", typeof(long)), ("hit", typeof(long)), ("read", typeof(long)), ("temp", typeof(long)), ("dl", typeof(long)), ("reset", typeof(string))], [10L, 9L, 1L, 0L, 0L, "r1"]),
+        FakeResult.Table([("db", typeof(long)), ("tps", typeof(long)), ("hit", typeof(long)), ("read", typeof(long)), ("temp", typeof(long)), ("dl", typeof(long))], [1L, 10L, 9L, 1L, 0L, 0L], [5L, 20L, 8L, 2L, 0L, 1L]),
         FakeResult.Table([("a", typeof(long)), ("i", typeof(long))], [1L, 0L]),
         FakeResult.Table([("c", typeof(long)), ("reset", typeof(string))], [5L, "r2"])]);
 
@@ -469,6 +469,9 @@ public class MonitorCoverageTests
         Assert.DoesNotContain("pg_stat_bgwriter", sql17.Single());
         Assert.Contains("FROM pg_stat_bgwriter", sql16.Single());
         Assert.All(new[] { v17, v16 }, t => Assert.Equal(5, t.Metrics!.Value!.Single(m => m.Key == "checkpoints").Value));
+        // The other counters: a value per database, by its oid (a name can be used again).
+        Assert.All(new[] { v17, v16 }, t => Assert.Equal([("1", 0d), ("5", 1d)], t.Metrics!.Value!.Where(m => m.Key == "deadlocks").Select(m => (m.Part!, m.Value!.Value))));
+        Assert.Equal("r2", v17.ResetMarker);
     }
 
     static FakeResult PgIo() => new([FakeResult.Table([("bt", typeof(string)), ("o", typeof(string)), ("c", typeof(string)), ("r", typeof(long)), ("w", typeof(long)), ("rt", typeof(double)), ("wt", typeof(double))],
@@ -1079,29 +1082,33 @@ public class MonitorCoverageTests
     static readonly (string, Type)[] DetailColumns =
     [
         ("text", typeof(string)), ("encrypted", typeof(int)), ("start", typeof(int)), ("end", typeof(int)), ("plan_handle", typeof(string)),
-        ("open_tx", typeof(int)), ("iso", typeof(short)), ("tx_ms", typeof(long)), ("truncated", typeof(int)),
+        ("open_tx", typeof(int)), ("iso", typeof(short)), ("tx_ms", typeof(long)), ("truncated", typeof(int)), ("running", typeof(int)),
     ];
 
     /// <summary>A running request: the second statement of its batch (byte offset 34 = character 17), plan handle as varchar.</summary>
-    static DataTable DetailRow(string? planHandle = "0x06000500AABBCCDD") =>
-        FakeResult.Table(DetailColumns, ["SELECT a FROM t; SELECT b FROM u", 0, 34, -1, planHandle, 1, (short)2, 1_500L, 0]);
+    static DataTable DetailRow(string? planHandle = "0x06000500AABBCCDD", bool running = true) =>
+        FakeResult.Table(DetailColumns, ["SELECT a FROM t; SELECT b FROM u", 0, 34, -1, planHandle, 1, (short)2, 1_500L, 0, running ? 1 : 0]);
 
     static async Task<(RequestDetail Detail, List<string> Sql, FakeDbCommand? Read)> DetailAsync(DataTable row, object? live, object? cached,
         SqlServerActivity.Probe? probe = null)
     {
         var sql = new List<string>();
         FakeDbCommand? read = null;
-        await using var conn = new FakeDbConnection((cmd, _) =>
+        await using var conn = new FakeDbConnection(async (cmd, ct) =>
         {
             sql.Add(cmd.CommandText);
-            if (cmd.CommandText.Contains("dm_exec_query_statistics_xml", StringComparison.Ordinal)) return Task.FromResult(FakeResult.Value(live));
-            if (cmd.CommandText.Contains("dm_exec_query_plan", StringComparison.Ordinal)) return Task.FromResult(FakeResult.Value(cached));
+            if (cmd.CommandText.Contains("dm_exec_query_statistics_xml", StringComparison.Ordinal))
+            {
+                if (live is TimeSpan slow) await Task.Delay(slow, ct);
+                return live is Exception le ? throw le : FakeResult.Value(live);
+            }
+            if (cmd.CommandText.Contains("dm_exec_query_plan", StringComparison.Ordinal)) return cached is Exception ce ? throw ce : FakeResult.Value(cached);
             read = cmd;
-            return Task.FromResult(new FakeResult([row]));
+            return new FakeResult([row]);
         }, 1);
         await conn.OpenAsync();
         var p = probe ?? new SqlServerActivity.Probe(3, 16, "16.0", true, true, true, true, true, true, true, "master");
-        var session = new SqlServerActivitySession(p, SqlServerActivity.Capabilities(p), K(1), new SqlServerPlans(), new SqlServerDataEdit());
+        var session = new SqlServerActivitySession(p, SqlServerActivity.Capabilities(p), K(1), new SqlServerPlans(), new SqlServerDataEdit()) { PlanReadLimit = live is TimeSpan ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromSeconds(30) };
         var key = new SessionKey { Id = 57, Instance = "46000:1200" };
         return (await session.RequestDetailAsync(conn, key, CancellationToken.None), sql, read);
     }
@@ -1151,13 +1158,48 @@ public class MonitorCoverageTests
     }
 
     [Fact]
+    public async Task B5_a_plan_that_does_not_come_in_time_costs_the_plan_only()
+    {
+        var (d, sql, _) = await DetailAsync(DetailRow(), Timeout.InfiniteTimeSpan, ShowPlan("Table Scan"));
+        Assert.Equal("The plan could not be read: the server did not send it in time. Open it again in a moment.", d.PlanReason);
+        Assert.Equal((null, "SELECT a FROM t; SELECT b FROM u", 2), (d.Plan, d.Text, sql.Count));
+    }
+
+    /// <summary>A plan read that failed is told as that, never as "no plan"; the other source is still asked.</summary>
+    [Fact]
+    public async Task B5_a_plan_read_that_failed_gives_what_the_server_said()
+    {
+        var denied = SqlServerCatalogLockTests.SqlError(300, "VIEW SERVER STATE permission was denied on object 'server', database 'master'.");
+        var odd = SqlServerCatalogLockTests.SqlError(6335, "XML datatype instance has too many levels of nested nodes.");
+        var (cached, sql, _) = await DetailAsync(DetailRow(), denied, ShowPlan("Table Scan"));
+        Assert.Equal(("cached", null), (cached.PlanSource, cached.PlanReason));
+        Assert.Equal(3, sql.Count);
+        foreach (var (live, stored, words) in new (object?, object?, string)[]
+        {
+            (denied, null, "Permission denied (VIEW SERVER STATE was revoked?)."), (null, odd, "XML datatype instance has too many levels of nested nodes."),
+            (denied, odd, "Permission denied (VIEW SERVER STATE was revoked?)."), (null, SqlServerCatalogLockTests.SqlError(-2, "Execution Timeout Expired."), "The query timed out (the server is busy)."),
+        })
+        {
+            var (d, _, _) = await DetailAsync(DetailRow(), live, stored);
+            Assert.Equal($"The plan could not be read: {words}", d.PlanReason);
+            Assert.Null(d.Plan);
+            Assert.Equal("SELECT a FROM t; SELECT b FROM u", d.Text); // the rest of the detail is still there
+        }
+    }
+
+    [Fact]
     public async Task B5_request_detail_says_why_there_is_no_plan_for_an_idle_session_an_ended_one_or_without_server_state()
     {
         // Idle (no request, so no plan handle): no plan query at all.
-        var (idle, sql, _) = await DetailAsync(DetailRow(planHandle: null), ShowPlan("Hash Match"), ShowPlan("Table Scan"));
+        var (idle, sql, _) = await DetailAsync(DetailRow(planHandle: null, running: false), ShowPlan("Hash Match"), ShowPlan("Table Scan"));
         Assert.Single(sql);
         Assert.Equal("The session is not running a request.", idle.PlanReason);
         Assert.Equal("SELECT a FROM t; SELECT b FROM u", idle.Text);
+
+        // A batch that is still being compiled has no plan handle either, but it is running.
+        var (compiling, sql1, _) = await DetailAsync(DetailRow(planHandle: null), ShowPlan("Hash Match"), ShowPlan("Table Scan"));
+        Assert.Single(sql1);
+        Assert.Equal("The server has no plan for this request: it may still be compiling (open it again in a moment), or be a task of the server itself.", compiling.PlanReason);
 
         // Ended, or the spid now belongs to another login (the identity predicate matched no row): "session ended".
         var (ended, sql2, _) = await DetailAsync(FakeResult.Table(DetailColumns), ShowPlan("Hash Match"), ShowPlan("Table Scan"));

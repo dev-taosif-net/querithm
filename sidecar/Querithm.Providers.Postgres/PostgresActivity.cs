@@ -330,9 +330,10 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
 
     string WaitsSql => $"SELECT event_type, event, sum(count)::bigint FROM {quoting.Quote(probe.PwsSchema!)}.pg_wait_sampling_profile GROUP BY 1, 2;";
 
+    // A row per database, not their sum: a dropped one would take its counters off the sum, which reads as a reset of them all.
     string MetricsSql => $"""
-        SELECT sum(xact_commit + xact_rollback)::bigint, sum(blks_hit)::bigint, sum(blks_read)::bigint, sum(temp_bytes)::bigint, sum(deadlocks)::bigint,
-               max(stats_reset)::text FROM pg_stat_database WHERE (@db::text IS NULL OR datname = @db);
+        SELECT datid::bigint, (xact_commit + xact_rollback)::bigint, blks_hit::bigint, blks_read::bigint, temp_bytes::bigint, deadlocks::bigint
+        FROM pg_stat_database WHERE (@db::text IS NULL OR datname = @db);
         SELECT count(*) FILTER (WHERE state = 'active' AND backend_type = 'client backend')::bigint,
                count(*) FILTER (WHERE state IN ('idle in transaction', 'idle in transaction (aborted)'))::bigint FROM pg_stat_activity;
         {(probe.HasCheckpointer
@@ -445,17 +446,15 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
         {
             await Next().ConfigureAwait(false);
             var m = new List<MetricCounter>();
-            string? resetA = null, resetB = null;
-            if (await r.ReadAsync(ct).ConfigureAwait(false))
+            string? reset = null;
+            (string Key, string Unit)[] perDatabase = [("tps", "perSec"), ("blksHit", "count"), ("blksRead", "count"), ("tempBytes", "bytesPerSec"), ("deadlocks", "count")];
+            while (await r.ReadAsync(ct).ConfigureAwait(false))
             {
-                double? D(int i) => r.IsDBNull(i) ? null : r.GetInt64(i);
-                m.Add(new MetricCounter("tps", D(0), true, "perSec"));
-                m.Add(new MetricCounter("blksHit", D(1), true, "count"));
-                m.Add(new MetricCounter("blksRead", D(2), true, "count"));
-                m.Add(new MetricCounter("tempBytes", D(3), true, "bytesPerSec"));
-                m.Add(new MetricCounter("deadlocks", D(4), true, "count"));
-                resetA = r.IsDBNull(5) ? null : r.GetString(5);
+                var database = r.GetInt64(0).ToString(CultureInfo.InvariantCulture);
+                for (var i = 0; i < perDatabase.Length; i++)
+                    m.Add(new MetricCounter(perDatabase[i].Key, r.IsDBNull(i + 1) ? null : r.GetInt64(i + 1), true, perDatabase[i].Unit, Part: database));
             }
+            if (m.Count == 0) m.AddRange(perDatabase.Select(c => new MetricCounter(c.Key, null, true, c.Unit))); // the one database shown is gone
             await r.NextResultAsync(ct).ConfigureAwait(false);
             var note = PostgresActivity.SeesOthers(probe) ? null : "visible sessions only (requires pg_read_all_stats)";
             if (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -467,11 +466,11 @@ sealed class PostgresActivitySession(PostgresActivity.Probe probe, MonitorCapabi
             if (await r.ReadAsync(ct).ConfigureAwait(false))
             {
                 m.Add(new MetricCounter("checkpoints", r.IsDBNull(0) ? null : r.GetInt64(0), true, "perMin"));
-                resetB = r.IsDBNull(1) ? null : r.GetString(1);
+                reset = r.IsDBNull(1) ? null : r.GetString(1);
             }
             m.Add(new MetricCounter("cpu", null, false, "percent", "PostgreSQL does not report CPU from SQL"));
             metricsResult = PaneResult<MetricCounter[]>.Ok(m.ToArray());
-            marker = $"{resetA}|{resetB}";
+            marker = reset; // of the checkpoints; a reset of a database's counters shows in their values
         }
         if (io)
         {
