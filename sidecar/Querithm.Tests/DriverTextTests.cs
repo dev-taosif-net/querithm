@@ -98,7 +98,7 @@ public class DriverTextTests
     [InlineData(Engine.CockroachDb, false, "Failed to connect to 127.0.0.1:{port} {refused}")]
     [InlineData(Engine.MySql, true, "Couldn't connect to server")]
     [InlineData(Engine.TiDb, true, "Couldn't connect to server")]
-    [InlineData(Engine.Oracle, false, "Nothing is listening at this host and port")]
+    [InlineData(Engine.Oracle, false, "2484 is the usual TCPS port, 1521 the plain TCP one.")] // in both texts of a refused address: ORA-12541 on Windows, ORA-50232 elsewhere
     [InlineData(Engine.ClickHouse, true, "Could not reach the ClickHouse server: ")]
     [InlineData(Engine.Cassandra, true, "The server closed the connection without an answer. It may accept only TLS")]
     public async Task A_connection_that_breaks_is_told_in_a_runs_words_in_the_explorer_and_by_a_refresh(Engine engine, bool answers, string words)
@@ -107,6 +107,7 @@ public class DriverTextTests
         var server = new HangsUp();
         var port = server.Port;
         if (!answers) server.Dispose(); // nobody listens there
+        if (engine == Engine.Oracle && OperatingSystem.IsMacOS() && System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.X64) return; // no driver there (OracleEditorSupportTests)
         await using var h = new TestHost(EngineSetup.Providers(dir));
         var saved = await h.Rpc.ProfileSave(new Profile
         {

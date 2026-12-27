@@ -378,8 +378,18 @@ public sealed class SshTunnelLossTests
         var dir = Directory.CreateTempSubdirectory("qtunnel-").FullName;
         await using var h = new TestHost(Querithm.Host.EngineSetup.Providers(dir));
         using var forwards = new FakeForwards(h.Services.Sessions.Tunnels!); // port 0: nobody is there, and the forward says so at once
+        if (engine == Engine.Oracle && Querithm.Providers.Oracle.OracleProvider.PlatformRefusal(OperatingSystem.IsMacOS(), System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture) is { } noDriver)
+        {
+            Assert.Contains(noDriver, (await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind(engine), Secret = "x" })).Error); // Intel Mac
+            return;
+        }
         const string text = "The connection closed before db.internal:5000 answered. The SSH server may not reach that address: check the host and the port as the SSH server knows them, and that the server is running.";
         var test = await h.Rpc.ProfileTest(new ProfileTestParams { Profile = Behind(engine), Secret = "x" });
+        if (OperatingSystem.IsMacOS() && engine is Engine.ClickHouse or Engine.CockroachDb or Engine.TiDb)
+        {
+            Assert.Contains("through an SSH tunnel is not available on macOS", test.Error); // refused there before anything is dialled
+            return;
+        }
         Assert.Equal((false, text), (test.Ok, test.Error));
 
         var saved = await h.Rpc.ProfileSave(Behind(engine));
@@ -398,13 +408,14 @@ public sealed class SshTunnelLossTests
         using var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
         server.Start();
         var came = 0;
+        using var over = new CancellationTokenSource();
         _ = Task.Run(async () =>
         {
             while (true)
             {
                 using var c = await server.AcceptTcpClientAsync();
                 if (Interlocked.Increment(ref came) == 1) await c.GetStream().ReadExactlyAsync(new byte[8]); // hears the client, then hangs up
-                else await Task.Delay(1_000);
+                else await Task.Delay(Timeout.Infinite, over.Token); // stays: hanging up within the probe's limit (4 times as long on a slow runner) would say "not reached"
             }
         });
         using var forwards = new FakeForwards(h.Services.Sessions.Tunnels!, ((System.Net.IPEndPoint)server.LocalEndpoint).Port);
@@ -413,6 +424,7 @@ public sealed class SshTunnelLossTests
         Assert.DoesNotContain("The SSH server may not reach", test.Error);
         for (var i = 0; i < 500 && Volatile.Read(ref came) < 2; i++) await Task.Delay(10); // the probe came, too: a busy computer accepts it late
         Assert.Equal(2, came);
+        over.Cancel();
     }
 
     /// <summary>The credentials are back, but the old tab still runs on what the edit left it: its next run is refused.</summary>
