@@ -667,20 +667,46 @@ public sealed class OracleSchemaCompare : ISchemaCompareDialect
         var lines = part is ExpressionPart.Module or ExpressionPart.Index ? text : "X " + text;
         var (tokens, statements) = OracleSplitter.Read(lines);
         var code = tokens.Where(t => !t.IsTrivia).ToList();
+        var view = part == ExpressionPart.Module && code.TakeWhile(t => !t.Is("AS")).Any(t => t.Is("VIEW"));
         // A routine in JavaScript (AS MLE LANGUAGE JAVASCRIPT) may begin a line with a private field, #x.
         if (statements.Any(s => s.Kind == OracleStatementKind.ClientCommand)
-            || code.Any(t => t.Text[0] == '#' && StartsLine(lines, t.Offset)) && !(part == ExpressionPart.Module && code.Any(t => t.Is("MLE"))))
+            || code.Any(t => t.Text[0] == '#' && StartsLine(lines, t.Offset)) && !(part == ExpressionPart.Module && !view && JavaScript()))
             return "a command of SQL*Plus";
         if (part != ExpressionPart.Module) return OracleSplitter.IsPlSql(code) ? "it declares a function" : null;
-        // Where a view may declare functions: right behind its AS. Elsewhere the words would have its ';' end nothing.
-        if (OracleSplitter.IsPlSql(code) && code.TakeWhile(t => !t.Is("AS")).Any(t => t.Is("VIEW")) && !(code.FindIndex(t => t.Is("AS")) is var at && at + 1 < code.Count && code[at + 1].Is("WITH")))
-            return "it declares a function inside its query";
+        // The words WITH FUNCTION f anywhere in a view (START WITH function IS NULL too) have its ';' end nothing.
+        if (view && OracleSplitter.IsPlSql(code) && StraySemicolon()) return "it has a ; outside the functions it declares";
         if (code.Count < 2 || !code[^1].IsP("/") || !code[^2].IsP("/")) return null;
         var slash = code[^2];
         var after = slash.End;
         while (after < text.Length && text[after] is ' ' or '\t' or '\r') after++;
         var aloneOnLine = after >= text.Length || text[after] == '\n';
         return StartsLine(text, slash.Offset) && !aloneOnLine ? "its last line holds a / with other text, so it does not end the unit" : null;
+
+        bool JavaScript()
+        {
+            for (var i = 0; i + 2 < code.Count; i++)
+                if (code[i].Is("MLE") && code[i + 1].Is("LANGUAGE") && code[i + 2].Is("JAVASCRIPT")) return true;
+            return false;
+        }
+
+        // A view declares functions right behind its AS, or in brackets in its query; a ';' stands behind such words only.
+        bool StraySemicolon()
+        {
+            int depth = 0, query = code.FindIndex(t => t.Is("AS")) + 1;
+            bool own = false, inBrackets = false;
+            for (var i = 0; i < code.Count; i++)
+            {
+                if (code[i].IsP("(")) depth++;
+                else if (code[i].IsP(")")) inBrackets &= --depth > 0;
+                else if (code[i].Is("WITH") && i + 2 < code.Count && OracleSplitter.IsPlSql(code.GetRange(i, 3)))
+                {
+                    own |= i == query;
+                    inBrackets |= depth > 0;
+                }
+                else if (code[i].IsP(";") && !own && !inBrackets) return true;
+            }
+            return false;
+        }
 
         static bool StartsLine(string s, int offset)
         {

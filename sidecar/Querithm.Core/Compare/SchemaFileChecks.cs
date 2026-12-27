@@ -44,11 +44,14 @@ public static class SchemaFileChecks
         string? Expression(string? text, ExpressionPart part, string what)
         {
             if (string.IsNullOrEmpty(text)) return null;
-            var code = d.CodeTokens(text);
+            // Read behind a word, as the script holds it. Alone, a first word like MySQL's source, SQLite's '.x' or a '/' line made
+            // its line one of the client's, and a string or a comment opened there ended with the line.
+            var placed = "x " + text;
+            var code = d.CodeTokens(placed);
             // A top-level ',' would add a clause to the statement it goes into (ALTER TABLE … SET DEFAULT 1, DROP COLUMN x);
             // a routine's argument list is the one part made of comma-separated items.
-            if (code.Contains(";") || !Balanced(code) || part != ExpressionPart.Signature && TopLevelComma(code) || !ClosedAtEnd(d, text)
-                || language.Classify(text).Batches.Length > 1)
+            if (code.Contains(";") || !Balanced(code) || part != ExpressionPart.Signature && TopLevelComma(code) || !ClosedAtEnd(d, placed, code: code)
+                || language.Classify(placed).Batches.Length > 1)
                 return $"{what} is not one {(part == ExpressionPart.Kind ? "kind" : "expression")}";
             return d.ExpressionRefusal(text, part) is { } why ? $"{what} is not one {(part == ExpressionPart.Kind ? "kind" : "expression")} ({why})" : null;
         }

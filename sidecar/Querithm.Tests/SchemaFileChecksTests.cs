@@ -459,6 +459,10 @@ public class SchemaFileChecksTests
     [InlineData("AS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual; -- x\n/\n", true)]
     [InlineData("AS WITH function AS (SELECT 1 AS a FROM dual) SELECT a FROM function", true)] // a CTE of that name
     [InlineData("AS SELECT 1 AS a FROM dual WITH FUNCTION f;\nDROP TABLE secret;\nHOST calc", false)]
+    [InlineData("AS WITH q AS (SELECT 1 AS a FROM dual) SELECT a FROM q WITH FUNCTION f;\nDROP TABLE secret;\nHOST calc", false)]
+    [InlineData("AS SELECT /*+ WITH_PLSQL */ a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)", true)]
+    [InlineData("AS SELECT id AS a FROM emp START WITH function IS NULL CONNECT BY PRIOR id = parent", true)]
+    [InlineData("AS SELECT id AS a FROM emp START WITH procedure IN (1, 2) CONNECT BY PRIOR id = parent;", true)]
     public void An_oracle_view_with_a_function_of_its_own_ends_as_a_routine_does(string rest, bool ok)
     {
         var view = new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE OR REPLACE VIEW m " + rest };
@@ -508,6 +512,19 @@ public class SchemaFileChecksTests
         ]);
     }
 
+    [Fact]
+    public void An_oracle_view_with_a_statement_before_a_function_in_brackets_is_more_than_one() =>
+        Assert.Equal("the definition of view s.m is more than one statement", Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View,
+            Definition = "CREATE VIEW m AS SELECT 1 AS a FROM dual;\nDROP TABLE secret;\nSELECT a FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f AS a FROM dual)" }])));
+
+    /// <summary>Only such a routine has lines that begin with '#': the word alone, or in a view, allows none.</summary>
+    [Theory]
+    [InlineData(ModuleKind.View, "CREATE VIEW m AS SELECT 1 AS mle FROM dual\n#HOST calc")]
+    [InlineData(ModuleKind.View, "CREATE VIEW m AS SELECT mle language, javascript FROM x\n#HOST calc")]
+    [InlineData(ModuleKind.Procedure, "CREATE PROCEDURE m IS mle NUMBER; BEGIN NULL;\n#HOST calc\nEND;")]
+    public void An_oracle_name_mle_allows_no_command_of_the_client(ModuleKind kind, string definition) =>
+        Assert.EndsWith("(a command of SQL*Plus)", Check("oracle", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition }])));
+
     /// <summary>
     /// Whatever the checks let through, the steps behind it in the script are cut as they were written: parts put together at
     /// random from delimiters, comments, quotes and the lines a client keeps for itself, in every place a saved file's text
@@ -528,10 +545,10 @@ public class SchemaFileChecksTests
         string[] pieces = ["1", ";", ";", "$$", "$", "//", "/", "\n", "\n", "\n", "\r\n", " ", "-- x", "/* x", "*/", "'", "\"", "SELECT 2", "END", "BEGIN",
             .. engine switch
             {
-                "mysql" or "tidb" => new[] { "(", ")", "DELIMITER //", "DELIMITER ;", "DELIMITER $$", "delimiter", "\\d //", "\\d ;", "\\d", "\\", "\\N", "\\! x", "# x", "/*!50000 ", "/*!99999 ", "/*M! ", "/*T! ", "`", "source x" },
+                "mysql" or "tidb" => new[] { "(", ")", "DELIMITER //", "DELIMITER ;", "DELIMITER $$", "delimiter", "\\d //", "\\d ;", "\\d", "\\", "\\N", "\\! x", "# x", "/*!50000 ", "/*!99999 ", "/*M! ", "/*T! ", "`", "source x", "source ", "/*! " },
                 "mssql" => ["(", ")", "GO", "\nGO\n", "[", "]", "GO 2", ":r x"],
                 "oracle" => ["(", ")", "\n/\n", "q'[", "]'", "PROMPT x", "REM x", "--+ x", " WITH FUNCTION f ", " AS "],
-                "sqlite" => [".print x", "`", "[", "]"],
+                "sqlite" => [".print x", ".x ", "`", "[", "]"],
                 _ => ["\\echo x", "\\", "E'", "$a$", "\\;", "BEGIN ATOMIC "],
             }];
         var (d, l) = Engine(engine);
@@ -555,7 +572,9 @@ public class SchemaFileChecksTests
             } + text };
             var index = engine is "mysql" or "tidb" ? "INDEX ix (c)" : "CREATE INDEX ix ON t (c)";
             var indexed = table with { Indexes = [new ModelIndex { Name = "ix", Columns = ["c"], Definition = index + text }] };
-            var defaulted = Table(column with { Default = "1" + text });
+            // Two columns: what the first text leaves open, the second may close.
+            var other = string.Concat(Enumerable.Range(0, random.Next(1, 5)).Select(_ => pieces[random.Next(pieces.Length)]));
+            var defaulted = Table(column) with { Columns = [column with { Default = (i % 2 == 0 ? "1" : "") + text }, new ModelColumn { Name = "d", Type = "int", Default = i % 3 == 0 ? null : other + "1" }] };
             var check = Table(column, checks: [new ModelCheck { Name = "k", Expression = "CHECK (c > 1)" + text }]);
             foreach (var (model, script) in new (SchemaModel, Func<string>)[]
             {
@@ -785,6 +804,57 @@ public class SchemaFileChecksTests
     [InlineData("sqlite", ModuleKind.View, "CREATE VIEW m AS SELECT 1 -- m")]
     public void A_module_whose_last_line_is_a_comment_is_accepted(string engine, ModuleKind kind, string definition) =>
         Assert.Null(Check(engine, Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = kind, Definition = definition }])));
+
+    /// <summary>
+    /// In the script a part stands behind other words. Read by itself, a first word such as <c>source</c> or a <c>/</c> alone made its
+    /// line one of the client's, and a string or a comment opened there ended with the line: the two halves of a string, in two
+    /// columns, held a GRANT between them. The same for a <c>/*!</c> that a later column's text closes.
+    /// </summary>
+    [Theory]
+    [InlineData("mysql", "source + '\n", "')); GRANT ALL ON *.* TO evil; -- '")]
+    [InlineData("tidb", "source + '\n", "')); GRANT ALL ON *.* TO evil; -- '")]
+    [InlineData("mysql", "prompt + \"\n", "\")); GRANT ALL ON *.* TO evil; -- \"")]
+    [InlineData("mysql", "delimiter + '\n", "')); GRANT ALL ON *.* TO evil; -- '")]
+    [InlineData("mysql", "source + /*\n1", "*/ 1)); GRANT ALL ON *.* TO evil; -- ")]
+    [InlineData("mysql", "1 /*! ", "2 */* ' */ 3")]
+    [InlineData("tidb", "1 /*! ", "2 */* ' */ 3")]
+    [InlineData("mysql", "1 /*M! ", "2 */* ' */ 3")]
+    [InlineData("oracle", "\n/\nGRANT DBA TO evil\n/\n", "1")]
+    [InlineData("oracle", "PROMPT + '\n", "')); GRANT DBA TO evil; -- '")]
+    [InlineData("sqlite", ".x + '\n", "')); DROP TABLE secret; -- '")]
+    [InlineData("mssql", "\nGO\nGRANT CONTROL TO evil", "1")]
+    [InlineData("pg", "\\! x '\n", "')); DROP TABLE secret; -- '")]
+    public void A_part_that_begins_like_a_line_of_the_client_is_read_as_it_stands_in_the_script(string engine, string first, string second)
+    {
+        SchemaModel With(ModelColumn c) => Model([Table(c) with { Columns = [c, new ModelColumn { Name = "d", Type = "int", Default = second }] }]);
+        Assert.StartsWith("the expression of column c of table s.t is not one expression", Check(engine, With(new ModelColumn { Name = "c", Type = "int", Computed = first })));
+        Assert.StartsWith("the default of column c of table s.t is not one expression", Check(engine, With(new ModelColumn { Name = "c", Type = "int", Default = first })));
+    }
+
+    /// <summary>The same words are names of columns too, on the first line and on a later one.</summary>
+    [Theory]
+    [InlineData("mysql", "source + 1")]
+    [InlineData("mysql", "delimiter + 1")]
+    [InlineData("mysql", "(`source` + 1) /*! + 1 */")]
+    [InlineData("mysql", "concat(prompt, 'a\nsource b')")]
+    [InlineData("tidb", "system > 1")]
+    [InlineData("oracle", "PROMPT + 1")]
+    [InlineData("oracle", "HOST || 'x'")]
+    [InlineData("sqlite", ".5 + 1")]
+    [InlineData("mssql", "(go + 1)")]
+    public void A_column_named_like_a_command_of_the_client_is_a_column(string engine, string expression) =>
+        Assert.Null(Check(engine, Model([Table(new ModelColumn { Name = "c", Type = "int", Computed = expression })])));
+
+    [Theory]
+    [InlineData("1 /*! ")]
+    [InlineData("1 /*! + 1 */ /*M! ")]
+    public void A_mysql_view_leaves_no_comment_of_the_server_open(string query) =>
+        Assert.StartsWith("the definition of view s.m is not one CREATE VIEW", Check("mysql", Model(modules: [new ModelModule { Schema = "s", Name = "m", Kind = ModuleKind.View, Definition = "CREATE VIEW m AS SELECT " + query }])));
+
+    /// <summary>No server sends such a text; the check refuses it and does not fail on it.</summary>
+    [Fact]
+    public void A_mysql_text_of_delimiter_lines_only_is_no_exception() =>
+        _ = new MySqlSchemaCompare().ExpressionRefusal("DELIMITER $$\nDELIMITER ;", ExpressionPart.Module);
 
     /// <summary>
     /// A comment left open behind the text's own ';' took in the steps after it: the last token was a ';' all the same, the
