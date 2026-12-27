@@ -75,6 +75,7 @@ export function toolRefusal(t: ToolTarget, servers: Record<string, ServerConn>, 
   const name = t.name ?? "This server";
   if (t.disconnected) return `${name} is disconnected. Connect to it again first`;
   if (t.lost) return servers[t.profileId]?.repick ? `${name}'s file must be picked again first: Edit profile ▸ Re-pick file…` : `The connection to ${name} is lost. Reconnect first`;
-  if (!t.database && (tool === "erd" || tool === "import")) return t.hasTab ? "Choose a database for this tab first" : "Open a query or choose a database first";
+  const noun = engineTraits(t.engine).databaseNoun;
+  if (!t.database && (tool === "erd" || tool === "import")) return t.hasTab ? `Choose a ${noun} for this tab first` : `Open a query or choose a ${noun} first`;
   return undefined;
 }

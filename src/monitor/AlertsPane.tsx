@@ -144,7 +144,7 @@ function NumberField({ label, value, min, max, whole, save }: { label: string; v
   }, [value]);
   const commit = () => {
     const v = whole ? Math.round(Number(text)) : Number(text);
-    if (text.trim() === "" || !Number.isFinite(v)) { setText(String(value)); return; }
+    if (text.trim() === "" || !Number.isFinite(v)) { setText(String(sent.current)); return; } // sent already: back to the stored one it would be taken for a change
     if (v === sent.current) { setText(String(v)); return; }
     sent.current = v;
     void save(v).then((ok) => {

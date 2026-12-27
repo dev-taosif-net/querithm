@@ -245,6 +245,30 @@ describe("SchemaCompareTab", () => {
       expect(m.newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ text: "DROP TABLE x" }));
     });
 
+    it("after another compare the script of the one before cannot be opened, not even before the new one is asked for", async () => {
+      setup();
+      await compare();
+      fireEvent.click(screen.getByText("Migration"));
+      await waitFor(() => expect(screen.getByText("2 statements")).toBeTruthy());
+      const open = () => screen.getByText("Open in query tab") as HTMLButtonElement;
+      expect(open().disabled).toBe(false);
+      // What the page shows as the new script is asked for: the new compare's first rendering.
+      const shown: boolean[] = [];
+      m.rpc.mockImplementation(async (method: string) => {
+        if (method === "schemaCompare.run") return { ...RESULT, compareId: "cmp2" };
+        if (method === "schemaCompare.objectSql") return { source: "SRC", target: "TGT" };
+        shown.push(open().disabled);
+        return { sql: "ALTER TABLE cmp2", statements: 3, warnings: [], skipped: [], transactional: true };
+      });
+      fireEvent.click(screen.getByText("Compare again"));
+      await waitFor(() => expect(screen.getByText("3 statements")).toBeTruthy());
+      expect(shown.length).toBeGreaterThan(0);
+      expect(shown).not.toContain(false);
+      await waitFor(() => expect(open().disabled).toBe(false));
+      fireEvent.click(open());
+      expect(m.newQueryTab).toHaveBeenCalledWith(expect.objectContaining({ text: "ALTER TABLE cmp2" }));
+    });
+
     it("offers possible renames for checked tables, and includes the chosen ones; data-loss toggle re-requests", async () => {
       setup();
       await compare();

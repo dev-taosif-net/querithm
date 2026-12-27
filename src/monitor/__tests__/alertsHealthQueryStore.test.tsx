@@ -178,6 +178,23 @@ describe("alerts", () => {
     expect(field.value).toBe("30");
   });
 
+  it("a field cleared while its value is being saved shows that value again and sends nothing", async () => {
+    const m = newModel();
+    m.setAlerts(alerts([ruleView("blockedSession")]));
+    rpc.mockImplementation((method: string) => (method === "monitor.setAlertRules" ? new Promise(() => {}) : Promise.resolve(null)));
+    render(<AlertsPane model={m} />);
+    await flush();
+    const field = screen.getByLabelText("Blocked session threshold") as HTMLInputElement;
+    for (const v of ["50", ""]) {
+      fireEvent.change(field, { target: { value: v } });
+      fireEvent.keyDown(field, { key: "Enter" });
+    }
+    expect(field.value).toBe("50");
+    fireEvent.blur(field);
+    await flush();
+    expect(rpc.mock.calls.filter(([x]) => x === "monitor.setAlertRules").map(([, p]) => p.rules[0].threshold)).toEqual([50]);
+  });
+
   it("a second value that is refused after the first was stored leaves the first in the field, and can be typed again", async () => {
     const m = newModel();
     const stored = ruleView("blockedSession");

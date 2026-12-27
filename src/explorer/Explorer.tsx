@@ -833,26 +833,30 @@ function viewItems(active: { profileId: string; db: string } | undefined, hoverO
   const grouped = !!active && s.explorerSchemaGroups.includes(key);
   // With no grouped connection in view the switch changes nothing yet: it says so instead of looking broken.
   const anyGrouped = useProfiles.getState().profiles.some((p) => !!p.groupName);
+  const noun = nounOf(active && useProfiles.getState().byId(active.profileId));
   return [
     { label: "Show groups", checked: s.showGroups, detail: s.showGroups && !anyGrouped ? "no connection is in a group" : undefined, run: () => s.set({ showGroups: !s.showGroups }) },
     { label: "Group by environment", checked: s.explorerGroupByEnv, run: () => s.set({ explorerGroupByEnv: !s.explorerGroupByEnv }) },
     { label: "Show all saved profiles", checked: s.explorerShowAll, run: () => s.set({ explorerShowAll: !s.explorerShowAll }) },
     {
-      label: "Group active database by schema", checked: grouped, unavailable: active ? undefined : "No active database",
+      label: `Group active ${noun} by schema`, checked: grouped, unavailable: active ? undefined : "No active database",
       run: () => s.set({ explorerSchemaGroups: grouped ? s.explorerSchemaGroups.filter((k) => k !== key) : [...s.explorerSchemaGroups, key] }),
     },
     "sep",
     { label: "Manage groups…", run: () => useUi.getState().openDialog({ kind: "groups" }) },
-    { label: "Reveal active database", run: reveal, unavailable: active ? undefined : "No active database" },
+    { label: `Reveal active ${noun}`, run: reveal, unavailable: active ? undefined : "No active database" },
     "sep",
     { label: "Open on hover", detail: "when auto-hidden", checked: hoverOpen, run: () => s.set({ explorerHoverOpen: !hoverOpen }) },
   ];
 }
 
+/** What the server's engine calls a database (Cassandra: a keyspace). */
+const nounOf = (p: Profile | undefined) => engineTraits(p?.engine).databaseNoun;
+
 function placeholderOf(scope: ReturnType<typeof searchScope>, profiles: Map<string, Profile>) {
   if (scope.state === "noTab") return "Search needs a query tab";
   if (scope.state === "noConn") return "Search needs a connection";
-  if (scope.state === "noDb") return "Search needs a database";
+  if (scope.state === "noDb") return `Search needs a ${nounOf(profiles.get(scope.profileId))}`;
   return `Search ${scope.db} on ${profiles.get(scope.profileId)?.name ?? scope.profileId}…`;
 }
 
@@ -928,12 +932,13 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
   scope: ReturnType<typeof searchScope>; tabless: boolean; profiles: Map<string, Profile>; envText: Map<string, string>; kind: KindFilter; count?: number; searching: boolean; compact: boolean; onReveal: () => void;
 }) {
   const p = "profileId" in scope ? profiles.get(scope.profileId) : undefined;
+  const noun = nounOf(p);
   let right = "";
   if (searching && scope.state === "ready") right = count === undefined ? "" : `${count.toLocaleString("en-US")} match${count === 1 ? "" : "es"}${scope.stale ? " (cached)" : ""}`;
   else if (searching && scope.state === "loading") right = "Reading catalog…";
   // What the search box searches: the active tab's database (with none in front, the one new queries open in), named
   // "in ENV server › database" so it does not read as the server being browsed below (the sticky path names that one).
-  const whose = tabless ? "the database new queries open in" : "the active tab's database";
+  const whose = tabless ? `the ${noun} new queries open in` : `the active tab's ${noun}`;
   const where = p && "db" in scope ? `Searches ${whose}: ${ENV_TEXT[p.environment]} ${p.name} › ${scope.db}` : undefined;
   return (
     <div id="q-explorer-scope" aria-live="polite" title={where} className="h-[22px] flex items-center gap-[5px] px-0.5 text-[11px] text-muted whitespace-nowrap overflow-hidden">
@@ -942,7 +947,7 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
       ) : scope.state === "noConn" ? (
         <span className="truncate">The active tab has no connection (Ctrl+Shift+U)</span>
       ) : scope.state === "noDb" ? (
-        <span className="truncate">The active tab has no database (Ctrl+U)</span>
+        <span className="truncate">The active tab has no {noun} (Ctrl+U)</span>
       ) : (
         <>
           {scope.state === "server" && <Icon name="alert" size={12} className="text-err" />}
@@ -974,7 +979,7 @@ function ScopeLine({ scope, tabless, profiles, envText, kind, count, searching, 
           </button>
         ))}
       {!compact && "db" in scope && scope.state !== "server" && (
-        <button className="q-icon-btn shrink-0 w-[18px] h-[18px]" aria-label={tabless ? "Reveal this database in the tree" : "Reveal the active database in the tree"} title={tabless ? "Reveal this database in the tree" : "Reveal the active database in the tree"} onClick={onReveal}>
+        <button className="q-icon-btn shrink-0 w-[18px] h-[18px]" aria-label={`Reveal ${tabless ? "this" : "the active"} ${noun} in the tree`} title={`Reveal ${tabless ? "this" : "the active"} ${noun} in the tree`} onClick={onReveal}>
           <Icon name="locate" size={12} />
         </button>
       )}
@@ -1002,7 +1007,7 @@ function SearchMessage({ scope, profiles }: { scope: ReturnType<typeof searchSco
   switch (scope.state) {
     case "noTab": return <Message icon="search" title="Search works on the active query tab’s database" sub="Open a query tab on a database to search it." />;
     case "noConn": return <Message icon="plug" title="The active tab has no connection" sub="Connect it (Ctrl+Shift+U) to search its catalog." />;
-    case "noDb": return <Message icon="database" title="The active tab has no database" sub="Choose one with Ctrl+U to search it." />;
+    case "noDb": return <Message icon="database" title={`The active tab has no ${nounOf(profiles.get(scope.profileId))}`} sub="Choose one with Ctrl+U to search it." />;
     case "loading": return <Message icon="spinner" title={`Reading the catalog of ${scope.db}…`} sub="Results appear as soon as it is loaded." />;
     case "error": return <Message icon="alert" tone="err" title={`${scope.db}’s catalog could not be read`} sub={scope.error} action={{ label: "Retry", run: () => void useSnapshots.getState().refresh(scope.profileId, scope.db, false, scope.sessionId) }} />;
     case "server":

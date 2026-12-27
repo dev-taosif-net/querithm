@@ -659,6 +659,13 @@ describe("TopBar: Plan and Tx follow what the server reports", () => {
     available(btn(/^Plan:/));
   });
 
+  it("in a notebook the reason names the notebook's own Tracing switch, not the Messages it does not have", () => {
+    for (const mode of ["estimated", "actual"] as const) {
+      expect(planRefusal({}, "cassandra", { profileId: "x1", notebook: true }, mode)).toBe("Cassandra has no EXPLAIN, so there is no query plan to show. Turn on Tracing in the notebook's toolbar to see what a query did.");
+      expect(planRefusal({}, "pg", { profileId: "x1", notebook: true }, mode)).toBe("Plans work in a query tab, not yet in a notebook");
+    }
+  });
+
   it("the reason for no plan is the sidecar's, word for word", () => {
     const cs = readFileSync(join(process.cwd(), "sidecar/Querithm.Providers.Cassandra/CassandraUnavailable.cs"), "utf8");
     expect(cs).toContain(`public const string PlanReason = "${planRefusal({}, "cassandra", { profileId: "x1" }, "estimated")}";`);
