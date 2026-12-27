@@ -403,7 +403,8 @@ public interface ISchemaCompareDialect : IRenameScripts
 
     /// <summary>
     /// Whether this argument of a function (counted from 0) is a unit or a type, never a column: DATEPART(year, x) and CONVERT(date, x) on
-    /// SQL Server, CONVERT(x, date) and TIMESTAMPDIFF(DAY, x, y) on MySQL. EXTRACT(year FROM x) is known without it.
+    /// SQL Server, CONVERT(x, date) and TIMESTAMPDIFF(DAY, x, y) on MySQL, where INTERVAL x DAY counts as INTERVAL(x, DAY) too.
+    /// EXTRACT(year FROM x) is known without it.
     /// </summary>
     bool IsWordArgument(string function, int argument) => false;
 

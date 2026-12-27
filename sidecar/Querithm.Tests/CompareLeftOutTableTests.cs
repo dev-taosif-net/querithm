@@ -473,6 +473,9 @@ public class CompareLeftOutTableTests
     [Theory]
     [InlineData("doc", "SELECT a.id, t.doc.value('(/r/x)[1]', 'int') AS k FROM dbo.a JOIN dbo.t ON t.id = a.id", true)]
     [InlineData("total", "SELECT TOP 100 PERCENT total, a.id FROM dbo.a JOIN dbo.t ON t.id = a.id ORDER BY total", true)]
+    [InlineData("total", "SELECT a.id, x.v FROM dbo.a JOIN dbo.t ON t.id = a.id CROSS APPLY (VALUES (t.id), (t.total)) x(v)", true)]
+    [InlineData("item", "SELECT a.id, item.n FROM dbo.a JOIN dbo.t ON t.id = a.id CROSS APPLY (VALUES (a.id)) item(n)", false)]
+    [InlineData("xml", "SELECT a.id, (SELECT b.id FROM dbo.a AS b WHERE b.id = a.id FOR XML PATH('')) AS k FROM dbo.a JOIN dbo.t ON t.id = a.id", false)]
     [InlineData("year", "SELECT a.id, DATEPART(year, a.made) AS year FROM dbo.a JOIN dbo.t ON t.id = a.id", false)]
     [InlineData("category", "SELECT a.id, c.name FROM dbo.a JOIN dbo.t ON t.id = a.id JOIN dbo.category AS c ON c.id = t.id", false)]
     public void A_schema_bound_view_goes_back_only_where_its_new_form_reads_the_column(string column, string body, bool goesBack)

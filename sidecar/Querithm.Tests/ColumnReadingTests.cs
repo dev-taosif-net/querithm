@@ -120,6 +120,103 @@ public class ColumnReadingTests
     [InlineData("sqlite", "SELECT a.amount AS 'total' FROM a JOIN t ORDER BY total", false)]
     public void A_table_or_a_list_of_that_name_is_no_column(string engine, string body, bool? reads) => Assert.Equal(reads, Reads(Dialect(engine), "CREATE VIEW v AS " + body));
 
+    /// <summary>
+    /// The engines without a judge here: a view is put together from parts that read the column c ('r'), that do not though its name is in them
+    /// ('n'), or that give the name ('g', with what is read of it), so the right answer is known. {c} is the name, {w} the same as a bare word;
+    /// what stands behind '|' is the only names a part is for.
+    /// </summary>
+    static readonly Dictionary<string, (string Names, string[] First, string From, string[] Values, string[] Joins)> Parts = new()
+    {
+        ["mssql"] = ("total year date xml type value interval", ["", "", "DISTINCT ", "TOP 10 ", "TOP (10) PERCENT ", "TOP (5) WITH TIES "], "s.a JOIN s.t ON t.id = a.id",
+        [
+            "r t.{c}", "r [t].[{c}]", "r {c}", "r ABS({c})", "r t.{c}.value('(/r/x)[1]', 'int')", "r (SELECT MAX(x.v) FROM (VALUES (a.id), (t.{c})) AS x(v))", "r DATEADD(day, t.{c}, a.made)",
+            "r CONVERT(varchar(10), t.{c}, 120)", "r CASE WHEN t.{c} > 0 THEN 1 ELSE a.id END", "r (SELECT TOP 1 b.n FROM s.b WHERE b.k = t.{c})", "r SUM(a.id) OVER (PARTITION BY t.{c} ORDER BY a.id)",
+            "r STRING_AGG(a.n, ',') WITHIN GROUP (ORDER BY t.{c})", "r (a.id * 2) % (t.{c})", "n a.id", "n a.interval|total year date xml type value", "n 'x'", "n DATEPART({w}, a.made)|year", "n DATEDIFF({w}, a.made, a.sent)|year",
+            "n CONVERT({w}, a.made)|date xml", "n TRY_CONVERT([{w}], a.made)|date xml", "n TRY_CAST(a.n AS {w})|date xml", "n STUFF((SELECT ',' + b.n FROM s.b WHERE b.k = a.id FOR XML PATH('')), 1, 1, '')",
+            "n (SELECT b.n FROM s.b WHERE b.k = a.id FOR XML PATH(''), TYPE).query('.')", "n (SELECT b.n FROM s.b FOR JSON PATH)",
+        ],
+        [
+            "r CROSS APPLY (VALUES ('x', a.id), ('y', t.{c})) w(k, v)", "n CROSS APPLY (VALUES (a.id)) {c}(n)#{c}.n", "n CROSS APPLY t.doc.nodes('/r') AS {c}(n)#{c}.n.query('.')", "n JOIN s.{c} AS c ON c.id = a.id#c.id",
+            "n JOIN s.{c} ON s.{c}.id = a.id#{c}.id", "r JOIN s.b ON (b.k * 2) > (t.{c} + 1)", "r LEFT JOIN s.b ON ABS(b.k) = (t.{c})", "g CROSS APPLY OPENJSON(t.doc) WITH ({c} int '$.x') AS j#j.{c}",
+            "g CROSS APPLY (SELECT a.id * 2 AS {c}) q#q.{c}", "g CROSS APPLY (VALUES (a.id)) q({c})#q.{c}", "g CROSS APPLY STRING_SPLIT(t.tags, ',') AS q#q.{c}",
+        ]),
+        ["pg"] = ("total year date status value time", ["", "", "DISTINCT ", "DISTINCT ON (a.id) "], "a\n     JOIN t ON t.id = a.id",
+        [
+            "r t.{c}", "r {c}", "r sum(t.{c})", "r t.{c}::numeric", "r (a.made + '1 day'::interval * t.{c}::double precision)", "r ('1 day'::interval * {c})", "r ARRAY[a.id, t.{c}]", "r ARRAY[{c}, a.id]",
+            "r COALESCE(a.due, '1 day'::interval, t.{c})", "r (t.{c} ->> 'k'::text)", "r EXTRACT(year FROM t.{c})", "r EXTRACT(epoch FROM {c})", "r ( SELECT max(x.v) AS max\n           FROM ( VALUES (a.id), (t.{c})) x(v))",
+            "r sum(a.id) FILTER (WHERE a.k > '1 day'::interval AND t.{c} > 0)", "r GREATEST(a.made::timestamp with time zone, to_timestamp(t.{c}))", "r percentile_cont(0.5) WITHIN GROUP (ORDER BY (t.{c}))",
+            "r (a.id IS DISTINCT FROM t.{c})", "r (a.tags @> {c})", "r (a.id * 2) % (t.{c})", "n a.id", "n '1 day'::interval", "n EXTRACT({w} FROM a.made)|year", "n 'new'::s.{c}", "n a.k::{c}", "n a.made::timestamp with time zone",
+            "n make_interval({w} => 1)",
+        ],
+        [
+            "r CROSS JOIN LATERAL ( VALUES ('n'::text,a.id), ('t'::text,t.{c})) w(k, v)", "n CROSS JOIN LATERAL jsonb_array_elements(t.lines) {c}(v)#({c}.v ->> 'sku'::text)",
+            "n CROSS JOIN LATERAL unnest(t.tags) WITH ORDINALITY {c}(n, ord)#{c}.ord", "g CROSS JOIN LATERAL unnest(t.tags) WITH ORDINALITY u({c}, ord)#u.{c}", "g JOIN ( VALUES (1,2), (3,4)) w(id, {c}) ON w.id = a.id#w.{c}",
+            "g CROSS JOIN LATERAL jsonb_to_recordset(t.doc) w(id integer, {c} numeric)#w.{c}", "g JOIN ( SELECT b.id,\n            b.k::interval AS {c}\n           FROM b) q ON q.id = a.id#q.{c}", "n JOIN s.{c} c ON c.id = a.id#c.id",
+            "r JOIN b ON (b.k * 2) > (t.{c} + 1)", "g CROSS JOIN LATERAL json_each(t.doc) e#e.{c}",
+        ]),
+        ["mysql"] = ("total year day date", ["", "", "DISTINCT "], "`s`.`a` JOIN `s`.`t` ON (`t`.`id` = `a`.`id`)",
+        [
+            "r `t`.{c}", "r `s`.`t`.{c}", "r {c}", "r DATE_ADD(`a`.`made`, INTERVAL `t`.{c} DAY)", "r DATE_ADD(`a`.`made`, INTERVAL {c} DAY)", "r DATE_ADD(`a`.`made`, INTERVAL (`t`.{c} * 7) DAY)", "r DATE_ADD(`a`.`made`, INTERVAL -{c} DAY)",
+            "r INTERVAL({c}, 10, 100)", "r CONVERT(`t`.{c}, CHAR)", "r CONVERT({c}, CHAR)", "r CAST({c} AS SIGNED)", "r DATEDIFF({c}, NOW())", "r TIMESTAMPDIFF(MONTH, {c}, NOW())", "r (`a`.`id` * 2) DIV ({c})", "n `a`.`id`",
+            "n EXTRACT({w} FROM `a`.`made`)|year day", "n TIMESTAMPDIFF({w}, `a`.`made`, NOW())|year day", "n DATE_ADD(`a`.`made`, INTERVAL 1 {w})|year day", "n DATE_ADD(`a`.`made`, INTERVAL '1' {w})|year day",
+            "n DATE_ADD(`a`.`made`, INTERVAL `a`.`id` {w})|year day", "n CONVERT(`a`.`made`, {w})|date", "n CAST(`a`.`made` AS {w})|date", "n {w}(`a`.`made`)|year day date",
+        ],
+        [
+            "n JOIN `s`.{c} `c` ON (`c`.`id` = `a`.`id`)#`c`.`id`", "n JOIN `s`.{c} ON (`s`.{c}.`id` = `a`.`id`)#`s`.{c}.`id`", "r JOIN `s`.`b` ON ((`b`.`k` * 2) > (`t`.{c} + 1))", "r JOIN `s`.`b` ON (`b`.`k` * 2) > ({c} + 1)",
+            "g JOIN JSON_TABLE(`t`.`doc`, '$[*]' COLUMNS ({c} int PATH '$.x')) `j`#`j`.{c}", "g JOIN (SELECT `b`.`id` AS `id`, `b`.`k` AS {c} FROM `s`.`b`) `q`#`q`.{c}",
+        ]),
+    };
+
+    [Theory]
+    [InlineData("mssql")]
+    [InlineData("pg")]
+    [InlineData("mysql")]
+    public void The_answer_fits_how_the_view_was_put_together(string engine)
+    {
+        var (r, d, (columns, firsts, start, values, joins)) = (new Random(20261227), Dialect(engine), Parts[engine]);
+        var (reading, sure, wrong) = (0, 0, new List<string>());
+        for (var n = 0; n < 6000; n++)
+        {
+            var column = columns.Split(' ')[r.Next(columns.Split(' ').Length)];
+            string Pick(string[] from)
+            {
+                while (true)
+                    if (from[r.Next(from.Length)].Split('|') is var part && (part.Length == 1 || part[1].Split(' ').Contains(column))) return part[0];
+            }
+            var (reads, given, more) = (false, false, new List<string>());
+            var from = start;
+            for (var k = r.Next(3); k > 0; k--)
+            {
+                var join = Pick(joins).Split('#');
+                if (from.Contains(join[0][2..], StringComparison.Ordinal) || (join[0][0] != 'r' && more.Count > 0)) continue;
+                (reads, given) = (reads || join[0][0] == 'r', given || join[0][0] == 'g');
+                if (join.Length > 1) more.Add(join[1]);
+                from = engine == "mysql" ? $"({from}) {join[0][2..]}" : $"{from} {join[0][2..]}";
+            }
+            string Value(bool inList)
+            {
+                if (more.Count > 0 && r.Next(4) == 0) return more[0];
+                var part = Pick(values);
+                // Alone the name may be the one a join or the list gives: then only as the table's.
+                if ((given || !inList) && part.Contains("{c}", StringComparison.Ordinal) && part[0] == 'r' && !part.Contains("t.{c}", StringComparison.Ordinal) && !part.Contains("[t].", StringComparison.Ordinal) && !part.Contains("`t`.{c}", StringComparison.Ordinal))
+                    return Value(inList);
+                reads |= part[0] == 'r';
+                return part[2..];
+            }
+            var items = Enumerable.Range(0, r.Next(1, 4)).Select(_ => Value(true) + r.Next(5) switch { 0 => " AS {c}", 1 => " AS k", 2 when engine != "pg" => " {c}", _ => "" }).ToList();
+            var body = $"SELECT {firsts[r.Next(firsts.Length)]}{string.Join(", ", items)} FROM {from}";
+            if (r.Next(3) == 0) body += $" WHERE {Value(false)} > {Value(false)}";
+            if (r.Next(4) == 0) body += $" ORDER BY {Value(false)}";
+            body = body.Replace("{c}", engine == "mysql" ? $"`{column}`" : column, StringComparison.Ordinal).Replace("{w}", engine == "mysql" ? column.ToUpperInvariant() : column, StringComparison.Ordinal);
+            var said = Reads(d, "CREATE VIEW v AS " + body, column: column);
+            if (reads) reading++;
+            if (said == true) sure++;
+            if (said is { } any ? any && !reads : reads) wrong.Add($"{(reads ? "reads it, said it does not" : "does not, said it reads it")} ({column}): {body}");
+        }
+        Assert.True(wrong.Count == 0, $"{wrong.Count} of 6000, {reading} read it, {sure} surely said:\n{string.Join("\n", wrong.OrderBy(w => w.Length).Take(14))}");
+        Assert.True(sure > reading * 3 / 4, $"{reading} read it, {sure} surely said");
+    }
+
     static ISchemaCompareDialect Dialect(string engine) => engine switch
     {
         "mssql" => new SqlServerSchemaCompare(), "pg" => new PostgresSchemaCompare(), "mysql" => new MySqlSchemaCompare(), _ => new SqliteSchemaCompare(),
@@ -143,6 +240,16 @@ public class ColumnReadingTests
         Assert.False(Reads(new SqlServerSchemaCompare(), "CREATE FUNCTION s.v() RETURNS @r TABLE (id int, total int) AS BEGIN INSERT @r SELECT id, 1 FROM s.t; RETURN; END", ModuleKind.Function));
         Assert.True(Reads(new SqlServerSchemaCompare(), "CREATE FUNCTION s.v(@k int) RETURNS TABLE WITH SCHEMABINDING AS RETURN (SELECT id FROM s.t WHERE total = @k)", ModuleKind.Function));
         Assert.Null(Reads(new SqliteSchemaCompare(), "CREATE VIEW v AS SELECT id FROM t -- total"));
+        Assert.True(Reads(new PostgresSchemaCompare(), "CREATE VIEW v AS SELECT t.id FROM a JOIN t ON a.k IS NOT DISTINCT FROM total"));
+        // FROM json_each(…) has columns of its own: value may be one of them.
+        Assert.False(Reads(new SqliteSchemaCompare(), "CREATE VIEW v AS SELECT t.id, value FROM t, json_each(t.doc)", column: "value"));
+        Assert.True(Reads(new SqliteSchemaCompare(), "CREATE VIEW v AS SELECT t.id, t.value FROM t, json_each(t.doc)", column: "value"));
+        // UNPIVOT gives the names in front of FOR and behind it and reads those in its list; PIVOT is the other way round.
+        Assert.False(Reads(new SqlServerSchemaCompare(), "CREATE VIEW s.v AS SELECT u.total FROM s.t UNPIVOT (total FOR kind IN (net, gross)) u"));
+        Assert.True(Reads(new SqlServerSchemaCompare(), "CREATE VIEW s.v AS SELECT u.k FROM s.t UNPIVOT (n FOR k IN (net, total)) u"));
+        Assert.True(Reads(new SqlServerSchemaCompare(), "CREATE VIEW s.v AS SELECT p.x FROM s.t PIVOT (SUM(n) FOR total IN ([x], [y])) p"));
+        Assert.False(Reads(new SqlServerSchemaCompare(), "CREATE FUNCTION s.v() RETURNS @r TABLE ([id] [int], [total] [int]) AS BEGIN INSERT @r SELECT id, 1 FROM s.t; RETURN; END", ModuleKind.Function));
+        Assert.True(Reads(new SqlServerSchemaCompare(), "CREATE FUNCTION s.v() RETURNS TABLE WITH SCHEMABINDING AS RETURN (SELECT id, total FROM s.t GROUP BY id, total HAVING COUNT(*) > 1)", ModuleKind.Function));
     }
 
     /// <summary>
@@ -151,8 +258,8 @@ public class ColumnReadingTests
     [Fact]
     public void Sqlite_agrees_on_random_views()
     {
-        using var with = Open("CREATE TABLE a (id INTEGER, amount INTEGER); CREATE TABLE total (id INTEGER, name TEXT); CREATE TABLE t (id INTEGER, total INTEGER)");
-        using var without = Open("CREATE TABLE a (id INTEGER, amount INTEGER); CREATE TABLE total (id INTEGER, name TEXT); CREATE TABLE t (id INTEGER)");
+        using var with = Open("CREATE TABLE a (id INTEGER, amount INTEGER, interval INTEGER); CREATE TABLE total (id INTEGER, name TEXT); CREATE TABLE t (id INTEGER, total INTEGER)");
+        using var without = Open("CREATE TABLE a (id INTEGER, amount INTEGER, interval INTEGER); CREATE TABLE total (id INTEGER, name TEXT); CREATE TABLE t (id INTEGER)");
         var (r, d) = (new Random(20261227), new SqliteSchemaCompare());
         var (valid, sure, doubt, wrong) = (0, 0, 0, new List<string>());
         for (var i = 0; i < 6000; i++)
@@ -199,7 +306,7 @@ public class ColumnReadingTests
     static string Select(Random r, int depth, bool top = false)
     {
         var alias = r.Next(3) switch { 0 => "", 1 => " u", _ => " AS u" };
-        var (with, from) = (depth > 0 ? r.Next(12) : 11) switch
+        var (with, from) = (depth > 0 ? r.Next(15) : 14) switch
         {
             0 => ($"WITH c AS ({Select(r, depth - 1)}) ", "c JOIN t" + alias),
             1 => ("WITH c(id, total) AS (SELECT id, amount FROM a) ", "c JOIN t" + alias),
@@ -209,13 +316,18 @@ public class ColumnReadingTests
             5 => ("", $"(a JOIN t{alias}), total AS n"),
             6 => ("", $"total JOIN t{alias} ON total.id IS NOT DISTINCT FROM {(alias == "" ? "t" : "u")}.id, a"),
             7 => ($"WITH total AS (SELECT id, amount FROM a) ", $"total, t{alias}"),
+            8 => ("", $"a JOIN t{alias} ON (a.amount * 2) > (total + 1)"),
+            9 => ("", $"a JOIN t{alias} ON abs(a.amount) = (a.id) AND (a.id) IN (total, 1)"),
+            10 => ("", $"a JOIN t{alias} JOIN json_each('[1]') AS total"),
             _ => ("", r.Next(2) == 0 ? $"a JOIN t{alias}" : $"t{alias}, a"),
         };
-        string Expr(int d) => (d > 0 ? r.Next(18) : r.Next(10)) switch
+        string Expr(int d) => (d > 0 ? r.Next(22) : r.Next(11)) switch
         {
             0 or 1 or 2 => "total", 3 => alias == "" ? "t.total" : "u.total", 4 => "a.amount", 5 => "amount", 6 => from[0] is 'c' or '(' ? (from[0] == 'c' ? "c.total" : "s.total") : "a.id", 7 => "1", 8 => "'x'", 9 => from.Contains("total", StringComparison.Ordinal) ? "total.id" : "a.id",
+            10 => from.Contains("a ", StringComparison.Ordinal) || from.EndsWith(", a", StringComparison.Ordinal) ? "interval" : "3",
+            18 => $"(SELECT max(column1) FROM (VALUES ({Expr(d - 1)}), ({Expr(0)})))", 19 => $"{Expr(0)} GLOB {Expr(0)}", 20 => $"({Expr(d - 1)}) * ({Expr(0)})",
             16 => $"{Expr(d - 1)} IS DISTINCT FROM {Expr(d - 1)}", 17 => $"count(*) FILTER (WHERE {Expr(d - 1)} > 0)",
-            10 => $"coalesce({Expr(d - 1)}, {Expr(d - 1)})", 11 => $"CASE WHEN {Expr(d - 1)} > 0 THEN {Expr(d - 1)} ELSE {Expr(d - 1)} END", 12 => $"CAST({Expr(d - 1)} AS total)", 13 => $"{Expr(d - 1)} + {Expr(d - 1)}",
+            21 => $"coalesce({Expr(d - 1)}, {Expr(d - 1)})", 11 => $"CASE WHEN {Expr(d - 1)} > 0 THEN {Expr(d - 1)} ELSE {Expr(d - 1)} END", 12 => $"CAST({Expr(d - 1)} AS total)", 13 => $"{Expr(d - 1)} + {Expr(d - 1)}",
             14 => $"({Expr(d - 1)})", 15 => $"(SELECT max({Expr(0)}) FROM {(r.Next(2) == 0 ? "t" : "a")})", _ => $"abs({Expr(d - 1)})",
         };
         string Item() => Expr(2) + r.Next(7) switch { 0 or 1 => " AS total", 2 => " total", 3 => " AS k", 4 => " k", 5 => " AS 'total'", _ => "" };
