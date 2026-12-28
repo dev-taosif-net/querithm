@@ -18,14 +18,14 @@ One session does one row of §11, in order. Each session starts with this prompt
 Every session:
 
 1. **Starts** by reading §3 (decisions), §4 (design), its own row and block in §11, and the state table at the end of §11.
-2. **Works** on its own branch `redis/sN-name` from `dev`, in vertical slices (CLAUDE.md §5), tests with the code.
+2. **Works** on the one branch `redis/d9` (the owner's choice, 2026-12-28), in vertical slices (CLAUDE.md §5), tests with the code.
 3. **Ends** with the gate of CLAUDE.md §5, `/review-fix`, the docs of §13, open work written to [OPEN-ITEMS](../OPEN-ITEMS.md), and
    its row in the state table filled in: branch, date, what ran, what was not run and why. The next session continues from that table alone.
 4. **Merges** into `dev` only when the owner says so. The engine stays hidden behind `dev.engines` until session 14.
 
 If a session is too large, split it at a point where the tests pass, and write into the state table where it stopped.
 
-**The spike** is committed on the branch `redis/s0-spike` (never merged, not pushed), folder `spike/redis-s0`: a small RESP3 client, 18 test
+**The spike** is in the folder `spike/redis-s0` of `redis/d9` (merged there from `redis/s0-spike`). It is throwaway code, no part of the app; whether it goes to `dev` too is asked before that merge: a small RESP3 client, 18 test
 modes, a script for the three servers, and in `results/` what every mode printed.
 
 ## 2. What the first version does
@@ -327,11 +327,11 @@ Every row gets a test with a fake server, which also proves that each write arri
 Compile-checked tables fail by themselves. These do not and must be read by hand: every `Partial<Record<Engine|Dialect, …>>` and every
 `dialect ===` or `engine ===` test (`git grep` for both).
 
-## 10. Spike S0 (done 2026-12-28, never merged)
+## 10. Spike S0 (done 2026-12-28)
 
 Run on throwaway containers of Redis 8.12.2 (TLS, ACL users), Redis 6.2.24 (plain, password) and Valkey 9.2.2 (plain, no password), on a laptop that also ran
 two SQL Server containers: the times are of one computer without a network and only show the size of things. §12 is measured in session 12. The number is the
-question in `spike/redis-s0/Program.cs`; what each mode printed is in `spike/redis-s0/results/` on the branch `redis/s0-spike`.
+question in `spike/redis-s0/Program.cs`; what each mode printed is in `spike/redis-s0/results/`.
 
 | # | Mode | Question | Answer (all three servers unless named) |
 |---|---|---|---|
@@ -381,7 +381,7 @@ until session 7 has filled its tables. That is why sessions 6 and 7 share one br
 
 ### Details per session
 
-**1 · S0.** Done; §10. `servers.sh` on the spike's branch makes and removes only containers named `qrm-s0-*`.
+**1 · S0.** Done; §10. `spike/redis-s0/servers.sh` makes and removes only containers named `qrm-s0-*`.
 
 **2 · P.** Useful alone: it finds where "every dialect is SQL" is assumed. List the places first (§9's `git grep`, `complete.ts`, `runnable.ts`,
 `editorActions.ts`, `nameChecks.ts`, snippets, ER diagram, `tree.ts`), then put one trait in front of them. Test with a made-up trait value, not a fake engine.
@@ -421,7 +421,7 @@ a command, secrets in every redaction form.
 
 | Session | State | Branch | Evidence |
 |---|---|---|---|
-| 1 · S0 | **Done 2026-12-28** | `redis/s0-spike` (never merged, not pushed), answers on `redis/s0-answers` | §10; the gate of D1 held on the three servers. Not run: the fallback driver, a slow network, macOS, LFU eviction. New question for the owner: R10 |
+| 1 · S0 | **Done 2026-12-28** | `redis/d9` (from `redis/s0-spike` and `redis/s0-answers`; not pushed) | §10; the gate of D1 held on the three servers. Not run: the fallback driver, a slow network, macOS, LFU eviction. New question for the owner: R10 |
 | 2 – 14 | Not started | – | – |
 
 ## 12. Performance targets
