@@ -3,6 +3,11 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Left by dragging a database into the editor (2026-12-28)
+
+- **2026-12-28 · Object Explorer, auto-hide · a refused drag leaves the panel deaf to the mouse (older; found by a review, read in the code, not reproduced).** Alt-drag of a table whose columns are not read yet is cancelled ([Explorer.tsx:445](../src/explorer/Explorer.tsx#L445)), but the host still turns the panel's pointer events off ([ExplorerHost.tsx:133](../src/explorer/ExplorerHost.tsx#L133)), and a cancelled drag sends no `dragend` to turn them on again. Next: return early there when `e.defaultPrevented`, with a case in `ExplorerHost.test.tsx` that cancels the drag and checks the panel still takes the mouse.
+- **2026-12-28 · Object Explorer · a database name is inserted by mouse only.** Ctrl+Enter on a database row does nothing and its menu has no "Insert name", unlike tables and columns; Ctrl+C copies the name without quotes. Next: ask the owner, then add both ([Explorer.tsx:536](../src/explorer/Explorer.tsx#L536), `dbMenu` in [menus.ts](../src/explorer/menus.ts#L317)) with a test per engine.
+
 ## Left by the right-click menus (2026-12-28)
 
 - **2026-12-28 · Results grid, webview · the new menus were not seen in the installed app, nor on a touch screen.** Unit tests and headless Chrome cover them ([smoke-context-menu.mjs](../scripts/bench/smoke-context-menu.mjs)); WebView2 on Windows, WKWebView and WebKitGTK were not tried. Only a real device shows two things: that the Menu key with nothing selected opens nothing, and what a long press does: Glide opens the menu by itself only on the cell under the cursor or a selected column, elsewhere it extends the selection, and on a row number it may drop the row again ([ResultGrid.tsx](../src/results/ResultGrid.tsx), `onMenuKey` and `onCellContextMenu`). Next: try both in a packaged build on Windows with a touch screen, and a right-click on macOS and Linux.

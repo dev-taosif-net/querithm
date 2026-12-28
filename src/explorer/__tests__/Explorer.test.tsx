@@ -1037,6 +1037,26 @@ describe("Explorer drag and drop", () => {
     click("Columns");
     expect(drag(item("Id, int NOT NULL"))).toBe("Id");
   });
+
+  it.each<[Engine, string, string]>([
+    ["mssql", "AppDb", "[My-Db]"],
+    ["pg", '"AppDb"', '"My-Db"'],
+    ["sqlite", "AppDb", '"My-Db"'],
+    ["mySql", "AppDb", "`My-Db`"],
+    ["duckDb", "AppDb", '"My-Db"'],
+    ["oracle", '"AppDb"', '"My-Db"'],
+    ["tiDb", "AppDb", "`My-Db`"],
+    ["clickHouse", "AppDb", "`My-Db`"],
+    ["cockroachDb", '"AppDb"', '"My-Db"'],
+    ["cassandra", '"AppDb"', '"My-Db"'],
+  ])("a %s database drags its name, delimited where the engine needs it", (engine, plain, delimited) => {
+    seed(engine, { dbs: [{ name: "AppDb" }, { name: "My-Db" }] });
+    render(<Explorer />);
+    const row = item(/^(Database|Keyspace) AppDb/);
+    expect(row.draggable).toBe(true);
+    expect(drag(row)).toBe(plain);
+    expect(drag(item(/^(Database|Keyspace) My-Db/))).toBe(delimited);
+  });
 });
 
 it("a Cassandra type whose fields were not read yet gives its name at once, by Alt-drag and by Ctrl+Alt+Enter", () => {

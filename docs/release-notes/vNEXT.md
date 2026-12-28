@@ -126,6 +126,7 @@ Activity monitor
 
 Object Explorer and status bar
 
+- **You can now drag a database from the Object Explorer into the editor** to insert its name, as with a table. Before, only tables, columns and similar items could be dragged.
 - **The first entry of a table's menu now names the number of rows it really asks for**: "Select top 100" on SQLite, MySQL, TiDB, DuckDB and ClickHouse. It said 1000.
 - **A new button in the status bar turns the selection bar on and off**, left of "Engine ready". It is the same setting as Settings › Editor › Show selection actions.
 - **In a narrow window the connection's name stays readable longer**: the server address is shortened first, and a long name now ends in "…". Point at it to read it whole.

@@ -430,7 +430,7 @@ export function Explorer() {
         e.dataTransfer.setData(r.t === "group" ? MIME_GROUP : MIME_PROFILE, r.t === "group" ? r.name : r.profileId);
         return;
       }
-      const engine = r.t === "obj" || r.t === "sub" ? useProfiles.getState().byId(r.profileId)?.engine : r.t === "leaf" && r.profileId ? useProfiles.getState().byId(r.profileId)?.engine : undefined;
+      const engine = r.t === "obj" || r.t === "sub" || r.t === "db" ? useProfiles.getState().byId(r.profileId)?.engine : r.t === "leaf" && r.profileId ? useProfiles.getState().byId(r.profileId)?.engine : undefined;
       let text = "";
       if (r.t === "obj" && e.altKey && detailsPending(r.obj) && !hasFields(r.obj, engine)) {
         // A drag cannot wait: its columns are read now, for the next one.
@@ -439,6 +439,7 @@ export function Explorer() {
       } else if (r.t === "obj") text = r.obj.kind === "dbLink" ? dbLinkRef(r.obj.name, engine) : e.altKey ? columnList(r.obj, engine) : qualified(r.obj, engine);
       else if (r.t === "linkedTable") text = linkedFourPartName(r.serverName, r.catalog, r.table.schema, r.table.name);
       else if (r.t === "sub" && r.sub === "columns") text = columnList(r.obj, engine);
+      else if (r.t === "db") text = qualified({ schema: "", name: r.db }, engine);
       else if (r.t === "leaf" && r.drag) text = r.drag;
       if (text) e.dataTransfer.setData("text/plain", text);
       else e.preventDefault();
@@ -1244,7 +1245,7 @@ const Row = memo(function Row({ row: r, index: i, selected, focused, fresh, drag
     <span aria-hidden className="w-3 shrink-0" />
   );
   const reorderable = view.canReorder && (r.t === "group" || r.t === "server");
-  const draggable = reorderable || r.t === "obj" || r.t === "linkedTable" || (r.t === "leaf" && !!r.drag) || (r.t === "sub" && r.sub === "columns");
+  const draggable = reorderable || r.t === "db" || r.t === "obj" || r.t === "linkedTable" || (r.t === "leaf" && !!r.drag) || (r.t === "sub" && r.sub === "columns");
   return (
     <div
       {...common}

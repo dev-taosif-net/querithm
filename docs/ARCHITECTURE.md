@@ -2034,8 +2034,8 @@ CALL, ENABLE / DISABLE — insert / copy, analyze, tools, Refresh "db"), and sho
 take with the reason (Debug on SQL Server, Rename on a synonym, server tools while not connected,
 ENABLE / DISABLE of a PostgreSQL trigger on a view). Script tabs are titled by the verb ("DROP
 dbo.Orders.sql"). Drag a table inserts `schema.name`, Alt-drag (or Ctrl+Alt+Enter, or dragging its
-Columns folder) a column list, a column its name. When the server row of a deep row scrolls away, one
-sticky row shows the path ("⛨ PROD Primary Billing › SalesDB › Tables"). Servers are ordered Local →
+Columns folder) a column list, a column its name, a database its name (quoted where the
+engine needs it). When the server row of a deep row scrolls away, one sticky row shows the path ("⛨ PROD Primary Billing › SalesDB › Tables"). Servers are ordered Local →
 Dev → Test → Staging → Prod, pinned first within an environment, and are never reordered by state;
 "Group by environment" puts them under collapsible environment rows. "Show groups" (⋯ menu, on by default) puts servers in a
 connection group under a group row first (groups A–Z, a folder icon, the server and Production counts, no colour), then
