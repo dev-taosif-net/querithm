@@ -182,6 +182,15 @@ public class SnippetTests
         Assert.DoesNotContain("${", text);
     }
 
+    /// <summary>A snippet of one statement leaves the closing <c>;</c> to the user, who mostly goes on with it (owner, 2026-12-28); a block, a script and what is put around a selection keep theirs.</summary>
+    [Fact]
+    public void A_built_in_of_one_statement_does_not_end_in_a_semicolon()
+    {
+        var one = BuiltInSnippets.All.Where(s => s.Tags.Contains("query") || s.Tags.Contains("dml")).ToArray();
+        Assert.Equal(["cte", "cte", "fetchf", "mergeinto", "sell", "selt", "updw", "upsert"], one.Select(s => s.Prefix).Order(StringComparer.Ordinal));
+        Assert.All(one, s => Assert.DoesNotContain(';', s.Body));
+    }
+
     // ------------------------------------------------------------------ surround with (completion Phase 2 slice 6)
 
     /// <summary>The snippet as the editor inserts it around <paramref name="selection"/> (surround.ts lays the lines out; here one line).</summary>

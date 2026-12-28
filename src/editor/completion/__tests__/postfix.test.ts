@@ -66,7 +66,7 @@ describe.each(DIALECTS)("%s", (d) => {
   it("a table's name that is the whole statement becomes a SELECT", () => {
     const name = `${SCHEMA[d].toLowerCase()}.orders`;
     expect(offered(d, "orders.|")).toEqual(["count", "select"]);
-    expect(words(d, `SELECT 1;\n${name}.sel|`).get("select")).toBe(`SELECT 1;\nSELECT *\nFROM ${name};`);
+    expect(words(d, `SELECT 1;\n${name}.sel|`).get("select")).toBe(`SELECT 1;\nSELECT *\nFROM ${name}`);
     expect(words(d, `${name}.count|;\nSELECT 1`).get("count")).toBe(`SELECT COUNT(*)\nFROM ${name};\nSELECT 1`);
     expect(offered(d, "nowhere.|")).toEqual([]);
     expect(offered(d, "SELECT * FROM orders JOIN orders.|")).toEqual([]);
@@ -111,7 +111,7 @@ describe.each(DIALECTS)("%s", (d) => {
 describe("postfix", () => {
   it("SQL Server: a table's name on a new line after a finished statement, which needs no `;`", () => {
     for (const before of ["SELECT 1\n", "SELECT * FROM orders\n", "SELECT * FROM orders o WHERE id = 1\n\n", "EXEC dbo.p 'x'\n", "SELECT COUNT(*) FROM orders WHERE id IN (1)\n", "SET @x = @y\n", "SELECT 1 AS [a]\n", "BEGIN\n"])
-      expect(words("tsql", `${before}dbo.orders.sel|`).get("select"), before).toBe(`${before}SELECT *\nFROM dbo.orders;`);
+      expect(words("tsql", `${before}dbo.orders.sel|`).get("select"), before).toBe(`${before}SELECT *\nFROM dbo.orders`);
     // Not certain: the statement goes on, or the name is on its line.
     for (const before of ["SELECT * FROM orders JOIN\n", "SELECT * FROM\n", "SELECT id,\n", "SELECT id +\n", "MERGE orders USING\n", "SELECT * FROM orders o CROSS APPLY\n", "SELECT 1 ", "SET NOCOUNT ON\n", "SELECT *\n"])
       expect(offered("tsql", `${before}dbo.orders.sel|`), before).not.toContain("select");

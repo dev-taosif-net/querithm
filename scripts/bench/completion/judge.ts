@@ -59,6 +59,9 @@ export function expandSnippet(snippet: string): Inserted {
 
 export const inserted = (row: ListRow): Inserted => (row.isSnippet ? expandSnippet(row.insertText) : { text: row.insertText, stop: -1, closersOnly: true, fields: 0 });
 
+/** What the list says of a statement template (complete.ts statementTemplates). */
+export const STATEMENT_TEMPLATE = "statement template";
+
 // ---- comparing it with the query ----
 
 /** A row that gives what the query needs at a word. */
@@ -149,6 +152,8 @@ export class Judge {
   match(row: ListRow, w: Word, at?: Typed): Match | null {
     // One that rewrites what stands before the word gives the query another text than its own.
     if (row.pickColumns || !row.insertText || row.replaceFrom !== undefined) return null;
+    // A whole statement's frame is no right row (§14 #43), also where the query happens to start as it does.
+    if (row.detail === STATEMENT_TEMPLATE) return null;
     if (row.adds) return at && this.misplaced(row, at) ? null : this.matchForeign(row, row.adds.text, w);
     const ins = inserted(row);
     const T = this.lex(ins.text);

@@ -116,7 +116,7 @@ function postfixed(engine: ServerEngine): string[] {
     for (const row of postfixRows(complete({ text, offset, dialect: d, schema: idx }), d, (k) => k)) {
       if (not.includes(row.label)) continue;
       const filled = expandSnippet(row.insertText).text.replace("BETWEEN low AND high", "BETWEEN 1 AND 9").replace("IN ()", "IN (1)");
-      out.add((text.slice(0, row.replaceFrom) + filled + text.slice(offset)).replace(/;$/, ""));
+      out.add(text.slice(0, row.replaceFrom) + filled + text.slice(offset));
     }
   }
   return [...out];

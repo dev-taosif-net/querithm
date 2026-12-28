@@ -247,13 +247,13 @@ const RULES: Record<Dialect, CompletionRules> = pgFamily({
   tsql: {
     plainName: /^[A-Za-z_#@][A-Za-z0-9_@#$]*$/,
     qualifyScalarFunctions: true,
-    call: { label: "EXEC …", insertText: "EXEC ${1:procedure_name} $0;", filter: "EXEC", match: ["EXEC", "EXECUTE"] },
+    call: { label: "EXEC …", insertText: "EXEC ${1:procedure_name} $0", filter: "EXEC", match: ["EXEC", "EXECUTE"] },
     namedArguments: "assign",
   },
   pg: {
     plainName: DIALECTS.pg.regularIdentifier,
     qualifyScalarFunctions: false,
-    call: { label: "CALL …", insertText: "CALL ${1:procedure_name}($0);", filter: "CALL", match: ["CALL"] },
+    call: { label: "CALL …", insertText: "CALL ${1:procedure_name}($0)", filter: "CALL", match: ["CALL"] },
     namedArguments: "arrow",
   },
   sqlite: {
@@ -266,7 +266,7 @@ const RULES: Record<Dialect, CompletionRules> = pgFamily({
     // User variables (`@x`, `@@x`) are inserted as written.
     plainName: /^@{0,2}[A-Za-z_$][A-Za-z0-9_$]*$/,
     qualifyScalarFunctions: false,
-    call: { label: "CALL …", insertText: "CALL ${1:procedure_name}($0);", filter: "CALL", match: ["CALL"] },
+    call: { label: "CALL …", insertText: "CALL ${1:procedure_name}($0)", filter: "CALL", match: ["CALL"] },
     namedArguments: null,
   },
   duckDb: {
@@ -1455,11 +1455,11 @@ class Builder {
     if (word && word.end !== at + ctx.prefix.length) return undefined; // inside a longer word
     const next = word ? dot + 2 : dot + 1;
     const start = T[o.from].start;
-    const result = (uses: Postfix["uses"], ended?: boolean): Postfix | undefined =>
-      (uses.length ? { start: start + base, operand: text.slice(start, T[dot].start), uses, ...(ended ? { ended } : {}) } : undefined);
+    const result = (uses: Postfix["uses"]): Postfix | undefined =>
+      (uses.length ? { start: start + base, operand: text.slice(start, T[dot].start), uses } : undefined);
     if (o.kind === "variable" && ctx.tablesInScope.some((t) => this.relKey(t.name) === this.relKey(o.parts[0].value))) return undefined;
     if (o.kind !== "name") return result(usesOf(T, o, next, ctx.clause, dialect));
-    if (!ctx.body && this.wholeStatement(T, o.from, next, word?.end ?? at, text)) return this.namesTable(o.parts) ? result(["select", "countrows"], isPunct(T[next], ";")) : undefined;
+    if (!ctx.body && this.wholeStatement(T, o.from, next, word?.end ?? at, text)) return this.namesTable(o.parts) ? result(["select", "countrows"]) : undefined;
     const column = this.columnNamed(o.parts);
     return column && result(usesOf(T, o, next, ctx.clause, dialect, column === "alias"));
   }
@@ -2028,6 +2028,7 @@ class Builder {
    * Statement templates, offered only while the prefix starts one of their words (`ins` → INSERT…, never `t` or `u`
    * matching inside EXECUTE). The filter text is that word, not the prefix itself: a filter equal to the prefix gave
    * Monaco a perfect score and put the templates above a column the user was typing mid-statement.
+   * None ends in a `;`: the statement mostly goes on after it (owner, 2026-12-28).
    * `only`: the words that can start one here (a CQL batch takes nothing but writes).
    */
   private statementTemplates(only?: readonly string[]): void {
@@ -2038,13 +2039,13 @@ class Builder {
       if (word === undefined) return;
       this.cands.push({ label, kind: "snippet", detail: "statement template", insertText, isSnippet: true, filterText: word, group: 0, match });
     };
-    add("INSERT INTO … VALUES …", "INSERT INTO ${1:table} (${2:columns})\nVALUES ($0);", ["INSERT", "INSERT INTO", "ins"]);
-    add("UPDATE … SET … WHERE …", "UPDATE ${1:table}\nSET ${2:column} = ${3:value}\nWHERE $0;", ["UPDATE", "upd"]);
+    add("INSERT INTO … VALUES …", "INSERT INTO ${1:table} (${2:columns})\nVALUES ($0)", ["INSERT", "INSERT INTO", "ins"]);
+    add("UPDATE … SET … WHERE …", "UPDATE ${1:table}\nSET ${2:column} = ${3:value}\nWHERE $0", ["UPDATE", "upd"]);
     const call = RULES[this.dialect].call;
     if (call) add(call.label, call.insertText, call.match);
-    add("ALTER TABLE …", "ALTER TABLE ${1:table_name} $0;", ["ALTER", "ALTER TABLE", "alt"]);
-    add("SELECT … FROM …", "SELECT * FROM $0;", ["SELECT", "ssf"]);
-    add("DELETE FROM … WHERE …", "DELETE FROM ${1:table_name} WHERE $0;", ["DELETE", "del"]);
+    add("ALTER TABLE …", "ALTER TABLE ${1:table_name} $0", ["ALTER", "ALTER TABLE", "alt"]);
+    add("SELECT … FROM …", "SELECT * FROM $0", ["SELECT", "ssf"]);
+    add("DELETE FROM … WHERE …", "DELETE FROM ${1:table_name} WHERE $0", ["DELETE", "del"]);
   }
 
   private expression(clause: string): void {

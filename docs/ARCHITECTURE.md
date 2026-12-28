@@ -1760,7 +1760,9 @@ scope, a variable (SQL Server, MySQL), a call or a group, `.` and a word rewrite
 `isnull` `notnull` `in` `between` `like`, `coalesce` `cast`, `desc` — each only where the tokens around it let the result
 stand (an aggregate in a select list, HAVING or the query's ORDER BY; a condition after WHERE, ON, HAVING, AND, OR, NOT or
 a searched CASE's WHEN); after a table's name that is a whole statement (after `;` or GO, on SQL Server also on a new line where the statement
-before cannot go on), `select` and `count`. Not with several cursors. Their rows sort below every
+before cannot go on), `select` and `count`. Neither these two, nor a statement template, nor a built-in snippet of one statement
+ends in a `;` (owner, 2026-12-28): what follows mostly belongs to the statement; `swcte` keeps its own, because `surround.ts` takes the
+selection's away. Not with several cursors. Their rows sort below every
 other row, and a list shows them only once tier 2 has answered for the word (or is not asked), so Tab never takes one
 while a real name is on its way. After `f(x).` nothing else is listed and tier 2 is not asked. Joins (tier 1 alone): `joinGraph.ts` keeps one graph per schema, worked out
 ahead, of the declared foreign keys and the links the names say (`customer_id` → customers.id, singular or plural,

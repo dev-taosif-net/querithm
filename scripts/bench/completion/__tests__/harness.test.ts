@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { getSuggestionComparator } from "monaco-editor/esm/vs/editor/contrib/suggest/browser/suggest.js";
 import type { ListRow } from "../../../../src/editor/completion/list";
 import type { CompletionItem, Dialect } from "../../../../src/ipc/contract";
+import { complete } from "../../../../src/editor/completion/complete";
 import { readCorpus, type EngineCorpus } from "../corpus";
 import { parseQueries } from "../corpusFile";
 import { following, keywordProblem } from "../grammar";
@@ -165,7 +166,14 @@ describe("the right row", () => {
 
   it("is not a template whose other words the query does not have", () => {
     const { judge, w } = at("SELECT o.id FROM orders o", "SELECT");
-    expect(judge.match(row("snippet", "SELECT … FROM …", "SELECT * FROM $0;", true), w)).toBeNull();
+    expect(judge.match(row("snippet", "SELECT … FROM …", "SELECT * FROM $0", true), w)).toBeNull();
+    expect(judge.match(row("keyword", "SELECT"), w)).not.toBeNull();
+  });
+
+  it("is not a statement template, also where the query starts as it does", () => {
+    const { judge, w } = at("SELECT * FROM orders", "SELECT");
+    const offered = complete({ text: "sele", offset: 4, dialect: "pg", engine: "pg", schema: null }).items.find((i) => i.label === "SELECT … FROM …")!;
+    expect(judge.match({ ...row("snippet", offered.label, offered.insertText, true), detail: offered.detail }, w)).toBeNull();
     expect(judge.match(row("keyword", "SELECT"), w)).not.toBeNull();
   });
 });
@@ -278,7 +286,7 @@ describe("wrong insertions", () => {
     const nested = at("SELECT x.id FROM (SELECT id FROM orders) x", "SELECT", 1);
     expect(nested.judge.problem(row("table", "customers", "customers cus"), nested.w, true)).toBeNull();
     const body = at("WITH gone AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM gone", "DELETE");
-    expect(body.judge.problem(row("snippet", "DELETE FROM …", "DELETE FROM ${1:t} WHERE $0;", true), body.w, true)).toBeNull();
+    expect(body.judge.problem(row("snippet", "DELETE FROM …", "DELETE FROM ${1:t} WHERE $0", true), body.w, true)).toBeNull();
     expect(body.judge.problem(row("func", "date", "date($0)", true), body.w, true)).toBe("a name where a statement starts");
     const lateral = at("SELECT x.id FROM orders o, LATERAL (SELECT id FROM customers) x", "SELECT", 1);
     expect(lateral.judge.problem(row("table", "customers", "customers cus"), lateral.w, true)).toBe("a table where a query goes");

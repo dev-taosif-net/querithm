@@ -22,8 +22,6 @@ export interface Postfix {
   start: number;
   operand: string;
   uses: PostfixWord[];
-  /** The statement ends with its `;` after the cursor already. */
-  ended?: boolean;
 }
 
 export type PostfixWord = "sum" | "avg" | "min" | "max" | "count" | "isnull" | "notnull" | "in" | "between" | "like" | "cast" | "coalesce" | "desc" | "select" | "countrows";
@@ -209,7 +207,7 @@ const CAST_TYPE: Record<Dialect, string> = {
 
 /** One postfix word's result as a Monaco snippet, the operand literal in it; keywords through `kw` (the user's case). */
 export function postfixBody(word: PostfixWord, p: Postfix, dialect: Dialect, kw: (keyword: string) => string): string {
-  const x = escapeSnippetText(p.operand), end = p.ended ? "" : ";";
+  const x = escapeSnippetText(p.operand);
   switch (word) {
     case "isnull": return `${x} ${kw("IS NULL")}`;
     case "notnull": return `${x} ${kw("IS NOT NULL")}`;
@@ -219,8 +217,8 @@ export function postfixBody(word: PostfixWord, p: Postfix, dialect: Dialect, kw:
     case "cast": return `CAST(${x} ${kw("AS")} \${1:${CAST_TYPE[dialect]}})`;
     case "coalesce": return `COALESCE(${x}, \${1:0})`;
     case "desc": return `${x} ${kw("DESC")}`;
-    case "select": return `${kw("SELECT")} \${1:*}\n${kw("FROM")} ${x}${end}`;
-    case "countrows": return `${kw("SELECT")} COUNT(*)\n${kw("FROM")} ${x}${end}`;
+    case "select": return `${kw("SELECT")} \${1:*}\n${kw("FROM")} ${x}`;
+    case "countrows": return `${kw("SELECT")} COUNT(*)\n${kw("FROM")} ${x}`;
     default: return `${word.toUpperCase()}(${x})`;
   }
 }

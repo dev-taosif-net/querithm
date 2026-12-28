@@ -200,17 +200,26 @@ describe("completion: DML clauses (review regressions)", () => {
     });
     it(`${d}: statement templates exit snippet mode at $0 so highlights do not linger`, () => {
       const sel = run("sele|", d).find((i) => i.label === "SELECT … FROM …");
-      expect(sel?.insertText).toBe("SELECT * FROM $0;");
+      expect(sel?.insertText).toBe("SELECT * FROM $0");
       const del = run("del|", d).find((i) => i.label === "DELETE FROM … WHERE …");
-      expect(del?.insertText).toBe("DELETE FROM ${1:table_name} WHERE $0;");
+      expect(del?.insertText).toBe("DELETE FROM ${1:table_name} WHERE $0");
       const upd = run("upd|", d).find((i) => i.label === "UPDATE … SET … WHERE …");
-      expect(upd?.insertText).toBe("UPDATE ${1:table}\nSET ${2:column} = ${3:value}\nWHERE $0;");
+      expect(upd?.insertText).toBe("UPDATE ${1:table}\nSET ${2:column} = ${3:value}\nWHERE $0");
       const ins = run("ins|", d).find((i) => i.label === "INSERT INTO … VALUES …");
-      expect(ins?.insertText).toBe("INSERT INTO ${1:table} (${2:columns})\nVALUES ($0);");
+      expect(ins?.insertText).toBe("INSERT INTO ${1:table} (${2:columns})\nVALUES ($0)");
       const alt = run("alt|", d).find((i) => i.label === "ALTER TABLE …");
-      expect(alt?.insertText).toBe("ALTER TABLE ${1:table_name} $0;");
+      expect(alt?.insertText).toBe("ALTER TABLE ${1:table_name} $0");
     });
   }
+  it.each([
+    ["tsql", "mssql"], ["pg", "pg"], ["mySql", "mySql"], ["mySql", "tiDb"], ["oracle", "oracle"], ["sqlite", "sqlite"], ["duckDb", "duckDb"],
+    ["clickHouse", "clickHouse"], ["cockroachDb", "cockroachDb"], ["cql", "cassandra"],
+  ] as const)("%s (%s): no statement template puts a ; at the end", (dialect, engine) => {
+    const templates = complete({ text: "", offset: 0, dialect, engine, schema: null }).items.filter((i) => i.detail === "statement template");
+    expect(templates.find((i) => i.label === "SELECT … FROM …")?.insertText).toBe("SELECT * FROM $0");
+    expect(templates.length).toBeGreaterThanOrEqual(5);
+    for (const t of templates) expect(t.insertText, t.label).not.toMatch(/;\s*$/);
+  });
 });
 
 describe("completion: descriptions and the details pane", () => {
