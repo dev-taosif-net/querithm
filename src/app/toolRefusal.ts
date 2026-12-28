@@ -1,7 +1,7 @@
 // The database tools: ER diagram, Import, Schema / Data compare and the Activity monitor. Row 2 of the top bar
 // (DbTools.tsx, two-row top bar plan S5) and the Object Explorer's menus (explorer/menus.ts) ask the same question here,
 // so a tool an engine lacks is greyed with the same reason in both places.
-import { engineTraits } from "../engines";
+import { DIALECTS, engineTraits } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { capabilityRefusal, type ServerConn } from "../store/connections";
 
@@ -25,12 +25,14 @@ const LACKS: Partial<Record<Engine, Partial<Record<"import" | "schemaCompare" | 
  * the connected server decide (SQLite, DuckDB and Cassandra: no activity monitor; DuckDB, ClickHouse and Cassandra: no
  * compare; ClickHouse and Cassandra: no import); the sidecar refuses a crafted call with the same reason. Before the server
  * reports them (not connected yet, an in-memory profile with no explorer session) the engine alone decides (`LACKS`, the
- * monitor by its trait). Every engine has the ER diagram.
+ * monitor by its trait). Every engine whose language is SQL (or CQL) has the ER diagram; one of commands has no tables to draw.
  */
 export function engineToolRefusal(servers: Record<string, ServerConn>, profileId: string | undefined, engine: Engine | undefined, tool: DbTool): string | undefined {
   switch (tool) {
-    case "erd":
-      return undefined;
+    case "erd": {
+      const traits = engineTraits(engine);
+      return DIALECTS[traits.dialect].commandLines ? `${traits.shortLabel} has no tables for an ER diagram` : undefined;
+    }
     case "import":
     case "schemaCompare":
     case "dataCompare":

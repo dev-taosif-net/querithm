@@ -31,7 +31,7 @@ import { ConsistencyChip } from "./ConsistencyChip";
 import { estimatedPlanOnly, PER_RUN_PLAN_ONLY, planRefusal, toggleActualPlan, txRefusal } from "./runRefusal";
 import { DbTools } from "./DbTools";
 import { useSettings } from "../store/settings";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits, markEngine } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, markEngine, sqlOnlyRefusal } from "../engines";
 import type { Engine } from "../ipc/contract";
 import { busySource, txBusyKey, TX_BUSY, useBusy, useBusyLabel, useSwitchingDatabase } from "./busy";
 import { BusyIconSwap, useShowAfter } from "./LoadingStatus";
@@ -575,7 +575,8 @@ const editBlocked = (tab: TabState | undefined) => (!tab ? "Open a query first" 
 
 /** Format document (Ctrl+Shift+F): an icon-only 30 px button (owner 2026-12-21); its name and shortcut are in the tooltip. */
 function FormatButton({ tab }: { tab: TabState | undefined }) {
-  const why = editBlocked(tab);
+  const engine = useProfiles((s) => s.profiles.find((p) => p.id === tab?.profileId)?.engine);
+  const why = editBlocked(tab) ?? sqlOnlyRefusal("Format", dialectOf(engine));
   const name = tip("Format document", "query.format");
   return (
     <button

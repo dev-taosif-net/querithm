@@ -2764,6 +2764,25 @@ one per tab.
 | Results grid (grid focus): the menu of the selected cells or column | Shift+F10, Menu key |
 | Tab strip (tab focus): move focus, open, close, rename, menu, back to the editor | ←/→, Home/End, Enter/Space, Delete, F2, Shift+F10, Esc |
 
+**Command dialects** (Phase D9 session 2, 2026-12-28; no engine has one yet). `DialectTraits.commandLines` says that a dialect's
+text is commands, one on each line, and not SQL. What reads SQL is off by this trait, never by the dialect's name:
+
+- **The SQL lexer** (`completion/lexer.ts`) finds no tokens, so pair marks, keyword case, semantic colours, the parameter prompt,
+  tab titles and "statement at the cursor" have nothing to read. This one check is also the net under a place nobody thought of.
+- **The editor's providers** that read SQL ask `sqlContext` (`providers.ts`), which is null there: completion, hover, signature help,
+  code actions, name checks. Folding stays: the sidecar's own language service answers it. So does `lang.diagnostics`, which has
+  a trait of its own (`serverDiagnostics`).
+- **Commands say why** (`sqlOnlyRefusal`): Format (greyed in the toolbar too), Expand `*`, Pick columns, remembered joins, Go to
+  definition, Find usages, Rename, Insert PRINT, and every comment command, because `--` would be sent as an argument.
+- **Outside the editor:** the ER diagram is refused (`toolRefusal.ts`), the explorer lists no empty Tables, Views, Procedures or
+  Functions folder, and the built-in snippets for every dialect and "Block comment" are not offered. The user's own snippets are, in the palette, the panel and Surround With; typing a prefix in the
+  editor lists none, since that list is completion's.
+- **Run** sends any text that is not blank; the sidecar says what it holds. "Run statement" sends nothing without a selection: no
+  statement is guessed, because a wrong guess could run a command the user did not choose.
+
+In the sidecar `EngineTraits.CommandLines` says the same of an engine: the warm-up hands it no SQL (`LanguageWarmup`). A new feature
+that reads SQL checks the trait; `src/__tests__/commandLines.test.ts` gives a made-up value to each dialect in turn.
+
 **Settings** (`src/settings/`, loaded on first open; Ctrl+, , the gear, or the palette's "Keyboard shortcuts",
 "About Querithm" and "Check for updates…") is an 880 × 560 modal that shrinks to the 960 × 560 window. A page rail on
 the left is a vertical tablist (selection follows focus, the Explorer's selection style) with eight pages: Appearance,

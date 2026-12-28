@@ -8,7 +8,7 @@ import type { monaco } from "../editor/monaco";
 import { commandEditor } from "../editor/editors";
 import { runCommentInEditor } from "../editor/commentMenu";
 import { escapeSnippetText, surround, takesSelection, withoutSelection } from "../editor/completion/surround";
-import { dialectForLanguage } from "../engines";
+import { DIALECTS, dialectForLanguage } from "../engines";
 import { blankSnippet, snippetsFor, useSnippets } from "./snippetStore";
 
 export { escapeSnippetText };
@@ -79,19 +79,24 @@ export async function surroundWith(editor?: Editor) {
   await useSnippets.getState().load(); // never throws; its failure is said below
   const { snippets, error } = useSnippets.getState();
   if (error) toast("error", `The snippet library could not be read: ${error}`);
-  useUi.getState().setPalette({ mode: "surround", choices: surroundChoices(ed, snippets) });
+  if (!ed.getModel()) return; // closed while the library was read
+  const choices = surroundChoices(ed, snippets);
+  // Only in a dialect of commands: elsewhere the block comment is always there.
+  if (!choices.length) return void (error || toast("info", "No snippet to surround the selection with. A snippet of yours that holds $SELECTEDTEXT$ is listed here."));
+  useUi.getState().setPalette({ mode: "surround", choices });
 }
 
-/** The library's snippets for the editor's dialect that take a selection (`$SELECTEDTEXT$`), and a block comment. */
+/** The library's snippets for the editor's dialect that take a selection (`$SELECTEDTEXT$`), and a block comment where the language has it. */
 export function surroundChoices(ed: Editor, snippets: Snippet[]): PaletteChoice[] {
   const model = ed.getModel();
   if (!model) return [];
+  const dialect = dialectForLanguage(model.getLanguageId());
   const live = (run: () => void) => () => { if (!model.isDisposed() && ed.getModel() === model) run(); };
   return [
-    ...snippetsFor(snippets, dialectForLanguage(model.getLanguageId())).filter((s) => takesSelection(s.body)).map((s) => ({
+    ...snippetsFor(snippets, dialect).filter((s) => takesSelection(s.body)).map((s) => ({
       id: s.id, label: s.title, detail: s.builtIn ? s.prefix : `${s.prefix} · yours`, run: live(() => insertInto(ed, s)),
     })),
-    { id: "blockComment", label: "Block comment /* … */", detail: "", run: live(() => { ed.focus(); runCommentInEditor(ed, "block"); }) },
+    ...(DIALECTS[dialect].commandLines ? [] : [{ id: "blockComment", label: "Block comment /* … */", detail: "", run: live(() => { ed.focus(); runCommentInEditor(ed, "block"); }) }]),
   ];
 }
 

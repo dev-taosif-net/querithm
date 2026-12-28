@@ -11,6 +11,7 @@ import { useUsages } from "../store/usages";
 import { toast, useUi } from "../store/ui";
 import { targetKindOf } from "./refactor";
 import { busySource, trackBusy } from "../app/busy";
+import { sqlOnlyRefusal } from "../engines";
 
 /** The text of every open tab on (profile, database): searched as it is now. */
 export function openTabsFor(profileId: string, database: string): OpenTabText[] {
@@ -26,11 +27,14 @@ export function openTabsFor(profileId: string, database: string): OpenTabText[] 
 
 let lookups = 0;
 
-async function symbolAtCursor(tabId: string) {
+async function symbolAtCursor(tabId: string, what: string) {
   const tab = useTabs.getState().tabs[tabId];
   const model = getModel(tabId);
   const pos = editorForTab(tabId)?.getPosition();
   if (!tab || !model || !pos) return null;
+  // Before a connection is opened for it.
+  const refusal = sqlOnlyRefusal(what, dialectOf(tab.profileId));
+  if (refusal) return void toast("info", refusal);
   const offset = model.getOffsetAt(pos);
   const text = model.getValue();
   // The status bar and the tab say what is being looked up (a connect first can take seconds). Never joined with
@@ -45,7 +49,7 @@ async function symbolAtCursor(tabId: string) {
 /** Shift+F12. */
 export async function findUsagesAtCursor(tabId: string) {
   try {
-    const s = await symbolAtCursor(tabId);
+    const s = await symbolAtCursor(tabId, "Find usages");
     if (!s) return;
     if (s.local?.length) {
       const name = s.model.getValue().slice(s.local[0].offset, s.local[0].offset + s.local[0].length);
@@ -79,7 +83,7 @@ export async function runFindUsages(tabId: string, profileId: string, database: 
 /** F2: a local symbol renames in the editor; a schema object or column opens the previewed rename. */
 export async function renameAtCursor(tabId: string) {
   try {
-    const s = await symbolAtCursor(tabId);
+    const s = await symbolAtCursor(tabId, "Rename");
     if (!s) return;
     if (s.local?.length) {
       const original = s.model.getValue().slice(s.local[0].offset, s.local[0].offset + s.local[0].length);

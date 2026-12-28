@@ -21,8 +21,12 @@ internal sealed class LanguageWarmup(ISchemaSource schema)
     /// <summary>The same for CQL, which has neither CTEs nor joins: its reader would stop at the first word.</summary>
     const string Cql = "SELECT a, b FROM ks.t WHERE a = 1 AND b = 2;";
 
-    /// <summary>The warm-up's text for a dialect, and where in it completion is asked: at a column.</summary>
-    internal static (string Text, int Offset) TextFor(Dialect dialect) => dialect == Dialect.Cql ? (Cql, 10) : (Sql, 40);
+    /// <summary>
+    /// The warm-up's text for a dialect, and where in it completion is asked: at a column. One of commands
+    /// (<see cref="EngineTraits.CommandLines"/>) gets an empty script until it has a text of its own: SQL would warm its refusals.
+    /// </summary>
+    internal static (string Text, int Offset) TextFor(Dialect dialect, bool commandLines = false) =>
+        commandLines ? ("", 0) : dialect == Dialect.Cql ? (Cql, 10) : (Sql, 40);
 
     readonly ConcurrentDictionary<Engine, Task> _started = new();
 
@@ -44,7 +48,7 @@ internal sealed class LanguageWarmup(ISchemaSource schema)
             {
                 // Phase 1 item 6: the engine's bundled catalog (Oracle's: about 130 ms to read), so a first completion does not pay it.
                 Querithm.Intelligence.Catalog.SystemCatalog.For(CatalogKey(provider.Engine));
-                var (text, offset) = TextFor(provider.Dialect);
+                var (text, offset) = TextFor(provider.Dialect, provider.Traits.CommandLines);
                 provider.Language.Classify(text);
                 provider.Language.Complete(new CompleteParams { DocId = DocId, Text = text, Offset = offset }, schema, warmup.Token);
             }

@@ -60,10 +60,11 @@ export const useSnippets = create<SnippetState>((set, get) => ({
 
 /**
  * What a tab of this dialect offers: snippets of that dialect and those for every dialect. The built-in ones for every
- * dialect stay out where they are no statement of the language (DialectTraits.sharedSnippets); the user's own never do.
+ * dialect stay out where they are no statement of the language (DialectTraits.sharedSnippets, and never in a
+ * dialect of commands); the user's own never do.
  */
 export function snippetsFor(list: Snippet[], dialect: Dialect): Snippet[] {
-  const shared = DIALECTS[dialect].sharedSnippets;
+  const shared = DIALECTS[dialect].sharedSnippets && !DIALECTS[dialect].commandLines;
   return list.filter((s) => s.dialect === dialect || (s.dialect == null && (shared || !s.builtIn)));
 }
 

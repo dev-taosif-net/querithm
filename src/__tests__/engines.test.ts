@@ -21,6 +21,7 @@ const DIALECT_TRAITS = {
   stringLiteral: "function", useStatement: "boolean", serverDiagnostics: "boolean", dollarQuotedBodies: "boolean", loginSchema: "boolean",
   sharedSnippets: "boolean",
   singleTableQueries: "boolean",
+  commandLines: "boolean",
 } satisfies Record<keyof DialectTraits, string>;
 
 const typeOf = (v: unknown) => (v === null ? "null" : typeof v);

@@ -191,7 +191,7 @@ function scriptItems(profileId: string, db: string, o: SnapObject, ctx: MenuCont
 /** The sidecar's reason a feature is off on this server's engine (SQLite and DuckDB have no schema or data compare). */
 const refused = (profileId: string, feature: CapabilityFeature) => capabilityRefusal(useConnections.getState().servers, profileId, feature);
 /** Why a database tool is off on this server's engine: the same reason the top bar's tools give (app/toolRefusal.ts). */
-const toolRefused = (profileId: string, tool: "import" | "monitor") =>
+const toolRefused = (profileId: string, tool: "erd" | "import" | "monitor") =>
   engineToolRefusal(useConnections.getState().servers, profileId, useProfiles.getState().byId(profileId)?.engine, tool);
 
 /** The import wizard on a database; a session-owned engine's goes through a query tab session on it (Phase D0d). */
@@ -246,9 +246,10 @@ export function objectMenu(row: RowOf<"obj">, ctx: MenuContext = {}): MenuEntry[
   }
   if (o.kind === "table" || o.kind === "view") {
     out.push("sep");
-    if (o.kind === "table") out.push(item("View ER diagram", () => openErdForTable(profileId, db, o.id, o.name), { unavailable: waiting }));
-    // A dialect whose queries read one table (CQL) has no join to remember.
-    if (!DIALECTS[engineTraits(engine).dialect].singleTableQueries) out.push(item("Remembered joins…", () => useUi.getState().openDialog({ kind: "userJoins", profileId, database: db, table: { schema: o.schema, name: o.name } })));
+    if (o.kind === "table") out.push(item("View ER diagram", () => openErdForTable(profileId, db, o.id, o.name), { unavailable: waiting ?? toolRefused(profileId, "erd") }));
+    // A dialect whose queries read one table (CQL), or one of commands, has no join to remember.
+    const { singleTableQueries, commandLines } = DIALECTS[engineTraits(engine).dialect];
+    if (!singleTableQueries && !commandLines) out.push(item("Remembered joins…", () => useUi.getState().openDialog({ kind: "userJoins", profileId, database: db, table: { schema: o.schema, name: o.name } })));
     out.push(item("Compare data…", () => openDataCompare({ profileId, database: db, table: `${o.schema}.${o.name}` }), { unavailable: waiting ?? refused(profileId, "dataCompare") }));
     if (o.kind === "table") out.push(item("Import data into this table…", () => importInto(profileId, db, { schema: o.schema, table: o.name }), { unavailable: waiting ?? toolRefused(profileId, "import") }));
   }
@@ -328,7 +329,7 @@ export function dbMenu(row: RowOf<"db">): MenuEntry[] {
     item("Refresh metadata", () => void useSnapshots.getState().refresh(id, db, false), { hint: "F5", unavailable: off }),
     item("Full metadata reload", () => void useSnapshots.getState().refresh(id, db, true), { unavailable: off }),
     "sep",
-    item("View ER diagram", () => openErdForDatabase(id, db), { unavailable: off }),
+    item("View ER diagram", () => openErdForDatabase(id, db), { unavailable: off ?? toolRefused(id, "erd") }),
     item("Schema compare…", () => openSchemaCompare({ profileId: id, database: db }), { unavailable: off ?? refused(id, "schemaCompare") }),
     item("Data compare…", () => openDataCompare({ profileId: id, database: db }), { unavailable: off ?? refused(id, "dataCompare") }),
     item("Import data…", () => importInto(id, db), { unavailable: off ?? toolRefused(id, "import") }),
@@ -341,7 +342,7 @@ export function dbMenu(row: RowOf<"db">): MenuEntry[] {
 
 export function schemaMenu(row: RowOf<"schema">): MenuEntry[] {
   return [
-    item("View ER diagram", () => openErdForDatabase(row.profileId, row.db, row.schema)),
+    item("View ER diagram", () => openErdForDatabase(row.profileId, row.db, row.schema), { unavailable: toolRefused(row.profileId, "erd") }),
     item("Schema compare…", () => openSchemaCompare({ profileId: row.profileId, database: row.db, schema: row.schema }), { unavailable: refused(row.profileId, "schemaCompare") }),
     "sep",
     item("Copy name", () => void copyText(row.schema), { hint: "Ctrl+C" }),

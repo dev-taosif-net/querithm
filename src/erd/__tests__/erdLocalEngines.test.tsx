@@ -8,6 +8,7 @@ import type { Engine, Profile, SchemaSnapshot } from "../../ipc/contract";
 import { duckDbSnapshot, mySqlSnapshot, sqliteSnapshot } from "./fixture";
 import { snapKey, useSnapshots } from "../../store/snapshots";
 import { useProfiles } from "../../store/profiles";
+import { DIALECTS } from "../../engines";
 import { useTabs, type TabState } from "../../store/tabs";
 import { useToolTabs, type ToolTab } from "../../store/toolTabs";
 import { buildSchemaIndex } from "../../editor/completion/schemaIndex";
@@ -161,6 +162,20 @@ describe("opening a diagram binds the tab session", () => {
     withEditor("SELECT 1", 3);
     actions.openErdFromActiveTab();
     expect(m.openTool).toHaveBeenLastCalledWith("erd", "ERD · memory", { profileId: "p", database: "memory", sessionId: "s1", params: { mode: "schema", schema: null } });
+  });
+
+  it("a dialect of commands has no tables to draw: Ctrl+Shift+E says so and opens nothing (Phase D9: commandLines)", () => {
+    useProfiles.setState({ profiles: [profile("duckDb", "memory")] });
+    m.activeTabState.mockReturnValue({ id: "t1", profileId: "p", database: "memory", sessionId: "s1" });
+    m.getModel.mockReturnValue(undefined);
+    DIALECTS.duckDb.commandLines = true;
+    try {
+      actions.openErdFromActiveTab();
+    } finally {
+      DIALECTS.duckDb.commandLines = false;
+    }
+    expect(m.openTool).not.toHaveBeenCalled();
+    expect(m.toast).toHaveBeenCalledWith("info", "DuckDB has no tables for an ER diagram.");
   });
 
   it("an in-memory tab with no session yet binds none (another tab's database is another database)", () => {

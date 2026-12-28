@@ -36,7 +36,7 @@ import { ensureTabSnapshot, loginSchemaOf, MAX_OTHER_DATABASES, otherDatabaseOf,
 import { isDisconnected } from "../store/connections";
 import { useSettings } from "../store/settings";
 import { snippetsFor, useSnippets } from "../snippets/snippetStore";
-import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields } from "../engines";
+import { assertNever, DEFAULT_DIALECT, DIALECT_LIST, DIALECTS, dialectForLanguage, dialectOf, dialectOfLanguage, foldIdentifier, hasFields, sqlOnlyRefusal } from "../engines";
 import { lineStart } from "./completion/clientLines";
 import { CHANGED, clientLinesOf, delimitedParts, isLiteral, keptParts, sameLiterals, strayQuote } from "./formatParts";
 import { columnLines, columnsTable, commentLine, mdCode, mdFence, notRead, objectExtras, objectHeader, oneLine, paramText, plainText } from "./hoverMarkdown";
@@ -92,6 +92,12 @@ export function docContext(model: monaco.editor.ITextModel): DocContext | null {
   const snap = tabSnapshot(tab);
   const sessionId = tabScope(tab)?.sessionId;
   return { tabId, ...(docId ? { docId } : {}), dialect, ...(profile?.engine && dialectOf(profile.engine) === dialect ? { engine: profile.engine } : {}), profileId: tab?.profileId, database: tab?.database, ...(sessionId ? { sessionId } : {}), ...(snap ? { snapVersion: snap.version } : {}), schema: snap?.index ?? (tab?.database ? null : serverIndex(tab?.profileId)) ?? null };
+}
+
+/** docContext for what reads the text as SQL: null for a dialect of commands too (`commandLines`). */
+export function sqlContext(model: monaco.editor.ITextModel): DocContext | null {
+  const ctx = docContext(model);
+  return ctx && !DIALECTS[ctx.dialect].commandLines ? ctx : null;
 }
 
 const kindMap: Record<CompletionKind, monaco.languages.CompletionItemKind> = {
@@ -424,7 +430,7 @@ function installKeywordCaseOnType(editor: monaco.editor.ICodeEditor) {
     const change = e.changes[0];
     if (!isBoundaryInsert(change.text)) return;
     const model = editor.getModel();
-    const ctx = model && docContext(model);
+    const ctx = model && sqlContext(model);
     if (!model || !ctx) return;
     const edit = keywordCaseEdit(model.getValue(), ctx.dialect, change.rangeOffset, s.keywordCase);
     if (!edit) return;
@@ -581,7 +587,7 @@ export const wantsList = (trigger: monaco.languages.CompletionContext | undefine
 function provideCompletion(model: monaco.editor.ITextModel, position: monaco.Position, trigger?: monaco.languages.CompletionContext): monaco.languages.CompletionList {
   navigated.delete(model); // Monaco asks again: the list it shows next is focused anew anyway
   statusOnTop.delete(model); // set again below when this list holds the status row
-  const ctx = docContext(model);
+  const ctx = sqlContext(model);
   if (!ctx) return { suggestions: [] };
   // MySQL under the server's ANSI_QUOTES: every token read for this list (tier 1, the quote and range checks below)
   // takes `"…"` for a name (lexer.ts withLexOptions); the default lexing otherwise, at no cost.
@@ -819,7 +825,7 @@ function librarySnippets(dialect: Dialect, text: string, wordStart: number, offs
 const snippetItem = (row: ListRow, range: monaco.IRange): monaco.languages.CompletionItem => ({ ...toMonaco(row, range), command: undefined });
 
 function provideHover(model: monaco.editor.ITextModel, position: monaco.Position): monaco.languages.Hover | null | Promise<monaco.languages.Hover | null> {
-  const ctx = docContext(model);
+  const ctx = sqlContext(model);
   if (!ctx) return null;
   const offset = model.getOffsetAt(position);
   const text = model.getValue();
@@ -971,6 +977,8 @@ function isBody(T: Token[], string: Token, dialect: Dialect): boolean {
 
 /** Formats SQL: T-SQL in the sidecar (ScriptDom); the others with the bundled sql-formatter. */
 export async function formatText(text: string, dialect: Dialect): Promise<{ text: string; error?: string | null }> {
+  const refusal = sqlOnlyRefusal("Format", dialect);
+  if (refusal) return { text, error: refusal };
   const s = useSettings.getState();
   // sql-formatter takes a comment without an end for code. The other three say it themselves or leave the comment as it is.
   if (dialect !== "tsql" && dialect !== "oracle" && dialect !== "cql") {
@@ -1030,8 +1038,8 @@ export function installProviders() {
   onRowCounts(refreshOpenLists);
   onColumnsFound(refreshOpenLists);
   // CTE names and schema prefixes (App Themes §5.3); answers only while semantic colours are switched on.
-  installSemanticTokens(DIALECT_LIST.map((d) => DIALECTS[d].language), docContext);
-  installNameChecks(DIALECT_LIST.map((d) => DIALECTS[d].language), docContext, schemaParam);
+  installSemanticTokens(DIALECT_LIST.map((d) => DIALECTS[d].language), sqlContext);
+  installNameChecks(DIALECT_LIST.map((d) => DIALECTS[d].language), sqlContext, schemaParam);
   for (const d of DIALECT_LIST) {
     const lang = DIALECTS[d].language;
     monaco.languages.registerCompletionItemProvider(lang, {
@@ -1071,6 +1079,11 @@ export function installProviders() {
       async provideDocumentRangeFormattingEdits(model, range) {
         const ctx = docContext(model);
         if (!ctx) return [];
+        const refusal = sqlOnlyRefusal("Format", ctx.dialect);
+        if (refusal) {
+          await warn(refusal);
+          return [];
+        }
         const offset = (lineNumber: number, column: number) => model.getOffsetAt({ lineNumber, column }), selected = model.getValueInRange(range);
         if (selected.trim() === "") return [];
         const text = model.getValue(), from = offset(range.startLineNumber, range.startColumn);
@@ -1126,7 +1139,7 @@ export function installProviders() {
     });
     monaco.languages.registerCodeActionProvider(lang, {
       provideCodeActions(model, range) {
-        const ctx = docContext(model);
+        const ctx = sqlContext(model);
         if (!ctx) return { actions: [], dispose() {} };
         const text = model.getValue();
         const offset = model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn });
@@ -1173,7 +1186,7 @@ export function installProviders() {
       signatureHelpTriggerCharacters: ["(", ",", " "],
       signatureHelpRetriggerCharacters: [","],
       async provideSignatureHelp(model, position, token) {
-        const ctx = docContext(model);
+        const ctx = sqlContext(model);
         if (!ctx) return null;
         if (token?.isCancellationRequested) return null;
         const version = model.getVersionId();

@@ -2,7 +2,7 @@
 // Never throws: unterminated strings/comments/identifiers become tokens flagged `open`.
 import type { Dialect } from "../../ipc/contract";
 import { reservedWords } from "./keywords";
-import { pgFamily } from "../../engines";
+import { DIALECTS, pgFamily } from "../../engines";
 import {
   beginsAsClientLine, ClientLines, hasBackslashBefore, hasCopyEnd, lineContinues, lineStart, rowsReader, sameState, statementStart,
   type ClientState, type ClientSyntax, type Rows, type RowsReader, type TokenAt,
@@ -436,8 +436,12 @@ interface Lexed { code: Token[]; comments: Token[]; asked: Token[]; checks: Clie
  * Lex `text` from `pos` appending to `out`. With `sync`, stops at the first token start (>= sync.min) that coincides with an
  * old token start shifted by `delta`: the lexer keeps no state between tokens. The few readings that depend on more than
  * their own text (a client's line, rows, ClickHouse's `$tag$`) are looked at again by `outdated`.
+ *
+ * A dialect of commands (`commandLines`) has no SQL tokens: read as SQL, a quote or a `--` in a command would mean what it
+ * does not mean there. Everything built on tokens then finds nothing, here in one place.
  */
 function lexFrom(text: string, pos: number, dialect: Dialect, out: Lexed, sync?: SyncState, rules: LexRules = LEXING[dialect]): void {
+  if (DIALECTS[dialect].commandLines) return;
   const n = text.length;
   const { code, comments } = out;
   const { tsql, ops } = rules;

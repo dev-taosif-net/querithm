@@ -31,6 +31,7 @@ import { activeDialect, escapeSnippetText, insertSnippet, saveSelectionAsSnippet
 // @ts-expect-error -- Monaco ships no types for its internal snippet parser; the test uses it to check the real grammar.
 import { SnippetParser } from "monaco-editor/esm/vs/editor/contrib/snippet/browser/snippetParser.js";
 import { useUi } from "../../store/ui";
+import { DIALECT_LIST, DIALECTS } from "../../engines";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
 import { useConnections } from "../../store/connections";
@@ -349,6 +350,19 @@ describe("snippet actions", () => {
     palette.choices![0].run();
     expect(insert).toHaveBeenCalledWith("COALESCE(a, ${1:0})", { adjustWhitespace: false });
     expect(surroundChoices(h.editor as never, []).map((c) => c.id)).toEqual(["blockComment"]);
+    // A dialect of commands (Phase D9: commandLines) has no block comments.
+    for (const d of DIALECT_LIST) DIALECTS[d].commandLines = true;
+    try {
+      expect(surroundChoices(h.editor as never, [])).toEqual([]);
+      h.rpc.mockResolvedValue([]);
+      useSnippets.setState({ loaded: false, snippets: [] });
+      useUi.setState({ palette: null });
+      await surroundWith();
+      expect(useUi.getState().palette).toBeNull();
+      expect(useUi.getState().toasts.at(-1)?.text).toMatch(/^No snippet to surround the selection with/);
+    } finally {
+      for (const d of DIALECT_LIST) DIALECTS[d].commandLines = false;
+    }
   });
 
   it("Surround with says why it does nothing: no editor, read-only text, no selection; and a library that cannot be read", async () => {

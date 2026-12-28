@@ -17,7 +17,7 @@ import { expandAllWildcards, expandWildcardAtOffset } from "./expandWildcard";
 import { runCommentInEditor } from "./commentMenu";
 import type { CommentMode } from "./smartComment";
 import type { Dialect } from "../ipc/contract";
-import { DIALECTS, dialectForLanguage, engineTraits, pgFamily } from "../engines";
+import { DIALECTS, dialectForLanguage, engineTraits, pgFamily, sqlOnlyRefusal } from "../engines";
 
 /**
  * The statement that prints a variable's value to Messages; null where the dialect has no PRINT for `@variables`
@@ -37,12 +37,20 @@ const PRINT_VARIABLE: Record<Dialect, ((name: string) => string) | null> = pgFam
   cql: null,
 });
 
+/** Says why a command that reads SQL does nothing in a dialect of commands (`commandLines`); false where it works. */
+function refusedHere(what: string, dialect: Dialect): boolean {
+  const why = sqlOnlyRefusal(what, dialect);
+  if (why) toast("info", why);
+  return !!why;
+}
+
 export async function goToDefinition(tabId: string) {
   const ed = editorForTab(tabId);
   const model = getModel(tabId);
   const pos = ed?.getPosition();
   if (!ed || !model || !pos) return;
   const ctx = docContext(model);
+  if (ctx && refusedHere("Go to definition", ctx.dialect)) return;
   if (!ctx?.profileId || !ctx.database) return toast("info", "Connect this tab to a database first.");
   const text = model.getValue();
   const offset = model.getOffsetAt(pos);
@@ -69,6 +77,7 @@ export function insertPrintForVariable(tabId: string) {
   if (!ed || !model || !pos) return;
   const tab = useTabs.getState().tabs[tabId];
   const dialect = dialectForLanguage(model.getLanguageId());
+  if (refusedHere("Insert PRINT", dialect)) return;
   const ident = identifierAt(model.getValue(), model.getOffsetAt(pos), dialect);
   const name = ident?.parts.at(-1);
   const print = PRINT_VARIABLE[dialect];
@@ -115,7 +124,7 @@ export async function pickColumnsIn(ed: monaco.editor.ICodeEditor | undefined, _
   const pos = ed?.getPosition();
   if (!ed || !model || !pos) return;
   const ctx = docContext(model);
-  if (!ctx) return;
+  if (!ctx || refusedHere("Pick columns", ctx.dialect)) return;
   const text = model.getValue();
   const at = model.getOffsetAt(pos);
   if (await unread(text, [at], ctx)) return;
@@ -168,7 +177,7 @@ const NO_JOINS = "A query reads one table here: there are no joins to remember."
 export async function rememberJoinAtCursor(tabId: string) {
   const ed = commandEditor(tabId);
   const model = ed?.getModel(), pos = ed?.getPosition(), ctx = model && docContext(model);
-  if (!model || !pos || !ctx) return;
+  if (!model || !pos || !ctx || refusedHere("Remember this join", ctx.dialect)) return;
   if (DIALECTS[ctx.dialect].singleTableQueries) return toast("info", NO_JOINS);
   if (!ctx.profileId) return toast("info", "Connect the tab to a database first: a join is remembered for its database.");
   const text = model.getValue(), offset = model.getOffsetAt(pos);
@@ -183,6 +192,7 @@ export async function rememberJoinAtCursor(tabId: string) {
 export function openRememberedJoins(tabId: string) {
   const tab = useTabs.getState().tabs[tabId];
   const engine = useProfiles.getState().profiles.find((p) => p.id === tab?.profileId)?.engine;
+  if (engine && refusedHere("Remembered joins", engineTraits(engine).dialect)) return;
   if (engine && DIALECTS[engineTraits(engine).dialect].singleTableQueries) return toast("info", NO_JOINS);
   if (!tab?.profileId || !tab.database) return toast("info", "Connect the tab to a database first.");
   useUi.getState().openDialog({ kind: "userJoins", profileId: tab.profileId, database: tab.database });
@@ -209,7 +219,7 @@ export async function expandAllWildcardsInScript(tabId: string) {
   const model = getModel(tabId);
   if (!ed || !model) return;
   const ctx = docContext(model);
-  if (!ctx) return;
+  if (!ctx || refusedHere("Expand '*'", ctx.dialect)) return;
   const text = model.getValue();
   if (await unread(text, getStream(text, ctx.dialect).code.filter((t) => t.value === "*").map((t) => t.start), ctx)) return;
   if (model.isDisposed() || model.getValue() !== text) return;
@@ -231,7 +241,7 @@ export async function expandWildcardAtCursor(tabId: string) {
   const pos = ed?.getPosition();
   if (!ed || !model || !pos) return;
   const ctx = docContext(model);
-  if (!ctx) return;
+  if (!ctx || refusedHere("Expand '*'", ctx.dialect)) return;
   const text = model.getValue();
   const at = model.getOffsetAt(pos);
   if (await unread(text, [at], ctx)) return;

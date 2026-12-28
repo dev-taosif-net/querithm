@@ -310,6 +310,8 @@ function completeLexed(req: CompletionRequest): CompletionResult {
   const dialect: Dialect = knownDialect(req?.dialect);
   const text = typeof req?.text === "string" ? req.text : "";
   const offset = Math.max(0, Math.min(Number.isFinite(req?.offset) ? req.offset : 0, text.length));
+  // Without tokens the cursor would stand at the start of a statement, where SQL's first words are offered.
+  if (DIALECTS[dialect].commandLines) return { context: emptyResultContext(offset), items: [] };
   let ctx: CursorContext;
   try {
     ctx = scan(text, offset, dialect, req.schema);

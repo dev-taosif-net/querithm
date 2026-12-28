@@ -47,7 +47,7 @@ import { useTabs } from "../../store/tabs";
 import { catMenu, dbMenu, leafMenu, menuFor, objectMenu, PACKAGE_REFACTOR, serverMenu } from "../menus";
 import { rpc } from "../../ipc/client";
 import { cancelBusy, resetBusy, useBusy } from "../../app/busy";
-import { ENGINE_LIST, ENGINES } from "../../engines";
+import { DIALECTS, ENGINE_LIST, ENGINES } from "../../engines";
 import { ENGINE_TOOL_CAPS } from "../../testing/engineToolCaps";
 import type { RowOf } from "../tree";
 
@@ -654,5 +654,24 @@ describe.each(ENGINE_LIST)("a table of a schema sent by name (%s)", (engine) => 
     await vi.waitFor(() => expect(useUi.getState().toasts.map((t) => t.text).join()).toContain("The columns of dbo.Orders could not be read: the store is locked"));
     expect(m.newQueryTab).not.toHaveBeenCalled();
     vi.mocked(rpc).mockReset().mockResolvedValue([] as never);
+  });
+});
+
+describe("a dialect of commands (Phase D9: commandLines)", () => {
+  it("the ER diagram is greyed with the reason on a database, a schema and a table; other engines have it", () => {
+    useProfiles.setState({ profiles: [{ id: "p", name: "Srv", engine: "pg", environment: "dev" } as never] });
+    useConnections.setState({ servers: { p: { profileId: "p", status: "connected", sessionId: "s", databases: [] } } } as never);
+    const db = { ...base, t: "db" as const, key: "d:p:AppDb", profileId: "p", db: "AppDb", active: false, state: "ok" as const };
+    const schema = { ...base, t: "schema" as const, key: "x", profileId: "p", db: "AppDb", schema: "public", count: 1 };
+    const erd = () => [dbMenu(db as never), menuFor(schema as never), objectMenu(objRow(obj("table")))].map((menu) => find(menu as MenuEntry[], "View ER diagram").unavailable);
+    expect(erd()).toEqual([undefined, undefined, undefined]);
+    expect(labels(objectMenu(objRow(obj("table"))))).toContain("Remembered joins…");
+    DIALECTS.pg.commandLines = true;
+    try {
+      expect(erd()).toEqual(Array(3).fill("PostgreSQL has no tables for an ER diagram"));
+      expect(labels(objectMenu(objRow(obj("table"))))).not.toContain("Remembered joins…");
+    } finally {
+      DIALECTS.pg.commandLines = false;
+    }
   });
 });

@@ -488,9 +488,10 @@ public class MemoryAuditLanguageTests
         public int Classified;
         public readonly ConcurrentQueue<string> Forgotten = new();
         public readonly ConcurrentQueue<string> Completed = new();
+        public readonly ConcurrentQueue<string> Texts = new();
 
-        public Classification Classify(string text) { Interlocked.Increment(ref Classified); return _inner.Classify(text); }
-        public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) { Completed.Enqueue(p.DocId); return []; }
+        public Classification Classify(string text) { Interlocked.Increment(ref Classified); Texts.Enqueue(text); return _inner.Classify(text); }
+        public CompletionItem[] Complete(CompleteParams p, ISchemaSource schema, CancellationToken ct) { Completed.Enqueue(p.DocId); Texts.Enqueue(p.Text); return []; }
         public Diagnostic[] Diagnostics(DiagnosticsParams p) => [];
         public FormatResult Format(FormatParams p) => _inner.Format(p);
         public SignatureHelp Signature(SignatureParams p, ISchemaSource schema, CancellationToken ct) => _inner.Signature(p, schema, ct);
@@ -550,5 +551,37 @@ public class MemoryAuditLanguageTests
         Assert.Single(read.Batches);
         Assert.Contains(language.Complete(new CompleteParams { DocId = "d", Text = text, Offset = offset }, new FakeSchema(null), default), i => i.Kind == CompletionKind.Func);
         foreach (var other in Enum.GetValues<Dialect>().Where(d => d != Dialect.Cql)) Assert.StartsWith("WITH c AS", LanguageWarmup.TextFor(other).Text);
+    }
+
+    /// <summary>
+    /// Phase D9: an engine of commands is never handed SQL of Querithm's own. A made-up value of the trait on the fake provider:
+    /// no engine has it yet.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task The_warmup_hands_an_engine_of_commands_no_SQL(bool commandLines)
+    {
+        var language = new CountingLanguage();
+        var provider = new FakeDbProvider().As(Engine.Pg, language);
+        provider.Traits = provider.Traits with { CommandLines = commandLines };
+        await new LanguageWarmup(new FakeSchema(null)).Request(provider).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { LanguageWarmup.DocId }, language.Completed); // warmed all the same
+        Assert.Equal(new[] { LanguageWarmup.DocId }, language.Forgotten);
+        Assert.Equal(2, language.Texts.Count);
+        Assert.All(language.Texts, t => Assert.Equal(commandLines, t.Length == 0));
+    }
+
+    [Fact]
+    public void No_engine_of_today_speaks_commands()
+    {
+        var dir = Directory.CreateTempSubdirectory("qwarm-traits-").FullName;
+        try
+        {
+            var providers = EngineSetup.Providers(dir).ToArray();
+            Assert.Equal(Enum.GetValues<Engine>().Order(), providers.Select(p => p.Engine).Order());
+            Assert.All(providers, p => Assert.False(p.Traits.CommandLines, p.Traits.Name));
+        }
+        finally { TestFolder.Delete(dir); }
     }
 }

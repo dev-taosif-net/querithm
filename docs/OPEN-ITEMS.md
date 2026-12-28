@@ -3,6 +3,12 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Left by the trait of command dialects, Redis session 2 (2026-12-28)
+
+- **2026-12-28 · Redis · what the `commandLines` trait leaves for sessions 6, 7 and 10.** It switches off what reads SQL; what Redis needs in its place is not there yet: a statement at the caret, `#` comments, a tab title without secrets, completion and hover, the word rule of `CompletionFilter`. The table with each place and its session is in [plans/redis.md](plans/redis.md) §11, "2 · P". Next: those sessions read the table and delete its rows; each one's tests replace the "nothing is read" case of `src/__tests__/commandLines.test.ts`.
+- **2026-12-28 · Query tab, every engine without USE · an old "USE … differs from the tab's database" line can stay (found by review, was there before, not reproduced).** Its effect (`ContextBar`, `src/app/QueryTab.tsx`) returns before it clears the name when the tab moves from SQL Server, MySQL, TiDB or Cassandra to an engine without `USE`, such as PostgreSQL. The line keeps its button "Switch tab to …". Next: clear the name before that return, with a test that moves a tab with `USE Other;` from SQL Server to PostgreSQL.
+- **2026-12-28 · All engines · part of this session's gate was not run.** Most fixture containers were down: integration ran for PostgreSQL 16 and MySQL 8.4 only, and the UI smoke's two steps through the SSH tunnel failed ("SSH host key dialog did not appear", "query through the SSH tunnel did not return"; port 22220 refused). No provider, session or tunnel code changed. Next: with the whole fixture up, `QUERITHM_IT=1 dotnet test sidecar` and `node scripts/bench/smoke-ui.mjs out/` on `redis/d9`, at the latest before it is merged into `dev`.
+
 ## Left by the Redis spike, session 1 ([plans/redis.md](plans/redis.md) §10, 2026-12-28)
 
 - **2026-12-28 · Redis · how Cancel ends a waiting pop is the owner's to decide (R10).** With the socket closed alone, a `BLPOP` lost 104 to 132 of 300 elements that arrived within 2 ms of the cancel; with `CLIENT UNBLOCK` on a second connection none. Next: answer R10 in the plan's §3 before session 5 (S3); verify with a push racing the cancel, on the three fixture servers.

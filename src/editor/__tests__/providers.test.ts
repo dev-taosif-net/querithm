@@ -1028,6 +1028,54 @@ describe("folding provider", () => {
   });
 });
 
+// Phase D9, session 2: no engine has the trait yet, so it is given to a real dialect for one test.
+describe("a dialect of commands (commandLines)", () => {
+  afterEach(() => { for (const d of DIALECT_LIST) DIALECTS[d].commandLines = false; clearTokenCache(); });
+
+  it.each(DIALECT_LIST)("%s: every provider that reads SQL answers nothing and asks the sidecar nothing; folding still does", async (d) => {
+    vi.useFakeTimers();
+    const lang = DIALECTS[d].language, text = "select * from orders where id = (1)";
+    const m = doc(d, text), p = fake.providers[lang], at = pos(m, text.indexOf("orders") + 2), all = m.getFullModelRange();
+    if (d === "tsql") useProfiles.setState({ profiles: [{ id: "p1", engine: "mssql" } as never] });
+    rpc.mockResolvedValue([]);
+    useSettings.setState({ checkNames: true });
+    const typed = async () => {
+      rpc.mockClear();
+      hooks.content.forEach((l) => l(m.tabId, m));
+      await vi.advanceTimersByTimeAsync(500);
+      return rpc.mock.calls.map((c) => c[0]).sort();
+    };
+    // `lang.diagnostics` has a trait of its own (serverDiagnostics).
+    const own = DIALECTS[d].serverDiagnostics ? ["lang.diagnostics"] : [];
+    expect(await typed()).toEqual(["lang.check", ...own]);
+    rpc.mockClear();
+    // As SQL, the word is marked where it stands.
+    expect(p.documentHighlight.provideDocumentHighlights(m, at)).toHaveLength(1);
+    DIALECTS[d].commandLines = true;
+    clearTokenCache();
+    expect(P.docContext(m as never)?.dialect).toBe(d);
+    expect(P.sqlContext(m as never)).toBeNull();
+    expect(p.completion.provideCompletionItems(m, at)).toEqual({ suggestions: [] });
+    expect(p.hover.provideHover(m, at)).toBeNull();
+    expect(p.documentHighlight.provideDocumentHighlights(m, at)).toEqual([]);
+    expect(p.codeAction.provideCodeActions(m, { startLineNumber: 1, startColumn: 9 }).actions).toEqual([]);
+    expect(await p.signature.provideSignatureHelp(m, pos(m, text.length - 1))).toBeNull();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(rpc).not.toHaveBeenCalled();
+    m.version++;
+    expect(await typed()).toEqual(own);
+    rpc.mockClear();
+    // Format says why, of the document and of a selection, and hands the text back as it was.
+    expect(await p.format.provideDocumentFormattingEdits(m)).toEqual([]);
+    expect(await p.rangeFormat.provideDocumentRangeFormattingEdits(m, all)).toEqual([]);
+    expect(toast.mock.calls).toEqual(Array(2).fill(["warn", `Format works on SQL only, and ${DIALECTS[d].label} is not SQL.`]));
+    expect(await P.formatText(text, d)).toEqual({ text, error: expect.stringContaining("is not SQL") });
+    await p.folding.provideFoldingRanges(m);
+    expect(rpc.mock.calls.map((c) => c[0])).toEqual(["lang.folding"]);
+    useProfiles.setState({ profiles: [] });
+  });
+});
+
 describe("formatting providers", () => {
   const fmt = (lang: string) => fake.providers[lang].format.provideDocumentFormattingEdits;
   const range = (lang: string) => fake.providers[lang].rangeFormat.provideDocumentRangeFormattingEdits;
@@ -1524,6 +1572,19 @@ describe("keyword case on type", () => {
     expect(editor.edits).toHaveLength(1);
     expect(editor.edits[0].edits[0].text).toBe("SELECT");
     expect(editor.undoStops).toBe(2);
+  });
+
+  it("leaves a word alone in a dialect of commands (Phase D9: commandLines)", async () => {
+    DIALECTS.pg.commandLines = true;
+    clearTokenCache();
+    try {
+      const { editor } = typed("pg", "select ", { text: " ", rangeOffset: 6 });
+      await Promise.resolve();
+      expect(editor.edits).toEqual([]);
+    } finally {
+      DIALECTS.pg.commandLines = false;
+      clearTokenCache();
+    }
   });
 
   it("works for PostgreSQL too, and honours lower case", async () => {

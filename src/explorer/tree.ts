@@ -12,7 +12,7 @@ import type { SnapEntry } from "../store/snapshots";
 import { snapKey } from "../store/snapshots";
 import { schemaGroupKey } from "../store/settings";
 import { MEMORY_NOTE } from "../store/connections";
-import { engineTraits } from "../engines";
+import { DIALECTS, engineTraits } from "../engines";
 import { typeWithRole } from "./keyRole";
 import { orderMap, orderRank, sortGroupNames } from "../connections/order";
 
@@ -42,7 +42,7 @@ export const PACKAGE_NO_BODY = "No body";
 export const PACKAGE_BODY_HIDDEN = "The body is not visible to this login: it needs DEBUG on the package (or the package has no body).";
 /** Under a package's members: they are listed, not yet objects of their own (D4 S08). */
 export const PACKAGE_MEMBERS_NOTE = "Listed for display only: completion, go to definition, rename and compare of package members are not available yet.";
-/** The categories a flat (not schema-grouped) database always lists, empty or not. */
+/** The categories a flat (not schema-grouped) database always lists, empty or not; a dialect of commands has none of them. */
 const MAIN_CATS = new Set<CatId>(["tables", "views", "procs", "funcs"]);
 
 /** Promotion order: servers are listed (and grouped) Local → Dev → Test → Staging → Prod. */
@@ -591,11 +591,12 @@ interface DbCtx {
 function addCats(c: DbCtx, m: Map<ObjectKind, SnapObject[]> | undefined, schema: string | undefined, level: number, parent: number, nonEmptyOnly = false) {
   const { i, rows, p, db } = c;
   const add = (r: TreeRow) => rows.push(r) - 1;
+  const filledOnly = nonEmptyOnly || schema !== undefined || DIALECTS[engineTraits(c.engine).dialect].commandLines;
   for (const cat of CATEGORIES) {
     if (i.kind !== "all" && i.kind !== cat.id) continue;
     const list = ofKinds(m, cat.kinds);
     // Under a schema (or unschemed database-level extras) only non-empty categories are shown; the flat tree keeps the four main ones.
-    if (!list.length && (nonEmptyOnly || schema !== undefined || !MAIN_CATS.has(cat.id))) continue;
+    if (!list.length && (filledOnly || !MAIN_CATS.has(cat.id))) continue;
     // Phase D7: an empty Procedures / Functions folder only where the engine has stored routines (TiDB has none).
     if (!list.length && (cat.id === "procs" || cat.id === "funcs") && !engineTraits(c.engine).procedures) continue;
     const key = catKey(p.id, db, cat.id, schema);

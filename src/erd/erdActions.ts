@@ -2,7 +2,9 @@
 import { activeTabState } from "../app/actions";
 import { lastBindingTarget } from "../app/lastBinding";
 import { openTool } from "../app/toolActions";
-import { profileDialect } from "../store/profiles";
+import { engineToolRefusal } from "../app/toolRefusal";
+import { useConnections } from "../store/connections";
+import { profileDialect, useProfiles } from "../store/profiles";
 import type { Dialect } from "../ipc/contract";
 import { ownSessionFor, tabScope, tabSnapshot } from "../store/snapshots";
 import { toast } from "../store/ui";
@@ -49,6 +51,8 @@ export function openErdFromActiveTab() {
     toast("info", "Pick a connection and database for this tab first.");
     return;
   }
+  const refusal = engineToolRefusal(useConnections.getState().servers, target.profileId, useProfiles.getState().byId(target.profileId)?.engine, "erd");
+  if (refusal) return void toast("info", `${refusal}.`);
   if (!t) {
     schemaDiagram(target.profileId, target.database, null, ownSessionFor(target.profileId, target.database));
     return;

@@ -62,6 +62,7 @@ import { installSelectionScope } from "../../editor/selectionScope";
 import { useSelectionScope } from "../../editor/selectionScopeStore";
 import { useTabs } from "../../store/tabs";
 import { useProfiles } from "../../store/profiles";
+import { DIALECTS, dialectOf } from "../../engines";
 import { useConnections } from "../../store/connections";
 import { useExecutions } from "../../store/executions";
 
@@ -110,6 +111,25 @@ describe("the launch strip's names", () => {
     expect(getByTestId("strip-database").textContent).toBe("sh\\u202eop");
     expect(container.innerHTML).not.toMatch(/[\u200b\u202e]/);
   });
+});
+
+it("Format is greyed with the reason in a dialect of commands (Phase D9: commandLines)", () => {
+  const format = () => {
+    const { container, unmount } = render(<TopBar />);
+    const b = container.querySelector('button[aria-label^="Format document"]')!;
+    const seen = [b.getAttribute("aria-disabled"), b.getAttribute("title")];
+    unmount();
+    return seen;
+  };
+  expect(format()[0]).toBeNull();
+  const engine = useProfiles.getState().byId(useTabs.getState().tabs.t1.profileId)?.engine;
+  const traits = DIALECTS[dialectOf(engine)];
+  traits.commandLines = true;
+  try {
+    expect(format()).toEqual(["true", `Format works on SQL only, and ${traits.label} is not SQL.`]);
+  } finally {
+    traits.commandLines = false;
+  }
 });
 
 describe("TopBar and the editor's cursor", () => {

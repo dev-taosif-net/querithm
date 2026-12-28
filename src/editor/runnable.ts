@@ -3,6 +3,7 @@
 // each engine's rules (MySQL / TiDB `#` and `-- ` with whitespace, ClickHouse `# ` and `#!`, nesting or not), the scanner
 // smartComment reads comments with: never a regex over SQL (CLAUDE.md §2).
 import type { Dialect } from "../ipc/contract";
+import { DIALECTS } from "../engines";
 import { getStream, tokenize, type Token } from "./completion/lexer";
 import { isHintOrVersionedComment } from "./smartComment";
 
@@ -35,6 +36,8 @@ function startsWithCode(text: string, dialect: Dialect): boolean {
  */
 export function runnableKind(text: string, dialect: Dialect, { cache = true }: { cache?: boolean } = {}): RunnableKind {
   if (!text.trim()) return "blank";
+  // Commands have no SQL tokens to tell by: the sidecar reads the text and says what it holds. Run is never held back here.
+  if (DIALECTS[dialect].commandLines) return "code";
   let code: Token[];
   let comments: Token[];
   if (cache) ({ code, comments } = getStream(text, dialect));

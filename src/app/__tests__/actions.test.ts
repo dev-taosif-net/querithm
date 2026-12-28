@@ -94,7 +94,7 @@ import { displayKeys } from "../shortcuts";
 import { tabTitleText } from "../tabTitle";
 import * as A from "../actions";
 import { ENGINE_RUN_CAPS } from "../../testing/engineToolCaps";
-import { ENGINE_LIST } from "../../engines";
+import { DIALECTS, ENGINE_LIST } from "../../engines";
 import { tabSnapKey, useSnapshots } from "../../store/snapshots";
 import { resetAnnouncer, useAnnounce } from "../../store/announce";
 import { applyBusyKey, busySource, cancelBusy, resetBusy, txBusyKey, TX_BUSY, useBusy } from "../busy";
@@ -2549,6 +2549,19 @@ describe("misc tab actions", () => {
     useTabs.getState().add({ id: "nf", title: "a.sqlbook", notebook: true, profileId: "ms1" });
     await A.formatTab("nf");
     expect(toasts()).toEqual(["Click a SQL cell first"]);
+  });
+  it("formatTab says why in a dialect of commands, and runs no formatter (Phase D9: commandLines)", async () => {
+    const run = vi.fn(async () => {});
+    h.editor = { getAction: () => ({ run }) };
+    useTabs.getState().add({ id: "cmd", title: "q", profileId: "ms1" });
+    DIALECTS.tsql.commandLines = true;
+    try {
+      await A.formatTab("cmd");
+    } finally {
+      DIALECTS.tsql.commandLines = false;
+    }
+    expect(run).not.toHaveBeenCalled();
+    expect(toasts()).toEqual(["Format works on SQL only, and T-SQL is not SQL."]);
   });
   it("toggleTrace starts and stops a trace", async () => {
     await A.toggleTrace("zz");

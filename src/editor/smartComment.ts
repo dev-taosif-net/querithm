@@ -5,7 +5,7 @@
 import type { Dialect } from "../ipc/contract";
 import { getStream as lexed, nestsBlockComments, type Token, type TokenStream } from "./completion/lexer";
 import { statementBoundsAt } from "./completion/sqlText";
-import { knownDialect } from "../engines";
+import { knownDialect, sqlOnlyRefusal } from "../engines";
 
 /** The text's tokens. COPY's rows are data, which the lexer keeps among the comments: here they are a string, as ClickHouse's are. */
 function getStream(text: string, dialect: Dialect): TokenStream {
@@ -939,6 +939,9 @@ export function computeCommentEdits(
 ): CommentResult {
   const opts: CommentOptions = { ...DEFAULT_COMMENT_OPTIONS, ...options };
   const d = knownDialect(dialect);
+  // `--` and `/* */` are no comments in a dialect of commands: written into one they would be sent as its arguments.
+  const refusal = sqlOnlyRefusal("Comment", d);
+  if (refusal) return { edits: [], notice: refusal };
   const n = text.length;
   const sels: SelectionSpan[] =
     selections.length > 0

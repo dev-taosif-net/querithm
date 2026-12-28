@@ -9,6 +9,7 @@ import {
   serverKey, serverObjectsKey, shownServers, sysKey, ancestorsOf, type TreeInput, type TreeRow,
 } from "../tree";
 import { linkedCatalogKey, linkedTableKey } from "../../store/linkedServers";
+import { DIALECTS } from "../../engines";
 
 const profile = (id: string, engine: Engine, over: Partial<Profile> = {}): Profile => ({ id, name: `Srv-${id}`, engine, environment: "dev", databaseDefault: "AppDb", groupName: null, color: null, ...over }) as Profile;
 const conn = (id: string, over: Partial<ServerConn> = {}): ServerConn => ({ profileId: id, status: "connected", sessionId: "s", databases: [{ name: "AppDb", isSystem: false }], ...over });
@@ -529,4 +530,18 @@ describe("a schema sent by name (completion Phase 2 slice 7)", () => {
     const r = build(e("the store is locked"));
     expect(under(r, `${keys[0]}:columns`)).toMatchObject([{ t: "note", text: "the store is locked", tone: "err" }, { t: "action", action: "retryDetails", obj: table }]);
   });
+});
+
+it("a dialect of commands lists no empty Tables, Views, Procedures or Functions folder (Phase D9: commandLines)", () => {
+  const rows = () => labels(buildTree(input({
+    profiles: [profile("a", "pg")], servers: { a: conn("a") }, order: ["a"], expanded: new Set([serverKey("a"), dbKey("a", "AppDb")]),
+    entries: { [snapKey("a", "AppDb")]: entry("a", "AppDb", [obj(1, "public", "mood", "type")]) },
+  })).rows).filter((l) => l.trim().startsWith("cat:")).map((l) => l.trim());
+  expect(rows()).toEqual(["cat:tables", "cat:views", "cat:procs", "cat:funcs", "cat:types"]);
+  DIALECTS.pg.commandLines = true;
+  try {
+    expect(rows()).toEqual(["cat:types"]);
+  } finally {
+    DIALECTS.pg.commandLines = false;
+  }
 });

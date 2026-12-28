@@ -54,6 +54,13 @@ export interface DialectTraits {
    * (CQL). Tier-1 completion then reads the statement flat (completion/singleTable.ts), not with the general scanner.
    */
   singleTableQueries: boolean;
+  /**
+   * The language is commands, one on each line, and not SQL (Redis, Phase D9). What reads SQL is then off, by this trait and
+   * never by a dialect's name: the SQL lexer finds no tokens, so completion, hover, name checks, pair marks and Expand * have
+   * nothing to read; Format, the comment commands, the shared snippets, the ER diagram and the empty Tables and Views folders
+   * are off too. Run sends the text as it is: the sidecar reads it (ARCHITECTURE §12 "Command dialects").
+   */
+  commandLines: boolean;
 }
 
 /**
@@ -120,6 +127,10 @@ export function grammarDialect(d: Dialect): Exclude<Dialect, "cockroachDb"> {
   return d === "cockroachDb" ? "pg" : d;
 }
 
+/** Why a feature that reads SQL is off in this dialect (`commandLines`); undefined where it works. `what` begins the sentence. */
+export const sqlOnlyRefusal = (what: string, d: Dialect): string | undefined =>
+  DIALECTS[d].commandLines ? `${what} works on SQL only, and ${DIALECTS[d].label} is not SQL.` : undefined;
+
 /** The database is the schema (MySQL, ClickHouse, CQL's keyspace): `x.t` is the table t of the database x. */
 export const databaseIsSchema = (d: Dialect): boolean => DIALECTS[d].defaultSchema === null && !DIALECTS[d].loginSchema;
 
@@ -147,6 +158,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   pg: {
     label: "PostgreSQL",
@@ -163,6 +175,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   sqlite: {
     label: "SQLite",
@@ -178,6 +191,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   mySql: {
     label: "MySQL",
@@ -194,6 +208,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   duckDb: {
     label: "DuckDB",
@@ -211,6 +226,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   // Phase D4 (hidden engine). Unquoted names fold to UPPER case; the schema is the signed-in user's (or the one ALTER
   // SESSION SET CURRENT_SCHEMA names), which the sidecar reports, so none is assumed here. Oracle names cannot hold '"' at
@@ -231,6 +247,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: true,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   // Phase D5. A database is the schema level (as MySQL); names keep their case and compare exactly, quoted
   // or not; backticks (or double quotes) delimit them, and a backslash escapes inside strings and quoted names.
@@ -250,6 +267,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   // Phase D6: PostgreSQL's lexical language (the sidecar's CockroachDB dialect reuses its scanner) under a
   // Monaco language of its own, so a tab's completion and checks reach the CockroachDB provider. Names fold to lower case;
@@ -268,6 +286,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: true,
     singleTableQueries: false,
+    commandLines: false,
   },
   // Phase D8. A keyspace is the schema level; an unquoted name folds to lower case, a quoted one is exact.
   // Apostrophes and double quotes are doubled inside, and a backslash is itself.
@@ -286,6 +305,7 @@ export const DIALECTS: Record<Dialect, DialectTraits> = {
     loginSchema: false,
     sharedSnippets: false,
     singleTableQueries: true,
+    commandLines: false,
   },
 };
 

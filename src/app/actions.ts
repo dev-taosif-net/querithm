@@ -2,7 +2,7 @@
 // executions directly, so guards (§6), transaction prompts (§6 rule 5) and lazy sessions (§6 rule 1) live in one place.
 import { stopMonitorsFor } from "../monitor/monitorActions";
 import type { Dialect, Engine, ExecuteOptions, GuardBlock, ObjectRef, Profile, QueryParameter, ResultEditInfo, ScriptKind, ServerMessage, Severity } from "../ipc/contract";
-import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect, knownEngine } from "../engines";
+import { actualPlanWithRun, assertNever, dialectOf, engineTraits, grammarDialect, knownEngine, sqlOnlyRefusal } from "../engines";
 import { onNotify, rpc, RpcError, shell } from "../ipc/client";
 import { isStreaming, ResultsDroppedError, stopAllStreams, stopStream, streamExecution } from "../ipc/frames";
 import { ExecutionData, executionData, type RunSource } from "../results/model";
@@ -2194,7 +2194,9 @@ export const PLAN_REFUSALS: readonly string[] = ["refused", "unsupported", "memo
 /** Format document: the query tab's text, or the notebook's cell in front. */
 export async function formatTab(tabId: string) {
   const editor = commandEditor(tabId);
-  if (editor) await editor.getAction("editor.action.formatDocument")?.run();
+  const refusal = sqlOnlyRefusal("Format", dialectOf(useProfiles.getState().byId(tab(tabId)?.profileId)?.engine));
+  if (refusal) toast("info", refusal);
+  else if (editor) await editor.getAction("editor.action.formatDocument")?.run();
   else if (tab(tabId)?.notebook) toast("info", "Click a SQL cell first");
 }
 

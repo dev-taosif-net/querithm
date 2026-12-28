@@ -1,6 +1,6 @@
 # Redis and Valkey support (Phase D9)
 
-Status: **planned; the spike of session 1 is done (2026-12-28), nothing else is built.** Written 2026-12-28 from the code at `9c5e40e5`, the Cassandra plan and the pages in §16.
+Status: **the spike (session 1) and the `commandLines` trait (session 2) are done, 2026-12-28; there is no Redis code yet.** Written 2026-12-28 from the code at `9c5e40e5`, the Cassandra plan and the pages in §16.
 
 Goal: Redis as the eleventh engine, and the first one without SQL. A user connects over TLS, browses keys by prefix and type,
 opens a key in the grid, and runs Redis commands with completion, Cancel and Production guards. What Querithm cannot do safely
@@ -385,6 +385,23 @@ until session 7 has filled its tables. That is why sessions 6 and 7 share one br
 
 **2 · P.** Useful alone: it finds where "every dialect is SQL" is assumed. List the places first (§9's `git grep`, `complete.ts`, `runnable.ts`,
 `editorActions.ts`, `nameChecks.ts`, snippets, ER diagram, `tree.ts`), then put one trait in front of them. Test with a made-up trait value, not a fake engine.
+Done. ARCHITECTURE §12 "Command dialects" says what is off and where. What the trait leaves for later sessions:
+
+| Place | Now, where the trait is set | Filled by |
+|---|---|---|
+| `EngineTraits.CommandLines` (sidecar), `DIALECTS.redis.commandLines` (webview) | `false` for every engine | 6 and 7: set both to true |
+| `LanguageWarmup.TextFor` | An empty script | 6: a harmless Redis script |
+| `CompletionFilter` (Core) reads the typed word with SQL's rules | Not changed: a name such as `user:1` is cut at the `:` | 10: a word rule of the dialect |
+| `statementBoundsAt`: Run statement and its mark | Nothing at the cursor, so Run statement does nothing and says nothing | 10: the line or the `MULTI` block at the caret (§9); until then 7 greys it with a reason |
+| `runnableKind`: does the text hold anything to run | Every text that is not blank is sent, a script of `#` lines too | 7: `#` lines alone run nothing, as comments elsewhere |
+| `computeCommentEdits` | Refused with a reason | 10: `Ctrl+/` writes `#` |
+| `firstStatementLine`, `statementTitle`: the line in Ctrl+P, a tab's title | Empty, no title | 7, without the arguments of a command that holds a secret (D7) |
+| Completion, hover, argument help: `sqlContext` in `providers.ts` | Nothing, and the sidecar is not asked | 10: providers of the language `redis`; until then the subtitle of `SnippetsPanel` ("Type a snippet's prefix in the editor") is wrong for a Redis tab |
+| "Copy as IN (…) clause" (`ResultsPanel.tsx`, `ResultGrid.tsx`) | Not changed: writes SQL | 7: not offered |
+| Notebooks: Markdown export fences a cell as `sql` (`exportNotebook.ts`), labels say "SQL cell" | Not changed | 7 |
+| `MetadataService.NoteRun` (Core) looks for SQL words in each run's text | Not changed; it only makes name checks say less, and these are off | – |
+| About 100 `Record<Engine or Dialect, …>` tables, about 35 `Partial` ones | Not changed | 7: the first fail to compile; the second and every `=== "…"` are read by hand (§9) |
+| `ActivityMonitor`'s `SELECT 1`, script headers with `--` in compare, import, grid edits, rename and plans | Not changed: reached only through features Redis refuses | 6: a test for each refusal |
 
 **3 · S1.** Ports 16379 to 16381 on 127.0.0.1, images pinned by digest. Passwords through `fixture-secrets.mjs`. Seed: 1M small keys with prefixes, one of
 each type (JSON too: load the modules, §10), a 1M-item list and hash, binary names and values, keys with an expiry, one key of 50 MB.
@@ -422,7 +439,8 @@ a command, secrets in every redaction form.
 | Session | State | Branch | Evidence |
 |---|---|---|---|
 | 1 · S0 | **Done 2026-12-28** | `redis/d9` (from `redis/s0-spike` and `redis/s0-answers`; not pushed) | §10; the gate of D1 held on the three servers. Not run: the fallback driver, a slow network, macOS, LFU eviction. New question for the owner: R10 |
-| 2 – 14 | Not started | – | – |
+| 2 · P | **Done 2026-12-28** | `redis/d9` (not pushed) | `commandLines` in `engines.ts` and `EngineTraits.CommandLines`, false for all ten engines. Vitest 14,250 passed, 1 skipped; `dotnet test sidecar` 15,942 passed, 809 skipped (they need Docker). Integration, the PostgreSQL and MySQL cases: 104 passed, 5 skipped, 8 failed because their servers were not up (PostgreSQL 17 and bare, MySQL 9.7, CockroachDB). UI smoke: all steps but the two through the SSH tunnel (the SSH container was not up). Bench `--tier1` (`bench/results/2026-12-28-12-01-24`): 2.97 / 4.16 / 0.24 ms, no regression. `/review-fix`: three rounds, no important finding. Not run: integration on SQL Server (port 14333 was another project's), MariaDB, TiDB, CockroachDB, Oracle, ClickHouse and Cassandra: their containers were down, and no provider or session code changed; `cargo audit` and the package check: no dependency changed |
+| 3 – 14 | Not started | – | – |
 
 ## 12. Performance targets
 
@@ -445,7 +463,7 @@ First proposals, copied from the other engines where a metric exists. Measured f
 | Session | Docs |
 |---|---|
 | 1 | §10 of this file, and every **[S0]** mark |
-| 2 | ARCHITECTURE §12 (the trait) |
+| 2 | ARCHITECTURE §12 (the trait), §11 of this file (what is left for later sessions) |
 | 4 | THIRD-PARTY-NOTICES (Valkey's command files) |
 | 6, 7 | ARCHITECTURE §2, §3, §5, §6, §7, §13 (D2), §16 (own client, no SQL, Cancel by D11, refusals) |
 | 8, 9 | ARCHITECTURE §5 (`keys.*`), §8 (keys are never stored), §10, §16 (R7) |

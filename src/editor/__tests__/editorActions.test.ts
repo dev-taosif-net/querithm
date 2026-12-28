@@ -5,6 +5,7 @@ import { useProfiles } from "../../store/profiles";
 import { useTabs } from "../../store/tabs";
 import { buildSchemaIndex } from "../completion/schemaIndex";
 import type { Dialect, SnapObject } from "../../ipc/contract";
+import { DIALECTS } from "../../engines";
 
 const state = vi.hoisted(() => ({ editor: undefined as unknown, focused: undefined as unknown, model: undefined as unknown, ctx: null as unknown, used: undefined as { database: string; schema: unknown } | undefined }));
 const toast = vi.hoisted(() => vi.fn());
@@ -395,6 +396,29 @@ describe("the commands for remembered joins", () => {
     expect(openDialog).toHaveBeenCalledWith({ kind: "userJoins", profileId: "p", database: "shop" });
     expect(toast).not.toHaveBeenCalled();
   });
+});
+
+it("a dialect of commands: every action that reads SQL says why and changes nothing (Phase D9: commandLines)", async () => {
+  useProfiles.setState({ profiles: [{ id: "p", engine: "pg" } as never] });
+  useTabs.setState({ tabs: { t: { id: "t", profileId: "p", database: "shop" } as never } });
+  const { model, ed } = setup("SELECT * FROM orders", 7, "pgsql", { dialect: "pg", profileId: "p", database: "shop", schema: PG_IDX });
+  ed.model = model;
+  const edits = vi.spyOn(ed, "executeEdits");
+  DIALECTS.pg.commandLines = true;
+  try {
+    await goToDefinition("t");
+    insertPrintForVariable("t");
+    await pickColumnsIn(ed as never);
+    await rememberJoinAtCursor("t");
+    openRememberedJoins("t");
+    await expandWildcardAtCursor("t");
+    await expandAllWildcardsInScript("t");
+  } finally {
+    DIALECTS.pg.commandLines = false;
+  }
+  const what = ["Go to definition", "Insert PRINT", "Pick columns", "Remember this join", "Remembered joins", "Expand '*'", "Expand '*'"];
+  expect(toast.mock.calls).toEqual(what.map((w) => ["info", `${w} works on SQL only, and PostgreSQL is not SQL.`]));
+  for (const f of [edits, openDialog, openDefinition, scriptObject, ask]) expect(f).not.toHaveBeenCalled();
 });
 
 describe("commentLines", () => {

@@ -592,6 +592,11 @@ public sealed record EngineTraits
     /// False: Core refuses a run that asks for either, so nobody believes in a level that was never sent.
     /// </summary>
     public bool ConsistencyAndTracing { get; init; }
+    /// <summary>
+    /// Phase D9: the engine's language is commands, one on each line, and not SQL (the webview's <c>commandLines</c>). The warm-up
+    /// hands such an engine no SQL of Querithm's own. Features that write SQL are the provider's to refuse (<see cref="IDbProvider.FeatureRefusal"/>).
+    /// </summary>
+    public bool CommandLines { get; init; }
 }
 
 /// <summary>What a batch may do to the names of tables: see <see cref="IDbProvider.MovesTables"/>.</summary>

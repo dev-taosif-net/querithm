@@ -5,6 +5,7 @@ import { useProfiles } from "../../store/profiles";
 import { useUsages } from "../../store/usages";
 import { useUi } from "../../store/ui";
 import { useConnections } from "../../store/connections";
+import { DIALECTS } from "../../engines";
 
 const m = vi.hoisted(() => ({
   rpc: vi.fn(), toast: vi.fn(), activateTab: vi.fn(), newQueryTab: vi.fn(), setBottomTab: vi.fn(), openReadOnlyDefinition: vi.fn(),
@@ -87,6 +88,20 @@ describe("findUsagesAtCursor", () => {
     m.rpc.mockResolvedValueOnce({ local: null, target: null });
     await A.findUsagesAtCursor("t");
     expect(m.rpc.mock.calls[0][1].dialect).toBe("pg");
+  });
+
+  it("a dialect of commands: Find usages and Rename say why, and open no connection for it (Phase D9: commandLines)", async () => {
+    setup("select 1", 3, { profileId: "pg" });
+    DIALECTS.pg.commandLines = true;
+    try {
+      await A.findUsagesAtCursor("t");
+      await A.renameAtCursor("t");
+    } finally {
+      DIALECTS.pg.commandLines = false;
+    }
+    expect(m.toast.mock.calls).toEqual(["Find usages", "Rename"].map((w) => ["info", `${w} works on SQL only, and PostgreSQL is not SQL.`]));
+    expect(m.rpc).not.toHaveBeenCalled();
+    expect(useConnections.getState().sessionFor).not.toHaveBeenCalled();
   });
 
   it("explains when nothing is under the cursor", async () => {
