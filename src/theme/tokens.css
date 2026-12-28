@@ -942,6 +942,10 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
 .dockview-theme-querithm .dv-tabs-container[data-q-scrolled] > .dv-tab[data-q-sticky-edge] {
   box-shadow: 6px 0 6px -4px var(--q-edge-shadow);
 }
+/* Every tab has room (hiddenTabs.ts): no scroll thumb, not even while tabs still slide to their places after a close. */
+.dockview-theme-querithm .dv-scrollable[data-q-fits] > .dv-scrollbar-horizontal {
+  visibility: hidden;
+}
 /* 24 px fades at an edge that cuts a tab, never over a fully visible one (D14); the left one starts after the pins. */
 .dockview-theme-querithm .dv-scrollable[data-q-fade-l]::before,
 .dockview-theme-querithm .dv-scrollable[data-q-fade-r]::after {

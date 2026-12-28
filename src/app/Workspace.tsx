@@ -19,6 +19,7 @@ import { Logo } from "./Logo";
 import { applyPinnedOrder, moveTabBy } from "./tabActions";
 import { newTabIndex } from "./tabNav";
 import { useStripLayout } from "./hiddenTabs";
+import { animateTab, settleTab } from "./stripMotion";
 import { Icon } from "./icons";
 import { displayKeys, keysFor, commands } from "./commands";
 import { withBoundary } from "./ErrorBoundary";
@@ -146,17 +147,6 @@ export function Workspace() {
   const onReady = (e: DockviewReadyEvent) => {
     api.current = e.api;
     let ready = false;
-    const tabAnimations = new WeakMap<HTMLElement, Animation>();
-    const settleTab = (el: HTMLElement) => {
-      tabAnimations.get(el)?.cancel();
-      tabAnimations.delete(el);
-    };
-    const animateTab = (el: HTMLElement, frames: Keyframe[], duration: number) => {
-      settleTab(el);
-      const animation = el.animate(frames, { duration, easing: "cubic-bezier(0.16, 1, 0.3, 1)" });
-      tabAnimations.set(el, animation);
-      animation.onfinish = () => tabAnimations.delete(el);
-    };
     const canAnimate = () =>
       typeof Element !== "undefined" &&
       typeof Element.prototype.animate === "function" &&

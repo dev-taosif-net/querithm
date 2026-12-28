@@ -131,6 +131,7 @@ Object Explorer and status bar
 - **The first entry of a table's menu now names the number of rows it really asks for**: "Select top 100" on SQLite, MySQL, TiDB, DuckDB and ClickHouse. It said 1000.
 - **A new button in the status bar turns the selection bar on and off**, left of "Engine ready". It is the same setting as Settings › Editor › Show selection actions.
 - **In a narrow window the connection's name stays readable longer**: the server address is shortened first, and a long name now ends in "…". Point at it to read it whole.
+- **After you close a tab, no scroll bar stays under the tabs when they all fit**, and the number of hidden tabs at the right end is correct. Before, it could show "2" with every tab in view, or leave out a tab that was hidden after you opened a new one.
 - **A tab's name no longer has a gap in it.** Before, `all_types` could read "al l_types".
 - **Import and Activity monitor say why they cannot open**, also from a shortcut or the command list. Before, they opened and failed afterwards.
 - **Cassandra: the Object Explorer, tabs and the top bar now say "keyspace"** instead of "database".

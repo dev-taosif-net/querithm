@@ -2469,7 +2469,8 @@ reads "in ENV server › database" (both names truncate, the full scope is its t
 connection says so rather than "no query tab". Keys and indexes of an object are read once per catalog record: a
 refresh that changed the object reads them again, a status-only update does not.
 
-The editor tab strip (`src/app/QueryTab.tsx`, `ToolTab.tsx`, `TabIdentity.tsx`, `hiddenTabs.ts`, `stripKeyboard.ts`)
+The editor tab strip (`src/app/QueryTab.tsx`, `ToolTab.tsx`, `TabIdentity.tsx`, `hiddenTabs.ts`, `stripMotion.ts`,
+`stripKeyboard.ts`)
 is Dockview's, styled from its classes, so switching tabs re-renders no tab header (§14 metric 7b; a header
 subscribes only to the fields it draws). A tab is as wide as its first line needs plus 38 px, 120–184 px (150 px
 while disconnected, pinned tabs 128 px, or wider on one line to fit the name, database and pin); line 2 is a CSS size container, so it never widens a tab, and it drops the
@@ -2486,7 +2487,10 @@ and the active clean tab. A tab cut to its width lends the slot's room to its na
 and fades under a hover's ×; an active, modified, pinned or renaming tab keeps the room. Pinned tabs stay at the left
 while the strip scrolls (up to 40 % of it). The strip ends in an always-present 48 px button: "≡ N" lists the tabs out
 of view, and a TX pill (goes to that tab) and a running count report hidden tabs that hold a transaction or run a query;
-24 px fades mark the side that hides tabs, and the active tab is scrolled into view after every resize.
+24 px fades mark the side that hides tabs, and the active tab is scrolled into view after every resize. When a tab opens
+or closes the others slide to their places (150–180 ms, `stripMotion.ts`; not with reduced motion): the count, the fades
+and that scroll go by where a tab comes to rest, never by where it is drawn meanwhile, the scroll thumb is hidden while
+every tab has room, and it is sized again when the slide ends.
 
 Each strip is a WAI-ARIA tablist with one Tab stop (the tab it shows) and manual activation: ←/→, Home/End move focus,
 Enter/Space activate, Delete closes (guarded, §6 rule 5), F2 renames, Shift+F10 or the Menu key opens the tab menu,

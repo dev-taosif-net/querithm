@@ -387,6 +387,12 @@ Left open by the change that makes the grid's SQL review the Production confirma
 
 ## Editor tab strip
 
+- **2026-12-28 · UI · the tab strip while tabs slide: not seen on WebKit, and one scroll can be undone.** The strip goes by
+  where a sliding tab comes to rest (`tabRect`, `src/app/stripMotion.ts`), checked in Chrome only. If WKWebView or
+  WebKitGTK report a tab's box and its transform from different moments, "≡ N" and the fades can be wrong for the 150–180 ms
+  of the slide; the measure at its end corrects them. Also, when the active tab could not be scrolled fully into view during a slide
+  and the user turns the wheel over the strip before it ends, the strip goes back to the active tab (`revealShort`,
+  `src/app/hiddenTabs.ts`). Next: on macOS and Linux, close the first of 6 tabs and of 12 and watch "≡ N" and the scroll bar.
 - **2026-12-03 · All engines · auto-title still leaves `QueryNN`.** Only the strip's look was changed (v0.1.9); the owner
   dropped the old plan on 2026-12-15 and will write a new one. `statementTitle`
   (`src/editor/completion/statementTitle.ts`) still gives up on semicolon-less T-SQL (`DECLARE … EXEC dbo.spr…`) and on
@@ -445,6 +451,7 @@ Left open by the change that makes the grid's SQL review the Production confirma
 
 ## Oracle follow-ups
 
+- **2026-12-28 · Metadata and schema compare, Oracle 19c and 21c · the object list probably fails there (read in the code and Oracle's docs, not reproduced).** The queries read `ALL_TAB_COLS.DATA_DEFAULT_VC` ([OracleMetadata.cs:138](../sidecar/Querithm.Providers.Oracle/OracleMetadata.cs#L138) and [:543](../sidecar/Querithm.Providers.Oracle/OracleMetadata.cs#L543), [OracleSchemaCompare.cs:182](../sidecar/Querithm.Providers.Oracle/OracleSchemaCompare.cs#L182)); Oracle's reference lists that column for 23ai, not for 19c or 21c. The server would answer ORA-00904, which `IsDenied` (942 and 1031 only) does not catch, so the refresh fails although 19c is the oldest version we accept. The fixture runs 26ai only. Next: run the metadata and compare integration tests against 21c XE, then read the LONG column `DATA_DEFAULT` on servers before 23 (it cannot be hashed in SQL, so the marker needs another sign of a changed default), and add an older server to the fixture.
 - **2026-12-08 · Oracle · sign-in other than a password (wallet, OS, token, proxy) not offered.** Moved here from
   docs/plans/oracle-follow-ups.md; the decision and its preconditions are in [ARCHITECTURE.md](ARCHITECTURE.md) §16
   ("Oracle sign-in other than a password"). Open because no user has asked for it, and each one adds a credential

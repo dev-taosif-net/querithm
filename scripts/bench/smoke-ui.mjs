@@ -1345,6 +1345,9 @@ try {
       if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 20th chip`);
       else if (!(await checkManyChips("many result sets", { last: "s19", shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
       console.log("[step] Right-click: the grid's menus, and never the browser's");
+      // The checks above end on the error chip, which shows no grid.
+      await page.evaluate(() => document.querySelector('[data-q-results] [data-q-chip="s0"]')?.click());
+      await sleep(400);
       if (arrived) await contextMenuSmoke(page, errors, shot);
     } catch (e) {
       errors.push(`many result sets: ${e.message}`);
@@ -2397,6 +2400,42 @@ try {
       await shot("03c-tab-strip-pins");
     } finally {
       if (opened) await page.evaluate((o) => window.__bench.closeStripTabs(o), opened).catch((e) => errors.push(`tab strip, one line: closing the test tabs failed: ${e.message}`));
+    }
+  }
+  console.log("[step] Tab strip after closing tabs");
+  // Closing a tab slides the others to their places. Regression: the strip was measured while they moved, so with every
+  // tab in view a scroll bar stayed under them and "≡ N" counted tabs that were not hidden, until the next resize.
+  {
+    let opened;
+    const gone = [];
+    try {
+      opened = await page.evaluate(() => window.__bench.stripTabs([1, 2, 3, 4].map((n) => ({ title: `strip${n}.sql`, database: "SalesDB" }))));
+      await sleep(500);
+      for (const i of [3, 1]) {
+        const tab = await page.evaluateHandle((t) => [...document.querySelectorAll(".dv-tab")].find((x) => x.querySelector("[data-q-tab-title]")?.textContent?.startsWith(t)), `strip${i + 1}`);
+        const el = tab.asElement();
+        if (!el) { errors.push(`tab strip: the tab strip${i + 1} did not open`); continue; }
+        await el.hover();
+        await (await el.$(".q-tab-x")).click();
+        await sleep(500); // the slide takes 150 ms
+        if (await el.evaluate((x) => x.isConnected)) { errors.push(`tab strip: × did not close strip${i + 1}`); continue; }
+        gone.push(opened.ids[i]);
+        const s = await page.evaluate(() => {
+          const strip = document.querySelector(".dv-active-group .dv-tabs-container");
+          const box = strip.getBoundingClientRect();
+          const bar = strip.parentElement.querySelector(".dv-scrollbar-horizontal");
+          return {
+            out: [...strip.querySelectorAll(".dv-tab")].map((x) => x.getBoundingClientRect()).filter((r) => r.left < box.left - 1 || r.right > box.right + 1).length,
+            said: Number(document.querySelector(".dv-active-group .q-strip-menu")?.textContent || 0),
+            overflows: strip.scrollWidth > strip.clientWidth + 1, // widths have fractions
+            bar: getComputedStyle(bar).visibility !== "hidden" && bar.getBoundingClientRect().width > 0,
+          };
+        });
+        if (s.said !== s.out) errors.push(`tab strip after a close: "≡ N" says ${s.said} hidden, ${s.out} are`);
+        if (s.bar !== s.overflows) errors.push(`tab strip after a close: the scroll bar is ${s.bar ? "shown" : "missing"} and the tabs ${s.overflows ? "do not fit" : "all fit"}`);
+      }
+    } finally {
+      if (opened) await page.evaluate((o) => window.__bench.closeStripTabs(o), { ...opened, ids: opened.ids.filter((id) => !gone.includes(id)) }).catch((e) => errors.push(`tab strip after a close: closing the test tabs failed: ${e.message}`));
     }
   }
   console.log("[step] Schema compare");
