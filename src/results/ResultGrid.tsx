@@ -32,6 +32,8 @@ import { fillCells, fillCount, MAX_FILL_CELLS } from "./fill";
 import { displayKeys, isMac } from "../app/shortcuts";
 import { plural } from "../app/plural";
 import { gridViews, type GridViewMemory } from "./gridMemory";
+import { copyGrid } from "./copyGrid";
+import { DropMenu, type MenuEntry } from "../app/ToolbarMenu";
 export { selectedColumns } from "./gridMemory";
 
 /** The grid's memory for `rs` in view `key`, made when there is none (a grid is being shown). */
@@ -1555,9 +1557,91 @@ export function ResultGrid({
     [staging, memory, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply, selection, openCell],
   );
 
+  /** The open context menu: at a point of the window, on a column's name or on the selected cells. */
+  const [menu, setMenu] = useState<{ x: number; y: number; col?: number } | null>(null);
+  const menuAt = useRef({ x: 0, y: 0 });
+  /** Glide's canvas, which gets the focus back when the menu closes. */
+  const canvas = useRef<HTMLElement | null>(null);
+  const openMenu = (col?: number, at = menuAt.current) => {
+    canvas.current = box.current?.querySelector("canvas") ?? null;
+    memory.autoCursor = undefined; // a menu on Glide's own cursor, by a long touch too, makes its cell the user's choice
+    setTip(null);
+    setMenu({ ...at, col });
+  };
+  /**
+   * The cursor's cells alone, when a column or row elsewhere is selected beside them (Go to column keeps it): the copy
+   * takes whole columns first, and would take that one for a menu opened on the cell.
+   */
+  const keepCursorOnly = ([col, row]: Item) => {
+    const r = selection.current?.range;
+    if (!r || col < r.x || col >= r.x + r.width || row < r.y || row >= r.y + r.height) return;
+    if ((selection.columns.length || selection.rows.length) && !selection.columns.hasIndex(col) && !selection.rows.hasIndex(row))
+      setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: selection.current });
+  };
+  /** The column is selected first, unless it is already: the menu acts on what is highlighted. */
+  const onHeaderContextMenu = (at: number, e?: { bounds?: { x: number; width: number } }) => {
+    // Glide counts a name's first 5 px to the column on its left (they resize that one): the menu is the name's.
+    const col = e?.bounds && menuAt.current.x >= e.bounds.x + e.bounds.width ? at + 1 : at;
+    if (!rs.columns[col]) return; // the corner over the row numbers
+    if (!selection.columns.hasIndex(col)) setSelection({ columns: CompactSelection.fromSingleSelection(col), rows: CompactSelection.empty() });
+    openMenu(col);
+  };
+  const onCellContextMenu = ([col, row]: Item) => {
+    if (row < 0 || row >= totalRows) return;
+    // A row number stands for its row. Glide selects the row's first cell after this call, and scrolls to it: undone.
+    if (col < 0 && !selection.rows.hasIndex(row)) {
+      const scroller = box.current?.querySelector(".dvn-scroller");
+      const left = scroller?.scrollLeft ?? 0;
+      queueMicrotask(() => {
+        if (scroller) scroller.scrollLeft = left;
+        setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(row) });
+      });
+    }
+    keepCursorOnly([col, row]);
+    openMenu();
+  };
+  /** The Menu key went down in the grid and opened nothing: Windows sends the context menu event when it comes up, for a point nobody chose. */
+  const menuKey = useRef(false);
+  /** The Menu key and Shift+F10: the menu of the selection, beside its cell, row or column name. */
+  const onMenuKey = (e: ReactKeyboardEvent<HTMLElement>): boolean => {
+    if (!(e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey))) return false;
+    menuKey.current = false; // a key in a text box of the grid is that box's: its menu must come
+    if (e.ctrlKey || e.altKey || e.metaKey || textBoxFocused()) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    const cell = selection.current?.cell;
+    const row = selection.rows.first(), col = selection.columns.first();
+    if (!cell && row === undefined && col === undefined) return (menuKey.current = true);
+    if (cell) keepCursorOnly(cell);
+    const b = cell ? ref.current?.getBounds(cell[0], cell[1]) : row !== undefined ? ref.current?.getBounds(-1, row) : ref.current?.getBounds(col!, -1);
+    const all = box.current?.getBoundingClientRect();
+    openMenu(cell || row !== undefined ? undefined : col, { x: (b ?? all)?.x ?? 0, y: b ? b.y + b.height : all?.y ?? 0 });
+    return true;
+  };
+  const menuItems = (col: number | undefined): MenuEntry[] => {
+    if (col === undefined) {
+      const copy = (format: CopyFormat) => () => void copyGrid(ownHandle.current, format, rs.truncated);
+      return [{ label: "Copy", hint: displayKeys("Ctrl+C"), run: copy("plain") }, { label: "Copy with headers", run: copy("headers") }];
+    }
+    const name = rs.columns[col]?.name ?? "";
+    const dir = rs.sort?.col === col ? rs.sort.dir : undefined;
+    return [
+      {
+        label: "Copy name", unavailable: name ? undefined : "The column has no name",
+        run: () => void navigator.clipboard.writeText(name).then(() => toast("success", "Copied the column name."), () => toast("error", "Could not copy the column name.")),
+      },
+      "sep",
+      { label: "Sort ascending", unavailable: dir === "asc" ? "Sorted this way" : undefined, run: () => rs.setSort(col, "asc") },
+      { label: "Sort descending", unavailable: dir === "desc" ? "Sorted this way" : undefined, run: () => rs.setSort(col, "desc") },
+      { label: "Clear sort", unavailable: rs.sort ? undefined : "Not sorted", run: () => rs.setSort(null) },
+    ];
+  };
+
   const onPress = (e: ReactMouseEvent | ReactTouchEvent) => {
     const at = "touches" in e ? e.touches[0] : e;
     pressAt.current = at ? { x: at.clientX, y: at.clientY } : null;
+    menuKey.current = false;
+    if (at) menuAt.current = { x: at.clientX, y: at.clientY }; // a long touch opens the menu with no context menu event
     if ("button" in e && e.button === 2) memory.autoCursor = undefined; // its menu works on the cell under it
     downCols.current = selection.columns;
     resizing.current = true;
@@ -2129,6 +2213,7 @@ export function ResultGrid({
   const added = values?.writtenRows.added ?? 0;
   const rowsText = `${rs.visibleRows.toLocaleString("en-US")}${rs.visibleRows !== rs.rowCount ? ` of ${rs.rowCount.toLocaleString("en-US")}` : ""} ${rs.rowCount === 1 ? "row" : "rows"}${rs.complete ? "" : " so far"}${added ? `, ${added.toLocaleString("en-US")} added by Apply` : ""}`;
   return (
+    <>
     <div
       ref={box}
       role="group"
@@ -2148,7 +2233,15 @@ export function ResultGrid({
         memory.x = el.scrollLeft;
         memory.y = el.scrollTop;
       }}
-      onKeyDownCapture={onEditorKey}
+      onKeyDownCapture={(e) => void (onMenuKey(e) || onEditorKey(e))}
+      // Glide gives its handlers the cell, not the point: it is noted here, before them.
+      onContextMenuCapture={(e) => {
+        menuAt.current = { x: e.clientX, y: e.clientY };
+        if (!menuKey.current) return;
+        menuKey.current = false;
+        e.preventDefault();
+        e.stopPropagation();
+      }}
       onMouseDownCapture={onPress}
       onTouchStartCapture={onPress}
     >
@@ -2176,6 +2269,8 @@ export function ResultGrid({
       maxColumnWidth={maxColumnWidth}
       onHeaderClicked={onHeaderClicked}
       onHeaderMenuClick={onHeaderMenuClick}
+      onHeaderContextMenu={onHeaderContextMenu}
+      onCellContextMenu={onCellContextMenu}
       onCellActivated={activate}
       onCellClicked={onCellClicked}
       onCellEdited={staging ? onCellEdited : undefined}
@@ -2209,6 +2304,18 @@ export function ResultGrid({
     />
     {tip && <HeaderTip {...tip} />}
     </div>
+    {/* Beside the box: a press or key in the menu is not one in the grid. */}
+    {menu && (
+      <DropMenu
+        anchor={canvas}
+        at={menu}
+        label={menu.col === undefined ? "Selected cells" : "Column"}
+        header={menu.col === undefined ? undefined : <span className="max-w-[320px] truncate">{rs.columns[menu.col]?.name || "(no name)"}</span>}
+        items={menuItems(menu.col)}
+        onClose={() => setMenu(null)}
+      />
+    )}
+    </>
   );
 }
 

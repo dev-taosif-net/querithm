@@ -3995,3 +3995,193 @@ describe("ResultGrid: long binary values", () => {
     expect(edit.current!.copyNote!()).toBe(one);
   });
 });
+
+describe("the grid's context menu", () => {
+  const writeText = vi.fn(async (_: string) => {});
+  beforeEach(() => {
+    writeText.mockClear();
+    Object.assign(navigator, { clipboard: { writeText } });
+    useUi.setState({ toasts: [] });
+  });
+  const none = CompactSelection.empty();
+  const one = (x: number, y: number) => ({ columns: none, rows: none, current: { cell: [x, y] as [number, number], range: { x, y, width: 1, height: 1 }, rangeStack: [] } });
+  const event = { preventDefault: () => {} };
+  const onHeader = (col: number) => act(() => P().onHeaderContextMenu(col, event));
+  /** A right-click on a cell as Glide does it: the handler first, then its own selection of a cell outside the selection. */
+  const onCell = async (x: number, y: number, inside = false) => act(async () => {
+    fireEvent.contextMenu(screen.getByTestId("glide"), { clientX: 40, clientY: 50 });
+    P().onCellContextMenu([x, y], event);
+    if (!inside) P().onGridSelectionChange(one(Math.max(0, x), y));
+  });
+  const items = () => screen.getAllByRole("menuitem").map((b) => b.getAttribute("aria-label"));
+  const pick = async (name: string) => act(async () => void fireEvent.click(screen.getByRole("menuitem", { name })));
+  const toastText = () => useUi.getState().toasts.at(-1)?.text;
+
+  it("a column's name: selects the column, copies the name, sorts and clears the sort", async () => {
+    const rs = build();
+    render(<ResultGrid rs={rs} executionId="menu-1" />);
+    onHeader(1);
+    expect(P().gridSelection.columns.toArray()).toEqual([1]);
+    expect(screen.getByRole("menu").textContent).toContain("name");
+    expect(items()).toEqual(["Copy name", "Sort ascending", "Sort descending", "Clear sort, Not sorted"]);
+    await pick("Copy name");
+    expect(writeText).toHaveBeenCalledWith("name");
+    expect(toastText()).toBe("Copied the column name.");
+    expect(screen.queryByRole("menu")).toBeNull();
+    onHeader(0);
+    await pick("Sort descending");
+    expect(rs.sort).toEqual({ col: 0, dir: "desc" });
+    expect(cell(0, 0).data).toBe("3");
+    onHeader(0);
+    expect(items()).toEqual(["Copy name", "Sort ascending", "Sort descending, Sorted this way", "Clear sort"]);
+    await pick("Sort ascending");
+    expect(rs.sort).toEqual({ col: 0, dir: "asc" });
+    // From another column: the sort is the result set's, so it can be cleared there.
+    onHeader(1);
+    await pick("Clear sort");
+    expect(rs.sort).toBeNull();
+  });
+
+  it("keeps several selected columns when one of them is right-clicked, and has no menu on the corner", () => {
+    render(<ResultGrid rs={build()} executionId="menu-2" />);
+    act(() => P().onGridSelectionChange({ columns: none.add([0, 2]), rows: none }));
+    onHeader(1);
+    expect(P().gridSelection.columns.toArray()).toEqual([0, 1]);
+    fireEvent.keyDown(window, { key: "Escape" });
+    onHeader(-1);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("a cell: copies the cell under the pointer, or the selection it is in, also without a panel's handle", async () => {
+    render(<ResultGrid rs={build()} executionId="menu-3" />);
+    await onCell(1, 0);
+    expect(items()).toEqual(["Copy", "Copy with headers"]);
+    await pick("Copy");
+    expect(writeText).toHaveBeenLastCalledWith("one");
+    expect(toastText()).toBe("Copied to clipboard.");
+    act(() => P().onGridSelectionChange({ columns: none, rows: none, current: { cell: [0, 0], range: { x: 0, y: 0, width: 2, height: 1 }, rangeStack: [] } }));
+    await onCell(1, 0, true);
+    await pick("Copy with headers");
+    expect(writeText).toHaveBeenLastCalledWith("id\tname\n1\tone");
+  });
+
+  it("a row number: the whole row, and the sideways scroll stays", async () => {
+    render(<ResultGrid rs={build()} executionId="menu-4" />);
+    screen.getByTestId("scroll").scrollLeft = 120;
+    await onCell(-1, 2);
+    expect(P().gridSelection.rows.toArray()).toEqual([2]);
+    expect(P().gridSelection.current).toBeUndefined();
+    expect(screen.getByTestId("scroll").scrollLeft).toBe(120);
+    await pick("Copy");
+    expect(writeText.mock.calls[0][0].split("\t")[0]).toBe("3");
+  });
+
+  it("copies the cell, not a column that is still selected elsewhere (Go to column keeps it)", async () => {
+    getBounds.mockReturnValue({ x: 10, y: 20, width: 80, height: 24 });
+    render(<ResultGrid rs={build()} executionId="menu-8" />);
+    const both = () => act(() => P().onGridSelectionChange({ ...one(1, 0), columns: CompactSelection.fromSingleSelection(0) }));
+    both();
+    await onCell(1, 0, true);
+    await pick("Copy");
+    expect(writeText).toHaveBeenLastCalledWith("one");
+    both();
+    act(() => void fireEvent.keyDown(screen.getByTestId("glide"), { key: "F10", shiftKey: true }));
+    await pick("Copy with headers");
+    expect(writeText).toHaveBeenLastCalledWith("name\none");
+    // A cell of the selected column stands for the column.
+    both();
+    await onCell(0, 2, true);
+    await pick("Copy");
+    expect(writeText).toHaveBeenLastCalledWith("1\n2\n3");
+  });
+
+  it("a long touch opens the menu where the finger is, with no context menu event", () => {
+    render(<ResultGrid rs={build()} executionId="menu-9" />);
+    fireEvent.touchStart(screen.getByTestId("glide"), { touches: [{ clientX: 200, clientY: 90 }] });
+    act(() => P().onCellContextMenu([0, 0], event));
+    expect(screen.getByRole("menu").style.left).toBe("200px");
+    expect(screen.getByRole("menu").style.top).toBe("90px");
+  });
+
+  it("a long touch on the cursor Glide put there copies its cell", async () => {
+    const rs = build();
+    render(<ResultGrid rs={rs} executionId="menu-10" />);
+    // The grid got the focus with nothing selected: nobody chose this cell.
+    act(() => P().onGridSelectionChange(one(0, 0)));
+    expect(peekGridView(rs, "primary")?.autoCursor).toBeDefined();
+    getBounds.mockReturnValue({ x: 10, y: 20, width: 80, height: 24 });
+    fireEvent.touchStart(screen.getByTestId("glide"), { touches: [{ clientX: 20, clientY: 30 }] });
+    act(() => P().onCellContextMenu([0, 0], event));
+    await pick("Copy");
+    expect(writeText).toHaveBeenLastCalledWith("1");
+  });
+
+  it("the first pixels of a column's name open that column's menu, not its left neighbour's", () => {
+    render(<ResultGrid rs={build()} executionId="menu-11" />);
+    const at = (x: number, col: number, bounds: { x: number; width: number }) => act(() => {
+      fireEvent.contextMenu(screen.getByTestId("glide"), { clientX: x, clientY: 5 });
+      P().onHeaderContextMenu(col, { ...event, bounds });
+    });
+    at(103, 0, { x: 20, width: 80 }); // Glide's answer 3 px into column 1, which begins at 100
+    expect(P().gridSelection.columns.toArray()).toEqual([1]);
+    fireEvent.keyDown(window, { key: "Escape" });
+    at(22, -1, { x: 0, width: 20 }); // and into the first column, past the row numbers
+    expect(P().gridSelection.columns.toArray()).toEqual([0]);
+  });
+
+  it("copies the staged value in edit mode, and says when the row limit cut the result", async () => {
+    const rs = build();
+    rs.truncated = true;
+    const staging = new GridStaging(editFor(), rs, "mssql");
+    render(<ResultGrid rs={rs} executionId="menu-5" staging={staging} />);
+    act(() => void staging.setCell({ kind: "existing", row: 0 }, 1, { value: "edited" }, true));
+    await onCell(1, 0);
+    await pick("Copy");
+    expect(writeText).toHaveBeenLastCalledWith("edited");
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "warn", text: "Copied to clipboard. The row limit cut this result set; the copy holds the fetched rows only." });
+  });
+
+  it("a clipboard that refuses is said", async () => {
+    render(<ResultGrid rs={build()} executionId="menu-6" />);
+    writeText.mockRejectedValue(new Error("Document is not focused."));
+    onHeader(0);
+    await pick("Copy name");
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "error", text: "Could not copy the column name." });
+    await onCell(0, 0);
+    await pick("Copy");
+    expect(useUi.getState().toasts.at(-1)).toMatchObject({ kind: "error", text: "Document is not focused." });
+    writeText.mockImplementation(async () => {});
+  });
+
+  it("the Menu key and Shift+F10 open the menu of what is selected; with nothing selected none opens", async () => {
+    getBounds.mockReturnValue({ x: 10, y: 20, width: 80, height: 24 });
+    render(<ResultGrid rs={build()} executionId="menu-7" />);
+    const key = (init: KeyboardEventInit) => act(() => void fireEvent.keyDown(screen.getByTestId("glide"), init));
+    const glide = vi.fn();
+    screen.getByTestId("glide").addEventListener("contextmenu", glide);
+    key({ key: "ContextMenu" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    // Windows sends the event when the key comes up: Glide must not pick the cell at its point. The next one is a click's.
+    fireEvent.contextMenu(screen.getByTestId("glide"));
+    expect(glide).not.toHaveBeenCalled();
+    fireEvent.mouseDown(screen.getByTestId("glide"), { button: 2 });
+    fireEvent.contextMenu(screen.getByTestId("glide"));
+    expect(glide).toHaveBeenCalledTimes(1);
+    // A menu opened by key leaves nothing behind: the next event, in the grid's search box say, keeps its menu.
+    act(() => P().onGridSelectionChange(one(0, 1)));
+    key({ key: "ContextMenu" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.contextMenu(screen.getByTestId("glide"));
+    expect(glide).toHaveBeenCalledTimes(2);
+    act(() => P().onGridSelectionChange(one(0, 1)));
+    key({ key: "ContextMenu" });
+    expect(items()).toEqual(["Copy", "Copy with headers"]);
+    await pick("Copy");
+    expect(writeText).toHaveBeenLastCalledWith("2");
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.fromSingleSelection(2), rows: none }));
+    key({ key: "F10", shiftKey: true });
+    expect(items()[0]).toBe("Copy name");
+    await pick("Copy name");
+    expect(writeText).toHaveBeenLastCalledWith("qty");
+  });
+});

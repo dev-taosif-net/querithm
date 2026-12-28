@@ -2,10 +2,13 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./theme/tokens.css";
 import { App } from "./app/App";
+import { installBrowserDefaultsGuard } from "./app/browserDefaults";
 import { ErrorBoundary, errorReport, reportRenderError } from "./app/ErrorBoundary";
 import { applyCachedUiScale } from "./app/uiScale";
 import { installAppThemeStyles } from "./theme/appThemes";
 
+// The browser's own menu, reload and print never act on the app's window, whatever screen it shows.
+installBrowserDefaultsGuard();
 // W8: the interface scale the window last had, before anything renders (the setting corrects it once it has loaded).
 void applyCachedUiScale();
 // The seven new App Themes' token blocks (docs/app-themes §2.1), before the first render; if this fails the document

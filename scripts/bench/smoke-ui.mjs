@@ -19,6 +19,7 @@ import { collectLayout, findLayoutIssues } from "./layout-check.mjs";
 import { fixturePassword } from "../fixture/fixture-secrets.mjs";
 import { removeWhenGone } from "./harness.mjs";
 import { cassandraSmoke } from "./smoke-cassandra.mjs";
+import { contextMenuSmoke } from "./smoke-context-menu.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // The fixture's passwords, read from scripts/bench/docker/compose.yml (L33); passed to the page as arguments, never logged.
@@ -1343,6 +1344,8 @@ try {
       const arrived = await page.waitForFunction(() => !!document.querySelector('[data-q-results] [data-q-chip="s19"]'), { timeout: 10_000 }).then(() => true, () => false);
       if (!arrived) errors.push(`many result sets: the synthetic run ${exId} did not show its 20th chip`);
       else if (!(await checkManyChips("many result sets", { last: "s19", shotName: "03b-results-ten" }))) errors.push("many result sets: the error pin never showed (the error chip after set 9 was in view at 1440 and 1280 px)");
+      console.log("[step] Right-click: the grid's menus, and never the browser's");
+      if (arrived) await contextMenuSmoke(page, errors, shot);
     } catch (e) {
       errors.push(`many result sets: ${e.message}`);
     } finally {

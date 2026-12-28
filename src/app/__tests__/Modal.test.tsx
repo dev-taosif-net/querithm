@@ -211,4 +211,13 @@ describe("Modal as a dialog (WAI-ARIA)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(close).toHaveBeenCalledTimes(1);
   });
+
+  it("Escape in an open menu is the menu's: the dialog under it stays open", () => {
+    const close = vi.fn();
+    render(<><Modal title="t" onClose={close}>body</Modal><div role="menu"><button role="menuitem">Copy</button></div></>);
+    fireEvent.keyDown(document.querySelector('[role="menuitem"]')!, { key: "Escape" });
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(close).toHaveBeenCalledTimes(1);
+  });
 });

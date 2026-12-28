@@ -9,6 +9,7 @@ import { useExecutions, type ExecutionView } from "../store/executions";
 import { executionData, type ArrowResultSet } from "./model";
 import { budgetText } from "./budget";
 import type { CopyFormat, ResultGridHandle, SelectionStats } from "./ResultGrid";
+import { copyGrid } from "./copyGrid";
 import { formatStatNumber } from "./selectionStats";
 import { exportAllFormats, exportAllResultSets, exportFormats, exportResultSet } from "./export";
 import { selectedColumns } from "./gridMemory";
@@ -407,20 +408,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     ];
   };
 
-  const copy = async (format: CopyFormat | boolean) => {
-    try {
-      const text = handle.current?.copySelection(format);
-      const part = handle.current?.copyNote?.();
-      if (text == null) return toast("info", "Select cells, rows or columns first.");
-      await navigator.clipboard.writeText(text);
-      const msg = format === "in" ? "Copied as IN clause." : format === "markdown" ? "Copied as Markdown table." : format === true || format === "headers" ? "Copied with headers." : "Copied to clipboard.";
-      // A cut-off result set: the copy holds the rows that were fetched, and the user is told so. The same for a shortened value.
-      const lacks = [rs?.truncated ? "The row limit cut this result set; the copy holds the fetched rows only." : "", part ?? ""].filter(Boolean);
-      toast(lacks.length ? "warn" : "success", [msg, ...lacks].join(" "));
-    } catch (error) {
-      toast("error", error instanceof Error ? error.message : "Could not copy the selection.");
-    }
-  };
+  const copy = (format: CopyFormat | boolean) => copyGrid(handle.current, format, !!rs?.truncated);
 
   const chipMenu = (k: string): MenuEntry[] => {
     const it = items.find((i) => i.key === k);

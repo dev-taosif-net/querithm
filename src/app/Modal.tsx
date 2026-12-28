@@ -101,7 +101,8 @@ export function Modal({
       const target = e.target as HTMLElement;
       // An open popup inside the dialog (aria-expanded) closes itself first, and a control that owns Escape now
       // (data-own-escape: a text field with an unsaved edit puts its saved value back) handles it in its own listener.
-      if (e.key === "Escape" && !target.closest?.('[aria-expanded="true"], [data-own-escape]')) {
+      // So does an open menu that has the focus (a grid's context menu), which is drawn outside the dialog.
+      if (e.key === "Escape" && !target.closest?.('[aria-expanded="true"], [data-own-escape], [role="menu"]')) {
         e.preventDefault();
         e.stopPropagation();
         if (!onEscape?.()) onClose();
