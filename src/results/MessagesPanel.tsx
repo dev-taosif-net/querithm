@@ -2,7 +2,7 @@
 // happened — server messages, errors with their editor line, and a marker where each result set began — then the run
 // summary, STATISTICS IO / TIME and Diagnostics as collapsible sections. The ledger is the same as Results': picking a
 // chip scrolls to and marks its place in the log.
-import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useTabs, type TabState } from "../store/tabs";
 import { useExecutions, type ExecutionView } from "../store/executions";
 import { useProfiles } from "../store/profiles";
@@ -12,6 +12,7 @@ import { Icon } from "../app/icons";
 import { Chips, PanelFooter, PanelRow, Seg, SplitButton, usePanelWidth } from "../app/panelKit";
 import { executionData, type ExecutionData } from "./model";
 import { isFinal, ledgerItems, previousRun, selectPatch, selectedItem, type LedgerItem } from "./ledger";
+import { heldByStaged, heldWhy, stagedShown } from "./resultViews";
 import { RunNotice } from "./RunNotice";
 import { revealEditorLine } from "./reveal";
 import { ServerOutputToggle, TracingToggle } from "./RunToggles";
@@ -23,9 +24,15 @@ import { errorsIn, header, MessageLogIndex, setMarks, timeOfDay as time, type En
 export const WINDOW_AFTER = 400;
 const BLOCK = 50;
 
+const noStaging = () => () => {};
+const noVersion = () => -1; // never a staging's version: the same value would leave the chips as they were drawn
+
 export function MessagesPanel({ tab }: { tab: TabState }) {
   const executionId = tab.activeExecutionId;
   const view = useExecutions((s) => (executionId ? s.views[executionId] : undefined));
+  // An Apply can end while this view is shown: the chips are free again then.
+  const staged = stagedShown(tab);
+  useSyncExternalStore(staged?.subscribe ?? noStaging, staged?.getVersion ?? noVersion);
   const data = executionId ? executionData.get(executionId) : undefined;
   useThrottledVersion(data);
   const prevId = previousRun(tab, executionId);
@@ -74,14 +81,15 @@ export function MessagesPanel({ tab }: { tab: TabState }) {
   const clear = () => tab.activeExecutionId && useExecutions.getState().patch(tab.activeExecutionId, { messages: [], statistics: [], statisticsTotals: null, statisticsOmitted: 0 });
   const select = (k: string) => {
     const it = items.find((i) => i.key === k);
-    if (it) useTabs.getState().update(tab.id, selectPatch(it));
+    // The chips here choose what Results shows too: not away from staged changes (as the keys, resultViews.ts).
+    if (it && it.key !== item?.key && !heldByStaged(tab.id, "switch result sets")) useTabs.getState().update(tab.id, selectPatch(it));
   };
 
   return (
     <div className="flex-1 flex flex-col min-h-0" data-q-messages-view>
       <PanelRow
         label="Message tools"
-        ledger={<Chips key={tab.activeExecutionId} label="Result sets and errors" chips={items.map(chipOf)} selected={item?.key} onSelect={select} />}
+        ledger={<Chips key={tab.activeExecutionId} label="Result sets and errors" chips={items.map(chipOf)} selected={item?.key} onSelect={select} locked={staged ? heldWhy("switch result sets") : undefined} />}
         tools={
           <>
             <ServerOutputToggle tab={tab} />

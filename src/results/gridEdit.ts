@@ -267,7 +267,7 @@ export interface ReviewFirst {
 export function applyChanges(tabId: string, executionId: string, staging: GridStaging, force = false, review?: ReviewFirst): Promise<boolean> {
   const running = applying.get(staging);
   if (running) return running;
-  // The edit row shows "Applying…" and locks its buttons for an Apply started anywhere (button, Ctrl+S, prompts).
+  // The edit bar shows "Applying…" and locks its buttons for an Apply started anywhere (button, Ctrl+S, prompts).
   staging.setBusy(true);
   const p = applyOnce(tabId, executionId, staging, force, review).finally(() => {
     applying.delete(staging);

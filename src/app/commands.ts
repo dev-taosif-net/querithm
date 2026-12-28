@@ -302,6 +302,8 @@ export function installKeybindings() {
     const inField = !!target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT") && !target.closest(".monaco-editor");
     // An editable result grid owns its editing keys (Ctrl+S applies the staged changes there, not Save).
     if (target?.closest?.("[data-q-grid-edit]") && GRID_KEYS.has(sc)) return;
+    // The edit bar applies on Ctrl+S too (its buttons hold the focus after a click); its other keys are the app's.
+    if (sc === "Ctrl+S" && target?.closest?.("[data-q-edit-bar]")) return;
     // Glide draws its cell editor in #portal, outside the grid: a grid key typed there must not save the script
     // (Ctrl+S) or reset the zoom (Ctrl+0) while an editable grid is open; the editor keeps the key.
     if (target?.closest?.("#portal") && document.querySelector("[data-q-grid-edit]") && GRID_KEYS.has(sc)) return;

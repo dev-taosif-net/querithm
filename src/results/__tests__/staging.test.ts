@@ -464,6 +464,58 @@ describe("GridStaging", () => {
     expect(s.canUndo).toBe(false);
   });
 
+  it("an added row whose other values the server made: the check compares only what was read, and NULL stages", () => {
+    const base = edit();
+    const info = { ...base, columns: base.columns.map((c) => (c.column === "name" ? { ...c, hasDefault: true } : c)) };
+    const make = () => {
+      const s = new GridStaging(info, source(rows()));
+      s.addRow(new Map([[3, { value: "note" }]]));
+      s.commit(s.buildPatch("sid", "eid", 0), { ok: true, appliedUpdates: 0, appliedInserts: 1, appliedDeletes: 0, insertedKeys: { "0": [gridValue({ value: "4" })] } } as never);
+      return s;
+    };
+    const s = make();
+    expect([s.cell(ex(3), 1).unknown, s.cell(ex(3), 2).unknown]).toEqual([true, true]);
+    expect(s.setCells([{ ref: ex(3), ordinal: 2, cell: { value: null } }])).toBe(1); // staged, not dropped without a word
+    expect(s.setCells([{ ref: ex(3), ordinal: 1, cell: { value: "x" } }])).toBe(1);
+    expect(s.counts.updates).toBe(1);
+    expect(s.rowsNeedingTokens()).toEqual([{ row: 3, expect: {} }]);
+    // Without a row token the server needs an old value: what it finds instead comes back in the conflict dialog.
+    const plain = new GridStaging({ ...info, tokenKind: null }, source(rows()));
+    plain.addRow(new Map([[3, { value: "note" }]]));
+    plain.commit(plain.buildPatch("sid", "eid", 0), { ok: true, appliedUpdates: 0, appliedInserts: 1, appliedDeletes: 0, insertedKeys: { "0": [gridValue({ value: "4" })] } } as never);
+    plain.setCell(ex(3), 1, { value: "x" });
+    expect(Object.keys(plain.buildPatch("sid", "eid", 0).updates[0].original!)).toEqual(["name"]);
+    const d = make();
+    d.toggleDelete([ex(3)]);
+    expect(d.rowsNeedingTokens()).toEqual([{ row: 3, expect: { id: gridValue({ value: "4" }) } }]);
+  });
+
+  it("a new row that was undone takes no value: nothing is recorded, Redo stays", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    s.addRow();
+    s.undo();
+    expect(s.setCells([{ ref: ins(0), ordinal: 1, cell: { value: null } }])).toBe(0);
+    expect([s.canRedo, s.errors.size]).toEqual([true, 0]);
+  });
+
+  it("counts what was written once per row: an added row changed again is one row, deleted again none", () => {
+    const s = new GridStaging(edit(), source(rows()));
+    const apply = (n: object, keys?: object) => s.commit(s.buildPatch("sid", "eid", 0), { ok: true, appliedUpdates: 0, appliedInserts: 0, appliedDeletes: 0, ...n, ...keys } as never);
+    expect([s.hasWritten, s.writtenRows]).toEqual([false, expect.objectContaining({ changed: 0, added: 0 })]);
+    s.setCell(ex(0), 1, { value: "uno" });
+    s.addRow(new Map([[1, { value: "four" }]]));
+    apply({ appliedUpdates: 1, appliedInserts: 1 }, { insertedKeys: { "0": [gridValue({ value: "4" })] } });
+    expect(s.writtenRows).toMatchObject({ changed: 1, added: 1 });
+    expect(s.cell(ex(3), 2).unknown).toBe(true);
+    s.setCell(ex(3), 2, { value: "8" });
+    apply({ appliedUpdates: 1 });
+    expect(s.writtenRows).toMatchObject({ changed: 1, added: 1 });
+    expect(s.cell(ex(3), 2)).toMatchObject({ value: "8", unknown: false }); // written since: no longer the server's own value
+    s.toggleDelete([ex(0), ex(3)]); // the run's row was changed before: still one row
+    apply({ appliedDeletes: 2 });
+    expect([s.hasWritten, s.writtenRows]).toEqual([true, expect.objectContaining({ changed: 1, added: 0 })]);
+  });
+
   it("commit applies what the patch carried; what was staged while it was in flight stays staged (W2)", () => {
     const s = new GridStaging(edit(), source(rows()));
     s.setCell(ex(0), 1, { value: "uno" });

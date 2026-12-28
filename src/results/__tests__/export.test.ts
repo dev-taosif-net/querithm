@@ -139,6 +139,8 @@ describe("exportResultSet", () => {
     lacking.value = {};
     await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n");
     expect(toast).toHaveBeenCalledTimes(2);
+    await exportAllResultSets([ordersSet(0), ordersSet(1)], "xlsx", "n", "1 unsaved change is not in the file.");
+    expect(toast).toHaveBeenLastCalledWith("warn", "1 unsaved change is not in the file.");
   });
 
   it("two tabs with the same title export their own rows; the same set clicked twice builds once (busy feedback)", async () => {

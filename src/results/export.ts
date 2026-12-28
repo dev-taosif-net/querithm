@@ -170,19 +170,20 @@ export const exportAllFormats: { format: ExportFormat; label: string }[] = [
  * Every result set of a run in one saved file (one save dialog, so the shell's picked-path rule holds): a workbook with
  * a sheet per set, or a .zip with a file per set. Sets the row limit cut hold their fetched rows, and the toast says so.
  */
-export async function exportAllResultSets(sets: readonly ArrowResultSet[], format: ExportFormat, baseName: string): Promise<void> {
+/** `note`: what else the file lacks, said with the rest once it is saved. */
+export async function exportAllResultSets(sets: readonly ArrowResultSet[], format: ExportFormat, baseName: string, note?: string): Promise<void> {
   if (!sets.length) return;
   const key = busyKey("exportAll", sets.map(setId).join(","), format);
   if (exporting.has(key)) return;
   exporting.add(key);
   try {
-    await exportAllNow(sets, format, baseName, key);
+    await exportAllNow(sets, format, baseName, key, note);
   } finally {
     exporting.delete(key);
   }
 }
 
-async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportFormat, baseName: string, key: string) {
+async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportFormat, baseName: string, key: string, note?: string) {
   const ext = format === "xlsx" ? "xlsx" : "zip";
   const filter = format === "xlsx" ? exportFormats.find((f) => f.format === "xlsx")! : { filter: `${format.toUpperCase()} files (zip)`, mime: "application/zip" };
   const chunks = workerChunks(() => {
@@ -202,11 +203,11 @@ async function exportAllNow(sets: readonly ArrowResultSet[], format: ExportForma
   const lacks = notWhole(chunks.notes);
   if (isTauri) {
     const limit = cut ? `The row limit cut ${cut === 1 ? "one of them" : `${cut} of them`}: they hold the fetched rows only.` : "";
-    const more = [limit, lacks].filter(Boolean).join(" ");
+    const more = [limit, lacks, note].filter(Boolean).join(" ");
     toast(more ? "warn" : "success", `Exported ${sets.length} result sets (${rows.toLocaleString()} rows) to ${path}${more && `. ${more}`}`);
   } else {
     const limit = cut ? `The row limit cut ${cut === 1 ? "one result set" : `${cut} result sets`}: the export holds the fetched rows only.` : "";
-    const more = [limit, lacks].filter(Boolean).join(" ");
+    const more = [limit, lacks, note].filter(Boolean).join(" ");
     if (more) toast("warn", more);
   }
 }

@@ -5,6 +5,9 @@ import { validateSpec } from "../charts/chartSpec";
 import { useTabs, type ResultChart, type TabState } from "../store/tabs";
 import { executionData } from "./model";
 import { useExecutions } from "../store/executions";
+import { isLatestRun, runErrors } from "./ledger";
+import { stagings, stagingKey, type GridStaging } from "./staging";
+import { toast } from "../store/ui";
 
 export function setResultChart(tabId: string, resultIndex: number, patch: Partial<ResultChart>) {
   const t = useTabs.getState().tabs[tabId];
@@ -22,6 +25,33 @@ export function shownResultIndex(t: TabState): number | undefined {
   return sets[Math.min(t.resultIndex ?? 0, sets.length - 1)].index;
 }
 
+// Staged changes hold the Results panel on their set. The buttons are locked in the panel itself; keys, the palette and
+// the run picker ask here, so that none of them puts unsaved changes out of sight.
+
+/** The staged changes of the set on screen (never of a set that is not shown: the way back to it stays open). */
+export function stagedShown(t: TabState | undefined): GridStaging | undefined {
+  const index = t && shownResultIndex(t);
+  if (!t?.activeExecutionId || index === undefined || !isLatestRun(t)) return undefined;
+  // An error card is shown in place of the grid; an error that Clear took out of Messages is not (selectedItem).
+  if (t.ledgerError !== undefined && runErrors(useExecutions.getState().views[t.activeExecutionId])[t.ledgerError]) return undefined;
+  // An interrupted set has no edit bar, so nothing could be applied or discarded: it holds nobody.
+  if (executionData.get(t.activeExecutionId)?.byIndex(index)?.interrupted) return undefined;
+  const s = stagings.get(stagingKey(t.activeExecutionId, index));
+  return s?.hasChanges ? s : undefined;
+}
+
+export const hasStagedShown = (tabId: string) => !!stagedShown(useTabs.getState().tabs[tabId]);
+
+/** Why another set cannot be shown now: on every chip that is held, and in the toast. */
+export const heldWhy = (what: string) => `Apply or discard the staged changes to ${what}`;
+
+/** True, with the reason said, when staged changes keep the panel from `what` ("switch runs"). */
+export function heldByStaged(tabId: string, what: string): boolean {
+  if (!hasStagedShown(tabId)) return false;
+  toast("info", heldWhy(what));
+  return true;
+}
+
 /** Ctrl+1 / Ctrl+2: the shown result set as a grid or a chart; the Results panel opens if it was hidden. */
 export function showResultAs(tabId: string, view: ResultChart["view"]) {
   const t = useTabs.getState().tabs[tabId];
@@ -33,6 +63,7 @@ export function showResultAs(tabId: string, view: ResultChart["view"]) {
     if (v?.released) useTabs.getState().update(tabId, { bottomTab: "results", bottomOpen: true });
     return;
   }
+  if (view === "chart" && heldByStaged(tabId, "show a chart")) return;
   setResultChart(tabId, index, { view });
   useTabs.getState().update(tabId, { bottomTab: "results", bottomOpen: true });
 }

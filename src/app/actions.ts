@@ -35,6 +35,7 @@ import { displayKeys, RUN_KEYS, splitBinding } from "./shortcuts";
 import { dropStagings, pendingIn } from "../results/staging";
 import { engineGone } from "../store/engine";
 import { resolvePendingEdits } from "../results/gridEdit";
+import { heldByStaged } from "../results/resultViews";
 import { keptPins } from "../results/resultLayout";
 import { budgetText, RESULT_BUDGET_BYTES, runsToRelease, type HeldRun } from "../results/budget";
 import { CHROME_UPDATE_MS } from "../results/useThrottledVersion";
@@ -2239,7 +2240,7 @@ export function toggleMaximize(tabId: string) {
 /** The run the panel shows (one of the 3 the tab keeps); an older run is read-only. */
 export function showRun(tabId: string, executionId: string) {
   const t = tab(tabId);
-  if (!t || !t.executions.includes(executionId) || t.activeExecutionId === executionId) return;
+  if (!t || !t.executions.includes(executionId) || t.activeExecutionId === executionId || heldByStaged(tabId, "show another run")) return;
   useTabs.getState().update(tabId, { activeExecutionId: executionId, resultIndex: 0, ledgerError: undefined, compare: undefined });
 }
 

@@ -59,18 +59,15 @@ export function decideSplit(split: boolean, need: number, room: number, free: bo
 }
 
 /**
- * Measures the row for `decideSplit` while `on` (wide and mid: mid always draws two rows, but its measures keep the
- * tools' width for edit mode): one ResizeObserver on the row, the ledger's tablist (it grows as chips arrive and their
+ * Measures the row for `decideSplit` while `on` (wide and mid: mid always draws two rows, but a panel that is widened
+ * decides at once): one ResizeObserver on the row, the ledger's tablist (it grows as chips arrive and their
  * counts grow) and the tools. A notification reads a few widths the browser has just laid out (no forced layout, nothing
  * per batch beyond that) and re-renders the row only when the split flips; the ledger and the tools themselves do not
- * re-render. In edit mode (`fill`) the tools fill their row, so their natural width cannot be read: the last width the
- * normal tools had stands in for it (none yet: nothing is decided).
+ * re-render.
  */
-function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>, width: PanelWidth): boolean {
+function useWideSplit(on: boolean, box: RefObject<HTMLElement | null>, toolsBox: RefObject<HTMLElement | null>, width: PanelWidth): boolean {
   const [split, setSplitState] = useState(false);
   const shown = useRef(false);
-  const filling = useRef(fill);
-  filling.current = fill;
   const toolsWidth = useRef(0);
   const seen = useRef<{ list: Element | null; room: number } | null>(null);
   const watch = useRef<{ ro?: ResizeObserver; targets: (Element | null)[]; chips: number } | null>(null);
@@ -85,18 +82,14 @@ function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | n
     const list = tablistOf(b) as HTMLElement | null;
     // "≡ N" sits beside the strip, after up to 500 chips: looked up among the ledger's own children, not the whole tree.
     const more = list?.closest("[data-q-ledger]")?.querySelector<HTMLElement>(":scope > [data-q-ledger-list]");
-    if (!filling.current) toolsWidth.current = t.scrollWidth > t.offsetWidth ? t.scrollWidth : widthOf(t);
+    toolsWidth.current = t.scrollWidth > t.offsetWidth ? t.scrollWidth : widthOf(t);
     if (!toolsWidth.current) return;
     // The tablist is `w-max`: its width is every chip's, in one row or two. The error pin is left out: it shows only
     // while chips are out of view, which is what a split ends.
-    // Staged edits lock the ledger into one chip that says why (no tablist): that chip's width.
-    const locked = list ? null : b.querySelector<HTMLElement>("[data-q-ledger-locked]");
-    const first = list ?? locked;
-    const need = (first ? widthOf(first) : 0) + (more ? LIST_GAP + widthOf(more) : 0) + TOOLS_GAP + toolsWidth.current;
+    const need = (list ? widthOf(list) : 0) + (more ? LIST_GAP + widthOf(more) : 0) + TOOLS_GAP + toolsWidth.current;
     const last = seen.current;
-    // A new tablist is a new run, except in edit mode, where the ledger locks and unlocks within the same run (the row
-    // would jump under the cell just edited).
-    const free = !last || (last.list !== list && !filling.current) || Math.abs(last.room - room) >= 1;
+    // A new tablist is a new run.
+    const free = !last || last.list !== list || Math.abs(last.room - room) >= 1;
     seen.current = { list, room };
     const next = decideSplit(shown.current, need, room, free);
     if (next === shown.current) return;
@@ -149,12 +142,12 @@ function useWideSplit(on: boolean, fill: boolean, box: RefObject<HTMLElement | n
  *  with fixed position): `openRowPopups` in the panel tests and the smoke's popup-clipped audit check that.
  *  `keepTools`: the other chips have tools and the selected one (an error) has none: their row stays, empty, so that
  *  choosing it does not move everything below up by a row and down again. */
-export function PanelRow({ ledger, tools, label, fill, keepTools }: { ledger?: ReactNode; tools?: ReactNode; label: string; fill?: boolean; keepTools?: boolean }) {
+export function PanelRow({ ledger, tools, label, keepTools }: { ledger?: ReactNode; tools?: ReactNode; label: string; keepTools?: boolean }) {
   const width = usePanelWidth();
   const box = useRef<HTMLDivElement>(null);
   const toolsBox = useRef<HTMLDivElement>(null);
   const both = !!ledger && !!tools;
-  const wideSplit = useWideSplit(width !== "narrow" && both, !!fill, box, toolsBox, width);
+  const wideSplit = useWideSplit(width !== "narrow" && both, box, toolsBox, width);
   const split = (both || (!!ledger && !!keepTools)) && (width === "mid" || (width === "wide" && wideSplit));
   const row = "h-[28px] px-2 flex items-center gap-1.5 border-b border-line shrink-0 min-w-0 overflow-hidden whitespace-nowrap";
   return (
@@ -164,12 +157,12 @@ export function PanelRow({ ledger, tools, label, fill, keepTools }: { ledger?: R
         // On one row the tools keep their width and the chips give way (they scroll in the ledger's strip, which keeps the
         // selected chip in view): 500 result sets must not push Export or the layout switch off the row.
         <div
-          className={split ? row : `${fill ? "flex-1 min-w-0" : "ml-auto shrink-0"} flex items-center`}
+          className={split ? row : "ml-auto shrink-0 flex items-center"}
           role="toolbar"
           aria-label={label}
           data-q-panel-row={split ? "tools" : undefined}
         >
-          <div ref={toolsBox} className={`${fill ? "flex-1 min-w-0" : split ? "ml-auto min-w-0" : ""} flex items-center gap-1.5`} data-q-panel-tools>
+          <div ref={toolsBox} className={`${split ? "ml-auto min-w-0" : ""} flex items-center gap-1.5`} data-q-panel-tools>
             {tools}
           </div>
         </div>
@@ -394,8 +387,8 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
   });
   const many = chips.length > CHIPS_ALL;
   const drawFrom = (at: number) => Math.max(0, Math.min(chips.length - CHIPS_DRAWN, at - CHIPS_DRAWN / 2));
-  const stripOn = !!chips.length && !locked && width !== "narrow";
-  // The first chip drawn, and the selection it was chosen for; the strip was drawn then or not (locked, narrow).
+  const stripOn = !!chips.length && width !== "narrow";
+  // The first chip drawn, and the selection it was chosen for; the strip was drawn then or not (narrow).
   const [part, setPart] = useState<{ from: number; sel?: string; on?: boolean }>({ from: 0 });
   const inView = useRef<number | undefined>(undefined);
   const lastSel = useRef<string | undefined>(undefined);
@@ -474,19 +467,10 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     return listFooter?.length ? [...items, "sep" as const, ...listFooter] : items;
   };
 
-  if (locked) {
-    return (
-      <span className="flex items-center gap-1.5 h-[22px] px-2 rounded border border-line text-[12px] text-muted shrink-0" title={locked} data-q-ledger-locked>
-        <Icon name="lock" size={12} strokeWidth={2} />
-        {cur.text}
-      </span>
-    );
-  }
-
   if (width === "narrow") {
     const firstError = chips.find((c) => c.error && c.key !== cur.key);
     return (
-      <div className="flex items-center gap-1 min-w-0" data-q-ledger>
+      <div className="flex items-center gap-1 min-w-0" title={locked} data-q-ledger data-q-ledger-locked={locked && ""}>
         <button
           ref={listBtn}
           type="button"
@@ -494,14 +478,16 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           aria-haspopup="menu"
           aria-expanded={listOpen}
           aria-label={`${label}: ${cur.aria}. ${chips.length} in all`}
-          onClick={() => setListOpen((o) => !o)}
+          aria-disabled={locked ? true : undefined}
+          aria-description={locked}
+          onClick={() => !locked && setListOpen((o) => !o)}
         >
-          <ChipBadge chip={cur} on />
+          <ChipBadge chip={cur} on locked={!!locked} />
           <span className="truncate">{chips.length > 1 ? `${chips.indexOf(cur) + 1} of ${chips.length} · ` : ""}{cur.text}</span>
           <Icon name="chevron" size={11} strokeWidth={2} />
         </button>
         {firstError && (
-          <button type="button" className="flex items-center gap-1 h-[22px] px-1.5 rounded border border-err/60 text-err text-[12px] shrink-0" aria-label={firstError.aria} title={firstError.title ?? firstError.aria} onClick={() => onSelect(firstError.key, { ctrl: false })}>
+          <button type="button" className="flex items-center gap-1 h-[22px] px-1.5 rounded border border-err/60 text-err text-[12px] shrink-0" aria-label={firstError.aria} title={locked ?? firstError.title ?? firstError.aria} aria-disabled={locked ? true : undefined} onClick={() => onSelect(firstError.key, { ctrl: false })}>
             <Icon name="errorCircle" size={12} strokeWidth={2} />
             {chips.filter((c) => c.error).length}
           </button>
@@ -522,11 +508,12 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     const to = e.key === "ArrowRight" ? i + 1 : e.key === "ArrowLeft" ? i - 1 : e.key === "Home" ? 0 : e.key === "End" ? chips.length - 1 : null;
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
-      if (menuFor) setMenu({ key: chips[i].key });
+      if (menuFor && !locked) setMenu({ key: chips[i].key });
       return;
     }
     if (to == null) return;
     e.preventDefault();
+    if (locked) return; // an arrow selects the chip it goes to
     const at = Math.max(0, Math.min(chips.length - 1, to));
     const c = chips[at];
     bring(at);
@@ -542,7 +529,7 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     menu: (e, key) => {
       if (!menuFor) return;
       e.preventDefault();
-      setMenu({ key, at: { x: e.clientX, y: e.clientY } });
+      if (!locked) setMenu({ key, at: { x: e.clientX, y: e.clientY } });
     },
   };
 
@@ -554,13 +541,13 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
     : `All ${listName}`;
   const pinLabel = pinned && `${fit.hiddenErrors} ${fit.hiddenErrors === 1 ? "error" : "errors"} out of view: show ${pinned.aria}`;
   return (
-    <div className="flex items-center gap-1 min-w-0" data-q-ledger>
+    <div className="flex items-center gap-1 min-w-0" title={locked} data-q-ledger data-q-ledger-locked={locked && ""}>
       <div ref={frame} className="q-ledger-frame">
         <div ref={scroller} className="q-ledger-scroller">
           <div ref={tablist} role="tablist" aria-label={label} className="flex items-center gap-1 w-max" onFocus={() => void (focused.current = true)} onBlur={() => void (focused.current = false)}>
             {(many ? chips.slice(from, to) : chips).map((c, n) => {
               const i = from + n;
-              return <Chip key={c.key} chip={c} index={i} of={many ? chips.length : undefined} on={c.key === cur.key} compared={c.key === compared} stop={i === stop} acts={chipActs} />;
+              return <Chip key={c.key} chip={c} index={i} of={many ? chips.length : undefined} on={c.key === cur.key} compared={c.key === compared} stop={i === stop} locked={locked} acts={chipActs} />;
             })}
           </div>
         </div>
@@ -575,8 +562,9 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           aria-haspopup="menu"
           aria-expanded={listOpen}
           aria-label={listLabel}
-          title={listLabel}
-          onClick={() => setListOpen((o) => !o)}
+          aria-disabled={locked ? true : undefined}
+          title={locked ?? listLabel}
+          onClick={() => !locked && setListOpen((o) => !o)}
         >
           <Icon name="list" size={12} strokeWidth={2.2} />
           {fit.hidden > 0 && <span>{fit.hidden}</span>}
@@ -590,8 +578,9 @@ export function Chips({ label, chips, selected, compared, onSelect, menuFor, loc
           onFocus={() => void (pinFocused.current = true)}
           onBlur={() => void (pinFocused.current = false)}
           aria-label={pinLabel}
-          title={pinned.title ? `${pinLabel}\n\n${pinned.title}` : pinLabel}
-          onClick={() => pick(pinned.key, fit.firstHiddenError!)}
+          aria-disabled={locked ? true : undefined}
+          title={locked ?? (pinned.title ? `${pinLabel}\n\n${pinned.title}` : pinLabel)}
+          onClick={() => !locked && pick(pinned.key, fit.firstHiddenError!)}
         >
           <Icon name="errorCircle" size={12} strokeWidth={2} />
           {fit.hiddenErrors}
@@ -626,12 +615,14 @@ interface ChipProps {
   compared: boolean;
   /** The ledger's Tab stop. */
   stop: boolean;
+  /** Why no other chip can be selected (staged edits). */
+  locked?: string;
   acts: ChipActs;
 }
 const CHIP_FIELDS = ["key", "n", "icon", "text", "meta", "delta", "error", "aria", "title"] as const satisfies readonly (keyof ChipModel)[];
 /** A chip built anew is compared by what it says. */
 const sameChip = (a: ChipProps, b: ChipProps) =>
-  a.index === b.index && a.of === b.of && a.on === b.on && a.compared === b.compared && a.stop === b.stop && a.acts === b.acts
+  a.index === b.index && a.of === b.of && a.on === b.on && a.compared === b.compared && a.stop === b.stop && a.locked === b.locked && a.acts === b.acts
   && (a.chip === b.chip || CHIP_FIELDS.every((f) => a.chip[f] === b.chip[f]));
 
 /**
@@ -647,7 +638,7 @@ export function useChipModels<T extends { key: string }>(items: readonly T[], sa
 }
 
 /** One chip of the strip. Up to 500 of them stand there: a selection, a scroll or a batch of rows draws again only the ones it changes. */
-const Chip = memo(function Chip({ chip: c, index, of, on, compared: cmp, stop, acts }: ChipProps) {
+const Chip = memo(function Chip({ chip: c, index, of, on, compared: cmp, stop, locked, acts }: ChipProps) {
   return (
     <button
       ref={(el) => acts.ref(c.key, el)}
@@ -658,17 +649,19 @@ const Chip = memo(function Chip({ chip: c, index, of, on, compared: cmp, stop, a
       aria-setsize={of}
       aria-posinset={of === undefined ? undefined : index + 1}
       aria-label={c.aria + (cmp ? ", compared" : "")}
-      title={c.title}
+      aria-disabled={locked && !on ? true : undefined}
+      title={locked ?? c.title}
       data-q-chip={c.key}
       className={`flex items-center gap-1.5 h-[22px] pl-0.5 pr-2 rounded border text-[12px] shrink-0 ${cmp ? "border-dashed" : ""} ${
-        c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
+        c.error ? (on ? "border-err bg-err/(--q-err-row-alpha) text-err font-semibold q-hl" : "border-err/60 text-err hover:bg-err/(--q-err-row-alpha) q-hl") : on ? "border-accent bg-row-sel text-fg font-semibold" : locked ? "border-line text-muted cursor-not-allowed" : cmp ? "border-accent text-fg hover:bg-hover" : "border-line text-fg hover:bg-hover"
       }`}
       onClick={(e) => acts.click(e, c.key)}
       onKeyDown={(e) => acts.move(e, index)}
       onContextMenu={(e) => acts.menu(e, c.key)}
     >
       <ChipBadge chip={c} on={on} />
-      <Icon name={c.icon} size={12} strokeWidth={2} />
+      {/* The lock takes the icon's place on the selected chip, at the same size: staging an edit moves nothing. */}
+      <Icon name={locked && on ? "lock" : c.icon} size={12} strokeWidth={2} />
       <span>{c.text}</span>
       {c.meta && <span className="text-muted font-normal">{c.meta}</span>}
       {c.delta && <span className="text-muted font-normal q-mono text-[11px]" title="Change since the previous run of the same SQL">{c.delta}</span>}
@@ -676,7 +669,7 @@ const Chip = memo(function Chip({ chip: c, index, of, on, compared: cmp, stop, a
   );
 }, sameChip);
 
-function ChipBadge({ chip, on }: { chip: ChipModel; on: boolean }) {
+function ChipBadge({ chip, on, locked }: { chip: ChipModel; on: boolean; locked?: boolean }) {
   return (
     <span
       aria-hidden
@@ -684,7 +677,7 @@ function ChipBadge({ chip, on }: { chip: ChipModel; on: boolean }) {
         chip.error ? "bg-err/(--q-toast-alpha) text-err" : on ? "bg-accent-solid text-accent-fg" : "bg-raised text-muted"
       }`}
     >
-      {chip.n}
+      {locked ? <Icon name="lock" size={9} strokeWidth={2.5} /> : chip.n}
     </span>
   );
 }

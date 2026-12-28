@@ -59,14 +59,10 @@ describe("PanelRow", () => {
   });
 
   it("on one row the tools never shrink: many chips give way instead (500 result sets pushed Export off the row)", () => {
-    const { container, unmount } = at("wide", <PanelRow label="Tools" ledger={<span>L</span>} tools={<span>T</span>} />);
+    const { container } = at("wide", <PanelRow label="Tools" ledger={<span>L</span>} tools={<span>T</span>} />);
     const tools = container.querySelector("[role=toolbar]")!;
     expect(tools.className).toMatch(/\bshrink-0\b/);
     expect(tools.className).not.toMatch(/\bmin-w-0\b/);
-    unmount();
-    // Edit mode fills the row with its tools, which then may shrink (their own overflow rules apply).
-    const fill = at("wide", <PanelRow label="Tools" ledger={<span>L</span>} tools={<span>T</span>} fill />);
-    expect(fill.container.querySelector("[role=toolbar]")!.className).toMatch(/\bflex-1\b.*\bmin-w-0\b/);
   });
 });
 
@@ -94,13 +90,40 @@ describe("Chips (the ledger)", () => {
     expect(run).toHaveBeenCalled();
   });
 
-  it("locked (staged edits): one chip that says why and does nothing", () => {
+  it("locked (staged edits): every chip keeps its place and its size, the selected one shows a lock, and all say why", () => {
+    const why = "Apply or discard the staged changes";
     const onSelect = vi.fn();
-    const { container } = at("wide", <Chips label="L" chips={chips} selected="s1" onSelect={onSelect} locked="Apply or discard the staged changes" />);
-    const locked = container.querySelector("[data-q-ledger-locked]") as HTMLElement;
-    expect(locked.textContent).toBe("18 rows");
-    expect(locked.title).toBe("Apply or discard the staged changes");
-    expect(screen.queryByRole("tab")).toBeNull();
+    const menuFor = vi.fn(() => [{ label: "Act", run: () => {} }]);
+    const wrap = (locked?: string) => <PanelWidthContext.Provider value="wide"><Chips label="L" chips={chips} selected="s1" onSelect={onSelect} menuFor={menuFor} locked={locked} /></PanelWidthContext.Provider>;
+    const { container, rerender } = render(wrap());
+    const texts = () => screen.getAllByRole("tab").map((t) => t.textContent);
+    const before = texts();
+    rerender(wrap(why));
+    expect(texts()).toEqual(before);
+    expect(container.querySelector("[data-q-ledger-locked]")!.getAttribute("title")).toBe(why);
+    expect(screen.getAllByRole("tab").map((t) => [t.getAttribute("aria-selected"), t.getAttribute("aria-disabled"), t.title])).toEqual([["false", "true", why], ["true", null, why], ["false", "true", why]]);
+    // A click is the owner's to answer (it says why); the keys, the menu and the list do nothing.
+    fireEvent.click(screen.getAllByRole("tab")[0]);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(screen.getAllByRole("tab")[1], { key: "ArrowRight" });
+    fireEvent.contextMenu(screen.getAllByRole("tab")[0]);
+    fireEvent.keyDown(screen.getAllByRole("tab")[1], { key: "F10", shiftKey: true });
+    fireEvent.click(container.querySelector("[data-q-ledger-list]")!);
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
+    rerender(wrap());
+    expect(container.querySelector("[data-q-ledger-locked]")).toBeNull();
+    fireEvent.keyDown(screen.getAllByRole("tab")[1], { key: "ArrowRight" });
+    expect(onSelect).toHaveBeenCalledTimes(2);
+  });
+
+  it("locked on a narrow panel: the fold stays, says why and opens nothing", () => {
+    const { container } = at("narrow", <Chips label="L" chips={chips} selected="s1" onSelect={() => {}} locked="Apply or discard the staged changes" />);
+    const fold = screen.getByRole("button", { name: /3 in all/ });
+    expect(fold.getAttribute("aria-disabled")).toBe("true");
+    expect(container.querySelector("[data-q-ledger-locked]")!.getAttribute("title")).toBe("Apply or discard the staged changes");
+    fireEvent.click(fold);
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("narrow: folds into one chip that opens the list, with the first error pinned beside it", () => {
@@ -347,10 +370,7 @@ describe("Chips: the scrolling strip (chips overflow S1)", () => {
     expect(reads).toBeLessThan(60);
   });
 
-  it("locked and narrow draw no strip", () => {
-    const { unmount } = at("wide", <Chips label="L" chips={many(10)} selected="s1" onSelect={() => {}} locked="Apply or discard the staged changes" />);
-    expect(document.querySelector(".q-ledger-scroller")).toBeNull();
-    unmount();
+  it("narrow draws no strip", () => {
     at("narrow", <Chips label="L" chips={many(10)} selected="s1" onSelect={() => {}} />);
     expect(document.querySelector(".q-ledger-scroller")).toBeNull();
   });
@@ -475,9 +495,15 @@ describe("Chips: the ≡ N list and the error pin (chips overflow S2)", () => {
     expect(order.map((x) => (x.hasAttribute("data-q-ledger-list") ? "list" : x.hasAttribute("data-q-ledger-err") ? "pin" : "tab"))).toEqual(["tab", "list", "pin"]);
   });
 
-  it("no list or pin while locked, nor for a single chip; the narrow fold still reads 1 of 3", () => {
-    const { unmount } = at("wide", <Chips label="L" chips={many(10, [8])} selected="s1" onSelect={() => {}} locked="Apply or discard the staged changes" />);
-    expect(document.querySelector("[data-q-ledger-list], [data-q-ledger-err]")).toBeNull();
+  it("the list and the error pin stay while locked and go nowhere; none for a single chip; the narrow fold still reads 1 of 3", () => {
+    const onSelect = vi.fn();
+    const { unmount } = at("wide", <Chips label="L" chips={many(10, [8])} selected="s1" onSelect={onSelect} locked="Apply or discard the staged changes" />);
+    for (const b of [listButton(), pin()!]) {
+      expect([b.getAttribute("aria-disabled"), b.title]).toEqual(["true", "Apply or discard the staged changes"]);
+      fireEvent.click(b);
+    }
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(screen.queryByRole("menu")).toBeNull();
     unmount();
     const one = at("wide", <Chips label="L" chips={many(1)} selected="s0" onSelect={() => {}} />);
     expect(document.querySelector("[data-q-ledger-list]")).toBeNull();
@@ -616,14 +642,13 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
   beforeEach(() => void (lay = stubLedgerLayout({ row: 1200, tools: 700 })));
   afterEach(() => lay.restore());
   const rows = () => [...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"));
-  const Row = ({ items, run = "r1", width = "wide", fill, locked, onRender }: { items: ChipModel[]; run?: string; width?: PanelWidth; fill?: boolean; locked?: string; onRender?: () => void }) => (
+  const Row = ({ items, run = "r1", width = "wide", locked, onRender }: { items: ChipModel[]; run?: string; width?: PanelWidth; locked?: string; onRender?: () => void }) => (
     <Profiler id="row" onRender={() => onRender?.()}>
       <PanelWidthContext.Provider value={width}>
         <PanelRow
           label="Result tools"
           ledger={<Chips key={run} label="Result sets and errors" chips={items} selected="s0" onSelect={() => {}} locked={locked} />}
           tools={<button type="button">Export</button>}
-          fill={fill}
         />
       </PanelWidthContext.Provider>
     </Profiler>
@@ -771,49 +796,26 @@ describe("PanelRow: the wide row's split (chips overflow S3)", () => {
     expect(screen.getByRole("button", { name: "Export" })).toBe(exportButton);
   });
 
-  it("staging an edit locks the ledger and unlocks it later: the row keeps its split through it (no jump under the edited cell)", () => {
-    const { rerender } = render(<Row items={many(10)} />);
-    expect(rows()).toEqual(["ledger", "tools"]);
+  it.each([4, 10])("staging an edit locks the ledger and unlocks it later: the row keeps its split (no jump under the edited cell), %i chips", (n) => {
+    const { rerender } = render(<Row items={many(n)} />);
+    const first = rows().join("+");
     const seen: string[] = [];
-    for (const locked of [undefined, "Apply or discard the staged changes", undefined]) {
-      rerender(<Row items={many(10)} fill locked={locked} />);
+    for (const locked of ["Apply or discard the staged changes", undefined]) {
+      rerender(<Row items={many(n)} locked={locked} />);
       lay.resized(lay.panelTools());
+      lay.resized(lay.tablist());
       seen.push(rows().join("+"));
     }
-    rerender(<Row items={many(10)} />);
-    lay.resized(lay.tablist());
-    seen.push(rows().join("+"));
-    expect(seen).toEqual(Array(4).fill("ledger+tools"));
+    expect(first).toBe(n === 4 ? "both" : "ledger+tools");
+    expect(seen).toEqual([first, first]);
   });
 
-  it("edit mode started on a mid panel, then widened: the tools' width from before Edit decides (they are not squeezed)", () => {
-    const { rerender } = render(<Row items={many(10)} width="mid" />);
-    rerender(<Row items={many(10)} width="mid" fill />);
-    lay.setTools(60);
-    lay.resized(lay.panelTools());
-    rerender(<Row items={many(10)} fill />);
-    lay.resized(lay.panelBox());
-    expect(rows()).toEqual(["ledger", "tools"]);
-    cleanup();
-    // Edit mode from the first render: no tools width known, nothing decided (one row, as before S3).
-    render(<Row run="r2" items={many(10)} fill />);
-    expect(rows()).toEqual(["both"]);
-  });
-
-  it("mid always gives two rows and narrow one; a hidden row (0 px) measures nothing; edit mode keeps the row it had", () => {
+  it("mid always gives two rows and narrow one; a hidden row (0 px) measures nothing", () => {
     const { rerender } = render(<Row items={many(2)} width="mid" />);
     expect(rows()).toEqual(["ledger", "tools"]);
     rerender(<Row items={many(10)} width="narrow" />);
     expect(rows()).toEqual(["both"]);
     rerender(<Row items={many(10)} />);
-    expect(rows()).toEqual(["ledger", "tools"]);
-    // Edit mode: its tools fill their row, so their natural width cannot be read; the normal tools' last width stands in.
-    rerender(<Row items={many(10)} fill />);
-    expect(rows()).toEqual(["ledger", "tools"]);
-    expect(lay.panelTools().className).toMatch(/\bflex-1\b.*\bmin-w-0\b/);
-    lay.setTools(50); // the edit tools as they fill the row: not their natural width, not read
-    lay.setRow(1310);
-    lay.resized(lay.panelBox());
     expect(rows()).toEqual(["ledger", "tools"]);
     cleanup();
     lay.restore();
@@ -959,10 +961,10 @@ describe("Chips: a ledger of thousands draws the chips around the view", () => {
     expect(drawn()).toContain(`s${N + 20}`);
   });
 
-  it("the strip set up again (edits applied, the panel widened) shows the selected chip", () => {
-    const wrap = (locked?: string, width: PanelWidth = "wide") => <PanelWidthContext.Provider value={width}><Chips label="L" chips={many(N)} selected="s0" onSelect={() => {}} locked={locked} /></PanelWidthContext.Provider>;
+  it("the strip set up again (the panel widened) shows the selected chip", () => {
+    const wrap = (width: PanelWidth = "wide") => <PanelWidthContext.Provider value={width}><Chips label="L" chips={many(N)} selected="s0" onSelect={() => {}} /></PanelWidthContext.Provider>;
     const { rerender } = render(wrap());
-    for (const again of [() => rerender(wrap("Apply or discard the staged changes")), () => rerender(wrap(undefined, "narrow"))]) {
+    for (const again of [() => rerender(wrap("narrow"))]) {
       for (let i = 0; i < 160; i++) lay.scrollTo(lay.scroller().scrollLeft + 104); // the drawn part has moved on, and s0 is not in it
       expect(drawn()).not.toContain("s0");
       again();

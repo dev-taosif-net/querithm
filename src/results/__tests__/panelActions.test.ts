@@ -12,6 +12,7 @@ import { useExecutions } from "../../store/executions";
 import { executionData } from "../model";
 import { compareNext, stepError, stepOutput } from "../panelActions";
 import { ordersSet, registerExecution, view } from "./fixtures";
+import { stagings } from "../staging";
 
 const err = (line: number | null) => ({ executionId: "e2", severity: "error", message: `at ${line}`, batchIndex: 0, ts: 1, editorLine: line }) as ServerMessage;
 function tab(over = {}) {
@@ -21,6 +22,7 @@ function tab(over = {}) {
 beforeEach(() => {
   vi.clearAllMocks();
   executionData.clear();
+  stagings.clear();
   h.pos = { lineNumber: 5 };
   useExecutions.setState({ views: { e1: view("e1"), e2: view("e2", { messages: [err(3), err(9), err(null)], setAfter: { 0: 0, 1: 0 } }) } });
   registerExecution("e1", ordersSet(0));
@@ -37,6 +39,45 @@ describe("stepOutput", () => {
     stepOutput("t", -1);
     expect(useTabs.getState().tabs.t).toMatchObject({ resultIndex: 1, ledgerError: undefined });
     stepOutput("nope", 1);
+  });
+});
+
+describe("staged changes stay on screen", () => {
+  const shown = () => useTabs.getState().tabs.t;
+  beforeEach(() => void stagings.set("e2:0", { hasChanges: true } as never));
+
+  it("another set and a comparison are refused with the reason; F4 moves the editor only", () => {
+    stepOutput("t", 1);
+    compareNext("t");
+    expect(h.toast.mock.calls).toEqual([["info", "Apply or discard the staged changes to switch result sets"], ["info", "Apply or discard the staged changes to compare"]]);
+    stepError("t", 1);
+    expect(h.reveal).toHaveBeenLastCalledWith("t", 9, undefined);
+    expect([shown().resultIndex, shown().ledgerError, shown().compare]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("an error that Clear took out of Messages is no longer on screen: the set is, and holds", () => {
+    tab({ ledgerError: 0 });
+    useExecutions.setState({ views: { e2: view("e2", { messages: [] }) } });
+    stepOutput("t", 1);
+    expect(shown().resultIndex).toBeUndefined();
+    expect(h.toast).toHaveBeenCalledTimes(1);
+  });
+
+  it("nobody is held away from them: an error card, another set, an older run or an interrupted set on screen", () => {
+    tab({ ledgerError: 0 });
+    stepOutput("t", -1);
+    expect(shown().ledgerError).toBeUndefined();
+    tab({ resultIndex: 1 });
+    stepOutput("t", -1);
+    expect(shown().resultIndex).toBe(0);
+    tab({ executions: ["e2", "e3"] });
+    stepOutput("t", 1);
+    expect(shown().resultIndex).toBe(1);
+    tab();
+    executionData.get("e2")!.byIndex(0)!.interrupted = true;
+    stepOutput("t", 1);
+    expect(shown().resultIndex).toBe(1);
+    expect(h.toast).not.toHaveBeenCalled();
   });
 });
 

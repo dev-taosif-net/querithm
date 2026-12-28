@@ -1,9 +1,9 @@
 // Glide Data Grid over Arrow vectors (§7 Grid wiring). The grid owns its canvas; React does not re-render on scroll.
 // When the result set is editable the same grid stages edits: values come from the staging overlay first.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type MutableRefObject, type TouchEvent as ReactTouchEvent } from "react";
 import { createPortal } from "react-dom";
 import {
-  CompactSelection, DataEditor, GridCellKind, drawTextCell, getMiddleCenterBias, roundedRect, type DataEditorRef, type DrawCellCallback, type DrawHeaderCallback, type EditableGridCell, type FillPatternEventArgs, type GridCell, type GridColumn, type GridKeyEventArgs,
+  CompactSelection, DataEditor, GridCellKind, drawTextCell, getMiddleCenterBias, roundedRect, type CellClickedEventArgs, type DataEditorRef, type DrawCellCallback, type DrawHeaderCallback, type EditableGridCell, type FillPatternEventArgs, type GridCell, type GridColumn, type GridKeyEventArgs,
   type GridMouseEventArgs, type GridSelection, type Item, type SpriteMap, type Theme,
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
@@ -907,7 +907,10 @@ export interface ResultGridHandle {
   goToColumn?(col: number): void;
   /** Focuses the grid (where focus goes when the control that had it is gone). */
   focus?(): void;
-  /** Edit mode: sets the selected cells to NULL, as Ctrl+0 does (the edit row's ⋯ menu). */
+  /** Edit mode begins and its bar will take `cover` px from the top of the rows: focuses the grid and, without a cursor,
+   *  puts one on the first row that stays in sight. False: the cursor's cell is among the covered rows. */
+  startEdit?(cover: number): boolean;
+  /** Edit mode: sets the selected cells to NULL, as Ctrl+0 does (the edit bar's ⋯ menu). */
   setNull?(): void;
 }
 
@@ -915,13 +918,15 @@ export interface ResultGridHandle {
 export type CellTone = "changed" | "added" | "removed" | "muted" | null;
 
 export function ResultGrid({
-  rs, executionId, viewKey = "primary", handleRef, staging, onStaged, onApply, tone, annotate, onStatsChange, onViewCell, engine = DEFAULT_ENGINE, visibleColumns,
+  rs, executionId, viewKey = "primary", handleRef, staging, written, onStaged, onApply, tone, annotate, onStatsChange, onViewCell, engine = DEFAULT_ENGINE, visibleColumns,
 }: {
   /** Text drawn after a cell's value (a data compare marks a SQLite text that reads like a number); never copied. */
   annotate?: (row: number, col: number) => string | null;
   engine?: Engine;
   viewKey?: string;
   rs: ArrowResultSet; executionId: string; handleRef?: MutableRefObject<ResultGridHandle | null>; staging?: GridStaging;
+  /** Read-only grids: the staging whose applied changes they show. Leaving edit mode does not bring the old values back. */
+  written?: GridStaging;
   /** Read-only grids only: a background per cell (view row, column index). */
   tone?: (row: number, col: number) => CellTone;
   /** Called after edits to existing rows (the panel reads their version tokens). */
@@ -934,7 +939,9 @@ export function ResultGrid({
   visibleColumns?: VisibleColumnsStore;
 }) {
   const version = useSyncExternalStore(rs.subscribe, rs.getVersion);
-  const stagingVersion = useSyncExternalStore(staging?.subscribe ?? noSubscribe, staging?.getVersion ?? zero);
+  /** Where values are read; `staging` alone lets them be edited. */
+  const values = staging ?? written;
+  const stagingVersion = useSyncExternalStore(values?.subscribe ?? noSubscribe, values?.getVersion ?? zero);
   const memory = useMemo(() => gridView(rs, viewKey), [rs, viewKey]);
   const [widths, setWidths] = useState(memory.widths);
   /**
@@ -989,10 +996,10 @@ export function ResultGrid({
   const [scanned, setScanned] = useState(0);
   const autoStamp = useMemo(() => {
     updateAutoWidths(rs, memory, gf);
-    if (staging) growForStaged(rs, memory, staging);
+    if (values) growForStaged(rs, memory, values);
     return memory.auto?.stamp ?? 0;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rs, memory, version, staging, stagingVersion, scanned, gf]);
+  }, [rs, memory, version, values, stagingVersion, scanned, gf]);
   useEffect(() => {
     if (!memory.auto || !Object.keys(memory.auto.scans).length) return;
     // One pending frame at most; a new batch or a released grid cancels it (the scan's place stays in memory.auto).
@@ -1015,9 +1022,19 @@ export function ResultGrid({
     setSelection({ columns: CompactSelection.empty(), rows: CompactSelection.empty() });
   }, [memory, rs.viewVersion]);
 
-  const committed = staging?.committed.length ?? 0;
+  const committed = values?.committed.length ?? 0;
   const insertedCount = staging?.inserted.length ?? 0;
   const totalRows = rs.visibleRows + committed + insertedCount;
+  // A new row that is gone (Undo, Discard) takes its selection with it: left behind, it would stand for the next new row.
+  useEffect(() => {
+    setSelection((s) => {
+      let rows = s.rows;
+      // One pass of Glide's remove skips the part after each one it takes out whole.
+      for (let last = rows.last(); last !== undefined && last >= totalRows; last = rows.last()) rows = rows.remove([totalRows, last + 1]);
+      const gone = !!s.current && s.current.cell[1] >= totalRows;
+      return gone || rows !== s.rows ? { columns: s.columns, rows, current: gone ? undefined : s.current } : s;
+    });
+  }, [totalRows]);
 
   const refAt = useCallback(
     (row: number): RowRef => {
@@ -1048,21 +1065,21 @@ export function ResultGrid({
     [rs.columns, widths, autoStamp, rs.sort?.col, rs.sort?.dir, gf],
   );
 
-  /** One cell of an editable result set. */
+  /** One cell of an editable result set, or of a row that an Apply wrote. */
   const stagedCell = useCallback(
     (col: number, row: number): GridCell => {
       const c = rs.columns[col];
       const ref = refAt(row);
-      const cell = staging!.cell(ref, c.ordinal, true);
-      const lock = rs.complete ? staging!.lockReason(ref, c.ordinal) : "Rows are still loading";
-      const err = staging!.errorFor(ref, c.ordinal);
-      const deleted = ref.kind === "existing" && (staging!.isDeleted(ref.row) || staging!.appliedDeleted.has(ref.row));
+      const cell = values!.cell(ref, c.ordinal, true);
+      const lock = !staging ? "Read-only" : rs.complete ? staging.lockReason(ref, c.ordinal) : "Rows are still loading";
+      const err = staging?.errorFor(ref, c.ordinal);
+      const deleted = ref.kind === "existing" && (values!.isDeleted(ref.row) || values!.appliedDeleted.has(ref.row));
       const whole = cell.isDefault ? null : cell.value;
       const long = c.kind === "binary" && needsViewer(c, whole);
       // A long binary value typed or filled in is drawn like any other: Glide writes `data` into the page for screen readers.
       const text = long ? `${whole!.slice(0, SHOWN_HEX)}…` : whole;
       const display = cell.isDefault ? "(default)" : cell.unknown ? "…" : text == null ? "NULL" : text.length > 300 ? `${text.slice(0, 300)}…` : text.replace(/\r?\n/g, " ⏎ ");
-      const truncated = ref.kind === "existing" && !cell.staged && staging!.isTruncated(ref.row, c.ordinal);
+      const truncated = ref.kind === "existing" && !cell.staged && values!.isTruncated(ref.row, c.ordinal);
       const numberClass = c.classField != null && ref.kind === "existing" && ref.row < rs.rowCount && !cell.staged && isNumberClass(rs.storageClassPhysical(ref.row, col));
       const override: Partial<Theme> = {};
       if (err) override.bgCell = colors.errStrong;
@@ -1075,7 +1092,8 @@ export function ResultGrid({
         kind: GridCellKind.Text,
         data: text ?? "",
         displayData: truncated ? `${display} ⋯` : display,
-        allowOverlay: lock != null ? text != null : !needsViewer(c, text) && !truncated,
+        // A locked cell opens in the viewer (openCell): Glide's own box would lie on top of that dialog.
+        allowOverlay: lock == null && !needsViewer(c, text) && !truncated,
         readonly: lock != null,
         // A dynamically typed column that reads as numbers so far: its NULLs and the numbers staged in it (or written by an
         // earlier apply's new row, which has no storage class) align right too.
@@ -1085,15 +1103,15 @@ export function ResultGrid({
         copyData: text ?? "NULL",
         themeOverride: Object.keys(override).length ? override : undefined,
       };
-      return long ? copiedWhole(drawn, () => staging!.cell(ref, c.ordinal).value) : drawn;
+      return long ? copiedWhole(drawn, () => values!.cell(ref, c.ordinal).value) : drawn;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs, staging, refAt, colors, muted, nullColor, stagingVersion, memory, autoStamp],
+    [rs, staging, values, refAt, colors, muted, nullColor, stagingVersion, memory, autoStamp],
   );
 
   const getCellContent = useCallback(
     ([col, row]: Item): GridCell => {
-      if (staging) return stagedCell(col, row);
+      if (staging || written?.isWritten(refAt(row))) return stagedCell(col, row);
       const c = rs.columns[col];
       const loaded = row < rs.visibleRows;
       const text = loaded ? rs.shownText(row, col) : null;
@@ -1123,20 +1141,20 @@ export function ResultGrid({
     },
     // version re-binds the callback so Glide re-reads cells after batches arrive.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [rs, version, muted, nullColor, staging, stagedCell, tone, annotate, colors, memory, autoStamp],
+    [rs, version, muted, nullColor, staging, written, refAt, stagedCell, tone, annotate, colors, memory, autoStamp],
   );
 
   /** Left accent bar on staged cells and a strike line through deleted rows (Glide themes have neither). */
   const drawCell: DrawCellCallback = useCallback(
     (args, drawContent) => {
       drawFitted(args, drawContent);
-      if (!staging) return;
+      if (!values) return;
       const { ctx, rect, col, row } = args;
       const ref = refAt(row);
       const ordinal = rs.columns[col]?.ordinal;
       if (ordinal == null || ref.kind !== "existing") return;
-      const deleted = staging.isDeleted(ref.row) || staging.appliedDeleted.has(ref.row);
-      if (!deleted && !staging.edits.get(ref.row)?.has(ordinal)) return;
+      const deleted = values.isDeleted(ref.row) || values.appliedDeleted.has(ref.row);
+      if (!deleted && !values.edits.get(ref.row)?.has(ordinal)) return;
       // Saved and restored: Glide keeps the text colour it set for the next cell, which else took the bar's.
       ctx.save();
       if (deleted) {
@@ -1153,7 +1171,7 @@ export function ResultGrid({
       ctx.restore();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [staging, refAt, rs, colors, stagingVersion],
+    [values, refAt, rs, colors, stagingVersion],
   );
 
   const drawHeader: DrawHeaderCallback = useCallback(
@@ -1357,6 +1375,13 @@ export function ResultGrid({
         });
         return;
       }
+      const ref = refAt(row);
+      const c2 = written?.cellWritten(ref, c.ordinal) ? written.cell(ref, c.ordinal) : undefined;
+      if (c2) {
+        // The side viewer and the paths below read the run's rows, which hold the value from before the Apply.
+        if (c2.value != null) useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value: c2.value, language: c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined });
+        return;
+      }
       if (onViewCell) {
         onViewCell(row, col);
         return;
@@ -1372,10 +1397,28 @@ export function ResultGrid({
       const lang = c.typeName === "xml" ? "xml" : /json/.test(c.typeName) ? "json" : undefined;
       useUi.getState().openDialog({ kind: "cellViewer", title: `${c.name} (${c.typeName})`, value, language: lang });
     },
-    [rs, staging, refAt, stage, onViewCell, fetchCell, entered],
+    [rs, staging, written, refAt, stage, onViewCell, fetchCell, entered],
   );
 
   const activate = useCallback((cell: Item) => openCell(cell), [openCell]);
+
+  /**
+   * The cursor is the one Glide puts on the first cell in sight when the grid gets the focus with nothing selected (Edit,
+   * Apply). The user chose nothing: the first click there chooses the cell, and the edit bar's buttons ask for a choice.
+   */
+  const isAuto = useCallback(() => memory.autoCursor !== undefined && memory.autoCursor === selection, [memory, selection]);
+  /** Where the last press went down, until its click: a cursor on the cell under it is the user's choice, not Glide's. */
+  const pressAt = useRef<{ x: number; y: number } | null>(null);
+  const pressedOn = (col: number, row: number) => {
+    const p = pressAt.current, b = p && ref.current?.getBounds(col, row);
+    return !!p && !!b && p.x >= b.x && p.x < b.x + b.width && p.y >= b.y && p.y < b.y + b.height;
+  };
+  const onCellClicked = useCallback((_cell: Item, e: CellClickedEventArgs) => {
+    // Glide opens a cell that is clicked while the cursor is on it; the user did not put it there.
+    if (isAuto() && staging) e.preventDefault();
+    memory.autoCursor = undefined;
+    pressAt.current = null;
+  }, [staging, isAuto, memory]);
 
   const onCellEdited = useCallback(
     ([col, row]: Item, nv: EditableGridCell) => {
@@ -1403,18 +1446,12 @@ export function ResultGrid({
     const out: Item[] = [];
     if (selection.current) {
       const r = selection.current.range;
-      for (let y = r.y; y < r.y + r.height; y++) for (let x = r.x; x < r.x + r.width; x++) out.push([x, y]);
-    } else if (selection.rows.length) for (const y of selection.rows) rs.columns.forEach((_, x) => out.push([x, y]));
-    else for (let y = 0; y < totalRows; y++) for (const x of selection.columns) out.push([x, y]);
+      for (let y = r.y; y < Math.min(r.y + r.height, totalRows); y++) for (let x = r.x; x < r.x + r.width; x++) out.push([x, y]);
+    } else if (selection.rows.length) {
+      for (const y of selection.rows) if (y < totalRows) rs.columns.forEach((_, x) => out.push([x, y]));
+    } else for (let y = 0; y < totalRows; y++) for (const x of selection.columns) out.push([x, y]);
     return out;
   }, [selection, rs, totalRows]);
-
-  const addRow = useCallback(() => {
-    if (!staging?.canInsert) return;
-    staging.addRow();
-    const row = rs.visibleRows + staging.committed.length + staging.inserted.length - 1;
-    requestAnimationFrame(() => ref.current?.scrollTo(0, row));
-  }, [staging, rs]);
 
   /** Rows pasted, duplicated or added: show the first one and select it. */
   const revealRow = useCallback(
@@ -1429,6 +1466,10 @@ export function ResultGrid({
     },
     [staging, rs],
   );
+
+  const addRow = useCallback(() => {
+    if (staging?.canInsert) revealRow({ kind: "inserted", index: staging.addRow() });
+  }, [staging, revealRow]);
 
   const duplicate = useCallback(() => {
     if (!staging?.canInsert) return;
@@ -1456,7 +1497,7 @@ export function ResultGrid({
         else if (selection.columns.length) toast("info", `Delete sets the selected cells to NULL. To set whole columns to NULL press ${displayKeys("Ctrl+0")}.`);
         return;
       }
-      const r = selection.current?.range;
+      const r = from === "menu" && isAuto() ? undefined : selection.current?.range;
       const count = r ? r.width * r.height : selection.rows.length ? selection.rows.length * rs.columns.length : selection.columns.length * totalRows;
       if (!count) {
         if (from === "menu") toast("info", "Select the cells to set to NULL first.");
@@ -1469,12 +1510,16 @@ export function ResultGrid({
       }
       stage(staging.toNull(selectedCells().map(([x, y]) => ({ ref: refAt(y), ordinal: rs.columns[x].ordinal }))), true);
     },
-    [staging, rs, selection, selectedCells, refAt, stage, totalRows],
+    [staging, rs, selection, isAuto, selectedCells, refAt, stage, totalRows],
   );
 
   const onKeyDown = useCallback(
     (e: GridKeyEventArgs) => {
       if (!staging) return;
+      // Enter held down on Apply, which gives the focus to the grid: its repeats would open and close cell after cell.
+      if (e.key === "Enter" && e.rawEvent?.repeat) return void (e.preventDefault(), e.cancel());
+      // A key that works on the cursor makes it the user's; Tab leaves the grid, and a modifier alone does nothing.
+      if (!["Tab", "Escape", "Shift", "Control", "Alt", "Meta"].includes(e.key)) memory.autoCursor = undefined;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
       // Delete / Backspace with no modifier set NULL; never while a text box has the key (the cell editor, Glide's search).
@@ -1507,10 +1552,13 @@ export function ResultGrid({
         e.cancel();
       }
     },
-    [staging, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply, selection, openCell],
+    [staging, memory, setNull, selectedRows, refAt, rs, addRow, duplicate, onApply, selection, openCell],
   );
 
-  const onPress = () => {
+  const onPress = (e: ReactMouseEvent | ReactTouchEvent) => {
+    const at = "touches" in e ? e.touches[0] : e;
+    pressAt.current = at ? { x: at.clientX, y: at.clientY } : null;
+    if ("button" in e && e.button === 2) memory.autoCursor = undefined; // its menu works on the cell under it
     downCols.current = selection.columns;
     resizing.current = true;
   };
@@ -1582,8 +1630,13 @@ export function ResultGrid({
       setSelection(refused.before);
       return;
     }
+    const one = !!r && r.width * r.height === 1 && !next.columns.length && !next.rows.length;
+    const none = !selection.current && !selection.columns.length && !selection.rows.length;
+    const again = isAuto() && r?.x === selection.current?.cell[0] && r?.y === selection.current?.cell[1]; // pressed: its click decides
+    const put = none && r?.x === 0 && r.y === (region.current?.y ?? 0) && !pressedOn(r.x, r.y);
+    memory.autoCursor = one && (again || put) ? next : undefined;
     setSelection(next);
-  }, []);
+  }, [selection, isAuto, memory]);
 
   /**
    * The fill handle (the square at the selection's corner, dragged over more cells): the selected values repeat over
@@ -1663,22 +1716,23 @@ export function ResultGrid({
 
   const textAt = useCallback(
     (row: number, col: number): string | null => {
-      if (!staging) return rs.text(row, col);
-      const cell = staging.cell(refAt(row), rs.columns[col].ordinal);
+      if (!values) return rs.text(row, col);
+      const cell = values.cell(refAt(row), rs.columns[col].ordinal);
       return cell.isDefault ? "DEFAULT" : cell.value;
     },
-    [staging, rs, refAt],
+    [values, rs, refAt],
   );
 
   /** The grid holds only the start of the value this cell shows. */
   const cutAt = (row: number, col: number): boolean => {
-    return staging ? staging.isCut(refAt(row), rs.columns[col].ordinal) : rs.isTruncated(row, col);
+    return values ? values.isCut(refAt(row), rs.columns[col].ordinal) : rs.isTruncated(row, col);
   };
 
-  /** Storage class of a dynamically typed cell as the grid holds it; null when not dynamic or the value is staged / new. */
+  /** Storage class of a dynamically typed cell as the grid holds it; null when not dynamic or the value is staged, written or new. */
   const classAt = (row: number, col: number): StorageClass | null => {
     if (rs.columns[col].classField == null || row >= rs.visibleRows) return null;
-    if (staging?.cell(refAt(row), rs.columns[col].ordinal).staged) return null;
+    const ref = refAt(row), { ordinal } = rs.columns[col];
+    if (values?.cell(ref, ordinal).staged || values?.cellWritten(ref, ordinal)) return null; // the run's class is of the old value
     return rs.storageClass(row, col);
   };
 
@@ -1802,18 +1856,22 @@ export function ResultGrid({
   const copyCheck = ({ rows, cols }: { rows: number[]; cols: number[] }): { refused?: string; note?: string } => {
     const binary = cols.filter((c) => rs.columns[c].kind === "binary");
     const flagged = cols.filter((c) => rs.columns[c].flagField != null);
-    if (!staging && !binary.length && !flagged.length) return {};
-    let chars = 0, cut = 0;
+    if (!values && !binary.length && !flagged.length) return {};
+    let chars = 0, cut = 0, unread = 0;
     for (const r of rows) {
-      const ref = staging ? refAt(r) : null;
+      const ref = values ? refAt(r) : null;
       // A row as the server sent it: the sidecar's limits bound its texts, so only its binary values are counted.
-      for (const c of !ref || staging!.isUntouched(ref) ? binary : cols)
-        chars += ref ? staging!.copySize(ref, rs.columns[c].ordinal) : 2 * rs.binaryLengthPhysical(rs.physicalRow(r), c);
+      for (const c of !ref || values!.isUntouched(ref) ? binary : cols)
+        chars += ref ? values!.copySize(ref, rs.columns[c].ordinal) : 2 * rs.binaryLengthPhysical(rs.physicalRow(r), c);
       if (chars > MAX_COPY_CHARS)
         return { refused: `The selected values are too large to copy at once (more than 64 million characters). Select fewer cells.` };
       for (const c of flagged) if (cutAt(r, c)) cut++;
+      if (ref?.kind === "existing" && ref.row >= rs.rowCount) for (const c of cols) if (values!.cell(ref, rs.columns[c].ordinal).unknown) unread++;
     }
-    return cut ? { note: `${cut === 1 ? "1 value is" : `${cut.toLocaleString("en-US")} values are`} copied only in part: the grid holds ${cut === 1 ? "its" : "their"} start. Open a cell to read its full value.` } : {};
+    const notes = [cut ? `${cut === 1 ? "1 value is" : `${cut.toLocaleString("en-US")} values are`} copied only in part: the grid holds ${cut === 1 ? "its" : "their"} start. Open a cell to read its full value.` : "",
+      unread ? `${unread === 1 ? "1 value that the server made is" : `${unread.toLocaleString("en-US")} values that the server made are`} copied as NULL: the grid did not read ${unread === 1 ? "it" : "them"}. Run the query again to see ${unread === 1 ? "it" : "them"}.` : "",
+    ].filter(Boolean);
+    return notes.length ? { note: notes.join(" ") } : {};
   };
 
   /**
@@ -1841,10 +1899,30 @@ export function ResultGrid({
     };
   }, []);
 
+  const nothingChosen = !selection.current && !selection.columns.length && !selection.rows.length;
+  /**
+   * After a focus with nothing chosen: the cursor on the first cell wholly in sight, `cover` px of the rows' top left out.
+   * Glide's own goes to the first row in part hidden and to the first column, where a sideways scroll takes no typing.
+   */
+  const putCursor = (cover: number): boolean => {
+    const g = ref.current, at = region.current;
+    const head = g?.getBounds(0, -1);
+    if (!g || !head) return false;
+    if (!at || !totalRows || !rs.columns.length) return true;
+    const edge = head.y + head.height;
+    const col = Math.min(at.tx < 0 && at.width > 1 ? at.x + 1 : at.x, rs.columns.length - 1);
+    let row = Math.min(at.y, totalRows - 1);
+    if ((box.current?.querySelector(".dvn-scroller")?.scrollTop ?? 0) > 0)
+      for (let b = g.getBounds(col, row); b && b.y < edge + cover && row < totalRows - 1; b = g.getBounds(col, row)) row++;
+    const next: GridSelection = { columns: CompactSelection.empty(), rows: CompactSelection.empty(), current: { cell: [col, row], range: { x: col, y: row, width: 1, height: 1 }, rangeStack: [] } };
+    memory.autoCursor = next;
+    setSelection(next);
+    return true;
+  };
   const handle: ResultGridHandle = {
     setNull: () => setNull("menu"),
     copyNote() {
-      const area = selectedArea();
+      const area = isAuto() ? null : selectedArea();
       return area ? copyCheck(area).note : undefined;
     },
     copySelection(formatOrHeaders = false) {
@@ -1852,6 +1930,7 @@ export function ResultGrid({
         typeof formatOrHeaders === "boolean"
           ? (formatOrHeaders ? "headers" : "plain")
           : formatOrHeaders;
+      if (isAuto()) return null; // nobody chose that cell (Ctrl+C in the grid still copies the cell under the cursor)
       const sel = selection;
       const cellCount = sel.columns.length ? totalRows * sel.columns.length
         : sel.rows.length ? sel.rows.length * rs.columns.length
@@ -1899,15 +1978,15 @@ export function ResultGrid({
         return [header, div, ...body].join("\n");
       }
 
-      if (!staging && mode === "plain") return rs.copyText(rows, cols, false);
-      if (!staging && mode === "headers") return rs.copyText(rows, cols, true);
+      if (!values && mode === "plain") return rs.copyText(rows, cols, false);
+      if (!values && mode === "headers") return rs.copyText(rows, cols, true);
 
       const lines: string[] = [];
       if (mode === "headers") lines.push(cols.map((c) => rs.columns[c].name).join("\t"));
       for (const r of rows) lines.push(cols.map((c) => textAt(r, c) ?? "NULL").join("\t"));
       return lines.join("\n");
     },
-    selectedRefs: () => selectedRows().map(refAt),
+    selectedRefs: () => (isAuto() ? [] : selectedRows().map(refAt)),
     revealRow,
     goToColumn(col) {
       if (col < 0 || col >= rs.columns.length) return;
@@ -1960,6 +2039,8 @@ export function ResultGrid({
       }, { host: box.current ?? undefined, calm: useSettings.getState().reducedDecorations });
       flash.current = band;
       placeFlash();
+      // The focus first: Glide answers it with a cursor of its own when nothing is selected, which would replace this one.
+      ref.current?.focus?.();
       if (totalRows > 0) {
         setSelection((s) => ({
           columns: s.columns,
@@ -1969,10 +2050,26 @@ export function ResultGrid({
           current: { cell: [col, row], range: { x: col, y: row, width: 1, height: 1 }, rangeStack: [] },
         }));
       }
-      ref.current?.focus?.();
     },
     focus() {
+      pressAt.current = null;
       ref.current?.focus?.();
+      if (nothingChosen) putCursor(0);
+    },
+    startEdit(cover) {
+      const g = ref.current;
+      pressAt.current = null;
+      g?.focus?.();
+      if (nothingChosen || isAuto()) return putCursor(cover);
+      const head = g?.getBounds(0, -1);
+      if (!g || !head) return false;
+      const edge = head.y + head.height;
+      const covered = (col: number, row: number) => {
+        const b = g.getBounds(col, row);
+        return !!b && b.y + b.height > edge && b.y < edge + cover;
+      };
+      const cell = selection.current?.cell;
+      return !cell || !covered(cell[0], cell[1]);
     },
   };
   ownHandle.current = handle;
@@ -2029,7 +2126,8 @@ export function ResultGrid({
 
   // The grid's name for screen readers (L32): which result set and how many rows. It changes with a batch or a filter,
   // which re-render this grid anyway, never with a scroll (the visible region goes to refs, never to state).
-  const rowsText = `${rs.visibleRows.toLocaleString("en-US")}${rs.visibleRows !== rs.rowCount ? ` of ${rs.rowCount.toLocaleString("en-US")}` : ""} ${rs.rowCount === 1 ? "row" : "rows"}${rs.complete ? "" : " so far"}`;
+  const added = values?.writtenRows.added ?? 0;
+  const rowsText = `${rs.visibleRows.toLocaleString("en-US")}${rs.visibleRows !== rs.rowCount ? ` of ${rs.rowCount.toLocaleString("en-US")}` : ""} ${rs.rowCount === 1 ? "row" : "rows"}${rs.complete ? "" : " so far"}${added ? `, ${added.toLocaleString("en-US")} added by Apply` : ""}`;
   return (
     <div
       ref={box}
@@ -2079,6 +2177,7 @@ export function ResultGrid({
       onHeaderClicked={onHeaderClicked}
       onHeaderMenuClick={onHeaderMenuClick}
       onCellActivated={activate}
+      onCellClicked={onCellClicked}
       onCellEdited={staging ? onCellEdited : undefined}
       onPaste={staging ? onPaste : undefined}
       fillHandle={!!staging}
@@ -2086,7 +2185,7 @@ export function ResultGrid({
       onFillPattern={staging ? onFillPattern : undefined}
       onDelete={staging ? () => false : undefined}
       onKeyDown={staging ? onKeyDown : undefined}
-      drawCell={staging ? drawCell : drawFitted}
+      drawCell={values ? drawCell : drawFitted}
       drawHeader={drawHeader}
       gridSelection={selection}
       onGridSelectionChange={onSelectionChange}

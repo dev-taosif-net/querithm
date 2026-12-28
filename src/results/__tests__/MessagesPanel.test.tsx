@@ -18,6 +18,8 @@ import { useTabs } from "../../store/tabs";
 import { executionData } from "../model";
 import { fmtMs, MessagesPanel, WINDOW_AFTER } from "../MessagesPanel";
 import { ordersSet, registerExecution, view } from "./fixtures";
+import { stagings } from "../staging";
+import { useUi } from "../../store/ui";
 import { openRowPopups } from "../../app/__tests__/rowPopups";
 import { stubLedgerLayout } from "../../app/__tests__/ledgerLayout";
 
@@ -513,3 +515,25 @@ describe("MessagesPanel: Oracle", () => {
   });
 });
 
+it("a chip does not take Results away from staged changes, and says why", () => {
+  registerExecution("e1", ordersSet(0), ordersSet(1));
+  useExecutions.setState({ views: { e1: view("e1", { messages: [msg()] }) } });
+  useTabs.setState({ tabs: { tab1: tab() } });
+  useUi.setState({ toasts: [] });
+  let changed = () => {};
+  const staging = { hasChanges: true, version: 0, subscribe: (cb: () => void) => { changed = cb; return () => {}; }, getVersion: () => staging.version };
+  stagings.set("e1:0", staging as never);
+  try {
+    render(<MessagesPanel tab={tab()} />);
+    expect(document.querySelector("[data-q-chip=s1]")!.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(document.querySelector("[data-q-chip=s1]")!);
+    expect(useTabs.getState().tabs.tab1.resultIndex).toBeUndefined();
+    expect(useUi.getState().toasts.map((t) => t.text)).toEqual(["Apply or discard the staged changes to switch result sets"]);
+    act(() => { staging.hasChanges = false; staging.version++; changed(); }); // an Apply ended
+    expect(document.querySelector("[data-q-chip=s1]")!.getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(document.querySelector("[data-q-chip=s1]")!);
+    expect(useTabs.getState().tabs.tab1.resultIndex).toBe(1);
+  } finally {
+    stagings.clear();
+  }
+});

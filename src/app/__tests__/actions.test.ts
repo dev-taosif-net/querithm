@@ -86,6 +86,7 @@ import { useProfiles } from "../../store/profiles";
 import { useConnections } from "../../store/connections";
 import { useExecutions } from "../../store/executions";
 import { executionData, ExecutionData } from "../../results/model";
+import { stagings } from "../../results/staging";
 import { ledgerItems } from "../../results/ledger";
 import { flushSettings, useSettings } from "../../store/settings";
 import { useClosedTabs } from "../../store/closedTabs";
@@ -2600,6 +2601,24 @@ describe("misc tab actions", () => {
     A.showRun(id, "gone");
     expect(useTabs.getState().tabs[id].activeExecutionId).toBe("r3");
     A.stepRun("zz", -1);
+  });
+  it("showRun stays on a run whose shown set has staged changes, and says why", () => {
+    const id = A.newQueryTab();
+    useTabs.getState().update(id, { executions: ["r1", "r2"], activeExecutionId: "r2", resultIndex: 0 });
+    executionData.set("r2", { resultSets: [{ index: 0 }], byIndex: () => ({}) } as never);
+    stagings.set("r2:0", { hasChanges: true } as never);
+    try {
+      A.showRun(id, "r1");
+      A.stepRun(id, -1);
+      expect(useTabs.getState().tabs[id].activeExecutionId).toBe("r2");
+      expect(useUi.getState().toasts.some((t) => t.text === "Apply or discard the staged changes to show another run")).toBe(true);
+      stagings.clear();
+      A.showRun(id, "r1");
+      expect(useTabs.getState().tabs[id].activeExecutionId).toBe("r1");
+    } finally {
+      stagings.clear();
+      executionData.delete("r2");
+    }
   });
   it("onSidecarRestarted names tabs whose transaction state was unknown as possibly lost (M9)", () => {
     const a = A.newQueryTab({ profileId: "ms1", title: "a.sql" });

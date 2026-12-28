@@ -1499,7 +1499,7 @@ describe("editable grid", () => {
 
   it("cell content: locked columns readonly, staged cells tinted, defaults and NULLs muted", () => {
     const { staging } = setup();
-    expect(cell(0, 0)).toMatchObject({ readonly: true, data: "1" });
+    expect(cell(0, 0)).toMatchObject({ readonly: true, data: "1", allowOverlay: false }); // the viewer shows it: no second box on top
     expect(cell(1, 0)).toMatchObject({ readonly: false, allowOverlay: true });
     act(() => void staging.setCell(ex(0), 1, { value: "uno" }));
     expect(cell(1, 0).themeOverride.bgCell).toContain("rgba(245, 158, 11");
@@ -1509,7 +1509,7 @@ describe("editable grid", () => {
     expect(cell(3, 0).allowOverlay).toBe(false);
     expect(cell(1, 1).allowOverlay).toBe(false);
     // truncated values are read-only inline (the viewer edits them)
-    expect(cell(1, 2)).toMatchObject({ readonly: true, allowOverlay: true });
+    expect(cell(1, 2)).toMatchObject({ readonly: true, allowOverlay: false });
     expect(cell(1, 2).displayData.endsWith("⋯")).toBe(true);
   });
 
@@ -1569,6 +1569,8 @@ describe("editable grid", () => {
     key("Insert", { altKey: true });
     expect(staging.inserted).toHaveLength(1);
     expect(scrollTo).toHaveBeenCalledWith(0, 3);
+    expect([...P().gridSelection.rows]).toEqual([3]); // the new row, as after Duplicate
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(0) }));
     key("Delete", { ctrlKey: true });
     expect(staging.deleted.has(0)).toBe(true);
     key("s", { ctrlKey: true });
@@ -2275,6 +2277,53 @@ describe("editable grid", () => {
     expect(P().rows).toBe(4);
     expect(cell(1, 3).data).toBe("n");
   });
+
+  it("an undone new row takes its selection with it: NULL then changes nothing and Redo stays", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((f) => (f(0), 0));
+    const { staging } = setup();
+    const press = (key: string, extra: object) => act(() => P().onKeyDown({ key, preventDefault: vi.fn(), cancel: vi.fn(), ...extra }));
+    press("Insert", { altKey: true });
+    expect([...P().gridSelection.rows]).toEqual([3]);
+    press("z", { ctrlKey: true });
+    expect([...P().gridSelection.rows]).toEqual([]);
+    press("0", { ctrlKey: true });
+    expect([staging.canRedo, staging.hasChanges]).toEqual([true, false]);
+    // Several new rows, two of them selected that are not next to each other.
+    act(() => staging.batch(() => { for (let i = 0; i < 4; i++) staging.addRow(); }));
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(1).add(3).add(5) }));
+    press("z", { ctrlKey: true });
+    expect([...P().gridSelection.rows]).toEqual([1]);
+  });
+
+  it("after an Apply the read-only grid keeps what was written: the new value, the added row, the deleted one struck through", () => {
+    const rs = build(), staging = new GridStaging(editFor(), rs, "mssql"), h = handle();
+    const { rerender } = render(<ResultGrid rs={rs} executionId="e1" staging={staging} handleRef={h} />);
+    const before = cell(1, 1).data;
+    act(() => {
+      staging.setCell(ex(0), 1, { value: "written" });
+      staging.toggleDelete([ex(2)]);
+      staging.addRow(new Map([[0, { value: "9" }], [1, { value: "n" }]]));
+      staging.commit(staging.buildPatch("s", "e", 0), { ok: true, appliedUpdates: 1, appliedInserts: 1, appliedDeletes: 1 });
+    });
+    rerender(<ResultGrid rs={rs} executionId="e1" written={staging} handleRef={h} />);
+    expect([P().rows, cell(1, 0).data, cell(1, 1).data, cell(1, 3).data]).toEqual([4, "written", before, "n"]);
+    for (const row of [0, 1, 3]) expect([row, cell(1, row).readonly]).toEqual([row, true]);
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.fromSingleSelection(1), rows: CompactSelection.empty() }));
+    expect(h.current!.copySelection()!.split("\n").filter((x) => x === "written" || x === "n")).toEqual(["written", "n"]);
+    // The added row's other columns were made by the server and never read: a copy says so.
+    expect(h.current!.copyNote!()).not.toMatch(/server/);
+    act(() => P().onGridSelectionChange({ columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(3) }));
+    expect(h.current!.copyNote!()).toMatch(/3 values that the server made are copied as NULL/);
+    // Nothing can be changed there: no paste, no NULL.
+    act(() => h.current!.setNull!());
+    expect(staging.hasChanges).toBe(false);
+    // The whole value opens as it was written, with nothing to save.
+    const open = vi.spyOn(useUi.getState(), "openDialog").mockImplementation(() => {});
+    act(() => void P().onCellActivated([1, 0]));
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ kind: "cellViewer", value: "written" }));
+    expect(open.mock.calls[0][0]).not.toHaveProperty("onSave");
+    open.mockRestore();
+  });
 });
 
 it("copies literal NULL as text and rejects oversized formatted copies before reading cells", () => {
@@ -2346,6 +2395,18 @@ describe("dynamically typed columns (Phase D0f, SQLite)", () => {
     expect(ref.current!.copySelection("in")).toBe("IN (42, 1.5, 'it''s', NULL)");
     act(() => P().onHeaderClicked(1));
     expect(() => ref.current!.copySelection("in")).toThrow("IN clauses cannot copy binary");
+  });
+
+  it("after an Apply an IN clause no longer goes by the class of the value before it", () => {
+    const rs = dynamicSet(), ref = handle();
+    const column = (ordinal: number, name: string, key: boolean) => ({ ordinal, column: name, type: "", nullable: true, hasDefault: false, generated: false, locked: key, lockReason: null, comparable: true, key });
+    const staging = new GridStaging({ ...editFor(), keyOrdinals: [0], columns: [column(0, "id", true), column(1, "v", false)] } as never, rs, "sqlite");
+    staging.setCell({ kind: "existing", row: 0 }, 1, { value: "7" });
+    staging.setCell({ kind: "existing", row: 4 }, 1, { value: null }); // it held a blob
+    staging.commit(staging.buildPatch("s", "e", 0), { ok: true, appliedUpdates: 2, appliedInserts: 0, appliedDeletes: 0 } as never);
+    render(<ResultGrid rs={rs} executionId="e1" handleRef={ref} written={staging} engine="sqlite" />);
+    act(() => P().onHeaderClicked(1));
+    expect(ref.current!.copySelection("in")).toBe("IN ('7', 1.5, 'it''s', NULL, NULL)"); // Apply writes text
   });
 
   it("a text column that is not dynamic still quotes digits in an IN clause and aligns left", () => {
@@ -2459,6 +2520,200 @@ describe("Go to column and the footer's column readout", () => {
     expect(focusGrid).toHaveBeenCalled();
   });
 
+  it("edit mode: Enter held down (on Apply, which focuses the grid) opens no cell editors", () => {
+    const rs = wide();
+    render(<ResultGrid rs={rs} executionId="e1" staging={new GridStaging(editFor(), rs, "mssql")} />);
+    const enter = (repeat: boolean) => {
+      const e = { key: "Enter", rawEvent: { repeat }, preventDefault: vi.fn(), cancel: vi.fn() };
+      act(() => P().onKeyDown(e));
+      return e.cancel.mock.calls.length;
+    };
+    expect([enter(true), enter(false)]).toEqual([1, 0]);
+  });
+
+  describe("startEdit: the edit bar is about to cover the top of the rows", () => {
+    /** Rows of 20 px under a 28 px header at y = 100, the view scrolled by `top` px. */
+    const at = (top: number) => {
+      screen.getByTestId("scroll").scrollTop = top;
+      getBounds.mockImplementation((_c: number, r: number) => (r < 0 ? { x: 0, y: 100, width: 50, height: 28 } : { x: 0, y: 128 + r * 20 - top, width: 50, height: 21 }));
+    };
+    afterEach(() => void getBounds.mockReset());
+    const cursor = (row: number) => act(() => P().onGridSelectionChange({ current: { cell: [1, row], range: { x: 1, y: row, width: 1, height: 1 }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+
+    it("focuses the grid; without a cursor it goes to the first row that stays in sight, not to the covered ones", () => {
+      const h = handle();
+      render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+      act(() => P().onVisibleRegionChanged({ x: 2, y: 5, width: 4, height: 10 }, 0, 0, {}));
+      at(100);
+      focusGrid.mockClear();
+      let hold: boolean | undefined;
+      act(() => void (hold = h.current!.startEdit!(31)));
+      expect(hold).toBe(true);
+      expect(focusGrid).toHaveBeenCalledTimes(1);
+      expect(P().gridSelection.current.cell).toEqual([2, 7]); // rows 5 and 6 lie under the bar's 31 px
+    });
+
+    it("the cursor stays where it is; false when its cell would be covered", () => {
+      const h = handle();
+      render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 5, width: 4, height: 10 }, 0, 0, {}));
+      at(100);
+      for (const [row, hold] of [[5, false], [6, false], [7, true], [12, true], [2, true]] as const) { // 2: scrolled away already
+        cursor(row);
+        let got: boolean | undefined;
+        act(() => void (got = h.current!.startEdit!(31)));
+        expect([row, got]).toEqual([row, hold]);
+        expect(P().gridSelection.current.cell).toEqual([1, row]);
+      }
+    });
+
+    const none = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
+    const one = (col: number, row: number) => ({ ...none, current: { cell: [col, row], range: { x: col, y: row, width: 1, height: 1 }, rangeStack: [] } });
+    /** Glide's click on a cell; true when the grid kept it from opening. */
+    const click = (isDoubleClick = false) => {
+      const preventDefault = vi.fn();
+      act(() => P().onCellClicked([0, 0], { isDoubleClick, preventDefault }));
+      return preventDefault.mock.calls.length > 0;
+    };
+    const key = (k: string, rawEvent?: object) => act(() => P().onKeyDown({ key: k, rawEvent, preventDefault: vi.fn(), cancel: vi.fn() }));
+    /** An editable grid at the top of its rows, and Edit pressed on it. */
+    const editing = () => {
+      const rs = wide(), staging = new GridStaging(editFor(), rs, "mssql"), h = handle();
+      const grid = (on: boolean, k = "a") => <ResultGrid key={k} rs={rs} executionId="e1" staging={on ? staging : undefined} handleRef={h} />;
+      const { rerender } = render(grid(false));
+      const see = () => {
+        act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, 0, 0, {}));
+        at(0);
+      };
+      see();
+      const begin = () => {
+        act(() => void h.current!.startEdit!(31));
+        rerender(grid(true));
+      };
+      begin();
+      return { h, staging, begin, see, show: (on: boolean, k?: string) => rerender(grid(on, k)), clear: () => act(() => P().onGridSelectionChange(none)) };
+    };
+
+    it("the first click on the cell where the focus put the cursor chooses it, the next one opens it", () => {
+      const { h, begin, show, clear } = editing();
+      expect([h.current!.copySelection(), h.current!.copyNote!()]).toEqual([null, undefined]); // the Copy button asks for a selection
+      expect([click(), click()]).toEqual([true, false]);
+      expect(h.current!.copySelection()).not.toBeNull();
+      clear();
+      begin();
+      expect(click(true)).toBe(true); // a click soon after the one on Edit counts as a double one for Glide
+      clear();
+      begin();
+      key("ArrowDown");
+      expect(click()).toBe(false); // the user moved the cursor: a click on it opens
+      cursor(0); // the user's own cursor
+      begin();
+      expect(click()).toBe(false);
+      clear();
+      begin();
+      act(() => h.current!.goToColumn!(0));
+      expect(click()).toBe(false); // Go to column put it there
+      clear();
+      begin();
+      show(false);
+      expect(click()).toBe(false); // left edit mode: the read-only grid opens cells as ever
+    });
+
+    it("Edit, Cancel, Edit, and a grid mounted again: the cursor nobody chose stays one", () => {
+      const { h, begin, see, show } = editing();
+      show(false);
+      begin();
+      expect(h.current!.selectedRefs()).toEqual([]);
+      show(true, "b"); // a tab switch, another layout
+      see();
+      expect(P().gridSelection.current.cell).toEqual([0, 0]);
+      expect(h.current!.selectedRefs()).toEqual([]);
+      expect(click()).toBe(true);
+      expect(h.current!.selectedRefs()).toEqual([{ kind: "existing", row: 0 }]);
+    });
+
+    it("Tab, Escape, a modifier alone and Enter's repeats leave it nobody's; a key that works on the cursor takes it", () => {
+      const { h } = editing();
+      for (const k of ["Tab", "Escape", "Shift", "Control", "Alt", "Meta"]) key(k);
+      key("Enter", { repeat: true });
+      expect(h.current!.selectedRefs()).toEqual([]);
+      key("a");
+      expect(h.current!.selectedRefs()).toEqual([{ kind: "existing", row: 0 }]);
+    });
+
+    it("a tap or a right click on the cell takes it; a press there before the grid had a cursor is the user's too", () => {
+      const { h, clear } = editing();
+      const mine = [{ kind: "existing", row: 0 }], canvas = screen.getByTestId("glide");
+      click(); // a tap: Glide sends the click first, then the selection
+      act(() => P().onGridSelectionChange(one(0, 0)));
+      expect(h.current!.selectedRefs()).toEqual(mine);
+      clear();
+      act(() => P().onGridSelectionChange(one(0, 0)));
+      expect(h.current!.selectedRefs()).toEqual([]);
+      fireEvent.mouseDown(canvas, { button: 2, clientX: 5, clientY: 135 });
+      expect(h.current!.selectedRefs()).toEqual(mine);
+      clear();
+      act(() => P().onGridSelectionChange(one(0, 0)));
+      expect(h.current!.selectedRefs()).toEqual(mine); // the press was on that cell
+      clear();
+      fireEvent.mouseDown(canvas, { button: 0, clientX: 5, clientY: 215 });
+      act(() => P().onGridSelectionChange(one(0, 0))); // the focus of a press on another cell
+      expect(h.current!.selectedRefs()).toEqual([]);
+    });
+
+    it("scrolled sideways, the cursor goes to the first whole column in sight: at Edit, and with the focus after Apply", () => {
+      const h = handle();
+      render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+      act(() => P().onVisibleRegionChanged({ x: 1, y: 0, width: 3, height: 10 }, -12, 0, {}));
+      at(0);
+      act(() => void h.current!.startEdit!(31));
+      expect(P().gridSelection.current.cell).toEqual([2, 0]);
+      act(() => P().onGridSelectionChange(none));
+      act(() => P().onVisibleRegionChanged({ x: 1, y: 0, width: 3, height: 10 }, 0, 0, {}));
+      act(() => h.current!.focus!());
+      expect(P().gridSelection.current.cell).toEqual([1, 0]);
+      expect(h.current!.selectedRefs()).toEqual([]);
+    });
+
+    it("the cursor the focus puts is no selection for the bar's Delete rows, Duplicate and NULL; the user's own is", () => {
+      const rs = wide(), staging = new GridStaging(editFor(), rs, "mssql");
+      const h = handle();
+      render(<ResultGrid rs={rs} executionId="e1" staging={staging} handleRef={h} />);
+      const empty = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
+      /** Glide's onCanvasFocused with nothing selected: a cursor on the first cell in sight. */
+      const focused = () => act(() => P().onGridSelectionChange({ ...empty, current: { cell: [0, 0], range: { x: 0, y: 0, width: 1, height: 1 }, rangeStack: [] } }));
+      focused();
+      expect(h.current!.selectedRefs()).toEqual([]);
+      act(() => h.current!.setNull!());
+      expect(staging.hasChanges).toBe(false);
+      act(() => P().onCellClicked([0, 0], { isDoubleClick: false, preventDefault: vi.fn() })); // the user takes that cell
+      expect(h.current!.selectedRefs()).toEqual([{ kind: "existing", row: 0 }]);
+      act(() => P().onGridSelectionChange(empty));
+      focused();
+      act(() => P().onKeyDown({ key: "ArrowDown", preventDefault: vi.fn(), cancel: vi.fn() })); // or moves from it
+      cursor(1);
+      expect(h.current!.selectedRefs()).toEqual([{ kind: "existing", row: 1 }]);
+      act(() => P().onGridSelectionChange({ ...empty, rows: CompactSelection.fromSingleSelection(0) }));
+      expect(h.current!.selectedRefs()).toEqual([{ kind: "existing", row: 0 }]);
+    });
+
+    it("at the very top the cursor on the first cell is no choice of the user, and whole rows stay selected", () => {
+      const h = handle();
+      render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 0, width: 4, height: 10 }, 0, 0, {}));
+      at(0);
+      act(() => void h.current!.startEdit!(31));
+      expect(P().gridSelection.current.cell).toEqual([0, 0]);
+      expect(h.current!.selectedRefs()).toEqual([]);
+      at(100);
+      act(() => P().onVisibleRegionChanged({ x: 0, y: 5, width: 4, height: 10 }, 0, 0, {}));
+      act(() => P().onGridSelectionChange({ current: undefined, columns: CompactSelection.empty(), rows: CompactSelection.fromSingleSelection(20) }));
+      act(() => void h.current!.startEdit!(31));
+      expect([...P().gridSelection.rows]).toEqual([20]);
+      expect(P().gridSelection.current).toBeUndefined();
+    });
+  });
+
   it("keeps the cursor's row and any whole-column or whole-row selection", () => {
     const h = handle();
     render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
@@ -2473,6 +2728,16 @@ describe("Go to column and the footer's column readout", () => {
     expect(sel.current.cell).toEqual([3, 12]);
     expect([...sel.columns]).toEqual([1]);
     expect([...sel.rows]).toEqual([20]);
+  });
+
+  it("Go to column keeps its cursor when the focus makes Glide put one of its own", () => {
+    const h = handle();
+    render(<ResultGrid rs={wide()} executionId="e1" handleRef={h} />);
+    act(() => P().onVisibleRegionChanged({ x: 0, y: 3, width: 4, height: 10 }, 0, 0, {}));
+    focusGrid.mockImplementationOnce(() => P().onGridSelectionChange({ current: { cell: [0, 3], range: { x: 0, y: 3, width: 1, height: 1 }, rangeStack: [] }, columns: CompactSelection.empty(), rows: CompactSelection.empty() }));
+    act(() => h.current!.goToColumn!(3));
+    expect(P().gridSelection.current.cell).toEqual([3, 3]);
+    expect(h.current!.selectedRefs()).toHaveLength(1);
   });
 
   it("an empty result scrolls to the column without placing a cursor; an unknown column does nothing", () => {

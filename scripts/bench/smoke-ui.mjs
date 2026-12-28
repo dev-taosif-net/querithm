@@ -2061,7 +2061,7 @@ try {
     await page.waitForFunction(() => document.body.innerText.includes("1 changed"), { timeout: 5_000 }).catch(() => errors.push("grid edit was not staged"));
     await sleep(300);
     await shot("03a-grid-staged");
-    // Review SQL and Discard all live in the edit row's ⋯ menu (Prod and Stage have one "Review & apply" button).
+    // Review SQL and Discard all live in the edit bar's ⋯ menu (Prod and Stage have one "Review & apply" button).
     const editMenu = async (label) => {
       await page.evaluate(() => document.querySelector('[aria-label="More edit actions"]')?.click());
       await sleep(150);
@@ -2073,9 +2073,9 @@ try {
     await shot("03b-grid-review");
     await page.evaluate(() => [...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === "Cancel")?.click());
     await sleep(200);
-    // Cancel is the edit row's one way out (no Done); with a staged change it asks first, and Keep editing keeps it.
+    // Cancel is the edit bar's one way out (no Done); with a staged change it asks first, and Keep editing keeps it.
     if (await page.evaluate(() => [...document.querySelectorAll("[data-q-panel-row] button")].some((b) => b.textContent?.trim() === "Done")))
-      errors.push("the edit row still shows a Done button");
+      errors.push("the edit bar still shows a Done button");
     await page.evaluate(() => document.querySelector("[data-q-edit-cancel]")?.click());
     await page.waitForFunction(() => document.body.innerText.includes("Discard 1 staged change to dbo.Customers?"), { timeout: 5_000 })
       .catch(() => errors.push("Cancel did not ask before discarding"));
@@ -2115,7 +2115,7 @@ try {
         for (let n = 1; n <= down; n++) await page.mouse.move(hx, hy + n * cell.h, { steps: 4 });
         await page.mouse.up();
         const filled = await page.waitForFunction((n) => document.body.innerText.includes(`${n} changed`), { timeout: 5_000 }, down).then(() => true, () => false);
-        if (!filled) errors.push(`fill handle: dragging it ${down} row(s) down did not stage "${down} changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row=tools], [data-q-panel-row=both]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+        if (!filled) errors.push(`fill handle: dragging it ${down} row(s) down did not stage "${down} changed" (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row=edit]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
         else await shot("03a2-grid-fill-handle");
         await editMenu("Discard all");
         await sleep(200);
@@ -2182,7 +2182,7 @@ try {
         await page.keyboard.press("ArrowDown");
         await page.keyboard.press("Delete");
         const staged = await page.waitForFunction(() => document.body.innerText.includes("2 changed"), { timeout: 5_000 }).then(() => true, () => false);
-        if (!staged) errors.push(`grid NULL: Delete did not stage NULL (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row=tools], [data-q-panel-row=both]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
+        if (!staged) errors.push(`grid NULL: Delete did not stage NULL (bar: ${await page.evaluate(() => document.querySelector("[data-q-panel-row=edit]")?.textContent?.replace(/\s+/g, " ").slice(0, 160) ?? "")})`);
       }
       await shot("03a3-grid-null-staged");
       await page.evaluate(() => document.querySelector('[aria-label="More edit actions"]')?.click());
@@ -3513,6 +3513,25 @@ try {
             await sleep(1500);
             await shot(`${e.shot}c-${e.key}-edited`);
             await closeDialogs();
+            // A second edit with no click on a cell: a real press of Apply took the focus, and what was typed next went
+            // nowhere (owner's report, 2026-12-28). The first Enter moved the selection to the second row.
+            const pressApply = async () => {
+              const at = await page.evaluate(() => {
+                const b = [...document.querySelectorAll("button")].find((x) => x.offsetParent && x.textContent === "Apply")?.getBoundingClientRect();
+                return b ? { x: b.left + b.width / 2, y: b.top + b.height / 2 } : null;
+              });
+              if (at) await page.mouse.click(at.x, at.y);
+              return !!at && page.waitForFunction(() => /applied/.test(document.querySelector("[data-q-edit-counts]")?.textContent ?? ""), { timeout: 10_000 }).then(() => true, () => false);
+            };
+            const typeNext = async (text) => {
+              await page.keyboard.type(text);
+              const open = await page.waitForFunction((t) => document.querySelector(".gdg-input")?.value === t, { timeout: 5_000 }, text).then(() => true, () => false);
+              if (open) await page.keyboard.press("Enter");
+              return open && page.waitForFunction(() => document.querySelector("[data-q-edit-counts]")?.textContent?.includes("1 changed"), { timeout: 5_000 }).then(() => true, () => false);
+            };
+            // The first Apply above is a click sent to the button, which moves no focus: "again" is applied with the mouse.
+            if (!(await typeNext("again")) || !(await pressApply())) errors.push(`${e.key}: a second edit was not staged and applied`);
+            else if (!(await typeNext("third")) || !(await pressApply())) errors.push(`${e.key}: an edit typed right after Apply was pressed, with no click on a cell, was not staged and applied`);
             // The bridge works on its own copy of the picked file: read the value back through Querithm (the grid's row count).
             const rowsOf = async (sql, n, what) => {
               await page.click(".monaco-editor .view-lines");
@@ -3523,7 +3542,7 @@ try {
               const ok = await page.waitForFunction((k) => new RegExp(`\\b${k} rows\\b`).test(document.body.innerText), { timeout: 15_000 }, n).then(() => true, () => false);
               if (!ok) errors.push(`${e.key}: ${what}`);
             };
-            await rowsOf("SELECT * FROM t WHERE v = 'edited';", 1, "the applied edit is not in the database");
+            await rowsOf("SELECT * FROM t WHERE v IN ('edited', 'third');", 2, "the applied edits are not in the database");
             const csv = path.join(out, `smoke_import_${e.key}.csv`);
             writeFileSync(csv, "id,name,amount,born\n1,Alpha,1.50,2026-10-21\n2,Beta,2.25,2026-10-22\n3,Gamma,,\n");
             await importOnActiveTab(e.key, csv, () => "3");

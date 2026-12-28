@@ -328,8 +328,13 @@ describe("Stacked", () => {
     expect(useTabs.getState().tabs.tab1.resultIndex ?? 0).toBe(0);
     expect(toast).toHaveBeenCalledWith("info", "Apply or discard the staged changes to switch result sets");
     expect(sections()[1].querySelector(".cursor-not-allowed")).toBeTruthy();
-    // The layout switch is gone while editing: the edit row replaces the tools.
-    expect(switchGroup()).toBeNull();
+    // Neither may "Show alone" of the other set take the staged one off the screen; of the set itself it may.
+    expect(document.querySelector('[aria-label="Show result set 2 alone"]')!.getAttribute("title")).toBe("Apply or discard the staged changes to switch result sets");
+    expect(document.querySelector('[aria-label="Show result set 1 alone"]')!.getAttribute("aria-disabled")).toBeNull();
+    // The layout switch stays while editing; the staged change and edit mode come along to the other layout.
+    fireEvent.click(within(switchGroup()!).getByRole("button", { name: /^Tabs/ }));
+    await waitFor(() => expect(layoutAttr()).toBe("tabs"));
+    expect(document.querySelector("[data-q-edit-counts]")!.textContent).toMatch(/^1 new/);
   });
 
   it("Ctrl+click on a chip compares two sets beside each other, as in Tabs; stopping returns to the stack", async () => {
@@ -471,13 +476,41 @@ describe("pins, maximize and Export all", () => {
     await waitFor(() => expect(layoutAttr()).toBe("stacked"));
   });
 
+  it("a pinned set of an older run is exported without the shown run's unsaved changes; the shown set and all sets name them", async () => {
+    setup(2, "stacked", { edits: { 0: editInfo() } });
+    registerExecution("e0", ordersSet(0));
+    useExecutions.setState((s) => ({ views: { ...s.views, e0: view("e0") } }));
+    useTabs.getState().update("tab1", { executions: ["e0", "e1"], pins: [{ executionId: "e0", resultIndex: 0 }] });
+    render(<LivePanel />);
+    await waitFor(() => expect(screen.getAllByTestId("grid").length).toBeGreaterThan(1));
+    act(() => void stagingFor("e1", executionData.get("e1")!.resultSets[0], "mssql")!.addRow());
+    const [pinned, own] = screen.getAllByRole("button", { name: "Export result set 1" });
+    toast.mockClear();
+    vi.mocked(exportResultSet).mockResolvedValue(true as never);
+    try {
+      fireEvent.click(pinned);
+      fireEvent.click(screen.getByRole("menuitem", { name: "CSV" }));
+      await act(async () => {});
+      expect(vi.mocked(exportResultSet).mock.lastCall![0]).toBe(executionData.get("e0")!.resultSets[0]);
+      expect(toast).not.toHaveBeenCalled();
+      fireEvent.click(own);
+      fireEvent.click(screen.getByRole("menuitem", { name: "CSV" }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith("warn", "1 unsaved change is not in the file."));
+    } finally {
+      vi.mocked(exportResultSet).mockResolvedValue(undefined as never);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Export" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^All 2 result sets/ }));
+    expect(exportAll).toHaveBeenLastCalledWith(executionData.get("e1")!.resultSets, "xlsx", "orders", "1 unsaved change is not in the file.");
+  });
+
   it("Export offers every result set in one file; one set offers no such entry", async () => {
     setup(3);
     render(<LivePanel />);
     await screen.findByTestId("grid");
     fireEvent.click(screen.getByRole("button", { name: /^Export/ }));
     fireEvent.click(screen.getByRole("menuitem", { name: "All 3 result sets: Excel (.xlsx), a sheet per result set" }));
-    expect(exportAll).toHaveBeenCalledWith(executionData.get("e1")!.resultSets, "xlsx", "orders");
+    expect(exportAll).toHaveBeenCalledWith(executionData.get("e1")!.resultSets, "xlsx", "orders", undefined);
     cleanup();
     executionData.clear();
     setup(1);

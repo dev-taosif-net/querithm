@@ -7,6 +7,7 @@ import { setBottomTab } from "../app/actions";
 import { executionData } from "./model";
 import { ledgerItems, previousRun, runErrors, stepLedger } from "./ledger";
 import { revealEditorLine } from "./reveal";
+import { hasStagedShown, heldByStaged } from "./resultViews";
 
 function itemsOf(tabId: string) {
   const t = useTabs.getState().tabs[tabId];
@@ -22,12 +23,12 @@ export function stepOutput(tabId: string, delta: 1 | -1) {
   const { t, items } = itemsOf(tabId);
   if (!t) return;
   const patch = stepLedger(items, t, delta);
-  if (patch) useTabs.getState().update(tabId, patch);
+  if (patch && !heldByStaged(tabId, "switch result sets")) useTabs.getState().update(tabId, patch);
 }
 
 /**
  * F4 / Shift+F4: the editor moves to the next (previous) error line of the shown run after (before) the cursor,
- * wrapping around, and the ledger shows that error. A run without errors says so.
+ * wrapping around, and the ledger shows that error (staged changes stay on screen instead). A run without errors says so.
  */
 export function stepError(tabId: string, delta: 1 | -1) {
   const t = useTabs.getState().tabs[tabId];
@@ -40,7 +41,7 @@ export function stepError(tabId: string, delta: 1 | -1) {
   const at = editorForTab(tabId)?.getPosition()?.lineNumber ?? 0;
   const sorted = [...errors].sort((a, b) => a.m.editorLine! - b.m.editorLine!);
   const next = delta > 0 ? (sorted.find((e) => e.m.editorLine! > at) ?? sorted[0]) : ([...sorted].reverse().find((e) => e.m.editorLine! < at) ?? sorted[sorted.length - 1]);
-  useTabs.getState().update(tabId, { ledgerError: next.i, bottomOpen: true });
+  useTabs.getState().update(tabId, hasStagedShown(tabId) ? { bottomOpen: true } : { ledgerError: next.i, bottomOpen: true });
   revealEditorLine(tabId, next.m.editorLine, next.m.editorColumn);
 }
 
@@ -60,6 +61,7 @@ export function compareNext(tabId: string) {
   const prev = previousRun(t, id);
   const target = other ? { executionId: id, resultIndex: other.index } : prev && executionData.get(prev)?.byIndex(shown) ? { executionId: prev, resultIndex: shown } : undefined;
   if (!target) return toast("info", "Nothing to compare with: run a query that returns two result sets, or run this one again.");
+  if (heldByStaged(tabId, "compare")) return;
   useTabs.getState().update(tabId, { compare: target, ledgerError: undefined });
   setBottomTab(tabId, "results");
 }

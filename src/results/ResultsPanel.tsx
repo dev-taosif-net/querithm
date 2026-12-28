@@ -1,6 +1,6 @@
 // The Results view of the bottom panel (§12 bottom panel): the statement ledger and the tools on one 28 px row, the
 // notice line, the grid (or chart, error card, run summary, comparison) and a 22 px footer about the shown result set.
-import { BusyButtonContent, BusySpinner, LoadingStatus, useShowAfter } from "../app/LoadingStatus";
+import { LoadingStatus } from "../app/LoadingStatus";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { TabState } from "../store/tabs";
@@ -15,13 +15,15 @@ import { selectedColumns } from "./gridMemory";
 import { setBottomTab } from "../app/actions";
 import { ask, toast } from "../store/ui";
 import { useDismiss } from "../app/dismiss";
-import { envColor, envLabel, useProfiles } from "../store/profiles";
+import { envLabel, useProfiles } from "../store/profiles";
 import { knownEngine } from "../engines";
 import { stagings, type GridStaging } from "./staging";
-import { applyChanges, duplicateRows, scheduleTokens, stagingFor } from "./gridEdit";
-import { setChartSpec, setResultChart } from "./resultViews";
+import { applyChanges, scheduleTokens, stagingFor } from "./gridEdit";
+import { EditBar } from "./EditBar";
+import { EDIT_BAR_PX, EditBarMotion } from "./editBarMotion";
+import { heldWhy, setChartSpec, setResultChart } from "./resultViews";
 import type { ChartSpec } from "../charts/chartSpec";
-import { Icon, type IconName } from "../app/icons";
+import { Icon } from "../app/icons";
 import type { MenuEntry } from "../app/ToolbarMenu";
 import { Chips, MenuButton, PanelFooter, PanelIconButton, PanelRow, Seg, SplitButton, useChipModels, usePanelWidth, type ChipModel } from "../app/panelKit";
 import { isFinal, isLatestRun, ledgerItems, lineOf, previousRun, selectPatch, selectedItem, type LedgerItem } from "./ledger";
@@ -138,6 +140,8 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   useThrottledVersion(shown ? rs : undefined);
   const latest = isLatestRun(tab);
   const width = usePanelWidth();
+  const env = useProfiles((st) => st.profiles.find((x) => x.id === tab.profileId)?.environment);
+  const envWord = env ? envLabel[env].toUpperCase() : "";
 
   const [filter, setFilter] = useState("");
   const [stats, setStats] = useState<SelectionStats | null>(null);
@@ -263,9 +267,50 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     return () => clearTimeout(t);
   }, [filter, rs]);
 
+  const lockedWhy = editable?.hasChanges ? heldWhy("switch result sets") : undefined;
+
+  // Edit mode's own bar comes in below the toolbar and goes out again (editBarMotion.ts). Only Edit and Cancel move it:
+  // edit mode that ends another way (another set, a new run) leaves with the grid it belonged to.
+  const [motion] = useState(() => new EditBarMotion(resultsRoot));
+  const editOn = !!staging && shown;
+  useLayoutEffect(() => motion.after(editOn), [motion, editOn]);
+  useEffect(() => motion.cleanup, [motion]);
+  // A comparison is away while editing and comes back afterwards: neither way does one grid fill the panel.
+  const oneGrid = layout === "tabs" && !compareRs;
+  const startEdit = () => {
+    if (!editable) return;
+    editable.written = 0;
+    // The grid takes the focus: the next key edits the cell, with no click on it first.
+    const hold = handle.current?.startEdit?.(EDIT_BAR_PX) ?? false;
+    motion.before(true, { single: oneGrid, hold });
+    setEditKey(key);
+  };
+  /** Cancel, or Edit pressed again: staged changes are discarded only after the user agrees (Keep editing is the default). */
+  const leaveEdit = async () => {
+    if (!staging || staging.busy) return;
+    if (staging.hasChanges) {
+      // The question gives the focus back to where it was: to the grid, so that Keep editing means the next key edits.
+      handle.current?.focus?.();
+      const c = staging.counts;
+      const parts = [c.updates && `${c.updates} changed`, c.inserts && `${c.inserts} new`, c.deletes && `${c.deletes} deleted`].filter(Boolean).join(" · ");
+      const ok = await ask<boolean>((resolve) => ({
+        kind: "confirm", danger: true, title: `Discard ${plural(c.updates + c.inserts + c.deletes, "staged change")} to ${staging.edit.schema}.${staging.edit.table}?`,
+        body: `${parts}. Nothing has been written to the database yet.`, ok: "Discard and leave", cancel: "Keep editing", resolve,
+      }));
+      if (!ok || staging.busy) return;
+    }
+    motion.before(false, { single: oneGrid, hold: true });
+    staging.discardAll();
+    setEditKey(null);
+    // Back to the button that began it, in this panel (another editor group may show results too).
+    requestAnimationFrame(() => resultsRoot.current?.querySelector<HTMLElement>("[data-q-edit-toggle]")?.focus());
+  };
+
   const select = (k: string, e: { ctrl: boolean }) => {
     const it = items.find((i) => i.key === k);
     if (!it) return;
+    // Staged changes hold the panel on their set, however another one is asked for (a chip, the list, the error pin).
+    if (lockedWhy) return void (it !== item && toast("info", lockedWhy));
     // Ctrl+click a second result set: show it beside the shown one (compare).
     if (e.ctrl && it.kind === "set" && rs && it.resultIndex !== rs.index && executionId) {
       useTabs.getState().update(tab.id, { compare: { executionId, resultIndex: it.resultIndex } });
@@ -277,31 +322,63 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   if (!view) return <Empty text="Run a query (F5 or Ctrl+Enter) to see results here." />;
   if (view.released && !data) return <Empty text={RESULT_CLEARED_TEXT} />;
 
+  /** What an Apply wrote stays in the read-only grid. A comparison reads the runs' own rows, so its grids show those. */
+  const writtenIn = (of: string) => {
+    const st = stagings.get(of);
+    return st?.hasWritten ? st : undefined;
+  };
   const selectPane = (pane: PaneModel) => pane.current && useTabs.getState().update(tab.id, { resultIndex: pane.rs.index, ledgerError: undefined });
   const pinToggle = (id: string, i: number) => {
     const why = pinUnavailable(chosen) ?? togglePin(tab.id, { executionId: id, resultIndex: i });
     if (why) toast("info", `${why}.`);
   };
+  /** Export writes the rows as the server sent them: said wherever a set with staged or applied changes is exported. */
+  const unsavedNote = (of: readonly ArrowResultSet[], run = executionId): string | undefined => {
+    let n = 0, changed = 0, added = 0;
+    for (const s of of) {
+      const st = stagings.get(`${run}:${s.index}`);
+      if (!st) continue;
+      const c = st.counts;
+      n += c.updates + c.inserts + c.deletes;
+      changed += st.writtenRows.changed;
+      added += st.writtenRows.added;
+    }
+    const lacks = [
+      n ? `${plural(n, "unsaved change")} ${n === 1 ? "is" : "are"} not in the file` : "",
+      changed ? `${plural(changed, "row")} that Apply changed or deleted ${changed === 1 ? "is" : "are"} in the file as before` : "",
+      added ? `${plural(added, "row")} that Apply added ${added === 1 ? "is" : "are"} not in the file` : "",
+      changed || added ? "Run the query again to export them as they are now" : "",
+    ].filter(Boolean);
+    return lacks.length ? lacks.join(". ") : undefined;
+  };
   const exportName = (i: number) => `${tab.title.replace(/\.sql$/, "")}-result${i + 1}`;
-  const runExport = (s: ArrowResultSet, f: (typeof exportFormats)[number]["format"], columns?: number[]) => {
+  const runExport = (s: ArrowResultSet, run: string | undefined, f: (typeof exportFormats)[number]["format"], columns?: number[]) => {
     const name = exportName(s.index);
+    const unsaved = unsavedNote([s], run); // as it is when the rows are read, not when the file was chosen
     void (columns ? exportResultSet(s, f, name, columns) : exportResultSet(s, f, name))
-      .then((saved) => saved && s.truncated && toast("warn", `Exported the first ${fmt(s.rowCount)} rows: the row limit cut this result set. Fetch all rows to export everything.`))
+      .then((saved) => {
+        if (!saved) return;
+        const lacks = [
+          s.truncated ? `Exported the first ${fmt(s.rowCount)} rows: the row limit cut this result set. Fetch all rows to export everything.` : "",
+          unsaved ? `${unsaved}.` : "",
+        ].filter(Boolean);
+        if (lacks.length) toast("warn", lacks.join(" "));
+      })
       .catch((e) => toast("error", String(e)));
   };
   /**
    * A set's Export entries: every column, then — when whole columns are selected in its grid and the grid (not the chart)
    * is shown — the same formats for the selected columns only, in grid order. Read when the menu opens, so selecting
    * columns renders nothing here. A cell range adds no entries (owner's decision 3, 2026-12-22). `grid`: the set's grid is
-   * on screen, so the selection is one the user sees.
+   * on screen, so the selection is one the user sees. `run`: the set's own run (a pinned set can be an older one's).
    */
-  const exportItems = (s: ArrowResultSet, grid: boolean): MenuEntry[] => {
-    const full: MenuEntry[] = exportFormats.map(({ format: f, label }) => ({ label, run: () => runExport(s, f) }));
+  const exportItems = (s: ArrowResultSet, grid: boolean, run = executionId): MenuEntry[] => {
+    const full: MenuEntry[] = exportFormats.map(({ format: f, label }) => ({ label, run: () => runExport(s, run, f) }));
     const cols = grid ? selectedColumns(s) : [];
     // Every column selected: the entries would write the same files as the full ones.
     if (!cols.length || cols.length === s.columns.length) return full;
     const { lead, title } = selectedExportText(s, cols);
-    return [...full, "sep", ...exportFormats.map(({ format: f, label }) => ({ label: `${lead}: ${label}`, title, run: () => runExport(s, f, cols) }))];
+    return [...full, "sep", ...exportFormats.map(({ format: f, label }) => ({ label: `${lead}: ${label}`, title, run: () => runExport(s, run, f, cols) }))];
   };
   /** Whether a pane shows its set as a chart (the selected pane follows the tools' Grid / Chart switch). */
   const paneAsChart = (p: PaneModel, selected: boolean) => (selected ? chartOn : (p.current ? tab.charts?.[p.rs.index] : undefined)?.view === "chart");
@@ -309,7 +386,11 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
     "sep" as const,
     ...exportAllFormats.map(({ format: f, label }) => ({
       label: `All ${sets.length} result sets: ${label}`,
-      run: () => void exportAllResultSets(sets, f, tab.title.replace(/\.sql$/, "")).catch((e) => toast("error", String(e))),
+      title: unsavedNote(sets),
+      run: () => {
+        const unsaved = unsavedNote(sets);
+        void exportAllResultSets(sets, f, tab.title.replace(/\.sql$/, ""), unsaved && `${unsaved}.`).catch((e) => toast("error", String(e)));
+      },
     })),
   ];
 
@@ -356,7 +437,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       { label: "Show", run: () => select(k, { ctrl: false }) },
       {
         label: "Compare with the shown result set", hint: "Ctrl+click",
-        unavailable: !rs || it.resultIndex === rs.index ? "Pick another result set: this one is shown" : undefined,
+        unavailable: !rs || it.resultIndex === rs.index ? "Pick another result set: this one is shown" : lockedWhy,
         run: () => executionId && useTabs.getState().update(tab.id, { compare: { executionId, resultIndex: it.resultIndex } }),
       },
       {
@@ -365,12 +446,10 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         run: () => executionId && pinToggle(executionId, it.resultIndex),
       },
       ...(chosen !== "tabs" && multi
-        ? [{ label: "Show alone (maximize)", run: () => useTabs.getState().update(tab.id, { resultIndex: it.resultIndex, ledgerError: undefined, resultMaximized: true }) }]
+        ? [{ label: "Show alone (maximize)", unavailable: it.resultIndex === rs?.index ? undefined : lockedWhy, run: () => useTabs.getState().update(tab.id, { resultIndex: it.resultIndex, ledgerError: undefined, resultMaximized: true }) }]
         : []),
     ];
   };
-
-  const lockedWhy = editable?.hasChanges ? "Apply or discard the staged changes to switch result sets" : undefined;
 
   /** What a pane shows: the selected set gets the tools' grid handle, staging and statistics; the others are views. */
   const renderBody = (p: PaneModel, selected: boolean) => {
@@ -395,6 +474,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
             onApply: staging ? () => void applyChanges(tab.id, executionId!, staging) : undefined,
             onStatsChange: setStats, onViewCell, visibleColumns: visibleCols,
           } : {})}
+          written={other ? undefined : writtenIn(p.key)}
           tone={other ? (r, c) => (differs(p.rs, other, r, c) ? "changed" : null) : undefined}
         />
         {!p.rs.complete && p.rs.rowCount === 0 && <div className="absolute inset-0 z-10 flex items-center justify-center pointer-events-none"><LoadingStatus label="Waiting for rows…" startedAt={view.startedAt} /></div>}
@@ -410,9 +490,9 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       <>
         <PanelIconButton icon="pin" label={pinned ? `Unpin result set ${n}` : `Pin result set ${n} (stays on screen across runs)`} pressed={pinned} onClick={() => pinToggle(p.executionId, p.rs.index)} />
         {p.current && (
-          <PanelIconButton icon="maximize" label={`Show result set ${n} alone`} onClick={() => useTabs.getState().update(tab.id, { resultIndex: p.rs.index, ledgerError: undefined, resultMaximized: true })} />
+          <PanelIconButton icon="maximize" label={`Show result set ${n} alone`} disabled={p.key === key ? undefined : lockedWhy} onClick={() => useTabs.getState().update(tab.id, { resultIndex: p.rs.index, ledgerError: undefined, resultMaximized: true })} />
         )}
-        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, gridShown && !paneAsChart(p, p.key === key))} />
+        <MenuButton label={`Export result set ${n}`} title={`Export result set ${n}`} icon="download" className="!h-[20px] !px-1" items={() => exportItems(p.rs, gridShown && !paneAsChart(p, p.key === key), p.executionId)} />
       </>
     );
   };
@@ -474,8 +554,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
 
   // The layout switch (only with two or more sets to lay out), side by side's Differences and Restore for a
   // maximized set. They lead the row, left of Grid / Chart, so they stay put while the tools after them come and
-  // go (Copy, Filter and Edit hide for a chart). Hidden while editing: the edit row replaces the tools, and the
-  // ledger is locked anyway.
+  // go (Copy, Filter and Edit hide for a chart).
   const layoutTools = multi ? (
     <>
       <Seg
@@ -511,12 +590,8 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
   // Go to column's label shows only on a wide row without the layout tools: beside them it pushed the result set chips
   // out of view (side by side at 1440 px, smoke layout check).
   const gotoLabel = width === "wide" && !layoutTools;
-  const tools = rs && staging ? (
-    <EditTools
-      tabId={tab.id} executionId={executionId!} rs={rs} staging={staging} handle={handle} filterBox={filterBox} onDone={() => setEditKey(null)}
-      goto={canGoto ? { keys: gotoKeys.shown, open: () => openGoto() } : undefined}
-    />
-  ) : rs ? (
+  // The same tools in the same places while editing: the edit tools come in a bar of their own below (EditBar).
+  const tools = rs ? (
     <>
       {layoutTools && <>{layoutTools}<span aria-hidden className="w-px h-4 bg-line shrink-0" /></>}
       <Seg
@@ -549,7 +624,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
           {gotoLabel && gotoKeys.shown && <kbd aria-hidden className="text-[10px] text-muted font-sans">{gotoKeys.shown}</kbd>}
         </button>
       )}
-      {!chartOn && <EditButton editable={!!editable} checking={checking} why={readOnly} onEdit={() => setEditKey(key)} compact={width === "narrow"} />}
+      {!chartOn && <EditButton editable={!!editable} checking={checking} why={readOnly} editing={!!staging} busy={!!staging?.busy} onEdit={staging ? () => void leaveEdit() : startEdit} onRepeat={() => handle.current?.focus?.()} compact={width === "narrow"} />}
       <span aria-hidden className="w-px h-4 bg-line shrink-0" />
       {!chartOn && width !== "narrow" && (
         <SplitButton
@@ -563,7 +638,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       )}
       <MenuButton
         label={chartOn ? "Export rows" : "Export"}
-        title="Save all rows as a file"
+        title={["Save all rows as a file", unsavedNote([rs])].filter(Boolean).join(". ")}
         icon="download"
         items={() => [
           ...(width === "narrow" && !chartOn
@@ -590,10 +665,14 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
         useTabs.getState().update(tab.id, { resultMaximized: undefined });
       }}
     >
-      <PanelRow label="Result tools" ledger={ledger} tools={tools} fill={!!staging} keepTools={sets.length > 0} />
-      {staging && <EnvRule profileId={tab.profileId} />}
-      <RunNotice tab={tab} view={view} data={data} />
-      <div key={executionId ?? "empty"} className="flex-1 min-h-0 flex">
+      <PanelRow label="Result tools" ledger={ledger} tools={tools} keepTools={sets.length > 0} />
+      {/* Always mounted and filled when edit mode begins, so a screen reader hears it. */}
+      <span role="status" className="sr-only" data-q-edit-status>{staging ? `Editing ${staging.edit.schema}.${staging.edit.table}${envWord ? ` on ${envWord}` : ""}` : ""}</span>
+      {/* The picture that lies over the grid while the edit bar moves (editBarMotion.ts fills and empties it). */}
+      <div aria-hidden className="relative h-0 z-[1] pointer-events-none" data-q-edit-stage />
+      {staging && rs && <EditBar tabId={tab.id} executionId={executionId!} rs={rs} staging={staging} handle={handle} onCancel={() => void leaveEdit()} />}
+      <div className="shrink-0 bg-bg" data-q-results-notice><RunNotice tab={tab} view={view} data={data} /></div>
+      <div key={executionId ?? "empty"} className="flex-1 min-h-0 flex" data-q-results-body>
         {!shown ? (
           // Scroll, selection and column widths live with the result set (ResultGrid's gridViews) and come back on show.
           <div className="flex-1" data-q-results-parked />
@@ -627,6 +706,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
                     onApply={staging ? () => void applyChanges(tab.id, executionId!, staging) : undefined}
                     onStatsChange={setStats}
                     onViewCell={onViewCell}
+                    written={comparing ? undefined : writtenIn(key!)}
                     visibleColumns={visibleCols}
                     tone={comparing ? (r, c) => (differs(rs, compareRs!, r, c) ? "changed" : null) : undefined}
                   />
@@ -652,6 +732,7 @@ export function ResultsPanel({ tab }: { tab: TabState }) {
       </div>
       <ResultsFooter
         rs={rs} item={item} view={view} stats={stats} staging={staging} comparing={comparing ? compareRs : sideOther} readOnly={chartOn ? undefined : readOnly} refused={refused}
+        added={key && !chartOn ? writtenIn(key)?.writtenRows.added : undefined}
         readout={canGoto && rs ? (
           <ColumnReadout
             store={visibleCols} owner={rs} total={rs.columns.length} open={!!gotoBox} keys={gotoKeys.shown} buttonRef={readoutButton}
@@ -686,19 +767,19 @@ function compareCaption(tab: TabState, rs: ArrowResultSet): string {
   return `${run} · result set ${rs.index + 1} · ${rowsText(rs.rowCount)} · read-only`;
 }
 
+/** The same elements with and without a caption: a comparison that ends (Edit) or comes back never remounts the shown grid. */
 function Pane({ caption, active, onClose, children }: { caption?: string; active?: boolean; onClose?: () => void; children: ReactNode }) {
-  if (!caption) return <>{children}</>;
   return (
-    <div className={`flex-1 min-w-0 flex flex-col ${onClose ? "q-side-panel-in border-l-2 border-line" : ""}`} data-q-compare-pane={onClose ? "other" : "shown"}>
-      <div className={`h-[20px] px-2 flex items-center gap-2 text-[11px] text-muted bg-panel border-b border-line shrink-0 ${active ? "shadow-[inset_0_2px_0_var(--q-accent)]" : ""}`}>
+    <div className={`flex-1 min-w-0 flex flex-col ${onClose ? "q-side-panel-in border-l-2 border-line" : ""}`} data-q-compare-pane={caption ? (onClose ? "other" : "shown") : undefined}>
+      {caption && <div className={`h-[20px] px-2 flex items-center gap-2 text-[11px] text-muted bg-panel border-b border-line shrink-0 ${active ? "shadow-[inset_0_2px_0_var(--q-accent)]" : ""}`}>
         <span className="truncate">{caption}</span>
         {onClose && (
           <button type="button" className="q-icon-btn ml-auto w-4 h-4" aria-label="Stop comparing" title="Stop comparing" onClick={onClose}>
             <Icon name="close" size={11} strokeWidth={2} />
           </button>
         )}
-      </div>
-      <div className="flex-1 min-h-0 relative flex">{children}</div>
+      </div>}
+      <div className="flex-1 min-h-0 min-w-0 relative flex">{children}</div>
     </div>
   );
 }
@@ -783,12 +864,14 @@ function RunSummary({ tab, view }: { tab: TabState; view: ExecutionView }) {
   );
 }
 
-function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, refused, readout }: {
+function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, refused, added, readout }: {
   rs: ArrowResultSet | undefined; item: LedgerItem | undefined; view: ExecutionView; stats: SelectionStats | null; staging?: GridStaging; comparing?: ArrowResultSet;
   /** Why the shown set cannot be edited (or that it is being checked): said in words, not only on the lock's tooltip. */
   readOnly?: string;
   /** Why the staged changes can only be discarded: the set became read-only after they were made. */
   refused?: string;
+  /** Rows an Apply added, which the read-only grid shows below the run's own. */
+  added?: number;
   /** "Cols a–b of N" (a grid is shown): replaces the column count and opens Go to column. */
   readout?: ReactNode;
 }) {
@@ -805,7 +888,7 @@ function ResultsFooter({ rs, item, view, stats, staging, comparing, readOnly, re
   let left: ReactNode = (
     <>
       <span className="truncate" title={`Arrow stream · ${rs.batches.length} batch${rs.batches.length === 1 ? "" : "es"} · ${rs.columns.length} columns`}>
-        Result set {rs.index + 1} · {shown !== rs.rowCount ? `${fmt(shown)} of ` : ""}{rowsText(rs.rowCount)} · {readout ?? `${rs.columns.length} ${rs.columns.length === 1 ? "column" : "columns"}`}{state}
+        Result set {rs.index + 1} · {shown !== rs.rowCount ? `${fmt(shown)} of ` : ""}{rowsText(rs.rowCount)}{added ? ` + ${fmt(added)} added by Apply` : ""} · {readout ?? `${rs.columns.length} ${rs.columns.length === 1 ? "column" : "columns"}`}{state}
       </span>
       {/* The reason gives way first when the footer is narrow; its tooltip always has all of it. */}
       {readOnly && <span className="truncate min-w-0 shrink-[99]" title={readOnly} data-q-edit-note>· {readOnly}</span>}
@@ -881,14 +964,21 @@ export const EDIT_CHECKING = "Checking whether these rows can be edited: reading
 /**
  * Edit / Read-only in the same place: an uneditable set says why (the edit rule teaches itself) — on hover, to a screen
  * reader, and as a notification when the lock is clicked, so the reason is one click away for anyone who looks for Edit.
- * While the verdict is being checked against freshly read metadata the place says so, and becomes Edit by itself.
+ * While the verdict is being checked against freshly read metadata the place says so, and becomes Edit by itself. In edit
+ * mode it stays, pressed: pressing it again is Cancel.
  */
-function EditButton({ editable, checking, why, onEdit, compact }: {
-  editable: boolean; checking: boolean; why?: string; onEdit: () => void; compact: boolean;
+function EditButton({ editable, checking, why, editing, busy, onEdit, onRepeat, compact }: {
+  editable: boolean; checking: boolean; why?: string; editing: boolean; busy: boolean; onEdit: () => void; /** The second click of a double-click while editing. */ onRepeat: () => void; compact: boolean;
 }) {
   if (editable) {
     return (
-      <button type="button" className="q-btn h-[22px] px-2 shrink-0" data-q-edit-toggle aria-label={compact ? "Edit the rows" : undefined} title="Edit the rows of this table" onClick={onEdit}>
+      <button
+        type="button" className={`q-btn h-[22px] px-2 shrink-0 ${editing ? "!border-accent !bg-row-sel" : ""}`} data-q-edit-toggle
+        aria-pressed={editing} aria-disabled={busy || undefined} aria-label={compact ? "Edit the rows" : undefined}
+        title={busy ? "Wait for Apply to finish" : editing ? "Leave edit mode" : "Edit the rows of this table"}
+        // The second click of a double-click closes nothing the first one opened; its press took the focus, though.
+        onClick={(e) => !busy && (e.detail < 2 ? onEdit() : editing && onRepeat())}
+      >
         <Icon name="edit" size={13} strokeWidth={2} />
         {!compact && "Edit"}
       </button>
@@ -922,188 +1012,6 @@ export function readOnlyWhy(rs: Pick<ArrowResultSet, "interrupted">, latest: boo
   // No verdict came with the result set (the sidecar always sends one for a query's rows): say what is known, not a guess
   // about the query.
   return "Read-only: no edit information came with this result — run the query again";
-}
-
-/** A text button of the edit row: always in its place; unavailable ones stay focusable and say why (aria-disabled). */
-function EditAction({ label, icon, title, disabled, onClick, className = "", minWidth, compact, busy, busyLabel, ...data }: {
-  label: string; icon?: IconName; title: string; disabled?: string | false; onClick: () => void; className?: string; minWidth?: number; compact?: boolean; busy?: boolean; busyLabel?: string;
-  [k: `data-${string}`]: string | undefined;
-}) {
-  return (
-    <button
-      type="button"
-      className={`q-btn h-[22px] px-2 shrink-0 justify-center ${className}`}
-      style={minWidth ? { minWidth } : undefined}
-      aria-disabled={disabled ? true : undefined}
-      aria-busy={busy || undefined}
-      aria-label={compact && icon ? label : undefined}
-      title={disabled || title}
-      onClick={() => !disabled && onClick()}
-      {...data}
-    >
-      {icon && <Icon name={icon} size={12} strokeWidth={2} />}
-      {busyLabel ? <BusyButtonContent busy={!!busy} label={label} busyLabel={busyLabel} /> : !(compact && icon) && label}
-    </button>
-  );
-}
-
-/** After leaving edit mode the Edit button is where focus belongs (the button that had it is gone). */
-function focusEditToggle() {
-  requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-q-edit-toggle]")?.focus());
-}
-
-/** The 3 px environment rule under the row while editing: the environment's color, its word in the pill beside. */
-function EnvRule({ profileId }: { profileId?: string }) {
-  const profile = useProfiles((s) => s.profiles.find((p) => p.id === profileId));
-  return <div aria-hidden className="h-[3px] shrink-0" style={{ background: envColor(profile) }} data-q-env-rule />;
-}
-
-/** Edit mode replaces the tool row (no extra height) and keeps the filter, which is how people find the row to change. */
-function EditTools({ tabId, executionId, rs, staging, handle, filterBox, onDone, goto }: {
-  tabId: string; executionId: string; rs: ArrowResultSet; staging: GridStaging; handle: React.MutableRefObject<ResultGridHandle | null>; filterBox: ReactNode; onDone: () => void;
-  /** Go to column from the ⋯ menu (the edit row has no room for its button): its shortcut as shown, and the opener. */
-  goto?: { keys: string; open: () => void };
-}) {
-  useSyncExternalStore(staging.subscribe, staging.getVersion);
-  const width = usePanelWidth();
-  const compact = width === "narrow";
-  // Review SQL runs inside an Apply (staging.busy); this also covers the moment before applyChanges marks it busy.
-  const [reviewing, setReviewing] = useState(false);
-  // Only the review's first read (the SQL from the server) says so: the dialog that follows is the user's own wait.
-  const [preparing, setPreparing] = useState(false);
-  const preparingShown = useShowAfter(preparing);
-  const busy = staging.busy || reviewing;
-  const profile = useProfiles((s) => s.profiles.find((p) => p.id === useTabs.getState().tabs[tabId]?.profileId));
-  const env = profile?.environment;
-  // Prod and staging always show the SQL first (the sidecar's ProdWrite guard still decides).
-  const reviewFirst = env === "prod" || env === "staging";
-  const c = staging.counts;
-  const any = staging.hasChanges;
-  const problems = any ? staging.problems().length : 0;
-  const total = c.updates + c.inserts + c.deletes;
-  const selected = () => handle.current?.selectedRefs() ?? [];
-  const word = env ? envLabel[env].toUpperCase() : "";
-  const table = `${staging.edit.schema}.${staging.edit.table}`;
-  const WAIT = "Wait for Apply to finish";
-  const loading = rs.complete ? undefined : "Wait for all rows to arrive";
-  const insertBlocked = busy ? WAIT : loading ?? (staging.canInsert ? undefined : staging.edit.insertBlockedReason ?? "Rows cannot be added to this table");
-  const applyBlocked = busy ? WAIT
-    : staging.outcomeUnknown ? "The last Apply may have been written already — run the query again before applying"
-    : !any ? "Nothing to apply"
-    : problems > 0 ? `Fix ${plural(problems, "invalid value")} first (marked red)`
-    : undefined;
-  const leave = () => {
-    onDone();
-    focusEditToggle();
-  };
-  /** Cancel: leave edit mode; staged changes are discarded only after the user agrees (Keep editing is the default). */
-  const cancel = async () => {
-    if (!staging.hasChanges) return leave();
-    const parts = [c.updates && `${c.updates} changed`, c.inserts && `${c.inserts} new`, c.deletes && `${c.deletes} deleted`].filter(Boolean).join(" · ");
-    const ok = await ask<boolean>((resolve) => ({
-      kind: "confirm", danger: true, title: `Discard ${plural(total, "staged change")} to ${table}?`,
-      body: `${parts}. Nothing has been written to the database yet.`, ok: "Discard and leave", cancel: "Keep editing", resolve,
-    }));
-    if (!ok || staging.busy) return;
-    staging.discardAll();
-    leave();
-  };
-  const duplicate = () => {
-    const rows = selected();
-    if (!rows.length) return toast("info", "Select the rows to duplicate first (click a row number).");
-    const made = duplicateRows(staging, rows);
-    if (made.length) handle.current?.revealRow?.({ kind: "inserted", index: made[0] });
-  };
-  const remove = () => {
-    const rows = selected();
-    if (!rows.length) return toast("info", "Select the rows to delete first (click a row number).");
-    staging.toggleDelete(rows);
-  };
-  return (
-    <>
-      {env && (
-        <span className={`h-[18px] px-1.5 rounded flex items-center gap-1 text-[10px] font-bold tracking-wide shrink-0 ${env === "prod" ? "bg-err-solid text-white" : "border border-line-strong text-fg"}`}>
-          {env === "prod" && <Icon name="shield" size={10} strokeWidth={2.5} />}
-          {word}
-        </span>
-      )}
-      {width !== "narrow" && (
-        <span className="text-[12px] text-fg truncate min-w-0">
-          Editing <b className="q-mono font-semibold">{staging.edit.schema}.{staging.edit.table}</b>
-        </span>
-      )}
-      <span className="text-[12px] shrink-0" data-q-edit-counts aria-live="polite">
-        {any ? (
-          <>
-            {c.updates > 0 && <span className="text-warn">{c.updates} changed </span>}
-            {c.inserts > 0 && <span className="text-ok">{c.inserts} new </span>}
-            {c.deletes > 0 && <span className="text-err">{c.deletes} deleted </span>}
-            {problems > 0 && <span className="text-err">· {problems} invalid</span>}
-          </>
-        ) : (
-          <span className="text-muted">No changes</span>
-        )}
-      </span>
-      {/* Always mounted and filled when shown, so a screen reader hears it once (as the status bar's busy item). */}
-      <span role="status" className="sr-only">{preparingShown ? "Preparing the SQL…" : ""}</span>
-      {preparingShown && (
-        <span aria-hidden="true" className="text-[12px] text-muted flex items-center gap-1 shrink-0" data-q-review-preparing>
-          <BusySpinner />Preparing the SQL…
-        </span>
-      )}
-      <span className="flex-1" />
-      {filterBox}
-      {/* Fixed order, nothing ever hidden: the same button is always in the same place for repetitive work. */}
-      <EditAction icon="plus" label="Row" compact={compact} title={displayKeys("Add a row (Alt+Insert)")} disabled={insertBlocked} onClick={() => staging.addRow()} />
-      <EditAction icon="copy" label="Duplicate" compact={compact} title={displayKeys("Copy the selected rows as new rows (Ctrl+D)")} disabled={insertBlocked} onClick={duplicate} />
-      <EditAction icon="trash" label="Delete rows" compact={compact} title={displayKeys("Mark the selected rows for deletion, or unmark them (Ctrl+Delete)")} disabled={busy ? WAIT : loading} onClick={remove} />
-      <PanelIconButton icon="undo" label={displayKeys("Undo (Ctrl+Z)")} disabled={busy ? WAIT : staging.canUndo ? undefined : "Nothing to undo"} onClick={() => staging.undo()} />
-      <PanelIconButton icon="redo" label={displayKeys("Redo (Ctrl+Y)")} disabled={busy ? WAIT : staging.canRedo ? undefined : "Nothing to redo"} onClick={() => staging.redo()} />
-      <MenuButton
-        label="More edit actions"
-        icon="more"
-        disabled={busy ? WAIT : undefined}
-        items={() => [
-          { label: "Set selected cells to NULL", hint: displayKeys("Ctrl+0"), unavailable: busy ? WAIT : loading, run: () => handle.current?.setNull?.() },
-          { label: "Duplicate selected rows", unavailable: insertBlocked, run: duplicate },
-          ...(goto ? [{ label: "Go to column…", hint: goto.keys || undefined, run: goto.open }] : []),
-          { label: "Revert selected rows", unavailable: any ? undefined : "Nothing is staged", run: () => staging.revert(selected()) },
-          { label: "Discard all", unavailable: any ? undefined : "Nothing is staged", run: () => staging.discardAll() },
-          {
-            label: "Review SQL",
-            unavailable: reviewFirst ? `Apply always shows the SQL on ${word}` : applyBlocked,
-            run: () => {
-              setReviewing(true);
-              // The review runs inside the Apply (one in flight per staging): a Ctrl+S meanwhile joins it.
-              void applyChanges(tabId, executionId, staging, false, { onReading: setPreparing }).finally(() => {
-                setPreparing(false);
-                setReviewing(false);
-              });
-            },
-          },
-        ]}
-      />
-      <span aria-hidden className="w-px h-4 bg-line shrink-0" />
-      <EditAction
-        label={reviewFirst ? `Review & apply to ${word}…` : "Apply"}
-        busy={staging.busy}
-        busyLabel="Applying…"
-        className={reviewFirst && env === "prod" ? "q-btn-danger" : "q-btn-primary"}
-        // The longest label sets the width, so "Applying…" never moves Cancel.
-        minWidth={reviewFirst ? undefined : 74}
-        title={`${reviewFirst ? "Shows the SQL, then writes" : "Write"} ${plural(total, "change")} in one transaction (${displayKeys("Ctrl+S")})`}
-        disabled={applyBlocked}
-        onClick={() => void applyChanges(tabId, executionId, staging)}
-      />
-      {/* The one way out, always here: with nothing staged it leaves at once; with changes it asks, then discards. */}
-      <EditAction
-        label="Cancel" data-q-edit-cancel=""
-        title={any ? `Discard the ${plural(total, "staged change")} and leave edit mode…` : "Leave edit mode (back to the read-only grid)"}
-        disabled={busy ? WAIT : undefined}
-        onClick={() => void cancel()}
-      />
-    </>
-  );
 }
 
 /** The filter box with its column scope as a prefix: all columns (default), one, or several. */

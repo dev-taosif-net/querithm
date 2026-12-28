@@ -398,6 +398,18 @@ describe("commands: keyboard dispatch", () => {
     handler(key({ key: "s", code: "KeyS", ctrlKey: true, target: { tagName: "DIV", closest: () => null } }));
     expect(persistence.saveFile).toHaveBeenCalledTimes(1);
   });
+  it("the edit bar keeps Ctrl+S (it applies there); every other key on its buttons is the app's", async () => {
+    const persistence = await import("../persistence");
+    const saves = vi.mocked(persistence.saveFile).mock.calls.length;
+    const button = { tagName: "BUTTON", closest: (sel: string) => (sel === "[data-q-edit-bar]" ? {} : null) };
+    const save = key({ key: "s", code: "KeyS", ctrlKey: true, target: button });
+    handler(save);
+    expect(save.preventDefault).not.toHaveBeenCalled();
+    expect(vi.mocked(persistence.saveFile).mock.calls.length).toBe(saves);
+    vi.mocked(actions.runQuery).mockClear();
+    handler(key({ key: "F5", code: "F5", target: button }));
+    expect(actions.runQuery).toHaveBeenCalledTimes(1);
+  });
   it("in the grid's cell editor (Glide's #portal) Ctrl+S and Ctrl+0 never save the script or reset the zoom", async () => {
     const persistence = await import("../persistence");
     useSettings.setState({ uiScale: 110 });

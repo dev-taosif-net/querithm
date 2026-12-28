@@ -35,6 +35,8 @@ export interface GridViewMemory {
   widths: Record<string, number>;
   auto: AutoWidths | null;
   selection: GridSelection;
+  /** The selection that nobody chose (the cursor a focus puts), while it is that very object: kept across a remount. */
+  autoCursor?: GridSelection;
   order: number;
   x: number;
   y: number;

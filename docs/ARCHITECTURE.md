@@ -1151,7 +1151,7 @@ Typed, pasted and cell-viewer text becomes a staged cell through one rule (`type
 viewer keeps it as text, the one place the word can still be written), and an empty value is NULL in a column whose type
 has no empty value — numbers, dates and times, booleans, GUIDs, hex binary, JSON, arrays — per engine type name
 (`emptyIsNull` in `src/results/cellInput.ts`; SQLite by the declared type's affinity), while text types and any type not
-known there keep `''`. Ctrl+0, Delete (Backspace too) on a cell range and the edit row's ⋯ menu set NULL as one undo step;
+known there keep `''`. Ctrl+0, Delete (Backspace too) on a cell range and the edit bar's ⋯ menu set NULL as one undo step;
 Delete on whole selected rows sets nothing and says to use Ctrl+Delete, and on whole selected columns it names Ctrl+0, which
 (like the ⋯ menu) takes them. Ctrl+0 in the open cell editor drops the text typed there and sets NULL; Shift+Enter opens any
 cell in the cell viewer, Enter only one the inline editor cannot show (long text, line breaks, JSON…). On a Mac ⌘+Backspace
@@ -2512,10 +2512,9 @@ header 30 px · ledger and tools 28 px · notice 24 px (only when needed) · bod
 (below 1100 px, or wider when the chips and "≡" do not fit beside the tools, the ledger and the tools take a row each;
 below 760 px the ledger folds into one chip with the first error chip pinned beside it and secondary actions move into
 ⋯ menus). The wide row's split (`PanelRow`, 2026-12-22) is measured by one ResizeObserver on the row, the ledger's
-tablist and the tools, and flips at most once per run (leaving edit mode decides again): within a run the chips only grow, so a batch, a chip that grows
+tablist and the tools, and flips at most once per run: within a run the chips only grow, so a batch, a chip that grows
 or tools that change with the selected set never bring the row back; a new run, a panel resize or a dock change decide
-again, and two rows go back to one only with 24 px to spare. In edit mode the tools fill their row, so the normal tools'
-last width stands in for theirs. Every layout draws the
+again, and two rows go back to one only with 24 px to spare. Every layout draws the
 same elements, so a split never remounts the ledger or the tools (focus, the strip's scroll and a half-typed filter stay). The header is a WAI-ARIA tablist of five fixed
 views — Results, Messages, Plan (about the shown run) ┃ Runtime, Usages (about the tab) — with SVG icons and text
 badges (result sets, "✕ 2" errors, plans, "● Live" trace, "Paused" debugger, usage hits); views never appear, move or
@@ -2585,14 +2584,39 @@ mid-scroll; it can be dismissed until the next run. The **Results tools** are Gr
 scope as a prefix, Edit (or Read-only with the reason: an older run, an interrupted set, a closed session, the
 sidecar's reason), Copy (split: with headers, IN list, Markdown) and Export. Edit is per result set (found by its
 sidecar index, never its position) and ends when another set, run or the chart is shown: coming back starts read-only.
-**Edit mode replaces the tool row** and keeps the filter: the environment as a word (Prod solid), a 3 px environment
-rule, counts, then a fixed order that never hides a button — + Row, Duplicate (Ctrl+D: selected rows as new rows; key
+**Edit mode opens a bar of its own below the tool row** (`src/results/EditBar.tsx`, 28 px and a 3 px environment rule);
+the tool row stays as it is, so no button of it moves: Edit stays pressed (a second press is Cancel), the filter, Go to
+column, the layout switch, Copy and Export keep working. A new row (+ Row, Duplicate, Alt+Insert) is scrolled to and
+selected. The bar holds the environment as a word (Prod solid), the
+table's name, then a fixed order — + Row, Duplicate (Ctrl+D: selected rows as new rows; key
 columns are never copied: DEFAULT when they have one, else empty for the user to fill), Delete rows, undo/redo, ⋯
-(Duplicate, Revert selected rows, Discard all, Review SQL), Apply, Cancel. An unavailable button stays in place,
+(Set selected cells to NULL, Duplicate, Revert selected rows, Discard all, Review SQL) on the left; the counts, Apply and
+Cancel on the right. The counts name every kind on a wide panel, the total on a smaller one (the tooltip names them
+all), and "✓ N changes applied" after an Apply until the next edit. A narrow panel moves Undo, Redo and Duplicate into
+⋯. Ctrl+S on one of the bar's buttons applies. While changes are staged the result buttons stay in their places, locked,
+and say why; the keys, the palette, the chips in Messages and the run picker that would show another set, run, chart or comparison are refused the
+same way (`heldByStaged`), and F4 moves the editor without an error card in place of the grid. Export says how many
+unsaved changes are not in the file, and after an Apply that the written rows are in it as they were before (it writes the
+run's own rows). **What an Apply wrote stays on screen** when edit mode ends (`written` of `ResultGrid`): the new values, the
+added rows (the footer counts them), the deleted ones struck through, in copies and in the cell dialog too, until the query
+runs again; a value the server made in an added row was never read, so it shows as "…" and a copy says that it wrote NULL; the lost-update check of that row compares only what was read
+(an engine without a row token shows the server's value in the conflict dialog, where the edit can overwrite it). The filter,
+sort, chart, side viewer and comparison read the run's own rows.
+**The bar slides in and the rows hold still** (`src/results/editBarMotion.ts`; 180 ms in, 150 ms out, only for Edit and
+Cancel): the panel takes its final layout at once, so the grid is resized once, and scrolls by the bar's 31 px; a picture
+of the grid as it was lies over it until the slide ends. At the very top, or when the bar would cover the cursor's cell,
+the rows move down with the bar instead; with several grids shown everything below the bar moves with it. Reduced motion,
+the system's or the "Reduce visual effects" setting: no slide. An unavailable button stays in place,
 `aria-disabled` with its reason as the tooltip (Apply with nothing staged or invalid values; all of them while an Apply
 runs, whoever started it). Cancel is the one way out (there is no separate Done: it would only repeat Cancel): it
 leaves at once when nothing is staged and otherwise asks "Discard N staged changes…?" (Keep editing is the default).
-Apply keeps the grid in edit mode, so edit → Apply → edit needs no new Edit click. On Prod and Stage one "Review & apply to
+Apply keeps the grid in edit mode, so edit → Apply → edit needs no new Edit click, and Apply
+gives the focus to the grid before it writes, so the next edit needs no click on a cell either. The Edit press does so too. With nothing selected
+a first cursor goes to the first whole cell in sight (`putCursor`), so typing works at once, but the user has chosen nothing
+yet: the first click on its cell chooses the cell and does not open it, and the Copy button, Delete rows, Duplicate, Revert and Set selected
+cells to NULL in the bar still ask for a selection. The mark is that selection object itself, kept in the grid's memory
+(`autoCursor`), so Cancel, a tab switch and a layout switch keep it and any other selection ends it. (A cursor scrolled out of sight
+takes no typing: the grid component drops it.) On Prod and Stage one "Review & apply to
 PROD…" button always shows the SQL first (`applyChanges`; the sidecar's ProdWrite guard still decides). On Prod that review
 is the guard's confirmation too: `data.previewPatch` returns the block Apply would raise, the review shows its target in
 red with Cancel focused, and its "Write to PROD" sends the reviewed patch itself with `confirmedProd` (or
@@ -2671,7 +2695,7 @@ Inkwell); `--q-null` on `--q-bg`, the marks on `--q-panel`, `--q-hover` and `--q
 on a search hit reach 4.5:1; search hits are
 `--q-warn` at `--q-mark-dim-alpha`. Sizing cost: §14 metric 40.
 **Go to column** (Ctrl+G with focus in the results panel, the palette, the tools row's button after the filter box —
-hidden for a chart and for one column, icon-only below the wide width — the edit row's ⋯ menu, or the footer readout) opens a box portaled to the
+hidden for a chart and for one column, icon-only below the wide width — or the footer readout) opens a box portaled to the
 body: an ARIA 1.2 combobox (`aria-activedescendant`, one tab stop) over a listbox of the shown set's columns, each with
 its type, "primary key" / "foreign key" / "nullable" in words and "col N of M", so duplicate names stay apart.
 Matching is a case-insensitive substring, ordered by match position then column order; the match count is read
@@ -3530,6 +3554,7 @@ without a UI stall.
 | Completion tier label (§9) | status bar labels the IntelliSense tier | no label (`session.capabilities` still reports `tier1+tier2` for both engines) | Removed at the owner's request; the status bar keeps the §12 contents (server, database, TX, timer, rows, sidecar health) |
 | Environments | Dev / Staging / Prod | Local / Dev / Test / Staging / Prod (enum values appended; stored as text) | Matches the usual promotion path; only Prod adds guards (§6) |
 | Execution watchdog (§13 rule 9) | closes executions idle 10 min | idle executions give back their truncated-cell buffer after 10 min and are closed after 12 h; the small per-result edit record stays | Grid edits must still resolve their table after a coffee break; the memory that matters (cells) is still freed |
+| Edit mode has its own bar (2026-12-28) | §12: edit mode replaced the tool row, so its buttons came where the filter's and Export's had been | a second bar below the tool row (31 px of the grid's height while editing), which slides in while the rows hold still; the tool row and the result buttons keep every button in place | Owner request: the panel should look stable when Edit is pressed. The grid component draws a new size a frame or more late, so sliding the grid itself showed blank or doubled rows; it is resized once and a picture of it covers the change. Measured in the app (SQLite, 78 rows, scrolled to the middle and to the end): rows moved 0 px in every filmed frame. No minimum height: in a very short panel the bar takes 31 px of the few rows shown. Tests: `editBarMotion.test`, `ResultsPanel.test`, `panelKit.test` |
 | Grid review is the Prod confirmation (2026-12-10) | grid Apply on Prod: the SQL review, then the guard dialog | one dialog: `data.previewPatch` reports the guard block (`QueryGuard.Tool` asked with nothing confirmed, which marks nothing confirmed); the review shows the target (`GuardTarget`, escaped as the guard dialog does) and its Apply sends that exact reviewed patch with the matching flag. `data.applyPatch` still refuses without it, and a block the review did not show (the setting changed in between) still opens the guard dialog | Owner request: two back-to-back dialogs for one Apply. The confirmation covers exactly the SQL shown, because the patch is not rebuilt after the review. Tests: `Security/ProdConfirmationsSettingTests` (grid preview cases), `gridEdit.test`, `GridDialogs.test` |
 | Prod guard for generated writes (§6) | first execution per launch | grid patches (and later imports, syncs) ask every time (`GuardReason.ProdWrite`); deletes also need the destructive confirm | A generated write is not a statement the user typed and re-read |
 | Unknown stored values (Phase D0a) | — | a profile whose stored engine, sign-in or location this build cannot read (a newer build wrote it), or whose engine has no provider, is listed with `unsupported` and never opened, tested or overwritten; a snippet of an unknown dialect is not offered (it stays in the table). Enum text is parsed strictly (names only; no numbers or flag lists) | The old fallbacks read such a profile as a SQL Server login and such a snippet as T-SQL |

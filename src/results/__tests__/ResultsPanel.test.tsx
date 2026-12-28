@@ -3,7 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const { grid, chart, exportResultSet, actions, edit, toast, reveal } = vi.hoisted(() => ({
-  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), setNull: vi.fn(), note: vi.fn((): string | undefined => undefined) },
+  grid: { props: null as Record<string, unknown> | null, all: [] as Record<string, unknown>[], copy: vi.fn((_h: unknown): string | null => "a\tb"), selected: vi.fn(() => [{ kind: "existing", row: 1 }]), goTo: vi.fn(), focus: vi.fn(), startEdit: vi.fn((_cover: number) => true), setNull: vi.fn(), reveal: vi.fn(), note: vi.fn((): string | undefined => undefined) },
   chart: { props: null as Record<string, unknown> | null },
   // True: the file was saved (exportResultSet says so; a cancelled save dialog gives false and no row-limit warning).
   exportResultSet: vi.fn(async (..._a: unknown[]) => true),
@@ -21,7 +21,7 @@ vi.mock("../ResultGrid", async (orig) => {
       grid.all.push(props as never);
       if (props.handleRef) {
         grid.props = props as never;
-        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, setNull: grid.setNull, copyNote: grid.note };
+        props.handleRef.current = { copySelection: grid.copy, selectedRefs: grid.selected, goToColumn: grid.goTo, focus: grid.focus, startEdit: grid.startEdit, setNull: grid.setNull, revealRow: grid.reveal, copyNote: grid.note };
       }
       return <div data-testid="grid" />;
     },
@@ -355,6 +355,22 @@ describe("ResultsPanel with data", () => {
     expect(useTabs.getState().tabs.tab1.compare).toBeUndefined();
   });
 
+  // The grid that Edit gives the focus to must be the one that stays: it was mounted again without its caption.
+  it("Edit during a comparison keeps the shown grid mounted, and so does the comparison coming back", async () => {
+    setup([ordersSet(0), second(false)], { edits: { 0: editInfo() } });
+    render(<LivePanel />);
+    const own = await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("tab", { name: /Result set 2/ }), { ctrlKey: true });
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(2));
+    expect(screen.getAllByTestId("grid")[0]).toBe(own);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toEqual([own]));
+    expect(document.querySelector("[data-q-edit-bar]")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getAllByTestId("grid")).toHaveLength(2));
+    expect(screen.getAllByTestId("grid")[0]).toBe(own);
+  });
+
   // Regression: both were compared by the text the grid draws, 64 bytes, so a change behind them was not marked.
   it("compare tells binary values apart by all their bytes", async () => {
     const images = (index: number, last: number, cut = false) => {
@@ -515,8 +531,11 @@ describe("ResultsPanel with data", () => {
     const rs = executionData.get("e1")!.resultSets[0];
     act(() => void stagingFor("e1", rs, "mssql")!.addRow());
     await screen.findByTestId("grid");
-    // Edit mode replaces the tool row: no Grid | Chart switch until the changes are applied or discarded.
-    expect(screen.queryByRole("group", { name: "Show the result as" })).toBeNull();
+    // The switch stays in its place; Chart says why it waits, and a click on it does nothing.
+    const chartButton = within(screen.getByRole("group", { name: "Show the result as" })).getByRole("button", { name: "Chart" });
+    expect(chartButton.title).toBe("Apply or discard the staged changes to show a chart");
+    fireEvent.click(chartButton);
+    expect(screen.getByTestId("grid")).toBeTruthy();
     expect(useTabs.getState().tabs.tab1.charts?.[0].view).toBe("chart"); // the choice is kept for afterwards
     // The ledger is locked while changes are staged, and says why.
     expect(document.querySelector("[data-q-ledger-locked]")?.getAttribute("title")).toMatch(/Apply or discard the staged changes/);
@@ -791,21 +810,196 @@ describe("ResultsPanel edit mode", () => {
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   }
 
-  it("the edit tools replace the tool row (no extra height) and keep the filter; the environment shows as a word and a 3 px rule", async () => {
+  it("the edit tools come in a bar of their own below the toolbar, which stays exactly as it is", async () => {
     setup({ 0: editInfo() });
-    await openEditing();
-    const row = document.querySelector("[data-q-panel-row]") as HTMLElement;
-    expect(row.className.split(/\s+/)).toContain("h-[28px]");
-    expect(document.querySelectorAll("[data-q-panel-row]")).toHaveLength(1);
-    expect(within(row).getByText("DEV")).toBeTruthy();
-    expect(within(row).getByText("dbo.orders")).toBeTruthy();
-    expect(within(row).getByText("No changes")).toBeTruthy();
-    expect(within(row).getByPlaceholderText("Filter 3 rows…")).toBeTruthy();
-    expect(document.querySelector("[data-q-env-rule]")).toBeTruthy();
+    render(<ResultsPanel tab={tab()} />);
+    await screen.findByTestId("grid");
+    const toolbar = screen.getByRole("toolbar", { name: "Result tools" });
+    const names = () => [...toolbar.querySelectorAll("button, input")].map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    const before = names();
+    const editButton = screen.getByRole("button", { name: "Edit" });
+    expect(editButton.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(editButton);
+    expect(names()).toEqual(before);
+    expect(screen.getByRole("button", { name: "Edit" })).toBe(editButton);
+    expect(editButton.getAttribute("aria-pressed")).toBe("true");
+    const bar = screen.getByRole("toolbar", { name: "Edit tools for dbo.orders" });
+    expect(bar.className.split(/\s+/)).toContain("h-[28px]");
+    expect([...document.querySelectorAll("[data-q-panel-row]")].map((r) => r.getAttribute("data-q-panel-row"))).toEqual(["both", "edit"]);
+    expect(within(bar).getByText("DEV")).toBeTruthy();
+    expect(within(bar).getByText("dbo.orders")).toBeTruthy();
+    expect(within(bar).getByText("No changes")).toBeTruthy();
+    // The 3 px environment rule closes the bar, right above the notice and the grid.
+    expect(bar.nextElementSibling?.hasAttribute("data-q-env-rule")).toBe(true);
+    expect(document.querySelector("[data-q-edit-status]")!.textContent).toBe("Editing dbo.orders on DEV");
     expect(screen.getByText(/Type or double-click to edit/).closest("[data-q-panel-footer]")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByText("No changes")).toBeNull();
+    expect(document.querySelector("[data-q-edit-status]")!.textContent).toBe("");
+    expect(names()).toEqual(before);
     expect((grid.props as { staging?: unknown }).staging).toBeUndefined();
+  });
+
+  it("Edit gives the focus to the grid (the bar's height tells it what will be covered); leaving gives it back to Edit", async () => {
+    setup({ 0: editInfo() });
+    grid.startEdit.mockClear();
+    await openEditing();
+    expect(grid.startEdit).toHaveBeenCalledWith(31);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit" })));
+  });
+
+  it("Edit pressed again is Cancel: it asks when something is staged; a double-click opens and stays open", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    const button = () => screen.getByRole("button", { name: "Edit" });
+    grid.focus.mockClear();
+    fireEvent.click(button(), { detail: 2 });
+    expect(screen.getByRole("button", { name: "Apply" })).toBeTruthy();
+    expect(grid.focus).toHaveBeenCalledTimes(1); // the second press had taken the focus from the grid
+    const staging = stagings.get("e1:0")!;
+    act(() => void staging.setCell(ex(0), 1, { value: "uno" }));
+    act(() => staging.setBusy(true));
+    expect(button().getAttribute("title")).toBe("Wait for Apply to finish");
+    fireEvent.click(button());
+    expect(useUi.getState().dialogs).toHaveLength(0);
+    act(() => staging.setBusy(false));
+    fireEvent.click(button());
+    const d = useUi.getState().dialogs.at(-1) as unknown as { title: string; resolve: (ok: boolean) => void };
+    expect(d.title).toBe("Discard 1 staged change to dbo.orders?");
+    await act(async () => d.resolve(true));
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull();
+    fireEvent.click(button());
+    fireEvent.click(button());
+    expect(screen.queryByRole("button", { name: "Apply" })).toBeNull(); // nothing staged: at once
+  });
+
+  it("the bar says what the last Apply wrote until something else is staged; edit mode begun again starts at No changes", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    const staging = stagings.get("e1:0")!;
+    const counts = () => document.querySelector("[data-q-edit-counts]")!.textContent;
+    act(() => void staging.setCell(ex(0), 1, { value: "uno" }));
+    const patch = staging.buildPatch("s1", "e1", 0);
+    act(() => staging.commit(patch, { ok: true, appliedUpdates: 1, appliedInserts: 0, appliedDeletes: 0 } as never));
+    expect(counts()).toBe("✓ 1 change applied");
+    act(() => void staging.setCell(ex(1), 1, { value: "dos" }));
+    expect(counts()).toBe("1 changed");
+    act(() => void staging.undo());
+    expect(counts()).toBe("No changes");
+    act(() => void staging.setCell(ex(1), 1, { value: "dos" }));
+    act(() => staging.commit(staging.buildPatch("s1", "e1", 0), { ok: true, appliedUpdates: 1, appliedInserts: 0, appliedDeletes: 0 } as never));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(counts()).toBe("No changes");
+  });
+
+  it.each([
+    ["wide", ["Row", "Duplicate", "Delete rows", "Undo (Ctrl+Z)", "Redo (Ctrl+Y)", "More edit actions", "Apply", "Cancel"], "1 changed · 1 new · 1 invalid"],
+    ["mid", ["Row", "Duplicate", "Delete rows", "Undo (Ctrl+Z)", "Redo (Ctrl+Y)", "More edit actions", "Apply", "Cancel"], "2 changes · 1 invalid"],
+    ["narrow", ["Row", "Delete rows", "More edit actions", "Apply", "Cancel"], "1 invalid"],
+  ] as const)("%s: the bar keeps Apply, Cancel and the environment; what has no room is in the ⋯ menu and the tooltip", async (width, names, text) => {
+    setup({ 0: editInfo() }, "mssql", true, "prod");
+    render(<PanelWidthContext.Provider value={width}><ResultsPanel tab={tab()} /></PanelWidthContext.Provider>);
+    await screen.findByTestId("grid");
+    fireEvent.click(document.querySelector("[data-q-edit-toggle]")!);
+    act(() => {
+      stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" });
+      stagings.get("e1:0")!.addRow(); // its required name is missing
+    });
+    const bar = screen.getByRole("toolbar", { name: "Edit tools for dbo.orders" });
+    expect([...bar.querySelectorAll("button")].map((b) => b.getAttribute("aria-label") ?? b.textContent)).toEqual(names.map((n) => (n === "Apply" ? "Review & apply to PROD…" : n)));
+    expect(within(bar).getByText("PROD")).toBeTruthy();
+    const counts = document.querySelector("[data-q-edit-counts]")!;
+    expect([counts.textContent, counts.getAttribute("title")]).toEqual([text, "1 changed · 1 new · 1 invalid"]);
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    if (width === "narrow") {
+      fireEvent.click(menuItem("Undo"));
+      expect(stagings.get("e1:0")!.counts.inserts).toBe(0);
+    } else expect(screen.queryByRole("menuitem", { name: "Undo" })).toBeNull();
+  });
+
+  it("Ctrl+S on a button of the bar applies, as in the grid; other keys pass", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    fireEvent.keyDown(cancel, { key: "d", code: "KeyD", ctrlKey: true });
+    expect(edit.applyChanges).not.toHaveBeenCalled();
+    expect(fireEvent.keyDown(cancel, { key: "s", code: "KeyS", ctrlKey: true })).toBe(false);
+    expect(edit.applyChanges).toHaveBeenCalledTimes(1);
+    await act(async () => {});
+  });
+
+  it("Export says that unsaved changes are not in the file, before and after it", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    const button = () => screen.getByRole("button", { name: "Export" });
+    expect(button().title).toBe("Save all rows as a file");
+    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+    expect(button().title).toBe("Save all rows as a file. 1 unsaved change is not in the file");
+    toast.mockClear();
+    fireEvent.click(button());
+    fireEvent.click(menuItem("CSV"));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("warn", "1 unsaved change is not in the file."));
+  });
+
+  it("after an Apply: Export says that its rows are the old ones, and the read-only grid gets the written values", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    const staging = stagings.get("e1:0")!;
+    const given = () => (grid.props as { written?: unknown }).written;
+    act(() => void staging.setCell(ex(0), 1, { value: "uno" }));
+    expect(given()).toBeUndefined();
+    act(() => staging.commit(staging.buildPatch("s1", "e1", 0), { ok: true, appliedUpdates: 1, appliedInserts: 0, appliedDeletes: 0 } as never));
+    expect(screen.getByRole("button", { name: "Export" }).title).toBe("Save all rows as a file. 1 row that Apply changed or deleted is in the file as before. Run the query again to export them as they are now");
+    act(() => void staging.addRow(new Map([[0, { value: "9" }]])));
+    act(() => staging.commit(staging.buildPatch("s1", "e1", 0), { ok: true, appliedUpdates: 0, appliedInserts: 1, appliedDeletes: 0 } as never));
+    expect(screen.getByRole("button", { name: "Export" }).title).toContain("in the file as before. 1 row that Apply added is not in the file. Run the query again");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect((grid.props as { staging?: unknown }).staging).toBeUndefined();
+    expect(given()).toBe(staging);
+    expect(document.querySelector("[data-q-panel-footer]")!.textContent).toContain("rows + 1 added by Apply");
+  });
+
+  it("+ Row shows the new row, which comes after the last one", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    fireEvent.click(screen.getByRole("button", { name: "Row" }));
+    expect(stagings.get("e1:0")!.counts.inserts).toBe(1);
+    expect(grid.reveal).toHaveBeenLastCalledWith({ kind: "inserted", index: 0 });
+  });
+
+  it("Revert selected rows with none selected asks for rows", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+    grid.selected.mockReturnValueOnce([]);
+    toast.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    fireEvent.click(menuItem("Revert selected rows"));
+    expect(toast).toHaveBeenCalledWith("info", "Select the rows to revert first (click a row number).");
+    expect(stagings.get("e1:0")!.hasChanges).toBe(true);
+  });
+
+  it("another set asked for while changes are staged: the panel stays and says why, for a click and a Ctrl+click", async () => {
+    useProfiles.setState({ profiles: [{ id: "p1", engine: "mssql", environment: "dev" } as never] });
+    useExecutions.setState({ views: { e1: view("e1", { resultSetCount: 2, edits: { 0: editInfo() } as never }) } });
+    registerExecution("e1", ordersSet(0), ordersSet(1));
+    useTabs.setState({ tabs: { tab1: tab() } });
+    render(<LivePanel />);
+    await screen.findByTestId("grid");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+    toast.mockClear();
+    const other = document.querySelector("[data-q-chip=s1]")!;
+    fireEvent.click(other);
+    fireEvent.click(other, { ctrlKey: true });
+    expect(toast.mock.calls).toEqual(Array(2).fill(["info", "Apply or discard the staged changes to switch result sets"]));
+    expect(useTabs.getState().tabs.tab1).not.toMatchObject({ resultIndex: 1 });
+    expect(useTabs.getState().tabs.tab1.compare).toBeUndefined();
+    fireEvent.click(document.querySelector("[data-q-chip=s0]")!); // the shown one: nothing to say
+    expect(toast).toHaveBeenCalledTimes(2);
   });
 
   it("every popup of the edit tool row opens outside the row", async () => {
@@ -860,7 +1054,7 @@ describe("ResultsPanel edit mode", () => {
     it(`the edit buttons keep one order in every state (${engine})`, async () => {
       setup({ 0: editInfo() }, engine);
       await openEditing();
-      const names = () => [...document.querySelectorAll('[data-q-panel-row] [role="toolbar"] button')].map((b) => b.getAttribute("aria-label") ?? b.textContent).filter((n) => n && !/Filter|Clear filter/.test(n));
+      const names = () => [...document.querySelectorAll('[data-q-panel-row=edit] button')].map((b) => b.getAttribute("aria-label") ?? b.textContent);
       const clean = names();
       expect(clean).toEqual(["Row", "Duplicate", "Delete rows", "Undo (Ctrl+Z)", "Redo (Ctrl+Y)", "More edit actions", "Apply", "Cancel"]);
       act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "waytoolong" })); // staged and invalid
@@ -881,7 +1075,9 @@ describe("ResultsPanel edit mode", () => {
       await openEditing();
       const staging = stagings.get("e1:0")!;
       act(() => void staging.setCell(ex(0), 1, { value: "uno" }));
+      grid.focus.mockClear();
       fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(grid.focus).toHaveBeenCalledTimes(1); // before the question, which gives the focus back to where it was
       let d = useUi.getState().dialogs.at(-1) as { kind: string; title: string; ok: string; cancel: string; danger: boolean; resolve: (ok: boolean) => void };
       expect(d).toMatchObject({ kind: "confirm", title: "Discard 1 staged change to dbo.orders?", ok: "Discard and leave", cancel: "Keep editing", danger: true });
       await act(async () => d.resolve(false));
@@ -1012,7 +1208,7 @@ describe("ResultsPanel edit mode", () => {
         staging.toggleDelete([ex(2)]);
       });
       const counts = document.querySelector("[data-q-edit-counts]") as HTMLElement;
-      expect(counts.textContent).toMatch(/1 changed 1 new 1 deleted/);
+      expect(counts.textContent).toMatch(/^1 changed · 1 new · 1 deleted/);
       expect(screen.getByText(/stays local until applied as one transaction/)).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "Undo (Ctrl+Z)" }));
       fireEvent.click(screen.getByRole("button", { name: "Redo (Ctrl+Y)" }));
@@ -1049,6 +1245,38 @@ describe("ResultsPanel edit mode", () => {
     expect(menuItem(`Review SQL, Apply always shows the SQL on ${word}`).getAttribute("aria-disabled")).toBe("true");
   });
 
+  // Owner's report, 2026-12-28: the focus stayed on the button, so typing after an Apply reached no cell until one was clicked.
+  it.each([["mssql", "dev", "Apply"], ["pg", "dev", "Apply"], ["mssql", "prod", "Review & apply to PROD…"]] as const)(
+    "Apply gives the focus to the grid before it writes, so the next edit needs no click (%s, %s)", async (engine, environment, name) => {
+      setup({ 0: editInfo() }, engine, true, environment);
+      await openEditing();
+      const apply = () => screen.getByRole("button", { name });
+      grid.focus.mockClear();
+      fireEvent.click(apply());
+      expect(grid.focus).not.toHaveBeenCalled(); // nothing to apply: the button keeps the focus and its reason
+      act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+      // Before the Apply: a dialog it opens gives the focus back to where it was then.
+      edit.applyChanges.mockImplementationOnce(async () => {
+        expect(grid.focus).toHaveBeenCalledTimes(1);
+        return false;
+      });
+      fireEvent.click(apply());
+      expect(edit.applyChanges).toHaveBeenCalledTimes(1);
+      await act(async () => {});
+      expect(grid.focus).toHaveBeenCalledTimes(1); // not again at its end: the user may be elsewhere by then
+    });
+
+  it("Review SQL gives the focus to the grid too", async () => {
+    setup({ 0: editInfo() });
+    await openEditing();
+    act(() => void stagings.get("e1:0")!.setCell(ex(0), 1, { value: "uno" }));
+    grid.focus.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
+    fireEvent.click(menuItem("Review SQL"));
+    expect(grid.focus).toHaveBeenCalledTimes(1);
+    await act(async () => {});
+  });
+
   it("Review SQL says it is preparing the SQL while it reads it, and not while its dialog is open", async () => {
     setup({ 0: editInfo() });
     await openEditing();
@@ -1060,7 +1288,7 @@ describe("ResultsPanel edit mode", () => {
       reading = (a[4] as { onReading: (on: boolean) => void }).onReading;
       return new Promise<boolean>((r) => (answer = r));
     });
-    const status = () => document.querySelector("[role=status].sr-only") as HTMLElement;
+    const status = () => document.querySelector("[data-q-edit-bar] [role=status].sr-only") as HTMLElement;
     fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
     fireEvent.click(menuItem("Review SQL"));
     // Nothing before the read starts (a rows-changed confirm may come first).
@@ -1515,27 +1743,14 @@ describe.each(["mssql", "pg", "mysql", "oracle", "sqlite", "duckdb"] as const)("
     expect(screen.getByRole("dialog").querySelector("[data-q-goto-more]")).toBeNull();
   });
 
-  it("edit mode: the ⋯ menu offers Go to column with its shortcut; the fixed buttons stay as they were", async () => {
+  it("Ctrl+G (the command) and its button open the box in edit mode too", async () => {
     setup([ordersSet()], { edits: { 0: editInfo() } });
     render(<LivePanel />);
     await screen.findByTestId("grid");
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    fireEvent.click(screen.getByRole("button", { name: "More edit actions" }));
-    const item = menuItem("Go to column…");
-    expect(item.getAttribute("aria-keyshortcuts")).toBe("Ctrl+G");
-    fireEvent.click(item);
+    fireEvent.click(document.querySelector("[data-q-goto-column]")!);
     expect(document.activeElement).toBe(box());
-    fireEvent.change(box(), { target: { value: "qty" } });
-    fireEvent.keyDown(box(), { key: "Enter" });
-    expect(grid.goTo).toHaveBeenCalledWith(2);
-  });
-
-  it("Ctrl+G (the command) opens the box in edit mode too, where the edit row replaces the tools", async () => {
-    setup([ordersSet()], { edits: { 0: editInfo() } });
-    render(<LivePanel />);
-    await screen.findByTestId("grid");
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    expect(document.querySelector("[data-q-goto-column]")).toBeNull();
+    fireEvent.keyDown(box(), { key: "Escape" });
     act(() => openGoToColumn("tab1"));
     fireEvent.change(box(), { target: { value: "qty" } });
     fireEvent.keyDown(box(), { key: "Enter" });
