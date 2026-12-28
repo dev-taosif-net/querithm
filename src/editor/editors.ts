@@ -137,6 +137,9 @@ function editorOptions(): monaco.editor.IStandaloneEditorConstructionOptions {
     // No tint on other copies of the selected text: with equal lines it looked like they were selected too, while Run
     // (rightly) runs only the selection.
     selectionHighlight: false,
+    // A box around a bracket and its partner only with the cursor beside one. "always", Monaco's default, also boxes the
+    // pair around the cursor: the `(` of an INSERT's column list then looked selected with its first column.
+    matchBrackets: "near",
     bracketPairColorization: { enabled: !s.reducedDecorations },
     // snippetsPreventQuickSuggestions: typing over a snippet placeholder (e.g. `table_name`) must still suggest.
     // selectionMode "never": a list that opens by itself while typing has no row focused, so Enter always starts a new

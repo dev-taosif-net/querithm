@@ -24,6 +24,13 @@ export class FakeModel {
   updateOptions(o: unknown) { this.options = o; }
   dispose() { this.disposed = true; }
   getLineContent(n: number) { return this.text.split("\n")[n - 1] ?? ""; }
+  /** The word at a position, its end included, by the SQL languages' rule: no quote, bracket, sign or blank in it. */
+  getWordAtPosition(p: Pos) {
+    for (const w of this.getLineContent(p.lineNumber).matchAll(/[^`~!%^&*()\-=+[{\]}\\|;:'",.<>/?\s]+/g)) {
+      if (w.index + 1 <= p.column && p.column <= w.index + w[0].length + 1) return { word: w[0], startColumn: w.index + 1, endColumn: w.index + w[0].length + 1 };
+    }
+    return null;
+  }
   getOffsetAt(p: Pos) {
     const lines = this.text.split("\n");
     let off = 0;
@@ -187,6 +194,7 @@ export function makeFakeMonaco() {
     KeyMod: { CtrlCmd: 2048, chord: (a: number, b: number) => a | (b << 16) },
     MarkerSeverity: { Error: 8, Warning: 4, Info: 2 },
     editor: {
+      CursorChangeReason: { NotSet: 0, ContentFlush: 1, RecoverFromMarkers: 2, Explicit: 3 },
       createModel: vi.fn((text: string, lang: string, uri: { toString(): string }) => { const m = new FakeModel(text, lang, uri); models.push(m); return m; }),
       create: vi.fn((host: unknown, opts: Record<string, unknown>) => { const e = new FakeEditor(host, opts); created.push(e); return e; }),
       setModelLanguage: vi.fn((m: FakeModel, l: string) => { m.lang = l; }),

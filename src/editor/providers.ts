@@ -47,6 +47,18 @@ import { onRowCounts, rowCountsFor } from "./rowCounts";
 
 export { BRACKET_NAMES, closesOwnName, dollarWordStart, holdsInOrder, inDollarBody, wordEndAt } from "./completion/list";
 
+const isNameToken = (t: Token) => t.kind === "ident" || t.kind === "qident" || t.kind === "variable" || t.kind === "param";
+
+/** The name at `offset`, its end included: at `id|,` the token that starts there is the comma, and the name is the one before. */
+function nameTokenAt(code: Token[], offset: number): Token | null {
+  const idx = lastStartingBefore(code, offset + 1);
+  for (const t of [code[idx], code[idx - 1]]) if (t && isNameToken(t) && offset >= t.start && offset <= t.end) return t;
+  return null;
+}
+
+/** On the editor's element while an INSERT's column and its values are marked (tokens.css). */
+export const INSERT_PAIR_ATTR = "data-q-insert-pair";
+
 export interface DocContext {
   tabId: string;
   /** The model's own key when it differs from the tab (a notebook cell): the sidecar caches per document. */
@@ -1090,20 +1102,15 @@ export function installProviders() {
         const offset = region.offset;
         const stream = getStream(region.text, dialect);
         const T = stream.code;
-        const idx = lastStartingBefore(T, offset + 1);
-        if (idx < 0) return [];
-        const cur = T[idx];
-        if (offset < cur.start || offset > cur.end) return [];
-        if (cur.kind !== "ident" && cur.kind !== "qident" && cur.kind !== "variable" && cur.kind !== "param") {
-          return [];
-        }
+        const cur = nameTokenAt(T, offset);
+        if (!cur) return [];
         // Folding dialects: a name's key is its catalog spelling (a quoted name exact); otherwise names match case-insensitively.
         const folds = DIALECTS[dialect].identifierFold !== null;
         const nameKey = (t: typeof cur) => folds && (t.kind === "ident" || t.kind === "qident") ? foldIdentifier(t.value, t.kind === "qident", dialect) : t.value.toLowerCase();
         const target = nameKey(cur);
         const highlights: monaco.languages.DocumentHighlight[] = [];
         for (const t of T) {
-          if (t.kind === "ident" || t.kind === "qident" || t.kind === "variable" || t.kind === "param") {
+          if (isNameToken(t)) {
             if (nameKey(t) === target) {
               const start = model.getPositionAt(t.start + region.base);
               const end = model.getPositionAt(t.end + region.base);
@@ -1259,7 +1266,28 @@ export function installProviders() {
 
     const pairDecos = editor.createDecorationsCollection([]);
     let pairTimer: ReturnType<typeof setTimeout> | undefined;
-    const updatePairs = (position: monaco.IPosition) => {
+    // While an INSERT's column and its values are marked, tokens.css hides the marks of the same name elsewhere: the two
+    // looked alike, and only one says what goes where. Hidden, not left out by the highlight provider: Monaco does not ask
+    // it again for a word it already asked about, so a double-click after a click would show nothing.
+    const markInsertPair = (on: boolean) => {
+      const dom = editor.getDomNode();
+      if (on) dom?.setAttribute(INSERT_PAIR_ATTR, "");
+      else dom?.removeAttribute(INSERT_PAIR_ATTR);
+    };
+    // A selected name (a double-click) asks for the same name everywhere, not for the pair. Only where Monaco marks it
+    // (wordHighlighter.js): selected by the user, not by a snippet's Tab or Find, and within one word, which holds no quote
+    // or blank. Everything else keeps the pair, or there would be no mark at all.
+    const marksSelectedName = (text: string, offset: number, dialect: Dialect, reason: monaco.editor.CursorChangeReason) => {
+      const model = editor.getModel(), selection = editor.getSelection();
+      if (!model || !selection || selection.isEmpty() || selection.startLineNumber !== selection.endLineNumber) return false;
+      if (reason !== monaco.editor.CursorChangeReason.Explicit || useSettings.getState().reducedDecorations) return false;
+      const word = model.getWordAtPosition({ lineNumber: selection.startLineNumber, column: selection.startColumn });
+      if (!word || word.endColumn < selection.endColumn) return false;
+      const region = sqlRegionAtOffset(text, offset, dialect);
+      return nameTokenAt(getStream(region.text, dialect).code, region.offset) !== null;
+    };
+    const updatePairs = (position: monaco.IPosition, reason: monaco.editor.CursorChangeReason) => {
+      markInsertPair(false);
       const model = editor.getModel();
       if (!model) {
         pairDecos.clear();
@@ -1270,8 +1298,9 @@ export function installProviders() {
       const offset = model.getOffsetAt(position);
       const text = model.getValue();
 
-      const insertMatch = findInsertMatchingHighlight(text, offset, dialect);
+      const insertMatch = marksSelectedName(text, offset, dialect, reason) ? null : findInsertMatchingHighlight(text, offset, dialect);
       if (insertMatch) {
+        markInsertPair(true);
         const spans = [insertMatch.col, ...insertMatch.vals];
         pairDecos.set(
           spans.map((s) => {
@@ -1302,10 +1331,10 @@ export function installProviders() {
 
       pairDecos.clear();
     };
-    const cancelPairs = () => { clearTimeout(pairTimer); pairDecos.clear(); };
+    const cancelPairs = () => { clearTimeout(pairTimer); pairDecos.clear(); markInsertPair(false); };
     editor.onDidChangeCursorPosition((e) => {
       clearTimeout(pairTimer);
-      pairTimer = setTimeout(() => updatePairs(e.position), 75);
+      pairTimer = setTimeout(() => updatePairs(e.position, e.reason), 75);
     });
     editor.onDidDispose(cancelPairs);
 

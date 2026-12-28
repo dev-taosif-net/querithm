@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { FakeEditor, FakeModel, fake } from "./fakeMonaco";
 import { IDX, PG_IDX, PG_SNAPSHOT, SNAPSHOT } from "../completion/__tests__/fixture";
 import { useTabs } from "../../store/tabs";
@@ -1666,6 +1667,106 @@ it("debounces cursor decorations and cancels pending work when the editor closes
   expect(decorations.set).toHaveBeenCalledTimes(1);
   move(); editor.dispose(); vi.advanceTimersByTime(75);
   expect(decorations.set).toHaveBeenCalledTimes(1);
+});
+
+describe("an INSERT's column and its value, or the same name everywhere (owner report 2026-12-28)", () => {
+  const sql = "INSERT INTO t (id, name) VALUES (1, 2);";
+  const setup = (lang: string, text = sql) => {
+    vi.useFakeTimers();
+    const m = new FakeModel(text, lang, { toString: () => `inmemory://pair-${lang}` });
+    const editor = new FakeEditor(null, {}); editor.model = m as never;
+    hooks.created.forEach((create) => create(editor));
+    const decorations = editor.createDecorationsCollection.mock.results[0].value;
+    const select = (from: number, to: number, reason = 3 /* Explicit: the user's own */) => {
+      const a = pos(m, from), b = pos(m, to);
+      editor.selection = new fake.monaco.Range(a.lineNumber, a.column, b.lineNumber, b.column);
+      editor.cursorPositionCbs.forEach((cb) => cb({ position: b, reason }));
+      vi.advanceTimersByTime(75);
+    };
+    const marked = () => decorations.set.mock.lastCall[0].map((d: any) => m.getValueInRange(d.range));
+    return { editor, decorations, select, marked, paired: () => editor.attrs.has(P.INSERT_PAIR_ATTR) };
+  };
+  const name = sql.indexOf("name"), value = sql.indexOf("2)");
+
+  it.each(DIALECT_LIST)("%s: a click marks the pair alone, a double-click leaves the names", (d) => {
+    const { decorations, select, marked, paired } = setup(DIALECTS[d].language);
+    for (const at of [name + 2, value]) {
+      select(at, at);
+      expect(marked()).toEqual(["name", "2"]);
+      expect(paired()).toBe(true);
+    }
+    decorations.clear.mockClear();
+    select(name, name + 4);
+    expect(decorations.clear).toHaveBeenCalled();
+    expect(paired()).toBe(false);
+    // A value that is no name has no same-name marks: the pair stays.
+    select(value, value + 1);
+    expect(marked()).toEqual(["name", "2"]);
+    expect(paired()).toBe(true);
+    // Nor has a selection wider than the name.
+    select(name - 2, name + 4);
+    expect(paired()).toBe(true);
+    // The same place again as a plain cursor, then out of the lists.
+    select(name + 4, name + 4);
+    expect(paired()).toBe(true);
+    select(0, 0);
+    expect(paired()).toBe(false);
+  });
+
+  it("keeps the pair for a name that a snippet's Tab or Find selected", () => {
+    // `VALUES (${1:id}, ${2:name})`: Monaco marks no names then, and the user is just filling in the values.
+    const text = "INSERT INTO t (id, name) VALUES (id, name)", at = text.lastIndexOf("name");
+    const { select, marked, paired } = setup("tsql", text);
+    select(at, at + 4, 0);
+    expect(marked()).toEqual(["name", "name"]);
+    expect(paired()).toBe(true);
+    select(at, at + 4);
+    expect(paired()).toBe(false);
+  });
+
+  it.each(DIALECT_LIST)("%s: a quoted name keeps the pair when selected with its quotes, not when double-clicked", (d) => {
+    const [open, close] = d === "tsql" ? "[]" : d === "mySql" || d === "clickHouse" ? "``" : '""';
+    const text = `INSERT INTO t (id, ${open}Unit Price${close}) VALUES (1, 2)`, at = text.indexOf("Unit");
+    const { select, paired } = setup(DIALECTS[d].language, text);
+    select(at - 1, at + 11);
+    expect(paired()).toBe(true);
+    select(at, at + 10);
+    expect(paired()).toBe(true);
+    select(at, at + 4);
+    expect(paired()).toBe(false);
+  });
+
+  // Monaco asks once per word, at the first click of a double-click: often the end of the name, where a `,` or `)` starts.
+  it.each(DIALECT_LIST)("%s: the same names are found from the end of a name too", (d) => {
+    const text = "INSERT INTO t (id, name) SELECT id, name FROM s WHERE name = 1", lang = DIALECTS[d].language;
+    const m = new FakeModel(text, lang, { toString: () => `inmemory://end-${lang}` });
+    const found = (at: number) => fake.providers[lang].documentHighlight.provideDocumentHighlights(m, pos(m, at)).length;
+    expect(found(text.indexOf("id,") + 2)).toBe(2);
+    expect(found(text.indexOf("name)") + 4)).toBe(3);
+    expect(found(text.indexOf(") SELECT") + 1)).toBe(0);
+  });
+
+  it("keeps the pair for a selected name when the same-name marks are off", () => {
+    const { select, paired } = setup("tsql");
+    useSettings.setState({ reducedDecorations: true });
+    try {
+      select(name, name + 4);
+      expect(paired()).toBe(true);
+    } finally { useSettings.setState({ reducedDecorations: false }); }
+  });
+
+  it("another document or a closed editor starts without the pair", () => {
+    const { editor, select, paired } = setup("tsql");
+    select(name, name);
+    expect(paired()).toBe(true);
+    editor.setModel(null);
+    expect(paired()).toBe(false);
+  });
+
+  it("the stylesheet hides the names by the same attribute", () => {
+    const css = readFileSync(new URL("../../theme/tokens.css", import.meta.url), "utf8");
+    expect(css).toContain(`.monaco-editor[${P.INSERT_PAIR_ATTR}] :is(.wordHighlight, .wordHighlightStrong, .wordHighlightText) { display: none; }`);
+  });
 });
 
 it("respects quoted PostgreSQL identifier case in occurrence highlighting", () => {

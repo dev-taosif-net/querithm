@@ -1670,8 +1670,12 @@ html[data-window-focused="false"] .q-caption-btn:not(:hover) {
 .q-insert-match {
   background: color-mix(in srgb, var(--q-accent) 12%, transparent);
   outline: 1px dashed var(--q-accent);
+  /* Inside the text's own box, so that it does not touch the bracket or comma beside it. */
+  outline-offset: -1px;
   border-radius: 2px;
 }
+/* A click in an INSERT marks the column and its values only; a double-click marks the same name everywhere (providers.ts). */
+.monaco-editor[data-q-insert-pair] :is(.wordHighlight, .wordHighlightStrong, .wordHighlightText) { display: none; }
 
 /* Result charts (Phase C1): uPlot's legend and zoom box on the theme; series colors stay on the marks only. */
 .q-chart .u-legend {

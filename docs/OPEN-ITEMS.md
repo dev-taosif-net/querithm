@@ -3,6 +3,10 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Left by the marks of an INSERT's column and value (2026-12-28)
+
+- **2026-12-28 · Editor, all engines · a double-clicked name in an INSERT can show the wrong marks or none, in three rare cases (found by reviews, not reproduced).** (1) In a script over 300,000 lines or 20 MB Monaco marks no names, but the column and value pair is still dropped. (2) With a name selected, turning on Reduce visual effects brings the pair back only at the next cursor move. (3) Double-click a name, go to another tab and back: the pair shows instead of the same names until the next click, because Monaco restores the selection with the reason a snippet's Tab has. All in `marksSelectedName` ([providers.ts](../src/editor/providers.ts)). Next: ask the model's `isTooLargeForTokenization` through `monacoInternals.ts`, update the pair when the setting changes, and remember per model that the user made the selection; verify with a case each in `providers.test.ts`.
+
 ## Left by dragging a database into the editor (2026-12-28)
 
 - **2026-12-28 · Object Explorer, auto-hide · a refused drag leaves the panel deaf to the mouse (older; found by a review, read in the code, not reproduced).** Alt-drag of a table whose columns are not read yet is cancelled ([Explorer.tsx:445](../src/explorer/Explorer.tsx#L445)), but the host still turns the panel's pointer events off ([ExplorerHost.tsx:133](../src/explorer/ExplorerHost.tsx#L133)), and a cancelled drag sends no `dragend` to turn them on again. Next: return early there when `e.defaultPrevented`, with a case in `ExplorerHost.test.tsx` that cancels the drag and checks the panel still takes the mouse.

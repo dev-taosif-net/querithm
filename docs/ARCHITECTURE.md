@@ -2991,7 +2991,12 @@ Editor chrome follows the theme:
 - Error and info underlines, and their ruler marks, use `--q-err` / `--q-info`.
 - The warning underline uses its own amber mark (`--q-warn-mark`, by default `#cca700` dark / `#a87000` light), which
   stays apart from the error red for color-blind users.
-- Word highlights are a 9 % `--q-fg` tint; bracket matches and indent guides use the line tokens.
+- Word highlights are a 9 % `--q-fg` tint; bracket matches and indent guides use the line tokens. A bracket and its
+  partner are boxed only with the cursor beside one of them (`matchBrackets: "near"`).
+- In an INSERT, a click on a column or a value marks that column and its values only (dashed, `q-insert-match`); the marks
+  of the same name elsewhere are hidden meanwhile (`data-q-insert-pair` on the editor, `providers.ts`), though the scroll
+  bar and minimap keep theirs. A selected name (double-click) marks the same name everywhere instead,
+  unless Reduce visual effects has turned those marks off.
 
 Every status surface (toast, banner, Messages line) shows a glyph and a word, never color alone. Every syntax theme keeps every token
 color, comments included, at 4.5:1 on the editor, the current line, a selection on each and both diff tints; key token

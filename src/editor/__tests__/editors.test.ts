@@ -217,6 +217,8 @@ describe("shared group editors", () => {
     const c = document.createElement("div");
     const e = ed.attachEditor("g4", c, "x", false) as any;
     expect(e.opts).toMatchObject({ fontSize: 14, wordWrap: "on", renderLineHighlight: "all", occurrencesHighlight: "singleFile", selectionHighlight: false });
+    // Regression (owner report 2026-12-28): the `(` around the cursor was boxed and looked selected.
+    expect(e.opts.matchBrackets).toBe("near");
     expect(e.opts.minimap.enabled).toBe(true);
     expect(e.opts.find.addExtraSpaceOnTop).toBe(false);
     expect(e.opts.suggest.snippetsPreventQuickSuggestions).toBe(false);
