@@ -1,13 +1,13 @@
 # Redis and Valkey support (Phase D9)
 
-Status: **planned, nothing built.** Written 2026-12-28 from the code at `9c5e40e5`, the Cassandra plan and the pages in §16.
+Status: **planned; the spike of session 1 is done (2026-12-28), nothing else is built.** Written 2026-12-28 from the code at `9c5e40e5`, the Cassandra plan and the pages in §16.
 
 Goal: Redis as the eleventh engine, and the first one without SQL. A user connects over TLS, browses keys by prefix and type,
 opens a key in the grid, and runs Redis commands with completion, Cancel and Production guards. What Querithm cannot do safely
 is refused with a reason.
 
-**No server was run for this plan.** Repo facts were read in the code. A line marked **[S0]** is an assumption that session 1 must
-confirm or correct before anything is built on it.
+**No server was run for the first draft.** Session 1 then ran Redis 8.12.2, Redis 6.2.24 and Valkey 9.2.2 and corrected it: the answers are in
+§10, and a line marked **[S0]** was settled there. Repo facts were read in the code.
 
 ## 1. How to work with this plan
 
@@ -25,9 +25,8 @@ Every session:
 
 If a session is too large, split it at a point where the tests pass, and write into the state table where it stopped.
 
-**A started spike exists.** The worktree `.claude/worktrees/redis-s0` (branch `redis/s0-spike`) has an untracked folder `spike/redis-s0`:
-a small RESP3 client, 14 test modes and a script for three servers. Its answers were not found in the repo. It is not
-committed, so removing that worktree loses it. Session 1 starts from it.
+**The spike** is committed on the branch `redis/s0-spike` (never merged, not pushed), folder `spike/redis-s0`: a small RESP3 client, 18 test
+modes, a script for the three servers, and in `results/` what every mode printed.
 
 ## 2. What the first version does
 
@@ -61,7 +60,7 @@ Answer before the session in the last column. Until then the recommendation is o
 
 | # | Question | Recommended | Why | Needed before |
 |---|---|---|---|---|
-| R1 | Own RESP3 client, or StackExchange.Redis 3.6.0 (MIT)? | Own client, if S0 passes its gate (D1) | One connection per borrow, Cancel, `SELECT`, streaming large replies and limits on hostile replies all need the socket | S3 |
+| R1 | Own RESP3 client, or StackExchange.Redis 3.6.0 (MIT)? | Own client: S0 passed the gate of D1 on 2026-12-28 | One connection per borrow, Cancel, `SELECT`, streaming large replies and limits on hostile replies all need the socket | S3 |
 | R2 | Lowest versions | Redis 6.2, Valkey 8 | `HELLO` came with 6.0, `RESET` and `CLIENT INFO` are in the 6.2 line; below that a second protocol path is needed | S1 |
 | R3 | Is `DEL` / `UNLINK` confirmed as destructive? | Only with more than one key, or on Production | One named key is like a `DELETE` with a key. Asking on each one teaches people to click through | S2 |
 | R4 | Does a script stop at the first error? | Yes | As Cassandra; later commands may depend on it. `redis-cli` goes on, so say it in Messages | S4 |
@@ -70,6 +69,7 @@ Answer before the session in the last column. Until then the recommendation is o
 | R7 | Key names over JSON-RPC, or Arrow? | JSON-RPC, at most 1,000 a page (D7) | They fill a tree, like table names. Values always go as Arrow. Needs a §16 entry | S5 |
 | R8 | Name in the UI | "Redis / Valkey", like "MySQL / MariaDB", with our own mark | Redis's policy allows truthful naming; it does not say a third party may use the logo | S4 |
 | R9 | Expose the engine | After S10, if every area is Supported or Refused with evidence | Same process as the last four engines | S11 |
+| R10 | Cancel of a command that takes an element (`BLPOP` and the like): only close the socket, or first send `CLIENT UNBLOCK` on a second connection? | `CLIENT UNBLOCK` first, at most 1 s, then close (D11) | With the socket closed alone, an element that arrives at the same moment is gone from the list and nobody saw it (§10, question 5). The price: a second sign-in while cancelling, also through the SSH tunnel | S3 |
 
 ## 4. Design decisions
 
@@ -81,13 +81,17 @@ in flight. The Cassandra provider is the pattern.
 | Fit with Core's pool | One pooled connection = one socket | One shared connection for all callers; a second pool under ours |
 | `SELECT`, `WATCH` | Belong to the connection | Must be kept apart per tab by hand |
 | Blocking commands | Any | Its docs: they never run on the shared connection; a small set of leased ones, marked experimental |
-| Large replies | Items go to Arrow as they arrive | Not checked: whether it can hand over a reply item by item **[S0 only if the gate fails]** |
+| Large replies | Items go to Arrow as they arrive | Not checked: the gate held, so the fallback was not spiked |
 | Cancel | We close the socket | Not checked |
 | New dependencies | None | The package, RESPite, System.IO.Hashing; trimming to be proven |
 | Cost | We own a parser of untrusted bytes | Less code, more workarounds |
 
 *Gate for our client:* in S0 every reply equals what `redis-cli` prints on all three servers, TLS and sign-in work, one million items
 stream with bounded memory, and Cancel ends a stuck read. If a point fails, stop and ask the owner.
+
+**The gate held on 2026-12-28, on all three servers** (§10, questions 1 to 4). The spike's protocol code is 363 lines, without limits on total
+bytes, ADO.NET classes or shapes. One lesson for S3: a `GET` of 50 MB
+raised its working set by 126 to 167 MB, because it grows a buffer by doubling and then copies it. The real reader must not.
 
 **D2. Querithm connects and signs in only to the endpoint the profile names.** `MOVED`, `ASK`, `CLUSTER SLOTS`, `ROLE` and
 Sentinel replies are data and are never dialled. This extends the existing Cassandra rule in §13, with a test.
@@ -102,17 +106,25 @@ Sentinel replies are data and are never dialled. This extends the existing Cassa
 | Added: comments | A line whose first character is `#` is a comment and is never sent. No Redis command starts with `#` |
 | Added: nothing half-sent | An open quote anywhere refuses the whole script before the first command: "A quote is not closed, so nothing was sent." |
 
+The quote rule is Redis's. Valkey 9.2.2 is looser: it joins `"a"b` to `ab` and turns an unquoted `{"a":1}` into `{a:1}` without a word. We refuse
+both on every server, since nothing is then changed silently; the text for this case is "A closing quote must be followed by a blank, so nothing was sent."
+
 Reading is by a tokenizer over the text, never regex. The sidecar and the webview each have one, held to one shared list of cases.
 
 **D4. `MULTI … EXEC` is one unit.** The splitter returns the block as one batch, and the client writes it in one go. A `MULTI`
 without `EXEC` or `DISCARD` is refused: "This MULTI has no EXEC, so nothing was sent." `WATCH` works inside one run; the connection is
 closed after it, so nothing leaks to another tab. After `EXEC`, each command is one result row (command, reply, error), and a failed one
 adds: "{n} of {m} commands failed. Redis does not roll back, so the others took effect."
+**`SELECT` inside a block is refused:** "Write SELECT before MULTI, so nothing was sent." A `SELECT 99` that fails in `EXEC` does not stop the block, so a `FLUSHDB` after it
+would empty the old database.
 
 **D5. A database is a number.** Names are `db0` to `db15` (or what `CONFIG GET databases` says). Managed servers often refuse `CONFIG`, so
-the list then falls back to `INFO keyspace` plus `db0` plus the profile's own. `SELECT n` in a script works and moves the tab.
-A script or a transaction can change the database without a visible `SELECT` **[S0]**, so after `EVAL`, `FCALL` and `EXEC` the client asks
-`CLIENT INFO`. If it cannot know the database, it drops the connection: the next command must never run in the wrong one. A tab with no
+the list then falls back to `INFO keyspace` plus `db0` plus the profile's own. A user with only `@read` gets neither **[S0]**: then it is `db0` and the profile's own, and
+`DBSIZE` gives the number of keys of the database the connection is in. `SELECT n` in a script works and moves the tab.
+**Only `SELECT` itself and a `SELECT` inside an `EXEC` that ran move the connection [S0].** A `SELECT` in `EVAL` or `FCALL` ends with the script, also when
+the script fails or runs inside `EXEC`; after `DISCARD` or an aborted `EXEC` the database is the old one. Since D4 refuses it inside a block, the client knows the database from the replies: the last
+`SELECT` that was answered `OK`. A `SELECT` that fails always stops the run, whatever R4 says. It does not ask `CLIENT INFO`, which a read-only user may not run. If it cannot know the database, it
+drops the connection: the next command must never run in the wrong one. A tab with no
 database chosen is in `db0` and never inherits another (ARCHITECTURE §6 rule 2).
 
 **D6. No retry, ever.** `INCR` or `LPUSH` could apply twice. A write that was sent and not answered is told as "may or may not have
@@ -123,7 +135,12 @@ been applied".
 - The browser reads pages with `SCAN`, never `KEYS`. A page ends at 1,000 keys or 300 ms of looking, whichever is first, and says how many
   keys were looked at. `SCAN` may return a key twice (documented), so pages are de-duplicated.
 - `SCAN` without a `TYPE` filter plus one pipelined `TYPE` and `PTTL` per key. No `MEMORY USAGE` and no size until a key is opened.
-- Browsing must not change which keys the server evicts: `CLIENT NO-TOUCH ON` on the browser's connection where it exists (7.2+) **[S0]**.
+- Browsing does not change which keys the server evicts **[S0]**: `SCAN`, `TYPE`, `PTTL`, `EXISTS`, `MEMORY USAGE` and `OBJECT ENCODING` do not mark a key as used.
+  `HLEN` does (the other length commands were not tried), so `keys.info` sends `CLIENT NO-TOUCH ON` first where it exists (both newer servers; 6.2 has none)
+  and goes on when it is refused. It sends `OFF` before the connection goes back to the pool, and closes it if that fails: else the user's own reads would no longer mark keys. Opening a key is a read of the user's and marks it.
+- `SCAN` uses `COUNT 1000`: about 290,000 to 370,000 keys looked at in 300 ms, while another client's `PING` stays under 2 ms at p99. `COUNT` is only a hint, so a reply can bring more keys than the page
+  or its 4 MB may hold. The cursor has then moved past them: the sidecar keeps the surplus for the next page and never drops it. At 10,000 it is about 5 to 8 ms, at 100,000 about 42 to 49 ms.
+- `SCAN … TYPE x` with a type the server does not know is an empty list on Redis and an error on Valkey, so the type filter offers `JSON` only where a key of that type or its module was seen.
 - Key names are bytes. One that is not UTF-8 is shown in `redis-cli` notation (`\xff`), and its exact bytes travel beside it.
 
 **D8. Opening a key runs a visible command.** It opens a tab with a bounded read, like "Select top", through `query.execute`, so
@@ -149,6 +166,20 @@ The **guard uses only the bundled table and our own list**, never what a server 
 is set, the SQL parts are off: tier-1 scanner, snippets, name checks, Expand \*, Format, pair marks, ER diagram, Tables and Views
 folders. They must be off by trait, not by about 40 `if redis` tests.
 
+**D11. Cancel, by kind of command [S0].** Closing the socket ends our wait: median under 1 ms, at most 6 ms. The same path serves the command timeout, closing the tab and shutdown.
+What the server does then differs:
+
+| Command | After the socket is closed | So Cancel |
+|---|---|---|
+| A read, a write | The server finishes it (`KEYS *` on 1M keys: 62 to 123 ms more; a write was not tried) | Closes the socket |
+| `BLPOP` and the others that wait and take | The server drops the wait within 7 ms, but an element that arrives at that moment is lost | R10: `CLIENT UNBLOCK` on a second connection, read the last reply, show the element if there is one; if the server refuses or is silent for 1 s, close and say so |
+| `BLMOVE`, `BRPOPLPUSH` | The wait ends. An element that arrives at that moment should be moved to the other list, not lost; not tried, S3 tests it | Closes the socket and says that an element may have been moved |
+| `XREAD BLOCK`, `WAIT` | The wait ends, nothing is taken (`WAIT`: only our side was looked at) | Closes the socket |
+| `EVAL`, `FCALL` | **The script goes on and blocks every client**, for ever if it is endless (`FCALL` assumed the same) | Closes the socket and says so, naming `SCRIPT KILL` |
+
+The commands that wait and take are `BLPOP`, `BRPOP`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP` and `XREADGROUP` (its entries stay in the group's pending list); only `BLPOP` was measured. The second connection goes to
+the profile's own endpoint (D2) and needs the right to `CLIENT UNBLOCK`, which a user with only `@read` does not have. The id of the waiting connection comes from `HELLO`'s reply, since such a user may not run `CLIENT ID` either. Inside `MULTI` and scripts these commands do not wait.
+
 ## 5. Replies in the grid
 
 An Arrow column has one type, sent before its rows. Redis lists mix types, so value columns use the existing per-cell storage class
@@ -169,8 +200,12 @@ An Arrow column has one type, sent before its rows. Redis lists mix types, so va
 
 - A bulk string that is valid UTF-8 is text, otherwise binary. The user's text is never changed, and no value is guessed to be a number.
 - Which command gets which shape is a table in the provider. An unknown command falls back to the reply's own form.
-- Items go to Arrow as they arrive. The server sends the whole reply whatever our row limit is, so past the limit the client either
-  reads and drops the rest or closes the connection. Which is cheaper at what size: **[S0]**, question 3.
+- Items go to Arrow as they arrive. The server sends the whole reply whatever our row limit is. Past the limit the client reads and drops up to 1 MB,
+  then it closes the connection and opens a new one in the same database **[S0]**: dropping cost 6 to 9 ms for 1.3 MB and 155 ms for 26 MB, a new connection 1.2 to 1.7 ms plain and 7 to 15 ms
+  with TLS, all on one computer. So 1 MB fits TLS; on a plain local line about 0.3 MB costs as much as a new connection. The reply names its number of items but not their size, so an estimate may close earlier but never
+  waits longer. S3 measures it again through a slower line. A connection that is `Kept` (§6.2: `WATCH`, `READONLY`, `CLIENT …`), or that has replies of the same write still to come, is never closed for this.
+- **A command that takes what it returns** (`LPOP k n`, `RPOP`, `SPOP`, `ZPOPMIN`, `LMPOP`, `XREADGROUP`, `GETDEL` and the like, from the command table) does not follow the row limit, since what is dropped is gone. Its
+  rows are all kept up to the grid's own hard limit, and past it Messages says how many elements were removed from the server and not shown.
 - One value may be 512 MB (the server's default limit). The grid's own cut applies (1 MB of text, 64 KB of binary in a cell). How much of the rest
   is kept for the cell viewer is decided in S3 with a number and a test.
 
@@ -195,8 +230,8 @@ An Arrow column has one type, sent before its rows. Redis lists mix types, so va
 | Member | Answer |
 |---|---|
 | `Traits` | Port 6379; auth `Password` and `None`; `NameMatch` ordinal; `AnswerSettlesStatement` true |
-| `OpenAsync` | Connect, TLS, then `HELLO 3 [AUTH user password] SETNAME querithm` and `SELECT n` in one write. `HELLO`'s `mode` finds Sentinel and cluster |
-| `ValidateAsync` | `PING` |
+| `OpenAsync` | Connect, TLS, then `HELLO 3 [AUTH user password] SETNAME querithm` in one write, with `SELECT n` **only when n is not 0**: a read-only ACL user may sign in but not `SELECT` **[S0]**. `HELLO`'s `mode` finds Sentinel and cluster |
+| `ValidateAsync` | `PING`. **Any reply means alive**, `NOPERM` too: a user with only `@read` may not `PING` **[S0]** |
 | `LeavesOnSession` / `ResetAsync` | `None` for all allowed commands but `WATCH`, `CLIENT …` settings and `READONLY`: those are `Kept`, and the connection is closed instead of reset (`RESET` drops sign-in, database and RESP3) |
 | `CloseAbortsCommand` | true |
 | `Metadata` | An empty snapshot. Functions (`FUNCTION LIST`) may come later |
@@ -234,9 +269,11 @@ key ≤ 64 KB. A page of names is cut at 4 MB. Then `pnpm gen:contract`.
 ## 7. Connection and security (§13)
 
 - **TLS.** The modes and the shared check of Cassandra (`ServerCertificate`): Verify full by default, Verify CA, Require (warned),
-  Disable (warned). "Prefer" is refused. Never fall back to plain text. What a server does with the wrong kind of greeting: **[S0]**, question 6.
+  Disable (warned). "Prefer" is refused. Never fall back to plain text. **[S0]** A Redis without TLS (6.2 and 8) never answers a
+  TLS greeting, Valkey answers at once with an error, and a TLS port closes a plain connection at once. So the handshake has a time limit of its own; when it ends or fails, one plain `PING`
+  on a second connection, with no name and no password, tells whether the server speaks plain Redis: any well-formed reply does (`PONG`, `NOAUTH`, `NOPERM`, `BUSY`, `LOADING`).
 - **Password.** Sent only after TLS is settled and only to the profile's endpoint. Blank user name means the `default` user. A server that
-  needs none and gets one, or the reverse, has its own text.
+  needs one and gets none has its own text. The reverse cannot be told: a Valkey user without a password accepted any password **[S0]**.
 - **Hostile replies.** Limits on line length, item count, depth, total bytes and error text, each with a test. A length from the server never
   sizes a buffer.
 - **Redaction before history:** `AUTH`, `HELLO … AUTH`, `ACL SETUSER` (`>pw`, `<pw`, `#hash`), `CONFIG SET` of `requirepass`, `masterauth`,
@@ -244,7 +281,7 @@ key ≤ 64 KB. A page of names is cut at 4 MB. Then `pnpm gen:contract`.
 - **Logs.** No command text, key name or value.
 - **Injection.** The browser sends keys and patterns as RESP arguments, never as text. A command written into a tab goes through one
   quoting function with a round-trip test: any bytes in, the same bytes sent.
-- **SSH.** One socket per open and none to cancel, as Cassandra, so the forward works on macOS too.
+- **SSH.** One socket per open. Two extra ones exist: Cancel of a waiting pop (D11, if R10 is yes) and the plain `PING` after a failed handshake. S8 checks both through the tunnel, on macOS too.
 - **Not in the first version:** client certificates, Entra or IAM tokens, Unix sockets. Each is refused with its reason.
 
 ## 8. When things fail
@@ -252,15 +289,17 @@ key ≤ 64 KB. A page of names is cut at 4 MB. Then `pnpm gen:contract`.
 | Failure | The user reads | Connection |
 |---|---|---|
 | Server down at open | Host and port could not be reached | – |
-| Plain server, TLS expected | "This server did not answer with TLS. If it has none, choose Disable: your password and data then travel unencrypted." | – |
+| Plain server, TLS expected (told by the plain `PING` of §7) | "This server did not answer with TLS. If it has none, choose Disable: your password and data then travel unencrypted." | – |
+| TLS server, Disable chosen: closed at once without an answer | "The server closed the connection without an answer. If it uses TLS, choose Verify full." | – |
 | Wrong password (`WRONGPASS`), sign-in needed (`NOAUTH`) | Sign-in failed, with which of the two | Dropped |
 | `NOPERM` | The server's text: the command or key the user may not use | Kept |
 | Connection lost, read | The rows so far, and that the rest was not read | Dropped |
 | Connection lost after a write was sent | "The command may or may not have been applied. Check before running it again." | Dropped |
 | Connection lost during a `MULTI` block | The same: the server may have received `EXEC` | Dropped |
-| Cancel, command timeout | "Stopped waiting. Redis has no cancel, so the server may still finish this command." | Dropped |
-| Cancel of `BLPOP` and the like | Whether an element can be lost: **[S0]**, question 5. The text follows the answer | Dropped |
-| `BUSY` (a script runs) | "A script is blocking this server. SCRIPT KILL stops it if it has written nothing." Never sent by Querithm itself | Kept |
+| Cancel, command timeout (commands of the next two rows: as there) | "Stopped waiting. Redis has no cancel, so the server may still finish this command." | Dropped |
+| Cancel of `BLPOP` and the like (D11) | The element, if one came; nothing more if the wait ended cleanly. When `CLIENT UNBLOCK` could not be used: "Stopped waiting. An element that arrived at the same moment may have been removed from the list without being shown." | Dropped |
+| Cancel of `EVAL`, `FCALL` | "Stopped waiting. The script may still be running and block this server for every client. SCRIPT KILL stops it if it has written nothing." | Dropped |
+| `BUSY` (a script runs) | "A script is blocking this server. SCRIPT KILL stops it if it has written nothing." Never sent by Querithm itself. On Redis the sign-in is answered with `BUSY` too, on Valkey it works **[S0]**. Until the server's own limit (5 s) it says nothing and clients just wait | Kept |
 | `LOADING`, `MISCONF`, `OOM`, `READONLY`, `CLUSTERDOWN` | The server's text and one sentence on what to do | Kept |
 | `MOVED`, `ASK`, `CROSSSLOT` | §2, with the address as text | Kept |
 | Reply Querithm cannot read | The server sent a reply Querithm cannot read | Dropped |
@@ -272,7 +311,7 @@ Every row gets a test with a fake server, which also proves that each write arri
 ## 9. Webview
 
 - **Connection dialog.** Host, port 6379, user name (optional), password, database number, TLS. Pasting a `redis://` URI fills it.
-- **Explorer.** Under a server: `db0 · 1,204 keys` (from `INFO keyspace`), then **Keys** (opens the browser). No Tables or Views folders.
+- **Explorer.** Under a server: `db0 · 1,204 keys` (from `INFO keyspace`; without the right to it, `DBSIZE` for the open database and no number for the others), then **Keys** (opens the browser). No Tables or Views folders.
 - **Key browser.** A pane with a pattern box, a type filter, a virtual list and "Load more". Folders come from the `:` in the names seen so
   far, so a folder says "120 loaded", never a total. Every row has a type label in words, not only a colour. Full keyboard use; states for
   empty, loading, "looked at 500,000 keys, 3 match so far", error and disconnected.
@@ -288,27 +327,32 @@ Every row gets a test with a fake server, which also proves that each write arri
 Compile-checked tables fail by themselves. These do not and must be read by hand: every `Partial<Record<Engine|Dialect, …>>` and every
 `dialect ===` or `engine ===` test (`git grep` for both).
 
-## 10. Spike questions (S0)
+## 10. Spike S0 (done 2026-12-28, never merged)
 
-Fill in the answers here, for each of the three servers. The number is the mode's question in `spike/redis-s0/Program.cs`.
+Run on throwaway containers of Redis 8.12.2 (TLS, ACL users), Redis 6.2.24 (plain, password) and Valkey 9.2.2 (plain, no password), on a laptop that also ran
+two SQL Server containers: the times are of one computer without a network and only show the size of things. §12 is measured in session 12. The number is the
+question in `spike/redis-s0/Program.cs`; what each mode printed is in `spike/redis-s0/results/` on the branch `redis/s0-spike`.
 
-| # | Mode | Question | Answer |
+| # | Mode | Question | Answer (all three servers unless named) |
 |---|---|---|---|
-| 1 | `types` | Do our decoded replies equal what `redis-cli -3` prints, nested, binary and error replies included? | |
-| 2 | `signin` | Sign-in, name and `SELECT` in one write; ACL user; wrong password; none needed; TLS checks; time per open | |
-| 3 | `load`, `big` | One million items: first 1,000 and all, peak memory; dropping the rest against a new connection | |
-| 4 | `cancel` | Does closing the socket end our wait? What do `KEYS`, `BLPOP` and an endless script do on the server afterwards? | |
-| 5 | `lose`, `stall` | Can a cancelled `BLPOP` lose an element? Is `CLIENT UNBLOCK` safer? The code notes that this check hung twice on Redis 8 over TLS: find out why | |
-| 6 | `wrongport` | Plain greeting to a TLS port and the reverse: what comes back, and how soon? | |
-| 7 | `select` | Which of `EXEC`, `EVAL`, `FCALL` move the connection to another database? What may a script not call? | |
-| 8 | `touch` | Which reads mark a key as used, and does `CLIENT NO-TOUCH` stop that? | |
-| 9 | `scan` | `SCAN` at `COUNT` 10 to 100,000 on 10M keys: keys per second, and what another client's `PING` waits | |
-| 10 | `quotes` | Do 3,000 lines split into the same arguments as in `redis-cli`? | |
-| 11 | `role` | What may a read-only ACL user run? Which of our own reads are refused? | |
-| 12 | `start`, `load` | Start time and memory of each server; is seeding 1M keys quick enough for every CI run? | |
+| 1 | `types` | Do our decoded replies equal what the server's own command line prints? | **Yes: 95 of 95 groups of commands** (nested, binary, error, `MULTI` replies), after evening out blanks: a line break that the 6.2 program leaves out, and the line ends of `INFO` and `MEMORY DOCTOR`. Two replies could not be compared everywhere: `redis-cli` (both versions) stops at attributes, and all three programs stop at a big number. Ours reads both. A push was dropped, as planned |
+| 2 | `signin` | Sign-in, name and `SELECT` in one write; ACL user; wrong password; none needed; TLS; time per open | **Yes.** `HELLO` signs in the read-only user, whose `SELECT 0` is then refused (`NOPERM`). Wrong password: `WRONGPASS`; none: `NOAUTH`. Valkey's user without a password takes any password. TLS 1.3; wrong name and unknown CA are refused. Median open 1.7 ms plain, 15.4 ms with TLS |
+| 3 | `load`, `big` | One million items: first 1,000 and all, peak memory; dropping the rest against a new connection | List (27 MB): first 1,000 after 35 to 56 ms, all after 207 to 354 ms. Hash (38 MB): 69 to 258 ms and 309 to 520 ms (medians). **Managed heap at most 6.6 MB.** Dropping the rest: §5. A 50 MB value: 297 to 350 ms |
+| 4 | `cancel` | Does closing the socket end our wait? What does the server do afterwards? | **Yes:** the socket alone, 60 times on each server, median 0.6 to 0.9 ms, at most 6 ms (`again`); with the read's token cancelled too, 0.2 to 1.2 ms. `KEYS *` on 1M keys runs on for 62 to 123 ms; a waiting `BLPOP` or `XREAD` is gone after 4 to 7 ms; **an endless script runs on** until `SCRIPT KILL`, and one that has written cannot be killed (`UNKILLABLE`) |
+| 5 | `lose`, `stall` | Can a cancelled `BLPOP` lose an element? Is `CLIENT UNBLOCK` safer? Why did the check hang? | **Yes: with a push within 2 ms of the cancel, 104 to 132 of 300 elements were lost. With `CLIENT UNBLOCK`: 0 of 300 on each server**, and 0 of 900 more on Redis 8. The hang did not come back (2,400 rounds of the old wait, 6,006 of `stall`). The old wait had a fault that would hang: in RESP3 `CLIENT LIST` starts with `txt:`, so a client on its first line was never found. That it was the cause is not proven: our client was never on the first line |
+| 6 | `wrongport` | Plain greeting to a TLS port and the reverse | Plain to TLS: closed at once without an answer, 40 of 40. TLS to plain: **Redis 6.2 and 8 stay silent** (nothing in 8 s, 40 of 40, on 6.2; nothing in 6 s, 3 of 3, on 8), Valkey answers an error at once. A plain `PING` gives `PONG` or `NOAUTH` in under 30 ms |
+| 7 | `select` | What moves the connection to another database? What may a script not call? | `SELECT`, and `SELECT` in an `EXEC` that ran. **Not `EVAL`, not `FCALL`** (6.2 has no functions). A script may not call `MULTI`, `AUTH`, `HELLO`, `RESET`, `QUIT`, `SUBSCRIBE`, `MONITOR`, `CLIENT REPLY`, `WATCH`, `EVAL`, `SHUTDOWN`, `DEBUG`, `CONFIG`. **It may call `FLUSHDB`**, so the guard is right to ask on `EVAL` |
+| 8 | `touch` | Which reads mark a key as used, and does `CLIENT NO-TOUCH` stop that? | Mark: `HLEN`, `HSCAN`, `HGETALL`, `HGET`, `DUMP`, `HTTL`, a script's read. Do not: `TYPE`, `TTL`, `PTTL`, `EXISTS`, `MEMORY USAGE`, `OBJECT …`, `SCAN`. `NO-TOUCH` stops all of them on Redis 8 and Valkey; 6.2 does not have it. Seen through the idle time; counting policies (LFU) were not tried |
+| 9 | `scan` | `SCAN` at `COUNT` 10 to 100,000: keys per second, and what another client's `PING` waits | 10M keys on Redis 8 and Valkey, 1M on 6.2. `COUNT 1000`: 0.96 to 1.22M keys a second, `PING` p99 1.4 to 2.0 ms (idle 0.9 to 1.2). `COUNT 10000`: 2.1 to 3.0M, p99 4.9 to 7.6 ms. `COUNT 100000`: 2.6 to 3.8M, p99 42 to 49 ms. A page of 1,000 keys with types: median 2.0 to 2.6 ms |
+| 10 | `quotes`, `inline`, `valid` | Do 3,000 lines split into the same arguments? | **Redis 6.2 and 8: 3,000 of 3,000**, against `redis-cli` and against the server's own inline splitter; 2,159 of these lines are wrong on purpose or by chance and refused by both. **3,000 valid lines with 8,940 arguments: all equal on all three.** Of the first 3,000, Valkey 9.2.2: 2,634 against its server; it takes 362 lines that we refuse (D3), and in 4 it drops a raw byte `0xFF`, where we send what was typed |
+| 11 | `role` | What may a user with `+@read ~app:*` run? | Its keys' reads, `TYPE`, `TTL`, `MEMORY USAGE`, `SCAN`, `KEYS`, `DBSIZE`. **Refused: `PING`, `SELECT`, `INFO`, `CONFIG`, `COMMAND`, `CLIENT …`, `ACL …`, `MULTI`**, so each of our own reads needs a way on without them. `SCAN` also names keys the user may not read, whose `TYPE` is then refused |
+| 12 | `start`, `load` | Start time and memory; is seeding 1M keys quick enough for CI? | `docker start` to the first sign-in 0.3 to 0.7 s, 4 to 6 MB empty. **1M keys in 2.4 to 2.8 s**, a list and a hash of 1M in 3.3 to 3.4 s, 145 to 184 MB with all of it: quick enough for every run |
 
-Also answer, by hand: what `SCAN … TYPE` does with an unknown type (the documentation page did not say), and whether `COMMAND DOCS` on Redis 8 lists
-module commands.
+By hand:
+- **`SCAN … TYPE` with an unknown type:** an empty list on Redis 6.2 and 8, the error `unknown type name` on Valkey. Upper and lower case do not matter.
+- **`COMMAND DOCS` on Redis 8 lists module commands,** with arguments and `"module" => "ReJSON"`. The modules load only when the image starts its own way: with `redis-server` and our
+  configuration as the entry point there are 316 commands and no `JSON.*`, with the image's default 461. Session 3 must start Redis 8 so that JSON is there. All of `COMMAND DOCS`
+  (316 commands) is 275 KB and took 15 and 26 ms. 6.2 has no `COMMAND DOCS`.
 
 ## 11. Sessions
 
@@ -337,15 +381,13 @@ until session 7 has filled its tables. That is why sessions 6 and 7 share one br
 
 ### Details per session
 
-**1 · S0.** Work in the existing worktree. Read `servers.sh` first: it makes and removes only containers named `qrm-s0-*`. The three images were on this
-computer on 2026-12-28. Commit the spike on its own branch (never merged) so it cannot be lost. `scan` loads 10M keys: check free
-memory first. Remove the containers at the end.
+**1 · S0.** Done; §10. `servers.sh` on the spike's branch makes and removes only containers named `qrm-s0-*`.
 
 **2 · P.** Useful alone: it finds where "every dialect is SQL" is assumed. List the places first (§9's `git grep`, `complete.ts`, `runnable.ts`,
 `editorActions.ts`, `nameChecks.ts`, snippets, ER diagram, `tree.ts`), then put one trait in front of them. Test with a made-up trait value, not a fake engine.
 
 **3 · S1.** Ports 16379 to 16381 on 127.0.0.1, images pinned by digest. Passwords through `fixture-secrets.mjs`. Seed: 1M small keys with prefixes, one of
-each type, a 1M-item list and hash, binary names and values, keys with an expiry, one key of 50 MB.
+each type (JSON too: load the modules, §10), a 1M-item list and hash, binary names and values, keys with an expiry, one key of 50 MB.
 
 **4 · S2.** Bypass tests to write first: quotes and `\x` escapes in the command name, upper and lower case, blanks before it, `FLUSHALL` inside
 `MULTI`, a comment sign inside quotes, a line end inside quotes, `\r` alone, a BOM.
@@ -379,7 +421,7 @@ a command, secrets in every redaction form.
 
 | Session | State | Branch | Evidence |
 |---|---|---|---|
-| 1 · S0 | Code found, answers missing | `redis/s0-spike` (untracked files) | `spike/redis-s0` in the worktree `redis-s0` |
+| 1 · S0 | **Done 2026-12-28** | `redis/s0-spike` (never merged, not pushed), answers on `redis/s0-answers` | §10; the gate of D1 held on the three servers. Not run: the fallback driver, a slow network, macOS, LFU eviction. New question for the owner: R10 |
 | 2 – 14 | Not started | – | – |
 
 ## 12. Performance targets
@@ -393,7 +435,7 @@ First proposals, copied from the other engines where a metric exists. Measured f
 | 11cold.redis | First command on a cold connection, TLS | ≤ 300 ms |
 | new: key page | `keys.scan`, first 1,000 keys with type and expiry, on 1M keys | ≤ 500 ms |
 | new: rare pattern | `keys.scan` for a pattern without a match returns control | ≤ 500 ms a page |
-| new: other clients | Another client's `PING` while the browser scans, p99 | Set after question 9 |
+| new: other clients | Another client's `PING` while the browser scans, p99 | ≤ 5 ms (S0: 1.4 to 2.0 at `COUNT 1000`) |
 | new: browser list | Scroll with 100,000 loaded keys | p95 ≤ 16 ms |
 | 4, 5 | Tier-1 and tier-2 completion with the whole command table | p95 ≤ 5 ms, ≤ 150 ms |
 | 17 | Installer size | ≤ 120 MiB; ask the owner above +3 MiB |
@@ -405,7 +447,7 @@ First proposals, copied from the other engines where a metric exists. Measured f
 | 1 | §10 of this file, and every **[S0]** mark |
 | 2 | ARCHITECTURE §12 (the trait) |
 | 4 | THIRD-PARTY-NOTICES (Valkey's command files) |
-| 6, 7 | ARCHITECTURE §2, §3, §5, §6, §7, §13 (D2), §16 (own client, no SQL, no cancel, refusals) |
+| 6, 7 | ARCHITECTURE §2, §3, §5, §6, §7, §13 (D2), §16 (own client, no SQL, Cancel by D11, refusals) |
 | 8, 9 | ARCHITECTURE §5 (`keys.*`), §8 (keys are never stored), §10, §16 (R7) |
 | 10, 11 | ARCHITECTURE §9, §13.4 |
 | 12, 13 | ARCHITECTURE §14 rows, "Redis release gate" |
@@ -426,7 +468,7 @@ First proposals, copied from the other engines where a metric exists. Measured f
 |---|---|
 | SQL is assumed in more places than the traits show | Session 2 comes before any Redis code and finds them |
 | Browsing slows a production server | `SCAN` only, a time budget per page, other clients' `PING` measured, no `MEMORY USAGE` in lists |
-| A command runs in the wrong database | D5: ask or drop the connection; tests with scripts and `EXEC` |
+| A command runs in the wrong database | D5: read it from the replies or drop the connection; tests with scripts and `EXEC` |
 | Our parser meets a hostile or odd server | Limits, fuzz test, `redis-cli` as the reference on three servers |
 | Key names leak into a file | D7, and a test that searches `store.db`, logs and the crash dump for a marked key |
 | Redis's name and files | R8 and D9; the logo and Redis 8's command files are not used |
