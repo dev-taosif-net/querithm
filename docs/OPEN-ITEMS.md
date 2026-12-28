@@ -3,6 +3,12 @@
 The one list of work left for later (CLAUDE.md §8). One entry per item: when it was found, the area, what is open and
 why, where, and the next step with how to verify it. Remove an entry in the change that finishes it.
 
+## Left by the Redis spike, session 1 ([plans/redis.md](plans/redis.md) §10, 2026-12-28)
+
+- **2026-12-28 · Redis · how Cancel ends a waiting pop is the owner's to decide (R10).** With the socket closed alone, a `BLPOP` lost 104 to 132 of 300 elements that arrived within 2 ms of the cancel; with `CLIENT UNBLOCK` on a second connection none. Next: answer R10 in the plan's §3 before session 5 (S3); verify with a push racing the cancel, on the three fixture servers.
+- **2026-12-28 · Redis · why the spike's `lose` check once hung on Redis 8 over TLS is not proven.** 8,406 further rounds did not hang. Its old wait misses a client on the first line of `CLIENT LIST` (the RESP3 reply starts with `txt:`), but our client was never on that line. Next: S3's client tests repeat the check with a time limit on every wait; if one runs out, keep the reply and the client list.
+- **2026-12-28 · Redis · the spike's times are of one computer, without a network.** The 1 MB limit for dropping the rest of a reply (plan §5) and `COUNT 1000` (D7) rest on them. Next: measure both through a line with 20 ms or more of delay in S3 and S5. Eviction by counting (LFU), macOS, and a cancelled `BLMOVE` with an element arriving at that moment were not tried either.
+
 ## Left by the marks of an INSERT's column and value (2026-12-28)
 
 - **2026-12-28 · Editor, all engines · a double-clicked name in an INSERT can show the wrong marks or none, in three rare cases (found by reviews, not reproduced).** (1) In a script over 300,000 lines or 20 MB Monaco marks no names, but the column and value pair is still dropped. (2) With a name selected, turning on Reduce visual effects brings the pair back only at the next cursor move. (3) Double-click a name, go to another tab and back: the pair shows instead of the same names until the next click, because Monaco restores the selection with the reason a snippet's Tab has. All in `marksSelectedName` ([providers.ts](../src/editor/providers.ts)). Next: ask the model's `isTooLargeForTokenization` through `monacoInternals.ts`, update the pair when the setting changes, and remember per model that the user made the selection; verify with a case each in `providers.test.ts`.
