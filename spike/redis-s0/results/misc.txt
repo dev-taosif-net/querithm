@@ -1,0 +1,50 @@
+== valkey 9.2.2 / misc
+  SCAN 0 COUNT 100 TYPE nosuchtype: (error) ERR unknown type name 'nosuchtype'
+  SCAN 0 COUNT 100 TYPE HASH: 1) "0" | 2) 1) "h"
+  SCAN 0 COUNT 100 TYPE ReJSON-RL: (error) ERR unknown type name 'ReJSON-RL'
+  MODULE LIST: 1) 1# "name" => "lua" |    2# "ver" => (integer) 1 |    3# "path" => "lua" |    4# "args" => (empty array)
+  COMMAND COUNT: (integer) 274
+  COMMAND INFO JSON.GET: 1) (nil)
+  COMMAND DOCS JSON.GET: (empty hash)
+  COMMAND DOCS GET: 1# "get" =>  |    1# "summary" => "Returns the string value of a key." |    2# "since" => "1.0.0" |    3# "group" => "string" |    4# "complexity" => "O(1)" |    5# "arguments" =>  |       1) 1# "name" => "key" |          2# "type" => "key" |          3# "disp.
+  COMMAND DOCS, all: 274 commands, 254 KB, 17.6 ms; with a dot in the name (modules): 0
+  JSON.SET j $ {"a":1}: (error) ERR unknown command 'JSON.SET', with args beginning with: 'j' '$' '{"a":1}' 
+  TYPE j: none
+  SCAN 0 COUNT 100 TYPE ReJSON-RL: (error) ERR unknown type name 'ReJSON-RL'
+  CONFIG GET databases: 1# "databases" => "16"
+  ro, HELLO alone: 1# "server" => "valkey" | 2# "version" => "9.2.2" | 3# "proto" => (integer) 3 | 4# "id" => (integer) 4264 | 5# "mode" =>.
+  BLPOP none 0.05: (nil)
+  BLPOP none 0 inside MULTI: OK | QUEUED | 1) (nil) after 1.4 ms
+== redis 6.2.24 / misc
+  SCAN 0 COUNT 100 TYPE nosuchtype: 1) "0" | 2) (empty array)
+  SCAN 0 COUNT 100 TYPE HASH: 1) "0" | 2) 1) "h"
+  SCAN 0 COUNT 100 TYPE ReJSON-RL: 1) "0" | 2) (empty array)
+  MODULE LIST: (empty array)
+  COMMAND COUNT: (integer) 224
+  COMMAND INFO JSON.GET: 1) (nil)
+  COMMAND DOCS JSON.GET: (error) ERR Unknown subcommand or wrong number of arguments for 'DOCS'. Try COMMAND HELP.
+  COMMAND DOCS GET: (error) ERR Unknown subcommand or wrong number of arguments for 'DOCS'. Try COMMAND HELP.
+  JSON.SET j $ {"a":1}: (error) ERR unknown command `JSON.SET`, with args beginning with: `j`, `$`, `{"a":1}`, 
+  TYPE j: none
+  SCAN 0 COUNT 100 TYPE ReJSON-RL: 1) "0" | 2) (empty array)
+  CONFIG GET databases: 1# "databases" => "16"
+  ro, HELLO alone: 1# "server" => "redis" | 2# "version" => "6.2.24" | 3# "proto" => (integer) 3 | 4# "id" => (integer) 2808 | 5# "mode" =>.
+  BLPOP none 0.05: (nil)
+  BLPOP none 0 inside MULTI: OK | QUEUED | 1) (nil) after 1.6 ms
+== redis 8.12.2 / misc
+  SCAN 0 COUNT 100 TYPE nosuchtype: 1) "0" | 2) (empty array)
+  SCAN 0 COUNT 100 TYPE HASH: 1) "0" | 2) 1) "h"
+  SCAN 0 COUNT 100 TYPE ReJSON-RL: 1) "0" | 2) (empty array)
+  MODULE LIST: 1) 1# "name" => "vectorset" |    2# "ver" => (integer) 1 |    3# "path" => "" |    4# "args" => (empty array)
+  COMMAND COUNT: (integer) 316
+  COMMAND INFO JSON.GET: 1) (nil)
+  COMMAND DOCS JSON.GET: (empty hash)
+  COMMAND DOCS GET: 1# "get" =>  |    1# "summary" => "Returns the string value of a key." |    2# "since" => "1.0.0" |    3# "group" => "string" |    4# "complexity" => "O(1)" |    5# "arguments" =>  |       1) 1# "name" => "key" |          2# "type" => "key" |          3# "disp.
+  COMMAND DOCS, all: 316 commands, 275 KB, 14.8 ms; with a dot in the name (modules): 0
+  JSON.SET j $ {"a":1}: (error) ERR unknown command 'JSON.SET', with args beginning with: 'j' '$' '{"a":1}' 
+  TYPE j: none
+  SCAN 0 COUNT 100 TYPE ReJSON-RL: 1) "0" | 2) (empty array)
+  CONFIG GET databases: 1# "databases" => "16"
+  ro, HELLO alone: 1# "server" => "redis" | 2# "version" => "8.12.2" | 3# "proto" => (integer) 3 | 4# "id" => (integer) 11223 | 5# "mode" =.
+  BLPOP none 0.05: (nil)
+  BLPOP none 0 inside MULTI: OK | QUEUED | 1) (nil) after 1.4 ms

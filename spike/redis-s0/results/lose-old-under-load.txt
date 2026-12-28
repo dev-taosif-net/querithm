@@ -1,0 +1,3 @@
+== redis 8.12.2 / lose
+  [21.3 s] close the socket: 900 rounds, element read by us 96 (8 of them after the cancel), still in the list 465, LOST 339, our client on the first line 0 times
+  [40.4 s] CLIENT UNBLOCK, then read the reply: 900 rounds, element read by us 439 (280 of them after the cancel), still in the list 461, LOST 0, our client on the first line 0 times, wait ended by the server 461

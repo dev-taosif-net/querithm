@@ -1,0 +1,8 @@
+== redis 8.12.2 / wrongport
+  plain HELLO to the TLS port, 40 of 40: closed without an answer (at once)
+== valkey 9.2.2 / wrongport
+  TLS greeting to the plain port, 40 of 40: AuthenticationException: Cannot determine the frame size or a corrupted frame was received. (at once)
+  plain PING without sign-in on a second connection: PONG after 25.7 ms
+== redis 6.2.24 / wrongport
+  TLS greeting to the plain port, 40 of 40: no answer in 8 s
+  plain PING without sign-in on a second connection: NOAUTH Authentication required. after 16.6 ms

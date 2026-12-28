@@ -1,0 +1,35 @@
+== redis 8.12.2 / scan
+  10M keys by DEBUG POPULATE: OK in 4.9 s
+  10000000 keys; memory 773.8MiB / 2GiB
+  another client's PING, server idle: median 0.43, p99 1.17, max 6.06 ms
+  SCAN COUNT 10     rare pattern, 3 s: 1682 calls/s, about 0.02M keys/s, so 300 ms look at about 5K keys; PING median 0.53, p99 1.42, max 5.51 ms
+  SCAN COUNT 100    rare pattern, 3 s: 1669 calls/s, about 0.17M keys/s, so 300 ms look at about 50K keys; PING median 0.55, p99 1.05, max 5.57 ms
+  SCAN COUNT 1000   rare pattern, 3 s: 957 calls/s, about 0.96M keys/s, so 300 ms look at about 287K keys; PING median 0.98, p99 1.63, max 6.29 ms
+  SCAN COUNT 10000  rare pattern, 3 s: 209 calls/s, about 2.09M keys/s, so 300 ms look at about 626K keys; PING median 4.52, p99 6.54, max 10.56 ms
+  SCAN COUNT 100000 rare pattern, 3 s: 26 calls/s, about 2.59M keys/s, so 300 ms look at about 777K keys; PING median 37.32, p99 49.36, max 49.36 ms
+  a page of 1,000 keys with types, COUNT 100: median 6.4 ms, max 10.2 ms
+  a page of 1,000 keys with types, COUNT 1000: median 2.6 ms, max 4.3 ms
+[23 s]
+== valkey 9.2.2 / scan
+  10M keys by DEBUG POPULATE: OK in 3.9 s
+  10000000 keys; memory 671.6MiB / 3GiB
+  another client's PING, server idle: median 0.39, p99 0.93, max 5.48 ms
+  SCAN COUNT 10     rare pattern, 3 s: 1980 calls/s, about 0.02M keys/s, so 300 ms look at about 6K keys; PING median 0.47, p99 0.97, max 5.13 ms
+  SCAN COUNT 100    rare pattern, 3 s: 1789 calls/s, about 0.18M keys/s, so 300 ms look at about 54K keys; PING median 0.52, p99 1.03, max 5.15 ms
+  SCAN COUNT 1000   rare pattern, 3 s: 1222 calls/s, about 1.22M keys/s, so 300 ms look at about 367K keys; PING median 0.75, p99 1.38, max 2.82 ms
+  SCAN COUNT 10000  rare pattern, 3 s: 300 calls/s, about 3.00M keys/s, so 300 ms look at about 900K keys; PING median 3.12, p99 4.93, max 9.47 ms
+  SCAN COUNT 100000 rare pattern, 3 s: 38 calls/s, about 3.80M keys/s, so 300 ms look at about 1141K keys; PING median 25.08, p99 42.48, max 44.65 ms
+  a page of 1,000 keys with types, COUNT 100: median 5.9 ms, max 8.1 ms
+  a page of 1,000 keys with types, COUNT 1000: median 2.0 ms, max 4.0 ms
+[23 s]
+== redis 6.2.24 / scan
+  1000000 keys; memory 176.5MiB / 2GiB
+  another client's PING, server idle: median 0.38, p99 1.22, max 2.62 ms
+  SCAN COUNT 10     rare pattern, 3 s: 1620 calls/s, about 0.02M keys/s, so 300 ms look at about 5K keys; PING median 0.53, p99 1.46, max 5.35 ms
+  SCAN COUNT 100    rare pattern, 3 s: 1818 calls/s, about 0.18M keys/s, so 300 ms look at about 55K keys; PING median 0.50, p99 1.07, max 4.88 ms
+  SCAN COUNT 1000   rare pattern, 3 s: 955 calls/s, about 0.96M keys/s, so 300 ms look at about 287K keys; PING median 0.87, p99 1.98, max 3.82 ms
+  SCAN COUNT 10000  rare pattern, 3 s: 209 calls/s, about 2.09M keys/s, so 300 ms look at about 626K keys; PING median 4.43, p99 7.55, max 11.76 ms
+  SCAN COUNT 100000 rare pattern, 3 s: 27 calls/s, about 2.71M keys/s, so 300 ms look at about 812K keys; PING median 36.42, p99 42.21, max 42.21 ms
+  a page of 1,000 keys with types, COUNT 100: median 6.9 ms, max 15.1 ms
+  a page of 1,000 keys with types, COUNT 1000: median 2.4 ms, max 3.4 ms
+[18 s]

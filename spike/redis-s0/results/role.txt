@@ -1,0 +1,93 @@
+== redis 6.2.24 / role
+  SELECT 0                           (error) NOPERM this user has no permissions to run the 'select' command or its subcommand
+  PING                               (error) NOPERM this user has no permissions to run the 'ping' command or its subcommand
+  GET app:1                          "v"
+  GET other:1                        (error) NOPERM this user has no permissions to access one of the keys used as arguments
+  GET app:none                       (nil)
+  HGETALL app:h                      1# "f" => "v"
+  TYPE app:1                         string
+  TYPE other:1                       (error) NOPERM this user has no permissions to access one of the keys used as arguments
+  TTL app:1                          (integer) -1
+  MEMORY USAGE app:1                 (integer) 51
+  OBJECT ENCODING app:1              "embstr"
+  SCAN 0 COUNT 1000 MATCH *:1        1) "0" | 2) 1) "app:1" |    2) "other:1"
+  DBSIZE                             (integer) 17
+  KEYS app:*                         1) "app:1" | 2) "app:h"
+  INFO server                        (error) NOPERM this user has no permissions to run the 'info' command or its subcommand
+  CONFIG GET databases               (error) NOPERM this user has no permissions to run the 'config' command or its subcommand
+  COMMAND COUNT                      (error) NOPERM this user has no permissions to run the 'command' command or its subcommand
+  COMMAND DOCS get                   (error) NOPERM this user has no permissions to run the 'command' command or its subcommand
+  ACL WHOAMI                         (error) NOPERM this user has no permissions to run the 'acl' command or its subcommand
+  ACL GETUSER ro                     (error) NOPERM this user has no permissions to run the 'acl' command or its subcommand
+  CLIENT ID                          (error) NOPERM this user has no permissions to run the 'client' command or its subcommand
+  CLIENT INFO                        (error) NOPERM this user has no permissions to run the 'client' command or its subcommand
+  CLIENT SETNAME x                   (error) NOPERM this user has no permissions to run the 'client' command or its subcommand
+  CLIENT NO-TOUCH ON                 (error) NOPERM this user has no permissions to run the 'client' command or its subcommand
+  CLIENT UNBLOCK 1                   (error) NOPERM this user has no permissions to run the 'client' command or its subcommand
+  XREAD BLOCK 1 STREAMS app:none $   (nil)
+  SET app:1 w                        (error) NOPERM this user has no permissions to run the 'set' command or its subcommand
+  MULTI                              (error) NOPERM this user has no permissions to run the 'multi' command or its subcommand
+  EXEC                               (error) EXECABORT Transaction discarded because of: NOPERM this user has no permissions to run the 'exec' command or its.
+  EVAL_RO return 1 0                 (error) ERR unknown command `EVAL_RO`, with args beginning with: `return 1`, `0`, 
+== valkey 9.2.2 / role
+  SELECT 0                           (error) NOPERM User ro has no permissions to run the 'select' command
+  PING                               (error) NOPERM User ro has no permissions to run the 'ping' command
+  GET app:1                          "v"
+  GET other:1                        (error) NOPERM No permissions to access a key
+  GET app:none                       (nil)
+  HGETALL app:h                      1# "f" => "v"
+  TYPE app:1                         string
+  TYPE other:1                       (error) NOPERM No permissions to access a key
+  TTL app:1                          (integer) -1
+  MEMORY USAGE app:1                 (integer) 24
+  OBJECT ENCODING app:1              "embstr"
+  SCAN 0 COUNT 1000 MATCH *:1        1) "0" | 2) 1) "other:1" |    2) "app:1"
+  DBSIZE                             (integer) 17
+  KEYS app:*                         1) "app:1" | 2) "app:h"
+  INFO server                        (error) NOPERM User ro has no permissions to run the 'info' command
+  CONFIG GET databases               (error) NOPERM User ro has no permissions to run the 'config|get' command
+  COMMAND COUNT                      (error) NOPERM User ro has no permissions to run the 'command|count' command
+  COMMAND DOCS get                   (error) NOPERM User ro has no permissions to run the 'command|docs' command
+  ACL WHOAMI                         (error) NOPERM User ro has no permissions to run the 'acl|whoami' command
+  ACL GETUSER ro                     (error) NOPERM User ro has no permissions to run the 'acl|getuser' command
+  CLIENT ID                          (error) NOPERM User ro has no permissions to run the 'client|id' command
+  CLIENT INFO                        (error) NOPERM User ro has no permissions to run the 'client|info' command
+  CLIENT SETNAME x                   (error) NOPERM User ro has no permissions to run the 'client|setname' command
+  CLIENT NO-TOUCH ON                 (error) NOPERM User ro has no permissions to run the 'client|no-touch' command
+  CLIENT UNBLOCK 1                   (error) NOPERM User ro has no permissions to run the 'client|unblock' command
+  XREAD BLOCK 1 STREAMS app:none $   (nil)
+  SET app:1 w                        (error) NOPERM User ro has no permissions to run the 'set' command
+  MULTI                              (error) NOPERM User ro has no permissions to run the 'multi' command
+  EXEC                               (error) EXECABORT Transaction discarded because of: NOPERM User ro has no permissions to run the 'exec' command
+  EVAL_RO return 1 0                 (error) NOPERM User ro has no permissions to run the 'eval_ro' command
+== redis 8.12.2 / role
+  SELECT 0                           (error) NOPERM User ro has no permissions to run the 'select' command
+  PING                               (error) NOPERM User ro has no permissions to run the 'ping' command
+  GET app:1                          "v"
+  GET other:1                        (error) NOPERM No permissions to access a key
+  GET app:none                       (nil)
+  HGETALL app:h                      1# "f" => "v"
+  TYPE app:1                         string
+  TYPE other:1                       (error) NOPERM No permissions to access a key
+  TTL app:1                          (integer) -1
+  MEMORY USAGE app:1                 (integer) 32
+  OBJECT ENCODING app:1              "embstr"
+  SCAN 0 COUNT 1000 MATCH *:1        1) "0" | 2) 1) "other:1" |    2) "app:1"
+  DBSIZE                             (integer) 17
+  KEYS app:*                         1) "app:h" | 2) "app:1"
+  INFO server                        (error) NOPERM User ro has no permissions to run the 'info' command
+  CONFIG GET databases               (error) NOPERM User ro has no permissions to run the 'config|get' command
+  COMMAND COUNT                      (error) NOPERM User ro has no permissions to run the 'command|count' command
+  COMMAND DOCS get                   (error) NOPERM User ro has no permissions to run the 'command|docs' command
+  ACL WHOAMI                         (error) NOPERM User ro has no permissions to run the 'acl|whoami' command
+  ACL GETUSER ro                     (error) NOPERM User ro has no permissions to run the 'acl|getuser' command
+  CLIENT ID                          (error) NOPERM User ro has no permissions to run the 'client|id' command
+  CLIENT INFO                        (error) NOPERM User ro has no permissions to run the 'client|info' command
+  CLIENT SETNAME x                   (error) NOPERM User ro has no permissions to run the 'client|setname' command
+  CLIENT NO-TOUCH ON                 (error) NOPERM User ro has no permissions to run the 'client|no-touch' command
+  CLIENT UNBLOCK 1                   (error) NOPERM User ro has no permissions to run the 'client|unblock' command
+  XREAD BLOCK 1 STREAMS app:none $   (nil)
+  SET app:1 w                        (error) NOPERM User ro has no permissions to run the 'set' command
+  MULTI                              (error) NOPERM User ro has no permissions to run the 'multi' command
+  EXEC                               (error) EXECABORT Transaction discarded because of: NOPERM User ro has no permissions to run the 'exec' command
+  EVAL_RO return 1 0                 (error) NOPERM User ro has no permissions to run the 'eval_ro' command

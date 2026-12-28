@@ -1,0 +1,19 @@
+== redis 8.12.2 / cancel
+  KEYS * on 1M keys: our call ended after 1.2 ms; another client's PING answered after 94 ms; connection gone on the server after 95 ms
+  BLPOP none 0: our call ended after 0.5 ms; another client's PING answered after 2 ms; connection gone on the server after 4 ms
+  XREAD BLOCK 0: our call ended after 0.2 ms; another client's PING answered after 2 ms; connection gone on the server after 4 ms
+  EVAL, endless, nothing written: our call ended after 0.3 ms; another client's PING answered after 786 ms (BUSY Redis is busy running a script. You can only call SCRIPT KILL or .); a new connection: BUSY Redis is busy running a script. You can only call SCRIP.; SCRIPT KILL: OK; server free after 797 ms; connection gone on the server after 798 ms
+  EVAL, long, has written: our call ended after 0.3 ms; another client's PING answered after 792 ms (BUSY Redis is busy running a script. You can only call SCRIPT KILL or .); a new connection: BUSY Redis is busy running a script. You can only call SCRIP.; SCRIPT KILL: UNKILLABLE Sorry the script already executed write commands against the dataset. You can e.; server free after 2503 ms; connection gone on the server after 2504 ms
+== redis 6.2.24 / cancel
+  KEYS * on 1M keys: our call ended after 0.2 ms; another client's PING answered after 123 ms; connection gone on the server after 124 ms
+  BLPOP none 0: our call ended after 0.4 ms; another client's PING answered after 3 ms; connection gone on the server after 5 ms
+  XREAD BLOCK 0: our call ended after 0.6 ms; another client's PING answered after 4 ms; connection gone on the server after 7 ms
+  EVAL, endless, nothing written: our call ended after 0.8 ms; another client's PING answered after 802 ms (BUSY Redis is busy running a script. You can only call SCRIPT KILL or .); a new connection: BUSY Redis is busy running a script. You can only call SCRIP.; SCRIPT KILL: OK; server free after 808 ms; connection gone on the server after 810 ms
+  EVAL, long, has written: our call ended after 0.2 ms; another client's PING answered after 801 ms (BUSY Redis is busy running a script. You can only call SCRIPT KILL or .); a new connection: BUSY Redis is busy running a script. You can only call SCRIP.; SCRIPT KILL: UNKILLABLE Sorry the script already executed write commands against the dataset. You can e.; server free after 2269 ms; connection gone on the server after 2270 ms
+== valkey 9.2.2 / cancel
+  KEYS * on 1M keys: our call ended after 0.2 ms; another client's PING answered after 62 ms; connection gone on the server after 63 ms
+  BLPOP none 0: our call ended after 0.4 ms; another client's PING answered after 4 ms; connection gone on the server after 6 ms
+  XREAD BLOCK 0: our call ended after 0.3 ms; another client's PING answered after 3 ms; connection gone on the server after 4 ms
+  EVAL, endless, nothing written: our call ended after 0.2 ms; another client's PING answered after 790 ms (BUSY Valkey is busy running a script. You can only call SCRIPT KILL or.); a new connection: opened; SCRIPT KILL: OK; server free after 794 ms; connection gone on the server after 795 ms
+  EVAL, long, has written: our call ended after 0.3 ms; another client's PING answered after 801 ms (BUSY Valkey is busy running a script. You can only call SCRIPT KILL or.); a new connection: opened; SCRIPT KILL: UNKILLABLE Sorry the script already executed write commands against the dataset. You can e.; server free after 2499 ms; connection gone on the server after 2500 ms
+[cancel: 13 s, exit 0]

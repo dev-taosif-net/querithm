@@ -1,0 +1,81 @@
+== valkey 9.2.2 / select
+  SELECT 5: db 5 afterwards; replies OK
+  SELECT 99: db 0 afterwards; replies (error) ERR DB index is out of range
+  SELECT in MULTI . EXEC: db 5 afterwards; replies OK | QUEUED | QUEUED | 1) OK | 2) id=3 addr=172.20.0.1:54274 laddr=172.20.0.4:6379 fd=10 name=querithm age=0 idle=0 flags=x capa= db=5 sub=0 psub=0 ssub=0 multi=2 watch=0.
+  SELECT 5, SELECT 99 in EXEC: db 5 afterwards; replies OK | QUEUED | QUEUED | 1) OK | 2) (error) ERR DB index is out of range
+  SELECT in MULTI . DISCARD: db 0 afterwards; replies OK | QUEUED | OK
+  SELECT in an aborted EXEC: db 0 afterwards; replies OK | QUEUED | (error) ERR unknown command 'NOSUCH', with args beginning with:  | (error) EXECABORT Transaction discarded because of previous errors.
+  SELECT in a script: db 0 afterwards; replies (integer) 0
+  SELECT in a script that then fails: db 0 afterwards; replies (error) ERR Unknown command called from script script: on @user_script:1.
+  SELECT in a script in EXEC: db 0 afterwards; replies OK | QUEUED | 1) OK
+  SELECT in a function: db 0 afterwards; replies "s0" | OK
+  what a script may not call:
+    'MULTI'                    (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'AUTH','x'                 (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'HELLO','3'                (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'RESET'                    (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'QUIT'                     (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'SUBSCRIBE','c'            (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'MONITOR'                  (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'BLPOP','none','0'         (nil)
+    'CLIENT','REPLY','OFF'     (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'WATCH','a'                (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'EVAL','return 1','0'      (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'SHUTDOWN'                 (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'DEBUG','SLEEP','0'        (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'CONFIG','GET','maxmemory' (error) ERR This Valkey command is not allowed from script script: on @user_script:1.
+    'FLUSHDB'                  OK
+== redis 6.2.24 / select
+  SELECT 5: db 5 afterwards; replies OK
+  SELECT 99: db 0 afterwards; replies (error) ERR DB index is out of range
+  SELECT in MULTI . EXEC: db 5 afterwards; replies OK | QUEUED | QUEUED | 1) OK | 2) id=3 addr=172.20.0.1:34116 laddr=172.20.0.3:6379 fd=7 name=querithm age=0 idle=0 flags=x db=5 sub=0 psub=0 multi=2 qbuf=14 qbuf-free=409.
+  SELECT 5, SELECT 99 in EXEC: db 5 afterwards; replies OK | QUEUED | QUEUED | 1) OK | 2) (error) ERR DB index is out of range
+  SELECT in MULTI . DISCARD: db 0 afterwards; replies OK | QUEUED | OK
+  SELECT in an aborted EXEC: db 0 afterwards; replies OK | QUEUED | (error) ERR unknown command `NOSUCH`, with args beginning with:  | (error) EXECABORT Transaction discarded because of previous errors.
+  SELECT in a script: db 0 afterwards; replies (integer) 0
+  SELECT in a script that then fails: db 0 afterwards; replies (error) ERR Error running script (call to f_78926411c49ed1cd642c94df7d396f3158c319ab): @user_script:1: @user_script: 1: Unknown Redis command called from Lua script
+  SELECT in a script in EXEC: db 0 afterwards; replies OK | QUEUED | 1) OK
+  SELECT in a function: db 0 afterwards; replies (error) ERR unknown command `FUNCTION`, with args beginning with: `LOAD`, `REPLACE`, `#!lua name=s0 redis.register_function('s0sel', function(k,a) return redis.call('SELE.
+  what a script may not call:
+    'MULTI'                    (error) ERR Error running script (call to f_ba922d924f6e7808414359ed93c37767dd0532ce): @user_script:1: @user_script: 1: .
+    'AUTH','x'                 (error) ERR Error running script (call to f_0ed5a039001c51d472a43bd74e7bf5f4e3a614d0): @user_script:1: @user_script: 1: .
+    'HELLO','3'                (error) ERR Error running script (call to f_c813bebc5ffb46f3bfb8e1a70f2278ffc088a6de): @user_script:1: @user_script: 1: .
+    'RESET'                    (error) ERR Error running script (call to f_497853d0118edad0e06dce512d1220b3c761b070): @user_script:1: @user_script: 1: .
+    'QUIT'                     (error) ERR Error running script (call to f_b4c03afa57e9a938dacc85ed3050f6c4fa7750b1): @user_script:1: @user_script: 1: .
+    'SUBSCRIBE','c'            (error) ERR Error running script (call to f_424e4269b514d2669960b4656df8f3ab4aa2c2a6): @user_script:1: @user_script: 1: .
+    'MONITOR'                  (error) ERR Error running script (call to f_a3544a076f8e841eecd58d75053659f691232544): @user_script:1: @user_script: 1: .
+    'BLPOP','none','0'         (error) ERR Error running script (call to f_a50d0493954ccf76aa5d59a9fda18d133e56a04e): @user_script:1: @user_script: 1: .
+    'CLIENT','REPLY','OFF'     (error) ERR Error running script (call to f_363f4f7a8b19200001e0a9606f4ade055bce9261): @user_script:1: @user_script: 1: .
+    'WATCH','a'                (error) ERR Error running script (call to f_c3d2f0a2c21f09588887216beec26d2236a7a84a): @user_script:1: @user_script: 1: .
+    'EVAL','return 1','0'      (error) ERR Error running script (call to f_8af284db79959f220e5acee8871f659ec54d09de): @user_script:1: @user_script: 1: .
+    'SHUTDOWN'                 (error) ERR Error running script (call to f_3f015a397180968e42a7299b68bb00dfc94f51e3): @user_script:1: @user_script: 1: .
+    'DEBUG','SLEEP','0'        (error) ERR Error running script (call to f_6ad5a48822e648e4a2232c82f3a3ed4880d6bd08): @user_script:1: @user_script: 1: .
+    'CONFIG','GET','maxmemory' (error) ERR Error running script (call to f_56e4de7d9e9f1eddf1aaeb1a383b9b6fa9881eae): @user_script:1: @user_script: 1: .
+    'FLUSHDB'                  OK
+== redis 8.12.2 / select
+  SELECT 5: db 5 afterwards; replies OK
+  SELECT 99: db 0 afterwards; replies (error) ERR DB index is out of range
+  SELECT in MULTI . EXEC: db 5 afterwards; replies OK | QUEUED | QUEUED | 1) OK | 2) id=5 addr=172.20.0.1:41090 laddr=172.20.0.2:6379 fd=12 name=querithm age=0 idle=0 flags=x db=5 sub=0 psub=0 ssub=0 multi=2 watch=0 qbuf=.
+  SELECT 5, SELECT 99 in EXEC: db 5 afterwards; replies OK | QUEUED | QUEUED | 1) OK | 2) (error) ERR DB index is out of range
+  SELECT in MULTI . DISCARD: db 0 afterwards; replies OK | QUEUED | OK
+  SELECT in an aborted EXEC: db 0 afterwards; replies OK | QUEUED | (error) ERR unknown command 'NOSUCH' | (error) EXECABORT Transaction discarded because of previous errors.
+  SELECT in a script: db 0 afterwards; replies (integer) 0
+  SELECT in a script that then fails: db 0 afterwards; replies (error) ERR Unknown Redis command called from script script: 78926411c49ed1cd642c94df7d396f3158c319ab, on @user_script:1.
+  SELECT in a script in EXEC: db 0 afterwards; replies OK | QUEUED | 1) OK
+  SELECT in a function: db 0 afterwards; replies "s0" | OK
+  what a script may not call:
+    'MULTI'                    (error) ERR This Redis command is not allowed from script script: ba922d924f6e7808414359ed93c37767dd0532ce, on @user_scr.
+    'AUTH','x'                 (error) ERR This Redis command is not allowed from script script: 0ed5a039001c51d472a43bd74e7bf5f4e3a614d0, on @user_scr.
+    'HELLO','3'                (error) ERR This Redis command is not allowed from script script: c813bebc5ffb46f3bfb8e1a70f2278ffc088a6de, on @user_scr.
+    'RESET'                    (error) ERR This Redis command is not allowed from script script: 497853d0118edad0e06dce512d1220b3c761b070, on @user_scr.
+    'QUIT'                     (error) ERR This Redis command is not allowed from script script: b4c03afa57e9a938dacc85ed3050f6c4fa7750b1, on @user_scr.
+    'SUBSCRIBE','c'            (error) ERR This Redis command is not allowed from script script: 424e4269b514d2669960b4656df8f3ab4aa2c2a6, on @user_scr.
+    'MONITOR'                  (error) ERR This Redis command is not allowed from script script: a3544a076f8e841eecd58d75053659f691232544, on @user_scr.
+    'BLPOP','none','0'         (nil)
+    'CLIENT','REPLY','OFF'     (error) ERR This Redis command is not allowed from script script: 363f4f7a8b19200001e0a9606f4ade055bce9261, on @user_scr.
+    'WATCH','a'                (error) ERR This Redis command is not allowed from script script: c3d2f0a2c21f09588887216beec26d2236a7a84a, on @user_scr.
+    'EVAL','return 1','0'      (error) ERR This Redis command is not allowed from script script: 8af284db79959f220e5acee8871f659ec54d09de, on @user_scr.
+    'SHUTDOWN'                 (error) ERR This Redis command is not allowed from script script: 3f015a397180968e42a7299b68bb00dfc94f51e3, on @user_scr.
+    'DEBUG','SLEEP','0'        (error) ERR This Redis command is not allowed from script script: 6ad5a48822e648e4a2232c82f3a3ed4880d6bd08, on @user_scr.
+    'CONFIG','GET','maxmemory' (error) ERR This Redis command is not allowed from script script: 56e4de7d9e9f1eddf1aaeb1a383b9b6fa9881eae, on @user_scr.
+    'FLUSHDB'                  OK

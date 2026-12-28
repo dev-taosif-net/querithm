@@ -23,6 +23,8 @@ Func<Server, StringBuilder, Task> ask = mode switch
     "lose" => Q.LoseAsync,
     "scan" => Q.ScanAsync,
     "stall" => Q.StallAsync,
+    "inline" => Q.InlineAsync,
+    "misc" => Q.MiscAsync,
     _ => throw new ArgumentException(mode),
 };
 // The modes that take times run one server after the other, so that they do not disturb each other.
@@ -168,7 +170,7 @@ static class Q
     }
 
     // ---- question 10
-    public static async Task QuotesAsync(Server s, StringBuilder log)
+    static List<byte[]> QuoteLines(out int byHand)
     {
         string[] hand =
         [
@@ -186,6 +188,81 @@ static class Q
                 if (rnd.Next(20) == 0) ms.WriteByte((byte)rnd.Next(128, 256)); else ms.Write(U(parts[rnd.Next(parts.Length)]));
             lines.Add(ms.ToArray());
         }
+        byHand = hand.Length;
+        return lines;
+    }
+
+    /// <summary>The server's own splitter as the oracle: each line goes to it as an inline command, with no client program between.</summary>
+    public static async Task InlineAsync(Server s, StringBuilder log)
+    {
+        var lines = QuoteLines(out _);
+        using var ours = await Conn.OpenAsync(s);
+        int same = 0, shown = 0, stricter = 0, other = 0;
+        var c = await Conn.OpenAsync(s);
+        try
+        {
+            foreach (var line in lines)
+            {
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await c.SendRawAsync([.. "EVAL \"return ARGV\" 0 "u8, .. line, 13, 10], limit.Token);
+                string server;
+                try { server = Out.Tty(await c.In.ReadAsync(limit.Token)); }
+                catch (Exception e) when (e is IOException or EndOfStreamException) { server = "closed\n"; }
+                if (server == "closed\n" || server.Contains("unbalanced", StringComparison.OrdinalIgnoreCase))
+                {
+                    server = "Invalid argument(s)\n"; // the server closes the connection after this error
+                    c.Dispose();
+                    c = await Conn.OpenAsync(s);
+                }
+                var mine = await OursAsync(ours, [[.. "EVAL \"return ARGV\" 0 "u8, .. line]]);
+                if (mine == server) { same++; continue; }
+                if (mine.StartsWith("Invalid", StringComparison.Ordinal)) stricter++; else other++;
+                if (shown++ < 3 || !mine.StartsWith("Invalid", StringComparison.Ordinal)) log.AppendLine($"  DIFF {Out.Quoted(line)}\n    ours   {One(mine)}\n    server {Cut(One(server))}");
+            }
+        }
+        finally { c.Dispose(); }
+        log.AppendLine($"  inline: {same} of {lines.Count} equal; refused by us and taken by the server {stricter}; other differences {other}");
+    }
+
+    // ---- the two questions by hand, and what the plan's design needs to know
+    public static async Task MiscAsync(Server s, StringBuilder log)
+    {
+        using var c = await Conn.OpenAsync(s, 7);
+        await RunAsync(c, "FLUSHDB", "SET a 1", "HSET h f v");
+        async Task Show(params string[] cmd) => log.AppendLine($"  {string.Join(' ', cmd)}: {Cut(One(Out.Tty(await c.CallAsync(cmd))), 260)}");
+        await Show("SCAN", "0", "COUNT", "100", "TYPE", "nosuchtype");
+        await Show("SCAN", "0", "COUNT", "100", "TYPE", "HASH");
+        await Show("SCAN", "0", "COUNT", "100", "TYPE", "ReJSON-RL");
+        await Show("MODULE", "LIST");
+        await Show("COMMAND", "COUNT");
+        await Show("COMMAND", "INFO", "JSON.GET");
+        await Show("COMMAND", "DOCS", "JSON.GET");
+        await Show("COMMAND", "DOCS", "GET");
+        var w = Stopwatch.StartNew();
+        var at = c.In.BytesRead;
+        var docs = await c.CallAsync("COMMAND", "DOCS");
+        if (!docs.IsError)
+        {
+            var names = docs.Items!.Where((_, i) => i % 2 == 0).Select(n => n.Text).ToList();
+            log.AppendLine($"  COMMAND DOCS, all: {names.Count} commands, {(c.In.BytesRead - at) / 1024} KB, {w.Ms()}; with a dot in the name (modules): {names.Count(n => n.Contains('.'))}");
+        }
+        await Show("JSON.SET", "j", "$", "{\"a\":1}");
+        await Show("TYPE", "j");
+        await Show("SCAN", "0", "COUNT", "100", "TYPE", "ReJSON-RL");
+        await Show("CONFIG", "GET", "databases");
+        // A second sign-in attempt on the same connection, and the reader without SELECT.
+        using var ro = await Conn.OpenAsync(s.AsReader(), hello: false);
+        log.AppendLine($"  ro, HELLO alone: {Cut(One(Out.Tty(await ro.CallAsync("HELLO", "3", "AUTH", "ro", s.Ro, "SETNAME", "querithm"))), 120)}");
+        // BLPOP waits in MULTI and in a script?
+        await Show("BLPOP", "none", "0.05");
+        using var m = await Conn.OpenAsync(s, 7);
+        w.Restart();
+        log.AppendLine($"  BLPOP none 0 inside MULTI: {One(await OursAsync(m, [U("MULTI"), U("BLPOP none 0"), U("EXEC")]))} after {w.Ms()}");
+    }
+
+    public static async Task QuotesAsync(Server s, StringBuilder log)
+    {
+        var lines = QuoteLines(out var byHand);
         var groups = lines.Select(l => new[] { (byte[])[.. "EVAL \"return ARGV\" 0 "u8, .. l] }).ToList();
         var theirs = await CliAsync(s, groups);
         using var c = await Conn.OpenAsync(s);
@@ -195,10 +272,13 @@ static class Q
             var ours = await OursAsync(c, groups[i]);
             if (ours.StartsWith("Invalid", StringComparison.Ordinal)) refused++;
             if (ours == theirs[i]) same++;
-            else if (ours.StartsWith("Invalid", StringComparison.Ordinal) && !theirs[i].StartsWith("Invalid", StringComparison.Ordinal)) stricter++;
+            else if (ours.StartsWith("Invalid", StringComparison.Ordinal) && !theirs[i].StartsWith("Invalid", StringComparison.Ordinal))
+            {
+                if (stricter++ < 6) log.AppendLine($"  STRICTER {Out.Quoted(lines[i])}\n    theirs {Cut(One(theirs[i]))}");
+            }
             else if (shown++ < 6) log.AppendLine($"  DIFF {Out.Quoted(lines[i])}\n    ours   {One(ours)}\n    theirs {Cut(One(theirs[i]))}");
         }
-        log.AppendLine($"  {same} of {groups.Count} lines equal ({hand.Length} by hand, the rest random; {refused} refused by us); {stricter} more are refused by us and accepted by the server's own client");
+        log.AppendLine($"  {same} of {groups.Count} lines equal ({byHand} by hand, the rest random; {refused} refused by us); {stricter} more are refused by us and accepted by the server's own client");
     }
 
     // ---- question 2

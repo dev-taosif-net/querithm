@@ -1,0 +1,176 @@
+1) 1# "name" => "search"
+   2# "ver" => (integer) 81201
+   3# "path" => "/usr/local/lib/redis/modules//redisearch.so"
+   4# "args" => (empty array)
+2) 1# "name" => "bf"
+   2# "ver" => (integer) 81200
+   3# "path" => "/usr/local/lib/redis/modules//redisbloom.so"
+   4# "args" => (empty array)
+3) 1# "name" => "vectorset"
+   2# "ver" => (integer) 1
+   3# "path" => ""
+   4# "args" => (empty array)
+4) 1# "name" => "timeseries"
+   2# "ver" => (integer) 81200
+   3# "path" => "/usr/local/lib/redis/modules//redistimeseries.so"
+   4# "args" => (empty array)
+5) 1# "name" => "ReJSON"
+   2# "ver" => (integer) 81200
+   3# "path" => "/usr/local/lib/redis/modules//rejson.so"
+   4# "args" => (empty array)
+(integer) 461
+OK
+"{\"a\":[1,2]}"
+ReJSON-RL
+1) "0"
+2) 1) "j"
+1) "0"
+2) (empty array)
+1# "json.get" => 
+   1# "summary" => "Get JSON value at path"
+   2# "since" => "1.0.0"
+   3# "group" => "module"
+   4# "complexity" => "O(N) where N is the size of the JSON"
+   5# "module" => "ReJSON"
+   6# "arguments" => 
+      1) 1# "name" => "key"
+         2# "type" => "key"
+         3# "display_text" => "key"
+         4# "key_spec_index" => (integer) 0
+      2) 1# "name" => "indent"
+         2# "type" => "block"
+         3# "token" => "INDENT"
+         4# "flags" => 1~ optional
+         5# "arguments" => 
+            1) 1# "name" => "indent"
+               2# "type" => "string"
+               3# "display_text" => "indent"
+      3) 1# "name" => "newline"
+         2# "type" => "block"
+         3# "token" => "NEWLINE"
+         4# "flags" => 1~ optional
+         5# "arguments" => 
+            1) 1# "name" => "newline"
+               2# "type" => "string"
+               3# "display_text" => "newline"
+      4) 1# "name" => "space"
+         2# "type" => "block"
+         3# "token" => "SPACE"
+         4# "flags" => 1~ optional
+         5# "arguments" => 
+            1) 1# "name" => "space"
+               2# "type" => "string"
+               3# "display_text" => "space"
+      5) 1# "name" => "format"
+         2# "type" => "block"
+         3# "token" => "FORMAT"
+         4# "flags" => 1~ optional
+         5# "arguments" => 
+            1) 1# "name" => "format-token"
+               2# "type" => "oneof"
+               3# "arguments" => 
+                  1) 1# "name" => "STRING"
+                     2# "type" => "pure-token"
+                     3# "display_text" => "STRING"
+                     4# "token" => "STRING"
+                  2) 1# "name" => "EXPAND1"
+                     2# "type" => "pure-token"
+                     3# "display_text" => "EXPAND1"
+                     4# "token" => "EXPAND1"
+                  3) 1# "name" => "EXPAND"
+                     2# "type" => "pure-token"
+                     3# "display_text" => "EXPAND"
+                     4# "token" => "EXPAND"
+      6) 1# "name" => "path"
+         2# "type" => "string"
+         3# "display_text" => "path"
+         4# "flags" => 
+            1~ optional
+            2~ multiple
+1)  1) "json.get"
+    2) (integer) -2
+    3) 1~ readonly
+       2~ module
+    4) (integer) 1
+    5) (integer) 1
+    6) (integer) 1
+    7) 1~ @read
+       2~ @json
+    8) (empty set)
+    9) 1~ 1# "flags" => 1~ RO
+          2# "begin_search" => 
+             1# "type" => "index"
+             2# "spec" => 1# "index" => (integer) 1
+          3# "find_keys" => 
+             1# "type" => "range"
+             2# "spec" => 
+                1# "lastkey" => (integer) 0
+                2# "keystep" => (integer) 1
+                3# "limit" => (integer) 0
+   10) (empty set)
+2)  1) "FT.SEARCH"
+    2) (integer) -3
+    3) 1~ readonly
+       2~ module
+    4) (integer) 0
+    5) (integer) 0
+    6) (integer) 0
+    7) 1~ @read
+       2~ @search
+    8) 1~ "dont_cache"
+    9) (empty set)
+   10) (empty set)
+3)  1) "bf.add"
+    2) (integer) 3
+    3) 1~ write
+       2~ denyoom
+       3~ module
+    4) (integer) 1
+    5) (integer) 1
+    6) (integer) 1
+    7) 1~ @write
+       2~ @bloom
+    8) (empty set)
+    9) 1~ 1# "flags" => 1~ RW
+          2# "begin_search" => 
+             1# "type" => "index"
+             2# "spec" => 1# "index" => (integer) 1
+          3# "find_keys" => 
+             1# "type" => "range"
+             2# "spec" => 
+                1# "lastkey" => (integer) 0
+                2# "keystep" => (integer) 1
+                3# "limit" => (integer) 0
+   10) (empty set)
+4)  1) "ts.add"
+    2) (integer) -4
+    3) 1~ write
+       2~ denyoom
+       3~ module
+    4) (integer) 1
+    5) (integer) 1
+    6) (integer) 1
+    7) 1~ @write
+       2~ @timeseries
+    8) (empty set)
+    9) 1~ 1# "notes" => ""
+          2# "flags" => 
+             1~ RW
+             2~ insert
+          3# "begin_search" => 
+             1# "type" => "index"
+             2# "spec" => 1# "index" => (integer) 1
+          4# "find_keys" => 
+             1# "type" => "range"
+             2# "spec" => 
+                1# "lastkey" => (integer) 0
+                2# "keystep" => (integer) 1
+                3# "limit" => (integer) 0
+   10) (empty set)
+(empty set)
+(true)
+MBbloom--
+(integer) 1
+TSDB-TYPE
+(true)
+vectorset
