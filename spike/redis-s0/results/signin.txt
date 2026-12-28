@@ -1,0 +1,24 @@
+== valkey 9.2.2 / signin
+  one write: HELLO 3 with sign-in, SETNAME, SELECT 2: user default; server=valkey, version=9.2.2, proto=3, id=57, mode=standalone, role=master, modules=[]
+  the same as ACL user ro: user NOPERM User ro has no permissions to run the 'acl|whoami' command; server=valkey, version=9.2.2, proto=3, id=58, mode=standalone, role=master, modules=[]
+  wrong password: user default; server=valkey, version=9.2.2, proto=3, id=59, mode=standalone, role=master, modules=[]
+  no sign-in: HELLO 3 -> accepted; PING -> PONG
+  a password where none is needed (default user): user default; server=valkey, version=9.2.2, proto=3, id=61, mode=standalone, role=master, modules=[]
+  open a connection, 30 times: median 1.7 ms, p95 2.7 ms
+== redis 6.2.24 / signin
+  one write: HELLO 3 with sign-in, SETNAME, SELECT 2: user default; server=redis, version=6.2.24, proto=3, id=56, mode=standalone, role=master, modules=[]
+  the same as ACL user ro: user NOPERM this user has no permissions to run the 'acl' command or its subcommand; server=redis, version=6.2.24, proto=3, id=57, mode=standalone, role=master, modules=[]
+  wrong password:   wrong password: RespException: WRONGPASS invalid username-password pair or user is disabled.
+  no sign-in: HELLO 3 -> NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time; PING -> NOAU.
+  a password where none is needed (default user): user default; server=redis, version=6.2.24, proto=3, id=60, mode=standalone, role=master, modules=[]
+  open a connection, 30 times: median 1.7 ms, p95 2.7 ms
+== redis 8.12.2 / signin
+  one write: HELLO 3 with sign-in, SETNAME, SELECT 2: user admin; server=redis, version=8.12.2, proto=3, id=56, mode=standalone, role=master, modules=[]
+  the same as ACL user ro: user NOPERM User ro has no permissions to run the 'acl|whoami' command; server=redis, version=8.12.2, proto=3, id=57, mode=standalone, role=master, modules=[]
+  wrong password:   wrong password: RespException: WRONGPASS invalid username-password pair or user is disabled.
+  no sign-in: HELLO 3 -> NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time; PING.
+  a password where none is needed (default user):   a password where none is needed (default user): RespException: WRONGPASS invalid username-password pair or user is disabled.
+  open a connection, 30 times: median 15.4 ms, p95 18.6 ms
+  TLS, our CA, right name: accepted, Tls13, TLS_AES_256_GCM_SHA384
+  TLS, our CA, wrong name:   TLS, our CA, wrong name: AuthenticationException: The remote certificate is invalid according to the validation procedure: RemoteCertificateNameMismatch
+  TLS, system CAs only:   TLS, system CAs only: AuthenticationException: The remote certificate is invalid because of errors in the certificate chain: UntrustedRoot

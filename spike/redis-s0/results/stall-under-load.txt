@@ -1,0 +1,2 @@
+== redis 8.12.2 / stall
+  3003 rounds in 15 s, stalls 0, slowest wait until the server showed the command 8 ms

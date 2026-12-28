@@ -1,0 +1,10 @@
+== redis 6.2.24 / lose
+  [2.7 s] close the socket: 300 rounds, element read by us 31 (6 of them after the cancel), still in the list 137, LOST 132, our client on the first line 0 times
+  [5.3 s] CLIENT UNBLOCK, then read the reply: 300 rounds, element read by us 151 (120 of them after the cancel), still in the list 149, LOST 0, our client on the first line 0 times, wait ended by the server 149
+== valkey 9.2.2 / lose
+  [2.7 s] close the socket: 300 rounds, element read by us 30 (5 of them after the cancel), still in the list 153, LOST 117, our client on the first line 0 times
+  [5.4 s] CLIENT UNBLOCK, then read the reply: 300 rounds, element read by us 149 (119 of them after the cancel), still in the list 151, LOST 0, our client on the first line 0 times, wait ended by the server 151
+== redis 8.12.2 / lose
+  [5.2 s] close the socket: 300 rounds, element read by us 33 (2 of them after the cancel), still in the list 150, LOST 117, our client on the first line 0 times
+  [9.4 s] CLIENT UNBLOCK, then read the reply: 300 rounds, element read by us 140 (116 of them after the cancel), still in the list 160, LOST 0, our client on the first line 0 times, wait ended by the server 160
+[exit 0]

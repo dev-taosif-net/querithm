@@ -1,0 +1,6 @@
+== redis 6.2.24 / valid
+  valid lines: 3000 of 3000 give the same 8940 arguments as written, by our splitter and by the server's; 0 differ
+== valkey 9.2.2 / valid
+  valid lines: 3000 of 3000 give the same 8940 arguments as written, by our splitter and by the server's; 0 differ
+== redis 8.12.2 / valid
+  valid lines: 3000 of 3000 give the same 8940 arguments as written, by our splitter and by the server's; 0 differ

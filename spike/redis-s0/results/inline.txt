@@ -1,0 +1,43 @@
+== valkey 9.2.2 / inline
+  DIFF "\"a\"b"
+    ours   Invalid argument(s)
+    server 1) "ab"
+  DIFF "'a'b"
+    ours   Invalid argument(s)
+    server 1) "ab"
+  DIFF "a\"b c\"d"
+    ours   Invalid argument(s)
+    server 1) "ab cd"
+  DIFF "\"a\\\""
+    ours   Invalid argument(s)
+    server 1) "a\\"
+  DIFF "'a\\'"
+    ours   Invalid argument(s)
+    server 1) "a\\"
+  DIFF "'\\\\'"
+    ours   Invalid argument(s)
+    server 1) "\\\\"
+  DIFF "\"a\"\"b\""
+    ours   Invalid argument(s)
+    server 1) "ab"
+  DIFF "'a''b'"
+    ours   Invalid argument(s)
+    server 1) "ab"
+  DIFF "{\"a\":1}"
+    ours   Invalid argument(s)
+    server 1) "{a:1}"
+  DIFF "4\xcc\xa4\"\"x#"
+    ours   Invalid argument(s)
+    server 1) "4\xcc\xa4x#"
+  DIFF "4'1nx#4\"#4'\\n"
+    ours   Invalid argument(s)
+    server 1) "41nx#4\"#4\\n"
+  DIFF "\"\"\xa6\\;f\\x14"
+    ours   Invalid argument(s)
+    server 1) "\xa6\\;f\\x14"
+  inline: 2634 of 3000 equal; refused by us and taken by the server 362; other differences 4
+== redis 6.2.24 / inline
+  inline: 3000 of 3000 equal; refused by us and taken by the server 0; other differences 0
+== redis 8.12.2 / inline
+  inline: 3000 of 3000 equal; refused by us and taken by the server 0; other differences 0
+[exit 0]

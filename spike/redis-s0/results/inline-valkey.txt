@@ -1,0 +1,23 @@
+== valkey 9.2.2 / inline
+  DIFF "\"a\"b"
+    ours   Invalid argument(s)
+    server 1) "ab"
+  DIFF "'a'b"
+    ours   Invalid argument(s)
+    server 1) "ab"
+  DIFF "a\"b c\"d"
+    ours   Invalid argument(s)
+    server 1) "ab cd"
+  DIFF "\xc3\xa9;1\xff\\\"\\#\""
+    ours   1) "\xc3\xa9;1\xff\\#"
+    server 1) "\xc3\xa9;1\\#"
+  DIFF "\xff"
+    ours   1) "\xff"
+    server 1) ""
+  DIFF "f\\x \xad\xff1\xc3\xa9;##\\x0"
+    ours   1) "f\\x" | 2) "\xad\xff1\xc3\xa9;##\\x0"
+    server 1) "f\\x" | 2) "\xad1\xc3\xa9;##\\x0"
+  DIFF "\\xa\xffa"
+    ours   1) "\\xa\xffa"
+    server 1) "\\xaa"
+  inline: 2634 of 3000 equal; refused by us and taken by the server 362; other differences 4

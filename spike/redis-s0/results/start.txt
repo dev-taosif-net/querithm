@@ -1,0 +1,7 @@
+== redis 8.12.2 / start
+  docker start to the first sign-in: 673 ms; memory 5.535MiB / 2GiB
+== redis 6.2.24 / start
+  docker start to the first sign-in: 309 ms; memory 3.727MiB / 2GiB
+== valkey 9.2.2 / start
+  docker start to the first sign-in: 317 ms; memory 4.797MiB / 3GiB
+[start: 6 s, exit 0]

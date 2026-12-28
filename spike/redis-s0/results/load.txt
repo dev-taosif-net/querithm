@@ -1,0 +1,10 @@
+== redis 8.12.2 / load
+  1M keys by SET, 1,000 in a write: 2.8 s; DBSIZE 1000000
+  a list and a hash of 1M: 3.4 s; memory 148.8MiB / 2GiB
+== redis 6.2.24 / load
+  1M keys by SET, 1,000 in a write: 2.4 s; DBSIZE 1000000
+  a list and a hash of 1M: 3.3 s; memory 183.9MiB / 2GiB
+== valkey 9.2.2 / load
+  1M keys by SET, 1,000 in a write: 2.5 s; DBSIZE 1000000
+  a list and a hash of 1M: 3.3 s; memory 145.3MiB / 3GiB
+[load: 22 s, exit 0]

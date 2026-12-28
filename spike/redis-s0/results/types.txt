@@ -1,0 +1,18 @@
+== redis 6.2.24 / types
+  95 of 95 groups equal; pushes dropped 1, attributes dropped 0
+  attributes: ours "Some real reply following the attribute"; redis-cli <redis-cli ended: Error: Protocol error, got "|" as reply type byte>
+  big number: ours (big number) 1234567999999999999999999999999999999; redis-cli <redis-cli ended: Error: Protocol error, got "(" as reply type byte>
+  EXEC after a watched key changed: (nil)
+  a quoted argument over three lines: (integer) 3
+== valkey 9.2.2 / types
+  95 of 95 groups equal; pushes dropped 1, attributes dropped 0
+  attributes: ours "Some real reply following the attribute"; redis-cli "Some real reply following the attribute"
+  big number: ours (big number) 1234567999999999999999999999999999999; redis-cli <redis-cli ended: Unknown reply type: 13>
+  EXEC after a watched key changed: (nil)
+  a quoted argument over three lines: (integer) 3
+== redis 8.12.2 / types
+  95 of 95 groups equal; pushes dropped 1, attributes dropped 0
+  attributes: ours "Some real reply following the attribute"; redis-cli <redis-cli ended: Error: Protocol error, got "|" as reply type byte>
+  big number: ours (big number) 1234567999999999999999999999999999999; redis-cli <redis-cli ended: Unknown reply type: 13>
+  EXEC after a watched key changed: (nil)
+  a quoted argument over three lines: (integer) 3
