@@ -50,6 +50,12 @@ id = "generic-api-key"
   paths = ['''^sidecar/Querithm\.Tests/DriverTextTests\.cs$''']
   regexes = ['''^Tdl\-s3cret\-92$''']
 
+  [[rules.allowlists]]
+  description = "Not a secret: the name of a throwaway container of the Redis spike (D9), beside the word valkey, which the rule reads as a key"
+  condition = "AND"
+  paths = ['''^spike/redis\-s0/Resp\.cs$''']
+  regexes = ['''^qrm\-s0\-valkey$''']
+
 # The private-key rule, for one test file and one fake body only: SshSignInMatrixTests writes an encrypted PEM header
 # over a body that is not base64 ("not*base64*at*all"), which never parses as a key — the test checks that such a file
 # still asks for, or blames, the passphrase. Any real key, there or anywhere else, still fails the scan.
