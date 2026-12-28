@@ -25,6 +25,8 @@ Func<Server, StringBuilder, Task> ask = mode switch
     "stall" => Q.StallAsync,
     "inline" => Q.InlineAsync,
     "misc" => Q.MiscAsync,
+    "valid" => Q.ValidAsync,
+    "again" => Q.AgainAsync,
     _ => throw new ArgumentException(mode),
 };
 // The modes that take times run one server after the other, so that they do not disturb each other.
@@ -222,6 +224,76 @@ static class Q
         }
         finally { c.Dispose(); }
         log.AppendLine($"  inline: {same} of {lines.Count} equal; refused by us and taken by the server {stricter}; other differences {other}");
+    }
+
+    /// <summary>Lines that are all valid: arguments of any bytes, written in one of the three ways, against the server's inline splitter.</summary>
+    public static async Task ValidAsync(Server s, StringBuilder log)
+    {
+        var rnd = new Random(20261228);
+        using var c = await Conn.OpenAsync(s);
+        int same = 0, other = 0, args = 0;
+        for (var n = 0; n < 3000; n++)
+        {
+            var line = new MemoryStream();
+            line.Write("EVAL \"return ARGV\" 0"u8);
+            var want = new List<byte[]>();
+            for (var k = rnd.Next(1, 6); k > 0; k--)
+            {
+                var arg = new byte[rnd.Next(0, 12)];
+                for (var i = 0; i < arg.Length; i++) arg[i] = rnd.Next(3) == 0 ? (byte)rnd.Next(256) : (byte)rnd.Next(32, 127);
+                line.Write(U(new[] { " ", "  ", "\t" }[rnd.Next(3)]));
+                var way = rnd.Next(3);
+                if (way == 2) { arg = [.. arg.Where(b => b is > 32 and < 127 and not (byte)'"' and not (byte)'\'')]; if (arg.Length == 0) arg = [(byte)'x']; line.Write(arg); }
+                else if (way == 1) { arg = [.. arg.Where(b => b is not (0 or 10 or 13 or 92 or 255))]; line.WriteByte((byte)'\''); foreach (var b in arg) { if (b == '\'') line.WriteByte((byte)'\\'); line.WriteByte(b); } line.WriteByte((byte)'\''); }
+                else line.Write(U(Out.Quoted(arg)));
+                want.Add(arg);
+                args++;
+            }
+            var bytes = line.ToArray();
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await c.SendRawAsync([.. bytes, 13, 10], limit.Token);
+            var got = await c.In.ReadAsync(limit.Token);
+            var ours = Line.Split(bytes)?.Skip(3).ToList();
+            var ok = ours != null && got.Items != null && ours.Count == want.Count && got.Items.Count == want.Count
+                && want.Zip(ours).All(x => x.First.AsSpan().SequenceEqual(x.Second)) && want.Zip(got.Items).All(x => x.First.AsSpan().SequenceEqual(x.Second.Bytes));
+            if (ok) same++; else if (other++ < 4) log.AppendLine($"  DIFF {Out.Quoted(bytes)}\n    server {Cut(One(Out.Tty(got)))}");
+        }
+        log.AppendLine($"  valid lines: {same} of 3000 give the same {args} arguments as written, by our splitter and by the server's; {other} differ");
+    }
+
+    /// <summary>What the review of the answers asked for: the socket closed with no token, and a large GET with nothing before it in the process.</summary>
+    public static async Task AgainAsync(Server s, StringBuilder log)
+    {
+        using var other = await Conn.OpenAsync(s, 2);
+        async Task Close(string what, params string[] cmd)
+        {
+            var times = new List<double>();
+            for (var i = 0; i < 20; i++)
+            {
+                using var a = await Conn.OpenAsync(s, 2);
+                await a.SendAsync([cmd]);
+                var read = a.In.ReadAsync(CancellationToken.None).AsTask();
+                await Task.Delay(50);
+                if (read.IsCompleted) { log.AppendLine($"  {what}: ended before the close: {Cut(One(Out.Tty(await read)), 80)}"); return; }
+                var w = Stopwatch.StartNew();
+                a.Abort();
+                try { await read.WaitAsync(TimeSpan.FromSeconds(10)); } catch (TimeoutException) { log.AppendLine($"  {what}: STILL WAITING 10 s after the close"); return; } catch (Exception) { }
+                times.Add(w.Elapsed.TotalMilliseconds);
+            }
+            times.Sort();
+            log.AppendLine($"  {what}, socket closed and no token, 20 times: median {times.At(.5):0.00} ms, max {times[^1]:0.00} ms");
+        }
+        await Close("BLPOP none 0", "BLPOP", "none", "0");
+        await Close("WAIT 1 0", "WAIT", "1", "0");
+        await Close("BLMOVE none none2 LEFT LEFT 0", "BLMOVE", "none", "none2", "LEFT", "LEFT", "0");
+        await other.CallAsync("SETRANGE", "z50", (50 * 1024 * 1024 - 1).ToString(), "x"); // made on the server, so nothing large was in this process
+        GC.Collect();
+        using var me = Process.GetCurrentProcess();
+        long start = me.WorkingSet64, heap = GC.GetTotalMemory(true), allocated = GC.GetTotalAllocatedBytes(true);
+        var got = await other.CallAsync("GET", "z50");
+        me.Refresh();
+        log.AppendLine($"  GET of {got.Bytes!.Length / 1048576} MB alone: working set {start / 1048576} -> {me.WorkingSet64 / 1048576} MB (peak {me.PeakWorkingSet64 / 1048576}), allocated {(GC.GetTotalAllocatedBytes(true) - allocated) / 1048576} MB, heap before {heap / 1048576} MB");
+        await other.CallAsync("UNLINK", "z50");
     }
 
     // ---- the two questions by hand, and what the plan's design needs to know

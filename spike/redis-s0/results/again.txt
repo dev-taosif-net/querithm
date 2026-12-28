@@ -1,0 +1,15 @@
+== redis 8.12.2 / again
+  BLPOP none 0, socket closed and no token, 20 times: median 0.70 ms, max 6.03 ms
+  WAIT 1 0, socket closed and no token, 20 times: median 0.86 ms, max 2.00 ms
+  BLMOVE none none2 LEFT LEFT 0, socket closed and no token, 20 times: median 0.83 ms, max 3.71 ms
+  GET of 50 MB alone: working set 52 -> 178 MB (peak 178), allocated 178 MB, heap before 0 MB
+== redis 6.2.24 / again
+  BLPOP none 0, socket closed and no token, 20 times: median 0.88 ms, max 4.80 ms
+  WAIT 1 0, socket closed and no token, 20 times: median 0.65 ms, max 4.53 ms
+  BLMOVE none none2 LEFT LEFT 0, socket closed and no token, 20 times: median 0.78 ms, max 2.82 ms
+  GET of 50 MB alone: working set 47 -> 214 MB (peak 214), allocated 242 MB, heap before 0 MB
+== valkey 9.2.2 / again
+  BLPOP none 0, socket closed and no token, 20 times: median 0.58 ms, max 4.38 ms
+  WAIT 1 0, socket closed and no token, 20 times: median 0.74 ms, max 1.61 ms
+  BLMOVE none none2 LEFT LEFT 0, socket closed and no token, 20 times: median 0.64 ms, max 2.52 ms
+  GET of 50 MB alone: working set 47 -> 211 MB (peak 211), allocated 242 MB, heap before 0 MB
